@@ -365,11 +365,6 @@
     "8.5.1.1150/exchangeplans": {
       "gaps": {}
     },
-    "8.5.1.1150/external/combined-epf": {
-      "gaps": {
-        "CovCombined": "#677: refused: *"
-      }
-    },
     "8.5.1.1150/external/combined-erf": {
       "gaps": {
         "CovCombined": "#677: refused: *"
