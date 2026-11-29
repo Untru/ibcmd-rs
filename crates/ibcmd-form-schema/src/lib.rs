@@ -4205,6 +4205,17 @@ pub fn form_output_code(value: Option<&str>) -> Option<&'static str> {
 /// Both saved editions use revision 2 and fourteen members. Native controls
 /// on 8.3.27.2214 and 8.5.1.1529 vary the geometry independently of the
 /// common field record.
+/// Geographical schema field item tag schema shared by form-body decode/dispatch.
+pub struct FormGeographicalSchemaFieldSchema;
+
+impl FormGeographicalSchemaFieldSchema {
+    pub const XML_TAG: &'static str = "GeographicalSchemaField";
+
+    pub fn is_item_tag(tag: &str) -> bool {
+        tag == Self::XML_TAG
+    }
+}
+
 pub struct FormPeriodFieldSchema;
 
 impl FormPeriodFieldSchema {

@@ -2903,8 +2903,6 @@ fn embedded_spreadsheet_cells_compile_from_public_native_forms() {
     }
 }
 
-}
-
 #[test]
 fn orphan_characteristics_export_matches_complete_native_trees() {
     for (platform, source_version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
@@ -3403,3 +3401,4 @@ fn orphan_characteristics_accept_equivalent_text_and_keep_filter_value_outside_i
             assert_eq!(exported.files, expected, "{platform}: {label}");
         }
     }
+}

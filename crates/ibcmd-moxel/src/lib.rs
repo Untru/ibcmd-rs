@@ -2032,6 +2032,7 @@ pub fn extract_moxel_body_xml(
         object_refs,
         generated_types,
         builtin_type_reference,
+        standard_picture_name,
         trace_sink,
         MoxelChartSeriesAutomaticName::Stored,
     )
@@ -2044,6 +2045,7 @@ pub fn extract_moxel_body_xml_with_policy(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
@@ -5527,8 +5529,7 @@ const MAX_MOXEL_LINE_TABLE_ENTRIES: usize = 2048;
 const MAX_MOXEL_LINE_WIDTH: usize = 1024;
 
 /// Drawing-line ordinals are independent of cell-line ordinals.
-pub const MOXEL_DRAWING_LINE_STYLES: &[&str] =
-    &["None", "Solid", "Dashed", "Dotted", "DashDotted"];
+pub const MOXEL_DRAWING_LINE_STYLES: &[&str] = &["None", "Solid", "Dashed", "Dotted", "DashDotted"];
 
 /// Decodes the document's shared line table from its own root slot.
 ///

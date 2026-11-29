@@ -70,7 +70,7 @@ pub(super) fn stage(
         {
             break status;
         }
-        if crate::cancel::is_cancelled() {
+        if crate::cancel::check().is_err() {
             cancelled = true;
             let _ = child.kill();
             break child

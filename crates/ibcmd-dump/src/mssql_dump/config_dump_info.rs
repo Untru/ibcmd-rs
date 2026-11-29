@@ -1027,53 +1027,54 @@ fn build_config_dump_children(
             {
                 continue;
             }
-            let child_name =
-                if let Some(name) = eds_export.and_then(|eds| eds.reference_name(&header.uuid)) {
-                    name.to_owned()
-                } else if let Some(indexed) = object_refs.get(&header.uuid) {
-                    if indexed
-                        .strip_prefix(owner_name)
-                        .is_some_and(|suffix| suffix.starts_with('.'))
-                    {
-                        indexed.clone()
-                    } else if let Some(local) =
-                        row.kind
-                            .as_deref()
-                            .zip(row.header.as_ref())
-                            .and_then(|(kind, owner)| {
-                                let _brace_jumps = register_brace_jumps([row.text.as_str()]);
-                                standalone_child_reference(
-                                    kind,
-                                    &owner.name,
-                                    &owner.uuid,
-                                    &row.text,
-                                    offset,
-                                    &header,
-                                    &BTreeMap::new(),
-                                    &BTreeMap::new(),
-                                )
-                            })
-                    {
-                        local
-                    } else {
-                        bail!(
-                            "ConfigDumpInfo child {} ({indexed}) has no known role under {} ({owner_name})",
-                            header.uuid,
-                            row.file_name
-                        );
-                    }
-                } else if row.kind.as_deref() == Some("DocumentJournal") {
-                    format!("{owner_name}.Column.{}", header.name)
+            let child_name = if let Some(name) =
+                eds_export.and_then(|eds| eds.reference_name(&header.uuid))
+            {
+                name.to_owned()
+            } else if let Some(indexed) = object_refs.get(&header.uuid) {
+                if indexed
+                    .strip_prefix(owner_name)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+                {
+                    indexed.clone()
+                } else if let Some(local) =
+                    row.kind
+                        .as_deref()
+                        .zip(row.header.as_ref())
+                        .and_then(|(kind, owner)| {
+                            let _brace_jumps = register_brace_jumps([row.text.as_str()]);
+                            standalone_child_reference(
+                                kind,
+                                &owner.name,
+                                &owner.uuid,
+                                &row.text,
+                                offset,
+                                &header,
+                                &BTreeMap::new(),
+                                &BTreeMap::new(),
+                            )
+                        })
+                {
+                    local
                 } else {
-                    unresolved_child_roles.insert(format!(
-                        "{} {}: {} ({})",
-                        row.kind.as_deref().unwrap_or("<unknown>"),
-                        row.file_name,
+                    bail!(
+                        "ConfigDumpInfo child {} ({indexed}) has no known role under {} ({owner_name})",
                         header.uuid,
-                        header.name
-                    ));
-                    continue;
-                };
+                        row.file_name
+                    );
+                }
+            } else if row.kind.as_deref() == Some("DocumentJournal") {
+                format!("{owner_name}.Column.{}", header.name)
+            } else {
+                unresolved_child_roles.insert(format!(
+                    "{} {}: {} ({})",
+                    row.kind.as_deref().unwrap_or("<unknown>"),
+                    row.file_name,
+                    header.uuid,
+                    header.name
+                ));
+                continue;
+            };
             if !child_name
                 .strip_prefix(owner_name)
                 .is_some_and(|suffix| suffix.starts_with('.'))
@@ -1245,6 +1246,7 @@ mod tests {
             &canonical,
             &BTreeSet::from([first, second]),
             &BTreeSet::new(),
+            None,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
         )
         .unwrap()

@@ -38266,6 +38266,7 @@ fn report_v20_auxiliary_variant_form_resolves_foreign_common_forms() {
             &form_refs,
             &BTreeMap::new(),
             &object_refs,
+            false,
         )
         .unwrap();
         assert_eq!(

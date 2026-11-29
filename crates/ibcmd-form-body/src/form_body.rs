@@ -13760,7 +13760,6 @@ fn parse_form_child_item_with_metadata_owners(
             | "TextDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
-            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
             | "ProgressBarField"
@@ -13796,6 +13795,16 @@ fn parse_form_child_item_with_metadata_owners(
     })
     .flatten()
     .unwrap_or(0);
+    let input_field_top_level_offset =
+        if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) {
+            if form_input_field_layout_is_extended(fields) {
+                form_input_field_top_level_offset(fields)
+            } else {
+                0
+            }
+        } else {
+            input_field_top_level_offset
+        };
     let display_importance_top_level_offset = if tag == "Button" {
         button_top_level_offset
     } else {
@@ -25000,7 +25009,6 @@ pub(super) fn parse_form_child_item_data_path(
             | "FormattedDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
-            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
             | "ProgressBarField"
@@ -25008,6 +25016,8 @@ pub(super) fn parse_form_child_item_data_path(
             | "ChartField"
             | "GanttChartField"
     );
+    let field_layout_tag =
+        field_layout_tag || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag);
     let input_field_offset = field_layout_tag
         .then(|| {
             form_input_field_layout_is_extended(fields)
@@ -25144,7 +25154,6 @@ pub(super) fn parse_form_child_item_data_path(
         }),
         "CalendarField"
         | "GraphicalSchemaField"
-        | "GeographicalSchemaField"
         | "SpreadSheetDocumentField"
         | "HTMLDocumentField"
         // The PDF viewer field spells its binding in the same slot 11 the
@@ -25162,6 +25171,9 @@ pub(super) fn parse_form_child_item_data_path(
         // form attribute the platform writes in `<DataPath>`, and none of them
         // falls back to a parent path.
         | "GanttChartField" => resolve_slots(primary_slots, &parse_bound),
+        _ if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) => {
+            resolve_slots(primary_slots, &parse_bound)
+        }
         "LabelField" => resolve_slots(primary_slots, &parse_direct_bound),
         "TextDocumentField" => resolve_slots(primary_slots, &parse_bound),
         "Button" => button_data_path_slot
@@ -29371,7 +29383,6 @@ pub(super) fn form_child_item_binding_fields<'a>(tag: &str, fields: &'a [&'a str
             | "TextDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
-            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
     )
@@ -29381,6 +29392,16 @@ pub(super) fn form_child_item_binding_fields<'a>(tag: &str, fields: &'a [&'a str
     })
     .flatten()
     .unwrap_or(0);
+    let input_field_offset =
+        if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) {
+            if form_input_field_layout_is_extended(fields) {
+                form_input_field_top_level_offset(fields)
+            } else {
+                0
+            }
+        } else {
+            input_field_offset
+        };
     match tag {
         "Table" => fields.get(11).copied().into_iter().collect(),
         "InputField"
@@ -33980,7 +34001,6 @@ pub(super) fn format_form_child_item_xml(
             | "TextDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
-            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
             | "ProgressBarField"
@@ -34000,6 +34020,8 @@ pub(super) fn format_form_child_item_xml(
             | "GanttChartField"
             | "ColumnGroup"
     );
+    let early_title_for_field = early_title_for_field
+        || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(item.tag);
     let title_location_follows_title =
         FormFieldTitleLocationSchema::follows_title_in_xml(item.tag, !item.title.is_empty());
     let usual_group_title_first = matches!(item.tag, "UsualGroup" | "ButtonGroup");
