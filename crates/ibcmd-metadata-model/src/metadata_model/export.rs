@@ -48,6 +48,13 @@ pub struct NameIndex {
     /// name, item name). A copied object keeps its items' ids, so one id can
     /// name items of several owners.
     predefined: HashMap<String, Vec<(String, String)>>,
+    type_definitions: HashMap<String, TypeDefinition>,
+}
+
+#[derive(Debug, Clone)]
+enum TypeDefinition {
+    Xml(Element),
+    Pattern(Brace),
 }
 
 impl NameIndex {
@@ -119,8 +126,13 @@ impl NameIndex {
         Self {
             names,
             types,
-            string_types: HashSet::new(),
+            string_types,
             predefined,
+            type_definitions: index
+                .type_definitions
+                .iter()
+                .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
+                .collect(),
         }
     }
 
@@ -142,6 +154,15 @@ impl NameIndex {
     /// Marks a defined type's generated type as carrying a string member.
     pub fn insert_string_type(&mut self, type_id: &str) {
         self.string_types.insert(type_id.to_ascii_lowercase());
+    }
+
+    pub(crate) fn type_definition(&self, name: &str) -> Option<Vec<Element>> {
+        match self.type_definitions.get(name)? {
+            TypeDefinition::Xml(definition) => Some(definition.children.clone()),
+            TypeDefinition::Pattern(pattern) => {
+                super::types::export::type_children(pattern, self).ok()
+            }
+        }
     }
 
     /// Name of a predefined item by its uuid; `None` when the uuid names
@@ -177,6 +198,16 @@ impl NameIndex {
         for generated in &names.types {
             self.types
                 .insert(generated.type_id.clone(), generated.name.clone());
+            if matches!(
+                generated.category.as_str(),
+                "DefinedType" | "Characteristic"
+            ) && let Some(pattern) = &names.type_definition
+            {
+                self.type_definitions.insert(
+                    generated.name.clone(),
+                    TypeDefinition::Pattern(pattern.clone()),
+                );
+            }
         }
         for type_id in &names.string_types {
             self.insert_string_type(type_id);
@@ -250,6 +281,8 @@ pub struct ObjectNames {
     /// (`{"S",...}`): an attribute typed by such a set writes an empty string
     /// fill value as `xs:string`, not `xsi:nil`.
     pub string_types: Vec<String>,
+    /// Declared pattern for a DefinedType or Characteristic generated type.
+    pub type_definition: Option<Brace>,
 }
 
 /// Decodes one stored row into the object's model (its XML element).
@@ -421,6 +454,7 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
             let head =
                 names::own_header(row).ok_or_else(|| anyhow!("no header in the {kind} row"))?;
             Ok(ObjectNames {
+                type_definition: None,
                 full_name: format!("{owner}.{kind}.{}", head.1),
                 uuid: head.0,
                 children: Vec::new(),
