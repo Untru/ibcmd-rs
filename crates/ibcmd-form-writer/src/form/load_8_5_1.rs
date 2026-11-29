@@ -2339,7 +2339,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 29);
+        assert_eq!(checked, 30);
     }
 
     #[test]
