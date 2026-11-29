@@ -256,6 +256,7 @@
     "CommonForms/CovPageVerticalAlign_Center",
     "CommonForms/CovPageVerticalStretch_false",
     "CommonForms/CovPageVerticalStretch_true",
+    "CommonForms/CovPeriodField",
     "CommonForms/CovPictureTitleFontEnterOnInput",
     "CommonForms/CovPictureTitleFontStyleItem",
     "CommonForms/CovPlannerField",

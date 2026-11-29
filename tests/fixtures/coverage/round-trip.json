@@ -12,7 +12,6 @@
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
         "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
@@ -77,8 +76,7 @@
     "8.3.27.2214/corpus-managed-forms": {
       "refused": {
         "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row f632ae58-e692-5695-9a81-f23d68e106d3.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row 96b9a6d0-8b49-52ff-a56b-4f97b33890ec.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 6be980d2-8e85-56f0-a9ba-bce9af9f8f48.0: the native form writer refuses it: <PeriodField> has no writer yet"
+        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row 96b9a6d0-8b49-52ff-a56b-4f97b33890ec.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured"
       }
     },
     "8.3.27.2214/corpus-observed-spreadsheet-combinations": {
@@ -139,7 +137,6 @@
         "CommonForms/CovFacetTableExcludesDeselectAll.xml": "#622: base-free stage has no base Config row 07dcfda4-2360-5b5f-8707-870f01bb0809.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
         "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonForms/CovVisualGraphicalSchemaFieldBorderColor_0365cb28dc31.xml": "#600: base-free stage has no base Config row 6c7dac84-ea7f-5eaa-b001-ababd77e1127.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovVisualLabelDecorationFont_5be5224c3ca1.xml": "#599: base-free stage has no base Config row 6ca220d1-ae1b-52fa-a95a-4eca38192356.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
         "CommonForms/CovVisualLabelDecorationFont_6351b0913aeb.xml": "#599: base-free stage has no base Config row 5e8ab11c-f1af-57a2-ada0-9c5769cb7a98.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
@@ -224,8 +221,7 @@
     "8.5.1.1150/corpus-managed-forms": {
       "refused": {
         "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row f632ae58-e692-5695-9a81-f23d68e106d3.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row 96b9a6d0-8b49-52ff-a56b-4f97b33890ec.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 6be980d2-8e85-56f0-a9ba-bce9af9f8f48.0: the native form writer refuses it: <PeriodField> has no writer yet"
+        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row 96b9a6d0-8b49-52ff-a56b-4f97b33890ec.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured"
       }
     },
     "8.5.1.1150/corpus-nested-composition-contexts": {
@@ -391,7 +387,6 @@
         "CommonForms/CovModernUsualGroupBackColorPalette.xml": "#599: base-free stage has no base Config row eb862cd3-8d62-577c-be46-fee8e8107902.0: the native form writer refuses it: a group names a background colour it cannot place",
         "CommonForms/CovNavigationAccountingRegister.xml": "#678: base-free stage has no base Config row 1289184c-c2ae-5157-980e-7246acafa53e.0: the native form writer refuses it: no measured ordinal for AccountingRegister.StandardCommand.OpenList",
         "CommonForms/CovNavigationChartOfAccounts.xml": "#678: base-free stage has no base Config row ef0d272a-c208-522f-a1f8-d9c9009a0954.0: the native form writer refuses it: no measured ordinal for ChartOfAccounts.StandardCommand.OpenList",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonForms/CovPlannerBackCommand.xml": "#600: base-free stage has no base Config row ac5f54ce-3f53-57c3-9269-c79e883c0ea7.0: the native form writer refuses it: no measured uuid for Form.Item.Planner.StandardCommand.Back on <PlannerField>",
         "CommonForms/CovRecordSetRowPicture.xml": "#680: base-free stage has no base Config row c99762ed-2e17-5dfd-b004-ee0eb39d5cca.0: the native form writer refuses it: a table's <RowPictureDataPath> names Rows.Active, which the writer cannot place",
         "CommonForms/CovReportExcludePreview.xml": "#680: unsupported Form ExcludedCommand: Preview",
@@ -574,7 +569,6 @@
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
         "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
@@ -631,7 +625,6 @@
         "CommonForms/CovFacetTableExcludesDeselectAll.xml": "#622: base-free stage has no base Config row 07dcfda4-2360-5b5f-8707-870f01bb0809.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
         "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonForms/CovVisualGraphicalSchemaFieldBorderColor_0365cb28dc31.xml": "#600: base-free stage has no base Config row 6c7dac84-ea7f-5eaa-b001-ababd77e1127.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovVisualLabelDecorationFont_5be5224c3ca1.xml": "#599: base-free stage has no base Config row 6ca220d1-ae1b-52fa-a95a-4eca38192356.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
         "CommonForms/CovVisualLabelDecorationFont_6351b0913aeb.xml": "#599: base-free stage has no base Config row 5e8ab11c-f1af-57a2-ada0-9c5769cb7a98.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
@@ -749,7 +742,6 @@
         "CommonForms/CovModernUsualGroupBackColorPalette.xml": "#599: base-free stage has no base Config row eb862cd3-8d62-577c-be46-fee8e8107902.0: the native form writer refuses it: a group names a background colour it cannot place",
         "CommonForms/CovNavigationAccountingRegister.xml": "#678: base-free stage has no base Config row 1289184c-c2ae-5157-980e-7246acafa53e.0: the native form writer refuses it: no measured ordinal for AccountingRegister.StandardCommand.OpenList",
         "CommonForms/CovNavigationChartOfAccounts.xml": "#678: base-free stage has no base Config row ef0d272a-c208-522f-a1f8-d9c9009a0954.0: the native form writer refuses it: no measured ordinal for ChartOfAccounts.StandardCommand.OpenList",
-        "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonForms/CovPlannerBackCommand.xml": "#600: base-free stage has no base Config row ac5f54ce-3f53-57c3-9269-c79e883c0ea7.0: the native form writer refuses it: no measured uuid for Form.Item.Planner.StandardCommand.Back on <PlannerField>",
         "CommonForms/CovRecordSetRowPicture.xml": "#680: base-free stage has no base Config row c99762ed-2e17-5dfd-b004-ee0eb39d5cca.0: the native form writer refuses it: a table's <RowPictureDataPath> names Rows.Active, which the writer cannot place",
         "CommonForms/CovReportExcludePreview.xml": "#680: unsupported Form ExcludedCommand: Preview",

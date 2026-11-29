@@ -12,6 +12,7 @@
     "CovFormCommandSpace",
     "CovFormEventOnOpen",
     "CovManagedFormTemplate",
+    "CovPeriodField",
     "CovPlannerField",
     "configuration"
   ]

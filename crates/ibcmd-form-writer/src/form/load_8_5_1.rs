@@ -310,6 +310,8 @@ fn down_convert_xml_2_21_form_as(
     layout: FormLayout,
 ) -> Result<(String, FormLoadFactsV8_5_1)> {
     validate_hierarchy_panel_location_xml(xml)?;
+    // Check source facets before the projection can remove an unsupported one.
+    crate::validate_form_xml_document(xml.as_bytes())?;
     let mut facts = FormLoadFactsV8_5_1::default();
     let mut edits = XmlEdits::new_lenient(xml)?;
     let root = edits
@@ -1627,6 +1629,7 @@ fn up_bag(
         ("37", "14", "3", 14) => ("3", vec![]),
         ("37", "15", "3", 13) => ("4", vec![DEFAULT_BORDER]),
         ("37", "17", "1", 16) => ("1", vec![]),
+        ("37", "18", "2", 14) => ("2", vec![]),
         // A planner field: the same bag in both layouts (see `layout_8_5_1::bag_revision`).
         ("37", "19", "1", 11) => ("1", vec![]),
         // Unmeasured under 8.5 (see `layout_8_5_1::bag_revision`): kept as is.
@@ -2276,7 +2279,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 28);
+        assert_eq!(checked, 29);
     }
 
     #[test]

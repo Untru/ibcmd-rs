@@ -41,6 +41,7 @@
     "CommonForms/CovPageVerticalAlign_Center",
     "CommonForms/CovPageVerticalStretch_false",
     "CommonForms/CovPageVerticalStretch_true",
+    "CommonForms/CovPeriodField",
     "CommonForms/CovTableAllowRootChoice_true",
     "CommonForms/CovTableAutoAddIncomplete_false",
     "CommonForms/CovTableAutoInsertNewRow_true",
