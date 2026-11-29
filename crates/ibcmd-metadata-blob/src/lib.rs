@@ -1641,8 +1641,7 @@ fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) ->
             )]),
         )
     } else if value.starts_with("web:") {
-        let code = (-1..=512)
-            .find(|code| ibcmd_1c_vocab::style_web_color_name(*code) == Some(value))
+        let code = ibcmd_1c_vocab::spellings::web_code(value)
             .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
         (
             "2",

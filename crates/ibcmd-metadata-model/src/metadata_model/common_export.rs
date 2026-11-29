@@ -26,10 +26,7 @@ use crate::metadata_model::export::{
     number, short, string, xml_text,
 };
 use crate::metadata_model::xml::Element;
-use ibcmd_form_native::{
-    PALETTE_COLORS_8_5_1, PLATFORM_STYLE_COLOR_CODES, PLATFORM_STYLE_FONT_CODES, WEB_COLOR_CODES,
-    WINDOWS_COLOR_CODES,
-};
+use ibcmd_1c_vocab::{border, palette, spellings, style_item};
 
 /// Decodes one stored row of a common kind into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
@@ -215,18 +212,18 @@ fn color_text(node: &Brace, names: &NameIndex) -> Result<String> {
         atom(item(fields, 0)?)?,
         fields.get(3).map(atom).transpose()?,
     );
-    let code = |table: &[(&'static str, &'static str)]| -> Result<&'static str> {
-        let code = atom(item(value, 0)?)?;
-        table
-            .iter()
-            .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
-            .ok_or_else(|| anyhow!("unknown colour {}", short(node)))
+    let named = |name: Option<String>| -> Result<String> {
+        name.ok_or_else(|| anyhow!("unknown colour {}", short(node)))
+    };
+    let numeric = |node: &Brace| -> Result<i32> {
+        atom(node)?
+            .parse()
+            .map_err(|_| anyhow!("unknown colour {}", short(node)))
     };
     if version == "4" && kind == Some("5") {
-        let index = number(item(value, 0)?)?;
-        let name = PALETTE_COLORS_8_5_1
-            .iter()
-            .find_map(|(name, candidate)| (i64::from(*candidate) == index).then_some(*name))
+        let index = u8::try_from(number(item(value, 0)?)?).ok();
+        let name = index
+            .and_then(palette::by_index)
             .ok_or_else(|| anyhow!("unknown palette colour {}", short(node)))?;
         return Ok(format!("pal:{name}"));
     }
@@ -244,9 +241,9 @@ fn color_text(node: &Brace, names: &NameIndex) -> Result<String> {
                 (bgr >> 16) & 0xff
             )
         }
-        ("1", [_]) => format!("win:{}", code(WINDOWS_COLOR_CODES)?),
-        ("2", [_]) => format!("web:{}", code(WEB_COLOR_CODES)?),
-        ("3", [_]) => format!("style:{}", code(PLATFORM_STYLE_COLOR_CODES)?),
+        ("1", [_]) => named(spellings::win(numeric(item(value, 0)?)?))?,
+        ("2", [_]) => named(spellings::web(numeric(item(value, 0)?)?))?,
+        ("3", [_]) => named(spellings::style_color(numeric(item(value, 0)?)?))?,
         ("3", [zero, uuid]) if atom(zero)? == "0" => {
             format!("style:{}", style_item_name(atom(uuid)?, names)?)
         }
@@ -320,11 +317,12 @@ fn font_attributes(node: &Brace, names: &NameIndex) -> Result<Vec<(&'static str,
                     other => bail!("unknown Windows font {other}"),
                 },
                 ("2", [code]) => {
-                    let code = atom(code)?;
-                    let name = PLATFORM_STYLE_FONT_CODES
-                        .iter()
-                        .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
-                        .ok_or_else(|| anyhow!("unknown style font {code}"))?;
+                    let code: i32 = atom(code)?
+                        .parse()
+                        .map_err(|_| anyhow!("unknown style font {}", short(node)))?;
+                    let name = style_item::font_by_code(code)
+                        .ok_or_else(|| anyhow!("unknown style font {code}"))?
+                        .name;
                     format!("style:{name}")
                 }
                 ("2", [zero, uuid]) if atom(zero)? == "0" => {
@@ -378,19 +376,6 @@ fn font_attributes(node: &Brace, names: &NameIndex) -> Result<Vec<(&'static str,
     Ok(out)
 }
 
-/// `ControlBorderType` by the style code a border stores.
-const BORDER_STYLES: &[(&str, i64)] = &[
-    ("WithoutBorder", 0),
-    ("Single", 1),
-    ("Embossed", 2),
-    ("Indented", 3),
-    ("Underline", 4),
-    ("DoubleUnderline", 5),
-    ("Rounded", 6),
-    ("Overline", 7),
-    ("Double", 200),
-];
-
 /// `{"#",<type>,<n>,<value>[,0]}` -> the value member.
 fn typed_payload<'a>(node: &'a Brace, type_id: &str) -> Result<&'a Brace> {
     let fields = list(node)?;
@@ -423,7 +408,7 @@ fn style_item(payload: &Brace, names: &NameIndex) -> Result<Element> {
         }
         "2" => {
             let border = list(typed_payload(value, BORDER_TYPE)?)?;
-            let style = code_text(item(border, 3)?, BORDER_STYLES)?;
+            let style = code_text(item(border, 3)?, border::CONTROL_BORDER_STYLES)?;
             (
                 "Border",
                 el("Value")
