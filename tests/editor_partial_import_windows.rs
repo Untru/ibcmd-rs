@@ -50,10 +50,20 @@ struct Marker {
     fixture_platform: String,
 }
 
-// No Drop cleanup: these are retained evidence, not TempDir-owned files.
+// Drop removes the scratch root unless IBCMD_TEST_KEEP_FIXTURES=1 is set
+// (which compiler child invocations always set and assert).
 struct Case {
     root: PathBuf,
     marker: Marker,
+}
+impl Drop for Case {
+    fn drop(&mut self) {
+        if std::env::var_os("IBCMD_TEST_KEEP_FIXTURES").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
 }
 impl Case {
     fn create(test: &str) -> Self {
