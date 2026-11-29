@@ -1,5 +1,11 @@
 {
   "equal": [
-    "CovSheetValueListDetail"
+    "CovSheetAutoFontHeight",
+    "CovSheetOEMFixedFont",
+    "CovSheetPageSizeA4",
+    "CovSheetSandyBrown",
+    "CovSheetValueListDetail",
+    "CovSheetVerticalPageBreak",
+    "CovSpreadsheetFacetTemplate"
   ]
 }
