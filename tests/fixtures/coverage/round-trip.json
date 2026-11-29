@@ -2,8 +2,6 @@
   "xml-cf-xml": {
     "8.3.27.2214/combined": {
       "refused": {
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row f9e1a400-e493-5237-a4d1-4a1bb70955ac.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row d8126841-4429-5831-9536-3c74f68de40a.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
         "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
@@ -39,11 +37,6 @@
         "CovDefinedResourceTemplate": "#628 #629: InformationRegisters/CovDefinedResourceTemplate.xml differs"
       }
     },
-    "8.3.27.2214/corpus-dynamic-list-table-values": {
-      "refused": {
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row c8f2aec6-8ba2-5e66-96da-95c01a6fd755.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured"
-      }
-    },
     "8.3.27.2214/corpus-form-deep-bindings": {
       "refused": {}
     },
@@ -63,9 +56,7 @@
       }
     },
     "8.3.27.2214/corpus-form-settings": {
-      "refused": {
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row 24181860-6aef-54ac-88c7-e15ab8090824.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured"
-      }
+      "refused": {}
     },
     "8.3.27.2214/corpus-graphical-schema-image": {
       "refused": {
@@ -125,8 +116,6 @@
     },
     "8.5.1.1150/combined": {
       "refused": {
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row f9e1a400-e493-5237-a4d1-4a1bb70955ac.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row d8126841-4429-5831-9536-3c74f68de40a.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
         "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
@@ -176,11 +165,6 @@
         "CovDefinedResourceTemplate": "#628 #629: InformationRegisters/CovDefinedResourceTemplate.xml differs"
       }
     },
-    "8.5.1.1150/corpus-dynamic-list-table-values": {
-      "refused": {
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row c8f2aec6-8ba2-5e66-96da-95c01a6fd755.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured"
-      }
-    },
     "8.5.1.1150/corpus-form-compatible-scalars": {
       "gaps": {
         "CovCompatTableAllowRootChoice_true": "#594 #632: CommonForms/CovCompatTableAllowRootChoice_true/Ext/Form.xml differs",
@@ -206,9 +190,7 @@
       }
     },
     "8.5.1.1150/corpus-form-settings": {
-      "refused": {
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row 24181860-6aef-54ac-88c7-e15ab8090824.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured"
-      }
+      "refused": {}
     },
     "8.5.1.1150/corpus-graphical-schema-image": {
       "refused": {
@@ -292,8 +274,6 @@
         "Catalogs/CovOwnedScalarModernTemplate/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row f765b72b-e498-595e-9b06-b13df031d51a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovBoundChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row a4446016-0a48-5948-bb31-a65089ab9700.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row 816b2b50-fe05-53a1-9935-ccf92d00a67e.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row f9e1a400-e493-5237-a4d1-4a1bb70955ac.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row d8126841-4429-5831-9536-3c74f68de40a.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
         "CommonForms/CovExchangePlanHistory.xml": "#680: failed to compile base-free Form body CommonForms/CovExchangePlanHistory/Ext/Form.xml: no measured uuid for <ExcludedCommand>ChangeHistory</ExcludedCommand> on cfg:ExchangePlanObject",
         "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
@@ -556,8 +536,6 @@
   "xml-file-infobase-xml": {
     "8.3.27.2214/combined": {
       "refused": {
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row f9e1a400-e493-5237-a4d1-4a1bb70955ac.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row d8126841-4429-5831-9536-3c74f68de40a.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
         "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
@@ -611,8 +589,6 @@
     },
     "8.5.1.1150/combined": {
       "refused": {
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row f9e1a400-e493-5237-a4d1-4a1bb70955ac.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row d8126841-4429-5831-9536-3c74f68de40a.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
         "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
@@ -647,8 +623,6 @@
         "Catalogs/CovOwnedScalarModernTemplate/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row f765b72b-e498-595e-9b06-b13df031d51a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovBoundChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row a4446016-0a48-5948-bb31-a65089ab9700.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row 816b2b50-fe05-53a1-9935-ccf92d00a67e.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovDynamicListRowNumber.xml": "#601: base-free stage has no base Config row f9e1a400-e493-5237-a4d1-4a1bb70955ac.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
-        "CommonForms/CovDynamicTableFolders.xml": "#601: base-free stage has no base Config row d8126841-4429-5831-9536-3c74f68de40a.0: the native form writer refuses it: a dynamic list's <KeyType>RowNumber is not measured",
         "CommonForms/CovExchangePlanHistory.xml": "#680: failed to compile base-free Form body CommonForms/CovExchangePlanHistory/Ext/Form.xml: no measured uuid for <ExcludedCommand>ChangeHistory</ExcludedCommand> on cfg:ExchangePlanObject",
         "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
