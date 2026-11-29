@@ -67,6 +67,7 @@
     "CommonForms/CovTableViewStatusLocation_None",
     "CommonForms/CovTableVisible_false",
     "CommonForms/CovTableWidth_51",
+    "CommonForms/CovVerticalScrollAlways",
     "CommonTemplates/CovCompositionAreaTemplate",
     "CommonTemplates/CovCompositionCalculatedInput",
     "CommonTemplates/CovCompositionChartPoint",
