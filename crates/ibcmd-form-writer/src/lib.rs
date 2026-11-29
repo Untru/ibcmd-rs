@@ -73,7 +73,6 @@ use ibcmd_xml::{
     emit_form_attributes_empty_storage_document, parse_dcs_conditional_appearance_storage_document,
     parse_dcs_filter_storage_document, parse_dcs_order_storage_document, parse_form_dcs_children,
 };
-use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;

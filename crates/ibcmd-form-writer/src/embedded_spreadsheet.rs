@@ -285,12 +285,17 @@ pub(super) fn with_text_cells(form: &str, attribute_name: &str) -> Result<Option
     let types = [ibcmd_1c_vocab::ConstantValueType::Reference {
         reference: format!("mxl:{}", stored::DOCUMENT_TYPE),
     }];
-    let fragment = ibcmd_form_body::form_body::parse_form_spreadsheet_document_settings(
+    let fragment = match ibcmd_form_body::form_body::parse_form_spreadsheet_document_settings(
         &record,
         &types,
         &BTreeMap::new(),
-    )
-    .ok_or_else(|| anyhow!("compiled embedded spreadsheet cannot be read completely"))?;
+    ) {
+        Some(ibcmd_form_body::form_body::FormSpreadsheetDocumentSettings::Xml(xml)) => xml,
+        Some(ibcmd_form_body::form_body::FormSpreadsheetDocumentSettings::Unsupported {
+            diagnostic,
+        }) => bail!("compiled embedded spreadsheet rejected: {diagnostic:?}"),
+        None => bail!("compiled embedded spreadsheet cannot be read completely"),
+    };
     let root = stored::validation_document(&fragment);
     let decoded = XmlReader::from_slice(root.as_bytes())?;
     let decoded = Node::read(decoded.root(), &Namespaces::new())?;
