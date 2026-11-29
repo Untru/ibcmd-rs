@@ -1,5 +1,13 @@
 {
   "equal": [
-    "CovFieldCombinationHeightAllNested"
+    "CovCompatibleFormTemplate",
+    "CovFieldCombinationHeightAll",
+    "CovFieldCombinationHeightAllNested",
+    "CovFieldCombinationHeightAllTable",
+    "CovFieldCombinationHeightButtons",
+    "CovFieldCombinationHeightLocationLeft",
+    "CovFieldCombinationHeightLocationNone",
+    "CovFieldCombinationHeightWidthBounds",
+    "configuration"
   ]
 }

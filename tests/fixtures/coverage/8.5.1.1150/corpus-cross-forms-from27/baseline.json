@@ -1,11 +1,19 @@
 {
   "equal": [
     "CovBoundTableExcludesSelectAll",
+    "CovCommandPictureAccountingRegister",
+    "CovCommandPictureAppearanceStarHalfFilled",
+    "CovCommandPictureFormattedString",
+    "CovCommandPictureGotoURL",
+    "CovCommandPictureNewConversation",
+    "CovCommandPictureQueryWizardTempTableDescription",
+    "CovCommandPictureToday",
     "CovPictureTitleFontEnterOnInput",
     "CovPictureTitleFontStyleItem",
     "CovRootCollapseImportance",
     "CovRootEventChoiceProcessing",
     "CovSettingsFormTemplate",
+    "CovTablePictureTitleFont",
     "CovVerticalScrollAlways",
     "configuration"
   ]

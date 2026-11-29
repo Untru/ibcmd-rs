@@ -1,6 +1,8 @@
 {
   "equal": [
     "CovCollapsedPictureUsualGroup",
-    "CovPictureUsualGroup"
+    "CovGroupBehaviorCombinationTemplate",
+    "CovPictureUsualGroup",
+    "configuration"
   ]
 }

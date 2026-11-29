@@ -13,6 +13,7 @@
     "CovStructuredTableColumnGroupAppearance",
     "CovStructuredTableColumnGroupOutput",
     "CovStructuredTableRowGroupAppearance",
-    "CovStructuredTableRowGroupOutput"
+    "CovStructuredTableRowGroupOutput",
+    "configuration"
   ]
 }

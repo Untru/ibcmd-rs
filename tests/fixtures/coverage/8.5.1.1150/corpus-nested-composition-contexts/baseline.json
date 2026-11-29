@@ -15,6 +15,7 @@
     "CovCompositionTableColumnOutput",
     "CovCompositionTableRowAppearance",
     "CovCompositionTableRowOutput",
-    "CovNestedCompositionTemplate"
+    "CovNestedCompositionTemplate",
+    "configuration"
   ]
 }

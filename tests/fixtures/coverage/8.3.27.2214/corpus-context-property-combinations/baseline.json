@@ -1,6 +1,10 @@
 {
   "equal": [
+    "CovContextFormTemplate",
+    "CovContextHTMLBound",
     "CovContextHorizontalGroup",
-    "CovContextTableReadOnlyColumns"
+    "CovContextTableReadOnly",
+    "CovContextTableReadOnlyColumns",
+    "configuration"
   ]
 }

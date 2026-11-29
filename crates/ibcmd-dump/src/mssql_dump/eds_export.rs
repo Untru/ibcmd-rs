@@ -18,6 +18,7 @@ use super::{ExtractedMetadataSourceXml, MetadataTextRow};
 
 pub(crate) struct EdsExport {
     names: NameIndex,
+    eds_names: NameIndex,
     kinds: HashMap<String, &'static str>,
     version: String,
 }
@@ -80,6 +81,7 @@ pub(crate) fn build(rows: &[MetadataTextRow], version: &str) -> Option<EdsExport
             }
         }
     }
+    let eds_names = names.clone();
     // A reference from an EDS descriptor can name any configuration object
     // (a common form, a document in `BasedOn`). Those names are spelled
     // `Kind.Name`, and the EDS entries above keep their owner-qualified form
@@ -92,6 +94,7 @@ pub(crate) fn build(rows: &[MetadataTextRow], version: &str) -> Option<EdsExport
     }
     Some(EdsExport {
         names,
+        eds_names,
         kinds,
         version: version.to_string(),
     })
@@ -115,7 +118,7 @@ fn add_child(
 
 impl EdsExport {
     pub(super) fn reference_name(&self, uuid: &str) -> Option<&str> {
-        self.names.name(uuid)
+        self.eds_names.name(uuid)
     }
 
     pub(crate) fn export_row(

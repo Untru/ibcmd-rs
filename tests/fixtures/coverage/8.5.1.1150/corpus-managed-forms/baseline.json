@@ -13,9 +13,16 @@
     "CovFormEventOnOpen",
     "CovGraphicalSchemaFieldBorderColorMediumGreen",
     "CovGraphicalSchemaFieldBorderColorTomato",
+    "CovLabelDecorationTextColorMediumGreen",
+    "CovLabelDecorationTextColorTomato",
+    "CovLabelFieldTextColorMediumGreen",
+    "CovLabelFieldTextColorTomato",
     "CovManagedFormTemplate",
     "CovPeriodField",
     "CovPlannerField",
+    "CovUsualGroupBackColorMediumGreen",
+    "CovUsualGroupBackColorTomato",
+    "CovValueTableChildDataPath",
     "configuration"
   ]
 }

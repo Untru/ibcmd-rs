@@ -5,7 +5,16 @@
     "CovFormattedNestedReadOnlyTrue",
     "CovFormattedNestedStyleFont",
     "CovFormattedNestedUserVisibleFalse",
+    "CovFormattedNestedUserVisibleTrue",
     "CovFormattedNestedVisibleFalse",
-    "CovFormattedRootUserVisibleTrue"
+    "CovFormattedRootDefault",
+    "CovFormattedRootEnabledFalse",
+    "CovFormattedRootReadOnlyTrue",
+    "CovFormattedRootStyleFont",
+    "CovFormattedRootUserVisibleFalse",
+    "CovFormattedRootUserVisibleTrue",
+    "CovFormattedRootVisibleFalse",
+    "CovManagedFormTemplate",
+    "configuration"
   ]
 }

@@ -4,6 +4,9 @@
     "CovNavigationAccountingRegister",
     "CovNavigationChartOfAccounts",
     "CovNavigationTemplate",
+    "CovPlannerBackCommand",
+    "CovReportExcludePreview",
+    "CovTableOnlyDeselectAll",
     "CovTableOnlySelectAll"
   ]
 }

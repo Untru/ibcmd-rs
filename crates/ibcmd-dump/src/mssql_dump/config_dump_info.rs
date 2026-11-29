@@ -80,8 +80,16 @@ const CONFIGURATION_COMMAND_INTERFACE_UUID: &str = "00000000-0000-0000-0000-0000
 /// `scratchpad/evidence-batch/session12`): each has `root`/`version`/`versions`
 /// as their own top-level storage records (verified via `cf inspect`), but the
 /// `versions` element's own parsed pairs are exclusively per-object uuid keys,
-/// never those three names -- and states its count exactly, which a CF
-/// reader still checks.
+/// never those three names. Like `Config.versions`, native CF archives produced
+/// by both 8.3.27.2214 and 8.5.1.1529 can also carry an uncounted tail whose
+/// declared pair count lags behind the actual pair count (measured on 5 of 227
+/// native coverage archives: `48` for `49` in `8.3.27.2214/corpus-managed-forms`,
+/// `828` for `829` in `8.3.27.2214/corpus-owned-observed-scalars`, `4228` for
+/// `4230` in `8.5.1.1529/combined`, `449` for `450` in
+/// `8.5.1.1529/corpus-form-observed-scalars`, and `896` for `897` in
+/// `8.5.1.1529/corpus-owned-observed-scalars`). Both origins therefore keep all
+/// pairs, mark the first `count` as [`ConfigVersionEntry::counted`], and still
+/// reject odd field counts or a declared count exceeding the stored pairs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum VersionsBlobOrigin {
     MssqlConfigTable,
@@ -93,11 +101,6 @@ pub(super) enum VersionsBlobOrigin {
 }
 
 impl VersionsBlobOrigin {
-    /// Whether the declared pair count is part of what the source guarantees.
-    const fn states_its_count(self) -> bool {
-        matches!(self, Self::CfStorageImage)
-    }
-
     /// The service entries the storage keeps beside the versioned ones.
     const fn service_names(self) -> &'static [&'static str] {
         match self {
@@ -516,21 +519,7 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
         .get(1)
         .and_then(|field| field.trim().parse::<usize>().ok())
         .ok_or_else(|| anyhow!("Config versions row has no valid pair count"))?;
-    if origin.states_its_count() {
-        let expected_fields = 2usize
-            .checked_add(
-                count
-                    .checked_mul(2)
-                    .ok_or_else(|| anyhow!("Config versions pair count overflows"))?,
-            )
-            .ok_or_else(|| anyhow!("Config versions field count overflows"))?;
-        if fields.len() != expected_fields {
-            bail!(
-                "Config versions row declares {count} pairs but contains {} fields",
-                fields.len()
-            );
-        }
-    } else if fields.len() % 2 != 0 {
+    if fields.len() % 2 != 0 {
         bail!(
             "Config versions row has {} fields, not two header fields and name/version pairs",
             fields.len()
@@ -1427,8 +1416,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["kept"]
         );
-        // A CF archive states its count exactly and is still held to it.
-        assert!(parse_versions_blob(&row, VersionsBlobOrigin::CfStorageImage).is_err());
+        // Native CF archives exported by 8.3.27.2214 and 8.5.1.1529 can carry
+        // the same uncounted tail (e.g. 48 for 49 in corpus-managed-forms and
+        // 4228 for 4230 in 8.5.1.1529/combined).
+        let cf_entries = parse_versions_blob(&row, VersionsBlobOrigin::CfStorageImage).unwrap();
+        assert_eq!(
+            cf_entries
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.counted))
+                .collect::<Vec<_>>(),
+            [("kept", true), ("kept.0", false), ("other", false)]
+        );
         assert_eq!(
             unlisted_entries(&row, ["kept", "removed", "root", "versions"]).unwrap(),
             BTreeSet::from(["removed".to_owned()])
@@ -1455,6 +1453,7 @@ mod tests {
             .unwrap();
         let row = encoder.finish().unwrap();
         assert!(parse_versions_blob(&row, VersionsBlobOrigin::MssqlConfigTable).is_err());
+        assert!(parse_versions_blob(&row, VersionsBlobOrigin::CfStorageImage).is_err());
     }
 
     #[test]
