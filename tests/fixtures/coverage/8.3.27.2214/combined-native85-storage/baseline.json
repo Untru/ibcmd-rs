@@ -4,6 +4,7 @@
     "CommonForms/CovFacetCommandSpace",
     "CommonForms/CovFacetTableExcludesSelectAll",
     "CommonForms/CovFormCommandSpace",
+    "CommonForms/CovFormattedRootUserVisibleTrue",
     "CommonForms/CovTableAllowRootChoice_true",
     "CommonForms/CovTableAutoAddIncomplete_false",
     "CommonForms/CovTableAutoInsertNewRow_true",
