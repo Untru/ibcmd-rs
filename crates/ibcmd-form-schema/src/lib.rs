@@ -26,6 +26,10 @@ pub use root_v85_trailer::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
 mod table_hierarchy;
 pub use table_hierarchy::FormTableHierarchyPanelLocationSchema;
 
+/// Selection's boolean Use member in a settings-composer binding. Both
+/// public deep-binding native records store this member after Settings/Selection.
+pub const FORM_SETTINGS_SELECTION_USE_MEMBER: (&str, &str) = ("Use", "10000");
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormChildItemKind {
     UsualGroup,

@@ -15,6 +15,7 @@
     "CommonForms/CovBoundPageVerticalStretch_true",
     "CommonForms/CovContextHorizontalGroup",
     "CommonForms/CovContextTableReadOnly",
+    "CommonForms/CovDeepComposerBinding",
     "CommonForms/CovFacetCommandSpace",
     "CommonForms/CovFacetTableExcludesSelectAll",
     "CommonForms/CovFieldCombinationHeightAllNested",

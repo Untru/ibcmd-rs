@@ -219,6 +219,7 @@
     "CommonForms/CovContextHorizontalGroup",
     "CommonForms/CovContextTableReadOnly",
     "CommonForms/CovDeepBindingTemplate",
+    "CommonForms/CovDeepComposerBinding",
     "CommonForms/CovDeepProductBinding",
     "CommonForms/CovEmbeddedSpreadsheetCells",
     "CommonForms/CovExchangePlanHistory",
