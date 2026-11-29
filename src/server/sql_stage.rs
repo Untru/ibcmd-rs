@@ -4,9 +4,10 @@ use super::{ImportParams, Session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[derive(Deserialize, Serialize)]
 struct Request {
@@ -53,18 +54,52 @@ pub(super) fn stage(
         .spawn()
         .context("start SQL import worker")?;
     let sent = child.stdin.take().expect("piped stdin").write_all(&bytes);
-    // Reap the worker even if the pipe closed early. Losing a reply must
-    // never cause a retry or turn a possible commit into a cancellation.
-    let output = child
-        .wait_with_output()
-        .context("SQL import outcome unknown; inspect ConfigSave")?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    // Poll child status while checking cooperative cancellation. Terminating the
+    // child before publication prevents a late commit to ConfigSave; if the
+    // worker already exited with a committed reply, never report it cancelled.
+    let mut cancelled = false;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("SQL import outcome unknown; inspect ConfigSave")?
+        {
+            break status;
+        }
+        if crate::cancel::is_cancelled() {
+            cancelled = true;
+            let _ = child.kill();
+            break child
+                .wait()
+                .context("SQL import outcome unknown; inspect ConfigSave")?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout_bytes = stdout_reader
+        .join()
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or_default();
+    if status.success()
+        && sent.is_ok()
+        && let Ok(Ok(value)) = serde_json::from_slice::<Result<Value, String>>(&stdout_bytes)
+    {
+        return Ok(value);
+    }
+    if cancelled {
+        return Err(crate::cancel::Cancelled.into());
+    }
     sent.context("could not send import request; inspect ConfigSave")?;
     ensure!(
-        output.status.success(),
+        status.success(),
         "SQL import worker exited {}; inspect ConfigSave before retrying",
-        output.status
+        status
     );
-    let reply: Result<Value, String> = serde_json::from_slice(&output.stdout)
+    let reply: Result<Value, String> = serde_json::from_slice(&stdout_bytes)
         .context("SQL import outcome unknown; inspect ConfigSave")?;
     reply.map_err(anyhow::Error::msg)
 }

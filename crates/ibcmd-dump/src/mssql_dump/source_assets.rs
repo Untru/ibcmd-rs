@@ -2737,6 +2737,26 @@ fn write_source_asset_inner(
                     asset.primary_path.display()
                 )
             })?;
+            let mut seen_pages = BTreeSet::new();
+            for page in &help.pages {
+                if !seen_pages.insert(page.file_name.to_lowercase()) {
+                    bail!(
+                        "duplicate help page output name {} in {}",
+                        page.file_name,
+                        asset.primary_path.display()
+                    );
+                }
+            }
+            let mut seen_files = BTreeSet::new();
+            for file in &help.files {
+                if !seen_files.insert(file.file_name.to_lowercase()) {
+                    bail!(
+                        "duplicate help attachment output name {} in {}",
+                        file.file_name,
+                        asset.primary_path.display()
+                    );
+                }
+            }
             let xml_path = output_dir.join(&asset.primary_path);
             if let Some(parent) = xml_path.parent() {
                 context
