@@ -27,8 +27,7 @@
         "CommonTemplates/CovSheetValueListDetail.xml": "#614: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetValueListDetail/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a value of type v8:ValueListType has no writer",
         "CommonTemplates/CovSheetVerticalPageBreak.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetVerticalPageBreak/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <verticalPageBreak> of a SpreadsheetDocument has no writer",
         "CommonTemplates/CovSpreadsheetStandardPicture.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSpreadsheetStandardPicture/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/ShowData.xml",
-        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")",
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
+        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")"
       }
     },
     "8.3.27.2214/corpus-business-process-flowchart": {
@@ -137,11 +136,6 @@
         "CommonTemplates/CovSpreadsheetStandardPicture.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSpreadsheetStandardPicture/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/ShowData.xml"
       }
     },
-    "8.3.27.2214/corpus-task-form-events": {
-      "refused": {
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
-      }
-    },
     "8.3.27.2342/combined": {
       "gaps": {
         "StyleItems/CovType_Font": "#550: StyleItems/CovType_Font.xml differs"
@@ -193,8 +187,7 @@
         "CommonTemplates/CovSheetValueListDetail.xml": "#614: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetValueListDetail/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a value of type v8:ValueListType has no writer",
         "CommonTemplates/CovSheetVerticalPageBreak.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetVerticalPageBreak/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <verticalPageBreak> of a SpreadsheetDocument has no writer",
         "CommonTemplates/CovSpreadsheetStandardPicture.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSpreadsheetStandardPicture/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/ShowData.xml",
-        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")",
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
+        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")"
       }
     },
     "8.5.1.1150/commonattributes": {
@@ -330,11 +323,6 @@
     "8.5.1.1150/corpus-spreadsheet-standard-picture": {
       "refused": {
         "CommonTemplates/CovSpreadsheetStandardPicture.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSpreadsheetStandardPicture/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/ShowData.xml"
-      }
-    },
-    "8.5.1.1150/corpus-task-form-events": {
-      "refused": {
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
       }
     },
     "8.5.1.1150/exchangeplans": {
@@ -488,8 +476,7 @@
         "DataProcessors/CovModernOwnedProcessor/Forms/TableSelection.xml": "#622: base-free stage has no base Config row f3219db8-eb25-5d7c-a93a-286ef76838d5.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
         "Enums/CovPaletteEnum.xml": "#599: unsupported enum value colour pal:Violet",
         "StyleItems/CovPaletteViolet.xml": "#599: unsupported colour \"pal:Violet\"",
-        "Subsystems/CovCommandSubsystem.xml": "#678: base-free stage has no base Config row 426cc91d-49de-5d00-b0a4-dd457b62c8db.1: the base-free command interface writer refuses it: the exporter names no `ExchangePlan` standard command `Create`",
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
+        "Subsystems/CovCommandSubsystem.xml": "#678: base-free stage has no base Config row 426cc91d-49de-5d00-b0a4-dd457b62c8db.1: the base-free command interface writer refuses it: the exporter names no `ExchangePlan` standard command `Create`"
       }
     },
     "8.5.1.1529/corpus-form-bound-scalars": {
@@ -660,8 +647,7 @@
         "CommonTemplates/CovSheetValueListDetail.xml": "#614: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetValueListDetail/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a value of type v8:ValueListType has no writer",
         "CommonTemplates/CovSheetVerticalPageBreak.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetVerticalPageBreak/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <verticalPageBreak> of a SpreadsheetDocument has no writer",
         "CommonTemplates/CovSpreadsheetStandardPicture.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSpreadsheetStandardPicture/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/ShowData.xml",
-        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")",
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
+        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")"
       }
     },
     "8.3.27.2342/combined": {
@@ -731,8 +717,7 @@
         "CommonTemplates/CovSheetValueListDetail.xml": "#614: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetValueListDetail/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a value of type v8:ValueListType has no writer",
         "CommonTemplates/CovSheetVerticalPageBreak.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetVerticalPageBreak/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <verticalPageBreak> of a SpreadsheetDocument has no writer",
         "CommonTemplates/CovSpreadsheetStandardPicture.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSpreadsheetStandardPicture/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/ShowData.xml",
-        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")",
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
+        "Configuration.xml": "#621: InvalidEnvelope(\"mobile functionality block is not the complete dialect roster\")"
       }
     },
     "8.5.1.1529/combined": {
@@ -867,8 +852,7 @@
         "DataProcessors/CovModernOwnedProcessor/Forms/TableSelection.xml": "#622: base-free stage has no base Config row f3219db8-eb25-5d7c-a93a-286ef76838d5.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
         "Enums/CovPaletteEnum.xml": "#599: unsupported enum value colour pal:Violet",
         "StyleItems/CovPaletteViolet.xml": "#599: unsupported colour \"pal:Violet\"",
-        "Subsystems/CovCommandSubsystem.xml": "#678: base-free stage has no base Config row 426cc91d-49de-5d00-b0a4-dd457b62c8db.1: the base-free command interface writer refuses it: the exporter names no `ExchangePlan` standard command `Create`",
-        "Tasks/CovEventTask/Forms/EventsForm.xml": "#623: base-free stage has no base Config row 9aa168e4-e1b6-5ebb-8b72-5b9f51ebff4e.0: the native form writer refuses it: the form names an event the writer cannot place"
+        "Subsystems/CovCommandSubsystem.xml": "#678: base-free stage has no base Config row 426cc91d-49de-5d00-b0a4-dd457b62c8db.1: the base-free command interface writer refuses it: the exporter names no `ExchangePlan` standard command `Create`"
       }
     }
   }
