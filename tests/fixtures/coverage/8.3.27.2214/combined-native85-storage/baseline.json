@@ -1,7 +1,9 @@
 {
   "equal": [
     "CommonForms/CovContextTableReadOnly",
+    "CommonForms/CovFacetCommandSpace",
     "CommonForms/CovFacetTableExcludesSelectAll",
+    "CommonForms/CovFormCommandSpace",
     "CommonForms/CovTableAllowRootChoice_true",
     "CommonForms/CovTableAutoAddIncomplete_false",
     "CommonForms/CovTableAutoInsertNewRow_true",

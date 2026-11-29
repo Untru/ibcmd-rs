@@ -157,6 +157,7 @@
     "CommonForms/CovEmbeddedSpreadsheetCells",
     "CommonForms/CovExplanation_Cov",
     "CommonForms/CovFacetCollapseItemsByImportanceVariant",
+    "CommonForms/CovFacetCommandSpace",
     "CommonForms/CovFacetConversationsRepresentation",
     "CommonForms/CovFacetPlannerBeforeCreate",
     "CommonForms/CovFacetPlannerBeforeStartQuickEdit",
@@ -167,6 +168,7 @@
     "CommonForms/CovFacetRootURLProcessing",
     "CommonForms/CovFacetTableExcludesSelectAll",
     "CommonForms/CovFacetTemplate",
+    "CommonForms/CovFormCommandSpace",
     "CommonForms/CovFormEventOnOpen",
     "CommonForms/CovFormType_Managed",
     "CommonForms/CovIncludeHelpInContents_true",
@@ -200,6 +202,10 @@
     "CommonTemplates/CovGraphicalSchemaImage",
     "CommonTemplates/CovGraphicalSchemaPng",
     "CommonTemplates/CovObservedSheetGroupColours",
+    "CommonTemplates/CovSheetAutoFontHeight",
+    "CommonTemplates/CovSheetOEMFixedFont",
+    "CommonTemplates/CovSheetSandyBrown",
+    "CommonTemplates/CovSheetValueListDetail",
     "CommonTemplates/CovSheetVerticalPageBreak",
     "CommonTemplates/CovSpreadsheetFacetTemplate",
     "CommonTemplates/CovSpreadsheetMergedCells",
@@ -378,10 +384,6 @@
     "WebSocketClients/CovTemplate",
     "WebSocketClients/CovUseOSAuthentication_true",
     "WebSocketClients/CovUseOSProxy_true",
-    "XDTOPackages/CovTemplate",
-    "CommonTemplates/CovSheetValueListDetail",
-    "CommonTemplates/CovSheetAutoFontHeight",
-    "CommonTemplates/CovSheetOEMFixedFont",
-    "CommonTemplates/CovSheetSandyBrown"
+    "XDTOPackages/CovTemplate"
   ]
 }
