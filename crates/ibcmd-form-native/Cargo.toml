@@ -9,6 +9,8 @@ description = "Writer for the managed-form item records a native 8.3.27 form bod
 [dependencies]
 # The base64 and 1C string writers, shared with the root.
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
+# The platform's web/Windows colours, style items and 8.5 palette.
+ibcmd-1c-vocab = { path = "../ibcmd-1c-vocab" }
 
 [lints.rust]
 unsafe_code = "forbid"

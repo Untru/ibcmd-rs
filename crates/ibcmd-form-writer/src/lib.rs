@@ -1011,7 +1011,7 @@ pub fn format_style_body_color_value(
         return Ok(format!("{{4,0,{{{packed}}},0}}"));
     }
     if let Some(name) = value.strip_prefix("web:") {
-        let code = style_body_web_color_code(name)
+        let code = ibcmd_1c_vocab::web_color::by_name(name)
             .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
         return Ok(format!("{{4,2,{{{code}}},2}}"));
     }
@@ -1071,44 +1071,7 @@ fn bool_code(value: bool) -> u8 {
 
 #[doc(hidden)]
 pub fn style_body_standard_code_for_name(name: &str) -> Option<i32> {
-    ibcmd_1c_vocab::standard_style_item_code_for_name(name)
-}
-
-fn style_body_web_color_code(name: &str) -> Option<i32> {
-    match name {
-        "Black" => Some(8),
-        "Blue" => Some(10),
-        "Cream" => Some(20),
-        "DarkBlue" => Some(23),
-        "DarkRed" => Some(33),
-        "DarkSlateGray" => Some(37),
-        "FireBrick" => Some(44),
-        "FloralWhite" => Some(45),
-        "ForestGreen" => Some(46),
-        "Gainsboro" => Some(48),
-        "Gray" => Some(52),
-        "Green" => Some(53),
-        "HoneyDew" => Some(55),
-        "LightCyan" => Some(67),
-        "LightGoldenRod" => Some(68),
-        "LightGoldenRodYellow" => Some(69),
-        "LightGray" => Some(71),
-        "LightPink" => Some(72),
-        "LightYellow" => Some(79),
-        "Maroon" => Some(84),
-        "MintCream" => Some(97),
-        "MistyRose" => Some(98),
-        "Red" => Some(119),
-        "RosyBrown" => Some(120),
-        "Silver" => Some(128),
-        "SlateBlue" => Some(130),
-        "SteelBlue" => Some(134),
-        "Violet" => Some(140),
-        "VioletRed" => Some(141),
-        "WhiteSmoke" => Some(144),
-        "Yellow" => Some(145),
-        _ => None,
-    }
+    ibcmd_1c_vocab::style_item::by_name(name).map(|item| item.code)
 }
 
 fn xml_attribute_value(event: &BytesStart<'_>, local_name: &str) -> Result<Option<String>> {

@@ -65,15 +65,8 @@ const TIME_UNITS: &[(&str, &str)] = &[
 ];
 /// The `BWAValue` header switches: a boolean with an `auto` state of its own.
 const BWA_VALUES: &[(&str, &str)] = &[("false", "0"), ("true", "1"), ("auto", "2")];
-const BORDER_STYLES: &[(&str, &str)] =
-    &[("WithoutBorder", "0"), ("Single", "1"), ("Double", "200")];
-const LINE_STYLES: &[(&str, &str)] = &[
-    ("None", "0"),
-    ("Solid", "1"),
-    ("Dotted", "2"),
-    ("Dashed", "3"),
-    ("DashDotted", "4"),
-];
+// The border and line spellings are the platform's tables
+// (`ibcmd_1c_vocab::border`), not this writer's own subset.
 
 /// `<Settings xsi:type="pl:Planner">`, the whole element as Form.xml spells
 /// it, to the member-14 value `{0,1,"Planner",{…}}`.
@@ -327,15 +320,12 @@ fn scale_line(node: &XmlNode) -> Result<String> {
         ),
     };
     let spelled = style_of(node, "v8ui:ChartLineType")?;
-    let style = LINE_STYLES
-        .iter()
-        .find_map(|(name, style)| (*name == spelled).then_some(*style))
-        .ok_or_else(|| {
-            anyhow!(
-                "<{}> names the line style {spelled}, which the planner writer has not measured",
-                node.name
-            )
-        })?;
+    let style = ibcmd_1c_vocab::border::chart_line_type_code(spelled).ok_or_else(|| {
+        anyhow!(
+            "<{}> names the line style {spelled}, which the planner writer has not measured",
+            node.name
+        )
+    })?;
     Ok(format!("{{4,0,{{0}},{style},{width},0,{LINE_UUID},{gap}}}"))
 }
 
@@ -349,15 +339,12 @@ fn planner_border(node: &XmlNode) -> Result<String> {
     );
     let width = width_of(node)?;
     let spelled = style_of(node, "v8ui:ControlBorderType")?;
-    let style = BORDER_STYLES
-        .iter()
-        .find_map(|(name, style)| (*name == spelled).then_some(*style))
-        .ok_or_else(|| {
-            anyhow!(
-                "<{}> names the border style {spelled}, which the planner writer has not measured",
-                node.name
-            )
-        })?;
+    let style = ibcmd_1c_vocab::border::control_border_code(spelled).ok_or_else(|| {
+        anyhow!(
+            "<{}> names the border style {spelled}, which the planner writer has not measured",
+            node.name
+        )
+    })?;
     Ok(format!("{{3,0,{{0}},{style},{width},0,{BORDER_UUID}}}"))
 }
 

@@ -339,9 +339,64 @@ pub fn standard_picture_uuid(reference: &str) -> Option<&'static str> {
         .find_map(|(uuid, name)| (*name == reference).then_some(*uuid))
 }
 
+/// The small negative codes a command record stores for the platform's own
+/// command icons. A command stores the same picture twice: once by name (the
+/// identifier table above) and once by code, so the two spaces sit together.
+pub const COMMAND_PICTURE_CODES: &[(&str, i32)] = &[
+    ("StdPicture.CheckAll", -10),
+    ("StdPicture.InputFieldClear", -2),
+    ("StdPicture.InputFieldOpen", -7),
+    ("StdPicture.MoveDown", -4),
+    ("StdPicture.MoveRight", -9),
+    ("StdPicture.MoveUp", -3),
+    ("StdPicture.UncheckAll", -11),
+];
+
+/// The code a command group stores for its own icon.
+pub const COMMAND_GROUP_PICTURE_CODES: &[(&str, i32)] = &[("StdPicture.Print", -13)];
+
+/// The code a command record stores for a platform command icon.
+pub fn command_code(name: &str) -> Option<i32> {
+    COMMAND_PICTURE_CODES
+        .iter()
+        .find_map(|(candidate, code)| (candidate == &name).then_some(*code))
+}
+
+/// The code a command group stores for its own icon.
+pub fn command_group_code(name: &str) -> Option<i32> {
+    COMMAND_GROUP_PICTURE_CODES
+        .iter()
+        .find_map(|(candidate, code)| (candidate == &name).then_some(*code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command stores its platform icon as a small negative code, and that
+    /// code is not a standard-picture identity: none of the command icons the
+    /// codes name has a row in the uuid table (only the command *group* icon,
+    /// `InformationRegister`, appears in both). The two spaces are kept apart
+    /// so one cannot be read as the other.
+    #[test]
+    fn command_picture_codes_are_a_separate_space() {
+        for (name, _) in COMMAND_PICTURE_CODES {
+            assert!(
+                standard_picture_uuid(name).is_none(),
+                "{name} unexpectedly has a uuid"
+            );
+        }
+        for (name, _) in COMMAND_GROUP_PICTURE_CODES {
+            assert!(
+                standard_picture_uuid(name).is_none(),
+                "{name} unexpectedly has a uuid"
+            );
+        }
+        assert!(standard_picture_uuid("StdPicture.InformationRegister").is_some());
+        assert_eq!(command_code("StdPicture.CheckAll"), Some(-10));
+        assert_eq!(command_group_code("StdPicture.Print"), Some(-13));
+        assert_eq!(command_code("StdPicture.Print"), None);
+    }
 
     /// The twelve identities the form exporter named and the copy under
     /// `metadata_model` did not: the six ИТК query-wizard pictures the issue
