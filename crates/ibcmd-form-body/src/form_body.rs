@@ -13380,6 +13380,7 @@ fn parse_form_child_item_with_metadata_owners(
             | "TextDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
+            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
             | "ProgressBarField"
@@ -24619,6 +24620,7 @@ pub(super) fn parse_form_child_item_data_path(
             | "FormattedDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
+            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
             | "ProgressBarField"
@@ -24762,6 +24764,7 @@ pub(super) fn parse_form_child_item_data_path(
         }),
         "CalendarField"
         | "GraphicalSchemaField"
+        | "GeographicalSchemaField"
         | "SpreadSheetDocumentField"
         | "HTMLDocumentField"
         // The PDF viewer field spells its binding in the same slot 11 the
@@ -28982,6 +28985,7 @@ pub(super) fn form_child_item_binding_fields<'a>(tag: &str, fields: &'a [&'a str
             | "TextDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
+            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
     )
@@ -33590,6 +33594,7 @@ pub(super) fn format_form_child_item_xml(
             | "TextDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
+            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
             | "ProgressBarField"
