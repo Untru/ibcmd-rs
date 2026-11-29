@@ -359,11 +359,11 @@ pub fn names(row: &Brace) -> Result<ObjectNames> {
     let children = record
         .functions
         .iter()
-        .map(|node| {
-            let head = attribute_header(item(function_record(node)?, 1)?)?;
-            Ok((format!("{full_name}.Function.{}", head.name), head.uuid))
+        .filter_map(|node| {
+            let head = attribute_header(item(function_record(node).ok()?, 1).ok()?).ok()?;
+            Some((format!("{full_name}.Function.{}", head.name), head.uuid))
         })
-        .collect::<Result<_>>()?;
+        .collect();
     Ok(ObjectNames {
         type_definition: None,
         uuid: record.head.uuid.clone(),

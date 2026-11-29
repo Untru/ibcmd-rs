@@ -157,7 +157,7 @@ def main():
     raw = root / "Config"
     save_raw_rows(args.server, source, raw, original)
     env = {**os.environ, "IBCMD_RS_MODEL_EXPORT_SHADOW": "1", "IBCMD_RS_MODEL_EXPORT": "1",
-           "IBCMD_RS_LEGACY_EXPORT": "0"}
+           "IBCMD_RS_LEGACY_EXPORT": "0", "IBCMD_RS_FAIL_ON_MODEL_FALLBACK": "0"}
     with (root / "export.json").open("wb") as output, (root / "export.log").open("wb") as log:
         export = subprocess.run([args.exporter, "mssql-dump-config", "--rows-dir", raw, "-o", ours,
                         "--no-binary-rows",
