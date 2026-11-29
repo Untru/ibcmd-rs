@@ -22,11 +22,8 @@
         "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonForms/CovPictureTitleFontEnterOnInput.xml": "#624: base-free stage has no base Config row c0bcaa93-9b69-59a5-ac03-cadf67ad00a1.0: the native form writer refuses it: Form Attribute type is not supported yet: xs:base64Binary",
         "CommonForms/CovVerticalScrollAlways.xml": "#604: unsupported Form VerticalScroll: use",
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
@@ -110,8 +107,8 @@
       }
     },
     "8.3.27.2214/corpus-observed-spreadsheet-combinations": {
-      "refused": {
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style"
+      "gaps": {
+        "CovObservedSheetGroupColours": "#611: CommonTemplates/CovObservedSheetGroupColours/Ext/Template.xml differs"
       }
     },
     "8.3.27.2214/corpus-orphan-characteristics": {
@@ -135,8 +132,6 @@
       "refused": {
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
@@ -170,12 +165,10 @@
       }
     },
     "8.5.1.1150/calculationregisters": {
-      "gaps": {
-      }
+      "gaps": {}
     },
     "8.5.1.1150/chartsofcalculationtypes": {
-      "gaps": {
-      }
+      "gaps": {}
     },
     "8.5.1.1150/combined": {
       "refused": {
@@ -207,11 +200,8 @@
         "CommonForms/CovVisualLabelDecorationFont_806a28ec2195.xml": "#599: base-free stage has no base Config row 6a0eb8ad-5300-5a70-8934-52e920df606a.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
         "CommonForms/CovVisualLabelDecorationFont_c7cb4e395323.xml": "#599: base-free stage has no base Config row e31247ab-49a9-5620-9ecd-034db9787a73.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
         "CommonForms/CovVisualLabelFieldFont_5747a0aa7553.xml": "#599: base-free stage has no base Config row 459b727a-192b-5cde-ba7a-a8d62fa7ea6a.0: the native form writer refuses it: <LabelField> names a font the writer cannot place",
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
@@ -224,12 +214,10 @@
       }
     },
     "8.5.1.1150/commonattributes": {
-      "gaps": {
-      }
+      "gaps": {}
     },
     "8.5.1.1150/constants": {
-      "gaps": {
-      }
+      "gaps": {}
     },
     "8.5.1.1150/corpus-business-process-flowchart": {
       "refused": {
@@ -322,8 +310,8 @@
       }
     },
     "8.5.1.1150/corpus-observed-spreadsheet-combinations": {
-      "refused": {
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style"
+      "gaps": {
+        "CovObservedSheetGroupColours": "#611: CommonTemplates/CovObservedSheetGroupColours/Ext/Template.xml differs"
       }
     },
     "8.5.1.1150/corpus-observed-visual-properties": {
@@ -364,8 +352,6 @@
       "refused": {
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
@@ -389,8 +375,7 @@
       }
     },
     "8.5.1.1150/exchangeplans": {
-      "gaps": {
-      }
+      "gaps": {}
     },
     "8.5.1.1150/external/combined-epf": {
       "gaps": {
@@ -408,12 +393,10 @@
       }
     },
     "8.5.1.1150/tasks": {
-      "gaps": {
-      }
+      "gaps": {}
     },
     "8.5.1.1150/wsreferences": {
-      "gaps": {
-      }
+      "gaps": {}
     },
     "8.5.1.1529/combined": {
       "refused": {
@@ -546,11 +529,8 @@
         "CommonTemplates/CovModernSheetDashed.xml": "#679: failed to pack SpreadsheetDocument Template body CommonTemplates/CovModernSheetDashed/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style Dashed has no stored code",
         "CommonTemplates/CovModernSheetPalette.xml": "#679: failed to pack SpreadsheetDocument Template body CommonTemplates/CovModernSheetPalette/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: colour pal:Gray names an unknown namespace",
         "CommonTemplates/CovModernSheetSkyBlue.xml": "#679: failed to pack SpreadsheetDocument Template body CommonTemplates/CovModernSheetSkyBlue/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SkyBlue has no stored code",
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
@@ -749,11 +729,8 @@
         "CommonForms/CovPeriodField.xml": "#617: base-free stage has no base Config row 42b50447-0ada-5ca5-ae1e-54f2fdbc14a4.0: the native form writer refuses it: <PeriodField> has no writer yet",
         "CommonForms/CovPictureTitleFontEnterOnInput.xml": "#624: base-free stage has no base Config row c0bcaa93-9b69-59a5-ac03-cadf67ad00a1.0: the native form writer refuses it: Form Attribute type is not supported yet: xs:base64Binary",
         "CommonForms/CovVerticalScrollAlways.xml": "#604: unsupported Form VerticalScroll: use",
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
@@ -827,11 +804,8 @@
         "CommonForms/CovVisualLabelDecorationFont_806a28ec2195.xml": "#599: base-free stage has no base Config row 6a0eb8ad-5300-5a70-8934-52e920df606a.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
         "CommonForms/CovVisualLabelDecorationFont_c7cb4e395323.xml": "#599: base-free stage has no base Config row e31247ab-49a9-5620-9ecd-034db9787a73.0: the native form writer refuses it: <LabelDecoration> names a font the writer cannot place",
         "CommonForms/CovVisualLabelFieldFont_5747a0aa7553.xml": "#599: base-free stage has no base Config row 459b727a-192b-5cde-ba7a-a8d62fa7ea6a.0: the native form writer refuses it: <LabelField> names a font the writer cannot place",
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
@@ -974,11 +948,8 @@
         "CommonTemplates/CovModernSheetDashed.xml": "#679: failed to pack SpreadsheetDocument Template body CommonTemplates/CovModernSheetDashed/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style Dashed has no stored code",
         "CommonTemplates/CovModernSheetPalette.xml": "#679: failed to pack SpreadsheetDocument Template body CommonTemplates/CovModernSheetPalette/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: colour pal:Gray names an unknown namespace",
         "CommonTemplates/CovModernSheetSkyBlue.xml": "#679: failed to pack SpreadsheetDocument Template body CommonTemplates/CovModernSheetSkyBlue/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SkyBlue has no stored code",
-        "CommonTemplates/CovObservedSheetDrawingBorder.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovObservedSheetDrawingBorder/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> has no style",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
-        "CommonTemplates/CovSheetDashDotted.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetDashDotted/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: drawing line style DashDotted has no stored code",
-        "CommonTemplates/CovSheetGapLine.xml": "#607: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetGapLine/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: a <line> with a gap has no writer",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
         "CommonTemplates/CovSheetPageSizeA4.xml": "#609: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetPageSizeA4/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: <printSettings><pageSize> has no writer",
         "CommonTemplates/CovSheetSandyBrown.xml": "#610: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetSandyBrown/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: web colour SandyBrown has no stored code",
