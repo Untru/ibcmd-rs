@@ -1,6 +1,7 @@
 {
   "equal": [
     "CovBoundTableExcludesSelectAll",
+    "CovPictureTitleFontEnterOnInput",
     "CovPictureTitleFontStyleItem",
     "CovRootCollapseImportance",
     "CovRootEventChoiceProcessing",
