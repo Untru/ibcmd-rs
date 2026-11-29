@@ -11,6 +11,8 @@
     "CovEmbeddedSpreadsheetCells",
     "CovFormCommandSpace",
     "CovFormEventOnOpen",
+    "CovGraphicalSchemaFieldBorderColorMediumGreen",
+    "CovGraphicalSchemaFieldBorderColorTomato",
     "CovManagedFormTemplate",
     "CovPeriodField",
     "CovPlannerField",
