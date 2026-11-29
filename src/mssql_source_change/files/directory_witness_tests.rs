@@ -292,6 +292,9 @@ fn directory_witness_cancellation_remains_typed() {
                 .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")
                 .env("IBCMD_TEST_KEEP_FIXTURES", "1")
+                .env("TMPDIR", &fixture.root)
+                .env("TEMP", &fixture.root)
+                .env("TMP", &fixture.root)
                 .output()
                 .unwrap();
             fixture.child_output(TEST, output);
@@ -337,6 +340,9 @@ fn repeated_directory_witnesses_release_transient_descriptors_under_low_fd_limit
                 .arg(TEST)
                 .env(CHILD, "1")
                 .env("IBCMD_TEST_KEEP_FIXTURES", "1")
+                .env("TMPDIR", &fixture.root)
+                .env("TEMP", &fixture.root)
+                .env("TMP", &fixture.root)
                 .output()
                 .unwrap();
             fixture.child_output(TEST, output);
