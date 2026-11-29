@@ -19203,3 +19203,4 @@ pub mod websocket_client;
 pub mod optional_metadata_collection;
 
 pub mod dcs_picture_values;
+pub mod information_register_policy;
