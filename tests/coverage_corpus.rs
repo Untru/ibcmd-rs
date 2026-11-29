@@ -25,6 +25,428 @@ use sha2::{Digest, Sha256};
 
 const DUMP_INFO: &str = "ConfigDumpInfo.xml";
 
+#[test]
+fn period_field_matches_complete_native_children_in_all_public_profiles() {
+    let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
+    let sets = coverage_sets()
+        .into_iter()
+        .filter(|set| set.join("native").join(relative).is_file())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sets.len(),
+        9,
+        "all public period-field storage profiles are exercised"
+    );
+    for set in sets {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let version = manifest["evidence"]["source_version"].as_str().unwrap();
+        let build = manifest["set"].as_str().unwrap();
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("set.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join("out"), version).unwrap();
+        let actual = exported
+            .files
+            .get(relative)
+            .expect("PeriodField form must be published");
+        let expected = fs::read(set.join("native").join(relative)).unwrap();
+        let subtree = |bytes: &[u8]| {
+            let xml = std::str::from_utf8(bytes).unwrap();
+            let start = xml
+                .find("\t<ChildItems>")
+                .expect("native PeriodField child collection");
+            let end =
+                xml[start..].find("\t</ChildItems>").unwrap() + start + "\t</ChildItems>".len();
+            xml[start..end].to_owned()
+        };
+        assert_eq!(
+            subtree(actual),
+            subtree(&expected),
+            "{build}: complete PeriodField subtree"
+        );
+    }
+}
+
+#[test]
+fn period_field_matches_complete_native_form_in_both_editions() {
+    let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-managed-forms");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("set.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join("out"), version).unwrap();
+        assert_eq!(
+            exported.files.get(relative),
+            Some(&fs::read(set.join("native").join(relative)).unwrap()),
+            "{build}: complete PeriodField form"
+        );
+    }
+}
+
+fn period_field_profiles() -> [(&'static str, [&'static str; 4]); 6] {
+    [
+        ("", ["1", "1", "1", "1"]),
+        (
+            "<Width>35</Width><AutoMaxWidth>false</AutoMaxWidth><MaxWidth>40</MaxWidth><Height>3</Height><AutoMaxHeight>false</AutoMaxHeight><MaxHeight>5</MaxHeight><HorizontalStretch>false</HorizontalStretch><VerticalStretch>false</VerticalStretch>",
+            ["0", "0", "0", "0"],
+        ),
+        (
+            "<HorizontalStretch>false</HorizontalStretch>",
+            ["0", "1", "1", "1"],
+        ),
+        (
+            "<VerticalStretch>false</VerticalStretch>",
+            ["1", "0", "1", "1"],
+        ),
+        ("<AutoMaxWidth>false</AutoMaxWidth>", ["1", "1", "0", "1"]),
+        ("<AutoMaxHeight>false</AutoMaxHeight>", ["1", "1", "1", "0"]),
+    ]
+}
+
+fn period_field_xml(native: &[u8], properties: &str) -> Vec<u8> {
+    if properties.is_empty() {
+        return native.to_vec();
+    }
+    let opening = "<PeriodField name=\"Period\" id=\"1\">";
+    String::from_utf8(native.to_vec())
+        .unwrap()
+        .replace(
+            opening,
+            &format!(
+                "{opening}\r\n\t\t\t{}",
+                properties.replace("><", ">\r\n\t\t\t<")
+            ),
+        )
+        .into_bytes()
+}
+
+#[test]
+fn period_field_native_xml_compiles_in_both_editions() {
+    use ibcmd_form_body::layout_8_5_1::{Node, parse_node};
+    fn flags(node: &Node) -> Option<[String; 4]> {
+        let Node::List(members) = node else {
+            return None;
+        };
+        if matches!(members.first().and_then(Node::as_leaf), Some("37" | "48"))
+            && members.get(5).and_then(Node::as_leaf) == Some("18")
+        {
+            let Node::List(bag) = members.get(39)? else {
+                return None;
+            };
+            // Coordinates independently measured by changing one flag at a
+            // time on native 8.3.27.2214 and 8.5.1.1529. Do not substitute
+            // writer/reader schema constants for this native oracle.
+            return Some([6, 7, 9, 12].map(|slot| bag[slot].as_leaf().unwrap().to_owned()));
+        }
+        members.iter().find_map(flags)
+    }
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
+        let path = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-managed-forms/native/CommonForms/CovPeriodField/Ext/Form.xml");
+        let native = fs::read(path).unwrap();
+        for (properties, expected) in period_field_profiles() {
+            let xml = period_field_xml(&native, properties);
+            let body = ibcmd_form_writer::compile_native_form_body_through(&xml, None, None, None)
+                .unwrap_or_else(|error| {
+                    panic!("{build}: PeriodField native XML refuses: {error:#}")
+                });
+            assert_eq!(
+                flags(&parse_node(&body).unwrap()).unwrap(),
+                expected.map(str::to_owned),
+                "{build}: {properties}"
+            );
+        }
+    }
+}
+
+#[test]
+fn period_field_unmeasured_xml_properties_refuse() {
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
+        let path = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-managed-forms/native/CommonForms/CovPeriodField/Ext/Form.xml");
+        let xml = fs::read_to_string(path).unwrap();
+        for property in ["BackColor", "Font", "Events", "UnknownPeriodProperty"] {
+            let changed = xml.replace(
+                "<PeriodField name=\"Period\" id=\"1\">",
+                &format!("<PeriodField name=\"Period\" id=\"1\"><{property}/>"),
+            );
+            let error = ibcmd_form_writer::compile_native_form_body_through(
+                changed.as_bytes(),
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("not measured"),
+                "{build}: {property}: {error:#}"
+            );
+        }
+        for malformed in [
+            "<PeriodField name=\"Period\" id=\"1\" unknown=\"1\">",
+            "<PeriodField name=\"Period\" id=\"1\"><Width>1</Width><Width>2</Width>",
+            "<PeriodField name=\"Period\" id=\"1\"><xr:Width>1</xr:Width>",
+            "<PeriodField name=\"Period\">",
+            "<PeriodField id=\"1\">",
+            "<PeriodField name=\"\" id=\"1\">",
+            "<PeriodField name=\"Period\" id=\"0\">",
+            "<PeriodField name=\"Period\" id=\"1\">unexpected text",
+        ] {
+            let changed = xml.replace("<PeriodField name=\"Period\" id=\"1\">", malformed);
+            let error = ibcmd_form_writer::compile_native_form_body_through(
+                changed.as_bytes(),
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("PeriodField"),
+                "{build}: {error:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn period_field_inherited_foreign_namespaces_refuse() {
+    let mut accepted = Vec::new();
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
+        let path = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-managed-forms/native/CommonForms/CovPeriodField/Ext/Form.xml");
+        let xml = fs::read_to_string(path).unwrap();
+        let namespace = "http://v8.1c.ru/8.3/xcf/logform";
+        for changed in [
+            xml.replace("<ChildItems>", "<ChildItems xmlns=\"urn:unknown-period\">"),
+            xml.replace("<ChildItems>", "<ChildItems xmlns=\"\">"),
+            xml.replace(&format!("xmlns=\"{namespace}\""), "xmlns=\"urn:unknown-period\""),
+            xml.replace("<ContextMenu ", "<ContextMenu xmlns=\"urn:unknown-period\" "),
+            xml.replace("<ExtendedTooltip ", "<ExtendedTooltip xmlns=\"\" "),
+            xml.replace("<PeriodField name=\"Period\" id=\"1\">", "<PeriodField name=\"Period\" id=\"1\"><Width xmlns=\"urn:unknown-period\">35</Width>"),
+        ] {
+            assert_ne!(changed, xml, "namespace mutation must match {build}");
+            match ibcmd_form_writer::compile_native_form_body_through(
+                changed.as_bytes(), None, None, None,
+            ) {
+                Ok(_) => accepted.push(build),
+                Err(error) => assert!(error.to_string().contains("PeriodField"), "{build}: {error:#}"),
+            }
+        }
+        // Namespace scope is restored by a nearer ancestor declaration.
+        let rebound = xml
+            .replace(&format!("xmlns=\"{namespace}\""), "xmlns=\"urn:outer\"")
+            .replace(
+                "<ChildItems>",
+                &format!("<ChildItems xmlns=\"{namespace}\">"),
+            );
+        ibcmd_form_writer::compile_native_form_body_through(rebound.as_bytes(), None, None, None)
+            .unwrap_or_else(|error| panic!("{build}: restored PeriodField namespace: {error:#}"));
+    }
+    assert!(
+        accepted.is_empty(),
+        "foreign PeriodField namespaces accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn period_field_unmeasured_scalar_shapes_refuse() {
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
+        let path = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-managed-forms/native/CommonForms/CovPeriodField/Ext/Form.xml");
+        let xml = fs::read_to_string(path).unwrap();
+        for scalar in [
+            "<Width/>",
+            "<Width></Width>",
+            "<Width> </Width>",
+            "<Width><Value>35</Value></Width>",
+            "<Width other=\"x\">35</Width>",
+            "<Width><![CDATA[35]]></Width>",
+            "<Width>&#51;&#53;</Width>",
+            "<Width>-1</Width>",
+            "<Width>not-number</Width>",
+            "<Width>4294967296</Width>",
+            "<HorizontalStretch/>",
+            "<AutoMaxHeight>2</AutoMaxHeight>",
+        ] {
+            let changed = xml.replace(
+                "<PeriodField name=\"Period\" id=\"1\">",
+                &format!("<PeriodField name=\"Period\" id=\"1\">{scalar}"),
+            );
+            let error = ibcmd_form_writer::compile_native_form_body_through(
+                changed.as_bytes(),
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("PeriodField"),
+                "{build}: {scalar}: {error:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn period_field_public_xml_bootstrap_preserves_complete_form() {
+    let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let native = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-managed-forms/native");
+        for (properties, _) in period_field_profiles() {
+            let expected = period_field_xml(&fs::read(native.join(relative)).unwrap(), properties);
+            let temp = TempDirectory::new();
+            let tree = temp.0.join("tree");
+            for (name, mut bytes) in read_tree(&native) {
+                if name.starts_with("CommonForms/")
+                    && name != "CommonForms/CovPeriodField.xml"
+                    && !name.starts_with("CommonForms/CovPeriodField/")
+                {
+                    continue;
+                }
+                if name == "Configuration.xml" {
+                    bytes = String::from_utf8(bytes)
+                        .unwrap()
+                        .split_inclusive('\n')
+                        .filter(|line| {
+                            !line.contains("<CommonForm>")
+                                || line.contains("<CommonForm>CovPeriodField</CommonForm>")
+                        })
+                        .collect::<String>()
+                        .into_bytes();
+                }
+                if name == relative {
+                    bytes = expected.clone();
+                }
+                let destination = tree.join(name);
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                fs::write(destination, bytes).unwrap();
+            }
+            let cf = temp.0.join("written.cf");
+            let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["cf", "bootstrap", "--base-free", "--platform", build])
+                .arg(&tree)
+                .arg(&cf)
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{build}: {}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            let readback = cf_export(&cf, &temp.0.join("out"), version).unwrap();
+            assert_eq!(
+                readback.files.get(relative),
+                Some(&expected),
+                "{build}: complete PeriodField readback"
+            );
+        }
+    }
+}
+
+#[test]
+fn period_field_unknown_storage_payloads_refuse() {
+    let xml = coverage_paths::root().join(
+        "coverage/8.3.27.2214/corpus-managed-forms/native/CommonForms/CovPeriodField/Ext/Form.xml",
+    );
+    let body = ibcmd_form_writer::compile_native_form_body_through(
+        &fs::read(xml).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let bag = "{2,0,0,{7,3,0,1,100},{3,4,{0}},{0,1,0},1,1,{3,0,{0},1,1,0,48312c09-257f-4b29-b280-284dd89efc1e},1,0,0,1,0}";
+    assert!(
+        body.contains(bag),
+        "the exact native period bag must be exercised"
+    );
+    for changed in [
+        bag.replacen("{2,", "{99,", 1),
+        bag.replace("{0,1,0}", "{1,1,0}"),
+        bag.replace(",1,0,0,1,0}", ",1,0,17,1,0}"),
+        bag.replace(",1,1,{3,0,", ",8,1,{3,0,"),
+    ] {
+        let changed = body.replace(bag, &changed);
+        let error = ibcmd_form_body::parse_form_body_plain(&changed).unwrap_err();
+        assert!(error.to_string().contains("PeriodField"), "{error:#}");
+    }
+    let unknown_revision = body.replace(
+        "{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba}",
+        "{99,{1,02023637-7868-4a5f-8576-835a76e0c9ba}",
+    );
+    assert_ne!(unknown_revision, body);
+    assert!(
+        ibcmd_form_body::parse_form_body_plain(&unknown_revision)
+            .unwrap_err()
+            .to_string()
+            .contains("PeriodField")
+    );
+    for (from, to) in [
+        (
+            "{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba}",
+            "{37,{1,00000000-0000-0000-0000-000000000001}",
+        ),
+        (
+            "{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba}",
+            "{37,{0,02023637-7868-4a5f-8576-835a76e0c9ba}",
+        ),
+        ("18,\"Period\"", "18,\"\""),
+        (
+            "{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,18,",
+            "{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,1,{0},18,",
+        ),
+    ] {
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body);
+        assert!(
+            ibcmd_form_body::parse_form_body_plain(&changed)
+                .unwrap_err()
+                .to_string()
+                .contains("PeriodField")
+        );
+    }
+}
+
+#[test]
+fn period_field_storage_validation_bounds_nested_records() {
+    let mut nested = "{0}".to_string();
+    for _ in 0..130 {
+        nested = format!("{{0,{nested}}}");
+    }
+    let body = format!("{{4,{{50,{nested}}},\"\"}}");
+    assert!(
+        ibcmd_form_body::parse_form_body_plain(&body)
+            .unwrap_err()
+            .to_string()
+            .contains("nesting")
+    );
+}
+
 pub(crate) struct TempDirectory(pub(crate) PathBuf);
 
 impl TempDirectory {
@@ -635,6 +1057,477 @@ fn empty_or_untyped_failed_exports_are_never_salvaged() {
 }
 
 #[test]
+fn value_list_detail_preserves_the_complete_public_spreadsheet() {
+    let path = "CommonTemplates/CovSheetValueListDetail/Ext/Template.xml";
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-spreadsheet-facets");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("configuration.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        let expected = fs::read(set.join("native").join(path)).unwrap();
+        assert!(
+            exported.files.get(path) == Some(&expected),
+            "{platform}: the complete native ValueList detail spreadsheet must survive"
+        );
+    }
+}
+
+#[test]
+fn value_list_detail_public_xml_compiles_without_loss() {
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        let xml = fs::read(coverage_paths::root().join("coverage").join(platform)
+            .join("corpus-spreadsheet-facets/native/CommonTemplates/CovSheetValueListDetail/Ext/Template.xml")).unwrap();
+        let body =
+            ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body(&xml, None)
+                .expect("the native ValueList detail spreadsheet must compile");
+        let actual = ibcmd_moxel::extract_moxel_body_xml(
+            &body,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        // The source-asset pipeline applies this shared XML 2.21 projection
+        // after the MOXCEL codec, independently of its stored body revision.
+        let actual = if platform == "8.5.1.1150" {
+            ibcmd_1c_text::declare_palette_namespace_beside_style(actual.into_bytes())
+        } else {
+            actual.into_bytes()
+        };
+        assert!(actual == xml, "{platform}: complete XML after compilation");
+    }
+}
+
+#[test]
+fn value_list_detail_refuses_unclassified_source_members() {
+    let xml = fs::read_to_string(coverage_paths::root()
+        .join("coverage/8.3.27.2214/corpus-spreadsheet-facets/native/CommonTemplates/CovSheetValueListDetail/Ext/Template.xml")).unwrap();
+    for invalid in [
+        xml.replace(
+            "<v8:valueType/>",
+            "<v8:valueType><v8:Type>xs:string</v8:Type></v8:valueType>",
+        ),
+        xml.replace("<v8:valueType/>", "<v8:valueType/><v8:valueType/>"),
+        xml.replace("<v8:valueType/>", "<v8:valueType unknown=\"1\"/>"),
+        xml.replace("<v8:valueType/>", "<v8:item/>"),
+        xml.replace("<v8:valueType/>", "unclassified<v8:valueType/>"),
+        xml.replace(
+            "<v8:lastId xsi:type=\"xs:decimal\">0",
+            "<v8:lastId xsi:type=\"xs:decimal\">1",
+        ),
+        xml.replace(
+            "<v8:lastId xsi:type=\"xs:decimal\">0",
+            "<v8:lastId xsi:type=\"xs:string\">0",
+        ),
+        xml.replace(
+            "<v8:lastId xsi:type=\"xs:decimal\">0",
+            "<v8:lastId extra=\"1\" xsi:type=\"xs:decimal\">0",
+        ),
+        xml.replace(
+            "<v8:valueType/>",
+            "<v8:valueType xmlns:v8=\"urn:unknown\"/>",
+        ),
+        xml.replace(
+            "xsi:type=\"v8:ValueListType\"",
+            "xmlns:v8=\"urn:unknown\" xsi:type=\"v8:ValueListType\"",
+        ),
+        xml.replace(
+            "<v8:lastId xsi:type",
+            "<v8:lastId xmlns:xs=\"urn:unknown\" xsi:type",
+        ),
+    ] {
+        assert_ne!(invalid, xml);
+        assert!(
+            ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body(
+                invalid.as_bytes(),
+                None
+            )
+            .is_err(),
+            "an unmeasured ValueList member must not compile"
+        );
+    }
+}
+
+#[test]
+fn value_list_detail_refuses_unmeasured_storage_before_xml() {
+    let xml = fs::read(coverage_paths::root()
+        .join("coverage/8.3.27.2214/corpus-spreadsheet-facets/native/CommonTemplates/CovSheetValueListDetail/Ext/Template.xml")).unwrap();
+    let body = ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body(&xml, None)
+        .unwrap()
+        .replace("\r\n", "");
+    let value = ibcmd_schema::spreadsheet_value_list::empty_stored_value();
+    assert!(body.contains(&value));
+    for malformed in [
+        value.replace("{6,", "{7,"),
+        value.replace("1e512aab", "1e512aac"),
+        value.replace(",0,0,{0}", ",1,0,{0}"),
+        value.replace("{0}", "{1,{\"S\",\"item\"}}"),
+        value.replace("{\"Pattern\"}", "{\"Pattern\",\"S\"}"),
+        value.replace("},0,0}", "},1,0}"),
+        value.replace("},0,0}", "},0,1}"),
+        value.replace("},0,0}", "},0,0,0}"),
+        value.replace("},0,0}}", "},0,0},0}"),
+        format!(
+            "{{\"#\",{}}}",
+            ibcmd_schema::spreadsheet_value_list::TYPE_ID
+        ),
+        value.replacen("\"#\"", "\"S\"", 1),
+    ] {
+        assert_ne!(malformed, value);
+        let text = body.replacen(&value, &malformed, 1);
+        assert!(
+            ibcmd_moxel::parse_moxel_spreadsheet_text(&text, &BTreeMap::new(), |_| None).is_none(),
+            "the legacy embedded route must refuse an unmeasured ValueList profile"
+        );
+        assert!(
+            ibcmd_moxel::extract_moxel_body_xml(
+                &text,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                |_| None,
+                |_| None,
+                None
+            )
+            .is_err(),
+            "the typed source route must refuse before producing XML"
+        );
+    }
+}
+
+#[test]
+fn value_list_detail_namespace_boundaries_are_closed() {
+    let xml = fs::read_to_string(coverage_paths::root()
+        .join("coverage/8.3.27.2214/corpus-spreadsheet-facets/native/CommonTemplates/CovSheetValueListDetail/Ext/Template.xml")).unwrap();
+    let mut accepted = Vec::new();
+    for (label, invalid) in [
+        (
+            "unqualified type attribute",
+            xml.replace(
+                "<d xsi:type=",
+                "<d xmlns=\"http://www.w3.org/2001/XMLSchema-instance\" type=",
+            ),
+        ),
+        (
+            "foreign owner element namespace",
+            xml.replace("<d xsi:type=", "<d xmlns=\"urn:unknown\" xsi:type="),
+        ),
+        (
+            "ordinary xmlnsUnknown on list",
+            xml.replace("<d xsi:type=", "<d xmlnsUnknown=\"x\" xsi:type="),
+        ),
+        (
+            "ordinary xmlnsUnknown on valueType",
+            xml.replace("<v8:valueType/>", "<v8:valueType xmlnsUnknown=\"x\"/>"),
+        ),
+        (
+            "ordinary xmlnsUnknown on lastId",
+            xml.replace(
+                "<v8:lastId xsi:type=",
+                "<v8:lastId xmlnsUnknown=\"x\" xsi:type=",
+            ),
+        ),
+        (
+            "second type attribute",
+            xml.replace(
+                "<d xsi:type=",
+                "<d xmlns:other=\"urn:unknown\" other:type=\"v8:ValueListType\" xsi:type=",
+            ),
+        ),
+    ] {
+        assert_ne!(invalid, xml);
+        if ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body(
+            invalid.as_bytes(),
+            None,
+        )
+        .is_ok()
+        {
+            accepted.push(label);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "unclassified namespace/attribute inputs accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn value_list_detail_declaration_is_not_mistaken_for_a_stored_value() {
+    let xml = fs::read_to_string(coverage_paths::root()
+        .join("coverage/8.3.27.2214/corpus-spreadsheet-facets/native/CommonTemplates/CovSheetValueListDetail/Ext/Template.xml")).unwrap();
+    let start = xml.find("\t\t\t\t\t<d xsi:type=").unwrap();
+    let end = start + xml[start..].find("</d>\r\n").unwrap() + "</d>\r\n".len();
+    let mut declaration = xml;
+    declaration.replace_range(start..end, "");
+    declaration = declaration.replace(
+        "<fillType>Text</fillType>",
+        &format!(
+            "<fillType>Text</fillType><valueType><v8:TypeId>{}</v8:TypeId></valueType>",
+            ibcmd_schema::spreadsheet_value_list::TYPE_ID
+        ),
+    );
+    let body = ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body(
+        declaration.as_bytes(),
+        None,
+    )
+    .unwrap();
+    let actual = ibcmd_moxel::extract_moxel_body_xml(
+        &body,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        |id| {
+            id.eq_ignore_ascii_case(ibcmd_schema::spreadsheet_value_list::TYPE_ID)
+                .then_some("v8:ValueListType")
+        },
+        |_| None,
+        None,
+    )
+    .unwrap();
+    assert!(actual.contains(&format!(
+        "<v8:TypeId>{}</v8:TypeId>",
+        ibcmd_schema::spreadsheet_value_list::TYPE_ID
+    )));
+    assert!(!actual.contains("<d xsi:type="));
+}
+
+#[test]
+fn value_list_detail_unmeasured_cf_profiles_refuse_the_target_file() {
+    use ibcmd_cf::{
+        archive::decode_packed_archive,
+        preamble::{PreambleMode, write_format16_archive_to_vec},
+    };
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_v8::writer::{Format16Document, Format16Element, Format16Payload};
+    let set = coverage_paths::root().join("coverage/8.3.27.2214/corpus-spreadsheet-facets");
+    let archive = decode_packed_archive(
+        std::io::Cursor::new(decode_base64(
+            &fs::read(set.join("configuration.cf.b64")).unwrap(),
+        )),
+        ResourceLimits::default(),
+        StorageProfileId::parse("storage:value-list-profile-test").unwrap(),
+    )
+    .unwrap();
+    let (metadata, _, entries) = archive.into_parts();
+    let entries = entries
+        .into_iter()
+        .map(|entry| entry.into_parts())
+        .collect::<Vec<_>>();
+    let descriptor =
+        fs::read_to_string(set.join("native/CommonTemplates/CovSheetValueListDetail.xml")).unwrap();
+    let id = descriptor
+        .split("uuid=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let key = format!("{id}.0");
+    let plain = String::from_utf8(
+        ibcmd_module_blob::inflate_raw(&entries.iter().find(|(name, _)| name == &key).unwrap().1)
+            .unwrap(),
+    )
+    .unwrap();
+    let target = "CommonTemplates/CovSheetValueListDetail/Ext/Template.xml";
+    let expected = fs::read(set.join("native").join(target)).unwrap();
+    for (label, replacement) in [
+        ("positive", None),
+        ("unknown-pattern", Some("UnknownPattern")),
+        ("typed-pattern", Some("Pattern\",\"S")),
+    ] {
+        let temp = TempDirectory::new();
+        let mut changed = entries.clone();
+        if let Some(replacement) = replacement {
+            let mutated = plain.replace("\"Pattern\"", &format!("\"{replacement}\""));
+            assert_ne!(mutated, plain);
+            changed.iter_mut().find(|(name, _)| name == &key).unwrap().1 =
+                ibcmd_module_blob::deflate_raw(mutated.as_bytes()).unwrap();
+        }
+        let elements = changed
+            .iter()
+            .map(|(name, payload)| {
+                Format16Element::named(name, Some(Format16Payload::from_bytes(payload)))
+            })
+            .collect();
+        let mut document = Format16Document::new(metadata.storage_version(), elements);
+        let bytes = write_format16_archive_to_vec(
+            &PreambleMode::preserve(metadata.raw_preamble().to_vec()).unwrap(),
+            &mut document,
+        )
+        .unwrap();
+        let input = temp.0.join("profile.cf");
+        let out = temp.0.join("export");
+        fs::write(&input, bytes).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(&input)
+            .arg(&out)
+            .args(["--source-version", "2.20"])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        if replacement.is_none() {
+            assert!(
+                output.status.success(),
+                "positive reconstructed CF: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert_eq!(fs::read(out.join(target)).unwrap(), expected);
+        } else {
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{label}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                !out.join(target).exists(),
+                "{label}: unmeasured profile published a target file"
+            );
+            let diagnostic = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(diagnostic.contains("spreadsheet"), "{label}: {diagnostic}");
+        }
+    }
+}
+
+#[test]
+fn spreadsheet_sandy_brown_matches_native() {
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        for (group, name) in [
+            ("corpus-spreadsheet-facets", "CovSheetSandyBrown"),
+            ("combined", "CommonTemplates/CovSheetSandyBrown"),
+        ] {
+            let set = coverage_paths::root()
+                .join("coverage")
+                .join(platform)
+                .join(group);
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+            let variant = manifest["variants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|variant| variant["name"] == name)
+                .unwrap();
+            assert_eq!(variant["status"], "platform_proven");
+            let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+            assert_eq!(
+                sha256_hex(&cf),
+                manifest["configuration_cf"]["decoded_sha256"]
+                    .as_str()
+                    .unwrap()
+            );
+            let temp = TempDirectory::new();
+            let cf_path = temp.0.join("input.cf");
+            fs::write(&cf_path, cf).unwrap();
+            let ours = cf_export(&cf_path, &temp.0.join("export"), version).unwrap();
+            for file in variant["files"].as_array().unwrap() {
+                let path = file["path"].as_str().unwrap();
+                let native = fs::read(set.join("native").join(path)).unwrap();
+                assert_eq!(sha256_hex(&native), file["sha256"].as_str().unwrap());
+                assert_eq!(ours.files.get(path), Some(&native), "{platform}: {path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn value_list_detail_public_spreadsheet_writer_refuses_manually_constructed_unknown_values() {
+    use ibcmd_moxel::{MoxelCellValue, MoxelRow};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let xml = fs::read(coverage_paths::root()
+        .join("coverage/8.3.27.2214/corpus-spreadsheet-facets/native/CommonTemplates/CovSheetValueListDetail/Ext/Template.xml")).unwrap();
+    let body =
+        ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body(&xml, None).unwrap();
+    let mut spreadsheet =
+        ibcmd_moxel::parse_moxel_spreadsheet_text(&body, &BTreeMap::new(), |_| None).unwrap();
+    assert_eq!(
+        ibcmd_moxel::format_moxel_spreadsheet_xml(&spreadsheet)
+            .unwrap()
+            .as_bytes(),
+        xml
+    );
+    let unsupported = ibcmd_moxel::parse_moxel_cell_value(
+        &ibcmd_schema::spreadsheet_value_list::empty_stored_value()
+            .replace("\"Pattern\"", "\"UnknownPattern\""),
+    )
+    .unwrap();
+    for detail in [false, true] {
+        let mut cell = ibcmd_moxel::parse_moxel_cell("{2,0,{\"S\",\"known\"}}", 0).unwrap();
+        let nested = MoxelCellValue::Array(vec![
+            MoxelCellValue::Text("before".into()),
+            MoxelCellValue::Structure(vec![("nested".into(), unsupported.clone())]),
+        ]);
+        if detail {
+            cell.detail_value = Some(nested);
+        } else {
+            cell.value = Some(nested);
+        }
+        spreadsheet.rows.push(MoxelRow {
+            index: 1,
+            index_to: None,
+            format_index: 0,
+            source_format_index: None,
+            columns_id: None,
+            cells: vec![cell],
+        });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            ibcmd_moxel::format_moxel_spreadsheet_xml(&spreadsheet)
+        }));
+        let diagnostic = result
+            .expect("the public spreadsheet writer must not panic")
+            .expect_err("the complete spreadsheet must be refused");
+        assert_eq!(diagnostic.stage(), ibcmd_moxel::MxlDiagnosticStage::Writer);
+        assert_eq!(diagnostic.code(), "mxl.writer.value-list-profile");
+        spreadsheet.rows.pop();
+    }
+}
+
+#[test]
+fn spreadsheet_sky_blue_remains_supported_when_unknown_colours_are_refused() {
+    let set = coverage_paths::root().join("coverage/8.5.1.1529/corpus-modern-spreadsheet");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+    let variant = manifest["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|variant| variant["name"] == "CovModernSheetSkyBlue")
+        .unwrap();
+    assert_eq!(variant["status"], "platform_proven");
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    assert_eq!(
+        sha256_hex(&cf),
+        manifest["configuration_cf"]["decoded_sha256"]
+            .as_str()
+            .unwrap()
+    );
+    let temp = TempDirectory::new();
+    let cf_path = temp.0.join("input.cf");
+    fs::write(&cf_path, cf).unwrap();
+    let ours = cf_export(&cf_path, &temp.0.join("export"), "2.21").unwrap();
+    assert!(ours.refusal.is_none(), "{:?}", ours.refusal);
+    for file in variant["files"].as_array().unwrap() {
+        let path = file["path"].as_str().unwrap();
+        let native = fs::read(set.join("native").join(path)).unwrap();
+        assert_eq!(sha256_hex(&native), file["sha256"].as_str().unwrap());
+        assert_eq!(ours.files.get(path), Some(&native), "{path}");
+    }
+}
+
+#[test]
 fn coverage_sets_hold_their_baseline() {
     let sets = coverage_sets();
     assert!(
@@ -660,6 +1553,200 @@ fn coverage_sets_hold_their_baseline() {
         "covered variants regressed:\n{}",
         regressions.join("\n")
     );
+}
+
+/// Compares complete group-color templates with the pinned native 2.20/2.21
+/// fixtures, protecting both QName declarations and their values.
+#[test]
+fn spreadsheet_group_colors_keep_native_local_namespaces() {
+    let relative = "CommonTemplates/CovObservedSheetGroupColours/Ext/Template.xml";
+    for (platform, source_version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-observed-spreadsheet-combinations");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("configuration.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join("export"), source_version).unwrap();
+        let actual = exported.files.get(relative).unwrap_or_else(|| {
+            panic!(
+                "{platform}: group-color template missing: {:?}",
+                exported.refusal
+            )
+        });
+        let native = fs::read(set.join("native").join(relative)).unwrap();
+        assert_eq!(
+            sha256_hex(actual),
+            sha256_hex(&native),
+            "{platform}: group-color template must match the complete native XML"
+        );
+    }
+}
+
+#[test]
+fn stored_spreadsheet_merges_match_the_native_coordinate_order() {
+    fn merges(xml: &[u8]) -> Vec<Vec<u8>> {
+        use quick_xml::events::Event;
+        let mut reader = quick_xml::Reader::from_reader(xml);
+        let mut start = None;
+        let mut result = Vec::new();
+        loop {
+            let position = reader.buffer_position() as usize;
+            match reader.read_event().unwrap() {
+                Event::Start(element) if element.local_name().as_ref() == b"merge" => {
+                    assert!(start.replace(position).is_none());
+                }
+                Event::End(element) if element.local_name().as_ref() == b"merge" => {
+                    result.push(
+                        xml[start.take().unwrap()..reader.buffer_position() as usize].to_vec(),
+                    );
+                }
+                Event::Empty(element) if element.local_name().as_ref() == b"merge" => {
+                    result.push(xml[position..reader.buffer_position() as usize].to_vec());
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert!(start.is_none());
+        result
+    }
+
+    let mut differences = Vec::new();
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-stored-merge-rules");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+        assert_eq!(
+            sha256_hex(&cf),
+            manifest["configuration_cf"]["decoded_sha256"]
+                .as_str()
+                .unwrap()
+        );
+        let temp = TempDirectory::new();
+        let input = temp.0.join("input.cf");
+        fs::write(&input, cf).unwrap();
+        let ours = cf_export(&input, &temp.0.join("export"), version).unwrap();
+        assert!(ours.refusal.is_none(), "{platform}: {:?}", ours.refusal);
+        for name in [
+            "CovSpreadsheetFacetTemplate",
+            "CovSheetAutoFontHeight",
+            "CovSheetOEMFixedFont",
+            "CovSheetVerticalPageBreak",
+            "CovSheetPageSizeA4",
+            "CovSheetSandyBrown",
+        ] {
+            let variant = manifest["variants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|variant| variant["name"] == name)
+                .unwrap();
+            assert_eq!(variant["status"], "platform_proven");
+            let expected = variant["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| {
+                    let path = file["path"].as_str().unwrap();
+                    let native = fs::read(set.join("native").join(path)).unwrap();
+                    assert_eq!(sha256_hex(&native), file["sha256"].as_str().unwrap());
+                    (path.to_owned(), native)
+                })
+                .collect::<BTreeMap<_, _>>();
+            let body = format!("CommonTemplates/{name}/Ext/Template.xml");
+            let actual = ours
+                .files
+                .get(&body)
+                .unwrap_or_else(|| panic!("{platform}: missing {body}"));
+            let native_merges = merges(&expected[&body]);
+            assert_eq!(
+                native_merges.len(),
+                3,
+                "{platform}/{name}: native control changed"
+            );
+            if merges(actual) != native_merges {
+                differences.push(format!("{platform}/{name}: merge sequence differs"));
+            }
+            let descriptor = format!("CommonTemplates/{name}.xml");
+            let directory = format!("CommonTemplates/{name}/");
+            let owned = ours
+                .files
+                .iter()
+                .filter(|(path, _)| {
+                    path.as_str() == descriptor.as_str() || path.starts_with(&directory)
+                })
+                .map(|(path, bytes)| (path.clone(), bytes.clone()))
+                .collect::<BTreeMap<_, _>>();
+            if owned != expected {
+                differences.push(format!(
+                    "{platform}/{name}: complete native file map differs"
+                ));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn legacy_object_binding_forms_match_native() {
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-legacy-object-bindings46");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("legacy.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let export = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        assert!(export.refusal.is_none(), "{platform}: {:?}", export.refusal);
+        for form in ["DeepForm", "SpaceForm"] {
+            let path = format!("Catalogs/CovOwnedBindingCatalog/Forms/{form}/Ext/Form.xml");
+            let expected = fs::read(set.join("native").join(&path)).unwrap();
+            assert!(
+                export.files.get(&path) == Some(&expected),
+                "{platform}: {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_html_field_37_matches_native() {
+    let path = "CommonForms/CovContextHTMLBound/Ext/Form.xml";
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-legacy-html-layout37");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("legacy.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let export = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        assert!(export.refusal.is_none(), "{platform}: {:?}", export.refusal);
+        let expected = fs::read(set.join("native").join(path)).unwrap();
+        assert!(
+            export.files.get(path) == Some(&expected),
+            "{platform}: {path}"
+        );
+    }
 }
 
 #[test]
@@ -861,6 +1948,1457 @@ fn coverage_extension_restructuring_matches_native_schema_and_names() {
                     "separated service value must be copied"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn spreadsheet_native_fonts_match_complete_native_variants() {
+    let mut differences = Vec::new();
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        for set_name in ["corpus-spreadsheet-facets", "combined"] {
+            let set = coverage_paths::root()
+                .join("coverage")
+                .join(platform)
+                .join(set_name);
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+            let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+            assert_eq!(
+                sha256_hex(&cf),
+                manifest["configuration_cf"]["decoded_sha256"]
+                    .as_str()
+                    .unwrap()
+            );
+            let temp = TempDirectory::new();
+            let input = temp.0.join("input.cf");
+            fs::write(&input, cf).unwrap();
+            let ours = cf_export(&input, &temp.0.join("export"), version).unwrap();
+            // The combined corpus can refuse other stored entries. Its target
+            // files must still be present and match completely below.
+            if set_name == "corpus-spreadsheet-facets" {
+                assert!(
+                    ours.refusal.is_none(),
+                    "{platform}/{set_name}: {:?}",
+                    ours.refusal
+                );
+            }
+            for name in ["CovSheetAutoFontHeight", "CovSheetOEMFixedFont"] {
+                let identifier = if set_name == "combined" {
+                    format!("CommonTemplates/{name}")
+                } else {
+                    name.to_owned()
+                };
+                let variant = manifest["variants"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|variant| variant["name"] == identifier)
+                    .unwrap();
+                assert_eq!(variant["status"], "platform_proven");
+                let native = variant["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|file| {
+                        let path = file["path"].as_str().unwrap();
+                        let bytes = fs::read(set.join("native").join(path)).unwrap();
+                        assert_eq!(sha256_hex(&bytes), file["sha256"].as_str().unwrap());
+                        (compose(path), bytes)
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let label = format!("{platform}/{set_name}/{name}");
+                let verdict = compare(
+                    variant,
+                    &native,
+                    &ours.files,
+                    &[format!("CommonTemplates/{name}")],
+                    &mut BTreeSet::new(),
+                    &label,
+                );
+                if verdict != Verdict::Equal {
+                    differences.push(format!("{label}: {verdict:?}"));
+                }
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+fn assert_empty_85_table_command_bar(platform: &str, set_name: &str, form: &str, version: &str) {
+    let set = coverage_paths::root()
+        .join("coverage")
+        .join(platform)
+        .join(set_name);
+    let scratch = TempDirectory::new();
+    let cf = scratch.0.join("configuration.cf");
+    fs::write(
+        &cf,
+        decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let exported = cf_export(&cf, &scratch.0.join("out"), version).unwrap();
+    let path = format!("CommonForms/{form}/Ext/Form.xml");
+    let native = fs::read_to_string(set.join("native").join(&path)).unwrap();
+    let expected = native
+        .lines()
+        .find(|line| line.contains("<AutoCommandBar") && line.contains("id=\"3\""))
+        .unwrap()
+        .trim();
+    assert!(
+        expected.ends_with("/>"),
+        "native panel must be empty: {expected}"
+    );
+    let actual = std::str::from_utf8(exported.files.get(&path).unwrap()).unwrap();
+    assert!(
+        actual.lines().any(|line| line.trim() == expected),
+        "{platform}/{set_name}: missing native empty panel {expected}\n{actual}"
+    );
+}
+
+#[test]
+fn empty_85_table_command_bar_matches_native_xml_2_20() {
+    assert_empty_85_table_command_bar(
+        "8.3.27.2214",
+        "corpus-cross-forms-from85",
+        "CovCompatibleTable",
+        "2.20",
+    );
+}
+
+#[test]
+fn empty_85_table_command_bar_matches_native_xml_2_21() {
+    assert_empty_85_table_command_bar(
+        "8.5.1.1150",
+        "corpus-dynamic-list-table-values",
+        "CovDynamicTableFolders",
+        "2.21",
+    );
+}
+
+#[test]
+fn form_space_shortcut_matches_both_native_profiles() {
+    let temp = TempDirectory::new();
+    for (platform, source_version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        for (set_name, relative) in [
+            (
+                "corpus-owned-catalog-forms",
+                "Catalogs/CovOwnedBindingCatalog/Forms/SpaceForm/Ext/Form.xml",
+            ),
+            (
+                "corpus-form-facets",
+                "CommonForms/CovFacetCommandSpace/Ext/Form.xml",
+            ),
+        ] {
+            let set = coverage_paths::root()
+                .join("coverage")
+                .join(platform)
+                .join(set_name);
+            let cf = temp.0.join(format!("{platform}-{set_name}.cf"));
+            fs::write(
+                &cf,
+                decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+            )
+            .unwrap();
+            let exported = cf_export(
+                &cf,
+                &temp.0.join(format!("{platform}-{set_name}")),
+                source_version,
+            )
+            .unwrap();
+            let native = fs::read(set.join("native").join(relative)).unwrap();
+            assert!(
+                std::str::from_utf8(&native)
+                    .unwrap()
+                    .contains("<Shortcut>Space</Shortcut>")
+            );
+            let actual = exported.files.get(relative).unwrap();
+            assert!(
+                actual == &native,
+                "{platform}: {relative}: native {}, exported {}",
+                sha256_hex(&native),
+                sha256_hex(actual)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_binary_form_attribute_compiles_for_both_dialects() {
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        let form = coverage_paths::root().join("coverage").join(platform).join(
+            "corpus-form-settings/native/CommonForms/CovPictureTitleFontEnterOnInput/Ext/Form.xml",
+        );
+        let xml = fs::read(&form).unwrap();
+        let body = ibcmd_form_writer::compile_native_form_body_through(&xml, None, None, None)
+            .unwrap_or_else(|error| {
+                panic!("{platform}: native binary form attribute refused: {error:#}")
+            });
+        assert!(
+            body.split_whitespace()
+                .collect::<String>()
+                .contains(r#"{"Pattern",{"R"}}"#),
+            "{platform}: binary attribute pattern was lost"
+        );
+        ibcmd_form_body::parse_form_body_plain(&body).unwrap();
+    }
+}
+
+#[test]
+fn formatted_document_visibility_matches_native_default_and_false() {
+    fn field_rights(xml: &str) -> Option<&str> {
+        let anchor = "<FormattedDocumentField name=\"ContentField\" id=\"1\">";
+        assert_eq!(
+            xml.matches(anchor).count(),
+            1,
+            "formatted field must survive"
+        );
+        let field = xml
+            .split_once(anchor)
+            .unwrap()
+            .1
+            .split_once("</FormattedDocumentField>")
+            .unwrap()
+            .0;
+        let start = field.find("<UserVisible");
+        assert_eq!(
+            field.matches("<UserVisible").count(),
+            usize::from(start.is_some())
+        );
+        start.map(|start| {
+            let rights = &field[start..];
+            assert!(
+                rights.starts_with("<UserVisible>"),
+                "unexpected rights envelope"
+            );
+            let end = rights.find("</UserVisible>").unwrap() + "</UserVisible>".len();
+            &rights[..end]
+        })
+    }
+    let temp = TempDirectory::new();
+    for (platform, source_version) in [
+        ("8.3.27.2214", "2.20"),
+        ("8.5.1.1150", "2.21"),
+        ("8.5.1.1529", "2.21"),
+    ] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-formatted-document-visibility");
+        let cf = temp.0.join(format!("{platform}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join(platform), source_version).unwrap();
+        for name in [
+            "CovFormattedRootUserVisibleTrue",
+            "CovFormattedNestedUserVisibleTrue",
+            "CovFormattedRootUserVisibleFalse",
+            "CovFormattedNestedUserVisibleFalse",
+        ] {
+            let relative = format!("CommonForms/{name}/Ext/Form.xml");
+            let native = fs::read(set.join("native").join(&relative)).unwrap();
+            let native = std::str::from_utf8(&native).unwrap();
+            let actual = std::str::from_utf8(exported.files.get(&relative).unwrap()).unwrap();
+            let expected = field_rights(native);
+            assert_eq!(expected.is_some(), name.ends_with("False"));
+            assert_eq!(field_rights(actual), expected, "{platform}: {name}");
+        }
+    }
+}
+
+fn form_item_identities(xml: &[u8]) -> Vec<(String, String, String)> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut identities = Vec::new();
+    loop {
+        match reader.read_event().unwrap() {
+            quick_xml::events::Event::Start(element) | quick_xml::events::Event::Empty(element) => {
+                let mut name = None;
+                let mut id = None;
+                for attr in element.attributes() {
+                    let attr = attr.unwrap();
+                    let value = attr
+                        .decode_and_unescape_value(reader.decoder())
+                        .unwrap()
+                        .into_owned();
+                    match attr.key.as_ref() {
+                        b"name" => name = Some(value),
+                        b"id" => id = Some(value),
+                        _ => {}
+                    }
+                }
+                if let (Some(name), Some(id)) = (name, id) {
+                    identities.push((
+                        String::from_utf8(element.name().as_ref().to_vec()).unwrap(),
+                        name,
+                        id,
+                    ));
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    identities.sort();
+    identities
+}
+
+#[test]
+fn container_service_ids_match_native_before_child_items() {
+    let temp = TempDirectory::new();
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-context-property-combinations");
+        let cf = temp.0.join(format!("{platform}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join(platform), version).unwrap();
+        let native = read_tree(&set.join("native"));
+        let mut compared = 0;
+        for (path, bytes) in native
+            .iter()
+            .filter(|(path, _)| path.ends_with("/Form.xml"))
+        {
+            let expected = form_item_identities(bytes);
+            assert!(
+                !expected.is_empty(),
+                "{platform}/{path}: no native identities"
+            );
+            assert_eq!(
+                form_item_identities(exported.files.get(path).unwrap()),
+                expected,
+                "{platform}/{path}: complete named identity map"
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, 4);
+    }
+}
+
+#[test]
+fn stored_context_column_service_ids_match_native() {
+    let temp = TempDirectory::new();
+    for (platform, version) in [
+        ("8.3.27.2214", "2.20"),
+        ("8.5.1.1150", "2.21"),
+        ("8.5.1.1529", "2.21"),
+    ] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-stored-context-panels");
+        let cf = temp.0.join(format!("{platform}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join(platform), version).unwrap();
+        let path = "CommonForms/CovContextTableReadOnlyColumns/Ext/Form.xml";
+        let selected = |bytes: &[u8]| {
+            form_item_identities(bytes)
+                .into_iter()
+                .filter(|(_, name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "ValueКонтекстноеМеню" | "ValueРасширеннаяПодсказка"
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = selected(&fs::read(set.join("native").join(path)).unwrap());
+        assert_eq!(expected.len(), 2);
+        assert_eq!(
+            selected(exported.files.get(path).unwrap()),
+            expected,
+            "{platform}/{path}"
+        );
+    }
+}
+
+#[test]
+fn planner_service_ids_include_native_reserved_actions_panel() {
+    let temp = TempDirectory::new();
+    let set = coverage_paths::root().join("coverage/8.5.1.1529/corpus-navigation-commands");
+    let cf = temp.0.join("set.cf");
+    fs::write(
+        &cf,
+        decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let exported = cf_export(&cf, &temp.0.join("out"), "2.21").unwrap();
+    let native = read_tree(&set.join("native"));
+    let mut compared = 0;
+    for (path, bytes) in native
+        .iter()
+        .filter(|(path, _)| path.ends_with("/Form.xml"))
+    {
+        assert_eq!(
+            form_item_identities(exported.files.get(path).unwrap()),
+            form_item_identities(bytes),
+            "{path}"
+        );
+        compared += 1;
+    }
+    assert_eq!(compared, 12);
+}
+
+/// English-script configurations serialize built-in DCS setting names in
+/// English, including nested appearance and input-parameter contexts.
+#[test]
+fn english_composition_parameter_names_match_native() {
+    let temp = TempDirectory::new();
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        for name in [
+            "corpus-english-composition",
+            "corpus-english-parameter-contexts",
+            "corpus-structured-composition-contexts",
+        ] {
+            let set = coverage_paths::root()
+                .join("coverage")
+                .join(platform)
+                .join(name);
+            let cf = temp.0.join(format!("{platform}-{name}.cf"));
+            fs::write(
+                &cf,
+                decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+            )
+            .unwrap();
+            let exported =
+                cf_export(&cf, &temp.0.join(format!("{platform}-{name}")), version).unwrap();
+            let native = read_tree(&set.join("native"));
+            let mut compared = 0;
+            for (path, bytes) in native
+                .iter()
+                .filter(|(path, _)| path.ends_with("/Template.xml"))
+            {
+                assert_eq!(
+                    exported.files.get(path).unwrap(),
+                    bytes,
+                    "{platform}/{name}/{path}: complete template"
+                );
+                compared += 1;
+            }
+            assert!(compared > 0, "{platform}/{name}: no templates");
+        }
+    }
+}
+
+#[test]
+fn empty_composition_picture_values_survive_the_8_5_writer() {
+    let temp = TempDirectory::new();
+    let path = "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml";
+    let current_native = fs::read(
+        coverage_paths::root()
+            .join("coverage/8.5.1.1529/combined/native")
+            .join(path),
+    )
+    .unwrap();
+    let values = |xml: &[u8]| {
+        std::str::from_utf8(xml)
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("<dcscor:value ") && line.ends_with(":Picture\"/>"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut compared = 0;
+    for (index, set) in coverage_sets()
+        .into_iter()
+        .filter(|set| {
+            set.join("native").join(path).is_file() && set.join("configuration.cf.b64").is_file()
+        })
+        .enumerate()
+    {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let version = manifest["evidence"]["source_version"].as_str().unwrap();
+        let cf = temp.0.join(format!("{index}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join(format!("out-{index}")), version).unwrap();
+        let actual = exported.files.get(path).unwrap_or_else(|| {
+            panic!(
+                "{}: target template must be exported: {:?}",
+                manifest["set"], exported.refusal
+            )
+        });
+        let classic = fs::read(set.join("native").join(path)).unwrap();
+        let expected = values(if version == "2.21" {
+            &current_native
+        } else {
+            &classic
+        });
+        assert_eq!(expected.len(), 3);
+        assert_eq!(
+            values(actual),
+            expected,
+            "{}: complete native empty picture values",
+            manifest["set"]
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= 9,
+        "every pinned archive containing the target must be compared"
+    );
+}
+
+#[test]
+fn vertical_scroll_use_matches_complete_native_forms() {
+    let temp = TempDirectory::new();
+    for (platform, version, set_name) in [
+        ("8.3.27.2214", "2.20", "corpus-form-settings"),
+        ("8.5.1.1150", "2.21", "corpus-form-settings"),
+        ("8.5.1.1529", "2.21", "combined"),
+    ] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join(set_name);
+        let cf = temp.0.join(format!("{platform}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join(platform), version).unwrap();
+        let path = "CommonForms/CovVerticalScrollAlways/Ext/Form.xml";
+        assert_eq!(
+            exported.files.get(path).unwrap(),
+            &fs::read(set.join("native").join(path)).unwrap(),
+            "{platform}/{path}"
+        );
+    }
+}
+
+#[test]
+fn table_hierarchy_panel_location_none_matches_native_profiles() {
+    let temp = TempDirectory::new();
+    for (platform, version, set_name, expected_forms) in [
+        ("8.5.1.1150", "2.21", "combined", 5),
+        ("8.5.1.1529", "2.21", "combined", 7),
+        (
+            "8.3.27.2214",
+            "2.20",
+            "corpus-cross-observed-scalars-from85",
+            1,
+        ),
+    ] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join(set_name);
+        let cf = temp.0.join(format!("{platform}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join(platform), version).unwrap();
+        let native = read_tree(&set.join("native"));
+        let property = |bytes: &[u8]| {
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("<HierarchyPanelLocation"))
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let mut compared = 0;
+        for (path, bytes) in native
+            .iter()
+            .filter(|(path, _)| path.ends_with("TableHierarchyPanelLocation_None/Ext/Form.xml"))
+        {
+            let expected = property(bytes);
+            if version == "2.21" {
+                assert_eq!(
+                    expected,
+                    ["<HierarchyPanelLocation>None</HierarchyPanelLocation>"]
+                );
+            } else {
+                assert!(expected.is_empty());
+            }
+            assert_eq!(
+                property(exported.files.get(path).unwrap_or_else(|| panic!(
+                    "{platform}/{path}: missing output; {:?}",
+                    exported.refusal
+                ))),
+                expected,
+                "{platform}/{path}"
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, expected_forms, "{platform}");
+    }
+}
+
+#[test]
+fn every_native_hierarchy_panel_case_reaches_the_85_fact_pass() {
+    let temp = TempDirectory::new();
+    let property = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("<HierarchyPanelLocation"))
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut compared = 0;
+    for (index, set) in coverage_sets().into_iter().enumerate() {
+        let native = read_tree(&set.join("native"));
+        let wanted = native
+            .iter()
+            .filter(|(path, bytes)| path.ends_with("/Form.xml") && !property(bytes).is_empty())
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            continue;
+        }
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let version = manifest["evidence"]["source_version"].as_str().unwrap();
+        let cf = temp.0.join(format!("{index}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join(format!("out-{index}")), version).unwrap();
+        for (path, bytes) in wanted {
+            let actual = exported.files.get(path).unwrap_or_else(|| {
+                panic!(
+                    "{}/{path}: missing output; {:?}",
+                    set.display(),
+                    exported.refusal
+                )
+            });
+            assert_eq!(
+                property(actual),
+                property(bytes),
+                "{}/{path}",
+                set.display()
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 35);
+}
+
+#[test]
+fn unknown_declared_85_root_trailer_is_not_published() {
+    use ibcmd_form_body::layout_8_5_1::{Node, parse_node};
+    let temp = TempDirectory::new();
+    let set = coverage_paths::root().join("coverage/8.5.1.1150/corpus-form-bound-scalars");
+    let name = "CovBoundTableHierarchyPanelLocation_None";
+    let descriptor =
+        fs::read_to_string(set.join(format!("native/CommonForms/{name}.xml"))).unwrap();
+    let uuid = descriptor
+        .split("<CommonForm uuid=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let key = format!("{uuid}.0");
+    let input = temp.0.join("input.cf");
+    fs::write(
+        &input,
+        decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let extract = temp.0.join("extract");
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(args)
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    assert!(
+        run(&[
+            "cf".as_ref(),
+            "extract".as_ref(),
+            input.as_os_str(),
+            key.as_ref(),
+            extract.as_os_str()
+        ])
+        .status
+        .success()
+    );
+    let text = fs::read_to_string(extract.join("unpacked.bin")).unwrap();
+    let mut node = parse_node(&text).unwrap();
+    let Node::List(body) = &mut node else {
+        panic!()
+    };
+    let Node::List(root) = &mut body[1] else {
+        panic!()
+    };
+    let flag = root.len() - 12 + 2;
+    root[flag] = Node::Leaf("2".to_owned());
+    let patch = temp.0.join("patch.bin");
+    fs::write(&patch, format!("\u{feff}{}", node.to_text())).unwrap();
+    let changed = temp.0.join("changed.cf");
+    let replacement = format!("{key}={}", patch.display());
+    assert!(
+        run(&[
+            "cf".as_ref(),
+            "overlay".as_ref(),
+            input.as_os_str(),
+            changed.as_os_str(),
+            "--platform".as_ref(),
+            "8.5.1.1150".as_ref(),
+            "--raw-asset".as_ref(),
+            replacement.as_ref()
+        ])
+        .status
+        .success()
+    );
+    let out = temp.0.join("out");
+    let exported = run(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        changed.as_os_str(),
+        out.as_os_str(),
+        "--source-version".as_ref(),
+        "2.21".as_ref(),
+    ]);
+    assert!(!exported.status.success());
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&exported.stdout),
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(report.contains("unsupported or ambiguous"), "{report}");
+    assert!(
+        !out.join(format!("CommonForms/{name}/Ext/Form.xml"))
+            .exists()
+    );
+}
+
+#[test]
+fn native_task_form_events_compile() {
+    let mut refusals = Vec::new();
+    let mut compared = 0;
+    for set in coverage_sets() {
+        let native = set.join("native");
+        let tasks = native.join("Tasks");
+        if !tasks.is_dir() {
+            continue;
+        }
+        let source = ibcmd_rs::module_blob::MetadataSourceContext::new(native.clone());
+        for (path, xml) in read_tree(&tasks) {
+            if !path.ends_with("/Ext/Form.xml") {
+                continue;
+            }
+            let text = std::str::from_utf8(&xml).unwrap();
+            if !text.contains("cfg:TaskObject.") || !text.contains("<Event name=\"BeforeWrite\">") {
+                continue;
+            }
+            let items = tasks.join(path.replace("/Ext/Form.xml", "/Ext/Form"));
+            let module = fs::read(items.join("Module.bsl")).unwrap();
+            if let Err(error) = ibcmd_rs::module_blob::compile_native_form_body(
+                &xml,
+                Some(&module),
+                Some(&source),
+                Some(&items),
+            ) {
+                refusals.push(format!("{}/{path}: {error:#}", set.display()));
+            }
+            compared += 1;
+        }
+    }
+    assert_eq!(
+        compared, 9,
+        "all public native Task/BeforeWrite form profiles"
+    );
+    assert!(refusals.is_empty(), "{}", refusals.join("\n"));
+}
+
+#[test]
+fn deep_composer_binding_matches_the_complete_native_form() {
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-form-deep-bindings");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("set.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        let path = "CommonForms/CovDeepComposerBinding/Ext/Form.xml";
+        assert_eq!(
+            exported.files.get(path),
+            Some(&fs::read(set.join("native").join(path)).unwrap()),
+            "{platform}: complete deep-composer form"
+        );
+    }
+}
+
+#[test]
+fn deep_binding_native_forms_compile() {
+    let mut refusals = Vec::new();
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        for set_name in ["corpus-form-deep-bindings", "corpus-owned-catalog-forms"] {
+            let native = coverage_paths::root()
+                .join("coverage")
+                .join(platform)
+                .join(set_name)
+                .join("native");
+            let source = ibcmd_rs::module_blob::MetadataSourceContext::new(native.clone());
+            let forms = read_tree(&native)
+                .into_iter()
+                .filter(|(path, _)| {
+                    path.ends_with("/Ext/Form.xml")
+                        && ((path.contains("CovDeepComposerBinding/")
+                            || path.contains("CovDeepProductBinding/"))
+                            || path.contains("/DeepForm/")
+                            || path.contains("/DeepInputForm/"))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                forms.len(),
+                if set_name == "corpus-form-deep-bindings" {
+                    2
+                } else {
+                    3
+                },
+                "{platform}/{set_name}"
+            );
+            for (path, xml) in forms {
+                let module = native.join(path.replace("/Ext/Form.xml", "/Ext/Form/Module.bsl"));
+                let module = module.is_file().then(|| fs::read(module).unwrap());
+                let items_root = native.join(path.replace("/Ext/Form.xml", "/Ext/Form"));
+                if let Err(error) = ibcmd_rs::module_blob::compile_native_form_body(
+                    &xml,
+                    module.as_deref(),
+                    Some(&source),
+                    Some(&items_root),
+                ) {
+                    refusals.push(format!("{platform}/{set_name}/{path}: {error:#}"));
+                }
+            }
+        }
+    }
+    assert!(refusals.is_empty(), "{}", refusals.join("\n"));
+}
+
+#[test]
+fn deep_binding_paths_survive_all_public_storage_profiles() {
+    let paths = |bytes: &[u8]| {
+        String::from_utf8(bytes.to_vec())
+            .unwrap()
+            .split("<DataPath>")
+            .skip(1)
+            .map(|tail| tail.split_once("</DataPath>").unwrap().0.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut compared = 0;
+    for set in coverage_sets() {
+        if !set.join("configuration.cf.b64").is_file() {
+            continue;
+        }
+        let targets = read_tree(&set.join("native"))
+            .into_iter()
+            .filter(|(path, bytes)| {
+                path.ends_with("/Ext/Form.xml")
+                    && paths(bytes).iter().any(|value| {
+                        matches!(
+                            value.as_str(),
+                            "Report.SettingsComposer.Settings.Selection.Use"
+                                | "Object.Goods.Product.UnitOfMeasure"
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            continue;
+        }
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("set.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let version = if set
+            .components()
+            .any(|part| part.as_os_str() == "8.3.27.2214")
+        {
+            "2.20"
+        } else {
+            "2.21"
+        };
+        let exported = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+        for (path, native) in targets {
+            let actual = exported
+                .files
+                .get(&path)
+                .unwrap_or_else(|| panic!("{}/{}: target form missing", set.display(), path));
+            assert_eq!(
+                paths(actual),
+                paths(&native),
+                "{}/{}: complete DataPath values",
+                set.display(),
+                path
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 49, "all native-proven deep binding form profiles");
+}
+
+#[test]
+fn embedded_spreadsheet_cells_compile_from_public_native_forms() {
+    let coverage = coverage_paths::root().join("coverage");
+    let mut paths = Vec::new();
+    for platform in fs::read_dir(&coverage).unwrap() {
+        let platform = platform.unwrap().path();
+        if !platform.is_dir() {
+            continue;
+        }
+        for set in fs::read_dir(platform).unwrap() {
+            let path = set
+                .unwrap()
+                .path()
+                .join("native/CommonForms/CovEmbeddedSpreadsheetCells/Ext/Form.xml");
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    assert_eq!(paths.len(), 9, "all public target forms are exercised");
+    for path in paths {
+        let xml = fs::read(&path).unwrap();
+        let plain = ibcmd_form_writer::compile_native_form_body_through(&xml, None, None, None)
+            .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+        if !ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&xml) {
+            let blob = ibcmd_module_blob::deflate_raw(plain.as_bytes()).unwrap();
+            let written = ibcmd_dump::mssql_dump::extract_form_body_xml(&blob, &BTreeMap::new())
+                .expect("complete compiled native form can be read");
+            assert_eq!(
+                written.as_bytes(),
+                xml,
+                "entire form including spreadsheet contents: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn orphan_characteristics_export_matches_complete_native_trees() {
+    for (platform, source_version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-orphan-characteristics");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("configuration.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join("export"), source_version).unwrap();
+        assert!(
+            exported.refusal.is_none(),
+            "{platform}: {:?}",
+            exported.refusal
+        );
+        assert_eq!(exported.files, read_tree(&set.join("native")), "{platform}");
+    }
+}
+
+#[test]
+fn orphan_characteristics_bootstrap_matches_complete_native_trees() {
+    for (platform, source_version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-orphan-characteristics");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("configuration.cf");
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+            .arg(set.join("native"))
+            .arg(&cf)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{platform}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let exported = cf_export(&cf, &temp.0.join("export"), source_version).unwrap();
+        assert!(
+            exported.refusal.is_none(),
+            "{platform}: {:?}",
+            exported.refusal
+        );
+        assert_eq!(exported.files, read_tree(&set.join("native")), "{platform}");
+    }
+}
+
+#[test]
+fn orphan_characteristics_reject_unknown_markers_before_publication() {
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        let source = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-orphan-characteristics/native");
+        for (marker, source_attribute) in [
+            ("-3", "from=\"\""),
+            ("1", "from=\"\""),
+            ("-02", "from=\"\""),
+            ("-2147483649", "from=\"\""),
+            ("-2", ""),
+            ("-2", "from=\"Catalog.CovOrphanCharacteristics\""),
+            ("-2", "from=\" \""),
+            ("-2", "from=\"\t \""),
+            (" -2 ", "from=\"\""),
+            ("-2 ", "from=\"\""),
+        ] {
+            let temp = TempDirectory::new();
+            let tree = temp.0.join("source");
+            for (path, bytes) in read_tree(&source) {
+                let destination = tree.join(&path);
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                let bytes = if path == "Catalogs/CovOrphanCharacteristics.xml" {
+                    String::from_utf8(bytes)
+                        .unwrap()
+                        .replace(
+                            "<xr:KeyField>-2</xr:KeyField>",
+                            &format!("<xr:KeyField>{marker}</xr:KeyField>"),
+                        )
+                        .replacen(
+                            "<xr:CharacteristicTypes from=\"\">",
+                            &format!("<xr:CharacteristicTypes {source_attribute}>"),
+                            1,
+                        )
+                        .into_bytes()
+                } else {
+                    bytes
+                };
+                fs::write(destination, bytes).unwrap();
+            }
+            let cf = temp.0.join("refused.cf");
+            let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+                .arg(&tree)
+                .arg(&cf)
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "{platform}: accepted {marker} {source_attribute}"
+            );
+            assert!(!cf.exists(), "{platform}: published {marker}");
+        }
+    }
+}
+
+#[test]
+fn orphan_characteristics_reject_padded_detached_sources_and_uuids() {
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        let source = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-orphan-characteristics/native");
+        let native = read_tree(&source);
+        let descriptor = "Catalogs/CovOrphanCharacteristics.xml";
+        let original = String::from_utf8(native[descriptor].clone()).unwrap();
+        let mut cases = Vec::new();
+        for attribute in ["from=\" \"", "from=\"\t \"", ""] {
+            cases.push((
+                format!("values source {attribute:?}"),
+                original.replacen(
+                    "<xr:CharacteristicValues from=\"\">",
+                    &format!("<xr:CharacteristicValues {attribute}>"),
+                    1,
+                ),
+            ));
+        }
+        for tag in ["TypesFilterField", "ObjectField"] {
+            let open = format!("<xr:{tag}>");
+            let value = original
+                .split_once(&open)
+                .unwrap()
+                .1
+                .split_once("</")
+                .unwrap()
+                .0;
+            for padded in [format!(" {value}"), format!("{value} ")] {
+                cases.push((
+                    format!("padded {tag}"),
+                    original.replacen(
+                        &format!("{open}{value}</xr:{tag}>"),
+                        &format!("{open}{padded}</xr:{tag}>"),
+                        1,
+                    ),
+                ));
+            }
+        }
+        for replacement in [
+            "<xr:KeyField>-2<Unknown/></xr:KeyField>",
+            "<xr:KeyField Unknown=\"yes\">-2</xr:KeyField>",
+        ] {
+            cases.push((
+                replacement.to_string(),
+                original.replacen("<xr:KeyField>-2</xr:KeyField>", replacement, 1),
+            ));
+        }
+        let owner_uuid = original
+            .split_once("uuid=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        for tag in ["TypesFilterField", "ObjectField"] {
+            let open = format!("<xr:{tag}>");
+            let value = original
+                .split_once(&open)
+                .unwrap()
+                .1
+                .split_once("</")
+                .unwrap()
+                .0;
+            for uuid in ["00000000-0000-0000-0000-000000000000", owner_uuid] {
+                cases.push((
+                    format!("{tag} invalid detached UUID {uuid}"),
+                    original.replacen(
+                        &format!("{open}{value}</xr:{tag}>"),
+                        &format!("{open}0:{uuid}</xr:{tag}>"),
+                        1,
+                    ),
+                ));
+            }
+        }
+        for (label, changed) in cases {
+            let temp = TempDirectory::new();
+            let tree = temp.0.join("source");
+            for (path, bytes) in &native {
+                let destination = tree.join(path);
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                fs::write(
+                    destination,
+                    if path == descriptor {
+                        changed.as_bytes()
+                    } else {
+                        bytes
+                    },
+                )
+                .unwrap();
+            }
+            let cf = temp.0.join("refused.cf");
+            let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+                .arg(&tree)
+                .arg(&cf)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{platform}: accepted {label}");
+            assert!(!cf.exists(), "{platform}: published {label}");
+        }
+    }
+}
+
+#[test]
+fn orphan_characteristics_reject_hidden_duplicate_envelopes() {
+    let mut failures = Vec::new();
+    for platform in ["8.3.27.2214", "8.5.1.1150"] {
+        let source = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-orphan-characteristics/native");
+        let native = read_tree(&source);
+        let descriptor = "Catalogs/CovOrphanCharacteristics.xml";
+        let original = String::from_utf8(native[descriptor].clone()).unwrap();
+        let start = original.find("<Characteristics>").unwrap();
+        let end = original[start..].find("</Characteristics>").unwrap()
+            + start
+            + "</Characteristics>".len();
+        let block = &original[start..end];
+        let without = format!("{}{}", &original[..start], &original[end..]);
+        let owner_start = original.find("<Catalog ").unwrap();
+        let owner_end = original.find("</Catalog>").unwrap() + "</Catalog>".len();
+        let mut cases = vec![
+            (
+                "disguised filter wrapper",
+                without.replace(
+                    "</Catalog>",
+                    &format!("<TypesFilterValue>{block}</TypesFilterValue></Catalog>"),
+                ),
+            ),
+            (
+                "orphan in first XML root",
+                format!(
+                    "{}{}",
+                    original,
+                    &without[without.find("<MetaDataObject ").unwrap()..]
+                ),
+            ),
+            (
+                "orphan in last XML root",
+                format!(
+                    "{}{}",
+                    without,
+                    &original[original.find("<MetaDataObject ").unwrap()..]
+                ),
+            ),
+            (
+                "hidden block after empty canonical block",
+                without
+                    .replace("</Properties>", "<Characteristics/></Properties>")
+                    .replace(
+                        "</Catalog>",
+                        &format!("<Unknown>{block}</Unknown></Catalog>"),
+                    ),
+            ),
+            (
+                "hidden block outside Properties",
+                without.replace(
+                    "</Catalog>",
+                    &format!("<Unknown>{block}</Unknown></Catalog>"),
+                ),
+            ),
+            (
+                "duplicate Properties",
+                without.replace(
+                    "</Catalog>",
+                    &format!("<Properties>{block}</Properties></Catalog>"),
+                ),
+            ),
+            (
+                "foreign duplicate Properties",
+                without.replace(
+                    "</Catalog>",
+                    &format!("<Properties xmlns=\"urn:unknown\">{block}</Properties></Catalog>"),
+                ),
+            ),
+            (
+                "foreign hidden Characteristics",
+                without.replace(
+                    "</Catalog>",
+                    &format!(
+                        "<Properties>{}</Properties></Catalog>",
+                        block.replace(
+                            "<Characteristics>",
+                            "<Characteristics xmlns=\"urn:unknown\">"
+                        )
+                    ),
+                ),
+            ),
+            (
+                "duplicate owner",
+                without.replace(
+                    "</MetaDataObject>",
+                    &format!("{}</MetaDataObject>", &original[owner_start..owner_end]),
+                ),
+            ),
+        ];
+        for closing in [
+            "</MetaDataObject>",
+            "</Catalog>",
+            "</Properties>",
+            "</Characteristics>",
+            "</xr:Characteristic>",
+            "</xr:CharacteristicTypes>",
+            "</xr:KeyField>",
+        ] {
+            let start = original.find("<MetaDataObject ").unwrap();
+            let end = original.find(closing).unwrap();
+            cases.push((closing, format!("{}{}", without, &original[start..end])));
+        }
+        for (direct, unfinished, value) in [
+            (
+                "direct marker then tail",
+                "direct marker then tail at EOF",
+                "-2<Unknown>tail</Unknown>",
+            ),
+            (
+                "descendant marker then tail",
+                "descendant marker then tail at EOF",
+                "<Unknown>-2</Unknown><Extra>tail</Extra>",
+            ),
+            (
+                "wrapped marker",
+                "wrapped marker at EOF",
+                "<Unknown>-2</Unknown>",
+            ),
+            (
+                "split marker",
+                "split marker at EOF",
+                "<Unknown>-</Unknown><Unknown>2</Unknown>",
+            ),
+            (
+                "mixed prefix",
+                "mixed prefix at EOF",
+                "-<Unknown>2</Unknown>",
+            ),
+            (
+                "mixed suffix",
+                "mixed suffix at EOF",
+                "<Unknown>-</Unknown>2",
+            ),
+            (
+                "wrapped CDATA",
+                "wrapped CDATA at EOF",
+                "<Unknown><![CDATA[-2]]></Unknown>",
+            ),
+            (
+                "mixed CDATA",
+                "mixed CDATA at EOF",
+                "<Unknown>-</Unknown><![CDATA[2]]>",
+            ),
+        ] {
+            let changed = original.replacen(
+                "<xr:KeyField>-2</xr:KeyField>",
+                &format!("<xr:KeyField>{value}</xr:KeyField>"),
+                1,
+            );
+            cases.push((direct, changed.clone()));
+            let start = changed.find("<MetaDataObject ").unwrap();
+            let end = changed.find("</MetaDataObject>").unwrap();
+            cases.push((unfinished, format!("{}{}", without, &changed[start..end])));
+        }
+        for (label, changed) in cases {
+            let temp = TempDirectory::new();
+            let tree = temp.0.join("source");
+            for (path, bytes) in &native {
+                let destination = tree.join(path);
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                fs::write(
+                    destination,
+                    if path == descriptor {
+                        changed.as_bytes()
+                    } else {
+                        bytes
+                    },
+                )
+                .unwrap();
+            }
+            let cf = temp.0.join("refused.cf");
+            let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .env("PATH", "")
+                .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+                .arg(&tree)
+                .arg(&cf)
+                .output()
+                .unwrap();
+            if output.status.success() || cf.exists() {
+                failures.push(format!(
+                    "{platform}: {label}: exit={:?}, published={}",
+                    output.status.code(),
+                    cf.exists()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn orphan_characteristics_accept_equivalent_text_and_keep_filter_value_outside_identity() {
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let source = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-orphan-characteristics/native");
+        let native = read_tree(&source);
+        let descriptor = "Catalogs/CovOrphanCharacteristics.xml";
+        let original = String::from_utf8(native[descriptor].clone()).unwrap();
+        for (label, value) in [
+            ("CDATA", "<![CDATA[-2]]>"),
+            ("split CDATA suffix", "-<![CDATA[2]]>"),
+            ("split CDATA prefix", "<![CDATA[-]]>2"),
+            ("entity", "&#45;2"),
+            ("filter string", "-1"),
+            ("UUID text", "-1"),
+            ("UUID split CDATA", "-1"),
+        ] {
+            let temp = TempDirectory::new();
+            let tree = temp.0.join("source");
+            let mut changed = original.replacen(
+                "<xr:KeyField>-2</xr:KeyField>",
+                &format!("<xr:KeyField>{value}</xr:KeyField>"),
+                1,
+            );
+            let mut expected = native.clone();
+            if label == "filter string" {
+                changed = changed.replace(
+                    "<xr:TypesFilterValue xsi:type=\"xs:boolean\">true</xr:TypesFilterValue>",
+                    "<xr:TypesFilterValue xsi:type=\"xs:string\">-2</xr:TypesFilterValue>",
+                );
+                expected.insert(descriptor.to_string(), changed.as_bytes().to_vec());
+            }
+            if label.starts_with("UUID") {
+                let tag = "<xr:TypesFilterField>";
+                let old = original
+                    .split_once(tag)
+                    .unwrap()
+                    .1
+                    .split_once("</")
+                    .unwrap()
+                    .0;
+                let uuid = "0:11111111-2111-4111-8111-111111111111";
+                let lexical = if label == "UUID split CDATA" {
+                    "0:11111111<![CDATA[-2]]>111-4111-8111-111111111111"
+                } else {
+                    uuid
+                };
+                let canonical = changed.replacen(old, uuid, 1);
+                changed = changed.replacen(old, lexical, 1);
+                expected.insert(descriptor.to_string(), canonical.as_bytes().to_vec());
+            }
+            for (path, bytes) in &native {
+                let destination = tree.join(path);
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                fs::write(
+                    destination,
+                    if path == descriptor {
+                        changed.as_bytes()
+                    } else {
+                        bytes
+                    },
+                )
+                .unwrap();
+            }
+            let cf = temp.0.join("result.cf");
+            let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .env("PATH", "")
+                .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+                .arg(&tree)
+                .arg(&cf)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{platform}: {label}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let exported = cf_export(&cf, &temp.0.join("export"), version).unwrap();
+            assert!(exported.refusal.is_none(), "{platform}: {label}");
+            assert_eq!(exported.files, expected, "{platform}: {label}");
         }
     }
 }

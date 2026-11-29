@@ -343,6 +343,11 @@ mod tests {
     }
     #[test]
     fn sql_main_view_reads_configsave_and_uses_unfiltered_main_export() {
+        if crate::test_process::isolated_engine_test(
+            "stored_objects::version_status::tests::sql_main_view_reads_configsave_and_uses_unfiltered_main_export",
+        ) {
+            return;
+        }
         let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sql = crate::sql::SqlExec::with_client(
             crate::sql::SqlExec::detached("no network").target().clone(),

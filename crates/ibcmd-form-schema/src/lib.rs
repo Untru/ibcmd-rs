@@ -9,6 +9,8 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+pub mod embedded_spreadsheet;
+
 /// Placeholder for a trailing member a short record or property-bag revision
 /// does not carry.  Deliberately unparseable as a 1C scalar, quoted string or
 /// block, so a reader that reaches one refuses (doctrine point 2) instead of
@@ -19,6 +21,16 @@
 /// revision does not reach is *absent*, which is a different answer from
 /// *malformed*.
 pub const FORM_ABSENT_MEMBER: &str = "\u{1}absent";
+
+mod root_v85_trailer;
+pub use root_v85_trailer::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
+
+mod table_hierarchy;
+pub use table_hierarchy::FormTableHierarchyPanelLocationSchema;
+
+/// Selection's boolean Use member in a settings-composer binding. Both
+/// public deep-binding native records store this member after Settings/Selection.
+pub const FORM_SETTINGS_SELECTION_USE_MEMBER: (&str, &str) = ("Use", "10000");
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormChildItemKind {
@@ -665,6 +677,12 @@ impl FormPopupColorSchema {
     }
 }
 
+/// The managed form's built-in navigator group is never published, and its
+/// anonymous service items do not take part in emitted item numbering.
+pub fn form_item_is_hidden_navigator(wrapper: &str, kind: &str) -> bool {
+    matches!((wrapper, kind), ("22", "7"))
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct FormNestedAutoCommandBarSchema {
     marker: FormAutoCommandBarMarker,
@@ -764,7 +782,11 @@ impl FormRootAutoCommandBarSchema {
     /// two routes select the same record wherever the `-1` one selects any.
     pub fn from_raw_layout(wrapper: &str, item_id: &str, fields: &[&str]) -> Option<Self> {
         const AUTO_COMMAND_BAR_DISCRIMINATOR_SLOT: usize = 5;
-        if wrapper != "22" {
+        let legacy_root = wrapper == "19"
+            && item_id == "-1"
+            && fields.len() == 27
+            && fields.get(AUTO_COMMAND_BAR_DISCRIMINATOR_SLOT) == Some(&"9");
+        if wrapper != "22" && !legacy_root {
             return None;
         }
         if item_id != "-1"
@@ -777,7 +799,7 @@ impl FormRootAutoCommandBarSchema {
         }
         let marker = match fields.get(FormNestedAutoCommandBarSchema::MARKER_SLOT) {
             Some(raw) => Some(
-                parse_root_auto_command_bar_marker(raw)
+                parse_revision_one_auto_command_bar_marker(raw)
                     .or_else(|| parse_nested_auto_command_bar_marker(raw))?,
             ),
             None => None,
@@ -828,6 +850,10 @@ fn parse_auto_command_bar_marker_fields<const N: usize>(raw: &str) -> Option<[&s
 }
 
 fn parse_nested_auto_command_bar_marker(raw: &str) -> Option<FormAutoCommandBarMarker> {
+    // Revision one is shared by the root and nested panels in 8.5 records.
+    if let Some(marker) = parse_revision_one_auto_command_bar_marker(raw) {
+        return Some(marker);
+    }
     let marker = parse_auto_command_bar_marker_fields::<3>(raw)?;
     if marker[0] != "0" {
         return None;
@@ -850,7 +876,7 @@ fn parse_nested_auto_command_bar_marker(raw: &str) -> Option<FormAutoCommandBarM
     })
 }
 
-fn parse_root_auto_command_bar_marker(raw: &str) -> Option<FormAutoCommandBarMarker> {
+fn parse_revision_one_auto_command_bar_marker(raw: &str) -> Option<FormAutoCommandBarMarker> {
     let marker = parse_auto_command_bar_marker_fields::<4>(raw)?;
     if marker[0] != "1" || marker[3] != "0" {
         return None;
@@ -907,6 +933,24 @@ mod nested_auto_command_bar_tests {
         assert_eq!(configured.horizontal_align(), Some("Right"));
         assert!(!configured.autofill());
         assert!(!configured.is_empty_shape());
+    }
+
+    #[test]
+    fn revision_one_nested_command_bars_preserve_empty_and_configured_shapes() {
+        let empty = parse(&fixture("{1,0,1,0}", 29), Some("9")).unwrap();
+        assert!(empty.is_empty_shape());
+        assert!(empty.autofill());
+        assert_eq!(empty.horizontal_align(), None);
+        for marker in ["{1,2,1,0}", "{1,0,0,0}"] {
+            assert!(
+                !parse(&fixture(marker, 29), Some("9"))
+                    .unwrap()
+                    .is_empty_shape()
+            );
+        }
+        for marker in ["{1,0,1,1}", "{1,0,1}", "{1,0,1,0,0}", "{2,0,1,0}"] {
+            assert!(parse(&fixture(marker, 29), Some("9")).is_none(), "{marker}");
+        }
     }
 
     #[test]
@@ -2689,7 +2733,7 @@ pub struct FormControlBorderSchema {
 impl FormControlBorderSchema {
     pub fn options_slot(item_tag: &str, top_level_offset: usize) -> Option<usize> {
         match item_tag {
-            "LabelField" | "PictureField" if top_level_offset <= 1 => {
+            "LabelField" | "PictureField" | "PeriodField" if top_level_offset <= 1 => {
                 Some(FormFieldSchema::OPTIONS_BASE_SLOT + top_level_offset)
             }
             "CalendarField" if top_level_offset == 0 => Some(FormFieldSchema::OPTIONS_BASE_SLOT),
@@ -2738,6 +2782,11 @@ impl FormControlBorderSchema {
             ("37", 59, "CalendarField", 0, Some("8"), 24, Some("6")) => {
                 (18, FormControlBorderStyle::Single)
             }
+            ("37", 59, "PeriodField", 0, Some("18"), 14, Some("2"))
+            | ("37", 60, "PeriodField", 1, Some("18"), 14, Some("2")) => (
+                FormPeriodFieldSchema::BORDER,
+                FormControlBorderStyle::Single,
+            ),
             _ => return None,
         };
         Some(Self {
@@ -2783,8 +2832,7 @@ impl FormControlBorderSchema {
             && tuple.first().map(|field| field.trim()) == Some("3")
             && tuple.get(1).map(|field| field.trim()) == Some("1")
             && tuple.get(2).map(|field| field.trim()) == Some("{-18}")
-            && tuple.get(3).map(|field| field.trim()) == Some("1")
-            && tuple.get(4).map(|field| field.trim()) == Some("1")
+            && matches!((tuple[3].trim(), tuple[4].trim()), ("0", "0") | ("1", "1"))
             && tuple.get(5).map(|field| field.trim()) == Some("0"))
         .then_some(FormControlBorder {
             style: FormControlBorderStyle::WithoutBorder,
@@ -3510,6 +3558,7 @@ impl FormFieldTitleLocationSchema {
             "GraphicalSchemaField" => "14",
             "HTMLDocumentField" => "15",
             "FormattedDocumentField" => "17",
+            "PeriodField" => "18",
             // Slot 7 reads `0` on all five `PDFDocumentField` items of UT
             // 11.5.27.75 and the platform writes `<TitleLocation>None</TitleLocation>`
             // on all five, the same code-to-value pair the other field kinds use.
@@ -4085,6 +4134,10 @@ impl FormChildItemEventCollectionSchema {
                 (FORM_GRAPHICAL_SCHEMA_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
             ],
             FormChildItemEventCollectionOwner::PlannerField => &[
+                (
+                    "b34abb58-ee89-4119-945c-6432e9ef04a9",
+                    "CommandGenerateProcessing",
+                ),
                 (FORM_ITEM_DRAG_CHECK_EVENT_UUID, "DragCheck"),
                 (FORM_ITEM_DRAG_START_EVENT_UUID, "DragStart"),
                 (FORM_ITEM_DRAG_END_EVENT_UUID, "DragEnd"),
@@ -4104,6 +4157,7 @@ impl FormChildItemEventCollectionSchema {
                 (FORM_PLANNER_ON_ACTIVATE_EVENT_UUID, "OnActivate"),
             ],
             FormChildItemEventCollectionOwner::ChartField => &[
+                ("97b47b15-7987-4fb4-915f-3ed53d69adfa", "OnActivate"),
                 (FORM_CHART_SELECTION_EVENT_UUID, "Selection"),
                 (FORM_CHART_DETAIL_PROCESSING_EVENT_UUID, "DetailProcessing"),
             ],
@@ -4144,6 +4198,179 @@ pub fn form_output_code(value: Option<&str>) -> Option<&'static str> {
         Some("1") => Some("Enable"),
         Some("2") => Some("Disable"),
         _ => None,
+    }
+}
+
+/// The unchanged period-field property bag of the public native form corpus.
+/// Both saved editions use revision 2 and fourteen members. Native controls
+/// on 8.3.27.2214 and 8.5.1.1529 vary the geometry independently of the
+/// common field record.
+/// Geographical schema field item tag schema shared by form-body decode/dispatch.
+pub struct FormGeographicalSchemaFieldSchema;
+
+impl FormGeographicalSchemaFieldSchema {
+    pub const XML_TAG: &'static str = "GeographicalSchemaField";
+
+    pub fn is_item_tag(tag: &str) -> bool {
+        tag == Self::XML_TAG
+    }
+}
+
+pub struct FormPeriodFieldSchema;
+
+impl FormPeriodFieldSchema {
+    pub const XML_NAMESPACE: &'static [u8] = b"http://v8.1c.ru/8.3/xcf/logform";
+    pub const XML_TAG: &'static str = "PeriodField";
+    pub const XML_ATTRIBUTE_COUNT: usize = 2;
+    pub fn is_item_tag(tag: &str) -> bool {
+        tag == Self::XML_TAG
+    }
+    pub const WIDTH: usize = 1;
+    pub const HEIGHT: usize = 2;
+    pub const FONT: usize = 3;
+    pub const TEXT_COLOR: usize = 4;
+    pub const EVENTS: usize = 5;
+    pub const HORIZONTAL_STRETCH: usize = 6;
+    pub const VERTICAL_STRETCH: usize = 7;
+    pub const BORDER: usize = 8;
+    pub const AUTO_MAX_WIDTH: usize = 9;
+    pub const MAX_WIDTH: usize = 10;
+    pub const AUTO_MAX_HEIGHT: usize = 12;
+    pub const MAX_HEIGHT: usize = 13;
+
+    pub fn supports_xml_property(name: &str) -> bool {
+        matches!(
+            name,
+            "Width"
+                | "Height"
+                | "HorizontalStretch"
+                | "VerticalStretch"
+                | "AutoMaxWidth"
+                | "MaxWidth"
+                | "AutoMaxHeight"
+                | "MaxHeight"
+                | "ContextMenu"
+                | "ExtendedTooltip"
+        )
+    }
+
+    pub fn xml_attribute_is_measured(name: &[u8], value: &str) -> bool {
+        match name {
+            b"name" => !value.is_empty(),
+            b"id" => value.parse::<i64>().is_ok_and(|id| id > 0),
+            _ => false,
+        }
+    }
+
+    pub fn is_xml_service_property(name: &str) -> bool {
+        matches!(name, "ContextMenu" | "ExtendedTooltip")
+    }
+
+    pub fn xml_scalar_is_measured(name: &str, value: &str) -> bool {
+        let value = value.trim();
+        match name {
+            "Width" | "Height" | "MaxWidth" | "MaxHeight" => value
+                .parse::<u32>()
+                .is_ok_and(|number| number.to_string() == value),
+            "HorizontalStretch" | "VerticalStretch" | "AutoMaxWidth" | "AutoMaxHeight" => {
+                matches!(value, "true" | "false")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn events_are_measured(events: &str) -> bool {
+        events
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            == "{0,1,0}"
+    }
+
+    pub fn record_header_is_measured(fields: &[&str]) -> bool {
+        let offset = usize::from(fields.get(5).is_some_and(|value| value.starts_with('{')));
+        offset == 0
+            && Self::has_item_namespace(fields)
+            && Self::identity_tuple(fields)
+                .is_some_and(|(id, _)| id.trim().parse::<i64>().is_ok_and(|id| id > 0))
+            && fields
+                .get(6)
+                .and_then(|name| name.strip_prefix('"')?.strip_suffix('"'))
+                .is_some_and(|name| !name.is_empty())
+            && matches!(
+                (fields.first().copied(), fields.len().saturating_sub(offset)),
+                (Some("37"), 59) | (Some("48"), 74)
+            )
+    }
+
+    pub fn options_slot_for_record(fields: &[&str]) -> Option<usize> {
+        let known_wrapper = matches!(fields.first().copied(), Some("37" | "48"));
+        if !(Self::has_item_namespace(fields)
+            || known_wrapper && Self::identity_tuple(fields).is_some())
+        {
+            return None;
+        }
+        let offset = usize::from(fields.get(5).is_some_and(|value| value.starts_with('{')));
+        (fields.get(5 + offset).copied() == Some("18"))
+            .then_some(FormFieldSchema::OPTIONS_BASE_SLOT + offset)
+    }
+
+    fn has_item_namespace(fields: &[&str]) -> bool {
+        Self::identity_tuple(fields).is_some_and(|(_, class)| {
+            class
+                .trim()
+                .eq_ignore_ascii_case("02023637-7868-4a5f-8576-835a76e0c9ba")
+        })
+    }
+
+    fn identity_tuple<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
+        fields
+            .get(1)
+            .and_then(|identity| identity.strip_prefix('{')?.strip_suffix('}'))
+            .and_then(|identity| identity.split_once(','))
+            .filter(|(_, class)| !class.chars().any(|ch| matches!(ch, ',' | '{' | '}')))
+    }
+
+    pub fn item_tag_from_raw_layout(wrapper: &str, fields: &[&str]) -> Option<&'static str> {
+        (matches!(wrapper, "37" | "48") && Self::options_slot_for_record(fields).is_some())
+            .then_some(Self::XML_TAG)
+    }
+
+    /// Admit the measured geometry cohort; event and appearance variants
+    /// remain errors until independently measured rather than disappearing.
+    pub fn options_are_measured(options: &[&str]) -> bool {
+        if options.len() != 14 || options.first().copied() != Some("2") {
+            return false;
+        }
+        let compact = |value: &str| {
+            value
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        [Self::WIDTH, Self::HEIGHT, Self::MAX_WIDTH, Self::MAX_HEIGHT]
+            .iter()
+            .all(|slot| options[*slot].parse::<u32>().is_ok())
+            && [
+                Self::HORIZONTAL_STRETCH,
+                Self::VERTICAL_STRETCH,
+                Self::AUTO_MAX_WIDTH,
+                Self::AUTO_MAX_HEIGHT,
+            ]
+            .iter()
+            .all(|slot| matches!(options[*slot], "0" | "1"))
+            && matches!(
+                compact(options[Self::FONT]).as_str(),
+                "{7,3,0,1,100}" | "{8,3,0,1,100}"
+            )
+            && matches!(
+                compact(options[Self::TEXT_COLOR]).as_str(),
+                "{3,4,{0}}" | "{4,4,{0},4}"
+            )
+            && compact(options[Self::EVENTS]) == "{0,1,0}"
+            && compact(options[Self::BORDER])
+                == "{3,0,{0},1,1,0,48312c09-257f-4b29-b280-284dd89efc1e}"
+            && options[11] == "0"
     }
 }
 
@@ -4193,6 +4420,7 @@ impl FormFieldSchema {
             "14" => Some("GraphicalSchemaField"),
             "15" => Some("HTMLDocumentField"),
             "17" => Some("FormattedDocumentField"),
+            "18" => Some("PeriodField"),
             _ => None,
         }
     }
@@ -4211,6 +4439,7 @@ impl FormFieldSchema {
                 | "GraphicalSchemaField"
                 | "HTMLDocumentField"
                 | "FormattedDocumentField"
+                | "PeriodField"
         )
     }
 
@@ -4272,6 +4501,16 @@ impl FormFieldSchema {
             // neither element on any of their 89 items and read the unset shape
             // in both slots throughout.
             "FormattedDocumentField" => ("17", 16, "1", Some(6), Some(7), Some(8)),
+            // The public native managed-form corpus in both saved editions
+            // uses this unchanged fourteen-member period-field bag.
+            "PeriodField" => (
+                "18",
+                14,
+                "2",
+                Some(FormPeriodFieldSchema::TEXT_COLOR),
+                None,
+                None,
+            ),
             // The PDF viewer field carries one member more than the other
             // field kinds at the same head offset: all five of UT
             // 11.5.27.75's `PDFDocumentField` items spell a 60-member
@@ -5440,6 +5679,10 @@ impl FormChildItemUserVisibleSchema {
     /// declared member `<n>` may name roles that override the common answer.
     /// This function validates the record shape that puts a tuple at that
     /// slot and passes the caller's reading of it straight through.
+    ///
+    /// Public native formatted-document visibility cases carry the same
+    /// 60-member wrapper-37 prefix in root and nested fields, with both
+    /// common true (omitted XML) and false (an explicit rights element).
     pub fn from_raw_layout<T>(
         wrapper: &str,
         field_count: usize,
@@ -5465,6 +5708,7 @@ impl FormChildItemUserVisibleSchema {
                 | "CheckBoxField"
                 | "RadioButtonField"
                 | "TextDocumentField"
+                | "FormattedDocumentField"
                 | "SpreadSheetDocumentField",
                 1,
                 Some("1"),
@@ -6602,10 +6846,56 @@ impl FormRootGroupingSchema {
     }
 }
 
+/// Native root scrolling uses a qualifier and a mode, not one repeated code.
+/// The public form-settings `use` case stores 1/1 on 8.3.27 and 8.5.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FormRootVerticalScroll {
+    Use,
+    UseIfNecessary,
+    UseWithoutStretch,
+}
+
+impl FormRootVerticalScroll {
+    pub fn from_xml(value: &str) -> Option<Self> {
+        match value {
+            "use" => Some(Self::Use),
+            "useIfNecessary" => Some(Self::UseIfNecessary),
+            "useWithoutStretch" => Some(Self::UseWithoutStretch),
+            _ => None,
+        }
+    }
+
+    pub const fn xml(self) -> &'static str {
+        match self {
+            Self::Use => "use",
+            Self::UseIfNecessary => "useIfNecessary",
+            Self::UseWithoutStretch => "useWithoutStretch",
+        }
+    }
+
+    pub const fn storage_parts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Use => ("1", "1"),
+            Self::UseIfNecessary => ("2", "2"),
+            Self::UseWithoutStretch => ("0", "3"),
+        }
+    }
+
+    fn from_storage(qualifier: &str, mode: &str) -> Option<Self> {
+        match (qualifier, mode) {
+            ("1", "1") => Some(Self::Use),
+            ("2", "2") => Some(Self::UseIfNecessary),
+            ("0", "3") => Some(Self::UseWithoutStretch),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct FormRootVerticalScrollSchema {
     qualifier_slot: usize,
     mode_slot: usize,
+    complete_trailer: bool,
 }
 
 impl FormRootVerticalScrollSchema {
@@ -6627,18 +6917,99 @@ impl FormRootVerticalScrollSchema {
         Some(Self {
             qualifier_slot: Self::QUALIFIER_SLOT.checked_add(blocks)?,
             mode_slot: Self::MODE_SLOT.checked_add(blocks)?,
+            complete_trailer: true,
+        })
+    }
+
+    /// Overlay reads native 8.5's unchanged core before its appended tail.
+    /// Historical partial root-59 overlays retain the two pre-existing modes;
+    /// the newly supported `use` value requires a complete evidenced trailer.
+    pub fn from_overlay_layout(
+        root_discriminator: Option<&str>,
+        trailer: &[&str],
+        value: FormRootVerticalScroll,
+    ) -> Option<Self> {
+        if let Some(schema) = Self::from_raw_layout(root_discriminator, trailer) {
+            return Some(schema);
+        }
+        if root_discriminator != Some("59") {
+            return None;
+        }
+        const V85_APPENDED_FIELDS: usize = 12;
+        const VERSION_FROM_CORE_END: usize = 2;
+        const LEGACY_PARTIAL_FIELDS: usize = 17;
+        if let Some(core_len) = trailer.len().checked_sub(V85_APPENDED_FIELDS) {
+            let core = &trailer[..core_len];
+            if let Some(blocks) = form_root_trailer_optional_blocks(Some("50"), core)
+                && core
+                    .get(core_len.checked_sub(VERSION_FROM_CORE_END)?)
+                    .is_some_and(|marker| marker.trim() == "{59,0}")
+            {
+                return Some(Self {
+                    qualifier_slot: Self::QUALIFIER_SLOT.checked_add(blocks)?,
+                    mode_slot: Self::MODE_SLOT.checked_add(blocks)?,
+                    complete_trailer: true,
+                });
+            }
+        }
+        if value != FormRootVerticalScroll::Use
+            && trailer.len() == LEGACY_PARTIAL_FIELDS
+            && matches!(trailer, [empty, second_empty, count, ..]
+                if empty.trim() == "\"\"" && second_empty.trim() == "\"\"" && count.trim() == "0")
+        {
+            return Some(Self {
+                qualifier_slot: Self::QUALIFIER_SLOT,
+                mode_slot: Self::MODE_SLOT,
+                complete_trailer: false,
+            });
+        }
+        None
+    }
+
+    /// Locate a root-59 overlay by its bounded trailer, including when there
+    /// are no ordinary child items for the historical pair walker to find.
+    pub fn locate_native_overlay(
+        fields: &[&str],
+        value: FormRootVerticalScroll,
+    ) -> Option<(usize, Self)> {
+        if fields.first().map(|field| field.trim()) != Some("59") {
+            return None;
+        }
+        fields.iter().enumerate().find_map(|(start, _)| {
+            Self::from_overlay_layout(Some("59"), &fields[start..], value)
+                .map(|schema| (start, schema))
         })
     }
 
     pub fn vertical_scroll(self, trailer: &[&str]) -> Option<&'static str> {
-        match (
-            trailer.get(self.qualifier_slot).map(|field| field.trim()),
-            trailer.get(self.mode_slot).map(|field| field.trim()),
-        ) {
-            (Some("2"), Some("2")) => Some("useIfNecessary"),
-            (Some("0"), Some("3")) => Some("useWithoutStretch"),
-            _ => None,
+        let value = FormRootVerticalScroll::from_storage(
+            trailer.get(self.qualifier_slot)?.trim(),
+            trailer.get(self.mode_slot)?.trim(),
+        )?;
+        (self.complete_trailer || value != FormRootVerticalScroll::Use).then_some(value.xml())
+    }
+
+    /// Both edits are derived from the same bounded trailer. Unknown input
+    /// pairs refuse before either member is replaced; 0/0 is the omitted value.
+    pub fn assignments(
+        self,
+        trailer: &[&str],
+        value: FormRootVerticalScroll,
+    ) -> Option<[(usize, &'static str); 2]> {
+        if !self.complete_trailer && value == FormRootVerticalScroll::Use {
+            return None;
         }
+        let qualifier = trailer.get(self.qualifier_slot)?.trim();
+        let mode = trailer.get(self.mode_slot)?.trim();
+        let original = FormRootVerticalScroll::from_storage(qualifier, mode);
+        if (qualifier, mode) != ("0", "0")
+            && (original.is_none()
+                || (!self.complete_trailer && original == Some(FormRootVerticalScroll::Use)))
+        {
+            return None;
+        }
+        let (qualifier, mode) = value.storage_parts();
+        Some([(self.qualifier_slot, qualifier), (self.mode_slot, mode)])
     }
 }
 
@@ -6900,6 +7271,16 @@ pub fn form_calendar_selection_mode_code(value: Option<&str>) -> Option<&'static
     }
 }
 
+/// The measured 8.5.1.1529 options of an unconfigured geographical schema field.
+pub const GEOGRAPHICAL_SCHEMA_DEFAULT_OPTIONS: &str =
+    "{2,50,10,1,1,0,{0,1,0},{4,4,{0},4},1,0,0,1,0}";
+
+/// The two stored exclusions that 8.5.1.1529 writes as FormattedString.
+pub const SPREADSHEET_FORMATTED_STRING_EXCLUSION: [&str; 2] = [
+    "7101b64b-3ee6-4bb8-a6b4-f80ffc54122e",
+    "96a49a89-ccb4-4b16-8e6e-1b0e678f67a1",
+];
+
 /// Track-bar option member 11, shared with `FormSpecialFieldSchema::marking_appearance`.
 /// Управление задачами Reports/узПланированиеПроекта/Forms/ФормаУправляемая
 /// stores 0 for DontShow; the omitted/default spelling stores 2.
@@ -6907,6 +7288,7 @@ pub fn form_track_bar_marking_appearance_code(value: Option<&str>) -> Option<&'s
     match value {
         None => Some("2"),
         Some("TopLeft") => Some("1"),
+        Some("BothSides") => Some("3"),
         Some("DontShow") => Some("0"),
         _ => None,
     }
@@ -7139,6 +7521,7 @@ impl FormSpecialFieldSchema {
         match (self.kind, options.get(11).map(|field| field.trim())) {
             (FormSpecialFieldKind::TrackBar, Some("0")) => Some("DontShow"),
             (FormSpecialFieldKind::TrackBar, Some("1")) => Some("TopLeft"),
+            (FormSpecialFieldKind::TrackBar, Some("3")) => Some("BothSides"),
             _ => None,
         }
     }
@@ -7279,11 +7662,11 @@ impl FormSpecialFieldSchema {
     /// 148 bars with no XML property and `0` on the sole bar whose native XML
     /// says `Broken`. Other codes remain unread.
     pub fn representation(self, options: &[&str]) -> Option<&'static str> {
-        matches!(
-            (self.kind, options.get(8).map(|field| field.trim())),
-            (FormSpecialFieldKind::ProgressBar, Some("0"))
-        )
-        .then_some("Broken")
+        match (self.kind, options.get(8).map(|field| field.trim())) {
+            (FormSpecialFieldKind::ProgressBar, Some("0")) => Some("Broken"),
+            (FormSpecialFieldKind::ProgressBar, Some("2")) => Some("BrokenTilt"),
+            _ => None,
+        }
     }
 }
 
@@ -9950,12 +10333,20 @@ pub fn form_nondefault_percent_scale(value: &str) -> Option<String> {
 /// token keeps the binding walker independent of the query punctuation.
 pub enum FormQueryLexeme {
     MemberSeparator,
+    OpenParenthesis,
+    CloseParenthesis,
+    OpenBrace,
+    CloseBrace,
     Other,
 }
 impl FormQueryLexeme {
     pub fn classify(token: &str) -> Self {
         match token {
             "." => Self::MemberSeparator,
+            "(" => Self::OpenParenthesis,
+            ")" => Self::CloseParenthesis,
+            "{" => Self::OpenBrace,
+            "}" => Self::CloseBrace,
             _ => Self::Other,
         }
     }
@@ -10050,7 +10441,27 @@ impl FormStandardBindingMember {
 pub fn form_planner_standard_command_suffix(uuid: &str) -> Option<&'static str> {
     match uuid {
         "2c75e90f-36f0-48c8-913d-0d92afdb4b93" => Some("Preview"),
+        "8e2632b7-adee-4525-9254-7c4d971944de" => Some("Back"),
         _ => None,
+    }
+}
+
+/// XML element for a chart or chart component border.
+pub const FORM_CHART_BORDER_ELEMENT: &str = "border";
+
+/// Chart selection mode measured on the 8.5.1.1529 CovChartSelectionMode form.
+pub struct FormChartSelectionMode;
+impl FormChartSelectionMode {
+    pub const SLOT: usize = 185;
+    pub const CODES: &[(&str, &str)] = &[("None", "3")];
+
+    pub fn name(code: &str) -> Option<Option<&'static str>> {
+        if code.trim() == "0" {
+            return Some(None);
+        }
+        Self::CODES
+            .iter()
+            .find_map(|&(name, value)| (code.trim() == value).then_some(Some(name)))
     }
 }
 
@@ -10151,5 +10562,279 @@ mod form_layout_policy_tests {
         assert_eq!(form_nondefault_percent_scale("100"), None);
         assert_eq!(form_nondefault_percent_scale("0100"), Some("0100".into()));
         assert_eq!(form_nondefault_percent_scale("1,0"), None);
+    }
+}
+
+/// Recognize the two normalized language settings records used by embedded spreadsheets.
+/// True denotes the standard Russian language, false denotes explicitly empty settings.
+pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<bool> {
+    const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
+    const EMPTY_LANGUAGES: &str = "<currentLanguage/><defaultLanguage/>";
+    match body {
+        RU => Some(true),
+        EMPTY_LANGUAGES => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod formatted_document_user_visible_tests {
+    use super::FormChildItemUserVisibleSchema;
+
+    #[test]
+    fn formatted_document_visibility_preserves_default_false_and_role_payloads() {
+        for tag in ["FormattedDocumentField", "TextDocumentField", "InputField"] {
+            for payload in [None, Some(false), Some(true)] {
+                assert_eq!(
+                    FormChildItemUserVisibleSchema::from_raw_layout(
+                        "37",
+                        60,
+                        tag,
+                        1,
+                        Some("1"),
+                        Some(payload)
+                    ),
+                    Some(payload),
+                    "{tag}: {payload:?}"
+                );
+            }
+        }
+        let roles = Some((true, vec![("Role.Sample", false)]));
+        assert_eq!(
+            FormChildItemUserVisibleSchema::from_raw_layout(
+                "37",
+                60,
+                "FormattedDocumentField",
+                1,
+                Some("1"),
+                roles.clone()
+            ),
+            roles
+        );
+    }
+
+    #[test]
+    fn formatted_document_visibility_requires_the_complete_known_prefix_shape() {
+        for (wrapper, count, offset, marker) in [
+            ("48", 60, 1, Some("1")),
+            ("37", 59, 1, Some("1")),
+            ("37", 61, 1, Some("1")),
+            ("37", 60, 0, Some("1")),
+            ("37", 60, 1, Some("0")),
+            ("37", 60, 1, None),
+        ] {
+            assert_eq!(
+                FormChildItemUserVisibleSchema::from_raw_layout(
+                    wrapper,
+                    count,
+                    "FormattedDocumentField",
+                    offset,
+                    marker,
+                    Some(false)
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            FormChildItemUserVisibleSchema::from_raw_layout(
+                "37",
+                60,
+                "UnknownField",
+                1,
+                Some("1"),
+                Some(false)
+            ),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod vertical_scroll_use_tests {
+    use super::{FormRootVerticalScroll, FormRootVerticalScrollSchema};
+
+    #[test]
+    fn native_85_overlay_requires_its_complete_core_and_appended_tail() {
+        let mut trailer = vec!["0"; 36];
+        trailer[0] = "\"\"";
+        trailer[1] = "\"\"";
+        trailer[22] = "{59,0}";
+        let schema = FormRootVerticalScrollSchema::from_overlay_layout(
+            Some("59"),
+            &trailer,
+            FormRootVerticalScroll::Use,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.assignments(&trailer, FormRootVerticalScroll::Use),
+            Some([(5, "1"), (15, "1")])
+        );
+        trailer[22] = "{60,0}";
+        assert!(
+            FormRootVerticalScrollSchema::from_overlay_layout(
+                Some("59"),
+                &trailer,
+                FormRootVerticalScroll::Use
+            )
+            .is_none()
+        );
+        trailer[22] = "{59,0}";
+        trailer.push("0");
+        assert!(
+            FormRootVerticalScrollSchema::from_overlay_layout(
+                Some("59"),
+                &trailer,
+                FormRootVerticalScroll::Use
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn historical_partial_overlay_retains_old_modes_but_refuses_new_use() {
+        let mut trailer = vec!["0"; 17];
+        trailer[0] = "\"\"";
+        trailer[1] = "\"\"";
+        let schema = FormRootVerticalScrollSchema::from_overlay_layout(
+            Some("59"),
+            &trailer,
+            FormRootVerticalScroll::UseIfNecessary,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.assignments(&trailer, FormRootVerticalScroll::UseIfNecessary),
+            Some([(5, "2"), (15, "2")])
+        );
+        assert_eq!(
+            schema.assignments(&trailer, FormRootVerticalScroll::UseWithoutStretch),
+            Some([(5, "0"), (15, "3")])
+        );
+        assert_eq!(
+            schema.assignments(&trailer, FormRootVerticalScroll::Use),
+            None
+        );
+        trailer[5] = "1";
+        trailer[15] = "1";
+        assert_eq!(schema.vertical_scroll(&trailer), None);
+        assert_eq!(
+            schema.assignments(&trailer, FormRootVerticalScroll::UseIfNecessary),
+            None
+        );
+        assert!(
+            FormRootVerticalScrollSchema::from_overlay_layout(
+                Some("59"),
+                &trailer,
+                FormRootVerticalScroll::Use
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn native_use_pair_decodes_in_each_known_root_trailer() {
+        for (root, count, length) in [("50", 0, 24), ("50", 1, 25), ("49", 1, 24)] {
+            for (xml, qualifier, mode) in [
+                ("use", "1", "1"),
+                ("useIfNecessary", "2", "2"),
+                ("useWithoutStretch", "0", "3"),
+            ] {
+                let mut trailer = vec!["0"; length];
+                trailer[2] = if count == 0 { "0" } else { "1" };
+                trailer[5 + count] = qualifier;
+                trailer[15 + count] = mode;
+                let schema =
+                    FormRootVerticalScrollSchema::from_raw_layout(Some(root), &trailer).unwrap();
+                assert_eq!(
+                    schema.vertical_scroll(&trailer),
+                    Some(xml),
+                    "root {root}, count {count}"
+                );
+                assert_eq!(
+                    schema.assignments(&trailer, FormRootVerticalScroll::from_xml(xml).unwrap()),
+                    Some([(5 + count, qualifier), (15 + count, mode)])
+                );
+                trailer[5 + count] = "9";
+                assert_eq!(schema.vertical_scroll(&trailer), None);
+                assert_eq!(
+                    schema.assignments(&trailer, FormRootVerticalScroll::Use),
+                    None
+                );
+                assert!(
+                    FormRootVerticalScrollSchema::from_raw_layout(Some("999"), &trailer).is_none()
+                );
+                trailer.pop();
+                assert!(
+                    FormRootVerticalScrollSchema::from_raw_layout(Some(root), &trailer).is_none()
+                );
+            }
+        }
+        assert_eq!(FormRootVerticalScroll::from_xml("unsupported"), None);
+    }
+}
+
+/// Named DynamicList query properties shared by settings decode and diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FormDynamicListQueryProperty {
+    ManualQuery,
+    QueryText,
+    Other,
+}
+impl FormDynamicListQueryProperty {
+    pub fn classify(key: &str) -> Self {
+        match key {
+            "ManualQuery" => Self::ManualQuery,
+            "QueryText" => Self::QueryText,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The zero marker used by 1C record envelopes. This retains exact lexical
+/// recognition: alternate integer spellings are not equivalent markers.
+pub fn form_record_has_zero_marker(marker: &str) -> bool {
+    marker.trim() == "0"
+}
+
+#[cfg(test)]
+mod form_observer_shared_schema_tests {
+    use super::*;
+    #[test]
+    fn query_properties_and_envelopes_preserve_exact_lexical_rules() {
+        assert_eq!(
+            FormDynamicListQueryProperty::classify("ManualQuery"),
+            FormDynamicListQueryProperty::ManualQuery
+        );
+        assert_eq!(
+            FormDynamicListQueryProperty::classify("QueryText"),
+            FormDynamicListQueryProperty::QueryText
+        );
+        for key in ["manualquery", "QueryText ", "Unknown"] {
+            assert_eq!(
+                FormDynamicListQueryProperty::classify(key),
+                FormDynamicListQueryProperty::Other
+            );
+        }
+        assert!(form_record_has_zero_marker(" 0\r\n"));
+        for marker in ["00", "+0", "0.0", "", "1"] {
+            assert!(!form_record_has_zero_marker(marker));
+        }
+        assert!(matches!(
+            FormQueryLexeme::classify("("),
+            FormQueryLexeme::OpenParenthesis
+        ));
+        assert!(matches!(
+            FormQueryLexeme::classify(")"),
+            FormQueryLexeme::CloseParenthesis
+        ));
+        assert!(matches!(
+            FormQueryLexeme::classify("{"),
+            FormQueryLexeme::OpenBrace
+        ));
+        assert!(matches!(
+            FormQueryLexeme::classify("}"),
+            FormQueryLexeme::CloseBrace
+        ));
+        assert!(FormQueryLexeme::classify(".").is_member_separator());
+        assert!(!FormQueryLexeme::classify("(").is_member_separator());
     }
 }

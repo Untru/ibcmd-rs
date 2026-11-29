@@ -25,7 +25,7 @@
 
 Полный список параметров любой команды печатает сама утилита:
 `ibcmd-rs <команда> --help` (у синтаксиса `ibcmd` справка на русском:
-`ibcmd infobase --help`).
+`ibcmd help infobase`).
 
 **Содержание**
 
@@ -282,7 +282,7 @@ SQL Server. Проверено на SQL Server 2025: `.cf` БСП, загруж�
 |---|---|
 | `--db-path=<каталог>`, `--database-path` | Файловая информационная база: каталог с `1Cv8.1CD` (или сам файл). Для `config export`, `config import`, `config save` и `config load`; вместе с `--dbms`, `--db-server`, `--db-name` не указывается. См. [Файловые базы](#файловые-базы). |
 | `--dbms=MSSQLServer` | Тип СУБД: `MSSQLServer`; для `config export`, `config import` и `config load` также `PostgreSQL` (см. [PostgreSQL](#postgresql)). |
-| `--db-server=<сервер>`, `--database-server` | Сервер: `server`, `server\instance`, `server/instance` (как пишет штатный `ibcmd`), `server,port`. По умолчанию — из настроек, иначе `localhost`. |
+| `--db-server=<сервер>`, `--database-server` | Сервер: `server`, `server\instance`, `server/instance` (как пишет штатный `ibcmd`), `server,port`. По умолчанию — из настроек, иначе `localhost`. Для PostgreSQL в режиме подмены `config export` и `config import` сервер и имя базы обязательны. Их можно передать параметрами команды или в настройках подключения. Например, `--db-server="127.0.0.1 port=5432"`. |
 | `--db-name=<база>`, `--database-name` | Имя базы данных. |
 | `--db-user=<логин>`, `--database-user` | Логин SQL Server. Без него — вход Windows. |
 | `--db-pwd=<пароль>`, `--database-password` | Пароль логина SQL Server. |
@@ -306,9 +306,15 @@ ibcmd infobase config export --dbms=PostgreSQL --db-server=pg01 --db-name=demo -
 ibcmd infobase config import --dbms=PostgreSQL --db-server=pg01 --db-name=demo --db-user=postgres /srv/export/demo
 ```
 
-- `--db-server`: `host`, `host:port` или `host port=N` (порт по умолчанию 5432).
+- `--db-server`: `host`, `host:port` или `host port=N;` (порт по умолчанию 5432).
 - Пароль (`--db-pwd`, `IBCMD_DB_PSW`) нужен, только если его спрашивает сервер:
-  поддерживаются вход без пароля, cleartext, MD5 и SCRAM-SHA-256. TLS нет.
+  поддерживаются вход без пароля, cleartext, MD5 и SCRAM-SHA-256.
+- Для TLS укажите `--db-server="pg01 port=5433; sslmode=verify-full"`.
+  Клиент проверяет цепочку сертификатов и имя сервера. Для собственного
+  центра сертификации задайте `SSL_CERT_FILE` с путём к PEM-файлу.
+  По умолчанию используется обычное TCP-соединение.
+- Импорт XML и загрузка CF передают строки через `COPY FROM STDIN BINARY`.
+  Для роли без права `TEMP` на базу сохраняется запись отдельными `INSERT`.
 - Выгружается таблица `config` с законченной подготовкой из `configsave`,
   как для SQL Server.
 - Загрузка подготавливает в `configsave` всю конфигурацию, как штатная
@@ -533,13 +539,11 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 
 Если применять нечего — `[INFO] Обновление конфигурации базы данных не
 требуется` (код 0). Отказ «нужен штатный config apply» — одна строка
-`[ERROR] требуется штатный config apply: …` и код 1. У сохранения в файл
-(строки штатного `config save` не измерены, заголовок — название команды из
-`ibcmd help infobase`):
+`[ERROR] требуется штатный config apply: …` и код 1. При сохранении в файл платформа выводит путь к записанному CF.
 
 ```
-[INFO] Выгрузка конфигурации...
-[INFO] Выгрузка конфигурации успешно завершена
+[INFO] Сохранение конфигурации в файл...
+[INFO] Сохранение конфигурации в файл успешно завершено: demo.cf
 ```
 
 | Код | Когда |

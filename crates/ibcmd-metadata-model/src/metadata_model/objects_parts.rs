@@ -321,7 +321,7 @@ impl<'a> Obj<'a> {
             .children_named("StandardTabularSection")
             .collect::<Vec<_>>();
         if sections.is_empty() {
-            return Ok(brace_list![num(0)]);
+            return Ok(brace_list![num(1), brace_list![num(0), num(0)]]);
         }
         let mut items = vec![num(0), num(sections.len() as i64)];
         for section in sections {
@@ -376,16 +376,16 @@ impl<'a> Obj<'a> {
                 num(4),
                 source(types)?,
                 source(values)?,
-                self.characteristic_field(values.child_text("ObjectField"))?,
-                self.characteristic_field(values.child_text("TypeField"))?,
-                self.characteristic_field(values.child_text("ValueField"))?,
-                self.characteristic_field(types.child_text("TypesFilterField"))?,
+                self.characteristic_field(values.child_text("ObjectField"), values)?,
+                self.characteristic_field(values.child_text("TypeField"), values)?,
+                self.characteristic_field(values.child_text("ValueField"), values)?,
+                self.characteristic_field(types.child_text("TypesFilterField"), types)?,
                 shared::typed_value(types.child("TypesFilterValue"), self.cx)?,
-                self.characteristic_field(types.child_text("KeyField"))?,
-                self.characteristic_field(types.child_text("DataPathField"))?,
-                self.characteristic_field(types.child_text("MultipleValuesUseField"))?,
-                self.characteristic_field(values.child_text("MultipleValuesKeyField"))?,
-                self.characteristic_field(values.child_text("MultipleValuesOrderField"))?,
+                self.characteristic_field(types.child_text("KeyField"), types)?,
+                self.characteristic_field(types.child_text("DataPathField"), types)?,
+                self.characteristic_field(types.child_text("MultipleValuesUseField"), types)?,
+                self.characteristic_field(values.child_text("MultipleValuesKeyField"), values)?,
+                self.characteristic_field(values.child_text("MultipleValuesOrderField"), values)?,
             ];
             list.push(brace_list![
                 Brace::str("#"),
@@ -397,11 +397,28 @@ impl<'a> Obj<'a> {
     }
 
     /// `{1,<field>,0}`, `-1` for none.
-    fn characteristic_field(&self, text: Option<&str>) -> Result<Brace> {
-        let text = text.map(str::trim).unwrap_or("-1");
+    fn characteristic_field(&self, text: Option<&str>, source: &Element) -> Result<Brace> {
+        let raw_text = text.unwrap_or("-1");
+        let text = raw_text.trim();
         let field = match text {
             "" | "-1" => brace_list![num(-1)],
             "0" => brace_list![num(0)],
+            _ if ibcmd_schema::characteristics::orphan_standard_attribute_marker(text)
+                .is_some() =>
+            {
+                if raw_text != text
+                    || source
+                        .attr(ibcmd_schema::characteristics::SOURCE_ATTRIBUTE)
+                        .is_none_or(|from| !from.is_empty())
+                {
+                    bail!(
+                        "an unresolved characteristic standard attribute requires its exact marker and an empty source"
+                    );
+                }
+                brace_list![num(i64::from(
+                    ibcmd_schema::characteristics::orphan_standard_attribute_marker(text).unwrap()
+                ))]
+            }
             _ if text.starts_with("0:") => {
                 let uuid = ibcmd_core::identity::ObjectUuid::parse(&text[2..])
                     .map_err(|error| anyhow!("invalid unresolved characteristic field: {error}"))?;
@@ -763,7 +780,11 @@ impl<'a> Obj<'a> {
                 "ParameterUseMode",
                 &[("Single", 0), ("Multiple", 1)]
             )?,
-            code_of(properties, "OnMainServerUnavalableBehavior", &[("Auto", 0)])?,
+            code_of(
+                properties,
+                "OnMainServerUnavalableBehavior",
+                crate::metadata_model::common::MAIN_SERVER_UNAVAILABLE_BEHAVIORS,
+            )?,
         ];
         Ok(brace_list![
             num(1),
@@ -807,6 +828,8 @@ impl<'a> Obj<'a> {
             } else {
                 bail!("no stored value for {reference}");
             }
+        } else if reference == "0" {
+            brace_list![num(0)]
         } else if reference.starts_with("CommonPicture.") {
             brace_list![num(0), Brace::uuid(&self.resolve(reference)?)]
         } else {
