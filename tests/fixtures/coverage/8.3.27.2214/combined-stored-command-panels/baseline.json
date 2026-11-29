@@ -1,5 +1,6 @@
 {
   "equal": [
+    "Catalogs/CovOrphanCharacteristics",
     "CommonForms/CovBoundButtonCheck_true",
     "CommonForms/CovBoundButtonEnabled_false",
     "CommonForms/CovBoundButtonGroupVerticalAlign_Bottom",

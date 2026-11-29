@@ -1,5 +1,6 @@
 {
   "equal": [
+    "Catalogs/CovOrphanCharacteristics",
     "CommonForms/CovBoundPageChildrenAlign_None",
     "CommonForms/CovBoundPageEnableContentChange_true",
     "CommonForms/CovBoundPageGroup_AlwaysHorizontal",
