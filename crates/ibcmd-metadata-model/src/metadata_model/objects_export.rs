@@ -710,7 +710,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     for name in spec.properties {
         match walk.properties.remove(name) {
             Some(element) => properties.children.push(element),
-            None if *name == "StandardAttributes" => {}
+            None if matches!(*name, "StandardAttributes" | "StandardTabularSections") => {}
             None => match xml_only_default(kind, name, context) {
                 Some(element) => properties.children.push(element),
                 None if !context.is_xml_2_21() && XML_2_21_ONLY.contains(name) => {}
@@ -915,10 +915,9 @@ fn decode_slot(
             }
         }
         Slot::StandardTabularSections(definitions) => {
-            put(
-                "StandardTabularSections",
-                standard_tabular_sections(value, definitions, owner, context)?,
-            );
+            if let Some(element) = standard_tabular_sections(value, definitions, owner, context)? {
+                put("StandardTabularSections", element);
+            }
         }
         Slot::Characteristics => put("Characteristics", characteristics(value, context)?),
         // Constants and nil slots carry nothing the XML writes; the
@@ -931,19 +930,21 @@ fn decode_slot(
     Ok(())
 }
 
-/// `{1,{0,<n>,<marker>,{3,<synonym>,"comment",<fill>,0,<attrs>,<tooltip>}...}}`.
+/// `{0}` omits the XML property; `{1,{0,<n>,<marker>,{3,<synonym>,"comment",<fill>,0,<attrs>,<tooltip>}...}}`
+/// writes the charts' predefined tabular sections.
 fn standard_tabular_sections(
     node: &Brace,
     definitions: super::parts::StandardSections,
     owner: Owner<'_>,
     context: &ExportContext,
-) -> Result<Element> {
+) -> Result<Option<Element>> {
     let mut element = el("StandardTabularSections");
     let fields = list(node)?;
-    if atom(item(fields, 0)?)? == "0" {
-        return Ok(element);
-    }
-    let body = list(item(fields, 1)?)?;
+    let body = match fields {
+        [flag] if atom(flag)? == "0" => return Ok(None),
+        [flag, body] if atom(flag)? == "1" => list(body)?,
+        _ => bail!("bad standard tabular sections {}", short(node)),
+    };
     let count = number(item(body, 1)?)? as usize;
     for index in 0..count {
         let marker = number(item(body, 2 + 2 * index)?)?;
@@ -974,7 +975,7 @@ fn standard_tabular_sections(
         xml.children.push(block);
         element.children.push(xml);
     }
-    Ok(element)
+    Ok(Some(element))
 }
 
 /// `{0,{<n>,{"#",<characteristic>,{4,...}}...}}` -> `<Characteristics>`.
@@ -1379,10 +1380,15 @@ fn picture(node: &Brace, context: &ExportContext) -> Result<Element> {
     let reference = match value {
         [code] => {
             let code = number(code)?;
-            format!(
-                "StdPicture.{}",
-                std_picture_by_code(code).ok_or_else(|| anyhow!("unknown picture code {code}"))?
-            )
+            if code == 0 {
+                "0".to_string()
+            } else {
+                format!(
+                    "StdPicture.{}",
+                    std_picture_by_code(code)
+                        .ok_or_else(|| anyhow!("unknown picture code {code}"))?
+                )
+            }
         }
         [_, uuid] => {
             let uuid = atom(uuid)?;

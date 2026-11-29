@@ -321,7 +321,7 @@ impl<'a> Obj<'a> {
             .children_named("StandardTabularSection")
             .collect::<Vec<_>>();
         if sections.is_empty() {
-            return Ok(brace_list![num(0)]);
+            return Ok(brace_list![num(1), brace_list![num(0), num(0)]]);
         }
         let mut items = vec![num(0), num(sections.len() as i64)];
         for section in sections {
