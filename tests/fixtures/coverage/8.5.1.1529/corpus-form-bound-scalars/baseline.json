@@ -1,5 +1,6 @@
 {
   "equal": [
+    "CovBoundChartFieldMaxWidth_65",
     "CovBoundPageChildrenAlign_None",
     "CovBoundPageEnableContentChange_true",
     "CovBoundPageGroup_AlwaysHorizontal",

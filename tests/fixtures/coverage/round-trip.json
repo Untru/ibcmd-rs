@@ -2,14 +2,7 @@
   "xml-cf-xml": {
     "8.3.27.2214/combined": {
       "refused": {
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row 917e8f81-2dfe-509d-ae51-7ce921f0262a.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row 2c1c708f-76e7-518a-b698-28043bafaf91.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place",
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
@@ -41,13 +34,7 @@
       "refused": {}
     },
     "8.3.27.2214/corpus-form-facets": {
-      "refused": {
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row a4566629-02d3-5186-a10e-0e2151f68630.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 97fdddd7-3cad-5d44-bd64-94d23a720f34.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row eccf6a8b-dce0-5903-94b5-e3ed668d476a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row a18ac418-4e59-5ff4-9eaa-e153f5926355.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row f786d3c8-58b8-575e-81ca-5bcc0cbfa2c5.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place"
-      }
+      "refused": {}
     },
     "8.3.27.2214/corpus-form-observed-scalars": {
       "gaps": {
@@ -64,10 +51,7 @@
       }
     },
     "8.3.27.2214/corpus-managed-forms": {
-      "refused": {
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row f632ae58-e692-5695-9a81-f23d68e106d3.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row 96b9a6d0-8b49-52ff-a56b-4f97b33890ec.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured"
-      }
+      "refused": {}
     },
     "8.3.27.2214/corpus-observed-spreadsheet-combinations": {
       "gaps": {
@@ -116,16 +100,8 @@
     },
     "8.5.1.1150/combined": {
       "refused": {
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row 917e8f81-2dfe-509d-ae51-7ce921f0262a.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row 2c1c708f-76e7-518a-b698-28043bafaf91.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place",
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
         "CommonForms/CovFacetTableExcludesDeselectAll.xml": "#622: base-free stage has no base Config row 07dcfda4-2360-5b5f-8707-870f01bb0809.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovVisualGraphicalSchemaFieldBorderColor_0365cb28dc31.xml": "#600: base-free stage has no base Config row 6c7dac84-ea7f-5eaa-b001-ababd77e1127.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
@@ -169,13 +145,7 @@
       "refused": {}
     },
     "8.5.1.1150/corpus-form-facets": {
-      "refused": {
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row a4566629-02d3-5186-a10e-0e2151f68630.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 97fdddd7-3cad-5d44-bd64-94d23a720f34.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row eccf6a8b-dce0-5903-94b5-e3ed668d476a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row a18ac418-4e59-5ff4-9eaa-e153f5926355.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row f786d3c8-58b8-575e-81ca-5bcc0cbfa2c5.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place"
-      }
+      "refused": {}
     },
     "8.5.1.1150/corpus-form-observed-scalars": {
       "gaps": {
@@ -192,10 +162,7 @@
       }
     },
     "8.5.1.1150/corpus-managed-forms": {
-      "refused": {
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row f632ae58-e692-5695-9a81-f23d68e106d3.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row 96b9a6d0-8b49-52ff-a56b-4f97b33890ec.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured"
-      }
+      "refused": {}
     },
     "8.5.1.1150/corpus-nested-composition-contexts": {
       "gaps": {
@@ -208,9 +175,7 @@
       }
     },
     "8.5.1.1150/corpus-observed-visual-properties": {
-      "refused": {
-        "CommonForms/CovVisualGraphicalSchemaFieldBorderColor_0365cb28dc31.xml": "#600: base-free stage has no base Config row 71b9b9ef-7e86-56bd-89b5-74183808cadc.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured"
-      }
+      "refused": {}
     },
     "8.5.1.1150/corpus-owned-catalog-forms": {
       "refused": {}
@@ -258,20 +223,9 @@
     "8.5.1.1529/combined": {
       "refused": {
         "Catalogs/CovHelpCatalog.xml": "#678: failed to store Help page Catalogs/CovHelpCatalog/Ext/Help/ru.html: the exporter would not read the stored page back into this file: at byte 132 it reads `f-8\"></meta></head><body><a href=\"about:Catalog.CovHelpTarget/Help\">Coverage</a><a href=\"Catalog.Cov` where the file has `f-8\"></meta></head><body><a href=\"about:../id1df91ec4-38ee-5d7d-89f6-54571cddf878/038b5c85-fb1c-4082`",
-        "Catalogs/CovObservedOwnerModern/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row e90558e8-8c92-5e91-a639-dba158d4ce5e.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "Catalogs/CovOwnedScalarModernTemplate/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row f765b72b-e498-595e-9b06-b13df031d51a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovBoundChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row a4446016-0a48-5948-bb31-a65089ab9700.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row 816b2b50-fe05-53a1-9935-ccf92d00a67e.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovExchangePlanHistory.xml": "#680: failed to compile base-free Form body CommonForms/CovExchangePlanHistory/Ext/Form.xml: no measured uuid for <ExcludedCommand>ChangeHistory</ExcludedCommand> on cfg:ExchangePlanObject",
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row 917e8f81-2dfe-509d-ae51-7ce921f0262a.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row 2c1c708f-76e7-518a-b698-28043bafaf91.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place",
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
         "CommonForms/CovFacetTableExcludesDeselectAll.xml": "#622: base-free stage has no base Config row 07dcfda4-2360-5b5f-8707-870f01bb0809.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovHybridBrokenTilt.xml": "#680: base-free stage has no base Config row a3883c91-1d7c-51fe-92c1-c56f34d756c8.0: the native form writer refuses it: a progress bar's <Representation>BrokenTilt is not measured",
         "CommonForms/CovHybridButtonTextColorPalette.xml": "#599: base-free stage has no base Config row 47978fdf-48bb-52c3-9442-7e230b8ff37e.0: the native form writer refuses it: <Button> names a colour the writer cannot place",
         "CommonForms/CovHybridChoicePeriod.xml": "#680: base-free stage has no base Config row a4f64bf4-4586-5643-bd60-19e2cb9729c3.0: the native form writer refuses it: a <ChoiceList> item names <variant>",
@@ -352,12 +306,10 @@
         "CommonForms/CovModernUsualGroupBackColorPalette.xml": "#599: base-free stage has no base Config row eb862cd3-8d62-577c-be46-fee8e8107902.0: the native form writer refuses it: a group names a background colour it cannot place",
         "CommonForms/CovNavigationAccountingRegister.xml": "#678: base-free stage has no base Config row 1289184c-c2ae-5157-980e-7246acafa53e.0: the native form writer refuses it: no measured ordinal for AccountingRegister.StandardCommand.OpenList",
         "CommonForms/CovNavigationChartOfAccounts.xml": "#678: base-free stage has no base Config row ef0d272a-c208-522f-a1f8-d9c9009a0954.0: the native form writer refuses it: no measured ordinal for ChartOfAccounts.StandardCommand.OpenList",
-        "CommonForms/CovPlannerBackCommand.xml": "#600: base-free stage has no base Config row ac5f54ce-3f53-57c3-9269-c79e883c0ea7.0: the native form writer refuses it: no measured uuid for Form.Item.Planner.StandardCommand.Back on <PlannerField>",
         "CommonForms/CovRecordSetRowPicture.xml": "#680: base-free stage has no base Config row c99762ed-2e17-5dfd-b004-ee0eb39d5cca.0: the native form writer refuses it: a table's <RowPictureDataPath> names Rows.Active, which the writer cannot place",
         "CommonForms/CovReportExcludePreview.xml": "#680: unsupported Form ExcludedCommand: Preview",
         "CommonForms/CovTableOnlyDeselectAll.xml": "#622: base-free stage has no base Config row 993df2df-1bb4-5652-bf0b-1b8d32b12c66.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
         "CommonForms/CovTableOnlySelectAll.xml": "#622: base-free stage has no base Config row 6f0015a4-18ca-53f0-abc4-cc24c6a32b8c.0: the native form writer refuses it: <Table> excludes SelectAll, which has no measured uuid",
-        "CommonForms/CovVisualGraphicalSchemaFieldBorderColor_0365cb28dc31.xml": "#600: base-free stage has no base Config row 6c7dac84-ea7f-5eaa-b001-ababd77e1127.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
@@ -376,13 +328,45 @@
       }
     },
     "8.5.1.1529/corpus-form-bound-scalars": {
-      "refused": {
-        "CommonForms/CovBoundChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row 2f0304af-dcaa-5f6a-8e8a-4cf03b15d6de.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured"
+      "gaps": {
+        "CovBoundButtonShowAsCard_true": "#680: CommonForms/CovBoundButtonShowAsCard_true/Ext/Form.xml differs",
+        "CovBoundCheckBoxFieldHorizontalStretch_true": "#680: CommonForms/CovBoundCheckBoxFieldHorizontalStretch_true/Ext/Form.xml differs",
+        "CovBoundCheckBoxFieldTumblerRepresentation_Text": "#680: CommonForms/CovBoundCheckBoxFieldTumblerRepresentation_Text/Ext/Form.xml differs",
+        "CovBoundInputFieldCellMark_IconCircle": "#680: CommonForms/CovBoundInputFieldCellMark_IconCircle/Ext/Form.xml differs",
+        "CovBoundInputFieldCellMark_ShapeUnderTextOval": "#680: CommonForms/CovBoundInputFieldCellMark_ShapeUnderTextOval/Ext/Form.xml differs",
+        "CovBoundInputFieldTimeChoiceMode_Interval60Minutes": "#680: CommonForms/CovBoundInputFieldTimeChoiceMode_Interval60Minutes/Ext/Form.xml differs",
+        "CovBoundLabelFieldCellMark_IconCircle": "#680: CommonForms/CovBoundLabelFieldCellMark_IconCircle/Ext/Form.xml differs",
+        "CovBoundLabelFieldCellMark_ShapeUnderTextOval": "#680: CommonForms/CovBoundLabelFieldCellMark_ShapeUnderTextOval/Ext/Form.xml differs",
+        "CovBoundLabelFieldPasswordMode_true": "#680: CommonForms/CovBoundLabelFieldPasswordMode_true/Ext/Form.xml differs",
+        "CovBoundPictureDecorationBackgroundShowMode_ShowAndIncreaseSize": "#680: CommonForms/CovBoundPictureDecorationBackgroundShowMode_ShowAndIncreaseSize/Ext/Form.xml differs",
+        "CovBoundPictureFieldBackgroundShowMode_DontShow": "#680: CommonForms/CovBoundPictureFieldBackgroundShowMode_DontShow/Ext/Form.xml differs",
+        "CovBoundPictureFieldBackgroundShowMode_ShowAndDontIncreaseSize": "#680: CommonForms/CovBoundPictureFieldBackgroundShowMode_ShowAndDontIncreaseSize/Ext/Form.xml differs",
+        "CovBoundRadioButtonFieldHorizontalAlign_Left": "#680: CommonForms/CovBoundRadioButtonFieldHorizontalAlign_Left/Ext/Form.xml differs",
+        "CovBoundSpreadSheetDocumentFieldCellActionsButtonViewMode_DontShow": "#680: CommonForms/CovBoundSpreadSheetDocumentFieldCellActionsButtonViewMode_DontShow/Ext/Form.xml differs",
+        "CovBoundTableHierarchyPanelLocation_None": "#602: CommonForms/CovBoundTableHierarchyPanelLocation_None/Ext/Form.xml differs",
+        "CovBoundTableMobileDeviceTableType_Cards": "#680: CommonForms/CovBoundTableMobileDeviceTableType_Cards/Ext/Form.xml differs"
       }
     },
     "8.5.1.1529/corpus-form-observed-scalars": {
-      "refused": {
-        "CommonForms/CovChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row fea58380-3b41-53d1-a1a0-80349e16d682.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured"
+      "gaps": {
+        "CovButtonShowAsCard_true": "#680: CommonForms/CovButtonShowAsCard_true/Ext/Form.xml differs",
+        "CovCheckBoxFieldHorizontalStretch_true": "#680: CommonForms/CovCheckBoxFieldHorizontalStretch_true/Ext/Form.xml differs",
+        "CovCheckBoxFieldTumblerRepresentation_Text": "#680: CommonForms/CovCheckBoxFieldTumblerRepresentation_Text/Ext/Form.xml differs",
+        "CovInputFieldCellMark_IconCircle": "#680: CommonForms/CovInputFieldCellMark_IconCircle/Ext/Form.xml differs",
+        "CovInputFieldCellMark_ShapeUnderTextOval": "#680: CommonForms/CovInputFieldCellMark_ShapeUnderTextOval/Ext/Form.xml differs",
+        "CovInputFieldTimeChoiceMode_Interval60Minutes": "#680: CommonForms/CovInputFieldTimeChoiceMode_Interval60Minutes/Ext/Form.xml differs",
+        "CovLabelFieldCellMark_IconCircle": "#680: CommonForms/CovLabelFieldCellMark_IconCircle/Ext/Form.xml differs",
+        "CovLabelFieldCellMark_ShapeUnderTextOval": "#680: CommonForms/CovLabelFieldCellMark_ShapeUnderTextOval/Ext/Form.xml differs",
+        "CovLabelFieldPasswordMode_true": "#680: CommonForms/CovLabelFieldPasswordMode_true/Ext/Form.xml differs",
+        "CovPictureDecorationBackgroundShowMode_ShowAndIncreaseSize": "#680: CommonForms/CovPictureDecorationBackgroundShowMode_ShowAndIncreaseSize/Ext/Form.xml differs",
+        "CovPictureFieldBackgroundShowMode_DontShow": "#680: CommonForms/CovPictureFieldBackgroundShowMode_DontShow/Ext/Form.xml differs",
+        "CovPictureFieldBackgroundShowMode_ShowAndDontIncreaseSize": "#680: CommonForms/CovPictureFieldBackgroundShowMode_ShowAndDontIncreaseSize/Ext/Form.xml differs",
+        "CovRadioButtonFieldHorizontalAlign_Left": "#680: CommonForms/CovRadioButtonFieldHorizontalAlign_Left/Ext/Form.xml differs",
+        "CovSpreadSheetDocumentFieldCellActionsButtonViewMode_DontShow": "#680: CommonForms/CovSpreadSheetDocumentFieldCellActionsButtonViewMode_DontShow/Ext/Form.xml differs",
+        "CovTableAllowRootChoice_true": "#680: CommonForms/CovTableAllowRootChoice_true/Ext/Form.xml differs",
+        "CovTableChoiceFoldersAndItems_Folders": "#680: CommonForms/CovTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
+        "CovTableHierarchyPanelLocation_None": "#602: CommonForms/CovTableHierarchyPanelLocation_None/Ext/Form.xml differs",
+        "CovTableMobileDeviceTableType_Cards": "#680: CommonForms/CovTableMobileDeviceTableType_Cards/Ext/Form.xml differs"
       }
     },
     "8.5.1.1529/corpus-hybrid-interface": {
@@ -492,7 +476,6 @@
         "CommonForms/CovExchangePlanHistory.xml": "#680: failed to compile base-free Form body CommonForms/CovExchangePlanHistory/Ext/Form.xml: no measured uuid for <ExcludedCommand>ChangeHistory</ExcludedCommand> on cfg:ExchangePlanObject",
         "CommonForms/CovNavigationAccountingRegister.xml": "#678: base-free stage has no base Config row af75e180-1cd6-5ede-8261-58b10c15efd7.0: the native form writer refuses it: no measured ordinal for AccountingRegister.StandardCommand.OpenList",
         "CommonForms/CovNavigationChartOfAccounts.xml": "#678: base-free stage has no base Config row 9a38eb8e-34b4-53ea-ad0a-7fe8e287f933.0: the native form writer refuses it: no measured ordinal for ChartOfAccounts.StandardCommand.OpenList",
-        "CommonForms/CovPlannerBackCommand.xml": "#600: base-free stage has no base Config row fd71317f-b45d-5c41-b4e2-79ea2b4acb86.0: the native form writer refuses it: no measured uuid for Form.Item.Planner.StandardCommand.Back on <PlannerField>",
         "CommonForms/CovRecordSetRowPicture.xml": "#680: base-free stage has no base Config row 239e3bb1-eca6-50c7-be2c-aa1552e0065b.0: the native form writer refuses it: a table's <RowPictureDataPath> names Rows.Active, which the writer cannot place",
         "CommonForms/CovReportExcludePreview.xml": "#680: unsupported Form ExcludedCommand: Preview",
         "CommonForms/CovTableOnlyDeselectAll.xml": "#622: base-free stage has no base Config row a09a3b31-b8f7-5291-8ac1-5ad446f44a59.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
@@ -501,9 +484,9 @@
       }
     },
     "8.5.1.1529/corpus-owned-observed-scalars": {
-      "refused": {
-        "Catalogs/CovObservedOwnerModern/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row e90558e8-8c92-5e91-a639-dba158d4ce5e.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "Catalogs/CovOwnedScalarModernTemplate/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row f765b72b-e498-595e-9b06-b13df031d51a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured"
+      "gaps": {
+        "CovObservedOwnerModern": "#680: Catalogs/CovObservedOwnerModern/Forms/CovOwnedScalarButtonShowAsCard_true/Ext/Form.xml differs",
+        "CovOwnedScalarModernTemplate": "#680: Catalogs/CovOwnedScalarModernTemplate/Forms/CovOwnedScalarButtonShowAsCard_true/Ext/Form.xml differs"
       }
     },
     "8.5.1.1529/corpus-palette-help-and-interface": {
@@ -518,14 +501,7 @@
   "xml-file-infobase-xml": {
     "8.3.27.2214/combined": {
       "refused": {
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row 917e8f81-2dfe-509d-ae51-7ce921f0262a.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row 2c1c708f-76e7-518a-b698-28043bafaf91.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place",
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
@@ -571,16 +547,8 @@
     },
     "8.5.1.1150/combined": {
       "refused": {
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row 917e8f81-2dfe-509d-ae51-7ce921f0262a.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row 2c1c708f-76e7-518a-b698-28043bafaf91.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place",
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
         "CommonForms/CovFacetTableExcludesDeselectAll.xml": "#622: base-free stage has no base Config row 07dcfda4-2360-5b5f-8707-870f01bb0809.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovVisualGraphicalSchemaFieldBorderColor_0365cb28dc31.xml": "#600: base-free stage has no base Config row 6c7dac84-ea7f-5eaa-b001-ababd77e1127.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
@@ -595,20 +563,9 @@
     "8.5.1.1529/combined": {
       "refused": {
         "Catalogs/CovHelpCatalog.xml": "#678: failed to store Help page Catalogs/CovHelpCatalog/Ext/Help/ru.html: the exporter would not read the stored page back into this file: at byte 132 it reads `f-8\"></meta></head><body><a href=\"about:Catalog.CovHelpTarget/Help\">Coverage</a><a href=\"Catalog.Cov` where the file has `f-8\"></meta></head><body><a href=\"about:../id1df91ec4-38ee-5d7d-89f6-54571cddf878/038b5c85-fb1c-4082`",
-        "Catalogs/CovObservedOwnerModern/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row e90558e8-8c92-5e91-a639-dba158d4ce5e.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "Catalogs/CovOwnedScalarModernTemplate/Forms/CovOwnedScalarChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row f765b72b-e498-595e-9b06-b13df031d51a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovBoundChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row a4446016-0a48-5948-bb31-a65089ab9700.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovChartFieldMaxWidth_65.xml": "#600: base-free stage has no base Config row 816b2b50-fe05-53a1-9935-ccf92d00a67e.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
         "CommonForms/CovExchangePlanHistory.xml": "#680: failed to compile base-free Form body CommonForms/CovExchangePlanHistory/Ext/Form.xml: no measured uuid for <ExcludedCommand>ChangeHistory</ExcludedCommand> on cfg:ExchangePlanObject",
-        "CommonForms/CovFacetChartAutoMaxHeight.xml": "#600: base-free stage has no base Config row f982baa9-1706-56b5-976d-3cf541fcd1be.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartAutoMaxWidth.xml": "#600: base-free stage has no base Config row 94819a5a-e3d9-5b4f-899c-b820280b307a.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartMaxWidth.xml": "#600: base-free stage has no base Config row f71679b6-4cc0-52ff-a800-f2b6455f8301.0: the native form writer refuses it: a <ChartField> names a property whose slot is not measured",
-        "CommonForms/CovFacetChartOnActivate.xml": "#600: base-free stage has no base Config row 917e8f81-2dfe-509d-ae51-7ce921f0262a.0: the native form writer refuses it: <ChartField> names an event the writer cannot place",
-        "CommonForms/CovFacetPlannerCommandGenerateProcessing.xml": "#600: base-free stage has no base Config row 2c1c708f-76e7-518a-b698-28043bafaf91.0: the native form writer refuses it: <PlannerField> names an event the writer cannot place",
         "CommonForms/CovFacetTableExcludesAddAutoSelectedField.xml": "#622: base-free stage has no base Config row b33dc671-f3f5-580b-bc3d-95e055bdc6bd.0: the native form writer refuses it: <Table> excludes AddAutoSelectedField, which has no measured uuid",
         "CommonForms/CovFacetTableExcludesDeselectAll.xml": "#622: base-free stage has no base Config row 07dcfda4-2360-5b5f-8707-870f01bb0809.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorMediumGreen.xml": "#600: base-free stage has no base Config row 5c4ce787-b300-57b1-8717-4dcc3b91caaa.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
-        "CommonForms/CovGraphicalSchemaFieldBorderColorTomato.xml": "#600: base-free stage has no base Config row dbc25128-2288-5d2e-aa59-3e3483a14562.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonForms/CovHybridBrokenTilt.xml": "#680: base-free stage has no base Config row a3883c91-1d7c-51fe-92c1-c56f34d756c8.0: the native form writer refuses it: a progress bar's <Representation>BrokenTilt is not measured",
         "CommonForms/CovHybridButtonTextColorPalette.xml": "#599: base-free stage has no base Config row 47978fdf-48bb-52c3-9442-7e230b8ff37e.0: the native form writer refuses it: <Button> names a colour the writer cannot place",
         "CommonForms/CovHybridChoicePeriod.xml": "#680: base-free stage has no base Config row a4f64bf4-4586-5643-bd60-19e2cb9729c3.0: the native form writer refuses it: a <ChoiceList> item names <variant>",
@@ -689,12 +646,10 @@
         "CommonForms/CovModernUsualGroupBackColorPalette.xml": "#599: base-free stage has no base Config row eb862cd3-8d62-577c-be46-fee8e8107902.0: the native form writer refuses it: a group names a background colour it cannot place",
         "CommonForms/CovNavigationAccountingRegister.xml": "#678: base-free stage has no base Config row 1289184c-c2ae-5157-980e-7246acafa53e.0: the native form writer refuses it: no measured ordinal for AccountingRegister.StandardCommand.OpenList",
         "CommonForms/CovNavigationChartOfAccounts.xml": "#678: base-free stage has no base Config row ef0d272a-c208-522f-a1f8-d9c9009a0954.0: the native form writer refuses it: no measured ordinal for ChartOfAccounts.StandardCommand.OpenList",
-        "CommonForms/CovPlannerBackCommand.xml": "#600: base-free stage has no base Config row ac5f54ce-3f53-57c3-9269-c79e883c0ea7.0: the native form writer refuses it: no measured uuid for Form.Item.Planner.StandardCommand.Back on <PlannerField>",
         "CommonForms/CovRecordSetRowPicture.xml": "#680: base-free stage has no base Config row c99762ed-2e17-5dfd-b004-ee0eb39d5cca.0: the native form writer refuses it: a table's <RowPictureDataPath> names Rows.Active, which the writer cannot place",
         "CommonForms/CovReportExcludePreview.xml": "#680: unsupported Form ExcludedCommand: Preview",
         "CommonForms/CovTableOnlyDeselectAll.xml": "#622: base-free stage has no base Config row 993df2df-1bb4-5652-bf0b-1b8d32b12c66.0: the native form writer refuses it: <Table> excludes DeselectAll, which has no measured uuid",
         "CommonForms/CovTableOnlySelectAll.xml": "#622: base-free stage has no base Config row 6f0015a4-18ca-53f0-abc4-cc24c6a32b8c.0: the native form writer refuses it: <Table> excludes SelectAll, which has no measured uuid",
-        "CommonForms/CovVisualGraphicalSchemaFieldBorderColor_0365cb28dc31.xml": "#600: base-free stage has no base Config row 6c7dac84-ea7f-5eaa-b001-ababd77e1127.0: the native form writer refuses it: a <GraphicalSchemaField> names a property whose slot is not measured",
         "CommonTemplates/CovSheetAppearanceCheckIcon.xml": "#612: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAppearanceCheckIcon/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: failed to read CommonPicture XML CommonPictures/AppearanceCheckIcon.xml",
         "CommonTemplates/CovSheetAutoFontHeight.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: an AutoFont <font> spells members",
         "CommonTemplates/CovSheetOEMFixedFont.xml": "#608: failed to pack SpreadsheetDocument Template body CommonTemplates/CovSheetOEMFixedFont/Ext/Template.xml: MXL Template codec rejected data: MXL source cannot be compiled: system font sys:OEMFixedFont has no stored code",
