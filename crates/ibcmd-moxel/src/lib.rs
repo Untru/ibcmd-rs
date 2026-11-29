@@ -11085,8 +11085,14 @@ pub fn parse_moxel_style_ref_slot(
         && fields[3].trim() == "5"
     {
         let payload = split_1c_braced_fields(fields[2], 0)?;
-        return (payload.len() == 1 && payload[0].trim() == "15")
-            .then(|| Some("pal:Gray".to_string()));
+        if payload.len() != 1 {
+            return None;
+        }
+        // The same table the writer stores with: every `pal:` name resolves,
+        // not only `Gray`, or a template this crate wrote could not be read
+        // back. An index the table does not carry stays unresolved.
+        let index = payload[0].trim().parse::<u8>().ok()?;
+        return ibcmd_1c_vocab::palette::by_index(index).map(|name| Some(format!("pal:{name}")));
     }
     let (kind, payload) = moxel_style_ref_slot_fields(text)?;
     match kind {
