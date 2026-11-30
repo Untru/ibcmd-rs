@@ -106,7 +106,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
     }
     let code = match parse::parse_infobase(args) {
         Ok(Invocation::Help) => {
-            print!("{}", help::infobase_help(&program_name()));
+            print!("{}", help::overview(&program_name()));
             0
         }
         Ok(Invocation::Version) => {
@@ -190,7 +190,12 @@ pub fn run_help(args: &[OsString]) -> i32 {
     };
     let name = first.to_string_lossy().into_owned();
     if name == "infobase" {
-        print!("{}", help::infobase_help(&program));
+        let page = if args.len() == 1 {
+            help::infobase_help(&program)
+        } else {
+            help::overview(&program)
+        };
+        print!("{page}");
         return finish(0);
     }
     if parse::OTHER_MODES.iter().any(|(mode, _)| *mode == name) {
@@ -352,6 +357,7 @@ pub fn sql_server_name(value: &str) -> String {
 pub fn export_args(request: &ExportRequest) -> InfobaseConfigExportArgs {
     let common = &request.common;
     InfobaseConfigExportArgs {
+        chart_series_names: request.chart_series_names,
         settings: common.settings.clone(),
         native_config: common.native_config.clone(),
         format: None,
@@ -513,12 +519,21 @@ impl Operation {
     }
 
     fn succeed(&self, report: Option<&Path>, value: &impl Serialize) -> i32 {
+        self.succeed_with_suffix(report, value, "")
+    }
+
+    fn succeed_with_suffix(
+        &self,
+        report: Option<&Path>,
+        value: &impl Serialize,
+        suffix: impl std::fmt::Display,
+    ) -> i32 {
         if let Some(path) = report
             && let Err(error) = write_json(path, value)
         {
             return self.fail_with(&format!("{error:#}"), None);
         }
-        println!("[INFO] {} успешно {}", self.title, self.ended);
+        println!("[INFO] {} успешно {}{suffix}", self.title, self.ended);
         0
     }
 
@@ -587,13 +602,10 @@ const APPLY: Operation = Operation {
     ended: "завершено",
 };
 
-/// The title is the platform's own name of the command (`ibcmd help
-/// infobase`: `save - Выгрузка конфигурации`), as every served command's
-/// title is; the lines `config save` itself prints are not measured.
 const SAVE: Operation = Operation {
     command: "infobase config save",
-    title: "Выгрузка конфигурации",
-    ended: "завершена",
+    title: "Сохранение конфигурации в файл",
+    ended: "завершено",
 };
 
 fn run_export(mut request: ExportRequest) -> i32 {
@@ -816,7 +828,12 @@ fn run_save(mut request: SaveRequest) -> i32 {
     let args = save_args(&request);
     SAVE.start();
     match crate::infobase::save_config(&args) {
-        Ok(value) => SAVE.succeed(report.as_deref(), &value),
+        Ok(value) => {
+            let path = request.path.to_string_lossy();
+            #[cfg(windows)]
+            let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+            SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+        }
         Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
     }
 }
@@ -832,6 +849,11 @@ mod oracle {
     use crate::cli::{InfobaseOracleCli, InfobaseOracleCommands};
 
     pub(super) fn run(args: &[OsString]) -> Option<i32> {
+        if let Some(executable) = std::env::var_os("IBCMD_RS_STANDALONE_ORACLE")
+            && super::parse::is_pid_apply(args)
+        {
+            return Some(run_pid_apply(std::path::Path::new(&executable), args));
+        }
         let [config, command, ..] = args else {
             return None;
         };
@@ -866,6 +888,31 @@ mod oracle {
                 1
             }
         })
+    }
+
+    fn run_pid_apply(executable: &std::path::Path, args: &[OsString]) -> i32 {
+        if !executable.is_absolute() {
+            eprintln!(
+                "IBCMD_RS_STANDALONE_ORACLE должен содержать абсолютный путь к штатному ibcmd"
+            );
+            return super::EXIT_MALFORMED;
+        }
+
+        // Inherit the terminal streams so the server's menus and responses
+        // pass through directly. Removing the opt-in also bounds recursion
+        // if the supplied executable happens to be another oracle build.
+        match std::process::Command::new(executable)
+            .arg("infobase")
+            .args(args)
+            .env_remove("IBCMD_RS_STANDALONE_ORACLE")
+            .status()
+        {
+            Ok(status) => status.code().unwrap_or(super::EXIT_FAILED),
+            Err(error) => {
+                eprintln!("Не удалось запустить штатный ibcmd: {error}");
+                super::EXIT_FAILED
+            }
+        }
     }
 }
 
@@ -917,6 +964,7 @@ mod tests {
     #[test]
     fn requests_become_the_library_arguments() {
         let export = ExportRequest {
+            chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
             common: Common {
                 dbms: Some("MSSQLServer".to_string()),
                 db_server: Some("sql01".to_string()),
