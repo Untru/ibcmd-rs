@@ -378,7 +378,7 @@ fn edt_import_checks_project_before_accessing_configsave() {
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
-        assert!(stderr.contains(error), "{stderr}");
+        assert!(stderr.contains(error), "{target:?}: {stderr}");
         assert!(stderr.contains(project.to_str().unwrap()), "{stderr}");
         assert!(fs::read(&data_file).unwrap() == original);
     };
@@ -394,9 +394,21 @@ fn edt_import_checks_project_before_accessing_configsave() {
     fs::write(project.join("unmapped.option"), b"?").unwrap();
     for target in [
         vec![db_arg.as_str()],
-        vec!["--dbms=MSSQLServer", "--db-name=edt_preflight_fixture"],
-        vec!["--dbms=PostgreSQL", "--db-name=edt_preflight_fixture"],
-        vec!["--extension=Example", "--db-name=edt_preflight_fixture"],
+        vec![
+            "--dbms=MSSQLServer",
+            "--db-name=edt_preflight_fixture",
+            "--db-server=127.0.0.1:1",
+        ],
+        vec![
+            "--dbms=PostgreSQL",
+            "--db-name=edt_preflight_fixture",
+            "--db-server=127.0.0.1:1",
+        ],
+        vec![
+            "--extension=Example",
+            "--db-name=edt_preflight_fixture",
+            "--db-server=127.0.0.1:1",
+        ],
     ] {
         check(profile, &target, "unmapped.option");
     }
