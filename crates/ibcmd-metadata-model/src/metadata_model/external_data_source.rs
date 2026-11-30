@@ -14,7 +14,8 @@ use super::brace::{Brace, NIL_UUID, parse_row};
 use super::common::Header;
 use super::export::values::{attribute_header, header, header_elements, type_element};
 use super::export::{
-    Build, GeneratedTypeName, NameIndex, ObjectNames, atom, el, item, leaf, list, write_document,
+    Build, GeneratedTypeName, NameIndex, ObjectNames, atom, el, item, leaf, list, string,
+    write_document,
 };
 use super::xml::Element;
 use super::{DescriptorContext, ObjectXml};
@@ -299,7 +300,7 @@ fn short_name(names: &NameIndex, uuid: &str) -> Result<String> {
 }
 
 /// Inline `{0,{27,...},<ReturnValue>,<tail>}` function of the root.
-fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
+fn function_record(node: &Brace) -> Result<&[Brace]> {
     let wrapper = list(node)?;
     if wrapper.len() != 2 || atom(item(wrapper, 1)?)? != "0" {
         bail!("ExternalDataSource invalid Function collection item");
@@ -308,23 +309,27 @@ fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
     if record.len() != 4 || atom(item(record, 0)?)? != "0" {
         bail!("ExternalDataSource invalid Function wrapper");
     }
+    Ok(record)
+}
+
+fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
+    let record = function_record(node)?;
     let body = item(record, 1)?;
     let head = attribute_header(body)?;
     let typed = list(item(list(body)?, 1)?)?;
     let [name, synonym, comment] = header_elements(&head)?;
     let tail = list(item(record, 3)?)?;
-    if tail.first().and_then(Brace::as_atom) != Some("0")
-        || tail
-            .get(1)
-            .and_then(Brace::as_str)
-            .is_some_and(|text| !text.is_empty())
-        || tail
-            .get(2)
-            .and_then(Brace::as_str)
-            .is_some_and(|text| !text.is_empty())
-    {
-        bail!("ExternalDataSource non-empty ExpressionInDataSource is not supported yet");
+    if tail.first().and_then(Brace::as_atom) != Some("0") {
+        bail!("ExternalDataSource invalid Function expression wrapper");
     }
+    // `{0,<expression>,<presentation>,{0,0,0}}`: the stored expression is what
+    // the platform writes as `<ExpressionInDataSource>`. A tail without the
+    // expression, or with something that is not a string there, is refused
+    // rather than exported as an empty expression.
+    let expression = match tail.get(1) {
+        Some(text) => string(text)?,
+        None => bail!("ExternalDataSource Function has no expression"),
+    };
     Ok(el("Function").attr("uuid", &head.uuid).child(
         el("Properties")
             .child(name)
@@ -335,7 +340,10 @@ fn function_element(node: &Brace, names: &NameIndex) -> Result<Element> {
                 super::export::values::bool_text(item(record, 2)?)?,
             ))
             .child(type_element("Type", item(typed, 2)?, names)?)
-            .child(el("ExpressionInDataSource")),
+            .child(leaf(
+                "ExpressionInDataSource",
+                super::export::xml_text(expression),
+            )),
     ))
 }
 
@@ -347,10 +355,20 @@ pub fn decode(row: &Brace, names: &NameIndex) -> Result<Element> {
 #[doc(hidden)]
 pub fn names(row: &Brace) -> Result<ObjectNames> {
     let record = Record::from_brace(row)?;
+    let full_name = format!("{}.{}", schema::KIND, record.head.name);
+    let children = record
+        .functions
+        .iter()
+        .filter_map(|node| {
+            let head = attribute_header(item(function_record(node).ok()?, 1).ok()?).ok()?;
+            Some((format!("{full_name}.Function.{}", head.name), head.uuid))
+        })
+        .collect();
     Ok(ObjectNames {
+        type_definition: None,
         uuid: record.head.uuid.clone(),
-        full_name: format!("{}.{}", schema::KIND, record.head.name),
-        children: Vec::new(),
+        full_name,
+        children,
         types: schema::GENERATED_CATEGORIES
             .iter()
             .zip(&record.generated)
@@ -361,6 +379,7 @@ pub fn names(row: &Brace) -> Result<ObjectNames> {
                 value_id: value_id.clone(),
             })
             .collect(),
+        string_types: Vec::new(),
     })
 }
 

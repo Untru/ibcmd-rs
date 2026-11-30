@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_form_schema::FormTableHierarchyPanelLocationSchema;
 
 use ibcmd_form_body::layout_8_5_1::{
     FormFactsV8_5_1, FormItemFactsV8_5_1, Node, group_event_name_8_5_1,
@@ -287,6 +288,8 @@ impl<'a> XmlEdits<'a> {
             None if self.lenient => &[],
             None => bail!("no 2.21 child order is known for <{parent_tag}>"),
         };
+        let order =
+            FormTableHierarchyPanelLocationSchema::complete_xml_child_order(&parent_tag, order);
         let rank = |name: &str| order.iter().position(|known| *known == name);
         let mut before = None;
         let mut new_rank = usize::MAX - 1;
@@ -511,7 +514,7 @@ fn fact_object_xml(
 /// One property the 2.21 writer reads from an appended member: its element,
 /// the elements of the 2.20 reading it supersedes, and its full value table
 /// (`None` writes no element).
-struct FactRule {
+pub(super) struct FactRule {
     tags: &'static [&'static str],
     source: FactSource,
     element: &'static str,
@@ -531,10 +534,12 @@ pub const FIELD_TAGS: &[&str] = &[
     "HTMLDocumentField",
     "CalendarField",
     "GraphicalSchemaField",
+    "GeographicalSchemaField",
     "ProgressBarField",
     "TrackBarField",
     "ChartField",
     "PlannerField",
+    ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG,
     "PDFDocumentField",
 ];
 
@@ -550,6 +555,35 @@ pub const GROUPING: &[(&str, Option<&str>)] = &[
 /// `0` false, `1` true, `2` unset.
 pub const TRI_STATE: &[(&str, Option<&str>)] =
     &[("0", Some("false")), ("1", Some("true")), ("2", None)];
+
+impl FactRule {
+    pub(super) fn values_for(&self, tag: &str) -> &[(&str, Option<&str>)] {
+        // Only the named classes have measurements for the final code in these tables.
+        match self.element {
+            "WidthInCard" if tag != "InputField" => &self.values[..2],
+            "CellHyperlinkRepresentation" if !matches!(tag, "InputField" | "LabelField") => {
+                &self.values[..2]
+            }
+            _ => self.values,
+        }
+    }
+}
+
+pub(super) const WIDTH_IN_CARD: FactRule = FactRule {
+    tags: FIELD_TAGS,
+    source: FactSource::Item("48", 8),
+    element: "WidthInCard",
+    replaces: &[],
+    values: &[("0", None), ("2", Some("Half")), ("1", Some("Full"))],
+};
+
+pub(super) const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
+    tags: FIELD_TAGS,
+    source: FactSource::Item("48", 13),
+    element: "CellHyperlinkRepresentation",
+    replaces: &[],
+    values: &[("0", None), ("1", Some("Show")), ("2", Some("DontShow"))],
+};
 
 const FACT_RULES: &[FactRule] = &[
     // Form root: appended trailer members. The 8.3.27 root slot of
@@ -614,13 +648,7 @@ const FACT_RULES: &[FactRule] = &[
         replaces: &[],
         values: &[("0", None), ("1", None), ("2", None), ("3", Some("true"))],
     },
-    FactRule {
-        tags: FIELD_TAGS,
-        source: FactSource::Item("48", 8),
-        element: "WidthInCard",
-        replaces: &[],
-        values: &[("0", None), ("2", Some("Half"))],
-    },
+    WIDTH_IN_CARD,
     FactRule {
         tags: FIELD_TAGS,
         source: FactSource::Item("48", 12),
@@ -633,16 +661,8 @@ const FACT_RULES: &[FactRule] = &[
             ("3", Some("ByDataAndTitle")),
         ],
     },
-    // Members 13 and 14 read the same code on every BSP item that carries
-    // either element; which element each names follows the elements' own
-    // written order, not a disagreeing record.
-    FactRule {
-        tags: FIELD_TAGS,
-        source: FactSource::Item("48", 13),
-        element: "CellHyperlinkRepresentation",
-        replaces: &[],
-        values: &[("0", None), ("1", Some("Show"))],
-    },
+    // In the 8.5.1.1529 DontShow probes only member 13 changes.
+    CELL_HYPERLINK_REPRESENTATION,
     FactRule {
         tags: FIELD_TAGS,
         source: FactSource::Item("48", 14),
@@ -655,14 +675,14 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Bag("38", 3),
         element: "TextSize",
         replaces: &[],
-        values: &[("0", Some("Enlarged")), ("1", None)],
+        values: &[("0", Some("Enlarged")), ("1", None), ("2", Some("Reduced"))],
     },
     FactRule {
         tags: &["LabelField"],
         source: FactSource::Bag("12", 0),
         element: "UseCopy",
         replaces: &[],
-        values: &[("1", Some("true")), ("2", None)],
+        values: TRI_STATE,
     },
     // 8.5 has no `Auto` check box: the kind member reads `0` where 8.3.27
     // needed its set flag, and every BSP check box with a `0` writes nothing.
@@ -683,7 +703,7 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Bag("11", 2),
         element: "HorizontalStretch",
         replaces: &[],
-        values: &[("1", Some("true")), ("2", None)],
+        values: TRI_STATE,
     },
     // The 8.3.27 reader reads `EditMode` for every field kind but these; the
     // member is the same on every 8.5 BSP field of any kind (0 `Directly`, 1
@@ -724,6 +744,16 @@ const FACT_RULES: &[FactRule] = &[
         element: "Orientation",
         replaces: &[],
         values: &[("1", None), ("2", Some("HorizontalIfPossible"))],
+    },
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item(
+            FormTableHierarchyPanelLocationSchema::REVISION,
+            FormTableHierarchyPanelLocationSchema::tail_slot(),
+        ),
+        element: FormTableHierarchyPanelLocationSchema::XML_NAME,
+        replaces: &[],
+        values: FormTableHierarchyPanelLocationSchema::VALUES,
     },
     // Tables: members the `73` record appends. The line and alternation
     // flags moved: 2.21 names them `...BWA` and reads them here, while the
@@ -837,7 +867,11 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::BagMember("38", 11),
         element: "ControlRepresentation",
         replaces: &[],
-        values: &[("0", None), ("1", Some("Button"))],
+        values: &[
+            ("0", None),
+            ("1", Some("Button")),
+            ("2", Some("ButtonInParentElement")),
+        ],
     },
     FactRule {
         tags: &["UsualGroup"],
@@ -906,7 +940,7 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Bag("5", 2),
         element: "ShowTitleInCard",
         replaces: &[],
-        values: &[("0", Some("false")), ("2", None)],
+        values: TRI_STATE,
     },
     FactRule {
         tags: &["ColumnGroup"],
@@ -920,7 +954,11 @@ const FACT_RULES: &[FactRule] = &[
         source: FactSource::Bag("2", 0),
         element: "AppearanceMode",
         replaces: &[],
-        values: &[("0", None), ("1", Some("CommandBar"))],
+        values: &[
+            ("0", None),
+            ("1", Some("CommandBar")),
+            ("2", Some("UsualGroup")),
+        ],
     },
     FactRule {
         tags: &["Popup"],
@@ -1212,7 +1250,16 @@ fn apply_rules(
     }
     if let Some(item) = item {
         match tag.as_str() {
-            "Table" if item.revision == "73" => {
+            tag if tag == FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME
+                && item.revision == FormTableHierarchyPanelLocationSchema::REVISION =>
+            {
+                let schema = FormTableHierarchyPanelLocationSchema::from_raw_layout(
+                    &item.revision,
+                    item.tail.len(),
+                );
+                if schema.is_none() {
+                    bail!("Table has an unsupported hierarchy-panel tail shape");
+                }
                 apply_complex_settings_view_mode(edits, element, item)?
             }
             "UsualGroup" if item.bag_revision.as_deref() == Some("38") => {
@@ -1256,7 +1303,7 @@ fn apply_rules(
         };
         let code = code.as_str();
         let value = rule
-            .values
+            .values_for(&tag)
             .iter()
             .find(|(known, _)| *known == code)
             .map(|(_, value)| *value)
@@ -1628,6 +1675,24 @@ pub fn apply_form_facts_8_5_1(
                 adoption,
                 &mut assets,
             )?;
+            if edits.elements[element].tag == "HTMLDocumentField"
+                && let Some(Node::List(tuple)) = item.bag_tail.first()
+                && let [_, _, _, code, width, _, _] = tuple.as_slice()
+                && let Some(style) = code
+                    .as_leaf()
+                    .and_then(ibcmd_form_schema::FormControlBorderStyle::from_raw_code)
+                && let Some(width) = width.as_leaf()
+                && width.parse::<u32>().is_ok()
+                && let Some(encoded) =
+                    ibcmd_form_native::format_native_control_border(Some(style.xml_value()), width)
+                && item.bag_tail[0].to_text() == encoded
+                && (style.xml_value() != "WithoutBorder" || width != "1")
+            {
+                edits.insert_child(element, "Border", &format!(
+                    "<Border width=\"{width}\">\r\n\t<v8ui:style xsi:type=\"v8ui:ControlBorderType\">{}</v8ui:style>\r\n</Border>\r\n",
+                    style.xml_value()
+                ))?;
+            }
             if writes_default_button_importance {
                 default_button_importance(&mut edits, element, item)?;
             }
@@ -1848,6 +1913,58 @@ mod tests {
                 apply_group_events(&mut edits, group, &node, None).is_err(),
                 "{block}"
             );
+        }
+    }
+
+    #[test]
+    fn hierarchy_panel_location_preserves_known_codes_and_refuses_unknown_shapes() {
+        let xml = |property: &str| {
+            format!("<Form>\r\n\t<Table name=\"Rows\" id=\"1\">\r\n{property}\t</Table>\r\n</Form>")
+        };
+        let item = |code: Node| {
+            let mut tail = [
+                "2", "2", "0", "0", "\"\"", "\"\"", "0", "1", "0", "0", "2", "0", "2", "1", "0",
+                "2", "0", "2", "1", "0", "0", "0", "0", "0", "1", "0", "1", "0",
+            ]
+            .into_iter()
+            .map(|value| Node::Leaf(value.to_owned()))
+            .collect::<Vec<_>>();
+            tail[2] = code;
+            FormItemFactsV8_5_1 {
+                revision: "73".to_owned(),
+                tail,
+                ..FormItemFactsV8_5_1::default()
+            }
+        };
+        let write = |item| {
+            let facts = FormFactsV8_5_1 {
+                items: BTreeMap::from([("1".to_owned(), item)]),
+                ..FormFactsV8_5_1::default()
+            };
+            apply_form_facts_8_5_1(xml(""), &facts, &BTreeMap::new(), None, false)
+        };
+        for (code, property) in [
+            ("0", ""),
+            (
+                "1",
+                "\t\t<HierarchyPanelLocation>None</HierarchyPanelLocation>\r\n",
+            ),
+        ] {
+            let (actual, assets) = write(item(Node::Leaf(code.to_owned()))).unwrap();
+            assert_eq!(actual, xml(property));
+            assert!(assets.is_empty());
+        }
+        for code in [
+            Node::Leaf("2".to_owned()),
+            Node::Leaf("999".to_owned()),
+            Node::List(Vec::new()),
+        ] {
+            assert!(write(item(code)).is_err());
+        }
+        for length in [0, 27, 29] {
+            let mut malformed = item(Node::Leaf("1".to_owned()));
+            malformed.tail.resize(length, Node::Leaf("0".to_owned()));
+            assert!(write(malformed).is_err());
         }
     }
 }
