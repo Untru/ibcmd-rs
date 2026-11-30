@@ -6,10 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod characteristics;
 pub mod configuration_mobile;
 pub mod configuration_rights;
 pub mod configuration_root;
 pub mod configuration_v85_projection;
+pub mod dcs_parameter_names;
+pub mod defined_type;
 pub mod descriptor_values;
 pub mod event_subscription;
 pub mod extension_registry;
@@ -20,6 +23,7 @@ pub mod external_data_source_children;
 pub mod external_named;
 pub mod form_source_defaults;
 pub mod interface;
+pub mod spreadsheet_value_list;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +36,73 @@ use serde::de::{Error as DeError, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+/// Empty action panels generated in the appended field and table tails by 8.5.
+#[derive(Clone, Copy)]
+pub struct FormGeneratedActionPanel {
+    owner_revision: &'static str,
+    tail_offset: usize,
+    owner_name_slot: usize,
+    kind: u8,
+    suffix: &'static str,
+}
+
+const FORM_GENERATED_ACTION_PANELS: [FormGeneratedActionPanel; 3] = [
+    FormGeneratedActionPanel {
+        owner_revision: "48",
+        tail_offset: 11,
+        owner_name_slot: 6,
+        kind: 10,
+        suffix: "ПанельДействийВыделенныхСтрок",
+    },
+    FormGeneratedActionPanel {
+        owner_revision: "73",
+        tail_offset: 20,
+        owner_name_slot: 5,
+        kind: 10,
+        suffix: "ПанельДействийВыделенныхСтрок",
+    },
+    FormGeneratedActionPanel {
+        owner_revision: "73",
+        tail_offset: 14,
+        owner_name_slot: 5,
+        kind: 11,
+        suffix: "ДействияСтроки",
+    },
+];
+
+impl FormGeneratedActionPanel {
+    pub const RECORD_REVISION: &str = "22";
+    pub const PAYLOAD_SLOT: usize = 2;
+
+    pub fn slots(
+        owner_revision: &str,
+        owner_len: usize,
+        has_field_prefix: bool,
+    ) -> impl Iterator<Item = (usize, usize, Self)> + '_ {
+        FORM_GENERATED_ACTION_PANELS
+            .into_iter()
+            .filter_map(move |panel| {
+                if panel.owner_revision != owner_revision {
+                    return None;
+                }
+                let slot = owner_len.checked_sub(panel.tail_offset)?;
+                let name =
+                    panel.owner_name_slot + usize::from(has_field_prefix && owner_revision == "48");
+                Some((slot, name, panel))
+            })
+    }
+
+    /// The record after color and font tuples have been normalized to 8.3.
+    /// The owner name retains its wire quoting and any escaped quotes.
+    pub fn default_payload(self, owner_name: &str) -> Option<String> {
+        let name = owner_name.strip_suffix('"')?;
+        Some(format!(
+            "{{1,0,0,{},{name}{}\",{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{0,1,0,1}},0,1,0,0,0,3,3,0}}",
+            self.kind, self.suffix
+        ))
+    }
+}
 
 /// The optional direct `ContextMenu` owned exclusively by a serialized
 /// `TextDocumentField`.  The physical adapter supplies the decoded payload so
@@ -600,6 +671,7 @@ impl FormChoiceListItem {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FormChoiceListValue {
+    EmptyCustomStandardPeriod,
     Boolean(bool),
     Decimal(String),
     /// A date, already in the `xs:dateTime` spelling (`YYYY-MM-DDThh:mm:ss`).
@@ -677,6 +749,17 @@ impl FormChoiceListValue {
     /// shape: their distinction is parser provenance, not XML syntax.
     pub fn wire_shape(&self) -> FormChoiceListValueWireShape<'_> {
         match self {
+            Self::EmptyCustomStandardPeriod => FormChoiceListValueWireShape {
+                xml_opening: Cow::Borrowed(concat!(
+                    "<Value xsi:type=\"v8:StandardPeriod\">\r\n",
+                    "\t<v8:variant xsi:type=\"v8:StandardPeriodVariant\">Custom</v8:variant>\r\n",
+                    "\t<v8:startDate>0001-01-01T00:00:00</v8:startDate>\r\n",
+                    "\t<v8:endDate>0001-01-01T00:00:00</v8:endDate>\r\n",
+                    "</Value>",
+                )),
+                xml_closing: "",
+                text: None,
+            },
             Self::Boolean(value) => FormChoiceListValueWireShape {
                 xml_opening: Cow::Borrowed("<Value xsi:type=\"xs:boolean\">"),
                 xml_closing: "</Value>",
@@ -893,6 +976,17 @@ where
                 && parse_empty_form_value_list_payload(payload).is_some() =>
         {
             FormChoiceListValue::EmptyValueList
+        }
+        ("#", [_, class_id, period])
+            if mode.trim() == "1"
+                && class_id.trim() == "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88"
+                && literal_ids_are(type_id, value_id, class_id)
+                && braced_fields_bounded(period, 3)?
+                    .iter()
+                    .map(|s| s.trim())
+                    .eq(["0", "00010101000000", "00010101000000"]) =>
+        {
+            FormChoiceListValue::EmptyCustomStandardPeriod
         }
         // A design-time value of a platform-defined type.  The value member
         // carries the type identifier and the member ordinal; the item's own
@@ -4075,6 +4169,7 @@ pub fn parse_task_include_help_in_contents_slot(value: &str) -> Option<bool> {
 pub enum TaskDataLockControlMode {
     Managed,
     Automatic,
+    AutomaticAndManaged,
 }
 
 impl TaskDataLockControlMode {
@@ -4082,6 +4177,7 @@ impl TaskDataLockControlMode {
         match self {
             Self::Managed => "Managed",
             Self::Automatic => "Automatic",
+            Self::AutomaticAndManaged => "AutomaticAndManaged",
         }
     }
 }
@@ -4105,6 +4201,7 @@ pub fn parse_task_data_lock_control_mode_slot(value: &str) -> Option<TaskDataLoc
     match value.trim() {
         "0" => Some(TaskDataLockControlMode::Automatic),
         "1" => Some(TaskDataLockControlMode::Managed),
+        "2" => Some(TaskDataLockControlMode::AutomaticAndManaged),
         _ => None,
     }
 }
@@ -15266,7 +15363,12 @@ mod tests {
 
         assert!(parse_task_choice_history_on_input_slot("2").is_none());
         assert!(parse_task_include_help_in_contents_slot("2").is_none());
-        assert!(parse_task_data_lock_control_mode_slot("2").is_none());
+        assert_eq!(
+            parse_task_data_lock_control_mode_slot("2")
+                .unwrap()
+                .xml_value(),
+            "AutomaticAndManaged"
+        );
         assert!(parse_task_full_text_search_slot("2").is_none());
     }
 
@@ -18280,6 +18382,46 @@ mod tests {
 /// Closed physical layouts and platform type names shared by metadata readers.
 /// These are schema identifiers/revisions, never configuration object UUIDs.
 pub mod metadata_storage_facts {
+    /// Metadata families whose owned forms and field references share one
+    /// physical reader. The spelling is the platform family name used in
+    /// XML references and diagnostics.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum OwnedFormFamily {
+        Catalog,
+        Document,
+        BusinessProcess,
+        Task,
+        ChartOfAccounts,
+        ChartOfCalculationTypes,
+        ChartOfCharacteristicTypes,
+        ExchangePlan,
+        InformationRegister,
+        AccumulationRegister,
+        CalculationRegister,
+        SettingsStorage,
+        DocumentJournal,
+    }
+
+    impl OwnedFormFamily {
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Catalog => "Catalog",
+                Self::Document => "Document",
+                Self::BusinessProcess => "BusinessProcess",
+                Self::Task => "Task",
+                Self::ChartOfAccounts => "ChartOfAccounts",
+                Self::ChartOfCalculationTypes => "ChartOfCalculationTypes",
+                Self::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+                Self::ExchangePlan => "ExchangePlan",
+                Self::InformationRegister => "InformationRegister",
+                Self::AccumulationRegister => "AccumulationRegister",
+                Self::CalculationRegister => "CalculationRegister",
+                Self::SettingsStorage => "SettingsStorage",
+                Self::DocumentJournal => "DocumentJournal",
+            }
+        }
+    }
+
     /// Platform type names a data processor attribute can carry, keyed by the
     /// type ID the stored pattern holds. The third column is the namespace the
     /// name is declared in at a metadata root (`d7p1`; `fd`, `pdfdoc` and `pl`
@@ -18508,7 +18650,7 @@ pub mod metadata_storage_facts {
                 .all(|byte| byte.is_ascii_digit())
     }
 
-    /// Direct Form headers have two measured revisions; revision 12 omits the final flag.
+    /// Direct Form headers have two measured revisions; revision 12 omits the interface mode.
     pub fn direct_form_header_layout(code: Option<&str>, field_count: usize) -> bool {
         matches!((code, field_count), (Some("12"), 5) | (Some("14"), 6))
     }
@@ -18584,6 +18726,208 @@ pub mod metadata_storage_facts {
             ("Dimension", &["{13134203-f60b-11d5-a3c7-0050bae0a776,"]),
             ("Attribute", &["{a2207540-1400-11d6-a3c7-0050bae0a776,"]),
         ]
+    }
+
+    /// Family name of an information register.
+    pub const INFORMATION_REGISTER_KIND: &str = "InformationRegister";
+
+    /// Family name of a settings storage.
+    pub const SETTINGS_STORAGE_KIND: &str = "SettingsStorage";
+
+    /// XML spelling of a nonperiodical information register.
+    pub const INFORMATION_REGISTER_NONPERIODICAL: &str = "Nonperiodical";
+
+    /// XML spelling of a recorder-subordinate information register write mode.
+    pub const INFORMATION_REGISTER_RECORDER_SUBORDINATE: &str = "RecorderSubordinate";
+
+    /// An owned-child record with this kind stores a UUID reference.
+    pub fn owned_child_kind_is_reference(kind: &str) -> bool {
+        kind.trim() == "0"
+    }
+
+    /// Root collection that holds an ExchangePlan's owned forms.
+    pub fn exchange_plan_form_collection_uuid() -> &'static str {
+        "87c509ab-3d38-4d67-b379-aca796298578"
+    }
+
+    /// Root collection that holds a register's owned forms.
+    pub fn register_form_collection_uuid(kind: &str) -> Option<&'static str> {
+        match kind {
+            "InformationRegister" => Some("13134204-f60b-11d5-a3c7-0050bae0a776"),
+            "CalculationRegister" => Some("a2cb086c-db98-43e4-a1a9-0760ab048f8d"),
+            _ => None,
+        }
+    }
+
+    /// The order in which a chart of characteristic types may write its
+    /// `InputByString` standard attributes. The corpus contains all four
+    /// observed orders, including `Code,Description`.
+    pub fn chart_of_characteristic_types_input_by_string_order_is_valid(names: &[&str]) -> bool {
+        matches!(
+            names,
+            ["Description"] | ["Description", "Code"] | ["Code", "Description"] | ["Code"]
+        )
+    }
+
+    /// Stored control border style to XML spelling.
+    pub fn border_style_xml(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("WithoutBorder"),
+            "1" => Some("Single"),
+            "2" => Some("Embossed"),
+            "3" => Some("Indented"),
+            "4" => Some("Underline"),
+            "5" => Some("DoubleUnderline"),
+            "6" => Some("Rounded"),
+            "7" => Some("Overline"),
+            "200" => Some("Double"),
+            _ => None,
+        }
+    }
+
+    /// Stored font kind that names the automatic GUI font.
+    pub fn font_kind_is_auto(kind: &str) -> bool {
+        kind == "3"
+    }
+
+    /// Boolean value of a common attribute fill value.
+    pub fn common_attribute_boolean_xml(tag: &str, value: bool) -> String {
+        format!(
+            "<{tag} xsi:type=\"xs:boolean\">{}</{tag}>",
+            if value { "true" } else { "false" }
+        )
+    }
+
+    /// Reference to an owner's standard attribute.
+    pub fn standard_attribute_reference(family: &str, owner_name: &str, name: &str) -> String {
+        format!("{family}.{owner_name}.StandardAttribute.{name}")
+    }
+
+    /// The nil UUID stored in empty reference slots.
+    pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
+    /// Stored type UUID of a style color value.
+    pub const STYLE_COLOR_TYPE_UUID: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
+
+    /// Stored type UUID of a style font value.
+    pub const STYLE_FONT_TYPE_UUID: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
+
+    /// Stored type UUID of a style border value.
+    pub const STYLE_BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
+
+    /// XML tag of an attribute inside an owner's child collection.
+    pub const ATTRIBUTE_TAG: &str = "Attribute";
+
+    /// XML tag of a tabular section inside an owner's child collection.
+    pub const TABULAR_SECTION_TAG: &str = "TabularSection";
+
+    /// Stored numeric code is the zero value.
+    pub fn stored_code_is_zero(value: &str) -> bool {
+        value.trim() == "0"
+    }
+
+    /// Border record carries its own style rather than a standard style item.
+    pub fn border_carries_own_style(value: &str) -> bool {
+        value.trim() == "1"
+    }
+
+    /// Chart of characteristic types precondition code is one of the stored values.
+    pub fn chart_characteristics_precondition_code_is_valid(value: &str) -> bool {
+        matches!(value.trim(), "0" | "1" | "2")
+    }
+
+    /// Auto/DontUse/Use mode code to XML spelling.
+    pub fn auto_use_mode_xml(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("Auto"),
+            "1" => Some("DontUse"),
+            "2" => Some("Use"),
+            _ => None,
+        }
+    }
+
+    /// Code or number type code to XML spelling.
+    pub fn number_type_xml(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("Number"),
+            "1" => Some("String"),
+            _ => None,
+        }
+    }
+
+    /// Task default presentation code to XML spelling.
+    pub fn task_default_presentation(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("AsNumber"),
+            "1" => Some("AsDescription"),
+            _ => None,
+        }
+    }
+
+    /// Attribute edit type code to XML spelling.
+    pub fn edit_type_xml(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("InList"),
+            "1" => Some("InDialog"),
+            "2" => Some("BothWays"),
+            _ => None,
+        }
+    }
+
+    /// Attribute choice mode code to XML spelling.
+    pub fn choice_mode_xml(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("FromForm"),
+            "1" => Some("QuickChoice"),
+            "2" => Some("BothWays"),
+            _ => None,
+        }
+    }
+
+    /// Information register periodicity code to XML spelling.
+    pub fn information_register_periodicity_xml(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("Nonperiodical"),
+            "1" => Some("Year"),
+            "2" => Some("Quarter"),
+            "3" => Some("Month"),
+            "4" => Some("Day"),
+            "5" => Some("Second"),
+            "6" => Some("RecorderPosition"),
+            _ => None,
+        }
+    }
+
+    /// Calculation register periodicity code to XML spelling.
+    pub fn calculation_register_periodicity_xml(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("Year"),
+            "1" => Some("Quarter"),
+            "2" => Some("Month"),
+            "3" => Some("Day"),
+            _ => None,
+        }
+    }
+
+    /// Calculation register dependence on calculation types.
+    pub fn calculation_register_dependence_on_calculation_types(
+        value: &str,
+    ) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("DontUse"),
+            "1" => Some("OnActionPeriod"),
+            "2" => Some("OnRegistrationPeriod"),
+            _ => None,
+        }
+    }
+
+    /// Default presentation of a chart code/description pair.
+    pub fn chart_default_presentation(value: &str) -> Option<&'static str> {
+        match value.trim() {
+            "0" => Some("AsCode"),
+            "1" => Some("AsDescription"),
+            _ => None,
+        }
     }
 
     pub fn document_number_periodicity(code: &str) -> Option<&'static str> {
@@ -18771,6 +19115,39 @@ pub mod metadata_storage_facts {
 /// Shared metadata child record shapes and standard-field registries.
 /// The SQL adapter owns byte parsing; these facts also serve metadata writers.
 pub mod metadata_child_storage_facts {
+    /// Exact owner-family storage elements measured in native CF archives.
+    pub fn additional_indexes_body_suffix(owner_kind: &str) -> Option<&'static str> {
+        match owner_kind {
+            "Catalog" => Some("1d"),
+            "Document" => Some("3"),
+            "AccumulationRegister" => Some("4"),
+            _ => None,
+        }
+    }
+
+    /// Implicit DynamicList system fields whose canonical output identity is
+    /// independent of the query's lexical projection. Other standard fields
+    /// retain their existing adapter policy until their behavior is evidenced.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum DynamicListImplicitStandardField {
+        DeletionMark,
+    }
+
+    impl DynamicListImplicitStandardField {
+        pub fn from_canonical_name(name: &str) -> Option<Self> {
+            match name {
+                "DeletionMark" => Some(Self::DeletionMark),
+                _ => None,
+            }
+        }
+
+        pub const fn canonical_name(self) -> &'static str {
+            match self {
+                Self::DeletionMark => "DeletionMark",
+            }
+        }
+    }
+
     /// Catalog root standard attributes, shared by row encoding and index decoding.
     pub const CATALOG_STANDARD_FIELDS: &[(&str, i64)] = &[
         ("PredefinedDataName", -13),
@@ -18844,6 +19221,28 @@ pub mod metadata_child_storage_facts {
     }
 
     impl FormMetadataRecordLayout {
+        /// Revision 14 appends the 8.5.1 interface mode; earlier records imply Any.
+        pub fn interface_mode(fields: &[&str]) -> Option<&'static str> {
+            use crate::external_named::{
+                FORM_INTERFACE_COMPATIBILITY_DEFAULT, INTERFACE_COMPATIBILITY_MODES,
+            };
+            match fields.first()?.trim() {
+                "12" | "13" => Some(FORM_INTERFACE_COMPATIBILITY_DEFAULT),
+                "14" => {
+                    // Older wrapped records without the trailing mode export as Any.
+                    // Direct records must first satisfy direct_form_header_layout.
+                    let Some(code) = fields.get(5).map(|field| field.trim()) else {
+                        return Some(FORM_INTERFACE_COMPATIBILITY_DEFAULT);
+                    };
+                    INTERFACE_COMPATIBILITY_MODES
+                        .iter()
+                        .find(|(_, value)| value.to_string() == code)
+                        .map(|(name, _)| *name)
+                }
+                _ => None,
+            }
+        }
+
         pub fn from_fields(fields: &[&str]) -> Option<Self> {
             match fields.first()?.trim() {
                 "13" | "14" => Some(Self {
@@ -18893,6 +19292,27 @@ pub mod metadata_child_storage_facts {
         use super::*;
 
         #[test]
+        fn dynamic_list_implicit_classification_is_exact_and_keeps_unproved_fields_unclassified() {
+            let field = DynamicListImplicitStandardField::from_canonical_name("DeletionMark")
+                .expect("evidenced implicit field");
+            assert_eq!(field, DynamicListImplicitStandardField::DeletionMark);
+            assert_eq!(field.canonical_name(), "DeletionMark");
+            for name in [
+                "",
+                "deletionmark",
+                "ПометкаУдаления",
+                "Ref",
+                "Code",
+                "Description",
+            ] {
+                assert_eq!(
+                    DynamicListImplicitStandardField::from_canonical_name(name),
+                    None
+                );
+            }
+        }
+
+        #[test]
         fn index_standard_codes_remain_owner_specific_and_closed() {
             let catalog = AdditionalIndexStandardFieldFamily::for_owner("Catalog");
             let register = AdditionalIndexStandardFieldFamily::for_owner("InformationRegister");
@@ -18940,6 +19360,7 @@ pub mod metadata_child_storage_facts {
     }
 }
 /// Closed legacy record revisions and normalized configuration coordinates.
+pub mod metadata_kind;
 pub mod metadata_record_upgrades;
 
 /// Canonical storage admission for source-asset bodies.
@@ -18949,3 +19370,6 @@ pub mod websocket_client;
 
 /// Native collection envelopes preserve absence independently of item count.
 pub mod optional_metadata_collection;
+
+pub mod dcs_picture_values;
+pub mod information_register_policy;

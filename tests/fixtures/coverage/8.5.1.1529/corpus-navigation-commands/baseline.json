@@ -3,6 +3,10 @@
     "CovExchangePlanHistory",
     "CovNavigationAccountingRegister",
     "CovNavigationChartOfAccounts",
-    "CovNavigationTemplate"
+    "CovNavigationTemplate",
+    "CovPlannerBackCommand",
+    "CovReportExcludePreview",
+    "CovTableOnlyDeselectAll",
+    "CovTableOnlySelectAll"
   ]
 }

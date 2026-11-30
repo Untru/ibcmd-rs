@@ -304,6 +304,8 @@ ERP УХ до двух секунд и сверка её полного сост
 Set `ibcmd.exportCacheDirectory` to an absolute staging folder outside
 `ibcmd.sourceDirectory` (use the external laboratory disk). Select object rows
 with Ctrl/Cmd or Shift, then **Выгрузить из базы** in the context menu.
+For one object, the same command is available on the object's node in the
+connected database configuration tree.
 **Выгрузить группу из базы** opens a group picker; **Выгрузить изменённые из базы**
 uses the source's `ConfigDumpInfo.xml` as its native version reference. Local byte
 changes alone do not select a database object for changed export. A database
@@ -412,6 +414,13 @@ export VSCODE_EXECUTABLE_PATH="/Applications/Visual Studio Code.app/Contents/Mac
 npm run test:installed
 ```
 
+For a Windows installation with versioned application resources, set
+`IBCMD_TEST_EDITOR_CLI` to the absolute path of the `cli.js` referenced by the
+selected editor's `bin/code.cmd` or `bin/cursor.cmd`. Use the same VSIX and
+rows directory for both editors. Each invocation creates a fresh profile,
+extensions directory and workspace under `IBCMD_TEST_ROOT`. The resulting
+`acceptance.json` includes the object names from the configuration tree.
+
 CI builds and compares two Windows VSIX files, checks installation/tree in a clean
 Windows VS Code host and uploads VSIX/checksum plus acceptance JSON. The existing
 release workflow packages the Windows release binary into a VSIX and includes it
@@ -477,6 +486,13 @@ apply changes no database bytes, applies through the client native route,
 and compares the complete native export with the edited source. The
 version manifest is checked separately for preserved names/IDs and the
 changed module version. The script forces fixture retention for the server.
+
+To exercise the registered VS Code commands and their status-bar updates,
+also set `IBCMD_TEST_APPLY_HOST=1` and `VSCODE_EXECUTABLE_PATH` to an
+installed Code executable. This runs the same native export comparison in
+an isolated editor profile. On Windows the candidate server must support
+selected file-db staging (tested with PR #537 at
+`c0d1cd7aec6a3a0931e3ca4da77dbec35574aee3`).
 
 Local retained-fixture validation uses the focused `editor_server` integration
 target, not the destructive root-unit test

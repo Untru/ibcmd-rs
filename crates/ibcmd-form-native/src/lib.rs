@@ -141,6 +141,7 @@ pub const PLATFORM_STYLE_COLOR_CODES: &[(&str, &str)] = &[
     ("ButtonBackColor", "-7"),
     ("ButtonBorderColor", "-34"),
     ("ButtonTextColor", "-21"),
+    ("ControlBorder", "-18"),
     ("FieldAlternativeBackColor", "-13"),
     ("FieldBackColor", "-10"),
     ("FieldSelectedTextColor", "-15"),
@@ -157,6 +158,7 @@ pub const PLATFORM_STYLE_COLOR_CODES: &[(&str, &str)] = &[
     ("ReportLineColor", "-28"),
     ("SpecialTextColor", "-16"),
     ("TableFooterBackColor", "-37"),
+    ("TableFooterTextColor", "-38"),
     ("TableHeaderBackColor", "-35"),
     ("TableHeaderTextColor", "-36"),
     ("ToolTipBackColor", "-23"),
@@ -168,8 +170,8 @@ pub const PLATFORM_STYLE_COLOR_CODES: &[(&str, &str)] = &[
 /// measured on 2 451 ERP УХ and 148 BSP command records and 112 item records:
 /// letters and digits are their upper-case ASCII, `F1`..`F12` 112..123,
 /// `Num 0`..`Num 9` 96..105, `Num *` 106, `Num +` 107, `Num -` 109, `Num .`
-/// 110, `Num /` 111, `BackSpace` 8, `Enter` 13, `Esc` 27. Any other key is
-/// refused.
+/// 110, `Num /` 111, `BackSpace` 8, `Enter` 13, `Esc` 27. Public coverage
+/// form command records additionally measure `Space` 32. Any other key is refused.
 pub fn format_native_shortcut(text: &str) -> Option<String> {
     let text = text.trim();
     // `Num +` ends in the separator itself, so it is split off first.
@@ -185,6 +187,7 @@ pub fn format_native_shortcut(text: &str) -> Option<String> {
         "BackSpace" => 8,
         "Enter" => 13,
         "Esc" => 27,
+        "Space" => 32,
         "Num *" => 106,
         "Num +" => 107,
         "Num -" => 109,
@@ -236,7 +239,9 @@ pub const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("Beige", "6"),
     ("Black", "8"),
     ("Blue", "10"),
+    ("Brown", "12"),
     ("CadetBlue", "14"),
+    ("CornFlowerBlue", "18"),
     ("Cream", "20"),
     ("Crimson", "21"),
     ("DarkBlue", "23"),
@@ -286,7 +291,7 @@ pub const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("MediumSeaGreen", "91"),
     ("MintCream", "97"),
     ("MistyRose", "98"),
-    ("Moccasin", "96"),
+    ("Moccasin", "99"),
     ("NavajoWhite", "100"),
     ("Orange", "105"),
     ("OrangeRed", "106"),
@@ -304,6 +309,7 @@ pub const WEB_COLOR_CODES: &[(&str, &str)] = &[
     // `web:Seagreen` (the exporter's `form_control_web_color_name`).
     ("Seagreen", "125"),
     ("Salmon", "123"),
+    ("SandyBrown", "124"),
     ("Sienna", "127"),
     ("Silver", "128"),
     ("SkyBlue", "129"),
@@ -317,6 +323,70 @@ pub const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("White", "143"),
     ("WhiteSmoke", "144"),
     ("Yellow", "145"),
+    ("AntiqueWhite", "2"),
+    ("Aqua", "3"),
+    ("Aquamarine", "4"),
+    ("Azure", "5"),
+    ("Bisque", "7"),
+    ("BlanchedAlmond", "9"),
+    ("BlueViolet", "11"),
+    ("Brown", "12"),
+    ("BurlyWood", "13"),
+    ("Chartreuse", "15"),
+    ("Chocolate", "16"),
+    ("Coral", "17"),
+    ("CornFlowerBlue", "18"),
+    ("CornSilk", "19"),
+    ("Cyan", "22"),
+    ("DarkCyan", "24"),
+    ("DarkGoldenRod", "25"),
+    ("DarkKhaki", "28"),
+    ("DarkMagenta", "29"),
+    ("DarkOrchid", "32"),
+    ("DarkSalmon", "34"),
+    ("DarkSeaGreen", "35"),
+    ("DarkSlateBlue", "36"),
+    ("DarkTurquoise", "38"),
+    ("DarkViolet", "39"),
+    ("DeepPink", "40"),
+    ("Fuchsia", "47"),
+    ("GreenYellow", "54"),
+    ("HotPink", "56"),
+    ("Indigo", "58"),
+    ("Ivory", "59"),
+    ("Khaki", "60"),
+    ("LawnGreen", "63"),
+    ("LightSeaGreen", "74"),
+    ("LightSlateBlue", "76"),
+    ("Magenta", "83"),
+    ("MediumAquaMarine", "85"),
+    ("MediumOrchid", "89"),
+    ("MediumPurple", "90"),
+    ("MediumSlateBlue", "92"),
+    ("MediumSpringGreen", "93"),
+    ("MediumTurquoise", "94"),
+    ("MediumVioletRed", "95"),
+    ("MidnightBlue", "96"),
+    ("Navy", "101"),
+    ("OldLace", "102"),
+    ("Olive", "103"),
+    ("Olivedrab", "104"),
+    ("Orchid", "107"),
+    ("PaleGoldenrod", "108"),
+    ("PaleVioletRed", "111"),
+    ("PeachPuff", "113"),
+    ("Peru", "114"),
+    ("Plum", "116"),
+    ("Purple", "118"),
+    ("SandyBrown", "124"),
+    ("SeaShell", "126"),
+    ("SpringGreen", "133"),
+    ("Tan", "135"),
+    ("Teal", "136"),
+    ("Thistle", "137"),
+    ("Turquoise", "139"),
+    ("Wheat", "142"),
+    ("YellowGreen", "146"),
 ];
 
 /// The Windows system colours the corpus names, with the index a body stores
@@ -326,12 +396,37 @@ pub const WINDOWS_COLOR_CODES: &[(&str, &str)] = &[
     ("ButtonDarkShadow", "21"),
     ("ButtonText", "18"),
     ("DisabledText", "17"),
+    ("InactiveBorder", "11"),
     ("MenuBar", "4"),
     ("ScrollBar", "0"),
+    ("ToolTip", "24"),
     // 1C:Документооборот `CommonForms/РедактированиеТабличногоДокумента`
     // `ИмяОбласти` holds `{3,1,{5}}` and the platform writes
     // `win:WindowBackground` (the exporter's `form_control_window_color_name`).
     ("WindowBackground", "5"),
+    ("MiddleGradientInactiveCaption", "-2"),
+    ("MiddleGradientActiveCaption", "-1"),
+    ("Desktop", "1"),
+    ("InactiveTitleBar", "3"),
+    ("WindowFrame", "6"),
+    ("MenuItemText", "7"),
+    ("WindowText", "8"),
+    ("ActiveTitleBarText", "9"),
+    ("ActiveBorder", "10"),
+    ("InactiveBorder", "11"),
+    ("ApplicationWorkspace", "12"),
+    ("Highlight", "13"),
+    ("HighlightText", "14"),
+    ("ButtonFace", "15"),
+    ("ButtonShadow", "16"),
+    ("InactiveTitleBarText", "19"),
+    ("ButtonHighlight", "20"),
+    ("ButtonLightShadow", "22"),
+    ("ToolTipText", "23"),
+    ("ToolTip", "24"),
+    ("HotLight", "26"),
+    ("GradientActiveCaption", "27"),
+    ("GradientInactiveCaption", "28"),
 ];
 
 /// One `<Event>` of an item, as the source names it.
@@ -484,6 +579,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
         "",
         "Selection",
         "2feb1ee9-b750-4352-bb4c-67ba1c608dc6",
+    ),
+    (
+        "ChartField",
+        "",
+        "OnActivate",
+        "97b47b15-7987-4fb4-915f-3ed53d69adfa",
     ),
     (
         "ChartField",
@@ -825,6 +926,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "PlannerField",
         "",
+        "CommandGenerateProcessing",
+        "b34abb58-ee89-4119-945c-6432e9ef04a9",
+    ),
+    (
+        "PlannerField",
+        "",
         "DragCheck",
         "0d644ff6-443b-4390-86fa-7f9105e42711",
     ),
@@ -954,6 +1061,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
         "",
         "MultipleValuesAdd",
         "9d59f117-9183-4044-be98-829c9cd48754",
+    ),
+    (
+        "InputField",
+        "",
+        "MultipleValueURLProcessing",
+        "26b8cded-3de1-4118-90ea-08e3cde193ec",
     ),
     (
         "InputField",
@@ -1506,6 +1619,12 @@ const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "Form",
         "cfg:TaskObject",
+        "BeforeWrite",
+        "9cc34712-da5f-4faa-a653-343d2085fbe8",
+    ),
+    (
+        "Form",
+        "cfg:TaskObject",
         "BeforeWriteAtServer",
         "bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6",
     ),
@@ -1705,12 +1824,15 @@ pub const PLATFORM_STYLE_FONT_CODES: &[(&str, &str)] = &[
     // Platform 8.5 style fonts: 8.5.1.1150 BSP pairs each code with its name
     // on every item and style item that carries exactly one.
     ("TitleLevel2", "-59"),
+    ("TitleLevel1", "-48"),
     ("TitleLevel3", "-50"),
+    ("TitleLevel4", "-51"),
     ("TitleLevel5", "-52"),
     ("TextLevel1", "-53"),
     ("TextLevel2", "-54"),
     ("TextLevel3", "-55"),
     ("SubtitleLevel1", "-56"),
+    ("SubtitleLevel2", "-57"),
 ];
 
 /// The `{12,…}` record of an item's `<ExtendedTooltip>`, as the platform
@@ -1966,11 +2088,46 @@ pub fn native_field_kind(tag: &str) -> Option<u8> {
         "GanttChartField" => 12,
         "GraphicalSchemaField" => 14,
         "HTMLDocumentField" => 15,
+        "GeographicalSchemaField" => 16,
         "FormattedDocumentField" => 17,
+        "PeriodField" => 18,
         "PlannerField" => 19,
         "PDFDocumentField" => 20,
         _ => return None,
     })
+}
+
+/// Revision-2 period-field bag. Native controls in both installed editions
+/// retain its geometry and the shared appearance encodings unchanged.
+pub struct NativePeriodPayload<'a> {
+    pub width: &'a str,
+    pub height: &'a str,
+    pub font: &'a str,
+    pub text_color: &'a str,
+    pub border: &'a str,
+    pub horizontal_stretch: bool,
+    pub vertical_stretch: bool,
+    pub auto_max_width: bool,
+    pub max_width: &'a str,
+    pub auto_max_height: bool,
+    pub max_height: &'a str,
+}
+
+pub fn format_period_payload(payload: &NativePeriodPayload<'_>) -> String {
+    format!(
+        "{{2,{},{},{},{},{{0,1,0}},{},{},{},{},{},0,{},{}}}",
+        payload.width,
+        payload.height,
+        payload.font,
+        payload.text_color,
+        u8::from(payload.horizontal_stretch),
+        u8::from(payload.vertical_stretch),
+        payload.border,
+        u8::from(payload.auto_max_width),
+        payload.max_width,
+        u8::from(payload.auto_max_height),
+        payload.max_height,
+    )
 }
 
 /// How a tri-state boolean reads: 2 when the item names neither value.
@@ -2276,6 +2433,7 @@ pub fn format_graphical_schema_payload(
     edit: bool,
     auto_max_width: bool,
     events: &str,
+    border_color: &str,
 ) -> Option<String> {
     let output = match output {
         None => "0",
@@ -2283,7 +2441,7 @@ pub fn format_graphical_schema_payload(
         Some(_) => return None,
     };
     Some(format!(
-        "{{3,{width},{height},{output},{edit},{{3,4,{{0}}}},{events},{auto_max_width},0,0,1,0,1,1}}",
+        "{{3,{width},{height},{output},{edit},{border_color},{events},{auto_max_width},0,0,1,0,1,1}}",
         edit = u8::from(edit),
         auto_max_width = u8::from(auto_max_width),
     ))
@@ -2317,10 +2475,44 @@ pub fn format_chart_payload(
     events: &str,
     max_height: &str,
 ) -> String {
+    format_chart_payload_with_limits(
+        width,
+        height,
+        horizontal_stretch,
+        vertical_stretch,
+        events,
+        ChartLimits {
+            auto_max_width: true,
+            max_width: "0",
+            auto_max_height: true,
+            max_height,
+        },
+    )
+}
+
+pub struct ChartLimits<'a> {
+    pub auto_max_width: bool,
+    pub max_width: &'a str,
+    pub auto_max_height: bool,
+    pub max_height: &'a str,
+}
+
+pub fn format_chart_payload_with_limits(
+    width: &str,
+    height: &str,
+    horizontal_stretch: bool,
+    vertical_stretch: bool,
+    events: &str,
+    limits: ChartLimits<'_>,
+) -> String {
     format!(
-        "{{1,{width},{height},{horizontal},{vertical},{events},1,0,0,1,{max_height}}}",
+        "{{1,{width},{height},{horizontal},{vertical},{events},{auto_width},{max_width},0,{auto_height},{max_height}}}",
         horizontal = u8::from(horizontal_stretch),
         vertical = u8::from(vertical_stretch),
+        auto_width = u8::from(limits.auto_max_width),
+        auto_height = u8::from(limits.auto_max_height),
+        max_width = limits.max_width,
+        max_height = limits.max_height,
     )
 }
 
@@ -3169,12 +3361,22 @@ pub fn format_document_payload(wrapper: u8, width: &str, height: &str, tail: &st
 /// The uuid a `<Button>` stores for `Form.Item.<item>.StandardCommand.<name>`,
 /// by the target item's tag, whether it is bound to a dynamic list, and the
 /// command's name. Measured over every item button of ERP УХ.
+// Singleton command sets in native corpus-form-facets (8.3.27.2214 and 8.5.1.1150).
+pub const TABLE_ADD_AUTO_SELECTED_FIELD_UUID: &str = "eaab4e19-897e-464c-9674-262fddb1dce9";
+pub const TABLE_DESELECT_ALL_UUID: &str = "03022d03-1986-4dc4-93c2-03d995332357";
+
 const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
     (
         "PlannerField",
         false,
         "Preview",
         "2c75e90f-36f0-48c8-913d-0d92afdb4b93",
+    ),
+    (
+        "PlannerField",
+        false,
+        "Back",
+        "8e2632b7-adee-4525-9254-7c4d971944de",
     ),
     (
         "FormattedDocumentField",
@@ -3515,6 +3717,12 @@ const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
         false,
         "Ungroup",
         "f27f75fc-027d-4c8e-9f7d-337f985f0ee9",
+    ),
+    (
+        "PDFDocumentField",
+        false,
+        "ConvertToGrayScale",
+        "f42d80c5-9a19-4be3-9f32-91fa5100caeb",
     ),
     (
         "PDFDocumentField",
@@ -4076,6 +4284,7 @@ const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
         "SearchHistory",
         "d96b0c03-b209-4d01-a3fc-17a14f873b64",
     ),
+    ("Table", false, "DeselectAll", TABLE_DESELECT_ALL_UUID),
     (
         "Table",
         false,
@@ -4771,6 +4980,16 @@ const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
 /// two uuids, and the list's `<MainTable>` decides. See
 /// `form_excluded_command_uuid` in the root crate's `module_blob`.
 const FORM_STANDARD_COMMAND_UUIDS: &[(&str, &str, &str)] = &[
+    (
+        "cfg:ReportObject",
+        "Preview",
+        "1ba5803f-cfd6-4fd4-b31f-8f98015de04d",
+    ),
+    (
+        "cfg:ExchangePlanObject",
+        "ChangeHistory",
+        "174e58ce-82ad-4787-b956-9367937f7971",
+    ),
     ("", "Cancel", "679b62d9-ff72-4329-bf3a-c0c32b311dd2"),
     ("", "Close", "3772996b-41f4-4c47-a5a8-ea397db424ae"),
     ("", "CustomizeForm", "198ea630-fda2-4cda-8a23-f999f4c67ee6"),
@@ -5598,6 +5817,9 @@ pub fn table_item_standard_command_uuid(
         let path = data_path.unwrap_or("").trim();
         let last = path.rsplit('.').next().unwrap_or("");
         match name {
+            "AddAutoSelectedField" if path.ends_with(".Settings.Selection") => {
+                return Some(TABLE_ADD_AUTO_SELECTED_FIELD_UUID);
+            }
             "Ungroup" if path.ends_with(".Settings") => {
                 return Some("23802256-7145-47c7-b379-8d60ca1b1262");
             }
@@ -5699,6 +5921,9 @@ pub fn form_standard_command_uuid(main_attribute_class: &str, name: &str) -> Opt
         })
     {
         return Some(uuid);
+    }
+    if name == "Preview" {
+        return None;
     }
     let mut uuids = FORM_STANDARD_COMMAND_UUIDS
         .iter()
@@ -6652,6 +6877,8 @@ pub fn format_native_control_border(style: Option<&str>, width: &str) -> Option<
             ("Indented", "3"),
             ("Underline", "4"),
             ("Overline", "7"),
+            ("DoubleUnderline", "5"),
+            ("Rounded", "6"),
             ("Double", "200"),
         ],
         "0",
@@ -7773,18 +8000,7 @@ pub fn format_usual_group_payload(payload: &NativeUsualGroupPayload<'_>) -> Opti
         &[("Use", "0"), ("DontUse", "1")],
         "2",
     )?;
-    let children_align = root_code(
-        payload.children_align,
-        &[
-            ("None", "1"),
-            ("ItemsLeftTitlesLeft", "2"),
-            ("ItemsRightTitlesLeft", "3"),
-            ("ItemsLeftTitlesRight", "4"),
-            ("ItemsRightTitlesRight", "5"),
-            ("TitlesLeftDataAuto", "6"),
-        ],
-        "0",
-    )?;
+    let children_align = root_code(payload.children_align, CHILDREN_ALIGNMENT_CODES, "0")?;
     let current_row_use = root_code(
         payload.current_row_use,
         &[("Use", "0"), ("DontUse", "1")],
@@ -8199,18 +8415,7 @@ pub fn format_page_payload(payload: &NativePagePayload<'_>) -> Option<String> {
         &[("Top", "0"), ("Center", "1"), ("Bottom", "2")],
         "3",
     )?;
-    let children_align = root_code(
-        payload.children_align,
-        &[
-            ("None", "1"),
-            ("ItemsLeftTitlesLeft", "2"),
-            ("ItemsRightTitlesLeft", "3"),
-            ("ItemsLeftTitlesRight", "4"),
-            ("ItemsRightTitlesRight", "5"),
-            ("TitlesLeftDataAuto", "6"),
-        ],
-        "0",
-    )?;
+    let children_align = root_code(payload.children_align, CHILDREN_ALIGNMENT_CODES, "0")?;
     Some(format!(
         "{{18,{picture},{named},{child_items_width},{title_data_path},{format},{show_title},{{\"Pattern\"}},\"\",{back_color},{horizontal_spacing},{vertical_spacing},{horizontal_align},{vertical_align},{children_align},{scroll_on_compress},{horizontal},{horizontal_tail},{border_color},{font}}}",
         picture = payload.picture,
@@ -8546,7 +8751,7 @@ pub fn format_root_head(head: &NativeRootHead<'_>) -> Option<String> {
 pub struct NativeRootTail<'a> {
     /// `<AutoURL>`, which is on unless the form turns it off.
     pub auto_url: bool,
-    /// `<VerticalScroll>`: `useIfNecessary` or `useWithoutStretch`. It is read
+    /// `<VerticalScroll>`: `use`, `useIfNecessary` or `useWithoutStretch`. It is read
     /// twice, and not the same way both times -- `useWithoutStretch` writes 0
     /// in the first place and 3 in the second.
     pub vertical_scroll: Option<&'a str>,
@@ -8560,7 +8765,7 @@ pub struct NativeRootTail<'a> {
     pub horizontal_align: Option<&'a str>,
     /// `<VerticalAlign>`: `Top`, `Center` or `Bottom`.
     pub vertical_align: Option<&'a str>,
-    /// `<ChildrenAlign>`, of which only `None` is ever stored.
+    /// `<ChildrenAlign>`, encoded like the equivalent group property.
     pub children_align: Option<&'a str>,
     /// `<Group>`, read twice and again not the same way: `AlwaysHorizontal`
     /// writes 1 in the first place and 3 in the second.
@@ -8653,9 +8858,19 @@ fn root_code(value: Option<&str>, table: &[(&str, &str)], absent: &'static str) 
     }
 }
 
+const CHILDREN_ALIGNMENT_CODES: &[(&str, &str)] = &[
+    ("None", "1"),
+    ("ItemsLeftTitlesLeft", "2"),
+    ("ItemsRightTitlesLeft", "3"),
+    ("ItemsLeftTitlesRight", "4"),
+    ("ItemsRightTitlesRight", "5"),
+    ("TitlesLeftDataAuto", "6"),
+];
+
 const ROOT_SPACING: &[(&str, &str)] = &[
     ("None", "1"),
     ("Half", "2"),
+    ("Single", "3"),
     ("OneAndHalf", "4"),
     ("Double", "5"),
 ];
@@ -8664,12 +8879,20 @@ const ROOT_SPACING: &[(&str, &str)] = &[
 pub fn format_root_tail(tail: &NativeRootTail<'_>) -> Option<String> {
     let scroll = root_code(
         tail.vertical_scroll,
-        &[("useIfNecessary", "2"), ("useWithoutStretch", "0")],
+        &[
+            ("use", "1"),
+            ("useIfNecessary", "2"),
+            ("useWithoutStretch", "0"),
+        ],
         "0",
     )?;
     let scroll_again = root_code(
         tail.vertical_scroll,
-        &[("useIfNecessary", "2"), ("useWithoutStretch", "3")],
+        &[
+            ("use", "1"),
+            ("useIfNecessary", "2"),
+            ("useWithoutStretch", "3"),
+        ],
         "0",
     )?;
     let group = root_code(
@@ -8711,7 +8934,7 @@ pub fn format_root_tail(tail: &NativeRootTail<'_>) -> Option<String> {
             &[("Top", "0"), ("Center", "1"), ("Bottom", "2")],
             "3",
         )?,
-        root_code(tail.children_align, &[("None", "1")], "0")?,
+        root_code(tail.children_align, CHILDREN_ALIGNMENT_CODES, "0")?,
         group,
         scroll_again,
         // `<Scale>`, 100 when unwritten (the exporter's `extract_form_scale`).
@@ -9062,7 +9285,8 @@ const DATA_PATH_DCS_SETTINGS: &[(&str, &str)] = &[
     ("ItemUserFields", "10014"),
     ("ReportStructurePicture", "10015"),
 ];
-const DATA_PATH_DCS_SELECTION: &[(&str, &str)] = &[("SelectionAvailableFields", "0")];
+const DATA_PATH_DCS_SELECTION: &[(&str, &str)] =
+    &[("SelectionAvailableFields", "0"), ("Use", "10000")];
 const DATA_PATH_DCS_GROUP_FIELDS: &[(&str, &str)] = &[("GroupFieldsAvailableFields", "0")];
 const DATA_PATH_DCS_FILTER: &[(&str, &str)] = &[
     ("FilterAvailableFields", "0"),
@@ -9146,6 +9370,7 @@ const DATA_PATH_STANDARD_ATTRIBUTES: &[(&str, &str, &str)] = &[
     ("AccountingRegister", "PeriodAdjustment", "-30"),
     ("AccountingRegister", "Filter", "-60001"),
     ("AccumulationRegister", "Period", "-2"),
+    ("AccumulationRegister", "Active", "-5"),
     ("AccumulationRegister", "LineNumber", "-4"),
     ("AccumulationRegister", "RecordType", "-9"),
     // Calculation-register record-set markers are shared by direct record-set
@@ -10009,7 +10234,7 @@ fn resolve_metadata_data_path_part(
                 section: Some(name.to_string()),
             }
         } else {
-            data_path_context_for_types(&pick.types)
+            data_path_context_expanding(Some(configuration), &pick.types)
         };
         return Some((format!("{{0,{}}}", pick.uuid), context));
     }
@@ -10113,6 +10338,42 @@ fn resolve_metadata_data_path_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_shortcuts_keep_the_measured_key_and_modifiers() {
+        for (text, raw) in [
+            ("Space", "{0,32,0}"),
+            ("Shift+Space", "{0,32,4}"),
+            ("Ctrl+Space", "{0,32,8}"),
+            ("Ctrl+Alt+Shift+Space", "{0,32,28}"),
+        ] {
+            assert_eq!(format_native_shortcut(text).as_deref(), Some(raw));
+        }
+        for text in ["Spacebar", "Unknown+Space", "F13", "Num 10"] {
+            assert_eq!(format_native_shortcut(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn table_exclusions_use_native_singleton_command_ids() {
+        assert_eq!(
+            table_item_standard_command_uuid(
+                "Table",
+                false,
+                Some("Rows.SettingsComposer.Settings.Selection"),
+                "AddAutoSelectedField"
+            ),
+            Some("eaab4e19-897e-464c-9674-262fddb1dce9")
+        );
+        assert_eq!(
+            table_item_standard_command_uuid("Table", false, Some("Rows"), "DeselectAll"),
+            Some("03022d03-1986-4dc4-93c2-03d995332357")
+        );
+        assert_eq!(
+            table_item_standard_command_uuid("Table", false, Some("Rows"), "AddAutoSelectedField"),
+            None
+        );
+    }
 
     #[test]
     fn extension_activation_colors_match_native_coverage() {
@@ -11900,8 +12161,12 @@ mod tests {
             .as_deref(),
             Some("{3,3,{0,757b547b-b79c-459a-a64a-eef19a09a38f}}")
         );
+        assert_eq!(
+            format_native_color(Some("web:Chartreuse"), none).as_deref(),
+            Some("{3,2,{15}}")
+        );
         // A spelling the writer cannot place is refused, not defaulted.
-        assert_eq!(format_native_color(Some("web:Chartreuse"), none), None);
+        assert_eq!(format_native_color(Some("web:NotAColour"), none), None);
         assert_eq!(format_native_color(Some("style:Неизвестный"), none), None);
         assert_eq!(format_native_color(Some("#12345"), none), None);
     }
@@ -11976,6 +12241,18 @@ mod tests {
 
     /// The root record's tail, with the bytes ERP УХ stores.
     #[test]
+    fn root_vertical_scroll_use_has_both_native_qualifiers() {
+        assert_eq!(
+            format_root_tail(&NativeRootTail {
+                vertical_scroll: Some("use"),
+                ..NativeRootTail::default()
+            })
+            .as_deref(),
+            Some(r#""","",0,1,"",1,0,0,0,0,0,3,3,0,0,1,100,1,1,0,0,0,{50,0},1"#)
+        );
+    }
+
+    #[test]
     fn writes_the_root_tails_the_platform_stores() {
         // The smallest form of the corpus: it turns AutoURL off and scrolls
         // vertically if necessary, and names nothing else.
@@ -12018,6 +12295,13 @@ mod tests {
         assert!(group.contains(",3,3,0,1,0,100,"));
         assert!(group.ends_with(",0,0,3,{50,0},1"));
 
+        let children = format_root_tail(&NativeRootTail {
+            children_align: Some("ItemsLeftTitlesLeft"),
+            ..NativeRootTail::default()
+        })
+        .expect("a tail with child alignment");
+        assert!(children.contains(",3,3,2,0,0,100,"));
+
         // Every switch the tail carries, off.
         let off = format_root_tail(&NativeRootTail {
             auto_url: false,
@@ -12043,6 +12327,43 @@ mod tests {
                 vertical_align: Some("Stretch"),
                 ..NativeRootTail::default()
             }),
+            None
+        );
+    }
+
+    #[test]
+    fn writes_the_complete_native_task_form_event_table() {
+        let event = |name, handler| NativeEvent { name, handler };
+        assert_eq!(
+            format_native_events(
+                "Form",
+                "cfg:TaskObject",
+                &[
+                    event("AfterWrite", "After"),
+                    event("AfterWriteAtServer", "AfterServer"),
+                    event("OnReadAtServer", "Read"),
+                    event("OnOpen", "Open"),
+                    event("BeforeWrite", "Before"),
+                    event("OnCreateAtServer", "Create"),
+                    event("BeforeWriteAtServer", "BeforeServer"),
+                    event("FillCheckProcessingAtServer", "Check"),
+                ]
+            )
+            .as_deref(),
+            Some(
+                "{8,047d4d09-961c-4bdc-8519-eef10674c35b,\"After\",213d1900-dcad-4616-9f20-3f077156a40f,\"AfterServer\",390d5e4b-e732-4c88-8748-9e211a416984,\"Read\",3ccc650e-f631-4cae-8e33-3eaac610b5f9,\"Open\",9cc34712-da5f-4faa-a653-343d2085fbe8,\"Before\",9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b,\"Create\",bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6,\"BeforeServer\",e73d6384-49d2-4885-a752-a674d6ff7742,\"Check\",1,0,047d4d09-961c-4bdc-8519-eef10674c35b,0,1,213d1900-dcad-4616-9f20-3f077156a40f,0,1,390d5e4b-e732-4c88-8748-9e211a416984,0,1,3ccc650e-f631-4cae-8e33-3eaac610b5f9,0,1,9cc34712-da5f-4faa-a653-343d2085fbe8,0,1,9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b,0,1,bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6,0,1,e73d6384-49d2-4885-a752-a674d6ff7742,0,1}"
+            )
+        );
+        assert_eq!(
+            format_native_events(
+                "Form",
+                "cfg:UnknownObject",
+                &[event("BeforeWrite", "Before")]
+            ),
+            None
+        );
+        assert_eq!(
+            format_native_events("Form", "cfg:TaskObject", &[event("FutureEvent", "Future")]),
             None
         );
     }
@@ -12342,6 +12663,113 @@ mod tests {
                 .collect(),
             items: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn composer_selection_use_has_a_complete_native_chain() {
+        let form = form_with(vec![("Report", attribute("1", &["cfg:ReportObject"]))]);
+        assert_eq!(
+            resolve_form_data_path(
+                &form,
+                None,
+                "Report.SettingsComposer.Settings.Selection.Use"
+            )
+            .as_deref(),
+            Some("{5,{1},{0,b9754f01-29e9-11d6-a3c7-0050bae0a776},{0},{2},{10000}}")
+        );
+        assert_eq!(
+            resolve_form_data_path(
+                &form,
+                None,
+                "Report.SettingsComposer.Settings.Selection.Unknown"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_form_data_path(
+                &form,
+                None,
+                "Report.SettingsComposer.Settings.Selection.Use.More"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tabular_reference_defined_type_opens_its_declared_object() {
+        let form = form_with(vec![(
+            "Object",
+            attribute("1", &["cfg:CatalogObject.Owner"]),
+        )]);
+        let configuration = TestConfiguration::new(vec![
+            (
+                "Catalog.Owner",
+                ConfigurationObject {
+                    class: "Catalog".into(),
+                    fields: BTreeMap::from([(
+                        "Goods".into(),
+                        field(
+                            "11111111-1111-4111-8111-111111111111",
+                            "TabularSection",
+                            &[],
+                        ),
+                    )]),
+                    sections: BTreeMap::from([(
+                        "Goods".into(),
+                        BTreeMap::from([(
+                            "Product".into(),
+                            field(
+                                "22222222-2222-4222-8222-222222222222",
+                                "Attribute",
+                                &["cfg:DefinedType.ProductType"],
+                            ),
+                        )]),
+                    )]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "DefinedType.ProductType",
+                ConfigurationObject {
+                    types: strings(&["cfg:CatalogRef.Product"]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Catalog.Product",
+                ConfigurationObject {
+                    class: "Catalog".into(),
+                    fields: BTreeMap::from([(
+                        "UnitOfMeasure".into(),
+                        field(
+                            "33333333-3333-4333-8333-333333333333",
+                            "Attribute",
+                            &["xs:string"],
+                        ),
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert_eq!(
+            resolve_form_data_path(
+                &form,
+                Some(&configuration),
+                "Object.Goods.Product.UnitOfMeasure"
+            )
+            .as_deref(),
+            Some(
+                "{4,{1},{0,11111111-1111-4111-8111-111111111111},{0,22222222-2222-4222-8222-222222222222},{0,33333333-3333-4333-8333-333333333333}}"
+            )
+        );
+        assert_eq!(
+            resolve_form_data_path(&form, None, "Object.Goods.Product.UnitOfMeasure"),
+            None
+        );
+        assert_eq!(
+            resolve_form_data_path(&form, Some(&configuration), "Object.Goods.Product.Unknown"),
+            None
+        );
     }
 
     /// `Catalogs/КлассификаторПолномочийМЧД003/Forms/ФормаПодбораСоставныхПолномочий`
