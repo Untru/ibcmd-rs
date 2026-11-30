@@ -394,9 +394,9 @@ fn edt_import_checks_project_before_accessing_configsave() {
     fs::write(project.join("unmapped.option"), b"?").unwrap();
     for target in [
         vec![db_arg.as_str()],
-        vec!["--dbms=MSSQLServer"],
-        vec!["--dbms=PostgreSQL"],
-        vec!["--extension=Example"],
+        vec!["--dbms=MSSQLServer", "--db-name=edt_preflight_fixture"],
+        vec!["--dbms=PostgreSQL", "--db-name=edt_preflight_fixture"],
+        vec!["--extension=Example", "--db-name=edt_preflight_fixture"],
     ] {
         check(profile, &target, "unmapped.option");
     }
