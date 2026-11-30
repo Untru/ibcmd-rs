@@ -2,6 +2,7 @@
   "equal": [
     "CovCompatibleFormTemplate",
     "CovCompatiblePictureFont",
+    "CovCompatibleTable",
     "configuration"
   ]
 }

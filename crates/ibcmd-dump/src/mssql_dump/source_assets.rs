@@ -3,9 +3,10 @@ use super::{
     BTreeMap, BTreeSet, BusinessProcessFlowchart, ConfigRow, ConstantValueType, DeclaredFormType,
     DetailedFormBodyExtraction, DumpRowContext, FamilyId, FormParseContext,
     FormSourceAssetDiagnostic, FormSourceReference, InfobaseConfigSourceVersion, Instant,
-    MetadataCommandReference, MetadataSourceFailureClass, MetadataTextRow, MssqlDumpTimingReport,
-    MssqlLegacyAdapter, OutputWriter, ParsedFormBodyBlob, Path, PathBuf, ProfileId, Result,
-    SubsystemSourceReference, TemplateSourceReference, anyhow, bail, build_metadata_text_rows,
+    MetadataCommandReference, MetadataSourceFailureClass, MetadataTextRow,
+    MoxelChartSeriesAutomaticName, MssqlDumpTimingReport, MssqlLegacyAdapter, OutputWriter,
+    ParsedFormBodyBlob, Path, PathBuf, ProfileId, Result, SubsystemSourceReference,
+    TemplateSourceReference, anyhow, bail, build_metadata_text_rows,
     build_role_rights_object_reference_index, decode_base64_mime, dedup_form_item_assets,
     elapsed_ms, escape_xml_element_text, escape_xml_text, ext_picture_file_name,
     extract_base64_payload, extract_form_body_xml_from_body_detailed_timed,
@@ -25,7 +26,7 @@ use super::{
     parse_exchange_plan_content_extension, parse_form_body_blob, parse_home_page_work_area_blob,
     parse_metadata_type_pattern, parse_non_zero_uuid, parse_role_rights_blob, parse_uuid_field,
     sanitize_source_path_segment, scan_1c_braced_value, skip_ascii_ws_at, split_1c_braced_fields,
-    standard_picture_name, try_extract_moxel_spreadsheet_xml_with_generated_types,
+    standard_picture_name, try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy,
     unpack_module_blob_text, xml_bool,
 };
 #[cfg(test)]
@@ -57,12 +58,24 @@ pub(super) fn build_body_owner_source_index_from_texts(
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
 ) -> BTreeMap<String, BodyOwnerSourceReference> {
     let mut index = BTreeMap::new();
+    // An EDS child's source tree hangs off `ExternalDataSources/<root>/...`,
+    // which its own folder does not name.
+    let eds_dirs = super::eds_export::owner_dirs(rows);
+    // A common template the configuration root does not name is a stale store
+    // record; neither its descriptor nor its own body and help are exported.
+    let root_order = super::build_configuration_root_child_order_from_texts(rows);
     for row in rows {
         let (Some(kind), Some(folder), Some(header)) =
             (row.kind.as_deref(), row.folder, row.header.as_ref())
         else {
             continue;
         };
+        if ibcmd_schema::metadata_kind::is_common_template_kind(kind)
+            && !root_order.is_empty()
+            && !root_order.contains_key(&row.file_name)
+        {
+            continue;
+        }
         let object_path = if kind == "Subsystem" {
             subsystem_refs
                 .get(&row.file_name)
@@ -70,6 +83,8 @@ pub(super) fn build_body_owner_source_index_from_texts(
                 .unwrap_or_else(|| {
                     PathBuf::from(folder).join(sanitize_source_path_segment(&header.name))
                 })
+        } else if let Some(dir) = eds_dirs.get(&header.uuid) {
+            dir.clone()
         } else {
             PathBuf::from(folder).join(sanitize_source_path_segment(&header.name))
         };
@@ -650,6 +665,9 @@ pub(super) fn colliding_reference_output_paths(
         );
     }
     for (uuid, template_ref) in template_refs {
+        if template_ref.orphaned {
+            continue;
+        }
         record_output_claim(
             &mut claimants,
             OutputWriteRoute::MetadataXml,
@@ -1000,6 +1018,9 @@ pub(super) fn source_asset_paths_with_indexes(
             .insert(row_id.suffix_component());
     }
     let role_rights_object_refs = build_role_rights_object_reference_index(object_refs, form_refs);
+    // An EDS child's assets hang off `ExternalDataSources/<root>/...`, which
+    // its own folder does not name.
+    let eds_dirs = super::eds_export::owner_dirs(metadata_texts);
 
     let mut paths = BTreeMap::new();
     for (metadata_id, suffixes) in suffixes_by_id {
@@ -1114,6 +1135,7 @@ pub(super) fn source_asset_paths_with_indexes(
                     field_refs,
                     type_index,
                     subsystem_refs,
+                    &eds_dirs,
                 )
             })
             .collect::<Vec<_>>()
@@ -1132,6 +1154,7 @@ pub(super) fn source_asset_paths_with_indexes(
                     field_refs,
                     type_index,
                     subsystem_refs,
+                    &eds_dirs,
                 )
             })
             .collect()
@@ -1148,9 +1171,30 @@ pub(super) fn source_asset_paths_with_indexes(
         &declared_form_types(metadata_texts),
     ));
     paths.extend(template_body_asset_paths(template_refs, &file_names));
+    // A dropped common template takes every source file of its own record
+    // with it (its help pages, its body). The record is identified by its
+    // uuid: a live template that sanitizes to the same directory name keeps
+    // its files.
+    let orphaned: Vec<&str> = template_refs
+        .iter()
+        .filter(|(_, template_ref)| template_ref.orphaned)
+        .map(|(uuid, _)| uuid.as_str())
+        .collect();
+    if !orphaned.is_empty() {
+        paths.retain(|body_id, _| {
+            !orphaned.iter().any(|uuid| {
+                body_id
+                    .strip_prefix(uuid)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+        });
+    }
 
     paths
 }
+
+pub(super) const FORM_HELP_DISCOVERY_MISS: &str = "form_help_decoder_failed";
+pub(super) const HELP_DISCOVERY_MISS: &str = "help_decoder_failed";
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn source_asset_discovery_misses(
@@ -1166,6 +1210,8 @@ pub(super) fn source_asset_discovery_misses(
     form_refs: &BTreeMap<String, FormSourceReference>,
     template_refs: &BTreeMap<String, TemplateSourceReference>,
 ) -> BTreeMap<String, String> {
+    // The diagnostics use the same owner directories as the paths themselves.
+    let eds_dirs = super::eds_export::owner_dirs(metadata_texts);
     let row_misses = parallel::install(|| {
         metadata_texts
             .par_iter()
@@ -1181,6 +1227,7 @@ pub(super) fn source_asset_discovery_misses(
                     field_refs,
                     type_index,
                     subsystem_refs,
+                    &eds_dirs,
                 )
             })
             .collect::<Vec<_>>()
@@ -1200,6 +1247,7 @@ pub(super) fn source_asset_discovery_misses(
                     field_refs,
                     type_index,
                     subsystem_refs,
+                    &eds_dirs,
                 )
             })
             .collect()
@@ -1251,10 +1299,13 @@ pub(super) fn source_asset_discovery_misses(
             .and_then(|row| row.binary_bytes().ok())
             .is_some_and(|bytes| parse_help_blob_pages(&bytes).is_some());
         if !parsed {
-            misses.insert(help_id, "form_help_decoder_failed".to_string());
+            misses.insert(help_id, FORM_HELP_DISCOVERY_MISS.to_owned());
         }
     }
     for (uuid, template_ref) in template_refs {
+        if template_ref.orphaned {
+            continue;
+        }
         let body_id = format!("{uuid}.0");
         if file_names.contains(body_id.as_str())
             && template_body_source_asset(template_ref.template_type).is_none()
@@ -1279,6 +1330,7 @@ fn source_asset_discovery_misses_for_metadata_row(
     field_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
+    eds_dirs: &BTreeMap<String, PathBuf>,
 ) -> BTreeMap<String, String> {
     match source_assets_from_metadata_text_inner(
         row,
@@ -1290,6 +1342,7 @@ fn source_asset_discovery_misses_for_metadata_row(
         field_refs,
         type_index,
         subsystem_refs,
+        eds_dirs,
     ) {
         Some(discovery) => discovery.misses,
         None => BTreeMap::from([(
@@ -1305,6 +1358,9 @@ pub(super) fn template_body_asset_paths(
 ) -> BTreeMap<String, SourceAsset> {
     let mut paths = BTreeMap::new();
     for (uuid, template_ref) in template_refs {
+        if template_ref.orphaned {
+            continue;
+        }
         let body_id = format!("{uuid}.0");
         if !file_names.contains(body_id.as_str()) {
             continue;
@@ -1521,6 +1577,8 @@ pub(super) fn source_assets_from_metadata_blob(
     type_index: &BTreeMap<String, String>,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
 ) -> Vec<(String, SourceAsset)> {
+    // The blob entry point does not carry the row set an EDS chain needs.
+    let eds_dirs = BTreeMap::new();
     metadata_text_row_from_blob(uuid, blob)
         .and_then(|row| {
             source_assets_from_metadata_text_inner(
@@ -1533,6 +1591,7 @@ pub(super) fn source_assets_from_metadata_blob(
                 field_refs,
                 type_index,
                 subsystem_refs,
+                &eds_dirs,
             )
         })
         .map(|discovery| discovery.assets)
@@ -1555,6 +1614,8 @@ pub(super) fn source_assets_from_metadata_text(
     type_index: &BTreeMap<String, String>,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
 ) -> Vec<(String, SourceAsset)> {
+    // The unused-owner helper has no row set to derive an EDS chain from.
+    let eds_dirs = BTreeMap::new();
     source_assets_from_metadata_text_inner(
         row,
         file_names,
@@ -1565,6 +1626,7 @@ pub(super) fn source_assets_from_metadata_text(
         field_refs,
         type_index,
         subsystem_refs,
+        &eds_dirs,
     )
     .map(|discovery| discovery.assets)
     .unwrap_or_default()
@@ -1589,6 +1651,7 @@ pub(super) fn source_assets_from_metadata_text_inner(
     field_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
+    eds_dirs: &BTreeMap<String, PathBuf>,
 ) -> Option<SourceAssetDiscovery> {
     let uuid = row.file_name.as_str();
     let kind = row.kind.as_deref()?;
@@ -1603,6 +1666,8 @@ pub(super) fn source_assets_from_metadata_text_inner(
             .unwrap_or_else(|| {
                 PathBuf::from(folder).join(sanitize_source_path_segment(&header.name))
             })
+    } else if let Some(dir) = eds_dirs.get(uuid) {
+        dir.clone()
     } else {
         PathBuf::from(folder).join(sanitize_source_path_segment(&header.name))
     };
@@ -1871,7 +1936,7 @@ pub(super) fn source_assets_from_metadata_text_inner(
                 }
             }
         } else if is_preferred_help {
-            misses.insert((*body_id).to_string(), "help_decoder_failed".to_string());
+            misses.insert((*body_id).to_string(), HELP_DISCOVERY_MISS.to_owned());
         }
     }
 
@@ -2672,6 +2737,26 @@ fn write_source_asset_inner(
                     asset.primary_path.display()
                 )
             })?;
+            let mut seen_pages = BTreeSet::new();
+            for page in &help.pages {
+                if !seen_pages.insert(page.file_name.to_lowercase()) {
+                    bail!(
+                        "duplicate help page output name {} in {}",
+                        page.file_name,
+                        asset.primary_path.display()
+                    );
+                }
+            }
+            let mut seen_files = BTreeSet::new();
+            for file in &help.files {
+                if !seen_files.insert(file.file_name.to_lowercase()) {
+                    bail!(
+                        "duplicate help attachment output name {} in {}",
+                        file.file_name,
+                        asset.primary_path.display()
+                    );
+                }
+            }
             let xml_path = output_dir.join(&asset.primary_path);
             if let Some(parent) = xml_path.parent() {
                 context
@@ -2762,6 +2847,12 @@ fn write_source_asset_inner(
                 ibcmd_compiler::compiler::bodies::dcs::DcsBodyLayout::DirectXml => {
                     body.plaintext().to_vec()
                 }
+            };
+            let content = if context.metadata_field_declarations.english_script() {
+                ibcmd_xml::dcs_parameters::with_english_parameter_names(&content)
+                    .with_context(|| "failed to write English data-composition parameter names")?
+            } else {
+                content
             };
             // A schema stored by 8.5 declares the palette namespace on its
             // settings roots; 8.3.27 writes no such declaration (15 templates
@@ -3314,6 +3405,7 @@ fn write_source_asset_inner(
                 bytes,
                 context.object_refs,
                 context.moxel_generated_types,
+                context.chart_series_names,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3386,15 +3478,21 @@ fn extract_moxel_source_asset_xml(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
+    chart_series_names: MoxelChartSeriesAutomaticName,
     source_path: &Path,
 ) -> Result<String> {
-    try_extract_moxel_spreadsheet_xml_with_generated_types(bytes, object_refs, generated_types)
-        .with_context(|| {
-            format!(
-                "failed to extract spreadsheet template from source asset {}",
-                source_path.display()
-            )
-        })
+    try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
+        bytes,
+        object_refs,
+        generated_types,
+        chart_series_names,
+    )
+    .with_context(|| {
+        format!(
+            "failed to extract spreadsheet template from source asset {}",
+            source_path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -3407,6 +3505,7 @@ mod mxl_source_asset_tests {
             &[0],
             &BTreeMap::new(),
             &BTreeMap::new(),
+            MoxelChartSeriesAutomaticName::Stored,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();
@@ -3802,10 +3901,9 @@ pub fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>) -> Ve
             offset = uuid_start;
             continue;
         };
-        let Some(reference) = refs
-            .get(uuid)
-            .filter(|_| help_link_marker_is_anchor(&text, start))
-        else {
+        let Some(reference) = refs.get(uuid).filter(|_| {
+            !text[..start].ends_with("about:") && help_link_marker_is_anchor(&text, start)
+        }) else {
             output.push_str(&text[offset..uuid_end]);
             offset = uuid_end;
             continue;

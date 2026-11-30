@@ -291,6 +291,23 @@ fn the_stored_rows_export_to_the_native_properties() {
     }
 }
 
+#[test]
+fn chart_of_calculation_types_registration_period_round_trips() {
+    let tree = Tree::new();
+    let kind = "ChartOfCalculationTypes";
+    let property = "DependenceOnCalculationTypes";
+    let expected = element(property, "OnRegistrationPeriod");
+    let row = tree.compile(kind, &[(&element(property, "DontUse"), &expected)]);
+    let context = tree.context();
+    let export = ExportContext {
+        names: NameIndex::from_config_index(&context.index),
+        version: "2.21".to_string(),
+        compat: compatibility(&context),
+    };
+    let xml = export_descriptor(kind, &row, &export).unwrap();
+    assert!(xml.contains(&expected), "{xml}");
+}
+
 /// Accounting register, 30 slots (ten registers on record: DataLockControlMode
 /// `0` on nine, `1` on the extension's; FullTextSearch `0` on all ten;
 /// Correspondence `0` on three; PeriodAdjustmentLength `0` on eight, `1` on
@@ -401,13 +418,14 @@ fn chart_of_accounts_properties_ride_their_stored_slots() {
 
 /// Chart of calculation types, 63 slots (five charts on record). Slot 27 is
 /// DependenceOnCalculationTypes (`0` on the extension's chart, `1` on the
-/// other four) and 35 the edit type: the pair the model once swapped.
+/// other four); `EditType` rides slot 24 and `UseStandardCommands` slot 35,
+/// the pair the model once swapped.
 #[test]
 fn chart_of_calculation_types_properties_ride_their_stored_slots() {
     check(
         "ChartOfCalculationTypes",
         &[
-            ("UseStandardCommands", "true", "false", 24, "0"),
+            ("UseStandardCommands", "true", "false", 35, "0"),
             ("CodeLength", "9", "5", 25, "5"),
             ("CodeType", "String", "Number", 26, "0"),
             (
@@ -420,14 +438,14 @@ fn chart_of_calculation_types_properties_ride_their_stored_slots() {
             (
                 "DependenceOnCalculationTypes",
                 "DontUse",
-                "OnBasePeriod",
+                "OnRegistrationPeriod",
                 27,
                 "2",
             ),
             ("ActionPeriodUse", "false", "true", 29, "1"),
             ("DescriptionLength", "40", "100", 30, "100"),
             ("DefaultPresentation", "AsDescription", "AsCode", 31, "0"),
-            ("EditType", "InDialog", "InList", 35, "0"),
+            ("EditType", "InDialog", "InList", 24, "0"),
             ("IncludeHelpInContents", "false", "true", 37, "1"),
             ("ChoiceMode", "BothWays", "QuickChoice", 38, "1"),
             ("QuickChoice", "false", "true", 39, "1"),

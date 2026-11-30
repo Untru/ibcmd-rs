@@ -224,6 +224,7 @@ fn apply_source_change_inner(
     } else {
         let report = crate::mssql_dump::dump_config_with_sql(
             &MssqlDumpConfigArgs {
+                chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
                 rows_dir: None,
                 file_infobase: None,
                 postgres: None,
@@ -1004,7 +1005,7 @@ fn export_active_managed_form_fast(
     if descriptor_path != expected_descriptor {
         return Ok(None);
     }
-    let Some(form_xml) = crate::mssql_dump::extract_form_body_xml(
+    let Some(form_xml) = crate::mssql_dump::extract_form_body_xml_strict(
         &body_row.binary_data,
         &std::collections::BTreeMap::new(),
     ) else {

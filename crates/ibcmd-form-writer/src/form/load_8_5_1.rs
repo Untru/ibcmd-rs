@@ -27,10 +27,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_1c_text::{crlf_line_breaks, format_1c_string as quote_1c};
 
 use super::xml_2_21_writer::{
-    FIELD_TAGS, GROUPING, TRI_STATE, XmlEdits, child_text, element_name, simple_text,
+    CELL_HYPERLINK_REPRESENTATION, FIELD_TAGS, GROUPING, TRI_STATE, WIDTH_IN_CARD, XmlEdits,
+    child_text, element_name, simple_text,
 };
 use ibcmd_form_body::FormLayout;
-use ibcmd_form_body::layout_8_5_1::Node;
+use ibcmd_form_body::layout_8_5_1::{Node, is_height_only_auto_font_tuple};
+use ibcmd_form_schema::FormTableHierarchyPanelLocationSchema;
 use ibcmd_metadata_source::MetadataSource;
 
 const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
@@ -308,6 +310,9 @@ fn down_convert_xml_2_21_form_as(
     items_root: Option<&Path>,
     layout: FormLayout,
 ) -> Result<(String, FormLoadFactsV8_5_1)> {
+    validate_hierarchy_panel_location_xml(xml)?;
+    // Check source facets before the projection can remove an unsupported one.
+    crate::validate_form_xml_document(xml.as_bytes())?;
     let mut facts = FormLoadFactsV8_5_1::default();
     let mut edits = XmlEdits::new_lenient(xml)?;
     let root = edits
@@ -587,6 +592,45 @@ fn load_item(
         }
         "Table" => load_table(edits, element, item, layout)?,
         "UsualGroup" => load_usual_group(edits, element, item)?,
+        "HTMLDocumentField" => {
+            let borders = edits.direct_children(element, "Border");
+            if let [border] = borders.as_slice() {
+                let el = &edits.elements[*border];
+                let mut reader =
+                    quick_xml::Reader::from_str(&edits.xml[el.open_start..el.line_end]);
+                let quick_xml::events::Event::Start(open) = reader.read_event()? else {
+                    bail!("unsupported HTML document field border");
+                };
+                let props = crate::parse_form_xml_control_border(&open)?;
+                let children = &el.children;
+                let [style] = children.as_slice() else {
+                    bail!("expected one style in HTML document field border");
+                };
+                let style_element = &edits.elements[*style];
+                let mut style_reader = quick_xml::Reader::from_str(
+                    &edits.xml[style_element.open_start..style_element.line_end],
+                );
+                let quick_xml::events::Event::Start(style_open) = style_reader.read_event()? else {
+                    bail!("expected a border style with a value");
+                };
+                if !props.valid
+                    || props.reference
+                    || style_element.tag != "v8ui:style"
+                    || !crate::form_xml_control_border_style_attrs_are_valid(&style_open)?
+                {
+                    bail!("unsupported HTML document field border style or attributes");
+                }
+                let style = simple_text(edits, *style)
+                    .ok_or_else(|| anyhow!("missing HTML document field border style"))?;
+                let encoded =
+                    ibcmd_form_native::format_native_control_border(Some(style), &props.width)
+                        .ok_or_else(|| anyhow!("unsupported HTML document field border {style}"))?;
+                item.bag_tail.insert(0, encoded);
+                edits.remove(*border);
+            } else if !borders.is_empty() {
+                bail!("duplicate HTML document field border");
+            }
+        }
         "Page" => {
             let group = peek(edits, element, "Group")?;
             let group_code = code_of(GROUPING, group.as_deref(), "Group")?;
@@ -618,14 +662,8 @@ fn load_item(
         }
         "ColumnGroup" => {
             let card = take(edits, element, "ShowTitleInCard")?;
-            item.bag_tail.insert(
-                2,
-                code_of(
-                    &[("0", Some("false")), ("2", None)],
-                    card.as_deref(),
-                    "ShowTitleInCard",
-                )?,
-            );
+            item.bag_tail
+                .insert(2, code_of(TRI_STATE, card.as_deref(), "ShowTitleInCard")?);
             let title = peek(edits, element, "ShowTitle")?;
             item.bag_tail
                 .insert(3, code_of(TRI_STATE, title.as_deref(), "ShowTitle")?);
@@ -636,7 +674,11 @@ fn load_item(
             item.bag_tail.insert(
                 0,
                 code_of(
-                    &[("0", None), ("1", Some("CommandBar"))],
+                    &[
+                        ("0", None),
+                        ("1", Some("CommandBar")),
+                        ("2", Some("UsualGroup")),
+                    ],
                     mode.as_deref(),
                     "AppearanceMode",
                 )?,
@@ -719,7 +761,7 @@ fn load_field(
     item.tail.insert(
         8,
         code_of(
-            &[("0", None), ("2", Some("Half"))],
+            WIDTH_IN_CARD.values_for(tag),
             width.as_deref(),
             "WidthInCard",
         )?,
@@ -742,7 +784,7 @@ fn load_field(
     item.tail.insert(
         13,
         code_of(
-            &[("0", None), ("1", Some("Show"))],
+            CELL_HYPERLINK_REPRESENTATION.values_for(tag),
             representation.as_deref(),
             "CellHyperlinkRepresentation",
         )?,
@@ -774,7 +816,7 @@ fn load_field(
             item.bag_tail.insert(
                 3,
                 code_of(
-                    &[("0", Some("Enlarged")), ("1", None)],
+                    &[("0", Some("Enlarged")), ("1", None), ("2", Some("Reduced"))],
                     size.as_deref(),
                     "TextSize",
                 )?,
@@ -782,14 +824,8 @@ fn load_field(
         }
         "LabelField" => {
             let copy = take(edits, element, "UseCopy")?;
-            item.bag_tail.insert(
-                0,
-                code_of(
-                    &[("1", Some("true")), ("2", None)],
-                    copy.as_deref(),
-                    "UseCopy",
-                )?,
-            );
+            item.bag_tail
+                .insert(0, code_of(TRI_STATE, copy.as_deref(), "UseCopy")?);
         }
         "CheckBoxField" => {
             // 8.5 has no `Auto` check box: an unset type is 8.3.27's `Auto`
@@ -813,11 +849,7 @@ fn load_field(
             let stretch = take(edits, element, "HorizontalStretch")?;
             item.bag_tail.insert(
                 2,
-                code_of(
-                    &[("1", Some("true")), ("2", None)],
-                    stretch.as_deref(),
-                    "HorizontalStretch",
-                )?,
+                code_of(TRI_STATE, stretch.as_deref(), "HorizontalStretch")?,
             );
         }
         "PictureField" => {
@@ -829,6 +861,65 @@ fn load_field(
         _ => {}
     }
     Ok(())
+}
+
+fn validate_hierarchy_panel_location_xml(xml: &str) -> Result<()> {
+    if !xml.contains(FormTableHierarchyPanelLocationSchema::XML_NAME) {
+        return Ok(());
+    }
+    let mut reader = quick_xml::NsReader::from_str(xml);
+    let mut path = Vec::<String>::new();
+    loop {
+        match reader.read_event()? {
+            quick_xml::events::Event::Empty(event)
+                if event.local_name().as_ref()
+                    == FormTableHierarchyPanelLocationSchema::XML_NAME.as_bytes()
+                    && path.last().map(String::as_str)
+                        == Some(FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME) =>
+            {
+                bail!(
+                    "<{}> must carry a value",
+                    FormTableHierarchyPanelLocationSchema::XML_NAME
+                );
+            }
+            quick_xml::events::Event::Start(event)
+                if event.local_name().as_ref()
+                    == FormTableHierarchyPanelLocationSchema::XML_NAME.as_bytes()
+                    && path.last().map(String::as_str)
+                        == Some(FormTableHierarchyPanelLocationSchema::TABLE_XML_NAME) =>
+            {
+                if event.name().as_ref()
+                    != FormTableHierarchyPanelLocationSchema::XML_NAME.as_bytes()
+                    || !matches!(reader.resolve_element(event.name()).0,
+                        quick_xml::name::ResolveResult::Bound(namespace)
+                        if namespace.as_ref() == FormTableHierarchyPanelLocationSchema::XML_NAMESPACE.as_bytes())
+                {
+                    bail!(
+                        "unsupported namespace or qualified name on <{}>",
+                        FormTableHierarchyPanelLocationSchema::XML_NAME
+                    );
+                }
+                for attribute in event.attributes() {
+                    let attribute = attribute?;
+                    if attribute.key.as_namespace_binding().is_none() {
+                        bail!(
+                            "unsupported attribute on <{}>",
+                            FormTableHierarchyPanelLocationSchema::XML_NAME
+                        );
+                    }
+                }
+                path.push(FormTableHierarchyPanelLocationSchema::XML_NAME.to_owned());
+            }
+            quick_xml::events::Event::Start(event) => {
+                path.push(String::from_utf8_lossy(event.name().as_ref()).into_owned());
+            }
+            quick_xml::events::Event::End(_) => {
+                path.pop();
+            }
+            quick_xml::events::Event::Eof => return Ok(()),
+            _ => {}
+        }
+    }
 }
 
 fn load_table(
@@ -869,6 +960,25 @@ fn load_table(
             (_, None) => {}
         }
     }
+    let hierarchy = take(
+        edits,
+        element,
+        FormTableHierarchyPanelLocationSchema::XML_NAME,
+    )?;
+    if layout == FormLayout::V8_3 && hierarchy.is_some() {
+        bail!(
+            "Table {} cannot be stored losslessly in the 8.3 layout",
+            FormTableHierarchyPanelLocationSchema::XML_NAME
+        );
+    }
+    item.tail.insert(
+        FormTableHierarchyPanelLocationSchema::tail_slot(),
+        code_of(
+            FormTableHierarchyPanelLocationSchema::VALUES,
+            hierarchy.as_deref(),
+            FormTableHierarchyPanelLocationSchema::XML_NAME,
+        )?,
+    );
     let activation = take(edits, element, "InitialRowActivation")?;
     item.tail.insert(
         6,
@@ -1060,6 +1170,10 @@ fn load_usual_group(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFac
     match peek(edits, element, "ControlRepresentation")?.as_deref() {
         None => {}
         Some("Button") => put(edits, element, "ControlRepresentation", "Picture")?,
+        Some("ButtonInParentElement") => {
+            take(edits, element, "ControlRepresentation")?;
+            item.bag.insert(11, "2".to_owned());
+        }
         Some(other) => bail!("ControlRepresentation {other} has no 8.3.27 spelling"),
     }
     Ok(())
@@ -1257,7 +1371,7 @@ fn is_font_8_3(members: &[Node]) -> bool {
         return false;
     }
     match kind {
-        "3" => members.len() == 5 && mask == "0",
+        "3" => (members.len() == 5 && mask == "0") || is_height_only_auto_font_tuple(members),
         "1" | "2" => matches!(members[3], Node::List(_)),
         _ => false,
     }
@@ -1547,10 +1661,12 @@ fn up_bag(
         ("37", "14", "3", 14) => ("3", vec![]),
         ("37", "15", "3", 13) => ("4", vec![DEFAULT_BORDER]),
         ("37", "17", "1", 16) => ("1", vec![]),
+        ("37", "18", "2", 14) => ("2", vec![]),
         // A planner field: the same bag in both layouts (see `layout_8_5_1::bag_revision`).
         ("37", "19", "1", 11) => ("1", vec![]),
         // Unmeasured under 8.5 (see `layout_8_5_1::bag_revision`): kept as is.
         ("37", "12", "3", 16) => ("3", vec![]),
+        ("37", "16", "2", 13) => ("2", vec![]),
         ("37", "20", "1", 14) => ("1", vec![]),
         ("12", "0", "5", 9) => ("5", vec![]),
         ("12", "1", "4", 13) => ("6", vec!["0", UNSET_COLOR]),
@@ -2120,6 +2236,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_preserves_horizontal_defaults_and_explicit_hidden_title() {
+        let input = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+            <ChildItems><Pages name="Tabs" id="1"><ChildItems><Page name="Details" id="2">
+            <ShowTitle>false</ShowTitle></Page></ChildItems></Pages></ChildItems></Form>"#;
+        let (xml, facts) =
+            down_convert_xml_2_21_form_as(input, None, None, FormLayout::V8_5_1).unwrap();
+        let page = &facts.items["2"];
+        assert_eq!(page.bag[&2], "1");
+        assert_eq!(page.bag[&16], "1");
+        assert!(xml.contains("<ShowTitle>false</ShowTitle>"), "{xml}");
+    }
+
+    #[test]
+    fn field_values_require_measurements_for_the_field_class() {
+        let width = WIDTH_IN_CARD.values_for("LabelField");
+        assert!(code_of(width, Some("Full"), "WidthInCard").is_err());
+        assert_eq!(code_of(width, Some("Half"), "WidthInCard").unwrap(), "2");
+
+        let hyperlink = CELL_HYPERLINK_REPRESENTATION.values_for("CheckBoxField");
+        assert!(code_of(hyperlink, Some("DontShow"), "CellHyperlinkRepresentation").is_err());
+        assert_eq!(
+            code_of(hyperlink, Some("Show"), "CellHyperlinkRepresentation").unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
     fn an_unset_table_line_member_is_a_true_slot_only_in_the_8_3_layout() {
         let form = |members: &str| {
             format!(
@@ -2196,7 +2339,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 28);
+        assert_eq!(checked, 30);
     }
 
     #[test]
@@ -2275,6 +2418,57 @@ mod tests {
     }
 
     #[test]
+    fn auto_font_height_up_converts_in_place() {
+        for height in ["90", "95"] {
+            let input = format!("{{0,\r\n{{7,3,2,{height},1,100}},\"keep\"}}");
+            let expected = format!("{{0,\r\n{{8,3,2,{height},1,100}},\"keep\"}}");
+            assert_eq!(up_convert_primitives_8_5_1_in_place(&input), expected);
+        }
+    }
+
+    #[test]
+    fn auto_font_height_up_converts_as_a_tree() {
+        let mut node = parse_raw("{0,{7,3,2,90,1,100},\"keep\"}").unwrap();
+        up_convert_primitives(&mut node);
+        assert_eq!(node, parse_raw("{0,{8,3,2,90,1,100},\"keep\"}").unwrap());
+    }
+
+    #[test]
+    fn auto_font_up_conversion_keeps_known_profiles_and_unknown_bytes() {
+        for (input, expected) in [
+            ("{7,3,0,1,100}", "{8,3,0,1,100}"),
+            (
+                "{7,1,3,{1},120,\"Arial\",1,100}",
+                "{8,1,3,{1},120,\"Arial\",1,100}",
+            ),
+        ] {
+            let mut node = parse_raw(input).unwrap();
+            up_convert_primitives(&mut node);
+            assert_eq!(node, parse_raw(expected).unwrap());
+            assert_eq!(
+                parse_raw(&up_convert_primitives_8_5_1_in_place(input)).unwrap(),
+                node
+            );
+        }
+        for input in [
+            "{8,3,2,90,1,100}",
+            "{7,3,0,90,1,100}",
+            "{7,3,4,90,1,100}",
+            "{7,3,514,90,1,100}",
+            "{7,3,2,90,91,1,100}",
+            "{7,3,2,\"90\",1,100}",
+            "{7,3,2,90,0,100}",
+            "{7,3,2,90,1,101}",
+        ] {
+            assert_eq!(up_convert_primitives_8_5_1_in_place(input), input);
+            let mut node = parse_raw(input).unwrap();
+            let expected = node.clone();
+            up_convert_primitives(&mut node);
+            assert_eq!(node, expected, "{input}");
+        }
+    }
+
+    #[test]
     fn respells_colours_and_fonts() {
         let mut node =
             parse_raw("{{3,4,{0}},{3,3,{0,11111111-2222-3333-4444-555555555555}},{7,3,0,1,100}}")
@@ -2286,5 +2480,107 @@ mod tests {
             out.replace("\r\n", ""),
             "{{4,4,{0},4},{4,3,{0,11111111-2222-3333-4444-555555555555},3},{8,3,0,1,100}}"
         );
+    }
+
+    fn hierarchy_table(property: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<Table name=\"Rows\" id=\"1\">\r\n{property}\t\t</Table>\r\n\t</ChildItems>\r\n</Form>"
+        )
+    }
+
+    #[test]
+    fn hierarchy_panel_location_is_encoded_in_table_tail() {
+        for (property, expected) in [
+            ("", "0"),
+            (
+                "\t\t\t<HierarchyPanelLocation>None</HierarchyPanelLocation>\r\n",
+                "1",
+            ),
+        ] {
+            let xml = hierarchy_table(property);
+            let (xml20, facts) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert!(!xml20.contains("HierarchyPanelLocation"));
+            assert_eq!(
+                facts.items["1"].tail.get(&2).map(String::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn hierarchy_panel_location_rejects_unknown_and_lossy_layouts() {
+        let unknown =
+            hierarchy_table("\t\t\t<HierarchyPanelLocation>Unknown</HierarchyPanelLocation>\r\n");
+        assert!(down_convert_xml_2_21_form(&unknown, None, None).is_err());
+        let explicit =
+            hierarchy_table("\t\t\t<HierarchyPanelLocation>None</HierarchyPanelLocation>\r\n");
+        assert!(down_convert_xml_2_21_form_as(&explicit, None, None, FormLayout::V8_3).is_err());
+    }
+
+    #[test]
+    fn hierarchy_panel_location_rejects_unknown_attributes() {
+        for property in [
+            "<HierarchyPanelLocation extra=\"x\">None</HierarchyPanelLocation>",
+            "<HierarchyPanelLocation xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\">None</HierarchyPanelLocation>",
+        ] {
+            assert!(
+                down_convert_xml_2_21_form(
+                    &hierarchy_table(&format!("\t\t\t{property}\r\n")),
+                    None,
+                    None
+                )
+                .is_err(),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn hierarchy_panel_location_rejects_foreign_namespaces() {
+        for property in [
+            "<HierarchyPanelLocation xmlns=\"urn:foreign\">None</HierarchyPanelLocation>",
+            "<foreign:HierarchyPanelLocation xmlns:foreign=\"urn:foreign\">None</foreign:HierarchyPanelLocation>",
+            "<missing:HierarchyPanelLocation>None</missing:HierarchyPanelLocation>",
+        ] {
+            assert!(
+                down_convert_xml_2_21_form(
+                    &hierarchy_table(&format!("\t\t\t{property}\r\n")),
+                    None,
+                    None
+                )
+                .is_err(),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn hierarchy_panel_location_preserves_namespace_declarations_and_rejects_nonvalues() {
+        for declaration in [
+            "xmlns=\"http://v8.1c.ru/8.3/xcf/logform\"",
+            "xmlns:unused=\"urn:unused\"",
+        ] {
+            let xml = hierarchy_table(&format!(
+                "\t\t\t<HierarchyPanelLocation {declaration}>None</HierarchyPanelLocation>\r\n"
+            ));
+            let (_, facts) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert_eq!(facts.items["1"].tail.get(&2).map(String::as_str), Some("1"));
+        }
+        for property in [
+            "<HierarchyPanelLocation/>",
+            "<HierarchyPanelLocation></HierarchyPanelLocation>",
+            "<HierarchyPanelLocation><Unknown>None</Unknown></HierarchyPanelLocation>",
+            "<HierarchyPanelLocation>None</HierarchyPanelLocation><HierarchyPanelLocation>None</HierarchyPanelLocation>",
+        ] {
+            assert!(
+                down_convert_xml_2_21_form(
+                    &hierarchy_table(&format!("\t\t\t{property}\r\n")),
+                    None,
+                    None
+                )
+                .is_err(),
+                "{property}"
+            );
+        }
     }
 }

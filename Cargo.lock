@@ -899,6 +899,7 @@ dependencies = [
  "ibcmd-1c-text",
  "ibcmd-1c-vocab",
  "ibcmd-core",
+ "ibcmd-form-native",
  "ibcmd-form-schema",
  "ibcmd-moxel",
  "ibcmd-schema",
@@ -1016,6 +1017,7 @@ name = "ibcmd-moxel"
 version = "0.1.0"
 dependencies = [
  "ibcmd-1c-text",
+ "ibcmd-schema",
  "serde",
 ]
 
@@ -1094,6 +1096,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "md5",
+ "rustls",
+ "rustls-native-certs",
  "sha2",
  "stringprep",
  "uuid",

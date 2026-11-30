@@ -710,7 +710,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     for name in spec.properties {
         match walk.properties.remove(name) {
             Some(element) => properties.children.push(element),
-            None if *name == "StandardAttributes" => {}
+            None if matches!(*name, "StandardAttributes" | "StandardTabularSections") => {}
             None => match xml_only_default(kind, name, context) {
                 Some(element) => properties.children.push(element),
                 None if !context.is_xml_2_21() && XML_2_21_ONLY.contains(name) => {}
@@ -915,10 +915,9 @@ fn decode_slot(
             }
         }
         Slot::StandardTabularSections(definitions) => {
-            put(
-                "StandardTabularSections",
-                standard_tabular_sections(value, definitions, owner, context)?,
-            );
+            if let Some(element) = standard_tabular_sections(value, definitions, owner, context)? {
+                put("StandardTabularSections", element);
+            }
         }
         Slot::Characteristics => put("Characteristics", characteristics(value, context)?),
         // Constants and nil slots carry nothing the XML writes; the
@@ -931,19 +930,21 @@ fn decode_slot(
     Ok(())
 }
 
-/// `{1,{0,<n>,<marker>,{3,<synonym>,"comment",<fill>,0,<attrs>,<tooltip>}...}}`.
+/// `{0}` omits the XML property; `{1,{0,<n>,<marker>,{3,<synonym>,"comment",<fill>,0,<attrs>,<tooltip>}...}}`
+/// writes the charts' predefined tabular sections.
 fn standard_tabular_sections(
     node: &Brace,
     definitions: super::parts::StandardSections,
     owner: Owner<'_>,
     context: &ExportContext,
-) -> Result<Element> {
+) -> Result<Option<Element>> {
     let mut element = el("StandardTabularSections");
     let fields = list(node)?;
-    if atom(item(fields, 0)?)? == "0" {
-        return Ok(element);
-    }
-    let body = list(item(fields, 1)?)?;
+    let body = match fields {
+        [flag] if atom(flag)? == "0" => return Ok(None),
+        [flag, body] if atom(flag)? == "1" => list(body)?,
+        _ => bail!("bad standard tabular sections {}", short(node)),
+    };
     let count = number(item(body, 1)?)? as usize;
     for index in 0..count {
         let marker = number(item(body, 2 + 2 * index)?)?;
@@ -974,7 +975,7 @@ fn standard_tabular_sections(
         xml.children.push(block);
         element.children.push(xml);
     }
-    Ok(element)
+    Ok(Some(element))
 }
 
 /// `{0,{<n>,{"#",<characteristic>,{4,...}}...}}` -> `<Characteristics>`.
@@ -995,7 +996,29 @@ fn characteristics(node: &Brace, context: &ExportContext) -> Result<Element> {
             match fields.get(index) {
                 // Layouts that stop short write the undefined sentinel.
                 None => Ok("-1".to_string()),
-                Some(value) => field_text(item(list(value)?, 1)?, base, names),
+                Some(value) => {
+                    let payload = item(list(value)?, 1)?;
+                    if base.is_empty() {
+                        match list(payload)? {
+                            [marker] if ibcmd_schema::characteristics::orphan_standard_attribute_marker(atom(marker)?).is_some() => {
+                                return Ok(atom(marker)?.to_owned());
+                            }
+                            [kind, uuid] if ibcmd_schema::characteristics::is_uuid_field_kind(atom(kind)?) => {
+                                if atom(uuid)? == crate::metadata_model::brace::NIL_UUID {
+                                    bail!("an unresolved characteristic field has a nil UUID");
+                                }
+                                if names.name(atom(uuid)?).is_some() {
+                                    bail!("a resolved characteristic field has no source");
+                                }
+                                let uuid = ibcmd_core::identity::ObjectUuid::parse(atom(uuid)?)
+                                    .map_err(|error| anyhow!("invalid unresolved characteristic field: {error}"))?;
+                                return Ok(format!("0:{uuid}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    field_text(payload, base, names)
+                }
             }
         };
         let types = el("xr:CharacteristicTypes")
@@ -1379,10 +1402,15 @@ fn picture(node: &Brace, context: &ExportContext) -> Result<Element> {
     let reference = match value {
         [code] => {
             let code = number(code)?;
-            format!(
-                "StdPicture.{}",
-                std_picture_by_code(code).ok_or_else(|| anyhow!("unknown picture code {code}"))?
-            )
+            if code == 0 {
+                "0".to_string()
+            } else {
+                format!(
+                    "StdPicture.{}",
+                    std_picture_by_code(code)
+                        .ok_or_else(|| anyhow!("unknown picture code {code}"))?
+                )
+            }
         }
         [_, uuid] => {
             let uuid = atom(uuid)?;
@@ -1527,13 +1555,18 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     let object_name = head.name.clone();
     let full_name = format!("{kind}.{object_name}");
     let mut out = ObjectNames {
+        type_definition: None,
         uuid: head.uuid.clone(),
         full_name: full_name.clone(),
         children: Vec::new(),
         types: Vec::new(),
+        string_types: Vec::new(),
     };
     let mut position = 0;
     for slot in layout.slots {
+        if matches!(slot, Slot::TypePattern("Type")) && kind == "ChartOfCharacteristicTypes" {
+            out.type_definition = Some(item(owner_record, position)?.clone());
+        }
         if let Slot::Generated(category) = slot {
             out.types.push(GeneratedTypeName {
                 name: generated_type_name(kind, category, &head.name, None),

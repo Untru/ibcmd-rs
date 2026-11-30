@@ -187,10 +187,18 @@ const TEXT_LOCATIONS: &[(&str, i64)] = &[("FirstSegment", 0), ("Middle", 1)];
 const ARROWS: &[(&str, i64)] = &[("None", 0), ("Filled", 1), ("Blank", 2)];
 const SHAPES: &[(&str, i64)] = &[
     ("None", 0),
+    ("VerticalBrackets", 9),
     ("Document", 10),
     ("Block", 11),
     ("HorizontalBrackets", 12),
 ];
+
+/// XML spelling of the shape field in a stored graphical-scheme decoration.
+pub fn decoration_shape_name(stored: &str) -> Option<&'static str> {
+    SHAPES
+        .iter()
+        .find_map(|&(name, code)| (code.to_string() == stored).then_some(name))
+}
 
 impl<'a> Flowchart<'a> {
     fn new(
@@ -257,26 +265,40 @@ impl<'a> Flowchart<'a> {
                 text(schema, "DrawGridMode"),
                 "DrawGridMode",
             )?),
-            Brace::num(6),
         ];
-        items.extend(parameter(6, number(text(print, "TopMargin"), "TopMargin")?));
-        items.extend(parameter(
-            7,
-            number(text(print, "LeftMargin"), "LeftMargin")?,
-        ));
-        items.extend(parameter(
-            8,
-            number(text(print, "BottomMargin"), "BottomMargin")?,
-        ));
-        items.extend(parameter(
-            9,
-            number(text(print, "RightMargin"), "RightMargin")?,
-        ));
-        items.extend(parameter(13, i64::from(flag(print, "BlackAndWhite"))));
-        items.extend(parameter(
+        let mut parameters = Vec::new();
+        if let Some(paper) = print.child_text("Paper") {
+            parameters.extend(parameter(0, number(paper, "Paper")?));
+        }
+        if let Some(orientation) = print.child_text("PageOrientation") {
+            parameters.extend(parameter(
+                1,
+                code(&[("Portrait", 1)], orientation, "PageOrientation")?,
+            ));
+        }
+        for (key, name) in [(3, "Collate"), (4, "Copies")] {
+            if let Some(value) = print.child_text(name) {
+                parameters.extend(parameter(key, number(value, name)?));
+            }
+        }
+        for (key, name) in [
+            (6, "TopMargin"),
+            (7, "LeftMargin"),
+            (8, "BottomMargin"),
+            (9, "RightMargin"),
+        ] {
+            parameters.extend(parameter(key, number(text(print, name), name)?));
+        }
+        parameters.extend(parameter(13, i64::from(flag(print, "BlackAndWhite"))));
+        if let Some(source) = print.child_text("PaperSource") {
+            parameters.extend(parameter(15, number(source, "PaperSource")?));
+        }
+        parameters.extend(parameter(
             16,
             code(FIT_PAGE_MODES, text(print, "FitPageMode"), "FitPageMode")?,
         ));
+        items.push(Brace::num((parameters.len() / 2) as i64));
+        items.extend(parameters);
         Ok(Brace::List(items))
     }
 
@@ -927,7 +949,27 @@ fn base64_lines(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::outline;
+    use super::*;
+
+    #[test]
+    fn graphical_schema_stores_multiline_title_and_layout_specific_colour() {
+        let root = std::env::temp_dir().join(format!("ibcmd-flowchart-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let template = root.join("CommonTemplates/T.xml");
+        let body = template_body_path(&template);
+        fs::create_dir_all(body.parent().unwrap()).unwrap();
+        let xml = include_str!("../../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml")
+            .replace("style:FieldBackColor", "auto")
+            .replace("<v8:content>Декорация</v8:content>", "<v8:content>first\nsecond</v8:content>");
+        fs::write(&body, xml).unwrap();
+        for (version, expected_colour) in [("2.20", "{3,4,{0}}"), ("2.21", "{4,4,{0},4}")] {
+            let context = DescriptorContext::with_files(&root, version, &[]).unwrap();
+            let row = graphical_schema_row(&template, &context).unwrap().unwrap();
+            let colour = row.at(&[1, 0, 1]).unwrap();
+            assert_eq!(colour, &literal(expected_colour).unwrap());
+            assert!(super::super::brace::serialize(&row).contains("first\r\nsecond"));
+        }
+    }
 
     #[test]
     fn computes_the_outlines_the_platform_stores() {

@@ -617,8 +617,7 @@ These are read off a single native sample; the evidence is in the lab folder
 * 8.5: the asset ids (one extension), `Version8_5EnableTaxi` (the one
   combination `3` + `6` on record) and the brand colour of a style (one style
   body) are read off single samples;
-* `OnBasePeriod` for `DependenceOnCalculationTypes` `2` and the values other than
-  `0`/`1` of the accounting register's lock mode and full-text search are the
+* The values other than `0`/`1` of the accounting register's lock mode and full-text search are the
   enumeration order, not observed.
 
 ## Not covered yet
@@ -695,6 +694,8 @@ and copies the selected registry values, preserving NULL versus empty values.
 Other separator contexts remain unchanged. Own extension common attributes
 use the existing S1 catalog/document model; their contribution to new registers
 requires a separate measurement.
+
+Release-only selectors such as 8.5.1 cannot select a SQL extension writer. See the [8.5.1.1529 native twin measurement](../../openspec/changes/enable-extension-apply-851150/evidence/native-publication-851529.md).
 
 Both commands require explicit cluster/infobase IDs. Direct SQL commands use
 `rac infobase summary info`, which requires no infobase application account.
