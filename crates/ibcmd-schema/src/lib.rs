@@ -90,7 +90,8 @@ impl FormGeneratedActionPanel {
                     return None;
                 }
                 let slot = owner_len.checked_sub(panel.tail_offset)?;
-                let name = panel.owner_name_slot + usize::from(has_field_prefix);
+                let name =
+                    panel.owner_name_slot + usize::from(has_field_prefix && owner_revision == "48");
                 Some((slot, name, panel))
             })
     }
