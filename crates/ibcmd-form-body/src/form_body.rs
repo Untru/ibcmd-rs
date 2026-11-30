@@ -930,7 +930,11 @@ fn extract_form_body_xml_from_body_detailed_single(
         && let Some((kind, _)) = owner_reference.split_once('.')
         && let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
     {
-        translate_form_standard_attribute_data_paths(&mut child_items, pairs, kind != "Catalog");
+        translate_form_standard_attribute_data_paths(
+            &mut child_items,
+            pairs,
+            ibcmd_schema::collapse_form_standard_attribute_list_twins(kind),
+        );
     }
     let started = Instant::now();
     let xml = match format_form_body_open_xml_with_dcs_profiles(
