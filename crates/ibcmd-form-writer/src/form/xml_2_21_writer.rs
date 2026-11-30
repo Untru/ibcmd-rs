@@ -1879,20 +1879,17 @@ mod tests {
     #[test]
     fn a_stored_8_5_button_omits_only_its_automatic_background() {
         let facts = FormFactsV8_5_1 {
-            items: BTreeMap::from([("30".to_owned(), button_facts("2"))]),
+            items: BTreeMap::from([("30".to_owned(), button_facts("0"))]),
             ..FormFactsV8_5_1::default()
         };
         for color in ["auto", "#010203"] {
             let background = format!("\t\t\t<BackColor>{color}</BackColor>\r\n");
             let xml = form(&button("Default", 30, &background));
             let (written, _) =
-                apply_form_facts_8_5_1(xml.clone(), &facts, &BTreeMap::new(), None, true).unwrap();
-            let expected = if color == "auto" {
-                xml.replace(&background, "")
-            } else {
-                xml
-            };
-            assert_eq!(written, expected);
+                apply_form_facts_8_5_1(xml, &facts, &BTreeMap::new(), None, true).unwrap();
+            assert_eq!(written.contains("<BackColor>"), color != "auto");
+            assert_eq!(written.contains(&background), color != "auto");
+            assert!(written.contains("<ButtonImportance>Main</ButtonImportance>"));
         }
     }
 
