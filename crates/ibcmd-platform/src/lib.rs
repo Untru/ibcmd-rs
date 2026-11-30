@@ -16,8 +16,8 @@
 //!   [`Platform::compatibility_packed`]);
 //! - the release that reads and writes an XML dialect ([`of_xml_dialect`]).
 //!
-//! A build whose profile declares no XML format (the 8.3.24.1819 seed) is
-//! known but not supported. A platform is named by its full version: an exact
+//! A build whose profile declares no XML format is known but not supported.
+//! A platform is named by its full version: an exact
 //! build (`8.3.27.2214`) or a release (`8.3.27`), which stands for every known
 //! build of it and exists only while they agree on what they declare. A
 //! version the registry does not know is refused with the list of known ones,

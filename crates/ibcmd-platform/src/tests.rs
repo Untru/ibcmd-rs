@@ -158,12 +158,14 @@ fn only_the_1529_build_writes_the_importance_of_a_default_button() {
 fn unknown_and_unsupported_versions_are_refused_by_name() {
     let message = |text: &str| format!("{:#}", parse(text).unwrap_err());
     let known = "releases 8.3.27, 8.5.1; builds 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529";
-    assert_eq!(
-        message("8.3.24.1819"),
-        format!(
-            "platform 8.3.24.1819 is not supported: ibcmd-rs reads and writes only the XML of the platforms it knows ({known})"
-        )
-    );
+    for build in ["8.3.24.1819", "8.3.25.1633", "8.3.26.1656"] {
+        assert_eq!(
+            message(build),
+            format!(
+                "platform {build} is not supported: ibcmd-rs reads and writes only the XML of the platforms it knows ({known})"
+            )
+        );
+    }
     assert_eq!(
         message("8.3.27.9999"),
         format!("unknown platform build 8.3.27.9999: ibcmd-rs knows {known}")
