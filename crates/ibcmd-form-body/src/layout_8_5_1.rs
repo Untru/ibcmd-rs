@@ -18,18 +18,16 @@
 //! to use. The conversion is fail-closed: a record revision or property-bag
 //! shape this table does not name is refused, never passed through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_form_schema::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
 
 use crate::ParsedFormBodyBlob;
 
 /// Layout revision of a platform 8.5 managed-form root.
-pub const FORM_ROOT_REVISION_8_5_1: &str = "59";
+pub const FORM_ROOT_REVISION_8_5_1: &str = FormRootV85TrailerSchema::REVISION;
 const FORM_ROOT_REVISION_8_3: &str = "50";
-/// Members the 8.5 root trailer appends after the 8.3.27 trailer.
-const ROOT_TRAILER_APPENDED_8_5_1: usize = 12;
-
 const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
 const FORM_COMMAND_CLASS_UUID: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
 const FORM_CHOICE_LIST_VALUE_UUID: &str = "0e704aa2-07bd-48b9-8223-a0212c4d5fc2";
@@ -179,6 +177,9 @@ pub struct FormItemFactsV8_5_1 {
 pub struct FormFactsV8_5_1 {
     /// The 12 members the root trailer appends.
     pub root_tail: Vec<Node>,
+    /// Validated empty internal generated panels; native publishes no XML
+    /// element for this storage-only state.
+    pub generated_root_panels: Vec<Node>,
     /// The member 8.5 appends to every choice-list value (its picture), in
     /// document order.
     pub choice_value_pictures: Vec<Node>,
@@ -195,41 +196,65 @@ pub struct FormFactsV8_5_1 {
     pub unknown_palette_colors: Vec<String>,
 }
 
+/// Selects a declared 8.5 body at a source-publication boundary. Unknown
+/// declared shapes must not fall back to the generic compatibility reader.
 pub fn is_form_body_8_5_1(body: &ParsedFormBodyBlob) -> bool {
-    let declares_revision = body
-        .layout
+    body.layout
         .trim_start()
         .strip_prefix('{')
         .map(|rest| rest.trim_start())
         .is_some_and(|rest| {
             rest.strip_prefix(FORM_ROOT_REVISION_8_5_1)
-                .is_some_and(|after| after.trim_start().starts_with(','))
-        });
-    // The revision alone is a number any hand-made record can carry; an 8.5
-    // root also ends in its trailer, whose own `{59,...}` revision tuple sits
-    // 14 members from the end.
-    declares_revision
-        && ibcmd_1c_text::split_1c_braced_fields(&body.layout, 0).is_some_and(|fields| {
-            fields.len() > ROOT_TRAILER_APPENDED_8_5_1 + 2
-                && fields[fields.len() - ROOT_TRAILER_APPENDED_8_5_1 - 2]
-                    .trim_start()
-                    .strip_prefix('{')
-                    .is_some_and(|rest| {
-                        rest.trim_start()
-                            .strip_prefix(FORM_ROOT_REVISION_8_5_1)
-                            .is_some_and(|after| after.trim_start().starts_with(','))
-                    })
+                .is_some_and(|after| after.trim_start().starts_with([',', '}']))
         })
+}
+
+/// The low-level fragment reader also supports legacy root-59 fragments.
+/// This predicate proves a modern trailer; it is not a publication gate.
+pub fn has_valid_form_body_8_5_1_trailer(body: &ParsedFormBodyBlob) -> bool {
+    root_trailer_schema(&body.layout).is_some()
+}
+
+fn classify_root_member(fields: &[&str], index: usize) -> FormRootV85TrailerMember {
+    let Some(raw) = fields.get(index).map(|field| field.trim()) else {
+        return FormRootV85TrailerMember::Other;
+    };
+    if raw.starts_with('{') {
+        ibcmd_1c_text::split_1c_braced_fields(raw, 0)
+            .map_or(FormRootV85TrailerMember::Other, |record| {
+                FormRootV85TrailerMember::record(&record)
+            })
+    } else {
+        FormRootV85TrailerMember::scalar(raw)
+    }
+}
+
+fn root_trailer_schema(layout: &str) -> Option<FormRootV85TrailerSchema> {
+    let fields = ibcmd_1c_text::split_1c_braced_fields(layout, 0)?;
+    FormRootV85TrailerSchema::from_raw_layout(fields.first().copied(), fields.len(), |index| {
+        classify_root_member(&fields, index)
+    })
 }
 
 /// Down-converts one 8.5 form body into the 8.3.27 shape the form codec reads.
 pub fn down_convert_form_body_8_5_1(
     body: &ParsedFormBodyBlob,
 ) -> Result<(ParsedFormBodyBlob, FormFactsV8_5_1)> {
+    let profile = root_trailer_schema(&body.layout);
+    let Some(profile) = profile else {
+        bail!("8.5 form root trailer is unsupported or ambiguous");
+    };
     let mut facts = FormFactsV8_5_1::default();
-    let mut root = parse_node(&body.layout)?;
+    // Appended services may disappear in conversion but still consume native
+    // IDs. Assign on the complete raw tree before dropping those members.
+    let numbering = crate::form_body::unidentified_form_item_numbering(&body.layout);
+    let layout = numbering
+        .as_ref()
+        .map_or(body.layout.as_str(), |(layout, _)| layout.as_str());
+    let assigned = numbering.as_ref().map(|(_, assigned)| assigned);
+    let mut root = parse_node(layout)?;
     root = convert_primitives(root, &mut facts);
-    root = convert_items(root, &mut facts)?;
+    root = convert_items(root, &mut facts, assigned)?;
     root = convert_values_and_commands(root, &mut facts)?;
     if !facts.unknown_palette_colors.is_empty() {
         bail!(
@@ -244,11 +269,18 @@ pub fn down_convert_form_body_8_5_1(
         bail!("8.5 form layout does not declare root revision 59");
     }
     root_members[0] = Node::Leaf(FORM_ROOT_REVISION_8_3.to_owned());
-    let kept = root_members
-        .len()
-        .checked_sub(ROOT_TRAILER_APPENDED_8_5_1)
-        .ok_or_else(|| anyhow!("8.5 form root is shorter than its appended trailer"))?;
-    facts.root_tail = root_members.split_off(kept);
+    let kept = profile.appended_start();
+    let physical_tail = root_members.split_off(kept);
+    facts.root_tail = profile
+        .logical_members()
+        .iter()
+        .map(|index| physical_tail[*index].clone())
+        .collect();
+    facts.generated_root_panels = profile
+        .generated_panels()
+        .iter()
+        .map(|index| physical_tail[*index].clone())
+        .collect();
     facts.root_scale = kept
         .checked_sub(8)
         .and_then(|index| root_members.get(index))
@@ -256,10 +288,7 @@ pub fn down_convert_form_body_8_5_1(
         .filter(|value| is_int(value))
         .map(str::to_owned);
     // The trailer's own revision tuple sits one member before its end.
-    let revision_index = root_members
-        .len()
-        .checked_sub(2)
-        .ok_or_else(|| anyhow!("8.5 form root trailer is too short"))?;
+    let revision_index = profile.revision_index();
     match &mut root_members[revision_index] {
         Node::List(members)
             if members.first().and_then(Node::leaf) == Some(FORM_ROOT_REVISION_8_5_1) =>
@@ -282,7 +311,7 @@ pub fn down_convert_form_body_8_5_1(
         } else if block.trim_start().starts_with('{') {
             let node = parse_node(block)?;
             let node = convert_primitives(node, &mut facts);
-            let node = convert_items(node, &mut facts)?;
+            let node = convert_items(node, &mut facts, None)?;
             let node = convert_values_and_commands(node, &mut facts)?;
             trailing.push(node.to_text());
         } else {
@@ -353,6 +382,28 @@ fn is_absolute_font_8_5_1(members: &[Node]) -> bool {
         && members[19].leaf() == Some("0")
 }
 
+/// The paired native height-only AutoFont primitive. Both projection
+/// directions preserve its single member and reject other tuple profiles.
+pub fn is_height_only_auto_font_tuple(members: &[Node]) -> bool {
+    let [
+        Node::Leaf(revision),
+        Node::Leaf(kind),
+        Node::Leaf(mask),
+        Node::Leaf(height),
+        Node::Leaf(tail),
+        Node::Leaf(scale),
+    ] = members
+    else {
+        return false;
+    };
+    (revision == "7" || revision == "8")
+        && kind == "3"
+        && mask.parse::<usize>().ok() == Some(ibcmd_moxel::MOXCEL_FONT_HEIGHT_MASK)
+        && height.parse::<usize>().is_ok()
+        && tail == "1"
+        && scale == "100"
+}
+
 /// `{8,<kind>,<mask>,...,1,<scale>}`: the 8.5 font tuple, the 8.3.27 `{7,...}`
 /// member for member.
 fn is_font_8_5_1(members: &[Node]) -> bool {
@@ -369,7 +420,7 @@ fn is_font_8_5_1(members: &[Node]) -> bool {
         return false;
     }
     match kind {
-        "3" => members.len() == 5 && mask == "0",
+        "3" => (members.len() == 5 && mask == "0") || is_height_only_auto_font_tuple(members),
         "1" | "2" => members[3].list().is_some(),
         _ => false,
     }
@@ -466,7 +517,24 @@ pub fn rewrite_primitives_8_5_1_in_place(text: &str) -> std::borrow::Cow<'_, str
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut index = 0;
+    let mut in_string = false;
     while index + 3 <= bytes.len() {
+        if in_string {
+            if bytes[index] == b'"' {
+                if bytes.get(index + 1) == Some(&b'"') {
+                    index += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
         let lead = &bytes[index..index + 3];
         if lead != b"{4," && lead != b"{8," {
             index += 1;
@@ -655,7 +723,9 @@ pub fn bag_revision(
         ("37", "11", "1", 11) => ("1", 0),
         ("37", "14", "3", 14) => ("3", 0),
         ("37", "15", "4", 14) => ("3", 1),
+        ("37", "16", "2", 13) => ("2", 0),
         ("37", "17", "1", 16) => ("1", 0),
+        ("37", "18", "2", 14) => ("2", 0),
         // A planner field (19): the БСП 8.5 extension ServiceDesk keeps the same
         // form as its 8.3.27 version, and the bag has the same revision and
         // length in both (its event list gains `BeforeCreate`, which the event
@@ -674,17 +744,60 @@ pub fn bag_revision(
     })
 }
 
-fn convert_items(node: Node, facts: &mut FormFactsV8_5_1) -> Result<Node> {
+// Native XML omits these default panels and the 8.5 writer regenerates them.
+fn default_action_panel_slots(owner: &[Node]) -> impl Iterator<Item = usize> + '_ {
+    use ibcmd_schema::FormGeneratedActionPanel as Panel;
+    let owner_revision = item_identity(owner)
+        .and_then(|_| owner[0].leaf())
+        .unwrap_or_default();
+    Panel::slots(
+        owner_revision,
+        owner.len(),
+        matches!(owner.get(5), Some(Node::List(_))),
+    )
+    .filter_map(|(slot, name_slot, layout)| {
+        let panel = owner.get(slot)?.list()?;
+        item_identity(panel)?;
+        if panel[0].leaf() != Some(Panel::RECORD_REVISION) {
+            return None;
+        }
+        let owner_name = owner.get(name_slot)?.leaf()?;
+        let expected = parse_node(&layout.default_payload(owner_name)?).ok()?;
+        (expected.list()? == panel.get(Panel::PAYLOAD_SLOT..)?).then_some(slot)
+    })
+}
+
+fn convert_items(
+    node: Node,
+    facts: &mut FormFactsV8_5_1,
+    assigned: Option<&BTreeSet<String>>,
+) -> Result<Node> {
     let Node::List(members) = node else {
         return Ok(node);
     };
+    let generated_panels = {
+        let mut panels = default_action_panel_slots(&members);
+        [panels.next(), panels.next()]
+    };
     let mut members = members
         .into_iter()
-        .map(|member| convert_items(member, facts))
+        .enumerate()
+        .map(|(slot, member)| {
+            if generated_panels.contains(&Some(slot)) {
+                Ok(member)
+            } else {
+                convert_items(member, facts, assigned)
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
     let Some(id) = item_identity(&members).map(ToOwned::to_owned) else {
         return Ok(Node::List(members));
     };
+    // These records were anonymous in the input. Numbering must not make
+    // the converter admit a previously unmeasured property-bag profile.
+    if assigned.is_some_and(|assigned| assigned.contains(&id)) {
+        return Ok(Node::List(members));
+    }
     let revision = members[0].leaf().unwrap_or_default().to_owned();
     let (v8_3, appended) = item_revision(&revision)
         .ok_or_else(|| anyhow!("8.5 form item {id} declares unknown record revision {revision}"))?;
@@ -728,6 +841,17 @@ fn convert_items(node: Node, facts: &mut FormFactsV8_5_1) -> Result<Node> {
                     bag.len()
                 )
             })?;
+        if v8_3 == "37" && kind == "16" {
+            let Node::List(default) = convert_primitives(
+                parse_node(ibcmd_form_schema::GEOGRAPHICAL_SCHEMA_DEFAULT_OPTIONS)?,
+                &mut FormFactsV8_5_1::default(),
+            ) else {
+                unreachable!("the geographical schema options are a list");
+            };
+            if *bag != default {
+                bail!("8.5 geographical schema field {id} has unmeasured options");
+            }
+        }
         item_facts.bag = bag.clone();
         let bag_kept = bag.len() - bag_appended;
         item_facts.bag_tail = bag.split_off(bag_kept);
@@ -805,6 +929,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_font_height_projection_preserves_quoted_and_escaped_application_text() {
+        let input =
+            r#"{0,"{8,3,2,90,1,100}","before ""{8,3,2,95,1,100}"" after",{8,3,2,90,1,100}}"#;
+        let expected =
+            r#"{0,"{8,3,2,90,1,100}","before ""{8,3,2,95,1,100}"" after",{7,3,2,90,1,100}}"#;
+        assert_eq!(rewrite_primitives_8_5_1_in_place(input), expected);
+        assert_eq!(down_convert_primitives_8_5_1_text(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn auto_font_height_rewrites_without_changing_other_bytes() {
+        assert_eq!(
+            rewrite_primitives_8_5_1_in_place("{0,\r\n{8,3,2,90,1,100},\"keep\"}"),
+            "{0,\r\n{7,3,2,90,1,100},\"keep\"}"
+        );
+    }
+
+    #[test]
+    fn auto_font_height_down_converts_as_a_tree() {
+        assert_eq!(
+            down_convert_primitives_8_5_1_text("{0,{8,3,2,90,1,100},\"keep\"}").unwrap(),
+            "{0,{7,3,2,90,1,100},\"keep\"}"
+        );
+    }
+
+    #[test]
+    fn auto_font_profile_controls_preserve_unknown_tuples() {
+        for (input, expected) in [
+            ("{8,3,0,1,100}", "{7,3,0,1,100}"),
+            (
+                "{8,1,3,{1},120,\"Arial\",1,100}",
+                "{7,1,3,{1},120,\"Arial\",1,100}",
+            ),
+            ("{7,3,2,90,1,100}", "{7,3,2,90,1,100}"),
+            ("{8,3,0,90,1,100}", "{8,3,0,90,1,100}"),
+            ("{8,3,4,90,1,100}", "{8,3,4,90,1,100}"),
+            ("{8,3,514,90,1,100}", "{8,3,514,90,1,100}"),
+            ("{8,3,2,90,91,1,100}", "{8,3,2,90,91,1,100}"),
+            ("{8,3,2,\"90\",1,100}", "{8,3,2,\"90\",1,100}"),
+            ("{8,3,2,90,0,100}", "{8,3,2,90,0,100}"),
+            ("{8,3,2,90,1,101}", "{8,3,2,90,1,101}"),
+        ] {
+            assert_eq!(
+                rewrite_primitives_8_5_1_in_place(input),
+                expected,
+                "{input}"
+            );
+            assert_eq!(
+                down_convert_primitives_8_5_1_text(input).unwrap(),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn numbering_keeps_anonymous_conversion_admission_without_relaxing_explicit_items() {
+        let anonymous = format!(
+            r#"{{22,{{0}},0,0,0,10,"Deferred",{}}}"#,
+            std::iter::repeat_n("0", 13).collect::<Vec<_>>().join(",")
+        );
+        let (numbered, assigned) =
+            crate::form_body::unidentified_form_item_numbering(&anonymous).unwrap();
+        let expected = parse_node(&numbered).unwrap();
+        let mut facts = FormFactsV8_5_1::default();
+        assert_eq!(
+            convert_items(expected.clone(), &mut facts, Some(&assigned)).unwrap(),
+            expected
+        );
+        assert!(facts.items.is_empty());
+        // The same explicit record still fails its unmeasured bag profile.
+        assert!(convert_items(expected, &mut FormFactsV8_5_1::default(), None).is_err());
+    }
+
+    #[test]
+    fn native_default_selected_rows_action_panel_keeps_slots_and_rejects_a_changed_bag() {
+        let raw = concat!(
+            "{22,{66,02023637-7868-4a5f-8576-835a76e0c9ba},1,0,0,10,",
+            r#""TestПанельДействийВыделенныхСтрок","#,
+            "{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,",
+            "{0,1,0,1},0,1,0,0,0,3,3,0}"
+        );
+        let mut facts = FormFactsV8_5_1::default();
+        let panel = convert_primitives(parse_node(raw).unwrap(), &mut facts);
+        let mut owner = vec![Node::Leaf("0".to_owned()); 74];
+        owner[0] = Node::Leaf("48".to_owned());
+        owner[1] = parse_node("{4,02023637-7868-4a5f-8576-835a76e0c9ba}").unwrap();
+        owner[6] = Node::Leaf(r#""Test""#.to_owned());
+        owner[5] = Node::Leaf("10".to_owned());
+        owner[39] = Node::List(
+            std::iter::once(Node::Leaf("2".to_owned()))
+                .chain(std::iter::repeat_n(Node::Leaf("0".to_owned()), 17))
+                .collect(),
+        );
+        owner[63] = panel.clone();
+        assert!(default_action_panel_slots(&owner).any(|slot| slot == 63));
+        let converted = convert_items(Node::List(owner.clone()), &mut facts, None).unwrap();
+        assert_eq!(converted.list().unwrap().len(), 59);
+        assert_eq!(facts.items["4"].tail[4], panel);
+        owner[62] = panel.clone();
+        assert!(!default_action_panel_slots(&owner).any(|slot| slot == 62));
+        owner[6] = Node::Leaf(r#""Other""#.to_owned());
+        assert!(!default_action_panel_slots(&owner).any(|slot| slot == 63));
+        assert!(convert_items(panel, &mut facts, None).is_err());
+
+        owner[6] = Node::Leaf(r#""Test""#.to_owned());
+        let changed = raw.replace("{0,1,0,1}", "{0,1,0,0}");
+        owner[63] = convert_primitives(parse_node(&changed).unwrap(), &mut facts);
+        assert!(!default_action_panel_slots(&owner).any(|slot| slot == 63));
+    }
+
+    #[test]
     fn round_trips_a_tuple_with_strings_and_base64() {
         let text = "{4,\r\n{59,0,\"a,\"\"b}\"},{#base64:QUJD\r\nREVG},{},{1,}}";
         let node = parse_node(text).unwrap();
@@ -812,5 +1048,161 @@ mod tests {
             node.to_text(),
             "{4,{59,0,\"a,\"\"b}\"},{#base64:QUJD\r\nREVG},{},{1,}}"
         );
+    }
+
+    fn generated_panel(id: i32) -> String {
+        let mut fields = vec!["0".to_owned(); 29];
+        for (slot, value) in [
+            (0, "22"),
+            (2, "1"),
+            (5, "9"),
+            (6, "\"Generated\""),
+            (7, "{1,0}"),
+            (8, "{1,0}"),
+            (10, "1"),
+            (14, "2"),
+            (15, "2"),
+            (16, "{4,4,{0},4}"),
+            (17, "{8,3,0,1,100}"),
+            (18, "{0,0,0}"),
+            (19, "1"),
+            (20, "{1,0,1,0}"),
+            (22, "1"),
+            (26, "3"),
+            (27, "3"),
+        ] {
+            fields[slot] = value.to_owned();
+        }
+        fields[1] = format!("{{{id},02023637-7868-4a5f-8576-835a76e0c9ba}}");
+        format!("{{{}}}", fields.join(","))
+    }
+
+    fn optional_panel_body(mask: u8) -> ParsedFormBodyBlob {
+        let mut fields = vec!["59".to_owned()];
+        fields.extend(vec!["0".to_owned(); 12]);
+        fields.extend(["{59,0}".to_owned(), "1".to_owned()]);
+        for slot in 0..12 {
+            if let Some(role) = [2, 3, 9].iter().position(|candidate| *candidate == slot) {
+                if mask & (1 << role) != 0 {
+                    fields.push("1".to_owned());
+                    fields.push(generated_panel(-2 - role as i32));
+                } else {
+                    fields.push("0".to_owned());
+                }
+            } else {
+                fields.push("0".to_owned());
+            }
+        }
+        ParsedFormBodyBlob {
+            revision: crate::FormBodyRevision::V4,
+            layout: format!("{{{}}}", fields.join(",")),
+            module_text: String::new(),
+            trailing: Vec::new(),
+            trailing_fields: 0,
+        }
+    }
+
+    #[test]
+    fn legacy_revision_59_fragment_requires_explicit_compatibility_reader() {
+        let mut body = optional_panel_body(0);
+        body.layout =
+            "{59,{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,\"Bar\",{1,0}}}".to_owned();
+        assert!(is_form_body_8_5_1(&body));
+        assert!(!has_valid_form_body_8_5_1_trailer(&body));
+        assert!(down_convert_form_body_8_5_1(&body).is_err());
+    }
+
+    #[test]
+    fn optional_root_panels_do_not_hide_the_85_profile() {
+        for mask in 0..8 {
+            let body = optional_panel_body(mask);
+            assert!(is_form_body_8_5_1(&body), "mask={mask}");
+            let (converted, facts) = down_convert_form_body_8_5_1(&body).unwrap();
+            let mut expected = vec!["50".to_owned()];
+            expected.extend(vec!["0".to_owned(); 12]);
+            expected.extend(["{50,0}".to_owned(), "1".to_owned()]);
+            assert_eq!(
+                converted.layout,
+                format!("{{{}}}", expected.join(",")),
+                "mask={mask}"
+            );
+            let logical = (0..12)
+                .map(|slot| {
+                    Node::Leaf(
+                        if [2, 3, 9]
+                            .iter()
+                            .position(|candidate| *candidate == slot)
+                            .is_some_and(|role| mask & (1 << role) != 0)
+                        {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                        .to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(facts.root_tail, logical, "mask={mask}");
+            assert_eq!(
+                facts.generated_root_panels.len(),
+                mask.count_ones() as usize
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_optional_panel_flag_refuses_the_declared_85_profile() {
+        let mut body = optional_panel_body(0);
+        let Node::List(mut fields) = parse_node(&body.layout).unwrap() else {
+            panic!()
+        };
+        fields[17] = Node::Leaf("2".to_owned());
+        body.layout = Node::List(fields).to_text();
+        assert!(is_form_body_8_5_1(&body));
+        assert!(down_convert_form_body_8_5_1(&body).is_err());
+    }
+
+    #[test]
+    fn malformed_optional_panel_payloads_and_extra_members_refuse() {
+        for defect in 0..7 {
+            let mut body = optional_panel_body(1);
+            let Node::List(mut fields) = parse_node(&body.layout).unwrap() else {
+                panic!()
+            };
+            match defect {
+                0 => fields[18] = Node::Leaf("0".to_owned()),
+                1 => fields[18] = parse_node(&generated_panel(-3)).unwrap(),
+                2 => {
+                    let Node::List(panel) = &mut fields[18] else {
+                        panic!()
+                    };
+                    panel[1] = parse_node("{-2,00000000-0000-0000-0000-000000000000}").unwrap();
+                }
+                3 => {
+                    let Node::List(panel) = &mut fields[18] else {
+                        panic!()
+                    };
+                    panel[20] = parse_node("{1,1,1,0}").unwrap();
+                }
+                4 => fields[13] = parse_node("{50,0}").unwrap(),
+                5 => fields.push(Node::Leaf("0".to_owned())),
+                6 => {
+                    let Node::List(panel) = &mut fields[18] else {
+                        panic!()
+                    };
+                    panel[6] = Node::Leaf("\"one\"junk\"two\"".to_owned());
+                }
+                _ => unreachable!(),
+            }
+            body.layout = Node::List(fields).to_text();
+            assert!(is_form_body_8_5_1(&body));
+            assert!(
+                down_convert_form_body_8_5_1(&body).is_err(),
+                "defect={defect}"
+            );
+        }
+        let mut legacy = optional_panel_body(0);
+        legacy.layout = legacy.layout.replacen("{59,", "{50,", 1);
+        assert!(!is_form_body_8_5_1(&legacy));
     }
 }

@@ -10,8 +10,8 @@
 //! (`compiler::bodies::mxl::decode_compatible_mxl`) and the 8.5 primitive
 //! rewrite (`mssql_dump::form::layout_8_5_1`) stay in the root, whose thin
 //! entry points hand this crate the decoded body text. The root also passes
-//! its built-in platform type table as a function, the one table the decoder
-//! asks about a `{"#",<uuid>}` value type. The crate depends on nothing in the
+//! its built-in platform type and picture tables as lookup functions. The
+//! crate depends on nothing in the
 //! root, so a root rebuild reuses it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -616,7 +616,7 @@ struct RootShapes {
     len: usize,
     shapes: Vec<RootFieldShape>,
     /// The palette span, once located.
-    palette: std::cell::OnceCell<Option<(usize, usize)>>,
+    palette: std::cell::OnceCell<Result<Option<(usize, usize)>, ()>>,
 }
 
 thread_local! {
@@ -1227,9 +1227,19 @@ pub struct MoxelFont {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoxelLine {
+    pub gap: bool,
     pub style: &'static str,
     pub line_type: &'static str,
     pub width: usize,
+}
+
+impl MoxelLine {
+    const UNSTYLED: Self = Self {
+        gap: false,
+        style: "",
+        line_type: "",
+        width: 0,
+    };
 }
 
 /// Internal provenance carried until the final `MoxelLine` projection.
@@ -1381,7 +1391,7 @@ impl From<&ResolvedMoxelLine> for MoxelLineTraceEvent {
             final_style: line.style,
             final_type: line.line_type,
             final_width: line.width,
-            final_gap: false,
+            final_gap: line.gap,
             ambiguous: line.ambiguous,
             fail_closed: line.fail_closed,
         }
@@ -1549,14 +1559,22 @@ pub struct MoxelChart {
     title: Vec<MoxelLocalizedValue>,
     is_show_title: bool,
     is_show_legend: bool,
-    /// The one thing the old `post[0]`/`post[1]` two-state gate still stands
-    /// for: whether a real series publishes its stored name or the automatic
-    /// one. Derived now from the document palette being named at all, which
-    /// agrees with the old reading on every record of the stand -- every
-    /// record that names a palette has no real series -- and is the reading
-    /// that was actually measured. See `push_moxel_chart_series_text_xml`.
+    /// Existing name-projection exclusion inferred from a named palette.
+    /// This remains a real-series exclusion, not a target-language selector.
+    /// Explicit mandatory extra-series publication is independent of palette.
+    /// See `push_moxel_chart_series_text_xml`.
     has_extended_scales: bool,
     is_title_init: bool,
+    border: MoxelChartBorder,
+    border_color: String,
+    ttl_border_color: String,
+    lg_border_color: String,
+    ch_border_color: String,
+    transparent_title: bool,
+    transparent_legend: bool,
+    legend_placement: Option<&'static str>,
+    plot_placement: Option<&'static str>,
+    title_placement: Option<&'static str>,
     ttl_border: MoxelChartBorder,
     lg_border: MoxelChartBorder,
     ch_border: MoxelChartBorder,
@@ -1571,9 +1589,8 @@ pub struct MoxelChart {
     max_series: usize,
     base_val: usize,
     is_outline: bool,
-    /// `post[20]`: `"0"` when the chart's areas carry stored placements,
-    /// `"2"` when they do not. See `parse_moxel_chart`.
-    areas_are_placed: bool,
+    /// Animation mode at `post[20]` (0 = Auto, 2 = DontUse).
+    animation_auto: bool,
     rebuild_time: usize,
     legend_scroll_enable: bool,
     is_randomized_new_values: bool,
@@ -1782,6 +1799,7 @@ pub struct MoxelPrintSettings {
     pub black_and_white: Option<bool>,
     pub printer_name: Option<String>,
     pub paper: Option<usize>,
+    pub page_size: Option<String>,
     pub paper_source: Option<usize>,
     /// Page geometry is a decimal, not an integer: key 16 stores `60.5` in
     /// three of the corpus's 56 print-settings records, and reading the whole
@@ -2006,7 +2024,30 @@ pub fn extract_moxel_body_xml(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
+) -> Result<String, MxlDiagnostic> {
+    extract_moxel_body_xml_with_policy(
+        text,
+        object_refs,
+        generated_types,
+        builtin_type_reference,
+        standard_picture_name,
+        trace_sink,
+        MoxelChartSeriesAutomaticName::Stored,
+    )
+}
+
+/// Decode the same body with an explicitly selected generated-label policy.
+/// Built-in type resolution and trace custody are identical to the Stored route.
+pub fn extract_moxel_body_xml_with_policy(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    generated_types: &BTreeMap<String, String>,
+    builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
+    trace_sink: Option<&dyn MoxelLineTraceSink>,
+    policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
     let _scope = SplitCacheScope::new(text);
     let decoded = decode_moxel_spreadsheet_ir(
@@ -2014,9 +2055,10 @@ pub fn extract_moxel_body_xml(
         object_refs,
         generated_types,
         builtin_type_reference,
+        standard_picture_name,
         trace_sink,
     )?;
-    write_moxel_spreadsheet_xml(&decoded)
+    write_moxel_spreadsheet_xml_with_policy(&decoded, policy)
 }
 
 /// Builds the bounded canonical hand-off without introducing any XML QName or
@@ -2027,6 +2069,7 @@ fn decode_moxel_spreadsheet_ir(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
 ) -> Result<DecodedMoxelSpreadsheet, MxlDiagnostic> {
     // The palette is read off the same root fields the spreadsheet is.
@@ -2036,9 +2079,10 @@ fn decode_moxel_spreadsheet_ir(
         object_refs,
         generated_types,
         builtin_type_reference,
+        standard_picture_name,
         trace_sink,
         Some(&mut palette),
-    )
+    )?
     .ok_or_else(|| {
         MxlDiagnostic::decoder(
             "mxl.decoder.canonical-ir",
@@ -2058,8 +2102,11 @@ fn decode_moxel_spreadsheet_ir(
     })
 }
 
-fn write_moxel_spreadsheet_xml(decoded: &DecodedMoxelSpreadsheet) -> Result<String, MxlDiagnostic> {
-    format_moxel_spreadsheet_xml_with_plan(&decoded.spreadsheet, &decoded.write_plan)
+fn write_moxel_spreadsheet_xml_with_policy(
+    decoded: &DecodedMoxelSpreadsheet,
+    policy: MoxelChartSeriesAutomaticName,
+) -> Result<String, MxlDiagnostic> {
+    format_moxel_spreadsheet_xml_with_plan(&decoded.spreadsheet, &decoded.write_plan, policy)
 }
 
 fn moxel_spreadsheet_write_plan(
@@ -2098,11 +2145,25 @@ pub fn parse_moxel_spreadsheet_text(
     object_refs: &BTreeMap<String, String>,
     builtin_type_reference: BuiltinTypeReference,
 ) -> Option<MoxelSpreadsheet> {
+    try_parse_moxel_spreadsheet_text(text, object_refs, builtin_type_reference)
+        .ok()
+        .flatten()
+}
+
+/// Keeps an unsupported palette distinct from legacy bodies that do not
+/// decode as a spreadsheet. Embedded documents must retain and reject Err.
+pub fn try_parse_moxel_spreadsheet_text(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    builtin_type_reference: BuiltinTypeReference,
+) -> Result<Option<MoxelSpreadsheet>, MxlDiagnostic> {
+    let _scope = SplitCacheScope::new(text);
     parse_moxel_spreadsheet_text_with_line_trace(
         text,
         object_refs,
         &NO_MOXEL_GENERATED_TYPES,
         builtin_type_reference,
+        |_| None,
         None,
         None,
     )
@@ -2113,17 +2174,76 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
+    trace_sink: Option<&dyn MoxelLineTraceSink>,
+    palette: Option<&mut Option<MxlPaletteProvenance>>,
+) -> Result<Option<MoxelSpreadsheet>, MxlDiagnostic> {
+    let body = text.trim_start_matches('\u{feff}');
+    let Some(fields) = split_braced_bytes(body, 0) else {
+        return Ok(None);
+    };
+    let _root_shapes = RootShapesScope::new(&fields);
+    if fields.first().map(|field| field.trim()) != Some("8") {
+        return Ok(None);
+    }
+    // A present but undecodable palette must not become a compact-style
+    // fallback: palette index zero can name a web colour, not a tooltip.
+    locate_moxel_style_ref_palette_span(&fields, object_refs).map_err(|()| {
+        MxlDiagnostic::decoder(
+            "mxl.decoder.canonical-ir",
+            "native MOXCEL palette contains an unsupported web colour",
+        )
+    })?;
+    if !moxel_palette_overrides_are_supported(&fields, object_refs) {
+        return Err(MxlDiagnostic::decoder(
+            "mxl.decoder.canonical-ir",
+            "native MOXCEL palette override contains an unsupported web colour",
+        ));
+    }
+    Ok(parse_moxel_spreadsheet_fields(
+        body,
+        fields,
+        object_refs,
+        generated_types,
+        MoxelVocabularyLookups {
+            builtin_type_reference,
+            standard_picture_name,
+        },
+        trace_sink,
+        palette,
+    ))
+}
+
+struct MoxelVocabularyLookups {
+    builtin_type_reference: BuiltinTypeReference,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
+}
+
+fn parse_moxel_spreadsheet_fields(
+    body: &str,
+    fields: Vec<&str>,
+    object_refs: &BTreeMap<String, String>,
+    generated_types: &BTreeMap<String, String>,
+    lookups: MoxelVocabularyLookups,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     palette: Option<&mut Option<MxlPaletteProvenance>>,
 ) -> Option<MoxelSpreadsheet> {
-    let body = text.trim_start_matches('\u{feff}');
-    let fields = split_braced_bytes(body, 0)?;
-    let _root_shapes = RootShapesScope::new(&fields);
-    if fields.first()?.trim() != "8" {
-        return None;
-    }
+    let MoxelVocabularyLookups {
+        builtin_type_reference,
+        standard_picture_name,
+    } = lookups;
     let raw_declared_column_count = fields.get(2)?.trim().parse::<usize>().ok()?;
     let mut rows = parse_moxel_rows(&fields);
+    // Keep an unmeasured list in its row until admission: returning None for
+    // the cell would let the legacy row scanner silently truncate the stream.
+    if rows.iter().flat_map(|row| &row.cells).any(|cell| {
+        cell.value
+            .iter()
+            .chain(&cell.detail_value)
+            .any(MoxelCellValue::has_unmeasured_value_list)
+    }) {
+        return None;
+    }
     if rows.is_empty() {
         return None;
     }
@@ -2155,7 +2275,8 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
     }
     compact_moxel_empty_row_ranges(&mut rows);
     let fonts = parse_moxel_fonts(&fields, object_refs);
-    let pictures = parse_moxel_pictures(&fields, object_refs);
+    let pictures =
+        parse_moxel_pictures_with_standard_names(&fields, object_refs, standard_picture_name);
     let style_refs = parse_moxel_style_refs(&fields, object_refs);
     let mut default_format = parse_moxel_default_format(&fields, object_refs);
     let print_settings = parse_moxel_print_settings(&fields);
@@ -2569,7 +2690,21 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
         .and_then(|field| parse_moxel_format(field, &style_refs, &number_format_refs));
     // The document's own line table is authoritative wherever it decodes; the
     // legacy reconstruction below only runs when the slot refuses.
-    let resolved_lines = match parse_moxel_line_table(&fields)
+    let mut stored_lines = parse_moxel_line_table(&fields);
+    // CovObservedSheetDrawingBorder has one drawing line and a cell border
+    // referring to the next slot. Native export publishes that missing slot
+    // as an unstyled line. Importing that XML stores the nil descriptor.
+    if let Some(lines) = &mut stored_lines
+        && let [only] = lines.as_slice()
+        && only.line_type == "v8ui:SpreadsheetDocumentDrawingLineType"
+        && all_formats
+            .iter()
+            .chain(leading_default_format.iter())
+            .any(|format| format.left_border == Some(1))
+    {
+        lines.push(MoxelLine::UNSTYLED);
+    }
+    let resolved_lines = match stored_lines
         .filter(|lines| moxel_line_table_covers_references(lines, &all_formats))
     {
         Some(lines) => {
@@ -4318,10 +4453,33 @@ pub enum MoxelCellValue {
     Reference(usize),
     Structure(Vec<(String, MoxelCellValue)>),
     Array(Vec<MoxelCellValue>),
+    EmptyValueList,
+    /// Decoder quarantine; a spreadsheet containing this never reaches XML.
+    UnmeasuredValueList,
+}
+
+impl MoxelCellValue {
+    fn has_unmeasured_value_list(&self) -> bool {
+        match self {
+            Self::UnmeasuredValueList => true,
+            Self::Array(values) => values.iter().any(Self::has_unmeasured_value_list),
+            Self::Structure(properties) => properties
+                .iter()
+                .any(|(_, value)| value.has_unmeasured_value_list()),
+            _ => false,
+        }
+    }
 }
 
 pub fn parse_moxel_cell_value(text: &str) -> Option<MoxelCellValue> {
     let fields = split_1c_braced_fields(text, 0)?;
+    if let Some(known) = ibcmd_schema::spreadsheet_value_list::classify_fields(&fields) {
+        return Some(if known {
+            MoxelCellValue::EmptyValueList
+        } else {
+            MoxelCellValue::UnmeasuredValueList
+        });
+    }
     // A tag is one letter, and nothing but the quoted letter unescapes to it.
     let tag = match fields.first()?.trim() {
         "\"U\"" => "U",
@@ -4914,9 +5072,11 @@ pub fn parse_moxel_fonts(
     fields
         .iter()
         .enumerate()
-        // A font descriptor leads with `7`.
+        // Legacy absolute descriptors start with 6, current descriptors with 7.
         .filter(|(index, _)| {
-            root_shape_allows(shapes.as_deref(), *index, |shape| shape.leads_with(7))
+            root_shape_allows(shapes.as_deref(), *index, |shape| {
+                shape.leads_with(7) || shape.leads_with(6)
+            })
         })
         .filter_map(|(_, field)| parse_moxel_font(field, object_refs))
         .collect()
@@ -4932,6 +5092,8 @@ pub fn parse_moxel_fonts(
 /// bits reproduces all 683 published tables with no counterexample.
 const MOXCEL_FONT_FACE_NAME_BIT: usize = 0;
 const MOXCEL_FONT_HEIGHT_BIT: usize = 1;
+/// Presence mask of the height member in a MOXCEL font descriptor.
+pub const MOXCEL_FONT_HEIGHT_MASK: usize = 1 << MOXCEL_FONT_HEIGHT_BIT;
 const MOXCEL_FONT_WEIGHT_BIT: usize = 2;
 const MOXCEL_FONT_ITALIC_BIT: usize = 3;
 const MOXCEL_FONT_UNDERLINE_BIT: usize = 4;
@@ -4957,6 +5119,108 @@ const MOXCEL_FONT_BOLD_WEIGHT: usize = 700;
 
 fn moxel_font_mask_has(mask: usize, bit: usize) -> bool {
     mask >> bit & 1 == 1
+}
+
+#[cfg(test)]
+mod native_font_tests {
+    use super::*;
+
+    fn xml(record: &str) -> Option<String> {
+        parse_moxel_font(record, &BTreeMap::new()).map(|font| {
+            let mut output = String::new();
+            push_moxel_font_xml(&mut output, &font);
+            output
+        })
+    }
+
+    #[test]
+    fn auto_font_retains_the_measured_height_member() {
+        assert_eq!(
+            xml("{7,3,2,90,1,100}"),
+            Some("\t<font height=\"9\" kind=\"AutoFont\"/>\r\n".to_owned())
+        );
+        assert_eq!(
+            xml("{7,3,0,1,100}"),
+            Some("\t<font kind=\"AutoFont\"/>\r\n".to_owned())
+        );
+        assert_eq!(
+            xml("{7,3,2,95,1,100}"),
+            Some("\t<font height=\"9.5\" kind=\"AutoFont\"/>\r\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn oem_fixed_font_retains_reference_and_explicit_members() {
+        assert_eq!(
+            xml("{7,1,3,{1},120,\"Arial\",1,100}"),
+            Some(
+                concat!(
+                    "\t<font xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\"",
+                    " ref=\"sys:OEMFixedFont\" faceName=\"Arial\" height=\"12\"",
+                    " kind=\"WindowsFont\"/>\r\n"
+                )
+                .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn chart_system_font_references_declare_their_namespace() {
+        for (code, name) in [
+            (1, "OEMFixedFont"),
+            (0, "DefaultGUIFont"),
+            (2, "ANSIFixedFont"),
+        ] {
+            let font = parse_moxel_font(
+                &format!("{{7,1,3,{{{code}}},120,\"Arial\",1,100}}"),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            for tag in ["ttlFont", "legFont", "chFont"] {
+                let mut output = String::new();
+                push_moxel_chart_font_xml(&mut output, tag, &font);
+                assert_eq!(
+                    output,
+                    format!(
+                        "\t\t\t<d3p1:{tag} xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" ref=\"sys:{name}\" faceName=\"Arial\" height=\"12\" kind=\"WindowsFont\"/>\r\n"
+                    )
+                );
+            }
+        }
+        let font = parse_moxel_font("{7,3,2,90,1,100}", &BTreeMap::new()).unwrap();
+        let mut output = String::new();
+        push_moxel_chart_font_xml(&mut output, "ttlFont", &font);
+        assert_eq!(
+            output,
+            "\t\t\t<d3p1:ttlFont height=\"9\" kind=\"AutoFont\"/>\r\n"
+        );
+    }
+
+    #[test]
+    fn font_profiles_reject_unknown_members_and_keep_existing_system_refs() {
+        for record in [
+            "{7,3,0,90,1,100}",
+            "{7,3,2,1,100}",
+            "{7,3,2,90,91,1,100}",
+            "{7,3,4,90,1,100}",
+            "{7,3,514,90,1,100}",
+            "{7,3,2,\"90\",1,100}",
+            "{7,3,2,90,0,100}",
+            "{7,3,2,90,1,101}",
+            "{7,1,0,{999},1,100}",
+            "{7,1,3,{1},120,1,100}",
+        ] {
+            assert_eq!(xml(record), None, "{record}");
+        }
+        for (code, name) in [(0, "DefaultGUIFont"), (2, "ANSIFixedFont")] {
+            assert_eq!(
+                xml(&format!("{{7,1,0,{{{code}}},1,100}}")),
+                Some(format!(
+                    "\t<font xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" ref=\"sys:{name}\" kind=\"WindowsFont\"/>\r\n"
+                ))
+            );
+        }
+    }
 }
 
 /// Style items a font descriptor can name by predefined index. A code no
@@ -5010,6 +5274,13 @@ const V85_STYLE_FONT_CODES: [(&str, &str); 8] = [
     ("SubtitleLevel1", "-56"),
 ];
 
+/// The codes the 8.5 style-font vocabulary assigns to built-in names.
+pub fn moxel_builtin_style_font_code(name: &str) -> Option<&'static str> {
+    V85_STYLE_FONT_CODES
+        .iter()
+        .find_map(|&(style, code)| (name == style).then_some(code))
+}
+
 /// A spreadsheet's XML with the 8.5 standard style fonts written by code, as
 /// the 2.20 dialect does. A configuration style item of the same name keeps
 /// its name.
@@ -5035,6 +5306,7 @@ pub fn with_v85_style_fonts_by_code(
 fn moxel_system_font_ref(index: &str) -> Option<&'static str> {
     match index {
         "0" => Some("sys:DefaultGUIFont"),
+        "1" => Some("sys:OEMFixedFont"),
         "2" => Some("sys:ANSIFixedFont"),
         _ => None,
     }
@@ -5042,25 +5314,36 @@ fn moxel_system_font_ref(index: &str) -> Option<&'static str> {
 
 pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelFont> {
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.first()?.trim() != "7" {
-        return None;
-    }
+    let legacy_absolute = match fields.first()?.trim() {
+        "6" if fields.len() == 18 && fields[1].trim() == "0" && fields[17].trim() == "1" => true,
+        "7" => false,
+        _ => return None,
+    };
     match fields.get(1)?.trim() {
-        // `AutoFont`: no ref, no explicit member. Evidence: native UT
-        // 11.5.27.75's `GanttChart` template
-        // `ДлительностьОтложенногоОбновления/ДиаграммаГанта` stores
-        // `ttlFont`/`legFont` as this exact five-field shape and publishes
-        // `<d3p1:ttlFont kind="AutoFont"/>` (no `ref`, no explicit member
-        // attribute) for both.
-        "3" if fields.len() == 5
-            && fields.get(2)?.trim() == "0"
-            && fields.get(3)?.trim() == "1"
-            && fields.get(4)?.trim() == "100" =>
-        {
+        // AutoFont omits the reference field. Preserve the empty profile and
+        // the native height-only member mask; other profiles stay unsupported.
+        "3" => {
+            let height = match &*fields {
+                [_, _, mask, tail, scale]
+                    if mask.trim() == "0" && tail.trim() == "1" && scale.trim() == "100" =>
+                {
+                    None
+                }
+                [_, _, mask, height, tail, scale]
+                    if mask.trim().parse::<usize>().ok() == Some(MOXCEL_FONT_HEIGHT_MASK)
+                        && tail.trim() == "1"
+                        && scale.trim() == "100" =>
+                {
+                    Some(format_moxel_font_height(
+                        height.trim().parse::<usize>().ok()?,
+                    ))
+                }
+                _ => return None,
+            };
             Some(MoxelFont {
                 ref_name: None,
                 face_name: None,
-                height: None,
+                height,
                 bold: None,
                 italic: None,
                 underline: None,
@@ -5079,7 +5362,7 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
         // publishes unchanged - the arity (`fields.len() == 19`) already
         // names this shape, so an extra equality on an unused field only
         // rejected valid records.
-        "0" if fields.len() == 19 => {
+        "0" if fields.len() == 19 || legacy_absolute => {
             let height_raw = fields.get(3)?.trim().parse::<usize>().ok()?;
             let weight = fields.get(7)?.trim().parse::<usize>().ok()?;
             Some(MoxelFont {
@@ -5091,7 +5374,11 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
                 underline: Some(fields.get(9)?.trim() != "0"),
                 strikeout: Some(fields.get(10)?.trim() != "0"),
                 kind: "Absolute",
-                scale: Some(fields.get(18)?.trim().parse::<usize>().ok()?),
+                scale: Some(if legacy_absolute {
+                    100
+                } else {
+                    fields.get(18)?.trim().parse::<usize>().ok()?
+                }),
             })
         }
         kind @ ("1" | "2") => {
@@ -5241,6 +5528,9 @@ const MOXEL_NIL_LINE_KIND: &str = "00000000-0000-0000-0000-000000000000";
 const MAX_MOXEL_LINE_TABLE_ENTRIES: usize = 2048;
 const MAX_MOXEL_LINE_WIDTH: usize = 1024;
 
+/// Drawing-line ordinals are independent of cell-line ordinals.
+pub const MOXEL_DRAWING_LINE_STYLES: &[&str] = &["None", "Solid", "Dashed", "Dotted", "DashDotted"];
+
 /// Decodes the document's shared line table from its own root slot.
 ///
 /// Shape: `{count, (1, {4,0,{0},style,width,slot,kind,0}, 0) * count}`.
@@ -5277,7 +5567,7 @@ pub fn parse_moxel_line_table(fields: &[&str]) -> Option<Vec<MoxelLine>> {
             || descriptor.first()?.trim() != "4"
             || descriptor.get(1)?.trim() != "0"
             || descriptor.get(2)?.trim() != "{0}"
-            || descriptor.get(7)?.trim() != "0"
+            || !matches!(descriptor.get(7)?.trim(), "0" | "1")
         {
             return None;
         }
@@ -5308,21 +5598,19 @@ pub fn parse_moxel_line_table(fields: &[&str]) -> Option<Vec<MoxelLine>> {
         // its eight-slot table stores `{4,0,{0},0,0,0,00000000-…,0}` at slot 6
         // among seven ordinary cell descriptors, and the platform publishes
         // four lines -- `Solid`, `Double`, `None` and `Dotted`, all width 1 --
-        // which are exactly the four cell descriptors its formats cite. The
-        // placeholder is read as the cell enumeration's own `None` so it can
-        // be dropped with the other uncited entries rather than guessed at.
-        let placeholder =
-            kind == MOXEL_NIL_LINE_KIND && descriptor.get(3)?.trim() == "0" && width == 0;
+        // which are exactly the four cell descriptors its formats cite.
+        if kind == MOXEL_NIL_LINE_KIND
+            && descriptor[3].trim() == "0"
+            && width == 0
+            && descriptor[7].trim() == "0"
+        {
+            lines.push(MoxelLine::UNSTYLED);
+            continue;
+        }
         let line_type = match kind {
             MOXEL_CELL_LINE_KIND => "v8ui:SpreadsheetDocumentCellLineType",
             MOXEL_DRAWING_LINE_KIND => "v8ui:SpreadsheetDocumentDrawingLineType",
-            _ if placeholder => "v8ui:SpreadsheetDocumentCellLineType",
             _ => return None,
-        };
-        let kind = if placeholder {
-            MOXEL_CELL_LINE_KIND
-        } else {
-            kind
         };
         let style = match (kind, descriptor.get(3)?.trim()) {
             (MOXEL_CELL_LINE_KIND, "0") => "None",
@@ -5332,12 +5620,14 @@ pub fn parse_moxel_line_table(fields: &[&str]) -> Option<Vec<MoxelLine>> {
             (MOXEL_CELL_LINE_KIND, "4") => "ThinDashed",
             (MOXEL_CELL_LINE_KIND, "5") => "ThickDashed",
             (MOXEL_CELL_LINE_KIND, "6") => "LargeDashed",
-            (MOXEL_DRAWING_LINE_KIND, "0") => "None",
-            (MOXEL_DRAWING_LINE_KIND, "1") => "Solid",
-            (MOXEL_DRAWING_LINE_KIND, "3") => "Dotted",
+            (MOXEL_DRAWING_LINE_KIND, "0") => MOXEL_DRAWING_LINE_STYLES[0],
+            (MOXEL_DRAWING_LINE_KIND, code) => {
+                *MOXEL_DRAWING_LINE_STYLES.get(parse_moxel_canonical_positive_count(code)?)?
+            }
             _ => return None,
         };
         lines.push(MoxelLine {
+            gap: descriptor[7].trim() == "1",
             style,
             line_type,
             width,
@@ -5417,6 +5707,7 @@ fn parse_moxel_lines_with_raw_spans(
             vec![resolved_moxel_line_from_parents(
                 std::slice::from_ref(source),
                 MoxelLine {
+                    gap: source.gap,
                     style: source.style,
                     line_type: "v8ui:SpreadsheetDocumentDrawingLineType",
                     width: source.width,
@@ -5474,6 +5765,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..1],
                     MoxelLine {
+                        gap: false,
                         style: "None",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5485,6 +5777,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[1..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 3,
@@ -5496,6 +5789,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 2,
@@ -5507,6 +5801,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5536,6 +5831,7 @@ fn parse_moxel_lines_with_raw_spans(
                     resolved_moxel_line_from_parents(
                         &lines[0..3],
                         MoxelLine {
+                            gap: false,
                             style: "ThinDashed",
                             line_type: "v8ui:SpreadsheetDocumentCellLineType",
                             width: 1,
@@ -5547,6 +5843,7 @@ fn parse_moxel_lines_with_raw_spans(
                     resolved_moxel_line_from_parents(
                         &lines[0..3],
                         MoxelLine {
+                            gap: false,
                             style: "None",
                             line_type: "v8ui:SpreadsheetDocumentCellLineType",
                             width: 0,
@@ -5558,6 +5855,7 @@ fn parse_moxel_lines_with_raw_spans(
                     resolved_moxel_line_from_parents(
                         &lines[0..3],
                         MoxelLine {
+                            gap: false,
                             style: "Solid",
                             line_type: "v8ui:SpreadsheetDocumentCellLineType",
                             width: 2,
@@ -5569,6 +5867,7 @@ fn parse_moxel_lines_with_raw_spans(
                     resolved_moxel_line_from_parents(
                         &lines[0..3],
                         MoxelLine {
+                            gap: false,
                             style: "None",
                             line_type: "v8ui:SpreadsheetDocumentDrawingLineType",
                             width: 1,
@@ -5586,6 +5885,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..3],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5597,6 +5897,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..3],
                     MoxelLine {
+                        gap: false,
                         style: "None",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5608,6 +5909,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..3],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 2,
@@ -5619,6 +5921,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..3],
                     MoxelLine {
+                        gap: false,
                         style: "None",
                         line_type: "v8ui:SpreadsheetDocumentDrawingLineType",
                         width: 1,
@@ -5641,6 +5944,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..1],
                     MoxelLine {
+                        gap: false,
                         style: "None",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5652,6 +5956,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[1..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5663,6 +5968,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..2],
                     MoxelLine {
+                        gap: false,
                         style: "None",
                         line_type: "v8ui:SpreadsheetDocumentDrawingLineType",
                         width: 1,
@@ -5689,6 +5995,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[1..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5700,6 +6007,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[2..3],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 2,
@@ -5726,6 +6034,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..1],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5737,6 +6046,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[1..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 2,
@@ -5748,6 +6058,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 3,
@@ -5774,6 +6085,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 2,
@@ -5785,6 +6097,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..2],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5796,6 +6109,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..2],
                     MoxelLine {
+                        gap: false,
                         style: "None",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 0,
@@ -5821,6 +6135,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[0..1],
                     MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5832,6 +6147,7 @@ fn parse_moxel_lines_with_raw_spans(
                 resolved_moxel_line_from_parents(
                     &lines[1..2],
                     MoxelLine {
+                        gap: false,
                         style: "Dotted",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -5854,6 +6170,7 @@ fn parse_moxel_lines_with_raw_spans(
             vec![resolved_moxel_line_from_parents(
                 &lines[0..1],
                 MoxelLine {
+                    gap: false,
                     style: "Solid",
                     line_type: "v8ui:SpreadsheetDocumentCellLineType",
                     width: 1,
@@ -5871,6 +6188,7 @@ fn parse_moxel_lines_with_raw_spans(
     finalize_moxel_line_slots(
         vec![ResolvedMoxelLine {
             line: MoxelLine {
+                gap: false,
                 style: "Solid",
                 line_type: "v8ui:SpreadsheetDocumentCellLineType",
                 width: 1,
@@ -6088,6 +6406,14 @@ pub fn parse_moxel_pictures(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
 ) -> Vec<MoxelPicture> {
+    parse_moxel_pictures_with_standard_names(fields, object_refs, |_| None)
+}
+
+fn parse_moxel_pictures_with_standard_names(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
+) -> Vec<MoxelPicture> {
     let shapes = root_shapes(fields);
     for index in 0..fields.len() {
         let count = match shapes
@@ -6122,7 +6448,9 @@ pub fn parse_moxel_pictures(
         }
         let mut pictures = Vec::with_capacity(count);
         for (picture_index, field) in fields[index + 1..=index + count].iter().enumerate() {
-            let Some(mut picture) = parse_moxel_picture(field, object_refs) else {
+            let Some(mut picture) =
+                parse_moxel_picture_with_standard_names(field, object_refs, standard_picture_name)
+            else {
                 pictures.clear();
                 break;
             };
@@ -6142,6 +6470,14 @@ const MOXEL_PICTURE_TRANSPARENCY_FIELD: usize = 6;
 pub fn parse_moxel_picture(
     text: &str,
     object_refs: &BTreeMap<String, String>,
+) -> Option<MoxelPicture> {
+    parse_moxel_picture_with_standard_names(text, object_refs, |_| None)
+}
+
+fn parse_moxel_picture_with_standard_names(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    standard_picture_name: fn(&str) -> Option<&'static str>,
 ) -> Option<MoxelPicture> {
     let fields = split_1c_braced_fields(text, 0)?;
     // The older spreadsheets (root revisions 8/9) store the record one member
@@ -6197,6 +6533,7 @@ pub fn parse_moxel_picture(
             object_refs
                 .get(&uuid)
                 .and_then(|reference| reference.strip_prefix("CommonPicture."))
+                .or_else(|| standard_picture_name(&uuid)?.strip_prefix("StdPicture."))
                 .map(|name| format!("v8ui:{name}"))
         });
     let payload = fields
@@ -6494,6 +6831,23 @@ const MAX_MOXEL_CHART_LOCALIZED_VALUES: usize = 64;
 const MAX_MOXEL_CHART_DECIMAL_BYTES: usize = 4096;
 const MAX_MOXEL_CHART_DECIMAL_EXPONENT: u64 = 4096;
 
+/// Fixed tail slots shared by spreadsheet drawings and form chart attributes.
+/// Variable-length series, points and scale lists precede the placement slots.
+pub mod chart_layout {
+    pub const DEFAULT_PLACEMENT: &str = "0";
+    pub const BORDER: usize = 96;
+    pub const BORDER_COLOR: usize = 95;
+    pub const TITLE_BORDER_COLOR: usize = 15;
+    pub const LEGEND_BORDER_COLOR: usize = 17;
+    pub const CHART_BORDER_COLOR: usize = 19;
+    pub const TRANSPARENT_TITLE: usize = 22;
+    pub const TRANSPARENT_LEGEND: usize = 24;
+    pub const PLOT_PLACEMENT: usize = 160;
+    pub const LEGEND_PLACEMENT: usize = 161;
+    pub const TITLE_PLACEMENT: usize = 162;
+    pub const RECTANGLES_START: usize = 163;
+}
+
 /// The stored chart-kind code.
 ///
 /// Evidence (native 1С:УТ 11.5.27.75): the 13 stored `Chart` drawings spell
@@ -6512,6 +6866,7 @@ fn moxel_chart_type(code: &str) -> Option<&'static str> {
         // МакетФакторныйАнализВодопад` of ERP УХ 3.2.12.6 is the stand's only
         // record storing `5`, and it publishes
         // `<d3p1:chartType>StackedColumn</d3p1:chartType>`.
+        "4" => Some("Column"),
         "5" => Some("StackedColumn"),
         "9" => Some("StackedBar"),
         "38" => Some("Gauge"),
@@ -6554,18 +6909,29 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     //
     // Platform 8.5 writes 75: the 74 record plus eight trailing colours
     // (8.5.1.1150 BSP, both `GanttChart` templates: all eight automatic,
-    // and the native tree prints nothing for them). Only that all-automatic
-    // tail is read; any other colour there refuses the chart rather than
-    // dropping a value the platform would print.
+    // and the native tree prints nothing for them). The 8.5.1.1529 light
+    // palette also exports without extra elements. Other tails refuse.
     let post_base_len = match data.first()?.trim() {
         "73" => 91usize,
         "74" => 97usize,
         "75" => {
             let appended = data.get(data.len().checked_sub(8)?..)?;
-            if !appended
+            // Both 8.5.1.1529 CovModernSheetChart fixtures also omit the
+            // eight trailing colours with this light-background palette.
+            let light = [
+                "{3,0,{16777215}}",
+                "{3,4,{0}}",
+                "{3,0,{16777215}}",
+                "{3,0,{16777215}}",
+                "{3,0,{3355443}}",
+                "{3,0,{3355443}}",
+                "{3,0,{3355443}}",
+                "{3,0,{3355443}}",
+            ];
+            let colors = appended
                 .iter()
-                .all(|member| compact_moxel_chart_token(member) == "{3,4,{0}}")
-            {
+                .map(|value| compact_moxel_chart_token(value));
+            if !colors.clone().all(|value| value == "{3,4,{0}}") && !colors.eq(light) {
                 return None;
             }
             105usize
@@ -6747,7 +7113,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     // -- `tail[81]` reads `"1"` in each of the 52 records that publish
     // `true` and `"0"` in each of the six that publish `false`, with no
     // exception. `post[20]` is what carries `animation` instead (see
-    // `areas_are_placed` below): the six `false` records are the five
+    // `animation_auto` below): the six `false` records are the five
     // `ДлительностьОтложенногоОбновления/ДиаграммаГанта` copies plus
     // `ДиагностикаОтчетности_Подсказки`, and only the first five publish
     // `DontUse`.
@@ -6846,7 +7212,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
     // proven by the same seed evidence: `63 + 3*series_count + point_count`,
     // reducing to the pre-existing `66 + point_count` at `series_count == 1`.
     let axes_position = 27usize.checked_add(2usize.checked_mul(series_count)?)?;
-    let rectangle_start = 63usize
+    let rectangle_start = (chart_layout::RECTANGLES_START - 100)
         .checked_add(3usize.checked_mul(series_count)?)?
         .checked_add(point_count)?;
     // `post[0]` and `post[1]` used to be read as a single two-state gate,
@@ -6904,20 +7270,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         "0" => false,
         _ => return None,
     };
-    // `post[20]` names the state of the chart's areas. Two published
-    // differences ride it and the corpus does not separate them: `animation`
-    // (`Auto` at `"0"`, `DontUse` at `"2"`) and whether `legendPlacement`
-    // and `titleAreaPlacement` are published at all. Over all 58 chart
-    // records of the stand the two move together exactly -- the five
-    // `ДлительностьОтложенногоОбновления/ДиаграммаГанта` copies store `"2"`,
-    // publish `DontUse` and publish neither placement; the other 53 store
-    // `"0"`, publish `Auto` and publish both (`plotAreaPlacement` between
-    // them is published either way). `tail[65]` (`legendScrollEnable`)
-    // partitions the same 5/53 and is read from its own slot as its own
-    // value; nothing in the corpus tells the three apart, so this reader
-    // does not pretend to, and any other spelling of `post[20]` refuses the
-    // record rather than being interpreted.
-    let areas_are_placed = match post.get(20)?.trim() {
+    let animation_auto = match post.get(20)?.trim() {
         "0" => true,
         "2" => false,
         _ => return None,
@@ -6992,6 +7345,43 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         parse_moxel_chart_rectangle(post.get(rectangle_start + 8..rectangle_start + 12)?)?;
 
     Some(MoxelChart {
+        border: parse_moxel_chart_border(tail.get(chart_layout::BORDER)?)?,
+        border_color: parse_moxel_chart_color(tail.get(chart_layout::BORDER_COLOR)?)?,
+        ttl_border_color: parse_moxel_chart_color(tail.get(chart_layout::TITLE_BORDER_COLOR)?)?,
+        lg_border_color: parse_moxel_chart_color(tail.get(chart_layout::LEGEND_BORDER_COLOR)?)?,
+        ch_border_color: parse_moxel_chart_color(tail.get(chart_layout::CHART_BORDER_COLOR)?)?,
+        transparent_title: parse_moxel_chart_bool(tail.get(chart_layout::TRANSPARENT_TITLE)?)?,
+        transparent_legend: parse_moxel_chart_bool(tail.get(chart_layout::TRANSPARENT_LEGEND)?)?,
+        legend_placement: match post
+            .get(
+                rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::LEGEND_PLACEMENT),
+            )?
+            .trim()
+        {
+            chart_layout::DEFAULT_PLACEMENT => None,
+            "5" => Some("UseCoordinates"),
+            "6" => Some("None"),
+            _ => return None,
+        },
+        plot_placement: match post
+            .get(rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::PLOT_PLACEMENT))?
+            .trim()
+        {
+            chart_layout::DEFAULT_PLACEMENT => None,
+            "1" => Some("UseCoordinates"),
+            _ => return None,
+        },
+        title_placement: match post
+            .get(
+                rectangle_start - (chart_layout::RECTANGLES_START - chart_layout::TITLE_PLACEMENT),
+            )?
+            .trim()
+        {
+            chart_layout::DEFAULT_PLACEMENT => None,
+            "1" => Some("UseCoordinates"),
+            "8" => Some("None"),
+            _ => return None,
+        },
         front_colors,
         series_cur_id,
         points_cur_id,
@@ -7023,7 +7413,7 @@ fn parse_moxel_chart(text: &str, object_refs: &BTreeMap<String, String>) -> Opti
         max_series,
         base_val,
         is_outline,
-        areas_are_placed,
+        animation_auto,
         rebuild_time,
         legend_scroll_enable,
         is_randomized_new_values,
@@ -7100,7 +7490,12 @@ fn parse_gantt_points_data(text: &str) -> Option<MoxelGanttSeriesLikeData> {
     if compact_moxel_chart_token(value.get(2)?) != "{4,0,{0},\"\",-1,-1,1,0,\"\"}" {
         return None;
     }
-    parse_moxel_font(value.get(3)?, &BTreeMap::new())?;
+    let font = parse_moxel_font(value.get(3)?, &BTreeMap::new())?;
+    // The points-value emitter represents only a plain AutoFont. Refuse
+    // other fonts until their members can be retained through the model.
+    if font.kind != "AutoFont" || font.height.is_some() {
+        return None;
+    }
     if compact_moxel_chart_token(inner.get(5)?)
         != "{0,1,{0,{0,{3,0,{0}},{3,0,{0}}},{3,4,{0}},{3,4,{0}}}}"
     {
@@ -7269,6 +7664,28 @@ fn parse_gantt_time_scale(text: &str) -> Option<MoxelGanttTimeScale> {
 #[cfg(test)]
 mod gantt_multilevel_tests {
     use super::*;
+
+    #[test]
+    fn native_font_tests_gantt_points_refuse_unrepresented_font_members() {
+        let text = include_str!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-gantt-multiple-levels/object-payload.txt"
+        );
+        let fields = split_1c_braced_fields(text, 0).unwrap();
+        let points = fields[2];
+        assert!(parse_gantt_points_data(points).is_some());
+        let mut accepted = Vec::new();
+        for font in ["{7,3,2,90,1,100}", "{7,1,3,{1},120,\"Arial\",1,100}"] {
+            let changed = points.replacen("{7,3,0,1,100}", font, 1);
+            assert_ne!(changed, points);
+            if parse_gantt_points_data(&changed).is_some() {
+                accepted.push(font);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "unrepresented fonts accepted: {accepted:?}"
+        );
+    }
 
     #[test]
     fn native_four_level_gantt_components_decode() {
@@ -8131,11 +8548,6 @@ fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
         (7, "{1,0}"),
         (9, "0"),
         (10, "0"),
-        (15, "{3,3,{-22}}"),
-        (17, "{3,3,{-22}}"),
-        (19, "{3,3,{-22}}"),
-        (22, "1"),
-        (24, "1"),
         (26, "0"),
         (41, "{4,0,{0},1,1,0,e5cabe59-d992-4d31-8086-3116931aff81,0}"),
         (45, "0"),
@@ -8168,8 +8580,6 @@ fn validate_moxel_chart_v74_front(tail: &[&str]) -> Option<()> {
         (85, "0"),
         (91, "0"),
         (94, "0"),
-        (95, "{3,3,{-22}}"),
-        (96, "{3,0,{0},0,0,0,48312c09-257f-4b29-b280-284dd89efc1e}"),
         (97, "\"\""),
         (98, "0"),
     ];
@@ -8335,21 +8745,8 @@ fn validate_moxel_chart_v74_post_axes_tail(post: &[&str], axes_position: usize) 
         .then_some(())
 }
 
-/// The five-token window immediately before `elementsChart`
-/// (`rectangle_start - 5 .. rectangle_start`).
-///
-/// More of the design-time cache cluster documented on
-/// `validate_moxel_chart_v74_front`: no observation ties any of these five
-/// slots' content to anything the native XML publishes, so only existence is
-/// required.
-///
-/// The `elementsIsInit == false` branch this used to carry -- a fixed
-/// `1,1,1,0,0` -- was fitted to `ДлительностьОтложенногоОбновления/
-/// ДиаграммаГанта` alone. `ДиагностикаОтчетности_Подсказки` publishes
-/// `elementsIsInit false` too and stores `0,0,1,5,1` here, while
-/// `АнализЖурналаРегистрации/...` publishes `true` and stores
-/// `0,0.944…,1,5,1`; the window tracks how far the layout was ever computed,
-/// not the flag.
+/// Check the window before the rectangles. Its first two entries are layout
+/// cache values. The final three are the plot, legend and title placements.
 fn validate_moxel_chart_v74_rectangle_check(post: &[&str], rectangle_start: usize) -> Option<()> {
     (1..=5usize)
         .all(|back_from| {
@@ -9024,7 +9421,10 @@ pub fn parse_moxel_print_settings_field(text: &str) -> Option<MoxelPrintSettings
             // reader cannot spell refuses the record rather than dropping the
             // member - the strictness the value parser used to get by refusing
             // any `"N"` that was not an integer.
-            0 => settings.paper = Some(value.as_usize()?),
+            0 => match value {
+                MoxelPrintSettingsValue::Text(name) => settings.page_size = Some(name),
+                number => settings.paper = Some(number.as_usize()?),
+            },
             1 => settings.page_orientation = value.as_usize().and_then(moxel_page_orientation),
             2 => settings.scale = Some(value.as_usize()?),
             3 => settings.collate = Some(value.as_bool()?),
@@ -10385,9 +10785,7 @@ pub fn parse_moxel_style_refs(
     let shapes = root_shapes(fields);
     for (index, field) in fields.iter().enumerate().skip(palette_end) {
         // `{count, (slot, ref) * count}`, `1 <= count <= 2048`.
-        if !root_shape_allows(shapes.as_deref(), index, |shape| {
-            shape.may_be_counted(1, MAX_MOXCEL_STYLE_REFS, 2, 1)
-        }) {
+        if !moxel_palette_override_shape_allows(shapes.as_deref(), index) {
             continue;
         }
         if let Some(overrides) = parse_moxel_indexed_style_ref_overrides(field, object_refs) {
@@ -10426,6 +10824,35 @@ fn parse_moxel_raw_palette_provenance(
 
 const MAX_MOXCEL_STYLE_REFS: usize = 2048;
 
+fn moxel_palette_override_shape_allows(shapes: Option<&RootShapes>, index: usize) -> bool {
+    root_shape_allows(shapes, index, |shape| {
+        shape.may_be_counted(1, MAX_MOXCEL_STYLE_REFS, 2, 1)
+    })
+}
+
+fn moxel_palette_overrides_are_supported(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+) -> bool {
+    let shapes = root_shapes(fields);
+    for (index, field) in fields.iter().enumerate() {
+        if !moxel_palette_override_shape_allows(shapes.as_deref(), index) {
+            continue;
+        }
+        if parse_moxel_indexed_style_ref_overrides_with(
+            field,
+            object_refs,
+            parse_moxel_palette_slot_for_location,
+        )
+        .is_some()
+            && parse_moxel_indexed_style_ref_overrides(field, object_refs).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_moxel_canonical_positive_count(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.first() == Some(&b'0') || !bytes.iter().all(u8::is_ascii_digit) {
@@ -10439,16 +10866,7 @@ fn locate_moxel_style_ref_palette(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
 ) -> Option<(usize, usize, Vec<Option<String>>)> {
-    let Some(shapes) = root_shapes(fields) else {
-        return locate_moxel_style_ref_palette_in(fields, None, object_refs);
-    };
-    // Which run is the palette does not depend on the object references -- a
-    // slot that names a style item reads with or without them -- so the run
-    // is located once per conversion and only its slots are read per call.
-    let (start, end) = (*shapes.palette.get_or_init(|| {
-        locate_moxel_style_ref_palette_in(fields, Some(&*shapes), &BTreeMap::new())
-            .map(|(start, end, _)| (start, end))
-    }))?;
+    let (start, end) = locate_moxel_style_ref_palette_span(fields, object_refs).ok()??;
     let refs = fields
         .get(start + 1..end)?
         .iter()
@@ -10457,11 +10875,26 @@ fn locate_moxel_style_ref_palette(
     Some((start, end, refs))
 }
 
+fn locate_moxel_style_ref_palette_span(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+) -> Result<Option<(usize, usize)>, ()> {
+    let Some(shapes) = root_shapes(fields) else {
+        return locate_moxel_style_ref_palette_in(fields, None, object_refs);
+    };
+    // Which run is the palette does not depend on the object references -- a
+    // slot that names a style item reads with or without them -- so the run
+    // is located once per conversion and only its slots are read per call.
+    *shapes
+        .palette
+        .get_or_init(|| locate_moxel_style_ref_palette_in(fields, Some(&*shapes), &BTreeMap::new()))
+}
+
 fn locate_moxel_style_ref_palette_in(
     fields: &[&str],
     shapes: Option<&RootShapes>,
     object_refs: &BTreeMap<String, String>,
-) -> Option<(usize, usize, Vec<Option<String>>)> {
+) -> Result<Option<(usize, usize)>, ()> {
     // A MOXCEL palette is a single, count-prefixed run in the root.  Do not
     // scan arbitrary nested/positional descriptors: those are common in row,
     // drawing and format data and used to corrupt the palette silently.
@@ -10483,7 +10916,7 @@ fn locate_moxel_style_ref_palette_in(
             continue;
         }
         if !root_shape_allows(shapes, start + 1, |shape| {
-            shape.len == 3 && shape.leads_with(3)
+            (shape.len == 3 && shape.leads_with(3)) || (shape.len == 4 && shape.leads_with(4))
         }) {
             continue;
         }
@@ -10496,29 +10929,46 @@ fn locate_moxel_style_ref_palette_in(
         let Some(entries) = fields.get(start + 1..end) else {
             continue;
         };
-        let Some(refs) = entries
+        if !entries
             .iter()
-            .map(|entry| parse_moxel_style_ref_slot(entry, object_refs))
-            .collect::<Option<Vec<_>>>()
-        else {
+            .all(|entry| parse_moxel_palette_slot_for_location(entry, object_refs).is_some())
+        {
             continue;
         };
         // A count which stops in the middle of a typed run is not canonical.
         if fields
             .get(end)
-            .and_then(|entry| parse_moxel_style_ref_slot(entry, object_refs))
+            .and_then(|entry| parse_moxel_palette_slot_for_location(entry, object_refs))
             .is_some()
         {
             continue;
         }
-        candidates.push((start, end, refs));
+        if entries
+            .iter()
+            .any(|entry| parse_moxel_style_ref_slot(entry, object_refs).is_none())
+        {
+            return Err(());
+        }
+        candidates.push((start, end));
     }
     // Multiple plausible spans are ambiguous by definition.  Preserve no
     // palette instead of guessing which unrelated root section won.
     if candidates.len() != 1 {
-        return None;
+        return Ok(None);
     }
-    candidates.pop()
+    Ok(candidates.pop())
+}
+
+/// Locate a complete typed run even when a web ordinal cannot be named.
+/// The unresolved slot is rejected before formats can use compact defaults.
+fn parse_moxel_palette_slot_for_location(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<Option<String>> {
+    parse_moxel_style_ref_slot(text, object_refs).or_else(|| {
+        let (kind, payload) = moxel_style_ref_slot_fields(text)?;
+        (kind == "2" && payload.len() == 1).then_some(None)
+    })
 }
 
 /// The palette-override container is one count-prefixed table of
@@ -10541,6 +10991,14 @@ pub fn parse_moxel_indexed_style_ref_overrides(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Vec<(usize, Option<String>)>> {
+    parse_moxel_indexed_style_ref_overrides_with(text, object_refs, parse_moxel_style_ref_slot)
+}
+
+fn parse_moxel_indexed_style_ref_overrides_with(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    parse_slot: fn(&str, &BTreeMap<String, String>) -> Option<Option<String>>,
+) -> Option<Vec<(usize, Option<String>)>> {
     let fields = split_1c_braced_fields(text, 0)?;
     let count = fields.first()?.trim().parse::<usize>().ok()?;
     if count == 0 || count > MAX_MOXCEL_STYLE_REFS || fields.len() != count * 2 + 1 {
@@ -10549,7 +11007,7 @@ pub fn parse_moxel_indexed_style_ref_overrides(
     let mut overrides = Vec::with_capacity(count);
     for pair in fields.get(1..)?.chunks_exact(2) {
         let slot_index = pair.first()?.trim().parse::<usize>().ok()?;
-        let style_ref = parse_moxel_style_ref_slot(pair.get(1)?, object_refs)?;
+        let style_ref = parse_slot(pair.get(1)?, object_refs)?;
         overrides.push((slot_index, style_ref));
     }
     Some(overrides)
@@ -10610,16 +11068,27 @@ pub fn parse_moxel_empty_header_footer(text: &str) -> bool {
         }) == Some(true)
 }
 
+/// Measured palette-namespace colours retain their revision-four record.
+pub fn moxel_palette_color_record(name: &str) -> Option<&'static str> {
+    (name == "Gray").then_some("{4,4,{15},5}")
+}
+
 pub fn parse_moxel_style_ref_slot(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Option<String>> {
     let fields = split_1c_braced_fields(text, 0)?;
-    if fields.len() != 3 || fields.first()?.trim() != "3" {
-        return None;
+    if fields.len() == 4
+        && fields[0].trim() == "4"
+        && fields[1].trim() == "4"
+        && fields[3].trim() == "5"
+    {
+        let payload = split_1c_braced_fields(fields[2], 0)?;
+        return (payload.len() == 1 && payload[0].trim() == "15")
+            .then(|| Some("pal:Gray".to_string()));
     }
-    let payload = split_1c_braced_fields(fields.get(2)?, 0)?;
-    match fields.get(1)?.trim() {
+    let (kind, payload) = moxel_style_ref_slot_fields(text)?;
+    match kind {
         "0" if payload.len() == 1 => payload
             .first()
             .filter(|value| value.trim().parse::<u32>().is_ok())
@@ -10703,6 +11172,17 @@ pub fn parse_moxel_style_ref_slot(
         }
         _ => None,
     }
+}
+
+fn moxel_style_ref_slot_fields(text: &str) -> Option<(&str, BracedFields<'_>)> {
+    let fields = split_1c_braced_fields(text, 0)?;
+    let [revision, kind, payload] = &*fields else {
+        return None;
+    };
+    if revision.trim() != "3" {
+        return None;
+    }
+    Some((kind.trim(), split_1c_braced_fields(payload, 0)?))
 }
 
 #[doc(hidden)]
@@ -10898,112 +11378,124 @@ fn parse_moxel_windows_color(value: &str) -> Option<String> {
 ///
 /// A code the corpus does not spell stays a typed refusal: an unresolvable
 /// slot makes the whole palette unusable rather than being guessed at.
+const MOXEL_WEB_COLORS: &[(u32, &str)] = &[
+    // `1` is pinned by a palette with one kind-2 slot and one published
+    // web colour: ERP УХ 3.3.3.3 `DataProcessors/
+    // РасшифровкаРассчитанныхЗначений/Templates/МакетРасшифровкиУсловийОплаты`
+    // carries `-1`, `-3`, a configuration style item and `1`, and its
+    // whole published pool holds one `d3p1:AliceBlue` and thirteen
+    // `style:СерыйФонШапкиОтчета`. Leaving it unnamed refused the whole
+    // palette, so that template published none of its colours or borders.
+    (1, "AliceBlue"),
+    (2, "AntiqueWhite"),
+    (5, "Azure"),
+    (6, "Beige"),
+    (8, "Black"),
+    (10, "Blue"),
+    (20, "Cream"),
+    (21, "Crimson"),
+    (23, "DarkBlue"),
+    (26, "DarkGray"),
+    (27, "DarkGreen"),
+    (31, "DarkGreen"),
+    (33, "DarkRed"),
+    (37, "DarkSlateGray"),
+    (42, "DimGray"),
+    (44, "FireBrick"),
+    (45, "FloralWhite"),
+    (46, "ForestGreen"),
+    (48, "Gainsboro"),
+    (49, "GhostWhite"),
+    (52, "Gray"),
+    (53, "Green"),
+    (54, "GreenYellow"),
+    (55, "HoneyDew"),
+    (59, "Ivory"),
+    (61, "Lavender"),
+    (64, "LemonChiffon"),
+    (67, "LightCyan"),
+    (68, "LightGoldenRod"),
+    (69, "LightGoldenRodYellow"),
+    // `70` and `138` are the two codes ERP УХ 3.2.12.6's `DataProcessors/
+    // ДиспетчированиеГрафикаПроизводства/Templates/ДиагностикаГрафика`
+    // and `Reports/ДиагностикаЭтапаПроизводства/Templates/
+    // ДиагностикаЭтапа` leave unnamed, and their two unaccounted
+    // published names -- `LightGreen` and `Tomato` -- are cited once
+    // each, so counting cannot orient them. Position can: the stored
+    // format records `{3008,0,48,6,0,7}` and `{3968,80,6,0,9,12}` are the
+    // only ones whose member set is "backColor = palette slot 7" and
+    // "textColor = slot 9, backColor = slot 12", and the published pool
+    // holds exactly one format carrying nothing but
+    // `backColor d3p1:LightGreen` and exactly one carrying
+    // `textColor d3p1:White` beside `backColor d3p1:Tomato`. Slot 9 is
+    // code `143` (`White`), already known, which pins the second pairing.
+    // (Note that `70` and `71` do not sit in ASCII order here; the
+    // enumeration's own order is not this table's evidence.)
+    (70, "LightGreen"),
+    (71, "LightGray"),
+    (72, "LightPink"),
+    // `73`/`75` are paired by position, not by count: `Reports/
+    // СхемаМаршрутнойКарты/Templates/Макет` cites its palette slots 2..11
+    // in one format record each, in order, and the published `<format>`
+    // pool spells `HoneyDew`, `AntiqueWhite`, `PaleGoldenrod`,
+    // `LightCyan`, `MediumGreen`, `#EBD0EB`, `Gainsboro`, `LightSkyBlue`,
+    // `LightSalmon`, `LightYellow` in the same order -- so the slot
+    // holding code `75` is `LightSkyBlue` and the one holding `73` is
+    // `LightSalmon`.
+    (73, "LightSalmon"),
+    (75, "LightSkyBlue"),
+    // `77` is pinned the same way, by a palette that leaves it alone:
+    // ERP УХ 3.3.3.3
+    // `Catalogs/ШаблоныНазначенийПлатежей/Templates/МакетТегов` carries
+    // the eight slots `-1, -3, -7, -10, 55, 77, -15, -14`, of which `55`
+    // is the already-known `HoneyDew` and `77` the only other kind-2 one,
+    // and the published pool holds exactly two `d3p1:HoneyDew` and one
+    // `d3p1:LightSlateGray`. Leaving it unnamed refused the whole palette
+    // -- a slot this table cannot name makes the candidate span
+    // unparseable -- so that template published none of its eight colours
+    // at all.
+    (77, "LightSlateGray"),
+    (79, "LightYellow"),
+    (84, "Maroon"),
+    (86, "MediumBlue"),
+    (87, "MediumGray"),
+    (88, "MediumGreen"),
+    (93, "MediumSpringGreen"),
+    (97, "MintCream"),
+    (98, "MistyRose"),
+    (108, "PaleGoldenrod"),
+    (119, "Red"),
+    (120, "RosyBrown"),
+    (121, "RoyalBlue"),
+    (122, "SaddleBrown"),
+    (124, "SandyBrown"),
+    (128, "Silver"),
+    (129, "SkyBlue"),
+    (130, "SlateBlue"),
+    // `Reports/ОценкаРискаНалоговойПроверки/Templates/МакетОтчета` carries
+    // `131` as its only kind-2 slot and publishes `SlateGray` five times
+    // as its only web colour.
+    (131, "SlateGray"),
+    (134, "SteelBlue"),
+    // Paired together with `70` -- see the note there.
+    (138, "Tomato"),
+    (140, "Violet"),
+    (141, "VioletRed"),
+    (143, "White"),
+    (144, "WhiteSmoke"),
+    (145, "Yellow"),
+];
+
+/// When a name has two measured ordinals, write the first one (DarkGreen = 27).
+pub fn moxel_web_color_code(name: &str) -> Option<u32> {
+    MOXEL_WEB_COLORS
+        .iter()
+        .find_map(|&(code, color)| (name == color).then_some(code))
+}
+
 pub fn parse_moxel_web_color(value: &str) -> Option<String> {
-    let name = match value.parse::<u32>().ok()? {
-        // `1` is pinned by a palette with one kind-2 slot and one published
-        // web colour: ERP УХ 3.3.3.3 `DataProcessors/
-        // РасшифровкаРассчитанныхЗначений/Templates/МакетРасшифровкиУсловийОплаты`
-        // carries `-1`, `-3`, a configuration style item and `1`, and its
-        // whole published pool holds one `d3p1:AliceBlue` and thirteen
-        // `style:СерыйФонШапкиОтчета`. Leaving it unnamed refused the whole
-        // palette, so that template published none of its colours or borders.
-        1 => "AliceBlue",
-        2 => "AntiqueWhite",
-        5 => "Azure",
-        6 => "Beige",
-        8 => "Black",
-        10 => "Blue",
-        20 => "Cream",
-        21 => "Crimson",
-        23 => "DarkBlue",
-        26 => "DarkGray",
-        27 | 31 => "DarkGreen",
-        33 => "DarkRed",
-        37 => "DarkSlateGray",
-        42 => "DimGray",
-        44 => "FireBrick",
-        45 => "FloralWhite",
-        46 => "ForestGreen",
-        48 => "Gainsboro",
-        49 => "GhostWhite",
-        52 => "Gray",
-        53 => "Green",
-        54 => "GreenYellow",
-        55 => "HoneyDew",
-        59 => "Ivory",
-        61 => "Lavender",
-        64 => "LemonChiffon",
-        67 => "LightCyan",
-        68 => "LightGoldenRod",
-        69 => "LightGoldenRodYellow",
-        // `70` and `138` are the two codes ERP УХ 3.2.12.6's `DataProcessors/
-        // ДиспетчированиеГрафикаПроизводства/Templates/ДиагностикаГрафика`
-        // and `Reports/ДиагностикаЭтапаПроизводства/Templates/
-        // ДиагностикаЭтапа` leave unnamed, and their two unaccounted
-        // published names -- `LightGreen` and `Tomato` -- are cited once
-        // each, so counting cannot orient them. Position can: the stored
-        // format records `{3008,0,48,6,0,7}` and `{3968,80,6,0,9,12}` are the
-        // only ones whose member set is "backColor = palette slot 7" and
-        // "textColor = slot 9, backColor = slot 12", and the published pool
-        // holds exactly one format carrying nothing but
-        // `backColor d3p1:LightGreen` and exactly one carrying
-        // `textColor d3p1:White` beside `backColor d3p1:Tomato`. Slot 9 is
-        // code `143` (`White`), already known, which pins the second pairing.
-        // (Note that `70` and `71` do not sit in ASCII order here; the
-        // enumeration's own order is not this table's evidence.)
-        70 => "LightGreen",
-        71 => "LightGray",
-        72 => "LightPink",
-        // `73`/`75` are paired by position, not by count: `Reports/
-        // СхемаМаршрутнойКарты/Templates/Макет` cites its palette slots 2..11
-        // in one format record each, in order, and the published `<format>`
-        // pool spells `HoneyDew`, `AntiqueWhite`, `PaleGoldenrod`,
-        // `LightCyan`, `MediumGreen`, `#EBD0EB`, `Gainsboro`, `LightSkyBlue`,
-        // `LightSalmon`, `LightYellow` in the same order -- so the slot
-        // holding code `75` is `LightSkyBlue` and the one holding `73` is
-        // `LightSalmon`.
-        73 => "LightSalmon",
-        75 => "LightSkyBlue",
-        // `77` is pinned the same way, by a palette that leaves it alone:
-        // ERP УХ 3.3.3.3
-        // `Catalogs/ШаблоныНазначенийПлатежей/Templates/МакетТегов` carries
-        // the eight slots `-1, -3, -7, -10, 55, 77, -15, -14`, of which `55`
-        // is the already-known `HoneyDew` and `77` the only other kind-2 one,
-        // and the published pool holds exactly two `d3p1:HoneyDew` and one
-        // `d3p1:LightSlateGray`. Leaving it unnamed refused the whole palette
-        // -- a slot this table cannot name makes the candidate span
-        // unparseable -- so that template published none of its eight colours
-        // at all.
-        77 => "LightSlateGray",
-        79 => "LightYellow",
-        84 => "Maroon",
-        86 => "MediumBlue",
-        87 => "MediumGray",
-        88 => "MediumGreen",
-        93 => "MediumSpringGreen",
-        97 => "MintCream",
-        98 => "MistyRose",
-        108 => "PaleGoldenrod",
-        119 => "Red",
-        120 => "RosyBrown",
-        121 => "RoyalBlue",
-        122 => "SaddleBrown",
-        128 => "Silver",
-        130 => "SlateBlue",
-        // `Reports/ОценкаРискаНалоговойПроверки/Templates/МакетОтчета` carries
-        // `131` as its only kind-2 slot and publishes `SlateGray` five times
-        // as its only web colour.
-        131 => "SlateGray",
-        134 => "SteelBlue",
-        // Paired together with `70` -- see the note there.
-        138 => "Tomato",
-        140 => "Violet",
-        141 => "VioletRed",
-        143 => "White",
-        144 => "WhiteSmoke",
-        145 => "Yellow",
-        _ => return None,
-    };
+    let ordinal = value.parse::<u32>().ok()?;
+    let (_, name) = MOXEL_WEB_COLORS.iter().find(|(code, _)| *code == ordinal)?;
     Some(format!("d3p1:{name}"))
 }
 
@@ -11277,6 +11769,7 @@ pub fn parse_moxel_line(text: &str) -> Option<MoxelLine> {
         _ => return None,
     };
     Some(MoxelLine {
+        gap: false,
         style,
         line_type: "v8ui:SpreadsheetDocumentCellLineType",
         width: 1,
@@ -11381,6 +11874,9 @@ pub fn normalize_moxel_merge_order(merges: &mut Vec<MoxelMerge>) {
             .filter(|merge| merge.row >= 0 && merge.column >= 0)
             .cloned(),
     );
+    // Native XML orders finite regions by row and column. The later phases
+    // keep their existing order for unbounded axes.
+    ordered.sort_by_key(|merge| (merge.row, merge.column));
     ordered.extend(
         merges
             .iter()
@@ -11400,6 +11896,17 @@ pub fn normalize_moxel_merge_order(merges: &mut Vec<MoxelMerge>) {
             .cloned(),
     );
     if ordered.len() == merges.len() {
+        // An equal anchor can still name a different extent or column system.
+        let mut seen = BTreeSet::new();
+        ordered.retain(|merge| {
+            seen.insert((
+                merge.row,
+                merge.column,
+                merge.height,
+                merge.width,
+                merge.columns_id.clone(),
+            ))
+        });
         *merges = ordered;
     }
 }
@@ -11542,15 +12049,22 @@ pub fn parse_moxel_bounds_area(bounds: &[&str], name: String) -> Option<MoxelAre
     })
 }
 
-pub fn format_moxel_spreadsheet_xml(spreadsheet: &MoxelSpreadsheet) -> String {
-    // Isolated unchanged renderer for the legacy embedded-form caller. It does
-    // not construct a typed plan and therefore cannot panic on plan admission.
+/// Render a complete document, refusing unmeasured cell values even when the
+/// caller constructed the spreadsheet without decoder admission.
+pub fn format_moxel_spreadsheet_xml(
+    spreadsheet: &MoxelSpreadsheet,
+) -> Result<String, MxlDiagnostic> {
+    // Public callers may construct a spreadsheet without decoder admission.
+    for row in &spreadsheet.rows {
+        validate_moxel_row_values(row)?;
+    }
     let output_format_indices = moxel_output_format_indices(spreadsheet);
     let output_format_index_map = moxel_output_format_index_map(&output_format_indices);
     render_moxel_spreadsheet_xml(
         spreadsheet,
         &output_format_indices,
         &output_format_index_map,
+        MoxelChartSeriesAutomaticName::Stored,
     )
 }
 
@@ -11608,16 +12122,18 @@ fn moxel_font_projection(
 fn format_moxel_spreadsheet_xml_with_plan(
     spreadsheet: &MoxelSpreadsheet,
     plan: &MxlSpreadsheetWritePlan,
+    policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
     // Palette slots and source-slot maps are retained for diagnostics and later
     // writer migration.  This renderer only receives their already-resolved
     // output projection and does not inspect raw MOXCEL values.
     let _ = (&plan.palette, &plan.format_map);
-    Ok(render_moxel_spreadsheet_xml(
+    render_moxel_spreadsheet_xml(
         spreadsheet,
         &plan.output_format_indices,
         &plan.output_format_index_map,
-    ))
+        policy,
+    )
 }
 
 /// The four packed drawing-border flags, in publication order. Their weights
@@ -11662,7 +12178,11 @@ fn render_moxel_spreadsheet_xml(
     spreadsheet: &MoxelSpreadsheet,
     output_format_indices: &[usize],
     output_format_index_map: &BTreeMap<usize, usize>,
-) -> String {
+    policy: MoxelChartSeriesAutomaticName,
+) -> Result<String, MxlDiagnostic> {
+    for row in &spreadsheet.rows {
+        validate_moxel_row_values(row)?;
+    }
     let emit_first_row_format_index =
         moxel_column_format_slots(&spreadsheet.column_sets, spreadsheet.column_count) == 0;
     let font_projection = moxel_font_projection(spreadsheet, output_format_indices);
@@ -11743,10 +12263,10 @@ fn render_moxel_spreadsheet_xml(
             row,
             output_format_index_map,
             emit_first_row_format_index,
-        );
+        )?;
     }
     for drawing in &spreadsheet.drawings {
-        push_moxel_drawing_xml(&mut xml, drawing, output_format_index_map);
+        push_moxel_drawing_xml_with_policy(&mut xml, drawing, output_format_index_map, policy);
     }
     if let Some(slots) = &spreadsheet.header_footer_slots {
         // A zero reference publishes `<f>0</f>` as stored. A non-zero one names
@@ -11921,7 +12441,7 @@ fn render_moxel_spreadsheet_xml(
     }
     for (role, (tag, _)) in MOXEL_GROUP_HEADER_COLOR_ROLES.iter().enumerate() {
         if let Some(color) = &spreadsheet.group_header_colors[role] {
-            _ = write!(xml, "\t<{tag}>{}</{tag}>\r\n", XmlText(color));
+            push_moxel_group_header_color_xml(&mut xml, tag, color);
         }
     }
     for line in &spreadsheet.lines {
@@ -11953,7 +12473,29 @@ fn render_moxel_spreadsheet_xml(
         push_moxel_picture_xml(&mut xml, picture);
     }
     xml.push_str("</document>");
-    xml
+    Ok(xml)
+}
+
+/// Emits a group/header color with its native document-local namespace.
+///
+/// The decoded palette uses `d3p1:` for web colors and `windows:` for Windows
+/// colors; both become locally bound `d2p1` QNames here. Style references and
+/// RGB literals keep their existing spelling and escaping. Format-level
+/// colors are serialized separately with their native `d3p1` binding.
+fn push_moxel_group_header_color_xml(xml: &mut String, tag: &str, color: &str) {
+    let qualified = color
+        .strip_prefix("d3p1:")
+        .map(|name| ("web", name))
+        .or_else(|| color.strip_prefix("windows:").map(|name| ("windows", name)));
+    if let Some((namespace, name)) = qualified {
+        _ = write!(
+            xml,
+            "\t<{tag} xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui/colors/{namespace}\">d2p1:{}</{tag}>\r\n",
+            XmlText(name)
+        );
+    } else {
+        _ = write!(xml, "\t<{tag}>{}</{tag}>\r\n", XmlText(color));
+    }
 }
 
 pub fn moxel_output_format_count(spreadsheet: &MoxelSpreadsheet) -> usize {
@@ -13211,6 +13753,7 @@ pub fn push_moxel_print_settings_xml(xml: &mut String, settings: &MoxelPrintSett
     push_moxel_format_bool(xml, "blackAndWhite", settings.black_and_white);
     push_moxel_format_text(xml, "printerName", settings.printer_name.as_deref());
     push_moxel_format_usize(xml, "paper", settings.paper);
+    push_moxel_format_text(xml, "pageSize", settings.page_size.as_deref());
     push_moxel_format_usize(xml, "paperSource", settings.paper_source);
     push_moxel_format_text(xml, "pageWidth", settings.page_width.as_deref());
     push_moxel_format_text(xml, "pageHeight", settings.page_height.as_deref());
@@ -13241,6 +13784,7 @@ impl MoxelPrintSettings {
             && self.black_and_white.is_none()
             && self.printer_name.is_none()
             && self.paper.is_none()
+            && self.page_size.is_none()
             && self.paper_source.is_none()
             && self.page_width.is_none()
             && self.page_height.is_none()
@@ -13726,6 +14270,20 @@ pub fn push_moxel_drawing_xml(
     drawing: &MoxelDrawing,
     output_format_index_map: &BTreeMap<usize, usize>,
 ) {
+    push_moxel_drawing_xml_with_policy(
+        xml,
+        drawing,
+        output_format_index_map,
+        MoxelChartSeriesAutomaticName::Stored,
+    );
+}
+
+fn push_moxel_drawing_xml_with_policy(
+    xml: &mut String,
+    drawing: &MoxelDrawing,
+    output_format_index_map: &BTreeMap<usize, usize>,
+    policy: MoxelChartSeriesAutomaticName,
+) {
     xml.push_str("\t<drawing>\r\n");
     let drawing_type = match drawing.kind {
         MoxelDrawingKind::Shape(shape) => shape,
@@ -13845,32 +14403,51 @@ pub fn push_moxel_drawing_xml(
         MoxelDrawingKind::Picture { picture_index, .. } => {
             _ = write!(xml, "\t\t<pictureIndex>{picture_index}</pictureIndex>\r\n");
         }
-        MoxelDrawingKind::Chart(chart) => push_moxel_chart_xml(xml, chart),
-        MoxelDrawingKind::GanttChart(gantt) => push_moxel_gantt_chart_xml(xml, gantt),
+        MoxelDrawingKind::Chart(chart) => {
+            push_moxel_chart_xml_with_automatic_name(xml, chart, policy)
+        }
+        MoxelDrawingKind::GanttChart(gantt) => {
+            push_moxel_gantt_chart_xml_with_policy(xml, gantt, policy)
+        }
     }
     xml.push_str("\t</drawing>\r\n");
 }
 
 fn push_moxel_chart_xml(xml: &mut String, chart: &MoxelChart) {
+    push_moxel_chart_xml_with_automatic_name(xml, chart, MoxelChartSeriesAutomaticName::host());
+}
+
+fn push_moxel_chart_xml_with_automatic_name(
+    xml: &mut String,
+    chart: &MoxelChart,
+    automatic_name: MoxelChartSeriesAutomaticName,
+) {
     xml.push_str(
         "\t\t<object xmlns:d3p1=\"http://v8.1c.ru/8.2/data/chart\" xsi:type=\"d3p1:Chart\">\r\n",
     );
     push_moxel_chart_text(xml, "seriesCurId", chart.series_cur_id);
     push_moxel_chart_text(xml, "pointsCurId", chart.points_cur_id);
     push_moxel_chart_bool(xml, "isSeriesDesign", chart.is_series_design);
-    // Gated on both `has_extended_scales` being clear AND at least one real
-    // series existing -- see `push_moxel_chart_series_text_xml`'s doc
-    // comment.
+    // Preserve the real-series eligibility contract. The mandatory extra
+    // series has its own generated name even with zero real series or Palette8;
+    // explicit publication selects its representation independently of these.
     let automatic_names_apply = !chart.has_extended_scales && !chart.real_series.is_empty();
     push_moxel_chart_text(xml, "realSeriesCount", chart.real_series.len());
     for series in &chart.real_series {
-        push_moxel_chart_series_xml(xml, "realSeriesData", series, automatic_names_apply);
+        push_moxel_chart_series_xml(
+            xml,
+            "realSeriesData",
+            series,
+            automatic_names_apply,
+            automatic_name,
+        );
     }
     push_moxel_chart_series_xml(
         xml,
         "realExSeriesData",
         &chart.real_extra_series,
-        automatic_names_apply,
+        automatic_names_apply || automatic_name != MoxelChartSeriesAutomaticName::Stored,
+        automatic_name,
     );
     push_moxel_chart_bool(xml, "isPointsDesign", chart.is_points_design);
     push_moxel_chart_text(xml, "realPointCount", chart.real_points.len());
@@ -13902,26 +14479,26 @@ fn push_moxel_chart_xml(xml: &mut String, chart: &MoxelChart) {
         chart.ttl_border.width,
         chart.ttl_border.style,
     );
-    push_moxel_chart_literal(xml, "ttlBorderColor", "style:BorderColor");
+    push_moxel_chart_literal(xml, "ttlBorderColor", &chart.ttl_border_color);
     push_moxel_chart_border_xml(
         xml,
         "lgBorder",
         chart.lg_border.width,
         chart.lg_border.style,
     );
-    push_moxel_chart_literal(xml, "lgBorderColor", "style:BorderColor");
+    push_moxel_chart_literal(xml, "lgBorderColor", &chart.lg_border_color);
     push_moxel_chart_border_xml(
         xml,
         "chBorder",
         chart.ch_border.width,
         chart.ch_border.style,
     );
-    push_moxel_chart_literal(xml, "chBorderColor", "style:BorderColor");
+    push_moxel_chart_literal(xml, "chBorderColor", &chart.ch_border_color);
     push_moxel_chart_bool(xml, "transparent", chart.transparent);
     push_moxel_chart_literal(xml, "bkgColor", &chart.front_colors[1]);
-    push_moxel_chart_bool(xml, "isTrnspTtl", true);
+    push_moxel_chart_bool(xml, "isTrnspTtl", chart.transparent_title);
     push_moxel_chart_literal(xml, "ttlColor", &chart.front_colors[2]);
-    push_moxel_chart_bool(xml, "isTrnspLeg", true);
+    push_moxel_chart_bool(xml, "isTrnspLeg", chart.transparent_legend);
     push_moxel_chart_literal(xml, "legColor", &chart.front_colors[3]);
     push_moxel_chart_bool(xml, "isTrnspCh", false);
     push_moxel_chart_literal(xml, "chColor", &chart.front_colors[4]);
@@ -13994,7 +14571,7 @@ fn push_moxel_chart_xml(xml: &mut String, chart: &MoxelChart) {
     push_moxel_chart_literal(
         xml,
         "animation",
-        if chart.areas_are_placed {
+        if chart.animation_auto {
             "Auto"
         } else {
             "DontUse"
@@ -14032,8 +14609,8 @@ fn push_moxel_chart_xml(xml: &mut String, chart: &MoxelChart) {
     push_moxel_chart_rectangle_xml(xml, "elementsChart", &chart.elements_chart);
     push_moxel_chart_rectangle_xml(xml, "elementsLegend", &chart.elements_legend);
     push_moxel_chart_rectangle_xml(xml, "elementsTitle", &chart.elements_title);
-    push_moxel_chart_literal(xml, "borderColor", "style:BorderColor");
-    push_moxel_chart_border_xml(xml, "border", 0, "WithoutBorder");
+    push_moxel_chart_literal(xml, "borderColor", &chart.border_color);
+    push_moxel_chart_border_xml(xml, "border", chart.border.width, chart.border.style);
     push_moxel_chart_empty(xml, "dataSourceDescription");
     push_moxel_chart_bool(xml, "isDataSourceMode", false);
     push_moxel_chart_bool(xml, "isRandomizedNewValues", chart.is_randomized_new_values);
@@ -14070,40 +14647,14 @@ fn push_moxel_chart_xml(xml: &mut String, chart: &MoxelChart) {
     // tracked one of those members; it could not spell
     // `МакетФакторныйАнализВодопад`'s grid line or label font at all.
     push_moxel_chart_scale_xml(xml, "valuesScale", &chart.values_scale);
-    // `legendPlacement`/`titleAreaPlacement` are gated on `areas_are_placed`
-    // (`post[20]`), not written unconditionally: the five
-    // `ДлительностьОтложенногоОбновления/ДиаграммаГанта` copies publish
-    // neither and every other chart record of the stand publishes both --
-    // `plotAreaPlacement` between them is unaffected either way. Their own
-    // content is tied to `isShowLegend`/`isShowTitle` respectively, with no
-    // exception over the 53 records that publish them.
-    //
-    // `elementsIsInit` used to be this gate, on the same five records; it is
-    // not, because `ДиагностикаОтчетности_Подсказки` publishes
-    // `elementsIsInit false` and both placements. See `areas_are_placed` in
-    // `parse_moxel_chart` for what the corpus does and does not separate.
-    if chart.areas_are_placed {
-        push_moxel_chart_literal(
-            xml,
-            "legendPlacement",
-            if chart.is_show_legend {
-                "UseCoordinates"
-            } else {
-                "None"
-            },
-        );
-    }
-    push_moxel_chart_literal(xml, "plotAreaPlacement", "UseCoordinates");
-    if chart.areas_are_placed {
-        push_moxel_chart_literal(
-            xml,
-            "titleAreaPlacement",
-            if chart.is_show_title {
-                "UseCoordinates"
-            } else {
-                "None"
-            },
-        );
+    for (tag, placement) in [
+        ("legendPlacement", chart.legend_placement),
+        ("plotAreaPlacement", chart.plot_placement),
+        ("titleAreaPlacement", chart.title_placement),
+    ] {
+        if let Some(value) = placement {
+            push_moxel_chart_literal(xml, tag, value);
+        }
     }
     push_moxel_chart_palette_xml(xml, "colorPaletteDescription", &chart.color_palette);
     push_moxel_chart_palette_xml(
@@ -14146,9 +14697,13 @@ pub fn render_moxel_chart_object_xml(
 /// `push_moxel_chart_xml` because the two are otherwise byte-for-byte
 /// identical: native UT 11.5.27.75's two `GanttChart` templates' own
 /// `<d3p1:chart>` blocks decode through the exact same `parse_moxel_chart`.
-fn push_moxel_gantt_embedded_chart_xml(xml: &mut String, chart: &MoxelChart) {
+fn push_moxel_gantt_embedded_chart_xml(
+    xml: &mut String,
+    chart: &MoxelChart,
+    policy: MoxelChartSeriesAutomaticName,
+) {
     let mut inner = String::new();
-    push_moxel_chart_xml(&mut inner, chart);
+    push_moxel_chart_xml_with_automatic_name(&mut inner, chart, policy);
     let mut lines: Vec<&str> = inner.split("\r\n").collect();
     if lines.last() == Some(&"") {
         lines.pop();
@@ -14173,10 +14728,18 @@ fn push_moxel_gantt_embedded_chart_xml(xml: &mut String, chart: &MoxelChart) {
 /// which are literals no observation (either of the corpus's two records)
 /// varies.
 fn push_moxel_gantt_chart_xml(xml: &mut String, gantt: &MoxelGanttChart) {
+    push_moxel_gantt_chart_xml_with_policy(xml, gantt, MoxelChartSeriesAutomaticName::Stored);
+}
+
+fn push_moxel_gantt_chart_xml_with_policy(
+    xml: &mut String,
+    gantt: &MoxelGanttChart,
+    policy: MoxelChartSeriesAutomaticName,
+) {
     xml.push_str(
         "\t\t<object xmlns:d3p1=\"http://v8.1c.ru/8.2/data/chart\" xsi:type=\"d3p1:GanttChart\">\r\n",
     );
-    push_moxel_gantt_embedded_chart_xml(xml, &gantt.chart);
+    push_moxel_gantt_embedded_chart_xml(xml, &gantt.chart, policy);
 
     xml.push_str("\t\t\t<d3p1:points>\r\n");
     push_moxel_chart_bool_indented(xml, "testMode", false, 4);
@@ -14297,105 +14860,44 @@ fn push_moxel_gantt_chart_xml(xml: &mut String, gantt: &MoxelGanttChart) {
     xml.push_str("\t\t</object>\r\n");
 }
 
-/// The name the platform writes for a series whose own name the user never
-/// changed.
+/// Public English automatic-name representation over an unchanged cached name.
+/// The localized item's language is retained; only its content is republished.
 ///
-/// A series record stores its name beside a `strIsChanged` flag, and the
-/// stored name is a cache of the automatic one until that flag is set.
-/// Where the flag is clear the platform publishes the automatic name only
-/// when **both** `has_extended_scales`
-/// (`pointsScale`/`valuesScale`/`colorPaletteDescription` etc., see
-/// `parse_moxel_chart`) is clear **and** the chart has at least one real
-/// series; the corpus spells the automatic name `Pivot` in every one of the
-/// 14 series blocks that meet both conditions -
-/// `ПроверкаКонтрагента/ФинансовыйАнализ` (6),
-/// `ДосьеКонтрагента/ФинансовыйАнализ` (6),
-/// `АнализЖурналаРегистрации/ПродолжительностьРаботыРегламентныхЗаданий` and
-/// `ДлительностьОтложенногоОбновления/ДиаграммаГанта` - while all 14 store
-/// `Сводная`. Derived from the first document and confirmed on the other
-/// three, which the derivation never saw. The item's own language is the
-/// stored one; only the content is the platform's.
-///
-/// Both conditions are independently necessary, proven by three seeds built
-/// from native UT 11.5.27.75's
-/// `Reports/СравнительныйАнализПоказателейРаботыМенеджеров/Templates/СравнительныйАнализМенеджеров`
-/// (`has_extended_scales == true`, `realSeriesCount == 0`, publishes the
-/// stored `Сводная`): adding one real series (`realSeriesCount == 1`,
-/// `has_extended_scales` still `true`) still publishes `Сводная` -- ruling
-/// out "no real series to pivot against" as sufficient on its own; clearing
-/// `has_extended_scales` back to the corpus's shape while keeping
-/// `realSeriesCount == 0` *also* still publishes `Сводная` -- ruling out
-/// `has_extended_scales` alone too. All three round-trip through the
-/// platform byte for byte.
-///
-/// No series in the corpus carries the flag set, so that branch is left
-/// publishing the stored name - what this writer already did - rather than
-/// being given a rule nothing evidences.
-///
-/// **The republication itself is host-dependent, and the derivation above was
-/// made against a Windows capture.** The stored name is the automatic name,
-/// cached in the configuration's own language, for exactly as long as
-/// `strIsChanged` stays clear; Windows re-derives it in English and publishes
-/// `Pivot` over the cache, macOS publishes the cache. See
-/// `MoxelChartSeriesAutomaticName`.
+/// Native captures publish both this name and the stored cache. The public
+/// source-owned CF in `ut-chart-policy/explicit-english-zero-series` was loaded
+/// and exported by 8.3.27.2342 with `Pivot` at zero real series, disproving the
+/// earlier universal positive-count claim. That name observation does not prove
+/// a host, build, source-language or global target selector, nor full parity.
 const MOXEL_CHART_AUTOMATIC_SERIES_NAME: &str = "Pivot";
 
-/// Whether this host's platform republishes a chart series' automatic name
-/// over the cache the document stores.
-///
-/// The two conditions documented on `MOXEL_CHART_AUTOMATIC_SERIES_NAME` decide
-/// whether the *document* is in the republishing case at all; this decides
-/// what the platform then writes, and it depends on the host exactly as
-/// `<Shortcut>`'s modifier spelling does (see
-/// `docs/evidence/shortcut-host-spelling-20260825.md`).
-///
-/// Every reference tree on the stand is a macOS capture, and not one of them
-/// contains `Pivot` anywhere -- uh, ut, БСП демо, БСП базовая, WMS,
-/// MDM_Management and Web_Service alike -- while 28 of their `Template.xml`
-/// publish the stored `Сводная`. Neither does any native evidence fixture in
-/// this repository: every seed round-tripped through the platform here
-/// published the cache.
-///
-/// The decisive pair is УТ 11.5.27.75's
-/// `DataProcessors/ПроверкаКонтрагента/Templates/ФинансовыйАнализ` and
-/// `Reports/ДосьеКонтрагента/Templates/ФинансовыйАнализ`. Both *are* in the
-/// republishing case -- `has_extended_scales` clear, real series present --
-/// and the macOS capture publishes `Сводная` for both, where the Windows
-/// round-2 capture the rule was derived from published `Pivot`.
-///
-/// That case is the one the three `moxel-chart-series-count-zero` seeds never
-/// reached: they hold `has_extended_scales` set, or clear it while leaving
-/// `realSeriesCount` at 0, so all three sit outside the republishing case and
-/// could only ever show the cache. They remain valid for what they do prove --
-/// that each condition is necessary -- and are untouched by this.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+/// An explicitly selected output representation, never an OS/build detector.
+/// Stored remains the compatibility default and compiler source-roundtrip
+/// representation. User-changed names and real-series eligibility are preserved.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum MoxelChartSeriesAutomaticName {
-    /// Windows: the automatic name is re-derived in English and published
-    /// over the cache.
+    /// Explicit English republication over an eligible unchanged name cache.
     RepublishedInEnglish,
-    /// macOS: the cached name the document stores is published unchanged.
+    /// Explicit Russian republication; item language identifiers are preserved.
+    Russian,
+    /// Preserve the document's localized name cache.
+    #[default]
     Stored,
 }
 
 impl MoxelChartSeriesAutomaticName {
-    /// What `ibcmd` itself publishes on the host this export is running on.
+    /// Compatibility default when no explicit projection was selected.
     ///
-    /// The cache, everywhere. The operating system is not the discriminator it
-    /// was taken for: on 20.09.2026 the native `ibcmd` of 8.3.27.2214 exported
-    /// ERP УХ 3.3.3.3 **on Windows** and published `Сводная` on all 36 series
-    /// of the 16 files that carry one, `Pivot` on none -- including the two
-    /// `ФинансовыйАнализ` templates the earlier Windows round-2 capture of УТ
-    /// 11.5.27.75 published `Pivot` for, and 5 of which this export was
-    /// therefore republishing against the very tree it is measured on.
+    /// A retained Windows 8.3.27.2214 capture published the stored cache on
+    /// 36 series in 16 files, whereas earlier Windows captures published
+    /// `Pivot`. The public source-owned 8.3.27.2342 Windows baseline also
+    /// publishes `Pivot`, including an unchanged extra series at zero real
+    /// series. Operating system alone therefore cannot select a projection.
+    /// These observations do not isolate build, source script language,
+    /// opaque language flags or load origin as the causal discriminator.
     ///
-    /// Whatever separates those two Windows captures -- the platform's
-    /// interface language is the likeliest candidate, since `Pivot` is the
-    /// English derivation of the same automatic name -- is not something this
-    /// export can observe, so it publishes what every capture on the stand
-    /// publishes and what the one reproducible capture on this host publishes.
-    /// [`Self::RepublishedInEnglish`] stays expressible, and
-    /// `push_moxel_chart_series_text_xml_with_host` still takes the choice, so
-    /// the alternative behaviour remains available and tested.
+    /// Keep this default and compiler source validation Stored. The explicit
+    /// English representation is available independently; selecting it for
+    /// an export remains a separate, unresolved target-context decision.
     pub const fn host() -> Self {
         Self::Stored
     }
@@ -14405,13 +14907,9 @@ fn push_moxel_chart_series_text_xml(
     xml: &mut String,
     series: &MoxelChartSeries,
     automatic_names_apply: bool,
+    automatic_name: MoxelChartSeriesAutomaticName,
 ) {
-    push_moxel_chart_series_text_xml_with_host(
-        xml,
-        series,
-        automatic_names_apply,
-        MoxelChartSeriesAutomaticName::host(),
-    );
+    push_moxel_chart_series_text_xml_with_host(xml, series, automatic_names_apply, automatic_name);
 }
 
 fn push_moxel_chart_series_text_xml_with_host(
@@ -14432,7 +14930,16 @@ fn push_moxel_chart_series_text_xml_with_host(
         .iter()
         .map(|value| MoxelLocalizedValue {
             lang: value.lang.clone(),
-            content: MOXEL_CHART_AUTOMATIC_SERIES_NAME.to_string(),
+            content: match automatic_name {
+                MoxelChartSeriesAutomaticName::Russian => "Сводная",
+                MoxelChartSeriesAutomaticName::RepublishedInEnglish => {
+                    MOXEL_CHART_AUTOMATIC_SERIES_NAME
+                }
+                MoxelChartSeriesAutomaticName::Stored => {
+                    unreachable!("stored names returned above")
+                }
+            }
+            .to_string(),
         })
         .collect::<Vec<_>>();
     push_moxel_chart_localized_xml(xml, "text", &automatic, 4);
@@ -14443,13 +14950,14 @@ fn push_moxel_chart_series_xml(
     tag: &str,
     series: &MoxelChartSeries,
     automatic_names_apply: bool,
+    automatic_name: MoxelChartSeriesAutomaticName,
 ) {
     _ = write!(xml, "\t\t\t<d3p1:{tag}>\r\n");
     push_moxel_chart_text_indented(xml, "id", series.id, 4);
     push_moxel_chart_literal_indented(xml, "color", &series.color, 4);
     push_moxel_chart_line_xml(xml, "line", &series.line, 4, "Solid");
     push_moxel_chart_literal_indented(xml, "marker", series.marker, 4);
-    push_moxel_chart_series_text_xml(xml, series, automatic_names_apply);
+    push_moxel_chart_series_text_xml(xml, series, automatic_names_apply, automatic_name);
     push_moxel_chart_bool_indented(xml, "strIsChanged", series.str_is_changed, 4);
     push_moxel_chart_bool_indented(xml, "isExpand", series.is_expand, 4);
     push_moxel_chart_bool_indented(xml, "isIndicator", series.is_indicator, 4);
@@ -14516,6 +15024,9 @@ fn push_moxel_chart_font_xml_indented(
 ) {
     _ = write!(xml, "{}<d3p1:{tag}", "\t".repeat(indent));
     if let Some(ref_name) = &font.ref_name {
+        if ref_name.starts_with("sys:") {
+            xml.push_str(" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\"");
+        }
         _ = write!(xml, " ref=\"{}\"", XmlText(ref_name));
     }
     if let Some(face_name) = &font.face_name {
@@ -14907,7 +15418,15 @@ pub fn push_moxel_merge_body_xml(xml: &mut String, merge: &MoxelMerge) {
 }
 
 pub fn push_moxel_line_xml(xml: &mut String, line: &MoxelLine) {
-    _ = write!(xml, "\t<line width=\"{}\" gap=\"false\">\r\n", line.width);
+    if line == &MoxelLine::UNSTYLED {
+        xml.push_str("\t<line width=\"0\" gap=\"false\"/>\r\n");
+        return;
+    }
+    _ = write!(
+        xml,
+        "\t<line width=\"{}\" gap=\"{}\">\r\n",
+        line.width, line.gap
+    );
     _ = write!(
         xml,
         "\t\t<v8ui:style xsi:type=\"{}\">{}</v8ui:style>\r\n",
@@ -15006,12 +15525,33 @@ pub fn push_moxel_document_area_xml(xml: &mut String, tag: &str, area: &MoxelAre
     _ = write!(xml, "\t</{tag}>\r\n");
 }
 
+fn unmeasured_value_list_writer_error() -> MxlDiagnostic {
+    MxlDiagnostic::writer(
+        "mxl.writer.value-list-profile",
+        "an unmeasured ValueList profile cannot be published",
+    )
+}
+
+fn validate_moxel_row_values(row: &MoxelRow) -> Result<(), MxlDiagnostic> {
+    if row.cells.iter().any(|cell| {
+        cell.value
+            .iter()
+            .chain(&cell.detail_value)
+            .any(MoxelCellValue::has_unmeasured_value_list)
+    }) {
+        return Err(unmeasured_value_list_writer_error());
+    }
+    Ok(())
+}
+
+/// Append a complete row, or leave `xml` unchanged on an unmeasured value.
 pub fn push_moxel_row_xml(
     xml: &mut String,
     row: &MoxelRow,
     output_format_index_map: &BTreeMap<usize, usize>,
     emit_first_format_index: bool,
-) {
+) -> Result<(), MxlDiagnostic> {
+    validate_moxel_row_values(row)?;
     // Every element below is appended piece by piece: a template of ERP УХ
     // publishes hundreds of thousands of cells, and formatting each element
     // through `write!` cost more than the rest of the writer together.
@@ -15054,7 +15594,7 @@ pub fn push_moxel_row_xml(
     if row.cells.is_empty() {
         xml.push_str("\t\t\t<empty>true</empty>\r\n");
         xml.push_str("\t\t</row>\r\n\t</rowsItem>\r\n");
-        return;
+        return Ok(());
     }
     let mut expected_column = 0usize;
     for cell in &row.cells {
@@ -15144,7 +15684,7 @@ pub fn push_moxel_row_xml(
         if let Some(value) = &cell.value
             && !value_is_reference
         {
-            push_moxel_cell_value_xml(xml, "v", value);
+            push_moxel_cell_value_xml(xml, "v", value)?;
         }
         if let Some(detail_parameter) = &cell.detail_parameter {
             push_xml_text_element(xml, "\t\t\t\t\t", "detailParameter", detail_parameter);
@@ -15152,10 +15692,10 @@ pub fn push_moxel_row_xml(
         if let Some(value) = &cell.value
             && value_is_reference
         {
-            push_moxel_cell_value_xml(xml, "v", value);
+            push_moxel_cell_value_xml(xml, "v", value)?;
         }
         if let Some(detail_value) = &cell.detail_value {
-            push_moxel_cell_value_xml(xml, "d", detail_value);
+            push_moxel_cell_value_xml(xml, "d", detail_value)?;
         }
         if let Some(picture_parameter) = &cell.picture_parameter {
             push_xml_text_element(xml, "\t\t\t\t\t", "pictureParameter", picture_parameter);
@@ -15171,6 +15711,7 @@ pub fn push_moxel_row_xml(
         expected_column = cell.column_index + 1;
     }
     xml.push_str("\t\t</row>\r\n\t</rowsItem>\r\n");
+    Ok(())
 }
 
 /// Publishes one typed cell member.
@@ -15178,8 +15719,12 @@ pub fn push_moxel_row_xml(
 /// A stored reference always publishes as `<r>`, whichever member carries it;
 /// every other spelling keeps the member's own element name and carries the
 /// XSD type the platform writes for it.
-fn push_moxel_cell_value_xml(xml: &mut String, element: &str, value: &MoxelCellValue) {
-    push_moxel_typed_value_xml(xml, element, value, 5);
+fn push_moxel_cell_value_xml(
+    xml: &mut String,
+    element: &str,
+    value: &MoxelCellValue,
+) -> Result<(), MxlDiagnostic> {
+    push_moxel_typed_value_xml(xml, element, value, 5)
 }
 
 /// The shared typed-value writer `push_moxel_cell_value_xml` calls at its
@@ -15194,7 +15739,10 @@ fn push_moxel_typed_value_xml(
     element: &str,
     value: &MoxelCellValue,
     depth: usize,
-) {
+) -> Result<(), MxlDiagnostic> {
+    if value.has_unmeasured_value_list() {
+        return Err(unmeasured_value_list_writer_error());
+    }
     let indent = "\t".repeat(depth);
     match value {
         MoxelCellValue::Nil => {
@@ -15247,7 +15795,7 @@ fn push_moxel_typed_value_xml(
                     "{property_indent}<v8:Property name=\"{}\">\r\n",
                     XmlText(key)
                 );
-                push_moxel_typed_value_xml(xml, "v8:Value", property_value, depth + 2);
+                push_moxel_typed_value_xml(xml, "v8:Value", property_value, depth + 2)?;
                 _ = write!(xml, "{property_indent}</v8:Property>\r\n");
             }
             _ = write!(xml, "{indent}</{element}>\r\n");
@@ -15255,11 +15803,24 @@ fn push_moxel_typed_value_xml(
         MoxelCellValue::Array(values) => {
             _ = write!(xml, "{indent}<{element} xsi:type=\"v8:Array\">\r\n");
             for value in values {
-                push_moxel_typed_value_xml(xml, "v8:Value", value, depth + 1);
+                push_moxel_typed_value_xml(xml, "v8:Value", value, depth + 1)?;
             }
             _ = write!(xml, "{indent}</{element}>\r\n");
         }
+        MoxelCellValue::EmptyValueList => {
+            let kind = ibcmd_schema::spreadsheet_value_list::XML_TYPE;
+            _ = write!(xml, "{indent}<{element} xsi:type=\"{kind}\">\r\n");
+            _ = write!(
+                xml,
+                "{indent}\t<v8:valueType/>\r\n{indent}\t<v8:lastId xsi:type=\"xs:decimal\">0</v8:lastId>\r\n"
+            );
+            _ = write!(xml, "{indent}</{element}>\r\n");
+        }
+        MoxelCellValue::UnmeasuredValueList => {
+            return Err(unmeasured_value_list_writer_error());
+        }
     }
+    Ok(())
 }
 
 /// Publishes an embedded control blob verbatim.
@@ -15351,6 +15912,49 @@ fn push_moxel_note_xml(
 mod moxel_exact_parity_tests {
     use super::*;
 
+    #[test]
+    fn legacy_absolute_font_uses_the_native_scale_without_a_scale_slot() {
+        let raw = r#"{6,0,0,83,0,0,0,700,0,0,0,204,0,0,0,34,"Arial",1}"#;
+        let refs = BTreeMap::new();
+        let font = parse_moxel_font(raw, &refs).unwrap();
+        assert_eq!(font.face_name.as_deref(), Some("Arial"));
+        assert_eq!(font.height.as_deref(), Some("8.3"));
+        assert_eq!(font.bold, Some(true));
+        assert_eq!(font.scale, Some(100));
+        assert!(parse_moxel_font(&raw.replace(",1}", ",1,100}"), &refs).is_none());
+    }
+
+    #[test]
+    fn group_and_header_colors_bind_the_native_document_namespace() {
+        for (tag, _) in MOXEL_GROUP_HEADER_COLOR_ROLES {
+            for (color, attributes, text) in [
+                (
+                    "d3p1:White",
+                    " xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui/colors/web\"",
+                    "d2p1:White",
+                ),
+                (
+                    "windows:ButtonShadow",
+                    " xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui/colors/windows\"",
+                    "d2p1:ButtonShadow",
+                ),
+                ("style:FieldBackColor", "", "style:FieldBackColor"),
+                ("#12AB34", "", "#12AB34"),
+                ("style:A&<\"", "", "style:A&amp;&lt;&quot;"),
+            ] {
+                let mut xml = String::new();
+                push_moxel_group_header_color_xml(&mut xml, tag, color);
+                assert_eq!(xml, format!("\t<{tag}{attributes}>{text}</{tag}>\r\n"));
+            }
+        }
+        let mut format = String::new();
+        push_moxel_format_color(&mut format, "backColor", Some("d3p1:White"));
+        assert_eq!(
+            format,
+            "\t\t<backColor xmlns:d3p1=\"http://v8.1c.ru/8.1/data/ui/colors/web\">d3p1:White</backColor>\r\n"
+        );
+    }
+
     /// The built-in type table these tests decode with. None of their bodies
     /// carries a value-type `Pattern`, so the table is never asked.
     fn no_builtin_types(_type_id: &str) -> Option<&'static str> {
@@ -15380,6 +15984,11 @@ mod moxel_exact_parity_tests {
         )
         .unwrap()
     }
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/ut-chart-policy/explicit-english-zero-series/typed_projection_tests.rs"
+    ));
 
     #[test]
     fn the_automatic_series_name_is_republished_only_where_the_host_does_it() {
@@ -15437,7 +16046,7 @@ mod moxel_exact_parity_tests {
 
     #[test]
     fn member_forty_publishes_the_automatic_width_flag() {
-        let xml = format_moxel_spreadsheet_xml(&reconciliation_report_headers());
+        let xml = format_moxel_spreadsheet_xml(&reconciliation_report_headers()).unwrap();
 
         assert_eq!(
             xml.matches("<autoWidthCalculation>true</autoWidthCalculation>")
@@ -15593,6 +16202,7 @@ mod moxel_exact_parity_tests {
         assert!(spreadsheet.template_mode);
         assert!(
             format_moxel_spreadsheet_xml(&spreadsheet)
+                .unwrap()
                 .contains("<templateMode>true</templateMode>")
         );
 
@@ -15601,7 +16211,11 @@ mod moxel_exact_parity_tests {
         let spreadsheet =
             parse_moxel_spreadsheet_text(&cleared, &BTreeMap::new(), no_builtin_types).unwrap();
         assert!(!spreadsheet.template_mode);
-        assert!(!format_moxel_spreadsheet_xml(&spreadsheet).contains("<templateMode>"));
+        assert!(
+            !format_moxel_spreadsheet_xml(&spreadsheet)
+                .unwrap()
+                .contains("<templateMode>")
+        );
     }
 
     /// Fixture: `tests/fixtures/moxel_buyer_instruction_picture_parameter_raw.txt`,
@@ -15621,7 +16235,7 @@ mod moxel_exact_parity_tests {
         let spreadsheet =
             parse_moxel_spreadsheet_text(BUYER_INSTRUCTION_RAW, &BTreeMap::new(), no_builtin_types)
                 .unwrap();
-        let xml = format_moxel_spreadsheet_xml(&spreadsheet);
+        let xml = format_moxel_spreadsheet_xml(&spreadsheet).unwrap();
 
         assert!(
             xml.contains("\t\t\t\t\t<pictureParameter>КартинкаИнструкции</pictureParameter>\r\n"),
@@ -15634,7 +16248,7 @@ mod moxel_exact_parity_tests {
         let spreadsheet =
             parse_moxel_spreadsheet_text(BUYER_INSTRUCTION_RAW, &BTreeMap::new(), no_builtin_types)
                 .unwrap();
-        let xml = format_moxel_spreadsheet_xml(&spreadsheet);
+        let xml = format_moxel_spreadsheet_xml(&spreadsheet).unwrap();
 
         assert_eq!(xml.matches("<format").count(), 2, "{xml}");
         assert!(
@@ -15771,7 +16385,7 @@ mod moxel_exact_parity_tests {
             cells: vec![cell],
         };
         let mut xml = String::new();
-        push_moxel_row_xml(&mut xml, &row, &BTreeMap::new(), false);
+        push_moxel_row_xml(&mut xml, &row, &BTreeMap::new(), false).unwrap();
         assert_eq!(xml.matches("<v8:item>").count(), 2);
         assert!(xml.contains(
             "<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t\t\t<v8:content>Добавить страницу</v8:content>"
@@ -15786,16 +16400,17 @@ mod moxel_exact_parity_tests {
     #[test]
     fn typed_cell_members_publish_the_platform_spellings() {
         let mut xml = String::new();
-        push_moxel_cell_value_xml(&mut xml, "v", &MoxelCellValue::Number("0".to_string()));
-        push_moxel_cell_value_xml(&mut xml, "v", &MoxelCellValue::Text(String::new()));
-        push_moxel_cell_value_xml(&mut xml, "v", &MoxelCellValue::Text("5".to_string()));
+        push_moxel_cell_value_xml(&mut xml, "v", &MoxelCellValue::Number("0".to_string())).unwrap();
+        push_moxel_cell_value_xml(&mut xml, "v", &MoxelCellValue::Text(String::new())).unwrap();
+        push_moxel_cell_value_xml(&mut xml, "v", &MoxelCellValue::Text("5".to_string())).unwrap();
         push_moxel_cell_value_xml(
             &mut xml,
             "v",
             &MoxelCellValue::DateTime("00010101000000".to_string()),
-        );
-        push_moxel_cell_value_xml(&mut xml, "d", &MoxelCellValue::Nil);
-        push_moxel_cell_value_xml(&mut xml, "d", &MoxelCellValue::Reference(15));
+        )
+        .unwrap();
+        push_moxel_cell_value_xml(&mut xml, "d", &MoxelCellValue::Nil).unwrap();
+        push_moxel_cell_value_xml(&mut xml, "d", &MoxelCellValue::Reference(15)).unwrap();
 
         assert_eq!(
             xml,
@@ -16016,6 +16631,7 @@ mod moxel_exact_parity_tests {
         let mut lines = vec![
             ResolvedMoxelLine {
                 line: MoxelLine {
+                    gap: false,
                     style: "Solid",
                     line_type: "v8ui:SpreadsheetDocumentCellLineType",
                     width: 1,
@@ -16033,6 +16649,7 @@ mod moxel_exact_parity_tests {
             },
             ResolvedMoxelLine {
                 line: MoxelLine {
+                    gap: false,
                     style: "Dotted",
                     line_type: "v8ui:SpreadsheetDocumentCellLineType",
                     width: 1,
@@ -16344,6 +16961,7 @@ mod moxel_exact_parity_tests {
 
         let line = ResolvedMoxelLine {
             line: MoxelLine {
+                gap: false,
                 style: "Solid",
                 line_type: "v8ui:SpreadsheetDocumentCellLineType",
                 width: 1,
@@ -16372,6 +16990,7 @@ mod moxel_exact_parity_tests {
                 line,
                 ResolvedMoxelLine {
                     line: MoxelLine {
+                        gap: false,
                         style: "Solid",
                         line_type: "v8ui:SpreadsheetDocumentCellLineType",
                         width: 1,
@@ -16501,5 +17120,94 @@ mod moxel_exact_parity_tests {
         assert_eq!(normalize_moxel_picture_payload("YWJj"), "YWJj");
         assert_eq!(normalize_moxel_picture_payload(""), "");
         assert_eq!(normalize_moxel_picture_payload("\r\n"), "");
+    }
+}
+
+#[cfg(test)]
+mod merge_order_tests {
+    use super::*;
+
+    fn values(merges: &[MoxelMerge]) -> Vec<([i32; 4], Option<String>)> {
+        merges
+            .iter()
+            .map(|region| {
+                (
+                    [region.row, region.column, region.height, region.width],
+                    region.columns_id.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stored_merges_follow_native_coordinate_order_and_uniqueness() {
+        // The three stored controls correspond to the native row-order,
+        // column-order and duplicate cases in corpus-stored-merge-rules.
+        for (stored, expected) in [
+            (
+                "{3,{0,2,1,2},{3,0,4,0},{1,1,2,1}}",
+                vec![[0, 3, 0, 1], [1, 1, 0, 1], [2, 0, 0, 1]],
+            ),
+            (
+                "{3,{4,0,4,1},{0,0,0,1},{2,0,2,1}}",
+                vec![[0, 0, 1, 0], [0, 2, 1, 0], [0, 4, 1, 0]],
+            ),
+            (
+                "{4,{3,3,4,3},{0,0,1,0},{0,1,2,1},{0,0,1,0}}",
+                vec![[0, 0, 0, 1], [1, 0, 0, 2], [3, 3, 0, 1]],
+            ),
+        ] {
+            let (merges, horizontal, vertical) = parse_moxel_merge_regions(&[stored]);
+            assert_eq!(
+                values(&merges),
+                expected
+                    .into_iter()
+                    .map(|value| (value, None))
+                    .collect::<Vec<_>>(),
+                "{stored}"
+            );
+            assert!(horizontal.is_empty());
+            assert!(vertical.is_empty());
+        }
+    }
+
+    #[test]
+    fn stored_merges_keep_distinct_extents_columns_and_axis_phases() {
+        let columns_a = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let columns_b = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let region = |[row, column, height, width]: [i32; 4], columns: Option<&str>| MoxelMerge {
+            row,
+            column,
+            height,
+            width,
+            columns_id: columns.map(str::to_owned),
+        };
+        let mut merges = vec![
+            region([-1, 8, 0, 1], Some(columns_a)),
+            region([-1, 1, 0, 1], None),
+            region([8, -1, 1, 0], None),
+            region([2, -1, 1, 0], None),
+            region([-1, -1, 0, 0], None),
+            region([0, 0, 0, 2], Some(columns_a)),
+            region([0, 0, 0, 1], Some(columns_a)),
+            region([0, 0, 0, 2], Some(columns_a)),
+            region([0, 0, 0, 2], Some(columns_b)),
+            region([0, 0, 1, 2], Some(columns_a)),
+        ];
+        normalize_moxel_merge_order(&mut merges);
+        assert_eq!(
+            values(&merges),
+            vec![
+                ([0, 0, 0, 2], Some(columns_a.to_owned())),
+                ([0, 0, 0, 1], Some(columns_a.to_owned())),
+                ([0, 0, 0, 2], Some(columns_b.to_owned())),
+                ([0, 0, 1, 2], Some(columns_a.to_owned())),
+                ([-1, 8, 0, 1], Some(columns_a.to_owned())),
+                ([-1, 1, 0, 1], None),
+                ([8, -1, 1, 0], None),
+                ([2, -1, 1, 0], None),
+                ([-1, -1, 0, 0], None),
+            ]
+        );
     }
 }
