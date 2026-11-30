@@ -385,16 +385,25 @@ fn upgrade_table(items: Vec<Node>) -> Vec<Node> {
     else {
         return items;
     };
-    let at = 55 + 2 * count;
-    if upgraded.len() < at + 1 {
+    // The record must contain two members per declared entry and its event list.
+    if count > upgraded.len().saturating_sub(56) / 2 || upgraded.len() < 56 {
         return items;
     }
+    let mut events_slot = 55 + 2 * count;
     upgraded[0] = Node::leaf("55");
-    upgraded[54] = Node::Leaf((count + 1).to_string());
-    upgraded.insert(at, parse_str(r#"{"S",""}"#));
-    upgraded.insert(at, Node::leaf("19"));
+    if !upgraded[55..events_slot]
+        .chunks_exact(2)
+        .any(|entry| entry[0].is("19"))
+    {
+        upgraded[54] = Node::Leaf((count + 1).to_string());
+        upgraded.splice(
+            events_slot..events_slot,
+            [Node::leaf("19"), parse_str(r#"{"S",""}"#)],
+        );
+        events_slot += 2;
+    }
     if let Some(events) = upgraded
-        .get_mut(at + 2)
+        .get_mut(events_slot)
         .filter(|events| is_event_list(events))
     {
         let old = std::mem::replace(events, Node::leaf(""));
@@ -533,6 +542,38 @@ fn apply_learned(rule: &Learned, items: Vec<Node>) -> Vec<Node> {
     items
 }
 
+/// The root-37 HTML field stores only the first six members of its options
+/// and leaves automatically generated service names empty.
+fn upgrade_html_field_32(items: &mut [Node]) {
+    if let Node::List(options) = &mut items[39]
+        && options.len() == 6
+        && options[0].is("2")
+    {
+        options[0] = Node::leaf("3");
+        options.extend(["1", "0", "0", "1", "0", "1", "1"].map(Node::leaf));
+        options[5] = upgrade_events(options[5].clone());
+    }
+    let Some(owner) = items[6]
+        .as_leaf()
+        .and_then(|name| name.strip_suffix('"'))
+        .filter(|name| name.starts_with('"') && name.len() > 1)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    for (slot, revision, suffix) in [
+        (42, "19", "КонтекстноеМеню"),
+        (52, "8", "РасширеннаяПодсказка"),
+    ] {
+        if let Node::List(service) = &mut items[slot]
+            && service.first().is_some_and(|tag| tag.is(revision))
+            && service.get(6).is_some_and(|name| name.is(r#""""#))
+        {
+            service[6] = Node::Leaf(format!("{owner}{suffix}\""));
+        }
+    }
+}
+
 fn parse_str_or_leaf(value: &str) -> Node {
     if value.starts_with('{') {
         parse_str(value)
@@ -573,6 +614,26 @@ fn upgrade(
         items
     } else if depth == 1 && matches!(own.as_str(), "37" | "38" | "42" | "46" | "48") {
         upgrade_root(items)
+    } else if root == "37"
+        && depth == 2
+        && parent == Some("4")
+        && own == "9"
+        && items.len() >= 6
+        && items[1].as_list().is_some_and(|id| id.len() == 1)
+    {
+        let mut items = items;
+        // An empty language/text pair supplies no title. The legacy type
+        // tuple carries its element descriptors behind an empty marker.
+        if items[4] == parse_str(r#"{1,1,{"",""}}"#) {
+            items[4] = parse_str("{1,0}");
+        }
+        if let Node::List(pattern) = &mut items[5]
+            && pattern.len() > 1
+            && pattern[0].is(r#""""#)
+        {
+            pattern[0] = Node::leaf(r#""Pattern""#);
+        }
+        items
     } else if own == "21" && is_item {
         upgrade_item(items)
     } else if own == "49" && depth > 1 && items.len() > 90 && items[1].as_list().is_some() {
@@ -593,10 +654,40 @@ fn upgrade(
     {
         upgrade_item_slot_20(items)
     } else if let Some(rule) = learned_rule(root, parent, slot, &own, items.len()) {
-        apply_learned(rule, items)
+        let mut upgraded = apply_learned(rule, items);
+        if root == "37" && own == "32" && rule.new_tag == "37" && upgraded[5].is("15") {
+            upgrade_html_field_32(&mut upgraded);
+        }
+        upgraded
     } else {
         items
     };
+    let mut items = items;
+    let field_prefix = usize::from(items.get(4).is_some_and(|flag| flag.is("1")));
+    // Revision 33 stores empty names on a field's own menu and tooltip.
+    // The native re-save expands each using the name of the owning field.
+    if root == "46"
+        && own == "33"
+        && items.first().is_some_and(|tag| tag.is("37"))
+        && let Some(name) = items
+            .get(6 + field_prefix)
+            .and_then(Node::as_leaf)
+            .and_then(|name| name.strip_suffix('"'))
+            .filter(|name| name.starts_with('"') && name.len() > 1)
+    {
+        let name = name.to_owned();
+        for (slot, revision, suffix) in [
+            (42, "21", "КонтекстноеМеню"),
+            (52, "10", "РасширеннаяПодсказка"),
+        ] {
+            if let Some(Node::List(service)) = items.get_mut(slot + field_prefix)
+                && service.first().is_some_and(|tag| tag.is(revision))
+                && service.get(6).is_some_and(|value| value.is(r#""""#))
+            {
+                service[6] = Node::leaf(&format!("{name}{suffix}\""));
+            }
+        }
+    }
     let this = Node::List(items);
     let context = context_tag(&this);
     let kind = context
@@ -616,6 +707,21 @@ fn upgrade(
                 };
                 let len = child.as_list().map_or(0, <[Node]>::len);
                 let empty = child.as_list().is_some_and(|list| list[0].is("0"));
+                // A standard object field uses its stored form attribute id directly.
+                // The historical id substitutions for other chains would change its owner.
+                if root == "46"
+                    && slot_is(&[("37", 11 + field_prefix)])
+                    && let Some([count, attribute, field]) = child.as_list()
+                    && count.is("2")
+                    && attribute.as_list().is_some_and(|parts| parts.len() == 1)
+                    && let Some([id]) = field.as_list()
+                    && id
+                        .as_leaf()
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .is_some_and(|value| value < 0)
+                {
+                    return child;
+                }
                 let child = if is_event_list_shaped(&child, true)
                     && (!empty
                         || (len == 3 && slot_is(EMPTY_EVENT_SLOTS))
@@ -730,6 +836,22 @@ mod tests {
             Node::List(upgraded).rendered(),
             format!("{{{}}}", expected.join(","))
         );
+    }
+
+    #[test]
+    fn revision_49_keeps_existing_property_19_and_checks_the_declared_count() {
+        let mut table = vec![Node::leaf("0"); 55];
+        table[0] = Node::leaf("49");
+        table[54] = Node::leaf("1");
+        let value = parse_str(r#"{"S","saved"}"#);
+        table.extend([Node::leaf("19"), value.clone(), parse_str("{0,0,0}")]);
+        let upgraded = upgrade_table(table.clone());
+        assert!(upgraded[0].is("55"));
+        assert!(upgraded[54].is("1"));
+        assert!(upgraded[55].is("19"));
+        assert_eq!(upgraded[56], value);
+        table[54] = Node::Leaf(usize::MAX.to_string());
+        assert_eq!(upgrade_table(table.clone()), table);
     }
 
     #[test]
