@@ -358,6 +358,13 @@ fn export_config_policy(
     args: &InfobaseConfigExportArgs,
     native_versions: bool,
 ) -> Result<InfobaseConfigExportReport> {
+    if args.chart_series_names != crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored
+        && (args.base.is_some() || args.sync || args.extension.is_some())
+    {
+        bail!(
+            "--chart-series-names=russian|english requires a full configuration export without --base, --sync or --extension"
+        );
+    }
     let config = resolve_connection(args.connection())?;
     if config.postgres()?.is_some() {
         if args.extension.is_some() {
@@ -389,6 +396,7 @@ fn export_config_policy(
         args.base.as_deref(),
         args.sync,
         native_versions,
+        args.chart_series_names,
     )
 }
 
@@ -418,6 +426,7 @@ pub(crate) fn export_config_report(
         base,
         sync,
         false,
+        crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
     )
 }
 
@@ -433,6 +442,7 @@ fn export_config_report_policy(
     base: Option<&Path>,
     sync: bool,
     native_versions: bool,
+    chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName,
 ) -> Result<InfobaseConfigExportReport> {
     let postgres_snapshot = config
         .postgres_snapshot
@@ -460,6 +470,7 @@ fn export_config_report_policy(
     );
     dump_args.base = base.map(Path::to_path_buf);
     dump_args.sync = sync;
+    dump_args.chart_series_names = chart_series_names;
     let dump = crate::mssql_dump::dump_config_with(
         &dump_args,
         crate::mssql_dump::DumpHooks {
@@ -623,6 +634,7 @@ fn dump_args(
     source_version: InfobaseConfigSourceVersion,
 ) -> MssqlDumpConfigArgs {
     MssqlDumpConfigArgs {
+        chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
         rows_dir: None,
         file_infobase: config.file_infobase.clone(),
         // Checked when the connection is resolved (`resolve_connection_with`).
@@ -895,6 +907,71 @@ impl<'a> Defaults<'a> {
     }
 }
 
+fn database_type(
+    dbms: Option<&str>,
+    settings: &Option<Value>,
+    defaults: &mut Defaults<'_>,
+) -> Result<String> {
+    Ok(
+        match first_value(dbms, settings_value(settings, "dbms-type")) {
+            Some(dbms) => dbms,
+            None => defaults
+                .get()?
+                .dbms()
+                .map(|dbms| dbms.value)
+                .unwrap_or_else(|| "MSSQLServer".to_string()),
+        },
+    )
+}
+
+fn database_server(
+    cli: Option<&str>,
+    settings: &Option<Value>,
+    defaults: &mut Defaults<'_>,
+) -> Result<Option<String>> {
+    Ok(
+        match first_value(cli, settings_value(settings, "dbms-server")) {
+            Some(value) => Some(value),
+            None => defaults.get()?.db_server().map(|value| value.value),
+        },
+    )
+}
+
+fn database_name(
+    cli: Option<&str>,
+    settings: &Option<Value>,
+    defaults: &mut Defaults<'_>,
+) -> Result<Option<String>> {
+    Ok(
+        match first_value(cli, settings_value(settings, "dbms-base")) {
+            Some(value) => Some(value),
+            None => defaults.get()?.db_name().map(|value| value.value),
+        },
+    )
+}
+
+/// Validate native PG connection parameters before opening an export/import.
+pub(crate) fn missing_postgres_parameter(
+    dbms: Option<&str>,
+    has_server: bool,
+    has_name: bool,
+    settings_path: Option<&Path>,
+    native_config: Option<&Path>,
+) -> Result<Option<&'static str>> {
+    let settings = settings_path.map(read_settings).transpose()?;
+    let mut defaults = Defaults::new(native_config, &Settings::load);
+    if !is_postgres(&database_type(dbms, &settings, &mut defaults)?) {
+        return Ok(None);
+    }
+    if !has_name && database_name(None, &settings, &mut defaults)?.is_none() {
+        return Ok(Some("db-name"));
+    }
+    if !has_server && database_server(None, &settings, &mut defaults)?.is_none() {
+        return Ok(Some("db-server"));
+    }
+    Ok(None)
+}
+
 /// Each value, highest first: the command line, the `--settings` file (the
 /// vRunner JSON), the settings (`crate::settings`: the environment,
 /// `ibcmd-rs.toml`, the `database:` section of native `--config`), then the
@@ -973,35 +1050,15 @@ fn resolve_connection_with_guard(
             &mut defaults,
         );
     }
-    let dbms = match first_value(request.dbms, settings_value(&settings, "dbms-type")) {
-        Some(dbms) => dbms,
-        None => defaults
-            .get()?
-            .dbms()
-            .map(|dbms| dbms.value)
-            .unwrap_or_else(|| "MSSQLServer".to_string()),
-    };
-    let db_server = match first_value(request.db_server, settings_value(&settings, "dbms-server")) {
-        Some(server) => server,
-        None => defaults
-            .get()?
-            .db_server()
-            .map(|server| server.value)
-            .unwrap_or_else(|| "localhost".to_string()),
-    };
-    let db_name = match first_value(request.db_name, settings_value(&settings, "dbms-base")) {
-        Some(name) => name,
-        None => defaults
-            .get()?
-            .db_name()
-            .map(|name| name.value)
-            .ok_or_else(|| {
-                anyhow!(
-                    "не указана информационная база: передайте --db-path для файловой базы \
+    let dbms = database_type(request.dbms, &settings, &mut defaults)?;
+    let db_server = database_server(request.db_server, &settings, &mut defaults)?
+        .unwrap_or_else(|| "localhost".to_string());
+    let db_name = database_name(request.db_name, &settings, &mut defaults)?.ok_or_else(|| {
+        anyhow!(
+            "не указана информационная база: передайте --db-path для файловой базы \
                      или --dbms=MSSQLServer, --db-server и --db-name"
-                )
-            })?,
-    };
+        )
+    })?;
     let db_user = match first_value(request.db_user, settings_value(&settings, "dbms-user")) {
         Some(user) => Some(user),
         None => defaults.get()?.db_user().map(|user| user.value),
@@ -1713,8 +1770,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn changed_chart_names_refuse_unsupported_scope_before_connection_or_output() {
+        for mode in 0..3 {
+            let mut args = export_args("unused");
+            args.chart_series_names = crate::mssql_dump::MoxelChartSeriesAutomaticName::Russian;
+            args.dbms = Some("unreachable-invalid-dbms".into());
+            match mode {
+                0 => args.base = Some("previous.xml".into()),
+                1 => args.sync = true,
+                _ => args.extension = Some("Example".into()),
+            }
+            let error = export_config(&args).unwrap_err().to_string();
+            assert!(error.contains("--chart-series-names"), "{error}");
+        }
+    }
+
     fn export_args(db_name: &str) -> InfobaseConfigExportArgs {
         InfobaseConfigExportArgs {
+            chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
             db_path: None,
             settings: None,
             native_config: None,

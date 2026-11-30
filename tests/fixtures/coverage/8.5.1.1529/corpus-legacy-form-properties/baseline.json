@@ -1,7 +1,9 @@
 {
   "equal": [
     "CovLegacyChildrenAlign",
+    "CovLegacyGroupTitleFont",
     "CovLegacyLabelDecorationTitleLevel2",
+    "CovLegacyLabelFieldTitleLevel4",
     "CovLegacyPropertyTemplate",
     "CovLegacyUsualGroupTitleLevel2",
     "CovLegacyVerticalSingle",

@@ -80,8 +80,16 @@ const CONFIGURATION_COMMAND_INTERFACE_UUID: &str = "00000000-0000-0000-0000-0000
 /// `scratchpad/evidence-batch/session12`): each has `root`/`version`/`versions`
 /// as their own top-level storage records (verified via `cf inspect`), but the
 /// `versions` element's own parsed pairs are exclusively per-object uuid keys,
-/// never those three names -- and states its count exactly, which a CF
-/// reader still checks.
+/// never those three names. Like `Config.versions`, native CF archives produced
+/// by both 8.3.27.2214 and 8.5.1.1529 can also carry an uncounted tail whose
+/// declared pair count lags behind the actual pair count (measured on 5 of 227
+/// native coverage archives: `48` for `49` in `8.3.27.2214/corpus-managed-forms`,
+/// `828` for `829` in `8.3.27.2214/corpus-owned-observed-scalars`, `4228` for
+/// `4230` in `8.5.1.1529/combined`, `449` for `450` in
+/// `8.5.1.1529/corpus-form-observed-scalars`, and `896` for `897` in
+/// `8.5.1.1529/corpus-owned-observed-scalars`). Both origins therefore keep all
+/// pairs, mark the first `count` as [`ConfigVersionEntry::counted`], and still
+/// reject odd field counts or a declared count exceeding the stored pairs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum VersionsBlobOrigin {
     MssqlConfigTable,
@@ -93,11 +101,6 @@ pub(super) enum VersionsBlobOrigin {
 }
 
 impl VersionsBlobOrigin {
-    /// Whether the declared pair count is part of what the source guarantees.
-    const fn states_its_count(self) -> bool {
-        matches!(self, Self::CfStorageImage)
-    }
-
     /// The service entries the storage keeps beside the versioned ones.
     const fn service_names(self) -> &'static [&'static str] {
         match self {
@@ -127,6 +130,7 @@ use ibcmd_xml::config_dump_info::{
 pub(super) struct ConfigDumpInfoInventory<'a> {
     pub(super) file_names: &'a BTreeSet<String>,
     pub(super) metadata_texts: &'a [MetadataTextRow],
+    pub(super) eds_export: Option<&'a super::eds_export::EdsExport>,
     pub(super) object_refs: &'a BTreeMap<String, String>,
     pub(super) form_refs: &'a BTreeMap<String, FormSourceReference>,
     pub(super) template_refs: &'a BTreeMap<String, TemplateSourceReference>,
@@ -284,11 +288,18 @@ pub(super) fn canonical_reference_names(
         inventory.metadata_texts,
         inventory.object_refs,
     );
+    if let Some(eds) = inventory.eds_export {
+        for row in inventory.metadata_texts {
+            if let Some(name) = eds.reference_name(&row.file_name) {
+                canonical_refs.insert(row.file_name.clone(), name.to_owned());
+            }
+        }
+    }
     Ok(canonical_refs)
 }
 
 /// The parts of the rows (the nested `<Metadata>` of ConfigDumpInfo.xml:
-/// attributes, tabular sections, commands, ...), id -> name, as
+/// attributes, tabular sections, commands, ...), (owner id, part id) -> name, as
 /// [`write_config_dump_info`] lists them under the rows `version_ids`.
 /// `None` when a part cannot be named (the export of a partly recognized
 /// image skips ConfigDumpInfo.xml then).
@@ -300,16 +311,26 @@ pub(super) fn child_reference_names(
     inventory: &ConfigDumpInfoInventory<'_>,
     canonical_refs: &BTreeMap<String, String>,
     version_ids: &BTreeSet<&str>,
-) -> Result<Option<BTreeMap<String, String>>> {
+) -> Result<Option<BTreeMap<(String, String), String>>> {
     Ok(build_config_dump_children(
         inventory.metadata_texts,
         inventory.object_refs,
         canonical_refs,
         version_ids,
         inventory.configuration_module_groups,
+        inventory.eds_export,
         ConfigDumpInfoPartialInventoryPolicy::Skip,
     )?
-    .map(|children| children.into_values().flatten().collect()))
+    .map(|children| {
+        children
+            .into_iter()
+            .flat_map(|(owner, parts)| {
+                parts
+                    .into_iter()
+                    .map(move |(id, name)| ((owner.clone(), id), name))
+            })
+            .collect()
+    }))
 }
 
 fn write_config_dump_info_entries(
@@ -332,6 +353,7 @@ fn write_config_dump_info_entries(
         &canonical_refs,
         &version_ids,
         inventory.configuration_module_groups,
+        inventory.eds_export,
         partial_inventory_policy,
     )?
     else {
@@ -420,7 +442,14 @@ fn write_config_dump_info_entries(
     }
 
     metadata.sort_by(|left, right| left.name.cmp(&right.name));
+    let serialize_started = Instant::now();
     let xml = format_config_dump_info_xml(source_version, metadata)?;
+    if profile_native_inventory() {
+        eprintln!(
+            "native inventory XML serialization: {} ms",
+            elapsed_ms(serialize_started)
+        );
+    }
     let path = output_dir.join(CONFIG_DUMP_INFO_FILE_NAME);
     output
         .write(&path, xml)
@@ -490,21 +519,7 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
         .get(1)
         .and_then(|field| field.trim().parse::<usize>().ok())
         .ok_or_else(|| anyhow!("Config versions row has no valid pair count"))?;
-    if origin.states_its_count() {
-        let expected_fields = 2usize
-            .checked_add(
-                count
-                    .checked_mul(2)
-                    .ok_or_else(|| anyhow!("Config versions pair count overflows"))?,
-            )
-            .ok_or_else(|| anyhow!("Config versions field count overflows"))?;
-        if fields.len() != expected_fields {
-            bail!(
-                "Config versions row declares {count} pairs but contains {} fields",
-                fields.len()
-            );
-        }
-    } else if fields.len() % 2 != 0 {
+    if fields.len() % 2 != 0 {
         bail!(
             "Config versions row has {} fields, not two header fields and name/version pairs",
             fields.len()
@@ -935,6 +950,7 @@ fn build_config_dump_children(
     canonical_refs: &BTreeMap<String, String>,
     version_ids: &BTreeSet<&str>,
     configuration_module_groups: &BTreeSet<String>,
+    eds_export: Option<&super::eds_export::EdsExport>,
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
 ) -> Result<Option<BTreeMap<String, BTreeMap<String, String>>>> {
     let indexed_child_ids = object_refs
@@ -968,7 +984,14 @@ fn build_config_dump_children(
         // taken for an unnameable child, and ConfigDumpInfo.xml is skipped
         // whole. Reading it from the record that states it holds either way.
         let configuration_identity = parse_configuration_header_uuid(&row.text);
-        for (header, _) in
+        let dimension_builtin_fields = (row.kind.as_deref() == Some(
+            ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND,
+        ))
+        .then(|| {
+            ibcmd_metadata_model::metadata_model::external_data_source_children::dimension_table_builtin_field_ids(&row.text).ok()
+        })
+        .flatten();
+        for (header, offset) in
             nested_headers_with_offsets_from_text(&row.text, &row.file_name, |_| true)
         {
             if version_ids.contains(header.uuid.as_str()) {
@@ -985,8 +1008,50 @@ fn build_config_dump_children(
             {
                 continue;
             }
-            let child_name = if let Some(child_name) = object_refs.get(&header.uuid) {
-                child_name.clone()
+            // Native ConfigDumpInfo omits built-in dimension table fields,
+            // even though their layouts contain ordinary metadata headers.
+            if dimension_builtin_fields
+                .as_ref()
+                .is_some_and(|fields| fields.contains(&header.uuid))
+            {
+                continue;
+            }
+            let child_name = if let Some(name) =
+                eds_export.and_then(|eds| eds.reference_name(&header.uuid))
+            {
+                name.to_owned()
+            } else if let Some(indexed) = object_refs.get(&header.uuid) {
+                if indexed
+                    .strip_prefix(owner_name)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+                {
+                    indexed.clone()
+                } else if let Some(local) =
+                    row.kind
+                        .as_deref()
+                        .zip(row.header.as_ref())
+                        .and_then(|(kind, owner)| {
+                            let _brace_jumps = register_brace_jumps([row.text.as_str()]);
+                            standalone_child_reference(
+                                kind,
+                                &owner.name,
+                                &owner.uuid,
+                                &row.text,
+                                offset,
+                                &header,
+                                &BTreeMap::new(),
+                                &BTreeMap::new(),
+                            )
+                        })
+                {
+                    local
+                } else {
+                    bail!(
+                        "ConfigDumpInfo child {} ({indexed}) has no known role under {} ({owner_name})",
+                        header.uuid,
+                        row.file_name
+                    );
+                }
             } else if row.kind.as_deref() == Some("DocumentJournal") {
                 format!("{owner_name}.Column.{}", header.name)
             } else {
@@ -1009,16 +1074,15 @@ fn build_config_dump_children(
                     row.file_name
                 );
             }
-            if !discovered_child_ids.insert(header.uuid.clone()) {
+            discovered_child_ids.insert(header.uuid.clone());
+            let children = children_by_owner.entry(row.file_name.clone()).or_default();
+            if children.insert(header.uuid.clone(), child_name).is_some() {
                 bail!(
-                    "ConfigDumpInfo child {} is present under multiple metadata owners",
-                    header.uuid
+                    "ConfigDumpInfo child {} is repeated under {} ({owner_name})",
+                    header.uuid,
+                    row.file_name
                 );
             }
-            children_by_owner
-                .entry(row.file_name.clone())
-                .or_default()
-                .insert(header.uuid, child_name);
         }
     }
 
@@ -1093,12 +1157,105 @@ fn format_config_dump_info_xml(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::items_after_test_module,
-    reason = "moved verbatim in #559; cleanup later"
-)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_attempts_commit_their_own_input_and_xml_pair() {
+        let key = |tag| NativeInventoryInputs {
+            format: InfobaseConfigSourceVersion::V2_21,
+            headers: [tag; 32],
+            metadata: [0; 32],
+            versions: [0; 32],
+            parent_files: BTreeSet::new(),
+            parents: [0; 32],
+        };
+        let reuse = Arc::new(NativeInventoryReuse::default());
+        let left = NativeInventoryAttempt::new(reuse.clone());
+        let right = NativeInventoryAttempt::new(reuse);
+        left.record(key(1));
+        right.record(key(2));
+        left.finish(b"left");
+        let (input, bytes) = right.cached().unwrap();
+        assert!(input == key(1));
+        assert_eq!(bytes.as_slice(), b"left");
+        right.finish(b"right");
+        let (input, bytes) = left.cached().unwrap();
+        assert!(input == key(2));
+        assert_eq!(bytes.as_slice(), b"right");
+    }
+
+    #[test]
+    fn shared_register_part_id_retains_each_native_owner() {
+        let shared = "11111111-2222-4222-8222-111111111111";
+        let first = "55555555-6666-4666-8666-555555555555";
+        let second = "77777777-8888-4888-8888-777777777777";
+        let native = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(
+            format!(r#"<ConfigDumpInfo version="2.21"><ConfigVersions>
+            <Metadata name="AccumulationRegister.OpenOrders" id="{first}" configVersion="v1">
+              <Metadata name="AccumulationRegister.OpenOrders.Attribute.Order" id="{shared}"/>
+            </Metadata>
+            <Metadata name="AccumulationRegister.ClosedOrders" id="{second}" configVersion="v2">
+              <Metadata name="AccumulationRegister.ClosedOrders.Attribute.OriginalOrder" id="{shared}"/>
+            </Metadata>
+            </ConfigVersions></ConfigDumpInfo>"#).as_bytes(),
+        ).unwrap();
+        let row = |id: &str, owner: &str, name: &str| MetadataTextRow {
+            file_name: id.to_owned(),
+            text: format!(
+                "{{4,\n{{27,\n{{2,\n{{3,\n{{1,0,{shared}}},\"{name}\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\n}}\n}}\n}}"
+            ),
+            object_code: None,
+            header: Some(MetadataHeader {
+                uuid: id.to_owned(),
+                name: owner.to_owned(),
+                synonyms: Vec::new(),
+                comment: String::new(),
+                template_type_code: None,
+            }),
+            kind: Some("AccumulationRegister".to_owned()),
+            folder: None,
+        };
+        let rows = [
+            row(first, "OpenOrders", "Order"),
+            row(second, "ClosedOrders", "OriginalOrder"),
+        ];
+        let canonical = native
+            .entries
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.name.clone()))
+            .collect();
+        let refs = BTreeMap::from([(
+            shared.to_owned(),
+            "AccumulationRegister.ClosedOrders.Attribute.OriginalOrder".to_owned(),
+        )]);
+        let actual = build_config_dump_children(
+            &rows,
+            &refs,
+            &canonical,
+            &BTreeSet::from([first, second]),
+            &BTreeSet::new(),
+            None,
+            ConfigDumpInfoPartialInventoryPolicy::Fail,
+        )
+        .unwrap()
+        .unwrap();
+        let expected = native
+            .entries
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry
+                        .children
+                        .into_iter()
+                        .map(|part| (part.id, part.name))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn common_command_empty_help_has_typed_route_and_unknown_suffix_stays_closed() {
@@ -1259,8 +1416,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["kept"]
         );
-        // A CF archive states its count exactly and is still held to it.
-        assert!(parse_versions_blob(&row, VersionsBlobOrigin::CfStorageImage).is_err());
+        // Native CF archives exported by 8.3.27.2214 and 8.5.1.1529 can carry
+        // the same uncounted tail (e.g. 48 for 49 in corpus-managed-forms and
+        // 4228 for 4230 in 8.5.1.1529/combined).
+        let cf_entries = parse_versions_blob(&row, VersionsBlobOrigin::CfStorageImage).unwrap();
+        assert_eq!(
+            cf_entries
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.counted))
+                .collect::<Vec<_>>(),
+            [("kept", true), ("kept.0", false), ("other", false)]
+        );
         assert_eq!(
             unlisted_entries(&row, ["kept", "removed", "root", "versions"]).unwrap(),
             BTreeSet::from(["removed".to_owned()])
@@ -1287,6 +1453,7 @@ mod tests {
             .unwrap();
         let row = encoder.finish().unwrap();
         assert!(parse_versions_blob(&row, VersionsBlobOrigin::MssqlConfigTable).is_err());
+        assert!(parse_versions_blob(&row, VersionsBlobOrigin::CfStorageImage).is_err());
     }
 
     #[test]
@@ -1304,18 +1471,124 @@ mod tests {
     }
 }
 
-struct InventorySink(Mutex<Option<Vec<u8>>>);
+/// One editor operation's independently checkable native inventory.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct NativeInventoryReuse(Mutex<Option<VerifiedNativeInventory>>);
+
+type VerifiedNativeInventory = (NativeInventoryInputs, Arc<Vec<u8>>);
+
+/// Inputs collected by one invocation of the native inventory writer.
+#[doc(hidden)]
+pub struct NativeInventoryAttempt {
+    reuse: Arc<NativeInventoryReuse>,
+    pending: Mutex<Option<NativeInventoryInputs>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct NativeInventoryInputs {
+    pub(super) format: InfobaseConfigSourceVersion,
+    pub(super) headers: [u8; 32],
+    pub(super) metadata: [u8; 32],
+    pub(super) versions: [u8; 32],
+    pub(super) parent_files: BTreeSet<String>,
+    pub(super) parents: [u8; 32],
+}
+
+impl NativeInventoryAttempt {
+    fn new(reuse: Arc<NativeInventoryReuse>) -> Self {
+        Self {
+            reuse,
+            pending: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn cached(&self) -> Option<VerifiedNativeInventory> {
+        self.reuse.0.lock().ok()?.clone()
+    }
+
+    pub(super) fn record(&self, inputs: NativeInventoryInputs) {
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = Some(inputs);
+        }
+    }
+
+    fn finish(&self, bytes: &[u8]) {
+        if let Ok(mut pending) = self.pending.lock()
+            && let Some(inputs) = pending.take()
+            && let Ok(mut cached) = self.reuse.0.lock()
+        {
+            *cached = Some((inputs, Arc::new(bytes.to_vec())));
+        }
+    }
+}
+
+pub(super) fn native_headers_digest(rows: &[ConfigRowHeader]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for row in rows {
+        digest.update(row.file_name.len().to_le_bytes());
+        digest.update(row.file_name.as_bytes());
+        digest.update(row.part_no.to_le_bytes());
+        digest.update(row.data_size.to_le_bytes());
+    }
+    digest.finalize().into()
+}
+
+pub(super) fn native_rows_digest(rows: &[ConfigRow]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for row in rows {
+        digest.update(row.file_name.len().to_le_bytes());
+        digest.update(row.file_name.as_bytes());
+        digest.update(row.part_no.to_le_bytes());
+        digest.update(row.data_size.to_le_bytes());
+        digest.update(row.binary_hex.len().to_le_bytes());
+        digest.update(row.binary_hex.as_bytes());
+        #[cfg(not(test))]
+        if let Some(bytes) = &row.binary {
+            digest.update([1]);
+            digest.update(bytes.len().to_le_bytes());
+            digest.update(bytes);
+        } else {
+            digest.update([0]);
+        }
+    }
+    digest.finalize().into()
+}
+
+pub(super) fn native_versions_digest(row: &BinaryConfigRow) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(&row.binary).into()
+}
+
+pub(super) fn profile_native_inventory() -> bool {
+    std::env::var("IBCMD_RS_PROFILE_NATIVE_INVENTORY")
+        .ok()
+        .and_then(|value| value.parse::<u8>().ok())
+        == Some(1)
+}
+
+struct InventorySink {
+    bytes: Mutex<Option<Vec<u8>>>,
+    reuse: Option<NativeInventoryAttempt>,
+}
 impl FileSink for InventorySink {
     fn inventory_only(&self) -> bool {
         true
     }
+
+    fn inventory_reuse(&self) -> Option<&NativeInventoryAttempt> {
+        self.reuse.as_ref()
+    }
+
     fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         if path
             .file_name()
             .is_some_and(|name| name == CONFIG_DUMP_INFO_FILE_NAME)
         {
             *self
-                .0
+                .bytes
                 .lock()
                 .map_err(|_| anyhow!("inventory sink poisoned"))? = Some(bytes.to_vec());
         }
@@ -1336,6 +1609,16 @@ pub fn read_config_dump_info_with_sql(
     sql: Option<crate::sql::SqlExec>,
     rows_snapshot: Option<Arc<BTreeMap<String, Arc<Vec<u8>>>>>,
 ) -> Result<Vec<u8>> {
+    read_config_dump_info_reusing(args, sql, rows_snapshot, None)
+}
+
+#[doc(hidden)]
+pub fn read_config_dump_info_reusing(
+    args: &MssqlDumpConfigArgs,
+    sql: Option<crate::sql::SqlExec>,
+    rows_snapshot: Option<Arc<BTreeMap<String, Arc<Vec<u8>>>>>,
+    reuse: Option<Arc<NativeInventoryReuse>>,
+) -> Result<Vec<u8>> {
     if args.runtime_journal.is_some()
         || args.inflate
         || !args.file_names.is_empty()
@@ -1351,8 +1634,15 @@ pub fn read_config_dump_info_with_sql(
             "ConfigDumpInfo requires an unfiltered read-only inventory without runtime_journal or inflate"
         );
     }
-    let sink = Arc::new(InventorySink(Mutex::new(None)));
-    dump_config_with(
+    let reuse = reuse
+        .filter(|_| sql.is_some() && rows_snapshot.is_none())
+        .map(NativeInventoryAttempt::new);
+    let sink = Arc::new(InventorySink {
+        bytes: Mutex::new(None),
+        reuse,
+    });
+    let started = Instant::now();
+    let report = dump_config_with(
         args,
         DumpHooks {
             sql,
@@ -1363,10 +1653,21 @@ pub fn read_config_dump_info_with_sql(
             native_versions: false,
         },
     )?;
+    if profile_native_inventory() {
+        eprintln!(
+            "native inventory in {} ms: {}",
+            elapsed_ms(started),
+            serde_json::to_string(&report.timings)?
+        );
+    }
     let bytes = sink
-        .0
+        .bytes
         .lock()
         .map_err(|_| anyhow!("inventory sink poisoned"))?
         .take();
-    bytes.ok_or_else(|| anyhow!("configuration inventory was not emitted"))
+    let bytes = bytes.ok_or_else(|| anyhow!("configuration inventory was not emitted"))?;
+    if let Some(reuse) = &sink.reuse {
+        reuse.finish(&bytes);
+    }
+    Ok(bytes)
 }

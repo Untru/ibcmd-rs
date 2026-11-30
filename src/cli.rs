@@ -30,7 +30,7 @@ pub enum Commands {
     /// Drop-in `ibcmd infobase`: `config export`, `config import`,
     /// `config apply` and `config save` in the platform ibcmd's syntax,
     /// against Microsoft SQL Server; other commands are refused.
-    /// `infobase --help` prints its help (in Russian).
+    /// `help infobase` prints its help (in Russian).
     #[command(disable_help_flag = true)]
     Infobase(NativeModeArgs),
     /// The platform ibcmd's other modes, refused with a clear message.
@@ -40,6 +40,9 @@ pub enum Commands {
     /// stdout in Content-Length frames, as a language server; one process per
     /// editor window. Not the platform's `ibcmd server`.
     Serve(ServeArgs),
+    /// Compile one confirmed SQL editor import received on stdin.
+    #[command(hide = true)]
+    EditorSqlStageWorker,
     /// Serve MCP tools over local stdio with a fixed operator-owned settings file.
     Mcp(crate::mcp::McpArgs),
     /// What `serve --stdio` does with the objects of a configuration, from
@@ -677,7 +680,7 @@ pub struct CfBootstrapArgs {
     /// Compile the tree with the base-free stage an empty infobase is loaded
     /// from (every row of the tree, no base) instead of the bootstrap
     /// compiler. The only route for an external data processor or report
-    /// (.epf/.erf, 8.3.x XML): it refuses a tree that refers to
+    /// (.epf/.erf, XML 2.20 or the 8.5.1.1150 XML 2.21 profile): it refuses a tree that refers to
     /// configuration objects.
     #[arg(long)]
     pub base_free: bool,
@@ -784,6 +787,8 @@ pub struct InfobaseConfigExportArgs {
     /// `--sync`: the output directory is brought in line with the
     /// configuration, what a fresh export would not hold is removed.
     pub sync: bool,
+    /// Generated chart series labels only; stored preserves their cached spelling.
+    pub chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName,
 }
 
 /// `infobase config import`: what the drop-in command line (`crate::dropin`)
@@ -4339,6 +4344,47 @@ pub struct MssqlStageCommonTemplateObjectArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_series_names_parse_typed_values_default_and_refuse_unknown() {
+        use crate::mssql_dump::MoxelChartSeriesAutomaticName as Policy;
+        for (value, expected) in [
+            (None, Policy::Stored),
+            (Some("stored"), Policy::Stored),
+            (Some("russian"), Policy::Russian),
+            (Some("english"), Policy::RepublishedInEnglish),
+        ] {
+            let mut command = vec![
+                "ibcmd-rs",
+                "mssql-dump-config",
+                "--database",
+                "lab",
+                "--output-dir",
+                "out",
+            ];
+            if let Some(value) = value {
+                command.extend(["--chart-series-names", value]);
+            }
+            let Commands::MssqlDumpConfig(args) = Cli::try_parse_from(command).unwrap().command
+            else {
+                panic!("wrong command");
+            };
+            assert_eq!(args.chart_series_names, expected);
+        }
+        assert!(
+            Cli::try_parse_from([
+                "ibcmd-rs",
+                "mssql-dump-config",
+                "--database",
+                "lab",
+                "--output-dir",
+                "out",
+                "--chart-series-names",
+                "automatic"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn parses_exchange_plan_stage_command() {

@@ -21,9 +21,10 @@ use super::{
     SEQUENCE_DIMENSIONS, TEMPLATES,
 };
 use super::{
-    DATA_HISTORY, DATA_LOCK_CONTROL_MODE, EDIT_TYPE, FULL_TEXT_SEARCH, INDEXING,
-    INFORMATION_REGISTER_PERIODICITY, MOVE_BOUNDARY_ON_POSTING, NUMBER_ALLOWED_LENGTH,
-    NUMBER_PERIODICITY, NUMBER_TYPE, REGISTER_TYPE, TYPE_REDUCTION_MODE, WRITE_MODE,
+    BINARY_DATA_STORAGE_LOCATION_USE, DATA_HISTORY, DATA_LOCK_CONTROL_MODE, EDIT_TYPE,
+    FULL_TEXT_SEARCH, INDEXING, INFORMATION_REGISTER_PERIODICITY, MOVE_BOUNDARY_ON_POSTING,
+    NUMBER_ALLOWED_LENGTH, NUMBER_PERIODICITY, NUMBER_TYPE, REGISTER_TYPE, TYPE_REDUCTION_MODE,
+    WRITE_MODE,
 };
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
@@ -236,6 +237,8 @@ fn standard_attributes(
 enum Tail {
     Flag(&'static str),
     Code(&'static str, &'static [(&'static str, i64)]),
+    /// The empty vocabulary value means the property is absent in XML.
+    OptionalCode(&'static str, &'static [(&'static str, i64)]),
     Reference(&'static str),
     /// A property the older rows do not store: its XML default.
     Default(&'static str, &'static str),
@@ -263,6 +266,14 @@ fn field(
             }
             Tail::Flag(name) => flag(name, item(record, position)?)?,
             Tail::Code(name, table) => code(name, item(record, position)?, table)?,
+            Tail::OptionalCode(name, table) => {
+                let element = code(name, item(record, position)?, table)?;
+                position += 1;
+                if !element.text.is_empty() {
+                    elements.push(element);
+                }
+                continue;
+            }
             Tail::Reference(name) => reference(name, item(record, position)?, context)?,
         };
         elements.push(element);
@@ -285,24 +296,31 @@ fn field_in_order(
 ) -> Result<Element> {
     let body = item(record, 1)?;
     let head = attribute_header(body)?;
-    let mut by_name: HashMap<&str, Element> = HashMap::new();
+    let mut by_name: HashMap<&str, Option<Element>> = HashMap::new();
     let mut position = 2;
     for slot in stored {
         let (name, element) = match slot {
             Tail::Default(name, value) => {
-                by_name.insert(name, leaf(name, *value));
+                by_name.insert(name, Some(leaf(name, *value)));
                 continue;
             }
-            Tail::Flag(name) => (*name, flag(name, item(record, position)?)?),
-            Tail::Code(name, table) => (*name, code(name, item(record, position)?, table)?),
-            Tail::Reference(name) => (*name, reference(name, item(record, position)?, context)?),
+            Tail::Flag(name) => (*name, Some(flag(name, item(record, position)?)?)),
+            Tail::Code(name, table) => (*name, Some(code(name, item(record, position)?, table)?)),
+            Tail::OptionalCode(name, table) => {
+                let element = code(name, item(record, position)?, table)?;
+                (*name, (!element.text.is_empty()).then_some(element))
+            }
+            Tail::Reference(name) => (
+                *name,
+                Some(reference(name, item(record, position)?, context)?),
+            ),
         };
         by_name.insert(name, element);
         position += 1;
     }
     let mut elements = Vec::with_capacity(xml_order.len());
     for name in xml_order {
-        elements.push(
+        elements.extend(
             by_name
                 .remove(name)
                 .ok_or_else(|| anyhow!("{tag} wrapper has no <{name}>"))?,
@@ -357,10 +375,15 @@ fn picture(node: &Brace, context: &ExportContext) -> Result<Element> {
     let reference = match value {
         [code] => {
             let code = number(code)?;
-            format!(
-                "StdPicture.{}",
-                std_picture_by_code(code).ok_or_else(|| anyhow!("unknown picture code {code}"))?
-            )
+            if code == 0 {
+                "0".to_string()
+            } else {
+                format!(
+                    "StdPicture.{}",
+                    std_picture_by_code(code)
+                        .ok_or_else(|| anyhow!("unknown picture code {code}"))?
+                )
+            }
         }
         [_, uuid] => {
             let uuid = atom(uuid)?;
@@ -474,7 +497,7 @@ fn command(stored: &Brace, context: &ExportContext) -> Result<Element> {
         .child(code(
             "OnMainServerUnavalableBehavior",
             item(record, 12)?,
-            &[("Auto", 0)],
+            crate::metadata_model::common::MAIN_SERVER_UNAVAILABLE_BEHAVIORS,
         )?);
     Ok(el("Command").attr("uuid", uuid).child(properties))
 }
@@ -556,14 +579,23 @@ fn information_register(row: &Brace, context: &ExportContext) -> Result<Element>
     if let Some(block) = standard_attributes(row.slot(26)?, owner, context)? {
         properties.children.push(block);
     }
+    let periodicity = code(
+        "InformationRegisterPeriodicity",
+        row.slot(18)?,
+        INFORMATION_REGISTER_PERIODICITY,
+    )?;
+    let write_mode = code("WriteMode", row.slot(19)?, WRITE_MODE)?;
+    let stored_filter = bool_text(row.slot(23)?)?.parse::<bool>()?;
+    let effective_filter = ibcmd_schema::information_register_policy::main_filter_on_period(
+        stored_filter,
+        &periodicity.text,
+        &write_mode.text,
+    )
+    .ok_or_else(|| anyhow!("unsupported information-register filter policy"))?;
     let properties = properties
-        .child(code(
-            "InformationRegisterPeriodicity",
-            row.slot(18)?,
-            INFORMATION_REGISTER_PERIODICITY,
-        )?)
-        .child(code("WriteMode", row.slot(19)?, WRITE_MODE)?)
-        .child(flag("MainFilterOnPeriod", row.slot(23)?)?)
+        .child(periodicity)
+        .child(write_mode)
+        .child(leaf("MainFilterOnPeriod", effective_filter.to_string()))
         .child(flag("IncludeHelpInContents", row.slot(22)?)?)
         .child(code(
             "DataLockControlMode",
@@ -593,11 +625,17 @@ fn information_register(row: &Brace, context: &ExportContext) -> Result<Element>
             "ExecuteAfterWriteDataHistoryVersionProcessing",
             row.slot(38)?,
         )?);
-    let plain_tail = [
+    let mut plain_tail = vec![
         Tail::Code("Indexing", INDEXING),
         Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),
         Tail::Code("DataHistory", DATA_HISTORY),
     ];
+    if modern {
+        plain_tail.push(Tail::OptionalCode(
+            "BinaryDataStorageLocationUse",
+            BINARY_DATA_STORAGE_LOCATION_USE,
+        ));
+    }
     let mut children = Vec::new();
     children.extend(children_of(&row, IR_RESOURCES, |record| {
         field("Resource", record, true, &plain_tail, owner, context)
@@ -1166,10 +1204,12 @@ pub(crate) fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
     let head = wrapped_header(parsed.slot(7)?)?;
     let full_name = format!("{owner}.Recalculation.{}", head.name);
     let mut out = ObjectNames {
+        type_definition: None,
         uuid: head.uuid.clone(),
         full_name: full_name.clone(),
         children: Vec::new(),
         types: Vec::new(),
+        string_types: Vec::new(),
     };
     for (category, position) in [("Record", 1), ("Manager", 3), ("RecordSet", 5)] {
         out.types.push(GeneratedTypeName {
@@ -1198,10 +1238,12 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     if kind == "DocumentNumerator" {
         let head = header(item(list(item(list(row)?, 1)?)?, 1)?)?;
         return Ok(ObjectNames {
+            type_definition: None,
             full_name: format!("{kind}.{}", head.name),
             uuid: head.uuid,
             children: Vec::new(),
             types: Vec::new(),
+            string_types: Vec::new(),
         });
     }
     if kind == "Recalculation" {
@@ -1301,10 +1343,12 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     let head = wrapped_header(parsed.slot(header_slot + shift)?)?;
     let full_name = format!("{kind}.{}", head.name);
     let mut out = ObjectNames {
+        type_definition: None,
         uuid: head.uuid.clone(),
         full_name: full_name.clone(),
         children: Vec::new(),
         types: Vec::new(),
+        string_types: Vec::new(),
     };
     for (category, position) in generated {
         let position = position + shift;
