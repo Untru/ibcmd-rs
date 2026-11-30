@@ -1041,6 +1041,37 @@ mod tests {
     }
 
     #[test]
+    fn native_default_action_panels_use_the_name_after_a_table_prefix() {
+        let mut owner = vec![Node::Leaf("0".to_owned()); 148];
+        owner[0] = Node::Leaf("73".to_owned());
+        owner[1] = parse_node("{274,02023637-7868-4a5f-8576-835a76e0c9ba}").unwrap();
+        owner[5] = parse_node(r#"{0,{0,{"B",1},0}}"#).unwrap();
+        owner[6] = Node::Leaf(r#""Test""#.to_owned());
+        for (slot, id, kind, suffix) in [
+            (128, 889, 10, "ПанельДействийВыделенныхСтрок"),
+            (134, 888, 11, "ДействияСтроки"),
+        ] {
+            let raw = format!(
+                concat!(
+                    "{{22,{{{},02023637-7868-4a5f-8576-835a76e0c9ba}},1,0,0,{},",
+                    r#""Test{}","#,
+                    "{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{4,4,{{0}},4}},{{8,3,0,1,100}},",
+                    "{{0,0,0}},1,{{0,1,0,1}},0,1,0,0,0,3,3,0}}"
+                ),
+                id, kind, suffix
+            );
+            owner[slot] =
+                convert_primitives(parse_node(&raw).unwrap(), &mut FormFactsV8_5_1::default());
+        }
+        assert_eq!(
+            default_action_panel_slots(&owner).collect::<Vec<_>>(),
+            [128, 134]
+        );
+        owner[6] = Node::Leaf(r#""Other""#.to_owned());
+        assert_eq!(default_action_panel_slots(&owner).next(), None);
+    }
+
+    #[test]
     fn round_trips_a_tuple_with_strings_and_base64() {
         let text = "{4,\r\n{59,0,\"a,\"\"b}\"},{#base64:QUJD\r\nREVG},{},{1,}}";
         let node = parse_node(text).unwrap();
