@@ -1492,6 +1492,10 @@ fn upgrade_button(edits: &mut XmlEdits<'_>, button: usize) -> Result<()> {
             (Some(value), _) => bail!("<Button> DefaultButton {value} has no 2.21 upgrade"),
         }
     }
+    omit_automatic_button_background(edits, button)
+}
+
+fn omit_automatic_button_background(edits: &mut XmlEdits<'_>, button: usize) -> Result<()> {
     if let Some((child, "auto")) = child_text(edits, button, "BackColor")? {
         edits.remove(child);
     }
@@ -1519,6 +1523,7 @@ fn default_button_importance(
     {
         return Ok(());
     }
+    omit_automatic_button_background(edits, button)?;
     if child_text(edits, button, "ButtonImportance")?.is_none()
         && child_text(edits, button, "DefaultButton")?.is_some_and(|(_, value)| value == "true")
     {
@@ -1864,6 +1869,26 @@ mod tests {
                 "\t\t\t<ButtonImportance>Main</ButtonImportance>\r\n\t\t</Button>",
             )
         );
+    }
+
+    #[test]
+    fn a_stored_8_5_button_omits_only_its_automatic_background() {
+        let facts = FormFactsV8_5_1 {
+            items: BTreeMap::from([("30".to_owned(), button_facts("1"))]),
+            ..FormFactsV8_5_1::default()
+        };
+        for color in ["auto", "#010203"] {
+            let background = format!("\t\t\t<BackColor>{color}</BackColor>\r\n");
+            let xml = form(&button("Default", 30, &background));
+            let (written, _) =
+                apply_form_facts_8_5_1(xml.clone(), &facts, &BTreeMap::new(), None, true).unwrap();
+            let expected = if color == "auto" {
+                xml.replace(&background, "")
+            } else {
+                xml
+            };
+            assert_eq!(written, expected);
+        }
     }
 
     #[test]
