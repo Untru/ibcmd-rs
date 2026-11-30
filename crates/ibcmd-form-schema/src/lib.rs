@@ -5148,6 +5148,11 @@ impl FormButtonCommonSchema {
 }
 
 impl FormButtonColorSchema {
+    /// XML 2.21 omits the automatic background on this stored button layout.
+    pub fn omits_automatic_background_in_2_21(item_tag: &str, revision: &str) -> bool {
+        (item_tag, revision) == ("Button", "34")
+    }
+
     /// The three colour members of a `Button`, in both of its record shapes.
     ///
     /// The 53-member record is the 52-member one with the

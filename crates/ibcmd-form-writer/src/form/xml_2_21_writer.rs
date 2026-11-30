@@ -1523,7 +1523,6 @@ fn default_button_importance(
     {
         return Ok(());
     }
-    omit_automatic_button_background(edits, button)?;
     if child_text(edits, button, "ButtonImportance")?.is_none()
         && child_text(edits, button, "DefaultButton")?.is_some_and(|(_, value)| value == "true")
     {
@@ -1697,6 +1696,12 @@ pub fn apply_form_facts_8_5_1(
                     "<Border width=\"{width}\">\r\n\t<v8ui:style xsi:type=\"v8ui:ControlBorderType\">{}</v8ui:style>\r\n</Border>\r\n",
                     style.xml_value()
                 ))?;
+            }
+            if ibcmd_form_schema::FormButtonColorSchema::omits_automatic_background_in_2_21(
+                &edits.elements[element].tag,
+                &item.revision,
+            ) {
+                omit_automatic_button_background(&mut edits, element)?;
             }
             if writes_default_button_importance {
                 default_button_importance(&mut edits, element, item)?;
@@ -1874,7 +1879,7 @@ mod tests {
     #[test]
     fn a_stored_8_5_button_omits_only_its_automatic_background() {
         let facts = FormFactsV8_5_1 {
-            items: BTreeMap::from([("30".to_owned(), button_facts("1"))]),
+            items: BTreeMap::from([("30".to_owned(), button_facts("2"))]),
             ..FormFactsV8_5_1::default()
         };
         for color in ["auto", "#010203"] {
