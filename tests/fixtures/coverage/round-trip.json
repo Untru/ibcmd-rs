@@ -1,25 +1,8 @@
 {
   "xml-cf-xml": {
-    "8.3.27.2214/combined": {
-      "gaps": {
-        "CommonForms/CovTableAllowRootChoice_true": "#594 #632: CommonForms/CovTableAllowRootChoice_true/Ext/Form.xml differs",
-        "CommonForms/CovTableChoiceFoldersAndItems_Folders": "#594 #632: CommonForms/CovTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
-        "StyleItems/CovType_Font": "#550: StyleItems/CovType_Font.xml differs"
-      }
-    },
-    "8.3.27.2342/combined": {
-      "gaps": {
-        "StyleItems/CovType_Font": "#550: StyleItems/CovType_Font.xml differs"
-      }
-    },
     "8.5.1.1150/combined": {
       "gaps": {
-        "CommonForms/CovCompatTableAllowRootChoice_true": "#594 #632: CommonForms/CovCompatTableAllowRootChoice_true/Ext/Form.xml differs",
-        "CommonForms/CovCompatTableChoiceFoldersAndItems_Folders": "#594 #632: CommonForms/CovCompatTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
-        "CommonForms/CovTableAllowRootChoice_true": "#594 #632: CommonForms/CovTableAllowRootChoice_true/Ext/Form.xml differs",
-        "CommonForms/CovTableChoiceFoldersAndItems_Folders": "#594 #632: CommonForms/CovTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
-        "CommonTemplates/CovCompositionStandardPictures": "#618: CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml differs",
-        "StyleItems/CovType_Font": "#550: StyleItems/CovType_Font.xml differs"
+        "CommonTemplates/CovCompositionStandardPictures": "#618: CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml differs"
       }
     },
     "8.5.1.1529/combined": {
@@ -97,8 +80,6 @@
         "CovPictureFieldBackgroundShowMode_ShowAndDontIncreaseSize": "#680: CommonForms/CovPictureFieldBackgroundShowMode_ShowAndDontIncreaseSize/Ext/Form.xml differs",
         "CovRadioButtonFieldHorizontalAlign_Left": "#680: CommonForms/CovRadioButtonFieldHorizontalAlign_Left/Ext/Form.xml differs",
         "CovSpreadSheetDocumentFieldCellActionsButtonViewMode_DontShow": "#680: CommonForms/CovSpreadSheetDocumentFieldCellActionsButtonViewMode_DontShow/Ext/Form.xml differs",
-        "CovTableAllowRootChoice_true": "#680: CommonForms/CovTableAllowRootChoice_true/Ext/Form.xml differs",
-        "CovTableChoiceFoldersAndItems_Folders": "#680: CommonForms/CovTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
         "CovTableMobileDeviceTableType_Cards": "#680: CommonForms/CovTableMobileDeviceTableType_Cards/Ext/Form.xml differs"
       }
     },
@@ -170,26 +151,9 @@
     }
   },
   "xml-file-infobase-xml": {
-    "8.3.27.2214/combined": {
-      "gaps": {
-        "CommonForms/CovTableAllowRootChoice_true": "#594 #632: CommonForms/CovTableAllowRootChoice_true/Ext/Form.xml differs",
-        "CommonForms/CovTableChoiceFoldersAndItems_Folders": "#594 #632: CommonForms/CovTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
-        "StyleItems/CovType_Font": "#550: StyleItems/CovType_Font.xml differs"
-      }
-    },
-    "8.3.27.2342/combined": {
-      "gaps": {
-        "StyleItems/CovType_Font": "#550: StyleItems/CovType_Font.xml differs"
-      }
-    },
     "8.5.1.1150/combined": {
       "gaps": {
-        "CommonForms/CovCompatTableAllowRootChoice_true": "#594 #632: CommonForms/CovCompatTableAllowRootChoice_true/Ext/Form.xml differs",
-        "CommonForms/CovCompatTableChoiceFoldersAndItems_Folders": "#594 #632: CommonForms/CovCompatTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
-        "CommonForms/CovTableAllowRootChoice_true": "#594 #632: CommonForms/CovTableAllowRootChoice_true/Ext/Form.xml differs",
-        "CommonForms/CovTableChoiceFoldersAndItems_Folders": "#594 #632: CommonForms/CovTableChoiceFoldersAndItems_Folders/Ext/Form.xml differs",
-        "CommonTemplates/CovCompositionStandardPictures": "#618: CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml differs",
-        "StyleItems/CovType_Font": "#550: StyleItems/CovType_Font.xml differs"
+        "CommonTemplates/CovCompositionStandardPictures": "#618: CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml differs"
       }
     },
     "8.5.1.1529/combined": {

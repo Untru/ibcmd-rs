@@ -1,8 +1,11 @@
 {
   "equal": [
+    "CovOwnedBindingCatalog",
     "CovOwnedCatalogTemplate",
+    "CovOwnedDefinedCatalog",
     "CovOwnedProducts",
     "CovOwnedProductsAlt",
+    "CovOwnedUnionCatalog",
     "CovOwnedUnits",
     "configuration"
   ]

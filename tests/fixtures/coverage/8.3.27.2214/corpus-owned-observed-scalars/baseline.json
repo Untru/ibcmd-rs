@@ -1,5 +1,7 @@
 {
   "equal": [
+    "CovObservedOwner",
+    "CovOwnedScalarTemplate",
     "configuration"
   ]
 }

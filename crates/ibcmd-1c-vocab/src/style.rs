@@ -67,7 +67,7 @@ pub fn standard_style_item_code_for_name(name: &str) -> Option<i32> {
 }
 
 const STANDARD_STYLE_ITEM_CODES: &[i32] = &[
-    -1, -11, -3, -15, -7, -13, -21, -10, -14, -23, -24, -16, -17, -22, -25, -26, -27, -28, -18,
+    -1, -3, -7, -21, -10, -11, -14, -15, -13, -23, -24, -16, -17, -22, -25, -26, -27, -28, -18,
     -20, -30, -31, -32, -33, -34, -35, -36, -37, -38, -44, -42, -43, -46, -47, -48, -50, -51, -52,
     -53, -54, -55, -56, -57, -59,
 ];
@@ -271,5 +271,45 @@ pub fn style_win_color_name(code: i32) -> Option<&'static str> {
         27 => Some("win:GradientActiveCaption"),
         28 => Some("win:GradientInactiveCaption"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_style_items_match_native_1c_export_order() {
+        let codes = [-1, -3, -7, -21, -10, -11, -14, -15, -13, -23];
+        let orders: Vec<(usize, &str)> = codes
+            .into_iter()
+            .map(|code| standard_style_item_for_code(code).expect("known standard style code"))
+            .collect();
+        let names: Vec<&str> = orders.iter().map(|(_, name)| *name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "FormBackColor",
+                "FormTextColor",
+                "ButtonBackColor",
+                "ButtonTextColor",
+                "FieldBackColor",
+                "FieldTextColor",
+                "FieldSelectionBackColor",
+                "FieldSelectedTextColor",
+                "FieldAlternativeBackColor",
+                "ToolTipBackColor",
+            ]
+        );
+        for window in orders.windows(2) {
+            assert!(
+                window[0].0 < window[1].0,
+                "expected {} ({}) before {} ({})",
+                window[0].1,
+                window[0].0,
+                window[1].1,
+                window[1].0
+            );
+        }
     }
 }

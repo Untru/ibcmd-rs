@@ -694,13 +694,9 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
             stage_timing::report(started.elapsed(), parallel::io_bound_worker_count())
         );
     }
-    let stubs = stub_rows(
-        &context,
-        &objects
-            .iter()
-            .flat_map(|object| object.rows.iter().map(|row| row.file_name.as_str()))
-            .collect(),
-    )?;
+    // Native `ibcmd config import` does not synthesize deleted-part stub rows
+    // from `ConfigDumpInfo.xml` when no XML file exists on disk.
+    let stubs = StubRows::default();
     let names = objects
         .iter()
         .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))

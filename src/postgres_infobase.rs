@@ -331,6 +331,11 @@ mod tests {
 
     #[test]
     fn an_import_locks_both_tables_before_reading_its_base() {
+        if crate::test_process::isolated_engine_test(
+            "postgres_infobase::tests::an_import_locks_both_tables_before_reading_its_base",
+        ) {
+            return;
+        }
         use crate::cli::{
             InfobaseConfigFormat, InfobaseConfigSourceVersion, InfobaseImportStageMode,
             InfobaseImportVerify,
@@ -353,6 +358,7 @@ mod tests {
             password: None,
             password_env: "UNUSED_SYNTHETIC_IB_PASSWORD".into(),
             sqlcmd: None,
+            trust_server_certificate: false,
             replace_config_save: true,
             allow_non_lab: true,
             batch_size: None,

@@ -771,6 +771,8 @@ pub struct InfobaseConfigExportArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client, as ibcmd-rs 0.2 did (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
+    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
+    pub trust_server_certificate: bool,
     /// Clear a non-empty output directory first (the research round trip).
     /// The drop-in export refuses one, as the platform's own export does.
     /// Export this configuration extension instead of the configuration
@@ -833,6 +835,8 @@ pub struct InfobaseConfigImportArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client, as ibcmd-rs 0.2 did (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
+    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
+    pub trust_server_certificate: bool,
     /// Replace existing ConfigSave rows before staging import rows (an
     /// import always does, as the platform's own does).
     pub replace_config_save: bool,
@@ -882,6 +886,8 @@ pub struct InfobaseConfigSaveArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
+    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
+    pub trust_server_certificate: bool,
     /// `--db`: the database configuration (Config) instead of the main one.
     pub database_configuration: bool,
     /// Replace an existing file.

@@ -378,6 +378,7 @@ pub fn export_args(request: &ExportRequest) -> InfobaseConfigExportArgs {
         password_env: "IBCMD_USER_PSW".to_string(),
         // the built-in SQL Server client, unless `--sqlcmd` asks for sqlcmd.exe
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         extension: request.extension.clone(),
         overwrite: false,
         count_files: common.report.is_some(),
@@ -414,6 +415,7 @@ pub fn import_args(request: &ImportRequest) -> InfobaseConfigImportArgs {
         password_env: "IBCMD_USER_PSW".to_string(),
         // the built-in SQL Server client, unless `--sqlcmd` asks for sqlcmd.exe
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         // An import replaces the saved configuration, as the platform's does.
         replace_config_save: true,
         allow_non_lab: true,
@@ -470,6 +472,7 @@ pub fn save_args(request: &SaveRequest) -> InfobaseConfigSaveArgs {
             .clone()
             .unwrap_or_else(|| "IBCMD_DB_PSW".to_string()),
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         database_configuration: request.database_configuration,
         // Saving to a file that exists replaces it, as saving a file does;
         // the old one stays whole until the new one is complete. The

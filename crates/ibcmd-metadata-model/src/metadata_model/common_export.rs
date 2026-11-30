@@ -405,34 +405,37 @@ fn style_item(payload: &Brace, names: &NameIndex) -> Result<Element> {
     let fields = record(payload, "3", "StyleItem")?;
     let head = header(item(fields, 3)?)?;
     let value = item(fields, 2)?;
-    let (type_name, element) = match atom(item(fields, 1)?)? {
-        "0" => (
-            "Color",
-            leaf(
-                "Value",
-                color_text(typed_payload(value, COLOR_TYPE)?, names)?,
-            )
-            .attr("type", "v8ui:Color"),
-        ),
-        "1" => {
+    let kind_raw = atom(item(fields, 1)?)?;
+    const STYLE_ITEM_TYPES: [&str; 3] = ["Color", "Font", "Border"];
+    let type_name = kind_raw
+        .parse::<usize>()
+        .ok()
+        .and_then(|idx| STYLE_ITEM_TYPES.get(idx).copied())
+        .ok_or_else(|| anyhow!("unknown style item kind {kind_raw}"))?;
+    let value_fields = list(value)?;
+    let value_type = atom(item(value_fields, 1)?)?;
+    let element = match value_type {
+        COLOR_TYPE => leaf(
+            "Value",
+            color_text(typed_payload(value, COLOR_TYPE)?, names)?,
+        )
+        .attr("type", "v8ui:Color"),
+        FONT_TYPE => {
             let mut element = el("Value").attr("type", "v8ui:Font");
             for (key, text) in font_attributes(typed_payload(value, FONT_TYPE)?, names)? {
                 element = element.attr(key, text);
             }
-            ("Font", element)
+            element
         }
-        "2" => {
+        BORDER_TYPE => {
             let border = list(typed_payload(value, BORDER_TYPE)?)?;
             let style = code_text(item(border, 3)?, BORDER_STYLES)?;
-            (
-                "Border",
-                el("Value")
-                    .attr("type", "v8ui:Border")
-                    .attr("width", atom(item(border, 4)?)?)
-                    .child(leaf("v8ui:style", style).attr("type", "v8ui:ControlBorderType")),
-            )
+            el("Value")
+                .attr("type", "v8ui:Border")
+                .attr("width", atom(item(border, 4)?)?)
+                .child(leaf("v8ui:style", style).attr("type", "v8ui:ControlBorderType"))
         }
-        other => bail!("unknown style item kind {other}"),
+        other => bail!("unknown style item value type {other}"),
     };
     let properties = header_properties(&head)?
         .child(leaf("Type", type_name))
