@@ -1,6 +1,6 @@
 //! `DBSchema`: the table structure of the infobase, and the SQL it stands for.
 //!
-//! `DBSchema.SerializedData` (equal to `SchemaStorage.CurrentSchema` of `SchemaID 0`) is brace text
+//! `DBSchema.SerializedData` and `SchemaStorage.CurrentSchema` of `SchemaID 0` are brace text
 //! `{0,{<count>,<table>,...}}`; `SchemaStorage.NewGenCreated` has the same shape. The platform creates
 //! the tables and indexes from it, so the text is enough to regenerate them.
 //!
@@ -70,6 +70,18 @@ impl DbSchema {
         Ok(Self {
             tables: tables.to_vec(),
         })
+    }
+
+    /// Parses the live main schema for planning an apply. On 8.3.27.2342 a
+    /// restored configuration can have six-field indexes in CurrentSchema,
+    /// while DBSchema stores those same fields followed by `{0},0,0`.
+    /// A native apply writes the long representation to both schema rows.
+    pub fn for_apply(text: &[u8]) -> Result<Self> {
+        let mut schema = Self::parse(text)?;
+        for table in &mut schema.tables {
+            normalize_stored_indexes(table)?;
+        }
+        Ok(schema)
     }
 
     /// The text with its BOM, as the platform lays it out.
@@ -145,6 +157,23 @@ impl DbSchema {
             _ => self.tables.push(entry),
         }
     }
+}
+
+fn normalize_stored_indexes(table: &mut Brace) -> Result<()> {
+    TableView::new(table)?;
+    let parts = table.as_list_mut().context("a table entry is not a list")?;
+    let indexes = parts[6].as_list_mut().context("a table has no index list")?;
+    for index in indexes.iter_mut().skip(1) {
+        let entries = index.as_list_mut().context("an index is not a list")?;
+        if entries.len() == 6 {
+            entries.extend([brace_list![Brace::num(0)], Brace::num(0), Brace::num(0)]);
+        }
+    }
+    let subtables = parts[5].as_list_mut().context("a table has no sub-table list")?;
+    for subtable in subtables.iter_mut().skip(1) {
+        normalize_stored_indexes(subtable)?;
+    }
+    Ok(())
 }
 
 fn table_name(table: &Brace) -> Option<&str> {
@@ -1295,4 +1324,19 @@ fn signed(node: &Brace, what: &str) -> Result<i64> {
     node.as_atom()
         .and_then(|text| text.parse::<i64>().ok())
         .with_context(|| format!("{what} is not a number"))
+}
+
+#[cfg(test)]
+mod apply_schema_tests {
+    use super::*;
+
+    #[test]
+    fn converts_restored_main_and_nested_index_entries_to_the_apply_format() {
+        let short = br#"{0,{1,{"Reference123","N",123,"",{0},{1,{"VT4","I",0,"Reference123",{0},{0},{1,{"BySub",0,{0},0,1,0}},1,"S",{0},{0},"",0,0}},{1,{"ByMain",1,{0},0,0,0}},1,"R",{0},{0},"",0,0}}}"#;
+        let native = br#"{0,{1,{"Reference123","N",123,"",{0},{1,{"VT4","I",0,"Reference123",{0},{0},{1,{"BySub",0,{0},0,1,0,{0},0,0}},1,"S",{0},{0},"",0,0}},{1,{"ByMain",1,{0},0,0,0,{0},0,0}},1,"R",{0},{0},"",0,0}}}"#;
+        let upgraded = DbSchema::for_apply(short).unwrap();
+        assert_eq!(upgraded, DbSchema::parse(native).unwrap());
+        assert_eq!(DbSchema::for_apply(native).unwrap(), upgraded);
+        assert_ne!(DbSchema::parse(short).unwrap(), upgraded);
+    }
 }

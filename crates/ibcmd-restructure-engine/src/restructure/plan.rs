@@ -1078,7 +1078,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         .collect();
     check_deleted(&inputs.staged, &removed_everywhere)?;
 
-    let schema = DbSchema::parse(&inputs.schema).context("the stored DBSchema")?;
+    let schema = DbSchema::for_apply(&inputs.schema).context("the stored main schema")?;
     let main_names = DbNames::parse_row(&inputs.main_names).context("the stored DBNames")?;
     let extension_names = inputs
         .extension_names
