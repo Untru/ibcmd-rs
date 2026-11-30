@@ -1,0 +1,20 @@
+{
+  "equal": [
+    "CovFormattedNestedDefault",
+    "CovFormattedNestedEnabledFalse",
+    "CovFormattedNestedReadOnlyTrue",
+    "CovFormattedNestedStyleFont",
+    "CovFormattedNestedUserVisibleFalse",
+    "CovFormattedNestedUserVisibleTrue",
+    "CovFormattedNestedVisibleFalse",
+    "CovFormattedRootDefault",
+    "CovFormattedRootEnabledFalse",
+    "CovFormattedRootReadOnlyTrue",
+    "CovFormattedRootStyleFont",
+    "CovFormattedRootUserVisibleFalse",
+    "CovFormattedRootUserVisibleTrue",
+    "CovFormattedRootVisibleFalse",
+    "CovManagedFormTemplate",
+    "configuration"
+  ]
+}
