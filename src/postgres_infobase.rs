@@ -461,7 +461,7 @@ mod xml_copy_tests {
 
     fn wire_queries(
         reply: CopyReply,
-        run: impl FnOnce(&ConnectionConfig) -> Result<InfobaseConfigImportReport>,
+        run: impl FnOnce(&ConnectionConfig) -> Result<()>,
     ) -> Vec<String> {
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
@@ -558,10 +558,18 @@ mod xml_copy_tests {
         match reply {
             CopyReply::Complete => assert!(result.is_ok(), "{result:?}"),
             CopyReply::Error => {
-                assert!(format!("{:#}", result.unwrap_err()).contains("synthetic COPY failure"))
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("synthetic COPY failure"),
+                    "{error:#}"
+                );
             }
             CopyReply::Short => {
-                assert!(format!("{:#}", result.unwrap_err()).contains("COPY acknowledged 1 of"))
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("COPY acknowledged 1 of 2 rows"),
+                    "{error:#}"
+                );
             }
         }
         queries
@@ -630,15 +638,29 @@ mod xml_copy_tests {
     fn an_import_locks_both_tables_before_reading_its_base() {
         let args = xml_args();
         assert_locked_stage(&wire_queries(CopyReply::Complete, |config| {
-            import(config, &args)
+            import(config, &args).map(|_| ())
         }));
     }
 
     #[test]
     fn a_rejected_copy_rolls_back_the_stage_replacement() {
-        let args = xml_args();
+        let rows = ["first", "second"].map(|name| ConfigRow {
+            file_name: name.into(),
+            part_no: 0,
+            creation: Timestamp::now_utc(),
+            modified: Timestamp::now_utc(),
+            attributes: 0,
+            data_size: 1,
+            binary: vec![0xab],
+        });
         for reply in [CopyReply::Error, CopyReply::Short] {
-            let queries = wire_queries(reply, |config| import(config, &args));
+            let queries = wire_queries(reply, |config| {
+                let target = config.postgres()?.context("synthetic PostgreSQL target")?;
+                PgClient::new(target).with_session(|connection| {
+                    begin_stage(connection)?;
+                    write_xml_stage(connection, &rows).map(|_| ())
+                })
+            });
             assert!(queries.iter().any(|sql| sql == "DELETE FROM configsave"));
             assert_eq!(queries.last().map(String::as_str), Some("ROLLBACK"));
             assert!(!queries.iter().any(|sql| sql == "COMMIT"));
