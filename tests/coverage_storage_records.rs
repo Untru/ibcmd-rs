@@ -722,3 +722,339 @@ fn coverage_empty_html_stored_record_has_a_precise_known_gap() {
         let _: Value = serde_json::from_slice(&bytes).unwrap();
     }
 }
+
+#[test]
+fn native_root_85_scroll_overlay_preserves_the_complete_stored_body() {
+    let set = coverage_paths::root().join("coverage/8.5.1.1150/corpus-form-settings");
+    let metadata =
+        fs::read_to_string(set.join("native/CommonForms/CovVerticalScrollAlways.xml")).unwrap();
+    let uuid = metadata
+        .split("<CommonForm uuid=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let cf = decode(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
+    let position = reader
+        .index()
+        .entries
+        .iter()
+        .position(|entry| entry.name == format!("{uuid}.0"))
+        .unwrap();
+    let packed = reader.read_entry_data(position).unwrap().unwrap();
+    let original = ibcmd_form_writer::parse_form_body_blob(&packed).unwrap();
+    let fields = ibcmd_form_body::record_text::scan_braced_fields(&original.layout, 0).unwrap();
+    assert_eq!(&original.layout[fields[0].clone()], "59");
+    let start = fields.len() - 36;
+    assert_eq!(&original.layout[fields[start + 22].clone()], "{59,0}");
+    for (mode, qualifier, value) in [
+        ("use", "1", "1"),
+        ("useIfNecessary", "2", "2"),
+        ("useWithoutStretch", "0", "3"),
+    ] {
+        let xml = format!(
+            "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\"><VerticalScroll>{mode}</VerticalScroll></Form>"
+        );
+        let updated =
+            ibcmd_metadata_blob::pack_form_body_blob_from_form_xml(&packed, xml.as_bytes(), None)
+                .unwrap();
+        let actual = ibcmd_form_writer::parse_form_body_blob(&updated.blob).unwrap();
+        let mut expected = original.clone();
+        expected
+            .layout
+            .replace_range(fields[start + 15].clone(), value);
+        expected
+            .layout
+            .replace_range(fields[start + 5].clone(), qualifier);
+        assert_eq!(
+            actual, expected,
+            "{mode}: complete native body including opaque trailing fields"
+        );
+    }
+}
+
+#[test]
+fn stored_nonperiodic_register_main_filter_matches_native_descriptor() {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext,
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::compatibility,
+    };
+    for (platform, version) in [("8.3.27.2342", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("informationregisters");
+        let native = set.join("native");
+        let path = "InformationRegisters/CovMainFilterOnPeriod_true.xml";
+        let context = DescriptorContext::new(&native, version).unwrap();
+        let object = context
+            .index
+            .objects
+            .get("InformationRegister.CovMainFilterOnPeriod_true")
+            .unwrap();
+        let cf = decode(&fs::read(set.join("configuration.cf.b64")).unwrap());
+        let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
+        let position = reader
+            .index()
+            .entries
+            .iter()
+            .position(|entry| entry.name == object.uuid)
+            .unwrap();
+        let packed = reader.read_entry_data(position).unwrap().unwrap();
+        let row = ibcmd_cf::payload::decode_payload(
+            PayloadEncoding::RawDeflate,
+            &packed,
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        let exported = export_descriptor(
+            "InformationRegister",
+            row.bytes(),
+            &ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: version.into(),
+                compat: compatibility(&context),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            exported.as_bytes(),
+            fs::read(native.join(path)).unwrap(),
+            "{platform}/{path}: complete native descriptor"
+        );
+    }
+}
+
+#[test]
+fn catalog_additional_indexes_compile_and_reexport_the_complete_native_body() {
+    use crate::coverage_corpus::TempDirectory;
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-catalog-additional-index");
+        let native = set.join("native");
+        let work = TempDirectory::new();
+        let binary = env!("CARGO_BIN_EXE_ibcmd-rs");
+        let cf = work.0.join("compiled.cf");
+        let output = Command::new(binary)
+            .args(["cf", "bootstrap", "--base-free"])
+            .arg(&native)
+            .arg(&cf)
+            .args(["--platform", platform])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{platform}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let exported = work.0.join("export");
+        let output = Command::new(binary)
+            .args(["cf", "export"])
+            .arg(&cf)
+            .arg(&exported)
+            .args(["--source-version", version])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{platform}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let target = "Catalogs/CovIndexedCatalog/Ext/AdditionalIndexes.xml";
+        assert_eq!(
+            fs::read(exported.join(target)).unwrap(),
+            fs::read(native.join(target)).unwrap(),
+            "{platform}: complete AdditionalIndexes.xml"
+        );
+    }
+}
+
+#[test]
+fn mobile_permission_messages_round_trip_the_complete_configuration() {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor,
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::compatibility,
+    };
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let native = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-mobile-permission-messages/native");
+        let expected = fs::read(native.join("Configuration.xml")).unwrap();
+        let context = DescriptorContext::new(&native, version).unwrap();
+        let row = compile_descriptor(
+            "Configuration",
+            std::path::Path::new("Configuration.xml"),
+            &expected,
+            &context,
+        )
+        .unwrap();
+        let actual = export_descriptor(
+            "Configuration",
+            &row,
+            &ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: version.into(),
+                compat: compatibility(&context),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            actual.as_bytes(),
+            expected,
+            "{platform}: complete Configuration.xml including permission description"
+        );
+        for mutation in 0..9 {
+            let mut damaged = ibcmd_restructure::brace::parse_row(&row).unwrap();
+            assert_eq!(mutate_mobile_permission_record(&mut damaged, mutation), 1);
+            let bytes = ibcmd_restructure::brace::serialize_row(&damaged);
+            assert!(
+                export_descriptor(
+                    "Configuration",
+                    &bytes,
+                    &ExportContext {
+                        names: NameIndex::from_config_index(&context.index),
+                        version: version.into(),
+                        compat: compatibility(&context),
+                    }
+                )
+                .is_err(),
+                "{platform}: malformed mobile record {mutation} must refuse"
+            );
+        }
+    }
+}
+
+fn mutate_mobile_permission_record(
+    node: &mut ibcmd_restructure::brace::Brace,
+    mutation: usize,
+) -> usize {
+    use ibcmd_restructure::brace::Brace;
+    fn is_message(node: &Brace) -> bool {
+        matches!(node, Brace::List(items) if matches!(items.as_slice(), [Brace::Atom(id), Brace::List(description)] if id == "0" && description.iter().any(|value| value.as_str() == Some("Coverage permission"))))
+    }
+    let is_target = is_message(node);
+    let Brace::List(items) = node else {
+        return 0;
+    };
+    if mutation == 6
+        && let Some(position) = items.iter().position(is_message)
+    {
+        let message = items[position].clone();
+        let pairs = items[1].as_atom().unwrap().parse::<usize>().unwrap();
+        let tail = ibcmd_schema::configuration_mobile::functionality_tail_start(pairs).unwrap();
+        items[tail] = Brace::num(2);
+        items.push(message);
+        return 1;
+    }
+    if is_target {
+        match mutation {
+            0 => items[0] = Brace::num(999),
+            1 => items.push(Brace::num(0)),
+            _ => {
+                let Brace::List(description) = &mut items[1] else {
+                    unreachable!()
+                };
+                match mutation {
+                    2 => description[0] = Brace::num(2),
+                    3 => {
+                        description[0] = Brace::num(2);
+                        description.extend([Brace::str("ru"), Brace::str("duplicate")]);
+                    }
+                    4 => description[1] = Brace::str(""),
+                    5 => description[2] = Brace::num(7),
+                    7 => {
+                        description[2] =
+                            Brace::str("different from the legacy capability description")
+                    }
+                    8 => description[2] = Brace::str("Coverage\r\n permission"),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        return 1;
+    }
+    items
+        .iter_mut()
+        .map(|item| mutate_mobile_permission_record(item, mutation))
+        .sum()
+}
+
+#[test]
+fn mobile_permission_control_variants_keep_complete_native_configuration_xml() {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor,
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::compatibility,
+    };
+    // These edits reproduce the fourteen one-permission native controls and
+    // the empty/multiple-description controls on both installed platforms.
+    fn message(name: &str, content: Option<&str>) -> String {
+        let description = match content {
+            None => "\t\t\t\t\t<app:description/>".to_owned(),
+            Some(content) => format!(
+                "\t\t\t\t\t<app:description>\r\n\t\t\t\t\t\t<v8:item>\r\n\t\t\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t\t\t<v8:content>{content}</v8:content>\r\n\t\t\t\t\t\t</v8:item>\r\n\t\t\t\t\t</app:description>"
+            ),
+        };
+        format!(
+            "\t\t\t\t<app:permissionMessage>\r\n\t\t\t\t\t<app:permission>{name}</app:permission>\r\n{description}\r\n\t\t\t\t</app:permissionMessage>"
+        )
+    }
+    for (platform, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1150", "2.21")] {
+        let native = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join("corpus-mobile-permission-messages/native");
+        let original =
+            String::from_utf8(fs::read(native.join("Configuration.xml")).unwrap()).unwrap();
+        let context = DescriptorContext::new(&native, version).unwrap();
+        let start = original.find("\t\t\t\t<app:permissionMessage>").unwrap();
+        let end = start
+            + original[start..].find("</app:permissionMessage>").unwrap()
+            + "</app:permissionMessage>".len();
+        let mut variants = ibcmd_schema::configuration_mobile::PERMISSIONS
+            .iter()
+            .map(|(_, name)| message(name, Some("Coverage permission")))
+            .collect::<Vec<_>>();
+        variants.push(message("Biometrics", None));
+        variants.push(format!(
+            "{}\r\n{}",
+            message("Biometrics", Some(" leading &amp; trailing ")),
+            message("Camera", Some("line1\nline2 &lt;value&gt;"))
+        ));
+        for (case, fragment) in variants.iter().enumerate() {
+            let mut expected = original.clone();
+            expected.replace_range(start..end, fragment);
+            let row = compile_descriptor(
+                "Configuration",
+                std::path::Path::new("Configuration.xml"),
+                expected.as_bytes(),
+                &context,
+            )
+            .unwrap();
+            let actual = export_descriptor(
+                "Configuration",
+                &row,
+                &ExportContext {
+                    names: NameIndex::from_config_index(&context.index),
+                    version: version.into(),
+                    compat: compatibility(&context),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                actual.as_bytes(),
+                expected.as_bytes(),
+                "{platform}: native control {case}, complete Configuration.xml"
+            );
+        }
+    }
+}

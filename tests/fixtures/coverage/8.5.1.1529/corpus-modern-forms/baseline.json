@@ -1,7 +1,13 @@
 {
   "equal": [
+    "CovModernBrokenTilt",
     "CovModernCollapseUse",
     "CovModernFormTemplate",
+    "CovModernModeTaxi",
+    "CovModernModeVersion85",
+    "CovModernParentButton",
+    "CovModernReducedText",
+    "CovModernSheetFormattedString",
     "configuration"
   ]
 }
