@@ -930,7 +930,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         && let Some((kind, _)) = owner_reference.split_once('.')
         && let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
     {
-        translate_form_standard_attribute_data_paths(&mut child_items, pairs);
+        translate_form_standard_attribute_data_paths(&mut child_items, pairs, kind != "Catalog");
     }
     let started = Instant::now();
     let xml = match format_form_body_open_xml_with_dcs_profiles(
@@ -8654,15 +8654,17 @@ pub fn form_dynamic_list_std_attribute_pairs(
 
 /// The platform writes a standard attribute of the form's owner by its
 /// canonical (English) name; a stored item name is localized. A dynamic-list
-/// twin marker is not written for such an attribute either: the primary name
-/// alone is what the platform spells.
+/// twin may use the primary name alone. Native catalog forms retain both
+/// names for unresolved columns with a stored localized twin.
 fn translate_form_standard_attribute_data_paths(
     items: &mut [FormChildItem],
     pairs: &[(&str, &str)],
+    collapse_list_twins: bool,
 ) {
     for item in items {
         let translated = item.data_path.as_deref().and_then(|path| {
-            if let Some(body) = path.strip_prefix('~')
+            if collapse_list_twins
+                && let Some(body) = path.strip_prefix('~')
                 && let Some((primary, secondary)) = body.split_once('~')
                 && primary.rsplit_once('.').map(|(prefix, _)| prefix)
                     == secondary.rsplit_once('.').map(|(prefix, _)| prefix)
@@ -8685,7 +8687,11 @@ fn translate_form_standard_attribute_data_paths(
         if let Some(translated) = translated {
             item.data_path = Some(translated);
         }
-        translate_form_standard_attribute_data_paths(&mut item.child_items, pairs);
+        translate_form_standard_attribute_data_paths(
+            &mut item.child_items,
+            pairs,
+            collapse_list_twins,
+        );
     }
 }
 
