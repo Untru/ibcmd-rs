@@ -772,6 +772,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         &attributes,
         &child_item_indexes.bound_attribute_id_by_table_id,
         context.metadata_field_declarations,
+        context.dcs_target_profile.as_str(),
     );
     resolve_form_choice_form_references(
         &mut child_items,
@@ -30435,6 +30436,7 @@ fn retain_form_table_list_owned_commands(
     attributes: &[FormAttribute],
     bound_attribute_id_by_table_id: &BTreeMap<String, String>,
     declarations: Option<&MetadataFieldDeclarationIndex>,
+    xml_profile: &str,
 ) {
     for item in items.iter_mut() {
         if item.tag == "Table" && !item.command_set_excluded_commands.is_empty() {
@@ -30442,6 +30444,7 @@ fn retain_form_table_list_owned_commands(
             let selection_mode = item.table_selection_mode;
             item.command_set_excluded_commands.retain(|command| {
                 form_table_declares_own_standard_command(command, choice_mode, selection_mode)
+                    && FormTableSchema::writes_excluded_command(command, xml_profile)
             });
             if let Some(attribute) =
                 bound_attribute_id_by_table_id
@@ -30479,6 +30482,7 @@ fn retain_form_table_list_owned_commands(
             attributes,
             bound_attribute_id_by_table_id,
             declarations,
+            xml_profile,
         );
     }
 }
