@@ -162,14 +162,18 @@ impl DbSchema {
 fn normalize_stored_indexes(table: &mut Brace) -> Result<()> {
     TableView::new(table)?;
     let parts = table.as_list_mut().context("a table entry is not a list")?;
-    let indexes = parts[6].as_list_mut().context("a table has no index list")?;
+    let indexes = parts[6]
+        .as_list_mut()
+        .context("a table has no index list")?;
     for index in indexes.iter_mut().skip(1) {
         let entries = index.as_list_mut().context("an index is not a list")?;
         if entries.len() == 6 {
             entries.extend([brace_list![Brace::num(0)], Brace::num(0), Brace::num(0)]);
         }
     }
-    let subtables = parts[5].as_list_mut().context("a table has no sub-table list")?;
+    let subtables = parts[5]
+        .as_list_mut()
+        .context("a table has no sub-table list")?;
     for subtable in subtables.iter_mut().skip(1) {
         normalize_stored_indexes(subtable)?;
     }
