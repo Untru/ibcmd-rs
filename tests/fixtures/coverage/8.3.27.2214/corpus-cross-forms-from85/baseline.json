@@ -1,6 +1,7 @@
 {
   "equal": [
     "CovCompatibleFormTemplate",
-    "CovCompatiblePictureFont"
+    "CovCompatiblePictureFont",
+    "CovCompatibleTable"
   ]
 }

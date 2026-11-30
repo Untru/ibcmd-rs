@@ -3964,7 +3964,7 @@ fn stage_source_objects_patch(
     // objects it lacks, the descriptors that differ, the removals
     // (`override_stage`). Only a bulk stage against a database can.
     let overriding = !args.per_row && !offline;
-    let plan = if overriding {
+    let mut plan = if overriding {
         timed_stage_step("compare the tree with the target", || {
             override_stage::plan(args, &sql)
         })?
@@ -3974,6 +3974,13 @@ fn stage_source_objects_patch(
     if let Some(selection) = selection {
         selection.refuse_added(&plan.added)?;
     }
+    // A sparse file import can patch a changed descriptor against the target.
+    // Compiling a replacement descriptor needs the whole configuration context.
+    // Prove the patch reproduces the selected files before publishing it.
+    let verify_sparse_patch = selection.is_some()
+        && !plan.changed.is_empty()
+        && !args.source_root.join("Configuration.xml").try_exists()?;
+    let can_build = overriding && !verify_sparse_patch;
     let leave_to_the_build =
         |xml: &PathBuf| plan.is_added(&source_relative_path(&args.source_root, xml));
     let metadata_xmls = metadata_xmls
@@ -4024,7 +4031,7 @@ fn stage_source_objects_patch(
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
         match timed_stage_step("compare the tree with the target's export", || {
-            delta_stage::plan(args, &sql, &manifest, &prepared, &plan, &aliases)
+            delta_stage::plan(args, &sql, &manifest, &prepared, &mut plan, &aliases)
         })? {
             delta_stage::Outcome::Active(found) => delta = Some(found),
             delta_stage::Outcome::Off(reason) => all_rows_because = Some(reason),
@@ -4119,12 +4126,12 @@ fn stage_source_objects_patch(
         // does not hold) is not a refusal: the object is built whole instead.
         let (fixable, mut failures): (Vec<_>, Vec<_>) = failures
             .into_iter()
-            .partition(|failure| overriding && override_stage::is_buildable(&failure.error));
+            .partition(|failure| can_build && override_stage::is_buildable(&failure.error));
         let rebuild = fixable
             .into_iter()
             .map(|failure| failure.xml)
             .collect::<Vec<_>>();
-        let built = if overriding && !(plan.is_empty() && rebuild.is_empty()) {
+        let built = if can_build && !(plan.is_empty() && rebuild.is_empty()) {
             let patched = |id: &str| {
                 metadata_objects
                     .iter()
@@ -4284,7 +4291,7 @@ fn stage_source_objects_patch(
 
         // The guard: the state this stage would leave, exported with the model and
         // compared with the tree, before anything is written.
-        let verification = if stage_guard::wanted(args.verify) {
+        let verification = if verify_sparse_patch || stage_guard::wanted(args.verify) {
             let staged = bulk_stage_rows(
                 &metadata_objects,
                 &common_modules,
@@ -4294,6 +4301,11 @@ fn stage_source_objects_patch(
             );
             let verified = timed_stage_step("verify the staged state", || {
                 stage_guard::verify_patch_stage(
+                    if verify_sparse_patch {
+                        stage_guard::StageKind::SparsePatch
+                    } else {
+                        stage_guard::StageKind::Patch
+                    },
                     args,
                     &sql,
                     &manifest,
@@ -6901,7 +6913,7 @@ fn prepare_form_body_row(
         let native_form_matches = if form_xml.is_empty() {
             true
         } else {
-            crate::mssql_dump::extract_form_body_xml(&base_body, &BTreeMap::new())
+            crate::mssql_dump::extract_form_body_xml_strict(&base_body, &BTreeMap::new())
                 .is_some_and(|native_xml| native_xml == String::from_utf8_lossy(&form_xml))
         };
         let native_module_matches = match module_text.as_deref() {
@@ -14189,6 +14201,34 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body_id, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.0");
         assert_eq!(rows[0].path, body_path);
+        assert_eq!(
+            module_blob_text_sha256(&rows[0].blob).unwrap(),
+            hex_sha256(text)
+        );
+    }
+
+    #[test]
+    fn packs_recalculation_record_set_module_under_its_own_uuid() {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-recalculation-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let owner = root.join("CalculationRegisters/Payroll/Recalculations/BaseData");
+        let body = owner.join("Ext/RecordSetModule.bsl");
+        fs::create_dir_all(body.parent().unwrap()).unwrap();
+        let text = b"Function Marker() Export\nReturn 1;\nEndFunction";
+        fs::write(&body, text).unwrap();
+        let uuid = "22222222-2222-4222-8222-222222222222";
+        let rows = super::prepare_object_module_body_rows(
+            &test_sql(),
+            "missing-database",
+            &owner.with_extension("xml"),
+            &test_simple_metadata_properties("Recalculation", uuid, "BaseData"),
+            &test_compile_axes(),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body_id, format!("{uuid}.0"));
+        assert_eq!(rows[0].path, body);
         assert_eq!(
             module_blob_text_sha256(&rows[0].blob).unwrap(),
             hex_sha256(text)

@@ -29,9 +29,9 @@ use ibcmd_1c_text::{
     parse_uuid_field, register_brace_jumps, scan_1c_braced_value, split_1c_braced_fields, xml_bool,
 };
 use ibcmd_1c_vocab::{
-    CONSTANTS_SET_TYPE_UUID, ChartStandardTabularSectionDefinition, ConstantValueType,
-    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID,
-    DOCUMENT_STANDARD_ATTRIBUTES, accumulation_register_record_set_standard_attribute_name,
+    CONSTANTS_SET_TYPE_UUID, ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
+    DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_UUID, DOCUMENT_STANDARD_ATTRIBUTES,
+    StandardTabularSectionDefinition, accumulation_register_record_set_standard_attribute_name,
     builtin_type_reference, chart_of_accounts_sole_standard_tabular_section_name,
     chart_of_accounts_standard_attribute_definitions, chart_of_accounts_standard_tabular_section,
     command_interface_standard_command, elapsed_ms, ext_picture_file_name,
@@ -926,6 +926,12 @@ fn extract_form_body_xml_from_body_detailed_single(
             &mut commands,
         );
     }
+    if let Some(owner_reference) = context.form_owner_reference
+        && let Some((kind, _)) = owner_reference.split_once('.')
+        && let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
+    {
+        translate_form_standard_attribute_data_paths(&mut child_items, pairs);
+    }
     let started = Instant::now();
     let xml = match format_form_body_open_xml_with_dcs_profiles(
         &properties,
@@ -1003,15 +1009,25 @@ const FORM_ITEM_IDENTITY_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
 /// The layout with every item stored without an id (`{0}` in place of its
 /// `{id, uuid}` identity) given one, as the platform numbers them when it
 /// writes the form: from one past the greatest id the form holds, in
-/// document order. A form loaded from XML that names no table additions gets
+/// document order: core services, regular children, then appended 8.5 services.
+/// Quoted text does not contribute identities. A form loaded from XML that
+/// names no table additions gets
 /// its tables' `SearchStringAddition`/`ViewStatusAddition`/
 /// `SearchControlAddition` (and their context menus and tooltips) created
 /// this way; 8.3.27.2214 dumps them numbered 33, 34, … behind items 1..7 and
 /// 20..32, the first table's nine before the second's (fixture
 /// `unnumbered_additions`). `None` when no item lacks an id.
 pub fn with_unidentified_form_items_numbered(layout: &str) -> Option<String> {
+    unidentified_form_item_numbering(layout).map(|(layout, _)| layout)
+}
+
+/// The raw numbering plan also identifies newly assigned records, so layout
+/// conversion keeps their original anonymous-record admission policy.
+pub(crate) fn unidentified_form_item_numbering(layout: &str) -> Option<(String, BTreeSet<String>)> {
     const UNIDENTIFIED: &str = "{0},";
-    let identity_tail = format!(",{FORM_ITEM_IDENTITY_UUID}}}");
+    if !layout.contains(UNIDENTIFIED) {
+        return None;
+    }
     // An unidentified item: `{<wrapper>,{0},a,b,c,d,"<name>"` with four
     // plain scalars between the identity and the name; answers the record's
     // opening brace, its wrapper and its fourth scalar (the kind code of a
@@ -1033,49 +1049,110 @@ pub fn with_unidentified_form_items_numbered(layout: &str) -> Option<String> {
             }))
         .then(|| (wrapper_start, wrapper, scalars[3]))
     };
-    // The form's hidden navigator group (`22` of kind `7`, stored without an
-    // id with its tooltip) is never written, and nothing inside it is
-    // numbered.
-    let mut skip_until = 0;
-    let mut positions = Vec::new();
-    for (at, _) in layout.match_indices(UNIDENTIFIED) {
-        if at < skip_until {
-            continue;
-        }
-        let Some((start, wrapper, kind)) = unidentified_at(at) else {
-            continue;
-        };
-        if wrapper == "22" && kind == "7" {
-            skip_until = scan_1c_braced_value(layout, start).unwrap_or(layout.len());
-            continue;
-        }
-        positions.push(at);
+
+    let is_8_5 = split_1c_braced_fields(layout, 0)?
+        .first()
+        .is_some_and(|revision| revision.trim() == crate::layout_8_5_1::FORM_ROOT_REVISION_8_5_1);
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Phase {
+        Service,
+        Child,
+        Appended,
     }
-    if positions.is_empty() {
+    let mut pending = vec![(layout, false)];
+    let mut order = Vec::new();
+    let mut greatest = 0_i64;
+    while let Some((value, inherited_hidden)) = pending.pop() {
+        let value = value.trim();
+        let at = (value.as_ptr() as usize).checked_sub(layout.as_ptr() as usize)?;
+        let unidentified = layout[at..]
+            .starts_with(UNIDENTIFIED)
+            .then(|| unidentified_at(at))
+            .flatten();
+        if unidentified.is_none()
+            && !value.contains(UNIDENTIFIED)
+            && !value.contains(FORM_ITEM_IDENTITY_UUID)
+        {
+            continue;
+        }
+        let fields = split_1c_braced_fields(value, 0)?;
+        // The hidden navigator group and its descendants are not published.
+        // Recognize its actual identity field, never matching caption text.
+        let hidden = inherited_hidden
+            || fields.iter().any(|field| {
+                let field_at = field.as_ptr() as usize - layout.as_ptr() as usize;
+                layout[field_at..].starts_with(UNIDENTIFIED)
+                    && unidentified_at(field_at).is_some_and(|(start, wrapper, kind)| {
+                        start == at
+                            && ibcmd_form_schema::form_item_is_hidden_navigator(wrapper, kind)
+                    })
+            });
+        if unidentified.is_some() && !hidden {
+            order.push(at);
+        }
+        if let [id, class] = fields.as_slice()
+            && class.trim() == FORM_ITEM_IDENTITY_UUID
+            && let Ok(id) = id.trim().parse::<i64>()
+        {
+            greatest = greatest.max(id);
+        }
+        // The 8.5 writer numbers the old services, regular children, then
+        // appended services. Use the converter's revision-owned tail bounds.
+        let item_header = match fields.as_slice() {
+            [_, identity, ..] => {
+                let identity_at = identity.as_ptr() as usize - layout.as_ptr() as usize;
+                (layout[identity_at..].starts_with(UNIDENTIFIED)
+                    && unidentified_at(identity_at).is_some_and(|(owner, _, _)| owner == at))
+                    || split_1c_braced_fields(identity, 0).is_some_and(|parts| {
+                        matches!(parts.as_slice(), [id, class]
+                            if class.trim() == FORM_ITEM_IDENTITY_UUID
+                                && id.trim().parse::<i64>().is_ok())
+                    })
+            }
+            _ => false,
+        };
+        let appended_start = (is_8_5 && item_header)
+            .then(|| {
+                fields
+                    .first()
+                    .and_then(|revision| crate::layout_8_5_1::item_revision(revision.trim()))
+            })
+            .flatten()
+            .and_then(|(_, appended)| fields.len().checked_sub(appended));
+        for phase in [Phase::Appended, Phase::Child, Phase::Service] {
+            for (index, field) in fields.iter().enumerate().rev() {
+                let member_phase = if appended_start.is_some_and(|start| index >= start) {
+                    Phase::Appended
+                } else if form_member_follows_child_kind(&fields, index) {
+                    Phase::Child
+                } else {
+                    Phase::Service
+                };
+                if field.trim_start().starts_with('{') && member_phase == phase {
+                    pending.push((field, hidden));
+                }
+            }
+        }
+    }
+    if order.is_empty() {
         return None;
     }
-    let greatest = layout
-        .match_indices(&identity_tail)
-        .filter_map(|(at, _)| {
-            let head = &layout[..at];
-            let start = head.rfind('{')?;
-            head[start + 1..].trim().parse::<i64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        .max(0);
+    let numbers = order
+        .iter()
+        .enumerate()
+        .map(|(offset, at)| (*at, greatest + 1 + offset as i64))
+        .collect::<BTreeMap<_, _>>();
+    let positions = order.into_iter().collect::<BTreeSet<_>>();
     let mut numbered = String::with_capacity(layout.len() + positions.len() * 48);
     let mut copied = 0;
-    for (offset, at) in positions.into_iter().enumerate() {
+    for at in positions {
         numbered.push_str(&layout[copied..at]);
-        numbered.push_str(&format!(
-            "{{{},{FORM_ITEM_IDENTITY_UUID}}},",
-            greatest + 1 + offset as i64
-        ));
+        numbered.push_str(&format!("{{{},{FORM_ITEM_IDENTITY_UUID}}},", numbers[&at]));
         copied = at + UNIDENTIFIED.len();
     }
     numbered.push_str(&layout[copied..]);
-    Some(numbered)
+    let assigned = numbers.values().map(ToString::to_string).collect();
+    Some((numbered, assigned))
 }
 
 /// The items with every explicit `Usual` behavior dropped, as the platform
@@ -1371,6 +1448,7 @@ pub(super) struct FormBodyProperties {
     pub(super) child_items_width: Option<&'static str>,
     pub(super) collapse_items_by_importance_variant: Option<&'static str>,
     pub(super) command_set_excluded_commands: Vec<&'static str>,
+    pub(super) use_for_folders_and_items_nil: bool,
     pub(super) use_for_folders_and_items: Option<&'static str>,
     pub(super) customizable: Option<bool>,
     pub(super) root_enabled: Option<bool>,
@@ -1430,6 +1508,16 @@ pub struct FormAutoCommandBar {
     pub(super) child_items: Vec<FormChildItem>,
 }
 
+/// A present embedded document keeps fatal decoder diagnostics until the
+/// fallible writer rejects them; a refusal must never become absent Settings.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum FormSpreadsheetDocumentSettings {
+    Xml(String),
+    Unsupported {
+        diagnostic: ibcmd_moxel::MxlDiagnostic,
+    },
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormAttribute {
     pub id: String,
@@ -1449,7 +1537,7 @@ pub struct FormAttribute {
     pub use_always: Vec<String>,
     pub functional_options: Vec<String>,
     pub settings: Option<FormDynamicListSettings>,
-    pub spreadsheet_document_settings: Option<String>,
+    pub spreadsheet_document_settings: Option<FormSpreadsheetDocumentSettings>,
     pub design_time_settings: Option<String>,
     pub type_description_settings: Option<Vec<ConstantValueType>>,
     /// The field-map ids of a dynamic list whose field name is outside the
@@ -1461,10 +1549,9 @@ pub struct FormAttribute {
     /// the following member. This is narrower than the top-level list
     /// universe, which intentionally knows nothing about valid dereferences.
     pub invalid_nested_field_item_ids: BTreeSet<String>,
-    /// The localized twin the field map remembers beside a field's own name,
-    /// for the ids that carry one and spell it differently. A marked path names
-    /// both, exactly as `<UseAlways>` already writes them.
-    pub field_item_twins: BTreeMap<String, String>,
+    /// A remembered localized twin, or the proven canonical output name of
+    /// an implicit system field. Only remembered twins produce doubled marked paths.
+    pub field_item_twins: BTreeMap<String, FormFieldItemName>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -2268,6 +2355,10 @@ pub enum FormSchemaWriteError {
     WriterRule(WriterRuleLookupError),
     CanonicalDcs(CanonicalDcsSettingsAdapterError),
     DcsSettingsChildren(DcsSettingsChildrenError),
+    UnsupportedSpreadsheetDocumentSettings {
+        attribute: String,
+        diagnostic: ibcmd_moxel::MxlDiagnostic,
+    },
     UnexpectedPolicy {
         rule_id: String,
         expected: &'static str,
@@ -2495,6 +2586,9 @@ fn preflight_form_writer_paths_with_dcs_profiles(
     source_profile: &ProfileId,
     target_profile: &ProfileId,
 ) -> Result<(), FormSchemaWriteError> {
+    for attribute in attributes {
+        validate_form_spreadsheet_document_settings(attribute)?;
+    }
     validate_form_writer_policy_availability_trees(child_items, auto_command_bar_child_items)?;
     preflight_form_choice_parameter_writer_paths(child_items)?;
     if let Some(auto_command_bar_child_items) = auto_command_bar_child_items {
@@ -2726,6 +2820,11 @@ pub(super) fn extract_form_body_properties(
             fields,
             form_owner_reference,
         ),
+        use_for_folders_and_items_nil: form_root_property_bag_value(
+            fields,
+            FORM_USE_FOR_FOLDERS_AND_ITEMS_BAG_KEY,
+        )
+        .is_some_and(|value| value.trim() == r#"{"",00000000-0000-0000-0000-000000000000,0}"#),
         use_for_folders_and_items: extract_form_use_for_folders_and_items(fields),
         customizable: extract_form_customizable(fields),
         root_enabled: extract_form_root_enabled(fields),
@@ -2974,6 +3073,8 @@ pub(super) fn extract_form_command_set_excluded_commands(
 
 fn form_root_table_excluded_command_name(uuid: &str) -> Option<&'static str> {
     match uuid {
+        "1ba5803f-cfd6-4fd4-b31f-8f98015de04d" => Some("Preview"),
+        "174e58ce-82ad-4787-b956-9367937f7971" => Some("ChangeHistory"),
         // These table command UUIDs are evidenced in root Form/CommandSet lists.
         "8969c93a-23e5-4bef-941d-aaef315858d2"
         | "daa306cd-a78a-4e74-a14c-739daba624cb"
@@ -4554,6 +4655,42 @@ pub(super) fn form_item_picture_file_name(property_name: &str, content: &[u8]) -
     format!("{property_name}.{extension}")
 }
 
+/// Raw records and declared count from the existing Attributes header. Callers
+/// that only observe settings need not execute DCS or other attribute decoders.
+#[doc(hidden)]
+pub struct RawFormAttributeRecords<'a> {
+    declared_count: usize,
+    records: Vec<&'a str>,
+}
+impl<'a> RawFormAttributeRecords<'a> {
+    pub fn declared_count(&self) -> usize {
+        self.declared_count
+    }
+    pub fn records(&self) -> &[&'a str] {
+        &self.records
+    }
+    pub fn into_records(self) -> Vec<&'a str> {
+        self.records
+    }
+}
+#[doc(hidden)]
+pub fn form_body_attribute_records(trailing: &[String]) -> Option<RawFormAttributeRecords<'_>> {
+    let fields = trailing
+        .first()
+        .and_then(|field| split_1c_braced_fields(field, 0))?;
+    if fields.first().map(|field| field.trim()) != Some("4") {
+        return None;
+    }
+    let declared_count = fields
+        .get(1)
+        .and_then(|field| field.trim().parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    Some(RawFormAttributeRecords {
+        declared_count,
+        records: fields.into_iter().skip(2).take(declared_count).collect(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_form_body_attributes_with_dcs_type_index(
     trailing: &[String],
@@ -4565,23 +4702,11 @@ fn extract_form_body_attributes_with_dcs_type_index(
     foreign_types: Option<&BTreeSet<String>>,
     extension_export: bool,
 ) -> Vec<FormAttribute> {
-    let Some(fields) = trailing
-        .first()
-        .and_then(|field| split_1c_braced_fields(field, 0))
-    else {
+    let Some(raw) = form_body_attribute_records(trailing) else {
         return Vec::new();
     };
-    if fields.first().map(|field| field.trim()) != Some("4") {
-        return Vec::new();
-    }
-    let attribute_count = fields
-        .get(1)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-        .unwrap_or(usize::MAX);
-    fields
-        .iter()
-        .skip(2)
-        .take(attribute_count)
+    raw.records
+        .into_iter()
         .filter_map(|field| {
             parse_form_attribute_with_dcs_type_index(
                 field,
@@ -4781,6 +4906,42 @@ fn form_attribute_record_head(field: &str) -> Option<(Vec<&str>, &str, String)> 
     Some((fields, id, name))
 }
 
+#[doc(hidden)]
+pub struct RawFormAttributeView<'a> {
+    fields: Vec<&'a str>,
+    id: &'a str,
+    name: String,
+    pattern: Option<&'a str>,
+    settings_bag: Option<&'a str>,
+}
+impl<'a> RawFormAttributeView<'a> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn pattern(&self) -> Option<&'a str> {
+        self.pattern
+    }
+    pub fn settings_bag(&self) -> Option<&'a str> {
+        self.settings_bag
+    }
+    pub fn into_name(self) -> String {
+        self.name
+    }
+}
+#[doc(hidden)]
+pub fn form_attribute_raw_view(field: &str) -> Option<RawFormAttributeView<'_>> {
+    let (fields, id, name) = form_attribute_record_head(field)?;
+    let pattern = fields.get(5).copied();
+    let settings_bag = fields.get(14).copied();
+    Some(RawFormAttributeView {
+        fields,
+        id,
+        name,
+        pattern,
+        settings_bag,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_form_attribute_with_dcs_type_index(
     field: &str,
@@ -4792,7 +4953,13 @@ fn parse_form_attribute_with_dcs_type_index(
     foreign_types: Option<&BTreeSet<String>>,
     extension_export: bool,
 ) -> Option<FormAttribute> {
-    let (fields, id, name) = form_attribute_record_head(field)?;
+    let RawFormAttributeView {
+        fields,
+        id,
+        name,
+        pattern,
+        settings_bag,
+    } = form_attribute_raw_view(field)?;
     let title = fields
         .get(4)
         .map(|field| parse_form_localized_strings(field))
@@ -4804,12 +4971,10 @@ fn parse_form_attribute_with_dcs_type_index(
     // `<v8:Type>ent:AccountingRecordType</v8:Type>` for each, while the plain
     // index -- which carries only the configuration's own generated types --
     // could not name the identifier and refused the whole tuple.
-    let parsed_value_types = fields.get(5).and_then(|field| {
+    let parsed_value_types = pattern.and_then(|field| {
         parse_form_attribute_column_type_pattern(field, type_index, extension_export)
     });
-    let exact_single_type_uuid = fields
-        .get(5)
-        .and_then(|field| parse_form_exact_single_type_uuid(field));
+    let exact_single_type_uuid = pattern.and_then(parse_form_exact_single_type_uuid);
     let explicit_empty_type = parsed_value_types
         .as_ref()
         .is_some_and(|value_types| value_types.is_empty());
@@ -4870,14 +5035,14 @@ fn parse_form_attribute_with_dcs_type_index(
         .get(15 + column_count)
         .map(|field| parse_form_reference_list(field, object_refs))
         .unwrap_or_default();
-    let settings = fields.get(14).and_then(|field| {
+    let settings = settings_bag.and_then(|field| {
         parse_form_dynamic_list_settings_with_dcs_type_index(field, object_refs, dcs_type_index)
     });
     let settings = settings.map(normalize_form_dynamic_list_settings);
-    let spreadsheet_document_settings = fields.get(14).and_then(|field| {
+    let spreadsheet_document_settings = settings_bag.and_then(|field| {
         parse_form_spreadsheet_document_settings(field, &value_types, object_refs)
     });
-    let design_time_settings = fields.get(14).and_then(|field| {
+    let design_time_settings = settings_bag.and_then(|field| {
         parse_form_chart_settings_xml(field, &value_types, object_refs, 3)
             .or_else(|| parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, 3))
             .or_else(|| parse_form_flowchart_settings_xml(field, &value_types, object_refs, 3))
@@ -4900,7 +5065,7 @@ fn parse_form_attribute_with_dcs_type_index(
     // The list-settings bag is read once for every reader below: its field
     // map, localized twins, shadowed ids and resolvable-field universe are the
     // same facts each of them used to derive again from the same text.
-    let list_facts = fields.get(14).and_then(|field| {
+    let list_facts = settings_bag.and_then(|field| {
         FormDynamicListFieldFacts::read(
             field,
             settings.as_ref(),
@@ -4909,7 +5074,7 @@ fn parse_form_attribute_with_dcs_type_index(
             object_ref_index,
         )
     });
-    if fields.get(14).is_some() {
+    if settings_bag.is_some() {
         let dynamic_list_use_always = list_facts
             .as_ref()
             .map(|facts| facts.use_always(&name, settings.as_ref()))
@@ -4987,7 +5152,8 @@ fn parse_form_attribute_with_dcs_type_index(
     })
 }
 
-fn parse_form_exact_single_type_uuid(field: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_form_exact_single_type_uuid(field: &str) -> Option<String> {
     let pattern = split_1c_braced_fields(field.trim(), 0)?;
     if pattern.len() != 2 || pattern.first()?.trim() != r#""Pattern""# {
         return None;
@@ -5825,7 +5991,7 @@ pub(super) fn parse_form_attribute_additional_columns_group(
                 let [prefix, register_uuid] = member.as_slice() else {
                     return None;
                 };
-                if prefix.trim() != "0" {
+                if !ibcmd_form_schema::form_record_has_zero_marker(prefix) {
                     return None;
                 }
                 let register_uuid = parse_non_zero_uuid(register_uuid.trim())?;
@@ -6165,7 +6331,12 @@ fn parse_form_dynamic_list_settings_with_dcs_type_index(
             .map(|(value, _)| value)
             .unwrap_or_default();
         match key.as_str() {
-            "QueryText" => query_text = parse_form_setting_string(window[1]),
+            property
+                if ibcmd_form_schema::FormDynamicListQueryProperty::classify(property)
+                    == ibcmd_form_schema::FormDynamicListQueryProperty::QueryText =>
+            {
+                query_text = parse_form_setting_string(window[1])
+            }
             "MainTable" => main_table = parse_form_main_table_ref(window[1], object_refs),
             "MainTableCategory" => main_table_category = parse_form_setting_number(window[1]),
             "Field" => {
@@ -6182,7 +6353,10 @@ fn parse_form_dynamic_list_settings_with_dcs_type_index(
             }
             "KeyType" => key_type = parse_form_dynamic_list_key_type(window[1]),
             "KeyFields" => key_fields = parse_form_dynamic_list_key_fields(window[1]),
-            "ManualQuery" => {
+            property
+                if ibcmd_form_schema::FormDynamicListQueryProperty::classify(property)
+                    == ibcmd_form_schema::FormDynamicListQueryProperty::ManualQuery =>
+            {
                 manual_query_explicit = true;
                 manual_query = parse_form_setting_bool(window[1]).unwrap_or(false);
             }
@@ -6385,7 +6559,8 @@ pub(super) fn parse_form_dynamic_list_field_pair(
     })
 }
 
-pub(super) fn parse_form_setting_scalar_string(field: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_form_setting_scalar_string(field: &str) -> Option<String> {
     parse_1c_quoted_string_with_len(field.trim())
         .map(|(value, _)| value)
         .or_else(|| parse_form_setting_string(field))
@@ -6449,6 +6624,13 @@ pub(super) fn parse_form_attribute_use_always(
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum FormFieldItemName {
+    RememberedTwin(String),
+    ResolvedName(String),
+}
+
 /// What a dynamic list's settings bag says about the list's fields, read once
 /// per attribute: every reader of the attribute asks the same questions of
 /// the same text.
@@ -6459,8 +6641,12 @@ struct FormDynamicListFieldFacts<'s> {
     /// The same map with the list's own fields added where it is silent.
     field_names_with_settings: BTreeMap<String, String>,
     secondary_names: BTreeMap<String, String>,
+    /// Unique ordinary self-bindings choose spelling only after availability
+    /// is independently established; remembered map entries do not declare it.
+    declared_output_spellings: BTreeSet<String>,
     shadowed_item_ids: BTreeSet<String>,
     universe: Option<BTreeSet<String>>,
+    deletion_mark_names: Option<FormDynamicListDeletionMarkNames>,
     /// Lower-case spellings of the universe, each with its spellings in
     /// universe order: names are matched case-insensitively.
     universe_by_lowercase: HashMap<String, Vec<String>>,
@@ -6490,13 +6676,23 @@ impl<'s> FormDynamicListFieldFacts<'s> {
         let secondary_names =
             parse_form_dynamic_list_field_secondary_name_by_item_id(&settings_fields);
         let shadowed_item_ids = parse_form_dynamic_list_shadowed_field_item_ids(&settings_fields);
-        let universe = form_dynamic_list_use_always_universe(
+        let built = form_dynamic_list_use_always_universe(
             settings,
             &settings_fields,
             object_refs,
             declarations,
             object_ref_index,
         );
+        let (universe, deletion_mark_names) = match built {
+            Some(built) => (Some(built.names), built.handled),
+            None => (None, None),
+        };
+        let declared_output_spellings = deletion_mark_names
+            .as_ref()
+            .filter(|names| !names.implicit.is_empty())
+            .and(settings)
+            .map(form_dynamic_list_declared_output_spellings)
+            .unwrap_or_default();
         let mut universe_by_lowercase = HashMap::<String, Vec<String>>::new();
         for name in universe.iter().flatten() {
             universe_by_lowercase
@@ -6509,8 +6705,10 @@ impl<'s> FormDynamicListFieldFacts<'s> {
             field_names,
             field_names_with_settings,
             secondary_names,
+            declared_output_spellings,
             shadowed_item_ids,
             universe,
+            deletion_mark_names,
             universe_by_lowercase,
         })
     }
@@ -6518,15 +6716,55 @@ impl<'s> FormDynamicListFieldFacts<'s> {
     /// Whether a remembered name (or its twin) is a field of the list, and no
     /// earlier entry of the map claimed that name already: the set form of
     /// `form_dynamic_list_field_name_is_resolvable`.
+    fn resolved_name(
+        &self,
+        item_id: &str,
+        field_name: &str,
+        secondary: Option<&str>,
+    ) -> Option<String> {
+        if self.shadowed_item_ids.contains(item_id) {
+            return None;
+        }
+        let primary = field_name.to_lowercase();
+        if let Some(handled) = &self.deletion_mark_names
+            && let Some(canonical) = handled.aliases.get(&primary)
+        {
+            // Explicit result aliases and stored twins keep their old output
+            // spelling. Only the implicit system field supplies a canonical name.
+            if std::iter::once(field_name).chain(secondary).any(|name| {
+                handled.lexical.iter().any(|candidate| {
+                    form_data_path_name_eq_ignore_case(candidate, name)
+                        && self
+                            .universe
+                            .as_ref()
+                            .is_some_and(|universe| universe.contains(candidate))
+                })
+            }) {
+                return Some(field_name.to_string());
+            }
+            return (handled.implicit.contains(canonical)
+                && self
+                    .universe
+                    .as_ref()
+                    .is_some_and(|universe| universe.contains(canonical)))
+            .then(|| {
+                if self.declared_output_spellings.contains(field_name) {
+                    field_name.to_string()
+                } else {
+                    canonical.clone()
+                }
+            });
+        }
+        (self.universe_by_lowercase.contains_key(&primary)
+            || secondary.is_some_and(|name| {
+                self.universe_by_lowercase
+                    .contains_key(&name.to_lowercase())
+            }))
+        .then(|| field_name.to_string())
+    }
+
     fn resolves(&self, item_id: &str, field_name: &str, secondary: Option<&str>) -> bool {
-        !self.shadowed_item_ids.contains(item_id)
-            && (self
-                .universe_by_lowercase
-                .contains_key(&field_name.to_lowercase())
-                || secondary.is_some_and(|secondary| {
-                    self.universe_by_lowercase
-                        .contains_key(&secondary.to_lowercase())
-                }))
+        self.resolved_name(item_id, field_name, secondary).is_some()
     }
 
     /// The list's `<UseAlways>` entries, in required order, without repeats.
@@ -6551,7 +6789,7 @@ impl<'s> FormDynamicListFieldFacts<'s> {
                 main_table,
                 settings.is_some_and(|settings| settings.manual_query),
                 self.universe.is_some(),
-                |item_id, field_name, secondary| self.resolves(item_id, field_name, secondary),
+                |item_id, field_name, secondary| self.resolved_name(item_id, field_name, secondary),
             ) else {
                 continue;
             };
@@ -6606,12 +6844,17 @@ impl<'s> FormDynamicListFieldFacts<'s> {
 
     /// The localized twin of each field-map id, overridden by the universe's
     /// own spelling where that differs only in case.
-    fn field_item_twins(&self) -> BTreeMap<String, String> {
+    fn field_item_twins(&self) -> BTreeMap<String, FormFieldItemName> {
         let mut twins = self
             .secondary_names
             .iter()
             .filter(|(item_id, secondary)| self.field_names.get(*item_id) != Some(*secondary))
-            .map(|(item_id, secondary)| (item_id.clone(), secondary.clone()))
+            .map(|(item_id, secondary)| {
+                (
+                    item_id.clone(),
+                    FormFieldItemName::RememberedTwin(secondary.clone()),
+                )
+            })
             .collect::<BTreeMap<_, _>>();
         if self.universe.is_some() {
             for (item_id, field_name) in &self.field_names {
@@ -6622,7 +6865,24 @@ impl<'s> FormDynamicListFieldFacts<'s> {
                         spellings.iter().find(|candidate| *candidate != field_name)
                     })
                 {
-                    twins.insert(item_id.clone(), canonical.clone());
+                    twins.insert(
+                        item_id.clone(),
+                        FormFieldItemName::RememberedTwin(canonical.clone()),
+                    );
+                }
+            }
+        }
+        if let Some(handled) = &self.deletion_mark_names {
+            for (item_id, name) in &self.field_names {
+                if handled.aliases.contains_key(&name.to_lowercase())
+                    && let Some(winner) = self.resolved_name(
+                        item_id,
+                        name,
+                        self.secondary_names.get(item_id).map(String::as_str),
+                    )
+                    && winner.as_str() != name.as_str()
+                {
+                    twins.insert(item_id.clone(), FormFieldItemName::ResolvedName(winner));
                 }
             }
         }
@@ -6630,7 +6890,38 @@ impl<'s> FormDynamicListFieldFacts<'s> {
     }
 }
 
-pub(super) fn parse_form_dynamic_list_field_name_by_item_id(
+/// Ordinary direct declarations can preserve a field's spelling without
+/// making that field available. Read the same branch the writer emits;
+/// ServerState replaces the parsed bag declarations rather than augmenting them.
+fn form_dynamic_list_declared_output_spellings(
+    settings: &FormDynamicListSettings,
+) -> BTreeSet<String> {
+    let fields = match &settings.server_state_xml {
+        Some(fragment) => {
+            ibcmd_xml::dcs::form_dynamic_list_direct_field_bindings(fragment).unwrap_or_default()
+        }
+        None => settings
+            .explicit_fields
+            .iter()
+            .map(|field| (field.data_path.clone(), field.field.clone()))
+            .collect(),
+    };
+    let mut counts = BTreeMap::<String, (usize, usize)>::new();
+    for (path, name) in &fields {
+        counts.entry(path.to_lowercase()).or_default().0 += 1;
+        counts.entry(name.to_lowercase()).or_default().1 += 1;
+    }
+    fields
+        .into_iter()
+        .filter(|(path, name)| {
+            path == name && !name.contains('.') && counts.get(&name.to_lowercase()) == Some(&(1, 1))
+        })
+        .map(|(_, name)| name)
+        .collect()
+}
+
+#[doc(hidden)]
+pub fn parse_form_dynamic_list_field_name_by_item_id(
     settings_fields: &[&str],
 ) -> BTreeMap<String, String> {
     parse_form_dynamic_list_field_map_items(settings_fields)
@@ -6654,7 +6945,8 @@ pub(super) fn parse_form_dynamic_list_field_name_by_item_id(
 /// names a standard attribute no document has. Nine records in ERP УХ 3.2.12.6
 /// write the doubled spelling, and every one of them is a remembered pair whose
 /// two names are both unresolvable.
-pub(super) fn parse_form_dynamic_list_field_secondary_name_by_item_id(
+#[doc(hidden)]
+pub fn parse_form_dynamic_list_field_secondary_name_by_item_id(
     settings_fields: &[&str],
 ) -> BTreeMap<String, String> {
     let mut item_id_by_suffix = BTreeMap::<String, String>::new();
@@ -6955,7 +7247,7 @@ fn form_object_settings_composer_use_always_path(components: &[Vec<&str>]) -> Op
     let [marker, uuid] = head.as_slice() else {
         return None;
     };
-    if marker.trim() != "0"
+    if !ibcmd_form_schema::form_record_has_zero_marker(marker)
         || !uuid
             .trim()
             .eq_ignore_ascii_case(FORM_OBJECT_SETTINGS_COMPOSER_MEMBER_UUID)
@@ -7099,7 +7391,8 @@ fn form_use_always_numeric_path(attribute_id: &str, parts: &[Vec<&str>]) -> Opti
 /// The order is the map's own suffix numbering. In both observations the map is
 /// stored with ascending item ids, so the suffix order and the id order name
 /// the same first entry; nothing here distinguishes them.
-pub(super) fn parse_form_dynamic_list_shadowed_field_item_ids(
+#[doc(hidden)]
+pub fn parse_form_dynamic_list_shadowed_field_item_ids(
     settings_fields: &[&str],
 ) -> BTreeSet<String> {
     let mut field_name_by_suffix = BTreeMap::<String, String>::new();
@@ -7143,7 +7436,8 @@ pub(super) fn parse_form_dynamic_list_shadowed_field_item_ids(
     shadowed
 }
 
-pub(super) fn parse_form_dynamic_list_required_item_ids(settings_fields: &[&str]) -> Vec<String> {
+#[doc(hidden)]
+pub fn parse_form_dynamic_list_required_item_ids(settings_fields: &[&str]) -> Vec<String> {
     let mut parsed = Vec::new();
     for window in settings_fields.windows(2) {
         let key = parse_1c_quoted_string_with_len(window[0].trim())
@@ -7206,7 +7500,7 @@ fn form_dynamic_list_use_always_field_name(
     main_table: Option<&str>,
     manual_query: bool,
     has_universe: bool,
-    resolves: impl Fn(&str, &str, Option<&str>) -> bool,
+    resolves: impl Fn(&str, &str, Option<&str>) -> Option<String>,
 ) -> Option<String> {
     let has_main_table = main_table.is_some();
     match item_id {
@@ -7222,8 +7516,8 @@ fn form_dynamic_list_use_always_field_name(
         "-1" => None,
         _ => field_name_by_item_id.get(item_id).map(|field_name| {
             let secondary = secondary_name_by_item_id.get(item_id);
-            let unresolvable =
-                has_universe && !resolves(item_id, field_name, secondary.map(String::as_str));
+            let resolved = resolves(item_id, field_name, secondary.map(String::as_str));
+            let unresolvable = has_universe && resolved.is_none();
             if unresolvable {
                 // A marked field keeps only its last segment: no `~` field of
                 // the stand spells a dotted path, and ЛИМС КОРП
@@ -7239,7 +7533,10 @@ fn form_dynamic_list_use_always_field_name(
                     _ => format!("~{attribute_name}.{field_name}"),
                 }
             } else {
-                format!("{attribute_name}.{field_name}")
+                format!(
+                    "{attribute_name}.{}",
+                    resolved.as_deref().unwrap_or(field_name)
+                )
             }
         }),
     }
@@ -7266,7 +7563,8 @@ pub(super) fn form_dynamic_list_field_name_is_resolvable(
         })
 }
 
-fn form_data_path_name_eq_ignore_case(left: &str, right: &str) -> bool {
+#[doc(hidden)]
+pub fn form_data_path_name_eq_ignore_case(left: &str, right: &str) -> bool {
     left == right || left.to_lowercase() == right.to_lowercase()
 }
 
@@ -7470,8 +7768,8 @@ fn form_dynamic_list_query_nested_group_columns(query_text: &str) -> BTreeSet<St
 /// * `ManualQuery=1` with `AutoFillAvailableFields` unset or true: the result
 ///   column names of the query's final `SELECT` batch, plus the main table's
 ///   standard attributes and register dimensions the platform re-adds on its
-///   own — each under the Russian spelling only, and each unless the query
-///   already selects that main-table field under a different alias.
+///   own. The implicit DeletionMark uses its canonical English identity;
+///   the remaining legacy contribution retains its prior naming/key policy.
 /// * `ManualQuery=1` with `AutoFillAvailableFields=false`: only the names the
 ///   query's `{ВЫБРАТЬ ...}` extension lists.
 /// * In every mode: the `dataPath` of each `CalculatedField` the list's
@@ -7480,14 +7778,28 @@ fn form_dynamic_list_query_nested_group_columns(query_text: &str) -> BTreeSet<St
 /// A `*` selection item is read where the query itself says what it stands
 /// for -- see [`form_dynamic_list_star_source_fields`]; where it does not, and
 /// on an unparseable input, the universe is a refusal (`None`).
-pub(super) fn form_dynamic_list_use_always_universe(
+#[derive(Default)]
+struct FormDynamicListUniverse {
+    names: BTreeSet<String>,
+    handled: Option<FormDynamicListDeletionMarkNames>,
+}
+
+#[derive(Default)]
+struct FormDynamicListDeletionMarkNames {
+    aliases: BTreeMap<String, String>,
+    implicit: BTreeSet<String>,
+    lexical: BTreeSet<String>,
+}
+
+fn form_dynamic_list_use_always_universe(
     settings: Option<&FormDynamicListSettings>,
     settings_fields: &[&str],
     object_refs: &BTreeMap<String, String>,
     declarations: Option<&MetadataFieldDeclarationIndex>,
     object_ref_index: Option<&FormObjectRefIndex<'_>>,
-) -> Option<BTreeSet<String>> {
+) -> Option<FormDynamicListUniverse> {
     let settings = settings?;
+    let mut handled = None;
     let mut universe;
     let mut undeclared_selected = BTreeSet::<String>::new();
     if settings.manual_query {
@@ -7531,13 +7843,27 @@ pub(super) fn form_dynamic_list_use_always_universe(
                     )?);
                 }
                 if let Some(main_table) = settings.main_table.as_deref() {
-                    universe.extend(form_dynamic_list_main_table_auto_fields(
+                    let mut automatic = form_dynamic_list_main_table_auto_fields(
                         main_table,
                         &selection,
                         object_refs,
                         declarations,
                         object_ref_index,
-                    )?);
+                    )?;
+                    if selection.stars.is_empty()
+                        && let Some(contribution) = form_dynamic_list_deletion_mark_names(
+                            main_table,
+                            &selection,
+                            declarations,
+                        )
+                    {
+                        automatic.retain(|name| {
+                            !contribution.aliases.contains_key(&name.to_lowercase())
+                        });
+                        universe.extend(contribution.implicit.iter().cloned());
+                        handled = Some(contribution);
+                    }
+                    universe.extend(automatic);
                 }
             }
         }
@@ -7613,14 +7939,19 @@ pub(super) fn form_dynamic_list_use_always_universe(
         universe.remove(name);
     }
     if let Some(server_state_xml) = &settings.server_state_xml {
-        universe.extend(form_dynamic_list_calculated_field_data_paths(
-            server_state_xml,
-        ));
+        let calculated = form_dynamic_list_calculated_field_data_paths(server_state_xml);
+        if let Some(handled) = &mut handled {
+            handled.lexical.extend(calculated.iter().cloned());
+        }
+        universe.extend(calculated);
     }
     if let (Some(main_table), Some(declarations)) = (settings.main_table.as_deref(), declarations) {
         universe.retain(|field| !declarations.field_uses_password_mode(main_table, field));
     }
-    Some(universe)
+    Some(FormDynamicListUniverse {
+        names: universe,
+        handled,
+    })
 }
 
 /// Whether a plain field selected from a final-scope metadata source is not a
@@ -8236,7 +8567,7 @@ pub fn form_dynamic_list_std_attribute_pairs(
         ("Наименование", "Description"),
         ("ПериодДействияБазовый", "ActionPeriodIsBasic"),
     ];
-    const EXCHANGE_PLAN: [(&str, &str); 10] = [
+    const EXCHANGE_PLAN: [(&str, &str); 11] = [
         ("Ссылка", "Ref"),
         ("ПометкаУдаления", "DeletionMark"),
         ("Предопределенный", "Predefined"),
@@ -8247,6 +8578,7 @@ pub fn form_dynamic_list_std_attribute_pairs(
         ("НомерОтправленного", "SentNo"),
         ("НомерПринятого", "ReceivedNo"),
         ("ЭтотУзел", "ThisNode"),
+        ("ДатаОбмена", "ExchangeDate"),
     ];
     const BUSINESS_PROCESS: [(&str, &str); 8] = [
         ("Ссылка", "Ref"),
@@ -8323,6 +8655,43 @@ pub fn form_dynamic_list_std_attribute_pairs(
     }
 }
 
+/// The platform writes a standard attribute of the form's owner by its
+/// canonical (English) name; a stored item name is localized. A dynamic-list
+/// twin marker is not written for such an attribute either: the primary name
+/// alone is what the platform spells.
+fn translate_form_standard_attribute_data_paths(
+    items: &mut [FormChildItem],
+    pairs: &[(&str, &str)],
+) {
+    for item in items {
+        let translated = item.data_path.as_deref().and_then(|path| {
+            if let Some(body) = path.strip_prefix('~')
+                && let Some((primary, secondary)) = body.split_once('~')
+                && primary.rsplit_once('.').map(|(prefix, _)| prefix)
+                    == secondary.rsplit_once('.').map(|(prefix, _)| prefix)
+                && primary
+                    .rsplit_once('.')
+                    .map(|(_, terminal)| terminal)
+                    .is_some_and(|terminal| pairs.iter().any(|(_, english)| *english == terminal))
+            {
+                return Some(primary.to_string());
+            }
+            let rest = path.strip_prefix("Объект.")?;
+            if rest.contains('.') {
+                return None;
+            }
+            pairs
+                .iter()
+                .find(|(russian, _)| *russian == rest)
+                .map(|(_, english)| format!("Объект.{english}"))
+        });
+        if let Some(translated) = translated {
+            item.data_path = Some(translated);
+        }
+        translate_form_standard_attribute_data_paths(&mut item.child_items, pairs);
+    }
+}
+
 const FORM_DYNAMIC_LIST_REGISTER_KINDS: &[&str] = &[
     "InformationRegister",
     "AccumulationRegister",
@@ -8330,6 +8699,82 @@ const FORM_DYNAMIC_LIST_REGISTER_KINDS: &[&str] = &[
     "CalculationRegister",
 ];
 
+/// The implicit DeletionMark system field is independent of the selected Ref
+/// alias and script language. A main-source projection of that physical field
+/// replaces its implicit identity with the lexical result alias (native A-F,
+/// 8.3.27.2342). Unbound sources and stars retain the legacy policy.
+fn form_dynamic_list_deletion_mark_names(
+    main_table: &str,
+    selection: &FormDynamicListQuerySelection,
+    declarations: Option<&MetadataFieldDeclarationIndex>,
+) -> Option<FormDynamicListDeletionMarkNames> {
+    if main_table.matches('.').count() != 1 || !selection.stars.is_empty() {
+        return None;
+    }
+    let (kind, _) = main_table.split_once('.')?;
+    let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
+    let matching = selection
+        .sources
+        .iter()
+        .filter(|(reference, _)| {
+            reference
+                .as_deref()
+                .is_some_and(|reference| form_data_path_name_eq_ignore_case(reference, main_table))
+        })
+        .collect::<Vec<_>>();
+    if matching.len() != 1 {
+        return None;
+    }
+    let alias = matching[0].1.as_deref()?;
+    if selection
+        .sources
+        .iter()
+        .filter(|(_, candidate)| {
+            candidate
+                .as_deref()
+                .is_some_and(|candidate| form_data_path_name_eq_ignore_case(candidate, alias))
+        })
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let mut result = FormDynamicListDeletionMarkNames {
+        lexical: selection.aliases.clone(),
+        ..Default::default()
+    };
+    for (ru, en) in form_dynamic_list_declared_std_attribute_pairs(pairs, main_table, declarations)
+    {
+        let Some(field) = ibcmd_schema::metadata_child_storage_facts::DynamicListImplicitStandardField::from_canonical_name(en) else {
+            continue;
+        };
+        let en = field.canonical_name();
+        let projected = selection.paths.keys().any(|(source, field)| {
+            form_data_path_name_eq_ignore_case(source, alias)
+                && (form_data_path_name_eq_ignore_case(field, ru)
+                    || form_data_path_name_eq_ignore_case(field, en))
+        });
+        // A different expression can already own this result name. Its
+        // physical identity is unproved, so preserve the existing behavior.
+        if !projected
+            && selection
+                .aliases
+                .iter()
+                .any(|name| form_data_path_name_eq_ignore_case(name, en))
+        {
+            return None;
+        }
+        result.aliases.insert(ru.to_lowercase(), en.to_string());
+        result.aliases.insert(en.to_lowercase(), en.to_string());
+        if !projected {
+            result.implicit.insert(en.to_string());
+        }
+    }
+    (!result.aliases.is_empty()).then_some(result)
+}
+
+/// Legacy contribution for unrelated standard fields and register dimensions.
+/// The narrower implicit DeletionMark contribution is handled separately.
 /// Main-table fields the platform adds to a manual query's available-field
 /// list on its own: the standard attributes of the family, plus dimensions
 /// for a register — each unless the query already selects that very
@@ -8446,6 +8891,42 @@ pub struct FormDynamicListQuerySelection {
     /// `(source alias, field) -> result column name` for every plain
     /// two-segment selection path.
     pub(super) paths: BTreeMap<(String, String), String>,
+    /// Diagnostic projection only: preserve repeated plain paths without
+    /// changing the established map or any resolver consumer.
+    pub(super) plain_path_occurrences: Vec<(String, String, String)>,
+    /// Selection expressions not represented by a plain path or supported star.
+    pub(super) unclassified_selection_expression_count: usize,
+}
+
+impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn aliases(&self) -> &BTreeSet<String> {
+        &self.aliases
+    }
+    #[doc(hidden)]
+    pub fn stars(&self) -> &Vec<Option<String>> {
+        &self.stars
+    }
+    #[doc(hidden)]
+    pub fn extension(&self) -> &Option<BTreeSet<String>> {
+        &self.extension
+    }
+    #[doc(hidden)]
+    pub fn sources(&self) -> &Vec<(Option<String>, Option<String>)> {
+        &self.sources
+    }
+    #[doc(hidden)]
+    pub fn paths(&self) -> &BTreeMap<(String, String), String> {
+        &self.paths
+    }
+    #[doc(hidden)]
+    pub fn plain_path_occurrences(&self) -> &Vec<(String, String, String)> {
+        &self.plain_path_occurrences
+    }
+    #[doc(hidden)]
+    pub fn unclassified_selection_expression_count(&self) -> usize {
+        self.unclassified_selection_expression_count
+    }
 }
 
 fn is_1c_query_ident(token: &str) -> bool {
@@ -8519,7 +9000,8 @@ const Q_LITERAL: &[&str] = &[
 
 /// Tokenizes 1C query text: string literals (with `""` escapes), `//` comments
 /// dropped, identifiers, numbers, `&Parameter` as one token, and punctuation.
-fn tokenize_1c_query(text: &str) -> Vec<String> {
+#[doc(hidden)]
+pub fn tokenize_1c_query(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -8663,9 +9145,11 @@ fn is_1c_query_temp_batch(tokens: &[String]) -> bool {
 fn query_batch_declares_selection(tokens: &[String]) -> bool {
     let mut depth = 0i64;
     for token in tokens {
-        match token.as_str() {
-            "(" | "{" => depth += 1,
-            ")" | "}" => depth -= 1,
+        match ibcmd_form_schema::FormQueryLexeme::classify(token) {
+            ibcmd_form_schema::FormQueryLexeme::OpenParenthesis
+            | ibcmd_form_schema::FormQueryLexeme::OpenBrace => depth += 1,
+            ibcmd_form_schema::FormQueryLexeme::CloseParenthesis
+            | ibcmd_form_schema::FormQueryLexeme::CloseBrace => depth -= 1,
             _ if depth == 0 && is_1c_query_keyword(token, Q_SELECT) => return true,
             _ => {}
         }
@@ -8882,6 +9366,20 @@ fn form_query_source_reference(source: &[String]) -> Option<String> {
 pub fn parse_form_dynamic_list_query_selection(
     query_text: &str,
 ) -> Option<FormDynamicListQuerySelection> {
+    parse_form_dynamic_list_query_selection_projected(query_text, false)
+}
+
+#[doc(hidden)]
+pub fn parse_form_dynamic_list_query_selection_diagnostic(
+    query_text: &str,
+) -> Option<FormDynamicListQuerySelection> {
+    parse_form_dynamic_list_query_selection_projected(query_text, true)
+}
+
+fn parse_form_dynamic_list_query_selection_projected(
+    query_text: &str,
+    diagnostic_projection: bool,
+) -> Option<FormDynamicListQuerySelection> {
     let tokens = tokenize_1c_query(query_text);
     let batches = split_1c_query_batches(&tokens);
     let batch = batches
@@ -8997,6 +9495,9 @@ pub fn parse_form_dynamic_list_query_selection(
                     && is_1c_query_ident(&item[2]) =>
             {
                 selection.aliases.insert(item[2].clone());
+                if diagnostic_projection {
+                    selection.unclassified_selection_expression_count += 1;
+                }
             }
             Some(alias) if alias == "*" => {
                 let qualifier = (item.len() == 3 && item[1] == "." && is_1c_query_ident(&item[0]))
@@ -9016,11 +9517,21 @@ pub fn parse_form_dynamic_list_query_selection(
                     && is_1c_query_ident(&expression[0])
                     && is_1c_query_ident(&expression[2])
                 {
+                    if diagnostic_projection {
+                        selection.plain_path_occurrences.push((
+                            expression[0].clone(),
+                            expression[2].clone(),
+                            alias.clone(),
+                        ));
+                    }
                     selection
                         .paths
                         .insert((expression[0].clone(), expression[2].clone()), alias);
+                } else if diagnostic_projection {
+                    selection.unclassified_selection_expression_count += 1;
                 }
             }
+            None if diagnostic_projection => selection.unclassified_selection_expression_count += 1,
             None => {}
         }
     }
@@ -9111,7 +9622,8 @@ pub fn parse_form_dynamic_list_query_selection(
     Some(selection)
 }
 
-pub(super) fn collect_form_dynamic_list_field_map_item(
+#[doc(hidden)]
+pub fn collect_form_dynamic_list_field_map_item(
     key_field: &str,
     value_field: &str,
     field_name_by_suffix: &mut BTreeMap<String, String>,
@@ -9149,7 +9661,8 @@ pub(super) fn dedupe_form_dynamic_list_fields(fields: &mut Vec<FormDynamicListFi
     });
 }
 
-pub(super) fn parse_form_setting_string(field: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_form_setting_string(field: &str) -> Option<String> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.first().map(|value| value.trim()) != Some("\"S\"") {
         return None;
@@ -9157,7 +9670,8 @@ pub(super) fn parse_form_setting_string(field: &str) -> Option<String> {
     parse_1c_quoted_string_with_len(fields.get(1)?.trim()).map(|(value, _)| value)
 }
 
-pub(super) fn parse_form_setting_bool(field: &str) -> Option<bool> {
+#[doc(hidden)]
+pub fn parse_form_setting_bool(field: &str) -> Option<bool> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.first().map(|value| value.trim()) != Some("\"B\"") {
         return None;
@@ -9204,6 +9718,7 @@ pub(super) fn parse_form_dynamic_list_key_type(field: &str) -> Option<&'static s
     match parse_form_setting_number(field)?.as_str() {
         "1" => Some("FieldValue"),
         "2" => Some("RowKey"),
+        "3" => Some("RowNumber"),
         _ => None,
     }
 }
@@ -9257,11 +9772,14 @@ pub(super) fn parse_form_dynamic_list_key_fields(field: &str) -> Vec<String> {
 /// the only type id the property carries across UT 11.5.27.75's 1 947 bags.
 const FORM_DYNAMIC_LIST_KEY_FIELDS_TYPE_ID: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
 
-pub(super) fn parse_form_spreadsheet_document_settings(
+/// The embedded spreadsheet projection, also used to reject a compiled
+/// record which cannot retain its complete admitted settings document.
+#[doc(hidden)]
+pub fn parse_form_spreadsheet_document_settings(
     field: &str,
     value_types: &[ConstantValueType],
     object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
+) -> Option<FormSpreadsheetDocumentSettings> {
     let is_spreadsheet_document = value_types.iter().any(|value_type| {
         matches!(
             value_type,
@@ -9277,11 +9795,17 @@ pub(super) fn parse_form_spreadsheet_document_settings(
     }
     let body_start = field.find("{8,")?;
     let body_end = scan_1c_braced_value(field, body_start)?;
-    let mut spreadsheet = ibcmd_moxel::parse_moxel_spreadsheet_text(
+    let mut spreadsheet = match ibcmd_moxel::try_parse_moxel_spreadsheet_text(
         &field[body_start..body_end],
         object_refs,
         builtin_type_reference,
-    )?;
+    ) {
+        Ok(Some(spreadsheet)) => spreadsheet,
+        Ok(None) => return None,
+        Err(diagnostic) => {
+            return Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic });
+        }
+    };
     // Group/header palette slots belong to the standalone spreadsheet
     // projection. The same MOXCEL body embedded as a form attribute does not
     // publish them: across all eight validation corpora, none of the 54 forms
@@ -9290,8 +9814,29 @@ pub(super) fn parse_form_spreadsheet_document_settings(
     // standalone decoder intact and apply the distinction at this contextual
     // boundary.
     spreadsheet.group_header_colors = [None, None, None, None];
-    let document_xml = format_moxel_spreadsheet_xml(&spreadsheet);
-    extract_moxel_document_inner_xml(&document_xml)
+    let document_xml = match format_moxel_spreadsheet_xml(&spreadsheet) {
+        Ok(document_xml) => document_xml,
+        Err(diagnostic) => {
+            return Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic });
+        }
+    };
+    extract_moxel_document_inner_xml(&document_xml).map(FormSpreadsheetDocumentSettings::Xml)
+}
+
+fn validate_form_spreadsheet_document_settings(
+    attribute: &FormAttribute,
+) -> Result<(), FormSchemaWriteError> {
+    if let Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic }) =
+        &attribute.spreadsheet_document_settings
+    {
+        return Err(
+            FormSchemaWriteError::UnsupportedSpreadsheetDocumentSettings {
+                attribute: attribute.name.clone(),
+                diagnostic: diagnostic.clone(),
+            },
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn extract_moxel_document_inner_xml(document_xml: &str) -> Option<String> {
@@ -10465,10 +11010,8 @@ fn parse_form_command_with_items(
         .filter(|handler| !handler.is_empty())
         .collect::<Vec<_>>();
     // The platform publishes the first extra binding when the primary slot is empty.
-    let action = if action.is_empty() {
-        let first = extra_actions.first().cloned().unwrap_or_default();
-        extra_actions.clear();
-        first
+    let action = if action.is_empty() && !extra_actions.is_empty() {
+        extra_actions.remove(0)
     } else {
         action
     };
@@ -11026,6 +11569,12 @@ struct FormAttributePlatformColumn {
 
 // Platform-owned columns of built-in value types, independent of infobase metadata.
 const FORM_DYNAMIC_LIST_TYPE_UUID: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
+
+/// Read-only type identity used by bounded root diagnostics.
+#[doc(hidden)]
+pub fn form_dynamic_list_type_uuid() -> &'static str {
+    FORM_DYNAMIC_LIST_TYPE_UUID
+}
 const FORM_VALUE_LIST_TYPE_UUID: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 /// `ValueListItem.Value` is addressed by column id `0`, unlike every other
 /// platform column of the built-in value types. Evidence: UT 11.5.27.75
@@ -11304,11 +11853,13 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     /// other owner a zero column id is not evidence of a bound column and stays
     /// unresolved.
     value_list_attribute_ids: BTreeSet<String>,
+    value_table_attribute_ids: BTreeSet<String>,
     /// Attribute ids whose declared type is exactly the built-in dynamic list.
     /// Their field-map entries already spell out the whole relative path of a
     /// field, so a multi-segment binding against one of them is answered by the
     /// leaf entry alone rather than by joining the intermediate segments.
     dynamic_list_attribute_ids: BTreeSet<String>,
+    row_number_list_names: BTreeSet<String>,
     table_paths: BTreeMap<FormBoundTableKey, Option<String>>,
     column_names: BTreeMap<FormBoundColumnKey, Option<String>>,
     /// Exactly the columns an attribute *declares*, with no field-map or
@@ -11367,7 +11918,7 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     invalid_nested_columns: BTreeSet<FormAttributeColumnKey>,
     /// The localized twin the field map remembers beside a column's own name.
     /// A marked path names both, the same pair `<UseAlways>` writes.
-    column_twins: BTreeMap<FormAttributeColumnKey, String>,
+    column_twins: BTreeMap<FormAttributeColumnKey, FormFieldItemName>,
     /// Attribute ids whose single declared type is a catalogue the
     /// configuration declares no `<Owners>` member for. Such a catalogue has no
     /// `Owner` standard attribute, so a terminal that names one is a name the
@@ -11440,6 +11991,12 @@ fn collect_form_attribute_data_path_columns(
             }
         }
     }
+    if matches!(attribute.value_types.as_slice(), [ConstantValueType::Reference { reference }] if reference == "v8:ValueTable")
+    {
+        owner_scoped_bindings
+            .value_table_attribute_ids
+            .insert(attribute.id.clone());
+    }
     let is_value_list = form_attribute_is_exact_value_list(attribute);
     let platform_columns = if is_dynamic_list {
         FORM_DYNAMIC_LIST_DATA_PATH_COLUMNS
@@ -11459,6 +12016,16 @@ fn collect_form_attribute_data_path_columns(
             .insert(attribute.id.clone());
     }
     if is_dynamic_list {
+        if attribute
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.key_type)
+            == Some("RowNumber")
+        {
+            owner_scoped_bindings
+                .row_number_list_names
+                .insert(attribute.name.clone());
+        }
         owner_scoped_bindings
             .dynamic_list_attribute_ids
             .insert(attribute.id.clone());
@@ -13229,6 +13796,16 @@ fn parse_form_child_item_with_metadata_owners(
     })
     .flatten()
     .unwrap_or(0);
+    let input_field_top_level_offset =
+        if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) {
+            if form_input_field_layout_is_extended(fields) {
+                form_input_field_top_level_offset(fields)
+            } else {
+                0
+            }
+        } else {
+            input_field_top_level_offset
+        };
     let display_importance_top_level_offset = if tag == "Button" {
         button_top_level_offset
     } else {
@@ -13467,16 +14044,7 @@ fn parse_form_child_item_with_metadata_owners(
                 .get(4)
                 .and_then(|field| parse_form_rights_setting(field, object_refs)),
         )
-    } else if matches!(
-        tag,
-        "PictureField"
-            | "LabelField"
-            | "InputField"
-            | "CheckBoxField"
-            | "RadioButtonField"
-            | "TextDocumentField"
-            | "SpreadSheetDocumentField"
-    ) {
+    } else {
         FormChildItemUserVisibleSchema::from_raw_layout(
             wrapper,
             fields.len(),
@@ -13487,8 +14055,6 @@ fn parse_form_child_item_with_metadata_owners(
                 .get(5)
                 .and_then(|field| parse_form_rights_setting(field, object_refs)),
         )
-    } else {
-        None
     };
     let show_title_options = matches!(tag, "ColumnGroup" | "Page" | "UsualGroup")
         .then(|| {
@@ -13946,14 +14512,18 @@ fn parse_form_child_item_with_metadata_owners(
     // declares as exactly the built-in dynamic list. Two properties turn on it
     // -- the row-set commands of `<CommandSet>` and `<AllowGettingCurrentRowURL>`
     // -- so the binding is resolved once instead of twice.
-    let table_bound_to_dynamic_list = data_path_resolution.as_ref().is_some_and(|resolved| {
-        attribute_names_by_id.iter().any(|(id, name)| {
-            *name == resolved.data_path
-                && owner_scoped_bindings
-                    .dynamic_list_attribute_ids
-                    .contains(id)
-        })
+    let bound_attribute_id = data_path_resolution.as_ref().and_then(|resolved| {
+        attribute_names_by_id
+            .iter()
+            .find_map(|(id, name)| (*name == resolved.data_path).then_some(id))
     });
+    let table_bound_to_dynamic_list = bound_attribute_id.is_some_and(|id| {
+        owner_scoped_bindings
+            .dynamic_list_attribute_ids
+            .contains(id)
+    });
+    let table_bound_to_value_table = bound_attribute_id
+        .is_some_and(|id| owner_scoped_bindings.value_table_attribute_ids.contains(id));
     let mut item = FormChildItem {
         tag,
         id: id.to_string(),
@@ -14323,14 +14893,19 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        // One read for both table layouts: the counted bag walk finds key 13 at
+        // A direct ValueTable binding publishes nil even when key 13 is absent.
+        // For an explicit marker, one read covers both layouts: the counted bag walk finds key 13 at
         // slot 55 on the ordinary tables -- the very slot the layout-specific
         // branch used to read directly -- and finds no key 13 on the dynamic
         // lists, where the unbounded key scan used to land on a different
         // member.  Over all 4 543 native tables the walk reproduces
         // `<RowFilter xsi:nil="true"/>` on exactly the 1 986 that carry it.
         row_filter_nil: if tag == "Table" {
-            form_table_counted_bag_undefined(fields, TableBagKey::RowFilter)
+            form_table_counted_bag_undefined(
+                fields,
+                TableBagKey::RowFilter,
+                table_bound_to_value_table,
+            )
         } else {
             None
         },
@@ -15075,7 +15650,12 @@ fn parse_form_child_item_with_metadata_owners(
                     .get(schema.hidden_state_title_back_color_option_slot()?)
             })
             .and_then(|field| parse_form_control_color(field, object_refs)),
-        border_color: if let Some(schema) = button_color_schema {
+        border_color: if tag == "GraphicalSchemaField" {
+            document_field_options
+                .as_deref()
+                .and_then(|options| options.get(5))
+                .and_then(|color| parse_form_control_color(color, object_refs))
+        } else if let Some(schema) = button_color_schema {
             fields
                 .get(schema.border_color_slot())
                 .and_then(|field| parse_form_control_color(field, object_refs))
@@ -15528,8 +16108,11 @@ fn parse_form_child_item_with_metadata_owners(
                 .and_then(|properties| properties.auto_max_width())
         } else if tag == "ViewStatusAddition" {
             parse_form_view_status_addition_auto_max_width(fields)
-        } else if let Some((schema, options)) = special_field_layout.as_ref() {
-            schema.auto_max_width(options)
+        } else if let Some(value) = special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.auto_max_width(options))
+        {
+            Some(value)
         } else if let Some(value) = table_schema.and_then(|schema| schema.auto_max_width(fields)) {
             Some(value)
         } else if let Some(value) = parse_form_table_off_flag(
@@ -15586,8 +16169,11 @@ fn parse_form_child_item_with_metadata_owners(
             picture_decoration_properties
                 .as_ref()
                 .and_then(|properties| properties.auto_max_height())
-        } else if let Some((schema, options)) = special_field_layout.as_ref() {
-            schema.auto_max_height(options)
+        } else if let Some(value) = special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.auto_max_height(options))
+        {
+            Some(value)
         } else if tag == "Table" {
             parse_form_table_off_flag(
                 tag,
@@ -15832,6 +16418,7 @@ fn parse_form_child_item_with_metadata_owners(
                     .trim()
                 {
                     "1" => Some("FullName"),
+                    "17" => Some("PhoneNumber"),
                     _ => None,
                 }
             }),
@@ -16452,7 +17039,59 @@ fn parse_form_child_item_with_metadata_owners(
     if conditional_group_schema.is_some() {
         sanitize_form_conditional_group_descendants(&mut item.child_items);
     }
+    if tag == "Table"
+        && item
+            .data_path
+            .as_ref()
+            .is_some_and(|path| owner_scoped_bindings.row_number_list_names.contains(path))
+    {
+        apply_row_number_list_defaults(&mut item, fields);
+    }
     Some(item)
+}
+
+/// CovDynamicTableFolders omits these entries in the counted bag. The
+/// platform still publishes their defaults for a list keyed by row number.
+fn apply_row_number_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
+    let Some((start, end)) = form_table_counted_property_bag_bounds(fields) else {
+        return;
+    };
+    let bag = &fields[start..end];
+    let mut keys = BTreeSet::new();
+    for pair in bag.chunks_exact(2) {
+        let key = pair[0].trim();
+        if key
+            .parse::<usize>()
+            .ok()
+            .is_none_or(|n| n.to_string() != key)
+            || !keys.insert(key)
+        {
+            return;
+        }
+    }
+    if !keys.contains(TableBagKey::AutoRefresh.key()) {
+        item.auto_refresh.get_or_insert(false);
+    }
+    if !keys.contains(TableBagKey::AutoRefreshPeriod.key()) {
+        item.auto_refresh_period
+            .get_or_insert_with(|| "60".to_owned());
+    }
+    if !keys.contains(TableBagKey::Period.key()) {
+        item.period.get_or_insert_with(|| FormTablePeriod {
+            variant: "Custom",
+            start_date: "0001-01-01T00:00:00".to_owned(),
+            end_date: "0001-01-01T00:00:00".to_owned(),
+        });
+    }
+    if !keys.contains(TableBagKey::TopLevelParent.key()) {
+        item.top_level_parent_nil.get_or_insert(true);
+    }
+    if !keys.contains(TableBagKey::UpdateOnDataChange.key()) {
+        item.update_on_data_change.get_or_insert("Auto");
+    }
+    if !keys.contains(TableBagKey::AllowGettingCurrentRowUrl.key()) {
+        item.allow_getting_current_row_url.get_or_insert(true);
+    }
 }
 
 fn sanitize_form_conditional_group_descendants(items: &mut [FormChildItem]) {
@@ -16515,6 +17154,9 @@ fn sanitize_form_conditional_group_descendants(items: &mut [FormChildItem]) {
 }
 
 pub(super) fn is_form_field_direct_service_parent(tag: &str) -> bool {
+    if ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag) {
+        return true;
+    }
     matches!(
         tag,
         "InputField"
@@ -16528,6 +17170,7 @@ pub(super) fn is_form_field_direct_service_parent(tag: &str) -> bool {
             | "FormattedDocumentField"
             | "CalendarField"
             | "GraphicalSchemaField"
+            | "GeographicalSchemaField"
             | "SpreadSheetDocumentField"
             | "HTMLDocumentField"
             | "PDFDocumentField"
@@ -17042,7 +17685,7 @@ fn parse_form_control_color_space(
 /// of 1С:Управление торговлей 11.5.27.75; the observation count of each code
 /// follows its arm. This is a different palette from the one the style and
 /// spreadsheet decoders read, and the two disagree on six shared codes, so a
-/// form colour never goes through `style_system_color_name`.
+/// form colour never goes through `standard_style_item_for_code`.
 pub fn form_control_system_color_name(code: i32) -> Option<&'static str> {
     match code {
         -1 => Some("style:FormBackColor"),              // 120
@@ -17083,6 +17726,8 @@ fn form_control_window_color_name(code: i32) -> Option<&'static str> {
         // 1C:Документооборот `CommonForms/РедактированиеТабличногоДокумента`
         // `ИмяОбласти` holds `{3,1,{5}}` and writes `win:WindowBackground`.
         5 => Some("win:WindowBackground"),
+        11 => Some("win:InactiveBorder"),
+        24 => Some("win:ToolTip"),
         17 => Some("win:DisabledText"), // 2
         18 => Some("win:ButtonText"),   // 10
         // Read off the platform's own element the same way the other three
@@ -17421,6 +18066,24 @@ struct FormDocumentFieldGeometry {
 
 const FORM_DOCUMENT_FIELD_GEOMETRY: &[(&str, FormDocumentFieldGeometry)] = &[
     (
+        ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG,
+        FormDocumentFieldGeometry {
+            discriminator: "2",
+            len: 14,
+            width: Some((ibcmd_form_schema::FormPeriodFieldSchema::WIDTH, "0")),
+            height: Some((ibcmd_form_schema::FormPeriodFieldSchema::HEIGHT, "0")),
+            max_width: Some(ibcmd_form_schema::FormPeriodFieldSchema::MAX_WIDTH),
+            max_height: Some(ibcmd_form_schema::FormPeriodFieldSchema::MAX_HEIGHT),
+            auto_max_width: Some(ibcmd_form_schema::FormPeriodFieldSchema::AUTO_MAX_WIDTH),
+            auto_max_height: Some(ibcmd_form_schema::FormPeriodFieldSchema::AUTO_MAX_HEIGHT),
+            horizontal_stretch: Some(ibcmd_form_schema::FormPeriodFieldSchema::HORIZONTAL_STRETCH),
+            vertical_stretch: Some(ibcmd_form_schema::FormPeriodFieldSchema::VERTICAL_STRETCH),
+            edit: None,
+            enable_start_drag: None,
+            font: Some(ibcmd_form_schema::FormPeriodFieldSchema::FONT),
+        },
+    ),
+    (
         "HTMLDocumentField",
         FormDocumentFieldGeometry {
             discriminator: "3",
@@ -17723,19 +18386,17 @@ const FORM_DOCUMENT_FIELD_GEOMETRY: &[(&str, FormDocumentFieldGeometry)] = &[
         // `ДиаграммаПоказателей` reads `{1,45,10,0,0,…,1,15}` and adds
         // `<MaxHeight>15</MaxHeight>`.
         //
-        // No max-width or auto-max coordinate is claimed: all five items agree
-        // slot for slot across the rest of the tuple and none of them carries
-        // any such element, so nothing in the corpus tells those slots apart.
+        // corpus-form-facets varies the two automatic limits and maximum width independently.
         "ChartField",
         FormDocumentFieldGeometry {
             discriminator: "1",
             len: 11,
             width: Some((1, "50")),
             height: Some((2, "10")),
-            max_width: None,
+            max_width: Some(7),
             max_height: Some(10),
-            auto_max_width: None,
-            auto_max_height: None,
+            auto_max_width: Some(6),
+            auto_max_height: Some(9),
             horizontal_stretch: Some(3),
             vertical_stretch: Some(4),
             edit: None,
@@ -21422,7 +22083,11 @@ pub(super) fn parse_form_table_property_bag_string(
 }
 
 /// One key of a `Table`'s counted property bag, read as the undefined marker.
-pub(super) fn form_table_counted_bag_undefined(fields: &[&str], key: TableBagKey) -> Option<bool> {
+pub(super) fn form_table_counted_bag_undefined(
+    fields: &[&str],
+    key: TableBagKey,
+    implicit_undefined: bool,
+) -> Option<bool> {
     let (start, end) = form_table_counted_property_bag_bounds(fields)?;
     let key = key.key();
     let mut value = None;
@@ -21435,7 +22100,10 @@ pub(super) fn form_table_counted_bag_undefined(fields: &[&str], key: TableBagKey
             value = Some(*fields.get(key_slot + 1)?);
         }
     }
-    parse_form_standalone_undefined_marker(value?)
+    match value {
+        Some(marker) => parse_form_standalone_undefined_marker(marker),
+        None => implicit_undefined.then_some(true),
+    }
 }
 
 pub(super) fn parse_form_table_property_bag_undefined(
@@ -21872,7 +22540,12 @@ fn parse_form_field_command_set_excluded_commands(
         return Vec::new();
     }
     let offset = form_input_field_top_level_offset(fields);
-    if fields.len() != 59 + offset
+    let field_count = if item_tag == "PDFDocumentField" {
+        60
+    } else {
+        59
+    };
+    if fields.len() != field_count + offset
         || fields.get(47 + offset).map(|field| field.trim()) != Some("\"\"")
         || fields.get(49 + offset).map(|field| field.trim()) != Some("0")
     {
@@ -21886,6 +22559,7 @@ fn parse_form_field_command_set_excluded_commands(
             ("FormattedDocumentField", Some("17")) => {
                 form_formatted_document_standard_command_suffix
             }
+            ("PDFDocumentField", Some("20")) => form_pdf_document_standard_command_suffix,
             _ => return Vec::new(),
         };
     let Some(uuids) = fields
@@ -21894,7 +22568,16 @@ fn parse_form_field_command_set_excluded_commands(
     else {
         return Vec::new();
     };
-    map_known_form_excluded_commands(&uuids, mapper)
+    let mut commands = map_known_form_excluded_commands(&uuids, mapper);
+    if item_tag == "SpreadSheetDocumentField" {
+        extend_joint_form_excluded_commands(
+            &mut commands,
+            &uuids,
+            &ibcmd_form_schema::SPREADSHEET_FORMATTED_STRING_EXCLUSION,
+            &["FormattedString"],
+        );
+    }
+    commands
 }
 
 #[cfg(test)]
@@ -22306,6 +22989,11 @@ fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a
 }
 
 pub(super) fn form_child_item_tag(wrapper: &str, fields: &[&str]) -> Option<&'static str> {
+    if let Some(tag) =
+        ibcmd_form_schema::FormPeriodFieldSchema::item_tag_from_raw_layout(wrapper, fields)
+    {
+        return Some(tag);
+    }
     match wrapper {
         "22" => match fields
             .get(
@@ -22370,6 +23058,7 @@ pub(super) fn form_child_item_tag(wrapper: &str, fields: &[&str]) -> Option<&'st
                 "8" => (wrapper == "37").then_some("CalendarField"),
                 "14" => (wrapper == "37").then_some("GraphicalSchemaField"),
                 "15" => (wrapper == "37").then_some("HTMLDocumentField"),
+                "16" => (wrapper == "37").then_some("GeographicalSchemaField"),
                 "17" => Some("FormattedDocumentField"),
                 // The PDF viewer field. Census of UT 11.5.27.75: the
                 // configuration holds exactly five items whose wrapper-`37`
@@ -24002,6 +24691,7 @@ pub(super) fn parse_form_child_item_event_identifier(
         // Platform 8.5 events; each identifier pairs with the native name on
         // every 8.5.1.1150 BSP item that binds it (78, 6 and 5 bindings).
         "c676f87f-6c33-4dba-aad8-0526726d1bcf" => Some("OnHover".to_string()),
+        "26b8cded-3de1-4118-90ea-08e3cde193ec" => Some("MultipleValueURLProcessing".to_string()),
         "9d59f117-9183-4044-be98-829c9cd48754" => Some("MultipleValuesAdd".to_string()),
         "147fd867-8f22-4463-939d-4b48c5860c89" => Some("OnSelectedRowsSetChange".to_string()),
         "fe115cc8-9e33-4684-a166-bd5136fe7a9f" => Some("OnChange".to_string()),
@@ -24353,6 +25043,8 @@ pub(super) fn parse_form_child_item_data_path(
             | "ChartField"
             | "GanttChartField"
     );
+    let field_layout_tag =
+        field_layout_tag || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag);
     let input_field_offset = field_layout_tag
         .then(|| {
             form_input_field_layout_is_extended(fields)
@@ -24506,6 +25198,9 @@ pub(super) fn parse_form_child_item_data_path(
         // form attribute the platform writes in `<DataPath>`, and none of them
         // falls back to a parent path.
         | "GanttChartField" => resolve_slots(primary_slots, &parse_bound),
+        _ if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) => {
+            resolve_slots(primary_slots, &parse_bound)
+        }
         "LabelField" => resolve_slots(primary_slots, &parse_direct_bound),
         "TextDocumentField" => resolve_slots(primary_slots, &parse_bound),
         "Button" => button_data_path_slot
@@ -25898,7 +26593,7 @@ fn resolve_form_owner_scoped_standard_tabular_section_path(
 fn form_standard_tabular_section_for_type_reference(
     reference: &str,
     marker: &str,
-) -> Option<&'static ChartStandardTabularSectionDefinition> {
+) -> Option<&'static StandardTabularSectionDefinition> {
     let owner = form_generated_owner_type_from_type_reference(reference)?;
     if !matches!(
         (owner.family(), owner.role()),
@@ -27223,11 +27918,15 @@ fn resolve_form_attribute_column_data_path(
     // written `~Список.РегистрационныйНомерЕРУЗ`, while the same field name
     // under a list that does resolve it is written without the marker.
     if !owner_scoped_bindings.unresolvable_columns.contains(&key) {
-        let source_name = owner_scoped_bindings
-            .column_twins
-            .get(&key)
-            .filter(|candidate| form_data_path_name_eq_ignore_case(candidate, column_name))
-            .unwrap_or(column_name);
+        let source_name = match owner_scoped_bindings.column_twins.get(&key) {
+            Some(FormFieldItemName::ResolvedName(name)) => name,
+            Some(FormFieldItemName::RememberedTwin(name))
+                if form_data_path_name_eq_ignore_case(name, column_name) =>
+            {
+                name
+            }
+            _ => column_name,
+        };
         return FormOwnerScopedDataPath::Resolved(format!("{}.{}", attribute.name, source_name));
     }
     // A marked field the map remembers a localized twin for is written under
@@ -27241,10 +27940,12 @@ fn resolve_form_attribute_column_data_path(
     // nine `<Field>` values that carry two names, every one of them the same
     // shape read through the use-always route.
     match owner_scoped_bindings.column_twins.get(&key) {
-        Some(twin) if twin != column_name => FormOwnerScopedDataPath::Resolved(format!(
-            "~{0}.{1}~{0}.{twin}",
-            attribute.name, column_name
-        )),
+        Some(FormFieldItemName::RememberedTwin(twin)) if twin != column_name => {
+            FormOwnerScopedDataPath::Resolved(format!(
+                "~{0}.{1}~{0}.{twin}",
+                attribute.name, column_name
+            ))
+        }
         _ => FormOwnerScopedDataPath::Resolved(format!("~{}.{}", attribute.name, column_name)),
     }
 }
@@ -27524,7 +28225,7 @@ fn form_standard_attribute_table_for_type_reference(
         (
             GeneratedMetadataOwnerFamily::InformationRegister,
             GeneratedMetadataOwnerRole::RecordManager | GeneratedMetadataOwnerRole::RecordSet,
-        ) => Some(INFORMATION_REGISTER_STANDARD_ATTRIBUTES),
+        ) => Some(PERIOD_STANDARD_ATTRIBUTES),
         (GeneratedMetadataOwnerFamily::Document, GeneratedMetadataOwnerRole::Ref) => {
             Some(DOCUMENT_REF_STANDARD_ATTRIBUTES)
         }
@@ -27687,7 +28388,7 @@ const EXCHANGE_PLAN_OBJECT_STANDARD_ATTRIBUTES: &[(&str, &str)] = &[
     ("-13", "ThisNode"),
     ("-14", "ExchangeDate"),
 ];
-const INFORMATION_REGISTER_STANDARD_ATTRIBUTES: &[(&str, &str)] = &[("-2", "Period")];
+const PERIOD_STANDARD_ATTRIBUTES: &[(&str, &str)] = &[("-2", "Period")];
 /// The members a chart of calculation types carries beside its own attributes:
 /// seven standard attributes and three standard tabular sections, all reachable
 /// by marker from a form attribute typed as the object.
@@ -28718,6 +29419,16 @@ pub(super) fn form_child_item_binding_fields<'a>(tag: &str, fields: &'a [&'a str
     })
     .flatten()
     .unwrap_or(0);
+    let input_field_offset =
+        if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) {
+            if form_input_field_layout_is_extended(fields) {
+                form_input_field_top_level_offset(fields)
+            } else {
+                0
+            }
+        } else {
+            input_field_offset
+        };
     match tag {
         "Table" => fields.get(11).copied().into_iter().collect(),
         "InputField"
@@ -30109,6 +30820,7 @@ pub(super) fn form_pdf_document_standard_command_suffix(uuid: &str) -> Option<&'
         "30f0b852-3284-4ae4-838b-f89b78388bdc" => Some("RotateClockwise"),
         "e28575de-9fe8-4a8e-a285-13250de33d49" => Some("RotateCounterclockwise"),
         "a4e92b1d-5e86-4a86-b276-00e71ecf3fd4" => Some("GoToBegin"),
+        "f42d80c5-9a19-4be3-9f32-91fa5100caeb" => Some("ConvertToGrayScale"),
         "32a87619-85ce-495a-a195-2719f5e9c71e" => Some("GoBack"),
         "85a1b7ee-e94d-4783-b519-4af123f58596" => Some("GoForward"),
         "3e80231d-e169-456e-8373-0b9d4c15c8ab" => Some("GoToEnd"),
@@ -30281,6 +30993,9 @@ pub(super) fn form_spreadsheet_document_standard_command_suffix(
 
 pub(super) fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static str> {
     match uuid {
+        // Native corpus-form-facets table exclusions (#622).
+        ibcmd_form_native::TABLE_ADD_AUTO_SELECTED_FIELD_UUID => Some("AddAutoSelectedField"),
+        ibcmd_form_native::TABLE_DESELECT_ALL_UUID => Some("DeselectAll"),
         // Platform 8.5: the one identifier every 8.5 BSP table that excludes
         // `ClearTableMarksAppearance` stores, and no other table does.
         "daf40cdf-c477-48c5-9627-57d5450e1f3d" => Some("ClearTableMarksAppearance"),
@@ -30307,7 +31022,6 @@ pub(super) fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static 
         "62ff963c-9426-43af-bb23-1d2ef3a9a0c1" => Some("AddOrderItem"),
         "4a817da0-5797-4e16-906f-02fb869e1873" => Some("GroupFilterItems"),
         "51c99108-107c-43e1-8918-e48835bf2495" => Some("SelectAll"),
-        ibcmd_form_schema::TABLE_DESELECT_ALL_COMMAND_UUID => Some("DeselectAll"),
         "c0519548-2a9a-44de-a25e-faf01e089d4d" => Some("Find"),
         "44ad3ec9-f3c2-4913-9224-5f9fb6418743" => Some("CancelSearch"),
         "49602716-fea6-497f-8047-726404038857" => Some("OutputList"),
@@ -31998,7 +32712,9 @@ fn format_form_body_open_xml_with_dcs_profiles(
     append_form_document_properties_xml(&mut xml, properties);
     // `ShowTitle` precedes `UseForFoldersAndItems` in the native tree (1
     // co-occurrence, no counter-example).
-    if let Some(value) = properties.use_for_folders_and_items {
+    if properties.use_for_folders_and_items_nil {
+        xml.push_str("\t<UseForFoldersAndItems xsi:nil=\"true\"/>\r\n");
+    } else if let Some(value) = properties.use_for_folders_and_items {
         xml.push_str(&format!(
             "\t<UseForFoldersAndItems>{}</UseForFoldersAndItems>\r\n",
             escape_xml_text(value)
@@ -33342,6 +34058,8 @@ pub(super) fn format_form_child_item_xml(
             | "GanttChartField"
             | "ColumnGroup"
     );
+    let early_title_for_field = early_title_for_field
+        || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(item.tag);
     let title_location_follows_title =
         FormFieldTitleLocationSchema::follows_title_in_xml(item.tag, !item.title.is_empty());
     let usual_group_title_first = matches!(item.tag, "UsualGroup" | "ButtonGroup");
@@ -33701,7 +34419,7 @@ pub(super) fn format_form_child_item_xml(
     {
         xml.push_str(&format!("{tab}\t{title_font_xml}\r\n"));
     }
-    // `RowFilter` is decided by its own bag key alone: over the 4 543 native
+    // An explicit `RowFilter` is identified by its own bag key: over the 4 543 native
     // `Table` items of UT 11.5.27.75 the undefined marker in table bag key 13
     // is present on exactly the 1 986 that carry `<RowFilter xsi:nil="true"/>`
     // and on none of the other 2 557.  Pairing the read with the hierarchical
@@ -33809,7 +34527,7 @@ pub(super) fn format_form_child_item_xml(
     ));
     if matches!(
         item.tag,
-        "SpreadSheetDocumentField" | "FormattedDocumentField"
+        "SpreadSheetDocumentField" | "FormattedDocumentField" | "PDFDocumentField"
     ) && !item.command_set_excluded_commands.is_empty()
     {
         xml.push_str(&format!("{tab}\t<CommandSet>\r\n"));
@@ -35915,7 +36633,11 @@ pub(super) fn format_form_child_item_xml(
     // `ExtendedTooltip` (6); nothing else shares a check box with it.
     if matches!(
         item.tag,
-        "LabelDecoration" | "HTMLDocumentField" | "SpreadSheetDocumentField" | "CheckBoxField"
+        "LabelDecoration"
+            | "HTMLDocumentField"
+            | "GraphicalSchemaField"
+            | "SpreadSheetDocumentField"
+            | "CheckBoxField"
     ) {
         if let Some(back_color) = &item.back_color {
             xml.push_str(&format!(
@@ -37426,9 +38148,19 @@ pub(super) fn format_form_choice_list_xml(
                     // and takes the element-text escaper: the platform writes
                     // the quote raw there, and writes `&quot;` nowhere in any
                     // of the eight stand corpora.
-                    item.value
-                        .wire_shape()
-                        .append_xml_escaped(&mut xml, escape_xml_character_data);
+                    let shape = item.value.wire_shape();
+                    if item.value == ibcmd_schema::FormChoiceListValue::EmptyCustomStandardPeriod {
+                        let indent = format!("{tab}{FORM_CHOICE_LIST_VALUE_INDENT}");
+                        for (index, line) in shape.xml_opening().split("\r\n").enumerate() {
+                            if index != 0 {
+                                xml.push_str(FORM_XML_LINE_ENDING);
+                                xml.push_str(&indent);
+                            }
+                            xml.push_str(line);
+                        }
+                    } else {
+                        shape.append_xml_escaped(&mut xml, escape_xml_character_data);
+                    }
                     xml.push_str(FORM_XML_LINE_ENDING);
                     xml.push_str(&format!("{tab}\t\t</xr:Value>\r\n"));
                 }
@@ -37616,6 +38348,7 @@ fn format_form_attributes_items_xml_with_dcs_profiles(
 ) -> Result<String, FormSchemaWriteError> {
     let mut xml = String::new();
     for attribute in attributes {
+        validate_form_spreadsheet_document_settings(attribute)?;
         xml.push_str(&format!(
             "\t\t<Attribute name=\"{}\" id=\"{}\">\r\n",
             escape_xml_text(&attribute.name),
@@ -37833,7 +38566,8 @@ fn format_form_attributes_items_xml_with_dcs_profiles(
                 dcs_target_profile,
             )?);
             xml.push_str("\t\t\t</Settings>\r\n");
-        } else if let Some(spreadsheet_document_settings) = &attribute.spreadsheet_document_settings
+        } else if let Some(FormSpreadsheetDocumentSettings::Xml(spreadsheet_document_settings)) =
+            &attribute.spreadsheet_document_settings
         {
             xml.push_str(
                 "\t\t\t<Settings xmlns:mxl=\"http://v8.1c.ru/8.2/data/spreadsheet\" xsi:type=\"mxl:SpreadsheetDocument\">\r\n",
@@ -40675,6 +41409,7 @@ fn format_form_chart_settings_body_xml(
     // `ibcmd-moxel` records for a template's chart, and the shape the 21 charts
     // of one 8.3.27 corpus stored by 8.5 carry (`DataProcessors/
     // ДиспетчированиеГрафикаПроизводства/Forms/ДиагностикаФормированияГрафика`).
+    use ibcmd_moxel::chart_layout;
     let mut owned = Vec::new();
     let data = if data.first().map(|value| value.trim()) == Some("75") {
         let cut =
@@ -40724,7 +41459,7 @@ fn format_form_chart_settings_body_xml(
     // slot the 74 layout, down to the five-member show-mode tuple at
     // `t[183]`, the literal `60` at `t[187]` and the axis record at
     // `t[189]`. The six members version 74 adds are read by nobody -- the
-    // highest fixed offset any read names is `183` -- so the version only
+    // highest fixed offset any read names is `185` -- so the version only
     // changes the declared length.
     let tail_base = match data.first()?.trim() {
         "73" => FORM_CHART_TAIL_FIELDS_BASE - 6,
@@ -40921,8 +41656,11 @@ fn format_form_chart_settings_body_xml(
                 ("0", "Line"),
                 // Монитор `Catalogs/Запросы/Forms/ФормаАнализа`.
                 ("2", "Area"),
+                ("4", "Column"),
                 ("6", "Column3D"),
                 ("12", "Pie"),
+                ("13", "Pie3D"),
+                ("26", "StackedLine"),
                 ("38", "Gauge"),
                 ("44", "Bubble")
             ]
@@ -40973,16 +41711,22 @@ fn format_form_chart_settings_body_xml(
     scalar!("isShowTitle", form_chart_bool(t.get(12)?)?);
     scalar!("isShowLegend", form_chart_bool(t.get(13)?)?);
     xml.push_str(&form_chart_border_xml("ttlBorder", t.get(14)?, child)?);
-    color!("ttlBorderColor", 15);
+    color!("ttlBorderColor", chart_layout::TITLE_BORDER_COLOR);
     xml.push_str(&form_chart_border_xml("lgBorder", t.get(16)?, child)?);
-    color!("lgBorderColor", 17);
+    color!("lgBorderColor", chart_layout::LEGEND_BORDER_COLOR);
     xml.push_str(&form_chart_border_xml("chBorder", t.get(18)?, child)?);
-    color!("chBorderColor", 19);
+    color!("chBorderColor", chart_layout::CHART_BORDER_COLOR);
     scalar!("transparent", form_chart_bool(t.get(20)?)?);
     color!("bkgColor", 21);
-    scalar!("isTrnspTtl", form_chart_bool(t.get(22)?)?);
+    scalar!(
+        "isTrnspTtl",
+        form_chart_bool(t.get(chart_layout::TRANSPARENT_TITLE)?)?
+    );
     color!("ttlColor", 23);
-    scalar!("isTrnspLeg", form_chart_bool(t.get(24)?)?);
+    scalar!(
+        "isTrnspLeg",
+        form_chart_bool(t.get(chart_layout::TRANSPARENT_LEGEND)?)?
+    );
     color!("legColor", 25);
     scalar!("isTrnspCh", form_chart_bool(t.get(26)?)?);
     color!("chColor", 27);
@@ -41143,8 +41887,13 @@ fn format_form_chart_settings_body_xml(
         t.get(tidx(171)..tidx(175))?,
         child,
     )?);
-    color!("borderColor", 95);
-    xml.push_str(&form_chart_border_xml("border", t.get(96)?, child)?);
+    color!("borderColor", chart_layout::BORDER_COLOR);
+    let border = t.get(chart_layout::BORDER)?;
+    xml.push_str(&form_chart_border_xml(
+        ibcmd_form_schema::FORM_CHART_BORDER_ELEMENT,
+        border,
+        child,
+    )?);
     let description = parse_1c_string(t.get(97)?.trim())?;
     if description.is_empty() {
         empty!("dataSourceDescription");
@@ -41501,11 +42250,11 @@ fn format_form_chart_settings_body_xml(
     // `"5"` (`UseCoordinates`) come from the corpus above: one
     // `ПротоколРаботыСотрудников` record stores `"3"` and publishes `Top`,
     // four further `do` records store `"5"` and publish `UseCoordinates`.
-    if t.get(tidx(161))?.trim() != "0" {
+    if t.get(tidx(chart_layout::LEGEND_PLACEMENT))?.trim() != chart_layout::DEFAULT_PLACEMENT {
         scalar!(
             "legendPlacement",
             form_chart_code(
-                t.get(tidx(161))?,
+                t.get(tidx(chart_layout::LEGEND_PLACEMENT))?,
                 &[
                     ("3", "Top"),
                     ("4", "Bottom"),
@@ -41521,10 +42270,13 @@ fn format_form_chart_settings_body_xml(
     // `<d4p1:plotAreaPlacement>UseCoordinates</d4p1:plotAreaPlacement>`, the
     // twelve `ut`/`uh` records store `"0"` and publish nothing. It was never
     // read before, so the element was lost on every record that has it.
-    if t.get(tidx(160))?.trim() != "0" {
+    if t.get(tidx(chart_layout::PLOT_PLACEMENT))?.trim() != chart_layout::DEFAULT_PLACEMENT {
         scalar!(
             "plotAreaPlacement",
-            form_chart_code(t.get(tidx(160))?, &[("1", "UseCoordinates")])?
+            form_chart_code(
+                t.get(tidx(chart_layout::PLOT_PLACEMENT))?,
+                &[("1", "UseCoordinates")]
+            )?
         );
     }
     // `tidx(162)`, right after legendPlacement's slot, is titleAreaPlacement
@@ -41534,11 +42286,11 @@ fn format_form_chart_settings_body_xml(
     // added): the slot flips from `"0"` to `"8"`. `"1"`
     // (`UseCoordinates`) is the six `do` records that store it and publish
     // it, against the same corpus.
-    if t.get(tidx(162))?.trim() != "0" {
+    if t.get(tidx(chart_layout::TITLE_PLACEMENT))?.trim() != chart_layout::DEFAULT_PLACEMENT {
         scalar!(
             "titleAreaPlacement",
             form_chart_code(
-                t.get(tidx(162))?,
+                t.get(tidx(chart_layout::TITLE_PLACEMENT))?,
                 &[("1", "UseCoordinates"), ("3", "Top"), ("8", "None")]
             )?
         );
@@ -41604,6 +42356,10 @@ fn format_form_chart_settings_body_xml(
 {child_tab}\t<d4p1:colorPalette>{name}</d4p1:colorPalette>\r\n\
 {child_tab}</d4p1:referenceBandsColorPaletteDescription>\r\n"
         ));
+    }
+    use ibcmd_form_schema::FormChartSelectionMode;
+    if let Some(mode) = FormChartSelectionMode::name(t.get(tidx(FormChartSelectionMode::SLOT))?)? {
+        scalar!("selectionMode", mode);
     }
     Some(xml)
 }

@@ -189,8 +189,16 @@ name = "editor_partial_import"
 path = "tests/editor_partial_import.rs"
 
 [[test]]
+name = "editor_partial_import_windows"
+path = "tests/editor_partial_import_windows.rs"
+
+[[test]]
 name = "editor_server"
 path = "tests/editor_server.rs"
+
+[[test]]
+name = "editor_sql_status_contract"
+path = "tests/editor_sql_status_contract.rs"
 
 [[test]]
 name = "native_export_status"

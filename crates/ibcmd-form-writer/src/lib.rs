@@ -20,6 +20,7 @@
 //! the slice at once and fails the guard until its record is reviewed.
 
 pub mod dynamic_list;
+mod embedded_spreadsheet;
 pub mod form_chart;
 pub mod form_planner;
 
@@ -58,6 +59,7 @@ use ibcmd_form_schema::{
     form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
     form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
 };
+use ibcmd_schema::form_source_defaults::{FormBinaryDataQualifier, FormBinaryDataType};
 use ibcmd_schema::{
     FormTextDocumentContextMenuMultiplicity, bundled_dcs_conditional_appearance_policy,
     bundled_dcs_filter_policy, bundled_dcs_form_attributes_conditional_appearance_policy,
@@ -71,7 +73,6 @@ use ibcmd_xml::{
     emit_form_attributes_empty_storage_document, parse_dcs_conditional_appearance_storage_document,
     parse_dcs_filter_storage_document, parse_dcs_order_storage_document, parse_form_dcs_children,
 };
-use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;
@@ -218,6 +219,7 @@ struct FormXmlChoiceListItem {
     /// The `xsi:type` of the inner `<Value>`, and its text.
     literal_type: Option<String>,
     literal: Option<String>,
+    period_members: BTreeMap<String, String>,
     /// Anything inside the item the writer has not measured.
     unwritable: Vec<String>,
     /// The values of a `v8:FixedArray` literal, each read like an item.
@@ -315,6 +317,9 @@ pub struct FormXmlAttribute {
     number_fraction_digits: Option<String>,
     number_allowed_sign: Option<String>,
     date_fractions: Option<String>,
+    binary_qualifiers_present: bool,
+    binary_length: Option<String>,
+    binary_allowed_length: Option<String>,
     main_attribute: Option<bool>,
     #[doc(hidden)]
     pub settings: Option<FormXmlDynamicListSettings>,
@@ -827,11 +832,7 @@ pub enum FormXmlUseForFoldersAndItems {
     FoldersAndItems,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum FormXmlVerticalScroll {
-    UseIfNecessary,
-    UseWithoutStretch,
-}
+type FormXmlVerticalScroll = ibcmd_form_schema::FormRootVerticalScroll;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormXmlConversationsRepresentation {
@@ -2289,16 +2290,25 @@ fn format_native_child_item(
         let field_command_set = if item.excluded_commands.is_empty() {
             native::NativeFieldItem::default().appearance[6].to_string()
         } else {
-            let mut excluded = item
-                .excluded_commands
-                .iter()
-                .map(|name| {
-                    native::item_standard_command_uuid(&item.tag, false, name).ok_or_else(|| {
-                        anyhow!("<{}> excludes {name}, which has no measured uuid", item.tag)
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let mut excluded = Vec::new();
+            for name in &item.excluded_commands {
+                if item.tag == "SpreadSheetDocumentField" && name == "FormattedString" {
+                    excluded.extend(ibcmd_form_schema::SPREADSHEET_FORMATTED_STRING_EXCLUSION);
+                } else {
+                    excluded.push(
+                        native::item_standard_command_uuid(&item.tag, false, name).ok_or_else(
+                            || {
+                                anyhow!(
+                                    "<{}> excludes {name}, which has no measured uuid",
+                                    item.tag
+                                )
+                            },
+                        )?,
+                    );
+                }
+            }
             excluded.sort_unstable();
+            excluded.dedup();
             format!("{{{},{}}}", excluded.len(), excluded.join(","))
         };
         let header_picture = native_extra_picture(item, "HeaderPicture", source, items_root)?;
@@ -4055,7 +4065,7 @@ fn native_text_input_tail(item: &FormXmlChildItem) -> Result<[&'static str; 8]> 
         )?,
         code("OnScreenKeyboardReturnKeyText", &[("Done", "7")])?,
         // Slot 63 `<AutofillHint>` (FullName 1), behind the slot 62 sub-tuple.
-        code("AutofillHint", &[("FullName", "1")])?,
+        code("AutofillHint", &[("FullName", "1"), ("PhoneNumber", "17")])?,
     ])
 }
 
@@ -4167,6 +4177,25 @@ fn native_choice_list_value(
     let title = format_form_title_value(&choice.title);
     let text = choice.literal.as_deref().unwrap_or("").trim();
     match choice.literal_type.as_deref() {
+        Some("v8:StandardPeriod")
+            if text.is_empty()
+                && choice.period_members.len() == 3
+                && choice.period_members.get("variant").map(String::as_str) == Some("Custom")
+                && ["startDate", "endDate"].into_iter().all(|name| {
+                    choice.period_members.get(name).map(String::as_str)
+                        == Some("0001-01-01T00:00:00")
+                }) =>
+        {
+            Ok(native::format_native_choice_list_value(
+                false,
+                &native::NativeChoiceListLiteral::Raw(
+                    "{\"#\",2fdc88ec-7c9b-43cd-8ba5-873f043bdd88,{0,00010101000000,00010101000000}}",
+                ),
+                NATIVE_ZERO_UUID,
+                NATIVE_ZERO_UUID,
+                &title,
+            ))
+        }
         // An empty `<Value/>` with no type at all -- four items of ERP УХ,
         // each storing `{"U"}` with both ids zero.
         None if text.is_empty() => Ok(native::format_native_choice_list_value(
@@ -4584,18 +4613,13 @@ fn native_field_payload(
             .ok_or_else(|| anyhow!("<CheckBoxField> names a spelling the writer cannot place"))
         }
         Some(14) => {
-            // The exporter reads the kind's own tuple for its extent,
-            // `<Output>`, `<Edit>` and `<AutoMaxWidth>` only
-            // (`FORM_DOCUMENT_FIELD_GEOMETRY`): the other geometry flags and
-            // the border colour have no slot it reads, so a form that spells
-            // one would not come back and is refused. The excluded commands
-            // are the shared member 48, as on every field.
+            // This tuple includes the extent, output, editability, automatic
+            // width limit and border colour. The other geometry flags are unmeasured.
             if item.max_width.is_some()
                 || item.max_height.is_some()
                 || item.auto_max_height.is_some()
                 || item.horizontal_stretch.is_some()
                 || item.vertical_stretch.is_some()
-                || item.scalars.contains_key("BorderColor")
             {
                 return Err(anyhow!(
                     "a <GraphicalSchemaField> names a property whose slot is not measured"
@@ -4608,6 +4632,7 @@ fn native_field_payload(
                 native_scalar_flag(item, "Edit", true),
                 item.auto_max_width.unwrap_or(true),
                 &events,
+                &native_scalar_color(item, "BorderColor", source)?,
             )
             .ok_or_else(|| {
                 anyhow!("<GraphicalSchemaField> names a spelling the writer cannot place")
@@ -4639,21 +4664,18 @@ fn native_field_payload(
             // Native ServiceDesk dashboard charts carry independent flags:
             // width32/height5, horizontal1, vertical0. The payload already has
             // separate members, so equality is not a validity condition.
-            if item.max_width.is_some()
-                || item.auto_max_width.is_some()
-                || item.auto_max_height.is_some()
-            {
-                return Err(anyhow!(
-                    "a <ChartField> names a property whose slot is not measured"
-                ));
-            }
-            Ok(native::format_chart_payload(
+            Ok(native::format_chart_payload_with_limits(
                 item.width.as_deref().unwrap_or("50"),
                 item.height.as_deref().unwrap_or("10"),
                 horizontal,
                 vertical,
                 &events,
-                item.max_height.as_deref().unwrap_or("0"),
+                native::ChartLimits {
+                    auto_max_width: item.auto_max_width.unwrap_or(true),
+                    max_width: item.max_width.as_deref().unwrap_or("0"),
+                    auto_max_height: item.auto_max_height.unwrap_or(true),
+                    max_height: item.max_height.as_deref().unwrap_or("0"),
+                },
             ))
         }
         // A Gantt chart's `{3,…}` payload. The exporter publishes the extent
@@ -4691,6 +4713,24 @@ fn native_field_payload(
                 item.auto_max_height.unwrap_or(true),
                 &events,
             ))
+        }
+        Some(16) => {
+            if events != "{0,1,0}"
+                || item.width.is_some()
+                || item.height.is_some()
+                || item.max_width.is_some()
+                || item.max_height.is_some()
+                || item.auto_max_width.is_some()
+                || item.auto_max_height.is_some()
+                || item.horizontal_stretch.is_some()
+                || item.vertical_stretch.is_some()
+                || !item.scalars.is_empty()
+            {
+                return Err(anyhow!(
+                    "a <GeographicalSchemaField> names a property whose slot is not measured"
+                ));
+            }
+            Ok(ibcmd_form_schema::GEOGRAPHICAL_SCHEMA_DEFAULT_OPTIONS.to_owned())
         }
         Some(20) => {
             if events != "{0,1,0}"
@@ -4766,6 +4806,32 @@ fn native_field_payload(
                 events: &events,
             },
         )),
+        Some(18) => {
+            if !ibcmd_form_schema::FormPeriodFieldSchema::events_are_measured(&events) {
+                return Err(anyhow!("a PeriodField event is not measured"));
+            }
+            let border = if item.control_border.is_none() && !item.control_border_seen {
+                native::NativePicturePayload::default().border.to_string()
+            } else {
+                native_item_control_border(item)?
+            };
+            Ok(native::format_period_payload(
+                &native::NativePeriodPayload {
+                    width: item.width.as_deref().unwrap_or("0"),
+                    height: item.height.as_deref().unwrap_or("0"),
+                    font: &native_item_font(item, source)?,
+                    text_color: &native_scalar_color(item, "TextColor", source)?,
+                    border: &border,
+                    horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+                    vertical_stretch: item.vertical_stretch.unwrap_or(true),
+                    auto_max_width: item.auto_max_width.unwrap_or(true),
+                    max_width: item.max_width.as_deref().unwrap_or("0"),
+                    auto_max_height: item.auto_max_height.unwrap_or(true),
+                    max_height: item.max_height.as_deref().unwrap_or("0"),
+                },
+            ))
+        }
+
         Some(5) => {
             // The font and the choice list used to refuse together, which
             // put 114 BSP forms behind a condition none of them meets: not
@@ -4842,6 +4908,7 @@ fn native_field_payload(
             let representation = match item.scalars.get("Representation").map(String::as_str) {
                 None => "1",
                 Some("Broken") => "0",
+                Some("BrokenTilt") => "2",
                 Some(other) => {
                     return Err(anyhow!(
                         "a progress bar's <Representation>{other} is not measured"
@@ -6047,6 +6114,9 @@ pub fn native_rights(
 /// uuid where the skeleton has member 40's 0. The language record's third
 /// member is what a load from XML writes, 1. Anything else refuses.
 fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<String> {
+    if let Some(record) = embedded_spreadsheet::with_text_cells(form_text, attribute)? {
+        return Ok(record);
+    }
     let refuse = || anyhow!("an embedded mxl:SpreadsheetDocument with cells has no writer yet");
     let head = format!("<Attribute name=\"{attribute}\"");
     let start = form_text.find(&head).ok_or_else(refuse)?;
@@ -6092,8 +6162,8 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
         let to = body[from..].find(&close)? + from;
         Some(body[from..to].to_string())
     };
-    const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
     let mut ru = false;
+    let mut empty_languages = false;
     let mut columns = 0u32;
     let mut rows_seen = false;
     let mut template = "0";
@@ -6105,7 +6175,18 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     let mut names = Vec::new();
     for (name, attributes, body) in elements {
         match name {
-            "languageSettings" if body == RU => ru = true,
+            "languageSettings"
+                if ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
+                    == Some(true) =>
+            {
+                ru = true
+            }
+            "languageSettings"
+                if ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
+                    == Some(false) =>
+            {
+                empty_languages = true;
+            }
             "columns" => {
                 columns = number(&child(body, "size").ok_or_else(refuse)?)?;
                 if body != format!("<size>{columns}</size>") {
@@ -6168,7 +6249,9 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     }
     let filled = columns > 0 || height > 0 || !merges.is_empty() || !names.is_empty();
     let language_tail = if filled { 1 } else { 0 };
-    let language = if ru {
+    let language = if empty_languages {
+        "{\"\",\"\",0,0,0}".to_string()
+    } else if ru {
         format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{language_tail}}}")
     } else {
         format!(
@@ -6204,6 +6287,9 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
          {{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0}},{{0}},0,0,0,1,0,0,0}}}}}}"
     ))
 }
+
+#[cfg(test)]
+mod embedded_spreadsheet_tests;
 
 /// Whether an attribute is a chart the chart codec writes: `Some(false)` for
 /// a single `Chart` type, `Some(true)` for a single `GanttChart` type, under
@@ -6970,10 +7056,7 @@ fn format_native_form_body(
     let tail = ibcmd_form_native::format_root_tail(&ibcmd_form_native::NativeRootTail {
         scale: properties.root_scalars.get("Scale").map(String::as_str),
         auto_url: properties.auto_url.unwrap_or(true),
-        vertical_scroll: properties.vertical_scroll.map(|scroll| match scroll {
-            FormXmlVerticalScroll::UseIfNecessary => "useIfNecessary",
-            FormXmlVerticalScroll::UseWithoutStretch => "useWithoutStretch",
-        }),
+        vertical_scroll: properties.vertical_scroll.map(FormXmlVerticalScroll::xml),
         scaling_mode: properties.scaling_mode.map(|mode| match mode {
             FormXmlScalingMode::Normal => "Normal",
             FormXmlScalingMode::Compact => "Compact",
@@ -7439,15 +7522,108 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
 
 #[doc(hidden)]
 pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut root_seen = false;
     let mut root_closed = false;
     let mut depth = 0usize;
+    let mut period_depth = None;
+    let mut period_properties = BTreeSet::new();
     loop {
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                // Resolve after the event so declarations on this element and all
+                // ancestor rebindings participate in PeriodField admission.
+                if (local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
+                    || period_depth == Some(depth))
+                    && !matches!(reader.resolve_element(event.name()).0,
+                        quick_xml::name::ResolveResult::Bound(namespace)
+                            if namespace.as_ref() == ibcmd_form_schema::FormPeriodFieldSchema::XML_NAMESPACE)
+                {
+                    return Err(anyhow!(
+                        "PeriodField element <{local}> namespace is not measured"
+                    ));
+                }
+
+                if period_depth == Some(depth)
+                    && !ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(&local)
+                {
+                    return Err(anyhow!("PeriodField property <{local}> is not measured"));
+                }
+                if period_depth == Some(depth)
+                    && (event.name().as_ref() != local.as_bytes()
+                        || !period_properties.insert(local.clone()))
+                {
+                    return Err(anyhow!(
+                        "PeriodField has a duplicate or qualified property <{local}>"
+                    ));
+                }
+                if local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG {
+                    if period_depth.is_some() {
+                        return Err(anyhow!("nested PeriodField is not measured"));
+                    }
+                    if event.name().as_ref() != local.as_bytes() {
+                        return Err(anyhow!("qualified PeriodField is not measured"));
+                    }
+                    let mut attribute_count = 0;
+                    for attribute in event.attributes() {
+                        let attribute = attribute?;
+                        if !ibcmd_form_schema::FormPeriodFieldSchema::xml_attribute_is_measured(
+                            attribute.key.as_ref(),
+                            &attribute.unescape_value()?,
+                        ) {
+                            return Err(anyhow!("PeriodField attribute is not measured"));
+                        }
+                        attribute_count += 1;
+                    }
+                    if attribute_count
+                        != ibcmd_form_schema::FormPeriodFieldSchema::XML_ATTRIBUTE_COUNT
+                    {
+                        return Err(anyhow!(
+                            "PeriodField requires its measured name and id attributes"
+                        ));
+                    }
+                    period_properties.clear();
+                    period_depth = Some(depth + 1);
+                }
+                if period_depth == Some(depth)
+                    && !ibcmd_form_schema::FormPeriodFieldSchema::is_xml_service_property(&local)
+                {
+                    if event.attributes().next().is_some() {
+                        return Err(anyhow!(
+                            "PeriodField scalar <{local}> attributes are not measured"
+                        ));
+                    }
+                    // Consume through NsReader to close the scalar namespace scope
+                    // before processing its siblings (Reader::read_text skips it).
+                    let mut scalar_buffer = Vec::new();
+                    let value = match reader.read_event_into(&mut scalar_buffer)? {
+                        Event::Text(text) => text.decode()?.into_owned(),
+                        _ => {
+                            return Err(anyhow!(
+                                "PeriodField scalar <{local}> shape is not measured"
+                            ));
+                        }
+                    };
+                    scalar_buffer.clear();
+                    if !matches!(reader.read_event_into(&mut scalar_buffer)?,
+                        Event::End(end) if end.name() == event.name())
+                    {
+                        return Err(anyhow!(
+                            "PeriodField scalar <{local}> shape is not measured"
+                        ));
+                    }
+                    if !ibcmd_form_schema::FormPeriodFieldSchema::xml_scalar_is_measured(
+                        &local, &value,
+                    ) {
+                        return Err(anyhow!(
+                            "PeriodField scalar <{local}> value or shape is not measured"
+                        ));
+                    }
+                    buffer.clear();
+                    continue;
+                }
                 if depth == 0 {
                     if root_seen || local != "Form" {
                         return Err(anyhow!("Form XML must contain exactly one Form root"));
@@ -7458,6 +7634,42 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                // Resolve after the event so declarations on this element and all
+                // ancestor rebindings participate in PeriodField admission.
+                if (local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
+                    || period_depth == Some(depth))
+                    && !matches!(reader.resolve_element(event.name()).0,
+                        quick_xml::name::ResolveResult::Bound(namespace)
+                            if namespace.as_ref() == ibcmd_form_schema::FormPeriodFieldSchema::XML_NAMESPACE)
+                {
+                    return Err(anyhow!(
+                        "PeriodField element <{local}> namespace is not measured"
+                    ));
+                }
+
+                if local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG {
+                    return Err(anyhow!("empty PeriodField is not measured"));
+                }
+                if period_depth == Some(depth)
+                    && !ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(&local)
+                {
+                    return Err(anyhow!("PeriodField property <{local}> is not measured"));
+                }
+                if period_depth == Some(depth)
+                    && !ibcmd_form_schema::FormPeriodFieldSchema::is_xml_service_property(&local)
+                {
+                    return Err(anyhow!(
+                        "empty PeriodField scalar <{local}> is not measured"
+                    ));
+                }
+                if period_depth == Some(depth)
+                    && (event.name().as_ref() != local.as_bytes()
+                        || !period_properties.insert(local.clone()))
+                {
+                    return Err(anyhow!(
+                        "PeriodField has a duplicate or qualified property <{local}>"
+                    ));
+                }
                 if depth == 0 {
                     if root_seen || local != "Form" {
                         return Err(anyhow!("Form XML must contain exactly one Form root"));
@@ -7467,6 +7679,9 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                 }
             }
             Ok(Event::End(_)) => {
+                if period_depth == Some(depth) {
+                    period_depth = None;
+                }
                 if depth == 0 {
                     return Err(anyhow!("Form XML contains an unexpected closing element"));
                 }
@@ -7474,6 +7689,14 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                 if depth == 0 {
                     root_closed = true;
                 }
+            }
+            Ok(Event::Text(text)) if period_depth == Some(depth) => {
+                if !text.xml_content()?.trim().is_empty() {
+                    return Err(anyhow!("PeriodField mixed text is not measured"));
+                }
+            }
+            Ok(Event::CData(_)) if period_depth == Some(depth) => {
+                return Err(anyhow!("PeriodField mixed CDATA is not measured"));
             }
             Ok(Event::Text(text)) if depth == 0 => {
                 if !text
@@ -8011,7 +8234,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
         };
     let attributes_conditional_appearance_source =
         form_attributes_conditional_appearance_source(xml);
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();
     let mut text_value = String::new();
@@ -8097,6 +8320,14 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
         match event {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                start_form_attribute_binary_qualifier(
+                    &path,
+                    &local,
+                    &event,
+                    reader.resolve_element(event.name()).0,
+                    current_attribute.as_mut(),
+                )?;
+
                 // Cleared on every open. The list of names this used to
                 // test was extended three times in one day, each time
                 // after a property was found reading the text of the
@@ -8609,6 +8840,23 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                start_form_attribute_binary_qualifier(
+                    &path,
+                    &local,
+                    &event,
+                    reader.resolve_element(event.name()).0,
+                    current_attribute.as_mut(),
+                )?;
+                if path_is(
+                    &path,
+                    &FORM_ATTRIBUTE_PATH,
+                    &["Type", "BinaryDataQualifiers"],
+                ) {
+                    return Err(anyhow!(
+                        "empty or unsupported Form Attribute BinaryDataQualifiers/{local}"
+                    ));
+                }
+
                 // `<v8:lang/>` and `<v8:content/>` are empty strings of a
                 // localized item -- a title can name one language as "" --
                 // and never reach the text arm either.
@@ -8986,6 +9234,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                 }
             }
             Ok(Event::Text(text)) => {
+                reject_form_binary_qualifiers_text(&path, text.xml_content()?.as_ref())?;
                 if path_ends_with_for_child_control_border(&path, &current_child_items)
                     && !text.xml_content()?.trim().is_empty()
                     && let Some(item) = current_child_items.last_mut()
@@ -9546,6 +9795,10 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                 }
             }
             Ok(Event::CData(text)) => {
+                reject_form_binary_qualifiers_text(&path, text.xml_content()?.as_ref())?;
+                if form_attribute_binary_qualifier_part(&path).is_some() {
+                    text_value.push_str(text.xml_content()?.as_ref());
+                }
                 if path_ends_with_for_child_control_border(&path, &current_child_items)
                     && !text.xml_content()?.trim().is_empty()
                     && let Some(item) = current_child_items.last_mut()
@@ -10292,6 +10545,16 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                                 FormChoiceListPart::Literal => {
                                     choice.literal = Some(nested_text.to_string());
                                 }
+                                FormChoiceListPart::PeriodMember => {
+                                    if choice
+                                        .period_members
+                                        .insert(local.clone(), nested_text.trim().to_owned())
+                                        .is_some()
+                                    {
+                                        choice.unwritable.push(local.clone());
+                                    }
+                                    nested_text.clear();
+                                }
                                 FormChoiceListPart::TitleLang => {
                                     current_choice_lang = Some(nested_text.trim().to_string());
                                 }
@@ -10373,6 +10636,23 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                             .and_then(|attribute| attribute.use_always.as_mut())
                         {
                             list.push(nested_text.trim().to_string());
+                        }
+                    }
+                    _ if form_attribute_binary_qualifier_part(&path).is_some() => {
+                        if let Some(attribute) = current_attribute.as_mut() {
+                            let part = form_attribute_binary_qualifier_part(&path).unwrap();
+                            let target = match part {
+                                FormBinaryDataQualifier::Length => &mut attribute.binary_length,
+                                FormBinaryDataQualifier::AllowedLength => {
+                                    &mut attribute.binary_allowed_length
+                                }
+                            };
+                            if target.replace(text_value.trim().to_owned()).is_some() {
+                                return Err(anyhow!(
+                                    "duplicate Form Attribute BinaryDataQualifiers/{}",
+                                    part.xml_local_name()
+                                ));
+                            }
                         }
                     }
                     // A `<v8:TypeSet>` is one entry of the type pattern, and
@@ -13167,6 +13447,9 @@ fn parse_form_attribute_xml(event: &BytesStart<'_>) -> Result<Option<FormXmlAttr
         number_fraction_digits: None,
         number_allowed_sign: None,
         date_fractions: None,
+        binary_qualifiers_present: false,
+        binary_length: None,
+        binary_allowed_length: None,
         main_attribute: None,
         settings: None,
         element_type: None,
@@ -13593,6 +13876,12 @@ fn path_ends_with_for_choice_list(path: &[String], items: &[FormXmlChildItem]) -
 /// `<FunctionalOptions><Item>`. Neither of the last two carries a
 /// `<Presentation>`, a `<CheckState>` or a `<Value>`.
 fn form_nested_text_element(path: &[String]) -> bool {
+    if ["variant", "startDate", "endDate"]
+        .into_iter()
+        .any(|member| path_ends_with(path, &["ChoiceList", "Item", "Value", "Value", member]))
+    {
+        return true;
+    }
     if form_type_spec_part(path, &["AvailableTypes"], false).is_some() {
         return true;
     }
@@ -13678,6 +13967,7 @@ enum FormChoiceListPart {
     TitleLang,
     TitleContent,
     TitleItem,
+    PeriodMember,
     /// The literal and the title of a value inside a `v8:FixedArray`.
     ArrayLiteral,
     ArrayTitleLang,
@@ -13718,6 +14008,9 @@ fn form_choice_list_part(
             }
             "CheckState" if list && ends(&["CheckState"]) => Some(FormChoiceListPart::CheckState),
             "Value" if ends(&[outer, "Value"]) => Some(FormChoiceListPart::Literal),
+            "variant" | "startDate" | "endDate" if list && ends(&[outer, "Value", local]) => {
+                Some(FormChoiceListPart::PeriodMember)
+            }
             "lang" if ends(&[outer, "Presentation", "item", "lang"]) => {
                 Some(FormChoiceListPart::TitleLang)
             }
@@ -13790,6 +14083,19 @@ fn apply_form_choice_list_part(
         if (opens(&[outer, "Presentation"]) && local == "item")
             || (opens(&[outer, "Presentation", "item"]) && matches!(local, "lang" | "content"))
         {
+            return Ok(());
+        }
+        if outer == "Value"
+            && choice.literal_type.as_deref() == Some("v8:StandardPeriod")
+            && opens(&[outer, "Value"])
+            && matches!(local, "variant" | "startDate" | "endDate")
+        {
+            if local == "variant"
+                && xml_attribute_value(event, "type")?.as_deref()
+                    != Some("v8:StandardPeriodVariant")
+            {
+                choice.unwritable.push(local.to_string());
+            }
             return Ok(());
         }
         // A `v8:FixedArray` literal holds `<v8:Value>`s, each the same
@@ -14283,6 +14589,8 @@ pub fn native_object_standard_command(
 /// never in doubt: over 552 distinct owners not one stores two uuids.
 const OBJECT_STANDARD_COMMAND_ORDINALS: &[(&str, &str, u32)] = &[
     ("AccountingRegister", "OpenByRecorder", 1),
+    ("AccountingRegister", "OpenList", 0),
+    ("ChartOfAccounts", "OpenList", 0),
     ("AccumulationRegister", "OpenByRecorder", 1),
     ("BusinessProcess", "CreateBasedOn", 2),
     ("CalculationRegister", "OpenByRecorder", 1),
@@ -15256,11 +15564,8 @@ fn parse_form_use_for_folders_and_items_xml(value: &str) -> Result<FormXmlUseFor
 }
 
 fn parse_form_vertical_scroll_xml(value: &str) -> Result<FormXmlVerticalScroll> {
-    match value {
-        "useIfNecessary" => Ok(FormXmlVerticalScroll::UseIfNecessary),
-        "useWithoutStretch" => Ok(FormXmlVerticalScroll::UseWithoutStretch),
-        other => Err(anyhow!("unsupported Form VerticalScroll: {other}")),
-    }
+    FormXmlVerticalScroll::from_xml(value)
+        .ok_or_else(|| anyhow!("unsupported Form VerticalScroll: {value}"))
 }
 
 fn parse_form_conversations_representation_xml(
@@ -15852,19 +16157,29 @@ fn replace_form_save_data_in_settings(
 
 fn replace_form_vertical_scroll(layout: &mut String, value: FormXmlVerticalScroll) -> Result<()> {
     let fields = scan_braced_fields(layout, 0)?;
-    let Some(tail_start) = form_layout_child_items_tail_start(layout, &fields) else {
-        return Ok(());
-    };
-    let code = form_vertical_scroll_code(value);
-    let mut replacements = Vec::<Range<usize>>::new();
-    for index in [tail_start + 5, tail_start + 15] {
-        if let Some(range) = fields.get(index)
-            && matches!(layout[range.clone()].trim(), "0" | "2")
-        {
-            replacements.push(range.clone());
-        }
-    }
-    for range in replacements.into_iter().rev() {
+    let values = fields
+        .iter()
+        .map(|range| layout[range.clone()].trim())
+        .collect::<Vec<_>>();
+    let root = values.first().copied();
+    let located = form_layout_child_items_tail_start(layout, &fields).and_then(|start| {
+        ibcmd_form_schema::FormRootVerticalScrollSchema::from_overlay_layout(
+            root,
+            &values[start..],
+            value,
+        )
+        .map(|schema| (start, schema))
+    });
+    let located = located.or_else(|| {
+        ibcmd_form_schema::FormRootVerticalScrollSchema::locate_native_overlay(&values, value)
+    });
+    let (tail_start, schema) =
+        located.ok_or_else(|| anyhow!("unsupported Form VerticalScroll root trailer"))?;
+    let assignments = schema
+        .assignments(&values[tail_start..], value)
+        .ok_or_else(|| anyhow!("unsupported Form VerticalScroll qualifier/mode pair"))?;
+    let replacements = assignments.map(|(slot, code)| (fields[tail_start + slot].clone(), code));
+    for (range, code) in replacements.into_iter().rev() {
         layout.replace_range(range, code);
     }
     Ok(())
@@ -16314,13 +16629,6 @@ fn form_update_on_data_change_code(value: FormXmlUpdateOnDataChange) -> &'static
     match value {
         FormXmlUpdateOnDataChange::Auto => "0",
         FormXmlUpdateOnDataChange::DontUpdate => "1",
-    }
-}
-
-fn form_vertical_scroll_code(value: FormXmlVerticalScroll) -> &'static str {
-    match value {
-        FormXmlVerticalScroll::UseIfNecessary => "2",
-        FormXmlVerticalScroll::UseWithoutStretch => "0",
     }
 }
 
@@ -22225,19 +22533,35 @@ fn format_form_attribute_type_pattern(
         .chain(attribute.types.iter())
         .cloned()
         .collect::<Vec<_>>();
-    let value_types = parse_metadata_type_pattern_elements(
-        "Form Attribute",
-        &ordered,
-        attribute.string_length.clone(),
-        attribute.string_allowed_length.clone(),
-        attribute.number_digits.clone(),
-        attribute.number_fraction_digits.clone(),
-        attribute.number_allowed_sign.clone(),
-        attribute.date_fractions.clone(),
-        StringAllowedLengthCoding::VariableIsOne,
-        source,
-        true,
-    )?;
+    let value_types = ordered
+        .iter()
+        .map(|type_name| {
+            if let Some(binary) = FormBinaryDataType::from_xml(
+                type_name,
+                attribute.binary_length.as_deref(),
+                attribute.binary_allowed_length.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?
+            {
+                return Ok(MetadataTypePatternElement::BinaryData {
+                    length: binary.length,
+                    allowed_length_flag: binary.allowed_length_flag,
+                });
+            }
+            parse_metadata_type_pattern_element(
+                "Form Attribute",
+                type_name,
+                attribute.string_length.as_deref(),
+                attribute.string_allowed_length.as_deref(),
+                attribute.number_digits.as_deref(),
+                attribute.number_fraction_digits.as_deref(),
+                attribute.number_allowed_sign.as_deref(),
+                attribute.date_fractions.as_deref(),
+                StringAllowedLengthCoding::VariableIsOne,
+                source,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(format_metadata_type_pattern(&value_types))
 }
 
@@ -22962,6 +23286,12 @@ fn patch_form_body_command_entry(
     if !matches_command {
         return Ok(false);
     }
+    if !command.extra_actions.is_empty() {
+        anyhow::bail!(
+            "the form template patcher cannot replace multiple actions for command {}",
+            command.name
+        );
+    }
 
     let mut replacements = Vec::<(Range<usize>, String)>::new();
 
@@ -23239,6 +23569,12 @@ fn format_form_body_new_command(
     uuid: &str,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
+    if !command.extra_actions.is_empty() {
+        anyhow::bail!(
+            "the form template patcher cannot add multiple actions for command {}",
+            command.name
+        );
+    }
     let action = command.action.as_deref().unwrap_or("");
     let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
         "1"
@@ -23402,6 +23738,11 @@ pub enum MetadataTypePatternElement {
     },
     Reference {
         type_id: String,
+    },
+    /// A form attribute's binary data, stored as `{"R"}` or `{"R",<length>,<allowed length>}`.
+    BinaryData {
+        length: u32,
+        allowed_length_flag: u8,
     },
     /// `v8:Null`, stored as `{"L"}`.
     Null,
@@ -23806,6 +24147,11 @@ pub fn format_metadata_type_pattern_element(value_type: &MetadataTypePatternElem
             fractions: Some(mark),
         } => format!(r#"{{"D","{mark}"}}"#),
         MetadataTypePatternElement::Reference { type_id } => format!("{{\"#\",{type_id}}}"),
+        MetadataTypePatternElement::BinaryData { length: 0, .. } => r#"{"R"}"#.to_string(),
+        MetadataTypePatternElement::BinaryData {
+            length,
+            allowed_length_flag,
+        } => format!(r#"{{"R",{length},{allowed_length_flag}}}"#),
         MetadataTypePatternElement::Null => r#"{"L"}"#.to_string(),
     }
 }
@@ -23929,6 +24275,92 @@ fn form_type_spec_part<'a>(path: &'a [String], owner: &[&str], wrapped: bool) ->
     None
 }
 
+fn start_form_attribute_binary_qualifier(
+    path: &[String],
+    local: &str,
+    event: &BytesStart<'_>,
+    namespace: quick_xml::name::ResolveResult<'_>,
+    attribute: Option<&mut FormXmlAttribute>,
+) -> Result<()> {
+    if form_attribute_binary_qualifier_part(path).is_some() {
+        return Err(anyhow!(
+            "nested content in Form Attribute BinaryDataQualifiers/{local}"
+        ));
+    }
+    let is_container = path_is(path, &FORM_ATTRIBUTE_PATH, &["Type"])
+        && local == FormBinaryDataQualifier::CONTAINER_XML_NAME;
+    let is_qualifier = path_is(
+        path,
+        &FORM_ATTRIBUTE_PATH,
+        &["Type", FormBinaryDataQualifier::CONTAINER_XML_NAME],
+    ) && FormBinaryDataQualifier::from_xml_local_name(local).is_some();
+    if is_container || is_qualifier {
+        if !matches!(namespace, quick_xml::name::ResolveResult::Bound(namespace)
+            if namespace.as_ref() == FormBinaryDataQualifier::XML_NAMESPACE.as_bytes())
+        {
+            return Err(anyhow!(
+                "unsupported namespace on Form Attribute BinaryDataQualifiers/{local}"
+            ));
+        }
+        for attribute in event.attributes() {
+            let attribute =
+                attribute.context("invalid Form Attribute BinaryDataQualifiers attribute")?;
+            if attribute.key.as_namespace_binding().is_none() {
+                return Err(anyhow!(
+                    "unsupported attribute {} on Form Attribute BinaryDataQualifiers/{local}",
+                    String::from_utf8_lossy(attribute.key.as_ref())
+                ));
+            }
+        }
+    }
+    if is_container
+        && let Some(attribute) = attribute
+        && std::mem::replace(&mut attribute.binary_qualifiers_present, true)
+    {
+        return Err(anyhow!("duplicate Form Attribute BinaryDataQualifiers"));
+    }
+    if path_is(
+        path,
+        &FORM_ATTRIBUTE_PATH,
+        &["Type", FormBinaryDataQualifier::CONTAINER_XML_NAME],
+    ) && FormBinaryDataQualifier::from_xml_local_name(local).is_none()
+    {
+        return Err(anyhow!(
+            "unsupported Form Attribute BinaryDataQualifiers/{local}"
+        ));
+    }
+    Ok(())
+}
+
+fn reject_form_binary_qualifiers_text(path: &[String], text: &str) -> Result<()> {
+    if path_is(
+        path,
+        &FORM_ATTRIBUTE_PATH,
+        &["Type", FormBinaryDataQualifier::CONTAINER_XML_NAME],
+    ) && !text.trim().is_empty()
+    {
+        return Err(anyhow!(
+            "unexpected text in Form Attribute BinaryDataQualifiers"
+        ));
+    }
+    Ok(())
+}
+
+fn form_attribute_binary_qualifier_part(path: &[String]) -> Option<FormBinaryDataQualifier> {
+    [
+        FormBinaryDataQualifier::Length,
+        FormBinaryDataQualifier::AllowedLength,
+    ]
+    .into_iter()
+    .find(|part| {
+        path_is(
+            path,
+            &FORM_ATTRIBUTE_PATH,
+            &["Type", "BinaryDataQualifiers", part.xml_local_name()],
+        )
+    })
+}
+
 /// Every text node a form's declared types read, in all four places.
 ///
 /// Two spellings were unread wherever a type is declared: `<v8:TypeSet>`,
@@ -23937,7 +24369,8 @@ fn form_type_spec_part<'a>(path: &'a [String], owner: &[&str], wrapped: bool) ->
 /// `{"D","T"}`. A column's own type, its title and its `<FillCheck>`, and a
 /// value list's element type, were not read at all.
 fn path_ends_with_for_form_type_text(path: &[String]) -> bool {
-    path_is(path, &FORM_ATTRIBUTE_PATH, &["Type", "TypeSet"])
+    form_attribute_binary_qualifier_part(path).is_some()
+        || path_is(path, &FORM_ATTRIBUTE_PATH, &["Type", "TypeSet"])
         || path_is(
             path,
             &FORM_ATTRIBUTE_PATH,
@@ -24165,6 +24598,27 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn template_commands_refuse_to_drop_supplementary_actions() -> anyhow::Result<()> {
+        let properties = super::parse_form_xml_body_properties(
+            br#"<Form><Commands><Command name="Run" id="1"><Action>First</Action><Action>Second</Action></Command></Commands></Form>"#,
+        )?;
+        let command = &properties.commands[0];
+        let mut record = r#"{9,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run"}"#.to_owned();
+        let before = record.clone();
+        assert!(super::patch_form_body_command_entry(&mut record, command, None).is_err());
+        assert_eq!(record, before);
+        assert!(
+            super::format_form_body_new_command(
+                command,
+                "409b9a53-7f7e-4178-86c1-33176c7c7a7a",
+                None
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     /// Every `<ExcludedCommand>` name the compiler accepts must be the name the
     /// export writes for the uuid it packs, and no accepted name may share its
     /// uuid with another accepted name -- otherwise a form would be packed with
@@ -24227,6 +24681,159 @@ mod tests {
         r#"xmlns:xs="http://www.w3.org/2001/XMLSchema" "#,
         r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#,
     );
+
+    #[test]
+    fn binary_form_attribute_qualifiers_preserve_values_and_mixed_types() -> anyhow::Result<()> {
+        for (qualifiers, length, flag, expected) in [
+            ("", 0, 1, r#"{"Pattern",{"B"},{"R"}}"#),
+            (
+                "<v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength>",
+                0,
+                1,
+                r#"{"Pattern",{"B"},{"R"}}"#,
+            ),
+            (
+                "<v8:Length>16</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength>",
+                16,
+                1,
+                r#"{"Pattern",{"B"},{"R",16,1}}"#,
+            ),
+            (
+                "<v8:Length><![CDATA[16]]></v8:Length><v8:AllowedLength>Fixed</v8:AllowedLength>",
+                16,
+                0,
+                r#"{"Pattern",{"B"},{"R",16,0}}"#,
+            ),
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name=\"Payload\" id=\"1\"><Type><v8:Type>xs:boolean</v8:Type><v8:Type>xs:base64Binary</v8:Type><v8:BinaryDataQualifiers>{qualifiers}</v8:BinaryDataQualifiers></Type></Attribute></Attributes></Form>"
+            );
+            let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let pattern =
+                super::format_form_attribute_type_pattern(&properties.attributes[0], None)?;
+            assert_eq!(pattern, expected);
+            let parsed = ibcmd_1c_vocab::parse_form_metadata_type_pattern(
+                &pattern,
+                &std::collections::BTreeMap::new(),
+                || false,
+            )
+            .unwrap();
+            assert_eq!(
+                parsed,
+                vec![
+                    ibcmd_1c_vocab::ConstantValueType::Boolean,
+                    ibcmd_1c_vocab::ConstantValueType::BinaryData {
+                        length,
+                        allowed_length_flag: flag
+                    }
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binary_form_attribute_qualifiers_fail_closed() {
+        for qualifiers in [
+            "</v8:BinaryDataQualifiers><v8:BinaryDataQualifiers>",
+            "<v8:Length>1<v8:Extra/>6</v8:Length>",
+            "<v8:Length>1<v8:Extra>6</v8:Extra></v8:Length>",
+            "unexpected text",
+            "<![CDATA[unexpected text]]>",
+            "<v8:Length/>",
+            "<v8:AllowedLength/>",
+            "<v8:Length>-1</v8:Length>",
+            "<v8:Length>4294967296</v8:Length>",
+            "<v8:Length>invalid</v8:Length>",
+            "<v8:AllowedLength>Unknown</v8:AllowedLength>",
+            "<v8:Length>0</v8:Length><v8:AllowedLength>Fixed</v8:AllowedLength>",
+            "<v8:Length>1</v8:Length><v8:Length>2</v8:Length>",
+            "<v8:Extra/>",
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name=\"Payload\" id=\"1\"><Type><v8:Type>xs:base64Binary</v8:Type><v8:BinaryDataQualifiers>{qualifiers}</v8:BinaryDataQualifiers></Type></Attribute></Attributes></Form>"
+            );
+            let result =
+                super::parse_form_xml_body_properties(xml.as_bytes()).and_then(|properties| {
+                    super::format_form_attribute_type_pattern(&properties.attributes[0], None)
+                });
+            assert!(
+                result.is_err(),
+                "accepted invalid binary qualifiers: {qualifiers}"
+            );
+        }
+    }
+
+    fn binary_attribute_pattern_from_qualifiers(qualifiers: &str) -> anyhow::Result<String> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name=\"Payload\" id=\"1\"><Type><v8:Type>xs:base64Binary</v8:Type>{qualifiers}</Type></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        super::format_form_attribute_type_pattern(&properties.attributes[0], None)
+    }
+
+    #[test]
+    fn binary_form_attribute_qualifier_attributes_fail_closed() {
+        for attribute in [r#"unexpected="x""#, r#"xsi:nil="true""#] {
+            for qualifiers in [
+                format!(
+                    r#"<v8:BinaryDataQualifiers><v8:Length {attribute}>16</v8:Length><v8:AllowedLength>Fixed</v8:AllowedLength></v8:BinaryDataQualifiers>"#
+                ),
+                format!(
+                    r#"<v8:BinaryDataQualifiers><v8:Length>16</v8:Length><v8:AllowedLength {attribute}>Fixed</v8:AllowedLength></v8:BinaryDataQualifiers>"#
+                ),
+                format!(
+                    r#"<v8:BinaryDataQualifiers {attribute}><v8:Length>16</v8:Length><v8:AllowedLength>Fixed</v8:AllowedLength></v8:BinaryDataQualifiers>"#
+                ),
+                format!(r#"<v8:BinaryDataQualifiers {attribute}/>"#),
+            ] {
+                assert!(
+                    binary_attribute_pattern_from_qualifiers(&qualifiers).is_err(),
+                    "accepted unsupported binary qualifier attribute: {qualifiers}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binary_form_attribute_qualifier_namespaces_fail_closed() {
+        for qualifiers in [
+            r#"<v8:BinaryDataQualifiers><v8:Length xmlns:v8="urn:unsupported">16</v8:Length></v8:BinaryDataQualifiers>"#,
+            r#"<v8:BinaryDataQualifiers><foreign:Length xmlns:foreign="urn:unsupported">16</foreign:Length></v8:BinaryDataQualifiers>"#,
+            r#"<v8:BinaryDataQualifiers><v8:AllowedLength xmlns:v8="urn:unsupported">Fixed</v8:AllowedLength></v8:BinaryDataQualifiers>"#,
+            r#"<v8:BinaryDataQualifiers xmlns:v8="urn:unsupported"/>"#,
+            r#"<foreign:BinaryDataQualifiers xmlns:foreign="urn:unsupported"/>"#,
+            r#"<v8:BinaryDataQualifiers><Length xmlns="">16</Length></v8:BinaryDataQualifiers>"#,
+        ] {
+            assert!(
+                binary_attribute_pattern_from_qualifiers(qualifiers).is_err(),
+                "accepted unsupported binary qualifier namespace: {qualifiers}"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_form_attribute_qualifier_namespace_declarations_preserve_values() -> anyhow::Result<()>
+    {
+        for qualifiers in [
+            r#"<core:BinaryDataQualifiers xmlns:core="http://v8.1c.ru/8.1/data/core"><core:Length>16</core:Length><core:AllowedLength>Fixed</core:AllowedLength></core:BinaryDataQualifiers>"#,
+            r#"<BinaryDataQualifiers xmlns="http://v8.1c.ru/8.1/data/core"><Length>16</Length><AllowedLength>Fixed</AllowedLength></BinaryDataQualifiers>"#,
+            r#"<v8:BinaryDataQualifiers xmlns:extra="urn:coverage:qualifiers"><v8:Length xmlns="urn:coverage:unused">16</v8:Length><v8:AllowedLength xmlns:extra="urn:coverage:leaf">Fixed</v8:AllowedLength></v8:BinaryDataQualifiers>"#,
+            r#"<v8:BinaryDataQualifiers xmlns:v8="http://v8.1c.ru/8.1/data/core"><v8:Length xmlns:v8="http://v8.1c.ru/8.1/data/core">16</v8:Length><v8:AllowedLength>Fixed</v8:AllowedLength></v8:BinaryDataQualifiers>"#,
+        ] {
+            assert_eq!(
+                binary_attribute_pattern_from_qualifiers(qualifiers)?,
+                r#"{"Pattern",{"R",16,0}}"#
+            );
+        }
+        assert_eq!(
+            binary_attribute_pattern_from_qualifiers(
+                r#"<v8:BinaryDataQualifiers xmlns:extra="urn:coverage:empty"/>"#
+            )?,
+            r#"{"Pattern",{"R"}}"#
+        );
+        Ok(())
+    }
 
     #[test]
     fn choice_list_localized_content_preserves_stored_carriage_returns() -> anyhow::Result<()> {
@@ -24398,6 +25005,82 @@ mod tests {
             super::form_body_command_entry_identity(command)?,
             Some(("5".to_owned(), "КомандаОК".to_owned()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn vertical_scroll_use_compiles_to_the_complete_native_root_tail() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<VerticalScroll>use</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        let body = super::parse_form_body_plain(&plain)?;
+        let fields = super::scan_braced_fields(&body.layout, 0)?;
+        let start = super::form_layout_child_items_tail_start(&body.layout, &fields).unwrap();
+        let actual = fields[start..]
+            .iter()
+            .map(|range| body.layout[range.clone()].trim())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            actual,
+            r#""","",0,1,"",1,0,0,0,0,0,3,3,0,0,1,100,1,1,0,0,0,{50,0},1"#
+        );
+        Ok(())
+    }
+
+    fn root_layout_with_scroll(value: &str) -> anyhow::Result<String> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<VerticalScroll>{value}</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        Ok(super::parse_form_body_plain(&plain)?.layout)
+    }
+
+    #[test]
+    fn scroll_overlay_preserves_the_complete_layout_for_every_known_transition()
+    -> anyhow::Result<()> {
+        for from in ["use", "useIfNecessary", "useWithoutStretch"] {
+            for to in ["use", "useIfNecessary", "useWithoutStretch"] {
+                let mut actual = root_layout_with_scroll(from)?;
+                super::replace_form_vertical_scroll(
+                    &mut actual,
+                    super::parse_form_vertical_scroll_xml(to)?,
+                )?;
+                assert_eq!(actual, root_layout_with_scroll(to)?, "{from} -> {to}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_overlay_refuses_unknown_pairs_before_mutating() -> anyhow::Result<()> {
+        let mut layout = root_layout_with_scroll("use")?;
+        let fields = super::scan_braced_fields(&layout, 0)?;
+        let start = super::form_layout_child_items_tail_start(&layout, &fields).unwrap();
+        let trailer = fields[start..]
+            .iter()
+            .map(|range| layout[range.clone()].trim())
+            .collect::<Vec<_>>();
+        let schema =
+            ibcmd_form_schema::FormRootVerticalScrollSchema::from_raw_layout(Some("50"), &trailer)
+                .unwrap();
+        let [(qualifier, _), _] = schema
+            .assignments(&trailer, ibcmd_form_schema::FormRootVerticalScroll::Use)
+            .unwrap();
+        layout.replace_range(fields[start + qualifier].clone(), "9");
+        let before = layout.clone();
+        assert!(
+            super::replace_form_vertical_scroll(
+                &mut layout,
+                ibcmd_form_schema::FormRootVerticalScroll::Use
+            )
+            .is_err()
+        );
+        assert_eq!(layout, before);
+        assert!(super::parse_form_vertical_scroll_xml("unsupported").is_err());
         Ok(())
     }
 

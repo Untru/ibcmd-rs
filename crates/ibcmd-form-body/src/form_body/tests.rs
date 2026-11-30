@@ -15,6 +15,22 @@ use ibcmd_core::value::CanonicalText;
 
 use super::*;
 
+#[test]
+fn implicit_table_row_filter_respects_present_values_and_bag_bounds() {
+    let mut fields = vec!["0"; 55];
+    let filter = |fields: &[&str], implicit| {
+        form_table_counted_bag_undefined(fields, TableBagKey::RowFilter, implicit)
+    };
+    assert_eq!(filter(&fields, true), Some(true));
+    assert_eq!(filter(&fields, false), None);
+    fields[54] = "1";
+    assert_eq!(filter(&fields, true), None);
+    fields.extend(["13", r#"{"B",0}"#]);
+    assert_eq!(filter(&fields, true), None);
+    fields[56] = r#"{"U"}"#;
+    assert_eq!(filter(&fields, false), Some(true));
+}
+
 trait MetadataFieldDeclarationIndexTestExt {
     fn with_table(self, reference: &str, declared: MetadataTableStandardAttributes) -> Self;
     fn with_constant(self, uuid: &str, declared: MetadataConstantDeclaration) -> Self;
@@ -2463,9 +2479,8 @@ fn rejects_opaque_order_before_formatting_list_settings() {
     ));
 }
 
-#[test]
-fn opaque_choice_list_does_not_mask_malformed_dynamic_list_settings() {
-    let opaque_radio = parse_form_child_item(
+fn opaque_radio_for_settings_test() -> FormChildItem {
+    parse_form_child_item(
         r#"{37,{38,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,5,"OpaqueRadio",1,0,{1,0},{1,0},{0},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{8,{9,2}}}"#,
         None,
         None,
@@ -2474,7 +2489,12 @@ fn opaque_choice_list_does_not_mask_malformed_dynamic_list_settings() {
         &[],
         &BTreeMap::new(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn opaque_choice_list_does_not_mask_malformed_dynamic_list_settings() {
+    let opaque_radio = opaque_radio_for_settings_test();
     assert!(matches!(
         opaque_radio.choice_list,
         CanonicalFormChoiceList::OpaqueSameProfile { .. }
@@ -2988,73 +3008,77 @@ fn unnameable_form_attribute_saved_field_is_written_physically() {
     assert!(xml.contains("<Field>1/0:34c2c3c8-95f8-4cbd-90c6-5516c6b25c70</Field>"));
 }
 
+fn embedded_spreadsheet_attribute_fixture() -> &'static str {
+    concat!(
+        "{9,\r\n",
+        "{6},0,\"ТабличныйДокументФормы\",\r\n",
+        "{1,1,\r\n",
+        "{\"ru\",\"Табличный документ формы\"}\r\n",
+        "},\r\n",
+        "{\"Pattern\",\r\n",
+        "{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f}\r\n",
+        "},\r\n",
+        "{0,\r\n",
+        "{0,\r\n",
+        "{\"B\",1},0}\r\n",
+        "},\r\n",
+        "{0,\r\n",
+        "{0,\r\n",
+        "{\"B\",1},0}\r\n",
+        "},\r\n",
+        "{0,0},\r\n",
+        "{0,0},0,0,0,0,\r\n",
+        "{0,1,\"Moxel\",\r\n",
+        "{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,\r\n",
+        "{8,1,12,\r\n",
+        "{\"ru\",\"ru\",0,1,\"ru\",\"Русский\",\"Русский\",0},\r\n",
+        "{0},\r\n",
+        "{0},0,\r\n",
+        "{0,0},\r\n",
+        "{0,0},\r\n",
+        "{0,0},\r\n",
+        "{0,0},\r\n",
+        "{0,0},\r\n",
+        "{0,0},1,2,1,0,0,0,\r\n",
+        "{0,0,00000000-0000-0000-0000-000000000000,0},0,0,0,0,0,0,0,0,0,\r\n",
+        "{0},\r\n",
+        "{0},\r\n",
+        "{0},\r\n",
+        "{0},\"\",\r\n",
+        "{\r\n",
+        "{0,6,6,\r\n",
+        "{\"N\",1000},7,\r\n",
+        "{\"N\",1000},8,\r\n",
+        "{\"N\",1000},9,\r\n",
+        "{\"N\",1000},10,\r\n",
+        "{\"N\",1000},11,\r\n",
+        "{\"N\",1000}\r\n",
+        "}\r\n",
+        "},\r\n",
+        "{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000},0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,2,\r\n",
+        "{3,3,\r\n",
+        "{-1}\r\n",
+        "},\r\n",
+        "{3,3,\r\n",
+        "{-3}\r\n",
+        "},0,0,0,\"\",0,\r\n",
+        "{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0},\r\n",
+        "{0},0,0,0,1,0,0,0}\r\n",
+        "}\r\n",
+        "},\r\n",
+        "{0,0}\r\n",
+        "}"
+    )
+}
+
 #[test]
 fn extracts_form_attribute_spreadsheet_document_type_and_settings() {
     let attribute = parse_form_attribute(
-            concat!(
-                "{9,\r\n",
-                "{6},0,\"ТабличныйДокументФормы\",\r\n",
-                "{1,1,\r\n",
-                "{\"ru\",\"Табличный документ формы\"}\r\n",
-                "},\r\n",
-                "{\"Pattern\",\r\n",
-                "{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f}\r\n",
-                "},\r\n",
-                "{0,\r\n",
-                "{0,\r\n",
-                "{\"B\",1},0}\r\n",
-                "},\r\n",
-                "{0,\r\n",
-                "{0,\r\n",
-                "{\"B\",1},0}\r\n",
-                "},\r\n",
-                "{0,0},\r\n",
-                "{0,0},0,0,0,0,\r\n",
-                "{0,1,\"Moxel\",\r\n",
-                "{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,\r\n",
-                "{8,1,12,\r\n",
-                "{\"ru\",\"ru\",0,1,\"ru\",\"Русский\",\"Русский\",0},\r\n",
-                "{0},\r\n",
-                "{0},0,\r\n",
-                "{0,0},\r\n",
-                "{0,0},\r\n",
-                "{0,0},\r\n",
-                "{0,0},\r\n",
-                "{0,0},\r\n",
-                "{0,0},1,2,1,0,0,0,\r\n",
-                "{0,0,00000000-0000-0000-0000-000000000000,0},0,0,0,0,0,0,0,0,0,\r\n",
-                "{0},\r\n",
-                "{0},\r\n",
-                "{0},\r\n",
-                "{0},\"\",\r\n",
-                "{\r\n",
-                "{0,6,6,\r\n",
-                "{\"N\",1000},7,\r\n",
-                "{\"N\",1000},8,\r\n",
-                "{\"N\",1000},9,\r\n",
-                "{\"N\",1000},10,\r\n",
-                "{\"N\",1000},11,\r\n",
-                "{\"N\",1000}\r\n",
-                "}\r\n",
-                "},\r\n",
-                "{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000},0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,2,\r\n",
-                "{3,3,\r\n",
-                "{-1}\r\n",
-                "},\r\n",
-                "{3,3,\r\n",
-                "{-3}\r\n",
-                "},0,0,0,\"\",0,\r\n",
-                "{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0},\r\n",
-                "{0},0,0,0,1,0,0,0}\r\n",
-                "}\r\n",
-                "},\r\n",
-                "{0,0}\r\n",
-                "}"
-            ),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        embedded_spreadsheet_attribute_fixture(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
 
     assert_eq!(
         attribute.value_types,
@@ -3062,10 +3086,13 @@ fn extracts_form_attribute_spreadsheet_document_type_and_settings() {
             reference: "mxl:SpreadsheetDocument".to_string(),
         }]
     );
-    let settings = attribute
+    let FormSpreadsheetDocumentSettings::Xml(settings) = attribute
         .spreadsheet_document_settings
-        .as_deref()
-        .expect("spreadsheet settings");
+        .as_ref()
+        .expect("spreadsheet settings")
+    else {
+        panic!("known spreadsheet settings must decode");
+    };
     assert!(settings.contains("<mxl:languageSettings>"), "{settings}");
     assert!(
         settings.contains("<mxl:templateMode>true</mxl:templateMode>"),
@@ -3091,6 +3118,53 @@ fn extracts_form_attribute_spreadsheet_document_type_and_settings() {
     // `<height>` when that count is zero.
     assert!(xml.contains("<mxl:vgRows>0</mxl:vgRows>"), "{xml}");
     assert!(!xml.contains("<mxl:height>"), "{xml}");
+}
+
+fn embedded_spreadsheet_attribute_with_web_ordinal(ordinal: &str) -> FormAttribute {
+    let raw = embedded_spreadsheet_attribute_fixture().replacen(
+        "{3,3,\r\n{-1}\r\n}",
+        &format!("{{3,2,{{{ordinal}}}}}"),
+        1,
+    );
+    assert_ne!(raw, embedded_spreadsheet_attribute_fixture());
+    parse_form_attribute(&raw, &BTreeMap::new(), &BTreeMap::new())
+        .expect("the spreadsheet attribute must be retained")
+}
+
+#[test]
+fn rejects_unknown_embedded_spreadsheet_web_colours_before_xml_publication() {
+    let known = embedded_spreadsheet_attribute_with_web_ordinal("124");
+    let known_xml =
+        format_form_attributes_section_xml(&[known], &FormAttributesSection::default()).unwrap();
+    assert!(known_xml.contains("<Settings xmlns:mxl="));
+    let unknown = embedded_spreadsheet_attribute_with_web_ordinal("4294967295");
+    assert!(matches!(
+        unknown.spreadsheet_document_settings.as_ref(),
+        Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic })
+            if diagnostic.code() == "mxl.decoder.canonical-ir"
+    ));
+    assert!(matches!(
+        format_form_attributes_section_xml(&[unknown], &FormAttributesSection::default()),
+        Err(FormSchemaWriteError::UnsupportedSpreadsheetDocumentSettings { attribute, diagnostic })
+            if attribute == "ТабличныйДокументФормы"
+                && diagnostic.code() == "mxl.decoder.canonical-ir"
+    ));
+}
+
+#[test]
+fn opaque_choice_list_does_not_mask_unknown_embedded_spreadsheet_settings() {
+    let unknown = embedded_spreadsheet_attribute_with_web_ordinal("4294967295");
+    let opaque_radio = opaque_radio_for_settings_test();
+    assert!(matches!(
+        opaque_radio.choice_list,
+        CanonicalFormChoiceList::OpaqueSameProfile { .. }
+    ));
+    assert!(matches!(
+        preflight_form_writer_paths(&[opaque_radio], None, &[unknown]),
+        Err(FormSchemaWriteError::UnsupportedSpreadsheetDocumentSettings { attribute, diagnostic })
+            if attribute == "ТабличныйДокументФормы"
+                && diagnostic.code() == "mxl.decoder.canonical-ir"
+    ));
 }
 
 #[test]
@@ -9295,6 +9369,17 @@ fn extracts_primary_and_later_form_command_actions() {
     .expect("primary and later action bindings");
     assert_eq!(command.action, "RunHandler");
     assert_eq!(command.extra_actions, ["AfterHandler"]);
+}
+
+#[test]
+fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
+    let command = parse_form_command(
+        r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"",3,0,0,{0,0},1,0,3,0,"FirstHandler",1,"SecondHandler",1,0,2}"#,
+        &BTreeMap::new(),
+    )
+    .expect("later action bindings");
+    assert_eq!(command.action, "FirstHandler");
+    assert_eq!(command.extra_actions, ["SecondHandler"]);
 }
 
 #[test]
@@ -26408,6 +26493,522 @@ fn encode_base64_for_test(bytes: &[u8]) -> String {
     output
 }
 
+#[cfg(test)]
+mod reference_alias_tests {
+    use super::*;
+
+    fn deletion_mark_control_paths(arm: &str) -> (Vec<String>, String, String) {
+        deletion_mark_control_paths_with_bindings(arm, &[])
+    }
+
+    fn deletion_mark_control_paths_with_bindings(
+        arm: &str,
+        bindings: &[(&str, &str)],
+    ) -> (Vec<String>, String, String) {
+        deletion_mark_control_paths_with_field_sources(arm, bindings, None)
+    }
+
+    fn deletion_mark_control_paths_with_field_sources(
+        arm: &str,
+        bindings: &[(&str, &str)],
+        server_state: Option<&str>,
+    ) -> (Vec<String>, String, String) {
+        let query = match arm {
+            "A" | "F" => "ВЫБРАТЬ T.Ссылка КАК Ссылка ИЗ Справочник.CorpusList КАК T",
+            "B" | "E" => "ВЫБРАТЬ T.Ссылка КАК OwnedRef ИЗ Справочник.CorpusList КАК T",
+            "C" => {
+                "ВЫБРАТЬ T.Ссылка КАК OwnedRef, T.ПометкаУдаления КАК ПометкаУдаления ИЗ Справочник.CorpusList КАК T"
+            }
+            "D" => "ВЫБРАТЬ 1 КАК Marker ИЗ Справочник.CorpusList КАК T",
+            _ => panic!("unknown public arm"),
+        };
+        let refs = BTreeMap::from([(
+            "a4d6ccbb-a666-4217-ad1a-174221faba2b".into(),
+            "Catalog.CorpusList".into(),
+        )]);
+        let declarations = declarations_for_script(if arm == "E" { "0" } else { "1" }, &refs);
+        let mut properties = vec![
+            r#""ManualQuery",{"B",1}"#.to_string(),
+            format!(r#""QueryText",{{"S","{query}"}}"#),
+            r#""AutoFillAvailableFields",{"B",1}"#.to_string(),
+        ];
+        for (suffix, id, name, twin) in [
+            (
+                0,
+                3,
+                if arm == "F" {
+                    "Description"
+                } else {
+                    "Наименование"
+                },
+                None,
+            ),
+            (1, 4, "Code", Some("Код")),
+            (2, 9, "SortKey", None),
+            (3, 13, "Ref", Some("Ссылка")),
+            (
+                4,
+                14,
+                if arm == "F" {
+                    "ПометкаУдаления"
+                } else {
+                    "DeletionMark"
+                },
+                None,
+            ),
+        ] {
+            properties.push(format!(r#""FieldsMapItemId{suffix}",{{"N",{id}}}"#));
+            properties.push(format!(r#""FieldsMapItemName{suffix}",{{"S","{name}"}}"#));
+            if let Some(twin) = twin {
+                properties.push(format!(
+                    r#""FieldsMapItemSecondaryName{suffix}",{{"S","{twin}"}}"#
+                ));
+            }
+        }
+        for (path, name) in bindings {
+            properties.push(format!(r#""Field",{{"{path}","{name}"}}"#));
+        }
+        properties.push(r#""ReqMapFieldId0",{"N",3}"#.into());
+        properties.push(r#""ReqMapFieldId1",{"N",14}"#.into());
+        let bag = format!("{{0,{},{}}}", properties.len(), properties.join(","));
+        let mut settings = parse_form_dynamic_list_settings(&bag, &refs).unwrap();
+        settings.main_table = Some("Catalog.CorpusList".into());
+        settings.server_state_xml = server_state.map(str::to_string);
+        let facts = FormDynamicListFieldFacts::read(
+            &bag,
+            Some(&settings),
+            &refs,
+            Some(&declarations),
+            None,
+        )
+        .unwrap();
+        let mut paths = facts.use_always("Список", Some(&settings));
+        paths.sort(); // unchanged production final attribute ordering, line4990
+        let owners = BTreeMap::from([(
+            "26".into(),
+            FormAttributeMetadataOwner {
+                name: "Список".into(),
+                type_references: vec!["cfg:DynamicList".into()],
+                exact_single_type_reference: Some("cfg:DynamicList".into()),
+                has_dynamic_list_settings: true,
+                main_table: Some("Catalog.CorpusList".into()),
+                manual_query: true,
+                additional_columns: vec![],
+            },
+        )]);
+        let mut bindings = FormOwnerScopedBindingIndexes::default();
+        bindings.dynamic_list_attribute_ids.insert("26".into());
+        for (id, name) in &facts.field_names {
+            bindings.attribute_columns.insert(
+                FormAttributeColumnKey {
+                    attribute_id: "26".into(),
+                    column_id: id.clone(),
+                },
+                Some(name.clone()),
+            );
+        }
+        for id in facts.unresolvable_item_ids() {
+            bindings
+                .unresolvable_columns
+                .insert(FormAttributeColumnKey {
+                    attribute_id: "26".into(),
+                    column_id: id,
+                });
+        }
+        for (id, name) in facts.field_item_twins() {
+            bindings.column_twins.insert(
+                FormAttributeColumnKey {
+                    attribute_id: "26".into(),
+                    column_id: id,
+                },
+                name,
+            );
+        }
+        let path = |id| match resolve_form_attribute_column_data_path(
+            &format!("{{2,{{26}},{{{id}}}}}"),
+            &owners,
+            &bindings,
+        ) {
+            FormOwnerScopedDataPath::Resolved(path) => path,
+            _ => panic!("public column must remain explicitly bound"),
+        };
+        (paths, path(4), path(13))
+    }
+
+    // Native 8.3.27.2342 A-F: DeletionMark is the target of this correction.
+    // A/D deliberately preserve the existing, separate Description behavior;
+    // Code/Ref assertions below freeze unrelated production output, not parity.
+    // Full observations: public-form-six-arm-comparison-001, SHA48b28c51…dbde08.
+    #[test]
+    fn implicit_deletion_mark_matches_native_six_arm_controls() {
+        for arm in ["A", "B", "C", "D", "E", "F"] {
+            let (paths, code, reference) = deletion_mark_control_paths(arm);
+            let expected = match arm {
+                "A" | "D" => vec!["Список.DeletionMark", "Список.Наименование"],
+                "B" | "E" => vec!["~Список.Наименование", "Список.DeletionMark"],
+                "C" => vec!["~Список.DeletionMark", "~Список.Наименование"],
+                "F" => vec!["~Список.Description", "Список.DeletionMark"],
+                _ => unreachable!(),
+            };
+            assert_eq!(paths, expected, "DeletionMark native control {arm}");
+            assert_eq!(
+                code,
+                if matches!(arm, "B" | "C") {
+                    "~Список.Code~Список.Код"
+                } else {
+                    "Список.Code"
+                },
+                "unrelated Code behavior {arm}"
+            );
+            assert_eq!(
+                reference,
+                if matches!(arm, "B" | "C") {
+                    "~Список.Ref~Список.Ссылка"
+                } else {
+                    "Список.Ref"
+                },
+                "unrelated Ref behavior {arm}"
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_deletion_mark_preserves_unique_declared_output_spelling() {
+        // The retained UT groups carry a direct ordinary RU -> RU Field
+        // declaration; public F has only a remembered map with that name.
+        let undeclared = deletion_mark_control_paths("F");
+        let declared = deletion_mark_control_paths_with_bindings(
+            "F",
+            &[("ПометкаУдаления", "ПометкаУдаления")],
+        );
+        assert_eq!(
+            declared.0,
+            vec!["~Список.Description", "Список.ПометкаУдаления"]
+        );
+        assert_eq!(
+            undeclared.0,
+            vec!["~Список.Description", "Список.DeletionMark"]
+        );
+        assert_eq!((&declared.1, &declared.2), (&undeclared.1, &undeclared.2));
+        for bindings in [
+            vec![("Description", "Description")],
+            vec![("ПометкаУдаления", "DeletionMark")],
+            vec![("Ref.ПометкаУдаления", "Ref.ПометкаУдаления")],
+            vec![
+                ("ПометкаУдаления", "ПометкаУдаления"),
+                ("ПометкаУдаления", "DeletionMark"),
+            ],
+            vec![
+                ("ПометкаУдаления", "ПометкаУдаления"),
+                ("ПометкаУдаления", "ПометкаУдаления"),
+            ],
+            vec![
+                ("ПометкаУдаления", "ПометкаУдаления"),
+                ("пометкаудаления", "пометкаудаления"),
+            ],
+        ] {
+            assert_eq!(
+                deletion_mark_control_paths_with_bindings("F", &bindings),
+                undeclared,
+                "a renamed, dotted or ambiguous binding cannot select the spelling"
+            );
+        }
+        // A declaration cannot make an explicitly projected-away name available.
+        assert_eq!(
+            deletion_mark_control_paths_with_bindings(
+                "C",
+                &[("ПометкаУдаления", "ПометкаУдаления")],
+            ),
+            deletion_mark_control_paths("C")
+        );
+    }
+
+    #[test]
+    fn implicit_deletion_mark_uses_only_emitted_server_state_bindings() {
+        let declaration = r#"<Field xsi:type="dcssch:DataSetFieldField"><dcssch:dataPath>ПометкаУдаления</dcssch:dataPath><dcssch:field>ПометкаУдаления</dcssch:field></Field>"#;
+        let declared = deletion_mark_control_paths_with_field_sources(
+            "F",
+            &[("ПометкаУдаления", "DeletionMark")],
+            Some(declaration),
+        );
+        assert_eq!(
+            declared.0,
+            vec!["~Список.Description", "Список.ПометкаУдаления"]
+        );
+        let undeclared = deletion_mark_control_paths("F");
+        assert_eq!((&declared.1, &declared.2), (&undeclared.1, &undeclared.2));
+        for fragment in [
+            "<Parameter/>",
+            &format!("<Container>{declaration}</Container>"),
+            &format!("{declaration}{declaration}"),
+            &declaration.replace("DataSetFieldField", "CalculatedField"),
+        ] {
+            assert_eq!(
+                deletion_mark_control_paths_with_field_sources(
+                    "F",
+                    &[("ПометкаУдаления", "ПометкаУдаления")],
+                    Some(fragment),
+                ),
+                undeclared,
+                "the emitted fragment replaces the bag; only a unique ordinary direct binding counts"
+            );
+        }
+        assert_eq!(
+            deletion_mark_control_paths_with_field_sources("C", &[], Some(declaration)),
+            deletion_mark_control_paths("C"),
+        );
+    }
+
+    #[test]
+    fn implicit_deletion_mark_cannot_unshadow_a_later_map_entry() {
+        let refs = BTreeMap::from([(
+            "a4d6ccbb-a666-4217-ad1a-174221faba2b".into(),
+            "Catalog.CorpusList".into(),
+        )]);
+        let declarations = declarations_for_script("1", &refs);
+        let bag = r#"{0,7,"ManualQuery",{"B",1},"QueryText",{"S","SELECT 1 AS Marker FROM Catalog.CorpusList AS T"},"FieldsMapItemId0",{"N",1},"FieldsMapItemName0",{"S","ПометкаУдаления"},"FieldsMapItemId1",{"N",2},"FieldsMapItemName1",{"S","ПометкаУдаления"},"ReqMapFieldId0",{"N",2}}"#;
+        let mut settings = parse_form_dynamic_list_settings(bag, &refs).unwrap();
+        settings.main_table = Some("Catalog.CorpusList".into());
+        let facts =
+            FormDynamicListFieldFacts::read(bag, Some(&settings), &refs, Some(&declarations), None)
+                .unwrap();
+        assert!(facts.shadowed_item_ids.contains("2"));
+        assert_eq!(
+            facts.use_always("List", Some(&settings)),
+            ["~List.ПометкаУдаления"]
+        );
+
+        // Explicit aliases keep the existing casefold spelling in DataPath.
+        let bag = r#"{0,5,"ManualQuery",{"B",1},"QueryText",{"S","SELECT T.ПометкаУдаления AS DeletionMark FROM Catalog.CorpusList AS T"},"FieldsMapItemId0",{"N",14},"FieldsMapItemName0",{"S","deletionmark"},"ReqMapFieldId0",{"N",14}}"#;
+        let mut settings = parse_form_dynamic_list_settings(bag, &refs).unwrap();
+        settings.main_table = Some("Catalog.CorpusList".into());
+        let facts =
+            FormDynamicListFieldFacts::read(bag, Some(&settings), &refs, Some(&declarations), None)
+                .unwrap();
+        let owners = BTreeMap::from([(
+            "26".into(),
+            FormAttributeMetadataOwner {
+                name: "List".into(),
+                type_references: vec!["cfg:DynamicList".into()],
+                exact_single_type_reference: Some("cfg:DynamicList".into()),
+                has_dynamic_list_settings: true,
+                main_table: Some("Catalog.CorpusList".into()),
+                manual_query: true,
+                additional_columns: vec![],
+            },
+        )]);
+        let key = FormAttributeColumnKey {
+            attribute_id: "26".into(),
+            column_id: "14".into(),
+        };
+        let mut bindings = FormOwnerScopedBindingIndexes::default();
+        bindings.dynamic_list_attribute_ids.insert("26".into());
+        bindings
+            .attribute_columns
+            .insert(key.clone(), Some("deletionmark".into()));
+        bindings
+            .column_twins
+            .insert(key, facts.field_item_twins().remove("14").unwrap());
+        assert!(
+            matches!(resolve_form_attribute_column_data_path("{2,{26},{14}}", &owners, &bindings),
+            FormOwnerScopedDataPath::Resolved(path) if path == "List.DeletionMark")
+        );
+    }
+
+    #[test]
+    fn implicit_deletion_mark_requires_an_unambiguous_main_source() {
+        let declarations = declarations_for_script("1", &BTreeMap::new());
+        fn parse(query: &str) -> FormDynamicListQuerySelection {
+            parse_form_dynamic_list_query_selection(query).unwrap()
+        }
+        let other = parse(
+            "SELECT X.ПометкаУдаления AS OtherMark FROM Catalog.CorpusList AS T LEFT JOIN Catalog.Other AS X ON T.Ссылка = X.Ссылка",
+        );
+        let names = form_dynamic_list_deletion_mark_names(
+            "Catalog.CorpusList",
+            &other,
+            Some(&declarations),
+        )
+        .unwrap();
+        assert!(names.implicit.contains("DeletionMark"));
+        for member in ["ПометкаУдаления", "DeletionMark"] {
+            let selected = parse(&format!(
+                "SELECT T.{member} AS SelectedMark FROM Catalog.CorpusList AS T"
+            ));
+            let names = form_dynamic_list_deletion_mark_names(
+                "Catalog.CorpusList",
+                &selected,
+                Some(&declarations),
+            )
+            .unwrap();
+            assert!(names.implicit.is_empty());
+            assert!(names.lexical.contains("SelectedMark"));
+        }
+        for query in [
+            "SELECT T.Ref AS SelectedRef FROM Catalog.CorpusList AS T JOIN Catalog.CorpusList AS U ON T.Ref = U.Ref",
+            "SELECT T.* FROM Catalog.CorpusList AS T",
+            "SELECT 1 AS DeletionMark FROM Catalog.CorpusList AS T",
+        ] {
+            assert!(
+                form_dynamic_list_deletion_mark_names(
+                    "Catalog.CorpusList",
+                    &parse(query),
+                    Some(&declarations)
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_reference_removes_auto_fields_in_both_script_variants() {
+        for (script_code, reference, description) in
+            [("0", "Ref", "Description"), ("1", "Ссылка", "Наименование")]
+        {
+            let declarations = declarations_for_script(script_code, &BTreeMap::new());
+            assert_eq!(declarations.english_script(), script_code == "0");
+            let query = format!("SELECT P.{reference} AS SelectedRef FROM Catalog.Products AS P");
+            let selected = parse_form_dynamic_list_query_selection(&query).unwrap();
+            let fields = form_dynamic_list_main_table_auto_fields(
+                "Catalog.Products",
+                &selected,
+                &BTreeMap::new(),
+                Some(&declarations),
+                None,
+            )
+            .unwrap();
+            assert!(fields.is_empty());
+
+            let query = format!("SELECT P.{reference} AS {reference} FROM Catalog.Products AS P");
+            let selected = parse_form_dynamic_list_query_selection(&query).unwrap();
+            let fields = form_dynamic_list_main_table_auto_fields(
+                "Catalog.Products",
+                &selected,
+                &BTreeMap::new(),
+                Some(&declarations),
+                None,
+            )
+            .unwrap();
+            assert!(fields.contains(reference));
+            assert!(fields.contains(description));
+        }
+    }
+
+    fn declarations_for_script(
+        script_code: &str,
+        object_refs: &BTreeMap<String, String>,
+    ) -> MetadataFieldDeclarationIndex {
+        // These fixtures have only a root ScriptVariant and two-segment
+        // references: no child headers or declared metadata fields.
+        let mut index = MetadataFieldDeclarationIndex::default();
+        index.english_script = matches!(
+            ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::from_record_code(
+                script_code.trim()
+            ),
+            Some(ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::English)
+        );
+        for reference in object_refs
+            .values()
+            .filter(|value| value.split('.').count() == 2)
+        {
+            index.declared_tables.insert(reference.to_lowercase());
+            index.data_fields.insert(reference.clone(), BTreeSet::new());
+        }
+        index
+    }
+
+    // Production-policy discriminators, not native golden expectations. Each
+    // synthetic input changes one source of the available-field universe.
+    // Actual UT XML facts are still needed to select a correction.
+    fn deletion_mark_paths(
+        script_code: &str,
+        auto_fill: Option<bool>,
+        calculated_path: Option<&str>,
+        secondary_name: Option<&str>,
+    ) -> Vec<String> {
+        let object_refs = BTreeMap::from([(
+            "22222222-2222-4222-8222-222222222222".to_string(),
+            "Catalog.Test".to_string(),
+        )]);
+        let declarations = declarations_for_script(script_code, &object_refs);
+        let auto_fill_property = auto_fill.map_or_else(String::new, |value| {
+            format!(r#","AutoFillAvailableFields",{{"B",{}}}"#, u8::from(value))
+        });
+        let secondary_property = secondary_name.map_or_else(String::new, |name| {
+            format!(r#","FieldsMapItemSecondaryName0",{{"S","{name}"}}"#)
+        });
+        let property_count =
+            5 + usize::from(auto_fill.is_some()) + usize::from(secondary_name.is_some());
+        let bag = format!(
+            r#"{{0,{property_count},"ManualQuery",{{"B",1}},"QueryText",{{"S","SELECT 1 AS Marker FROM Catalog.Test AS T"}},"FieldsMapItemId0",{{"N",10}},"FieldsMapItemName0",{{"S","DeletionMark"}},"ReqMapFieldId0",{{"N",10}}{auto_fill_property}{secondary_property}}}"#
+        );
+        let mut settings = parse_form_dynamic_list_settings(&bag, &object_refs).unwrap();
+        settings.main_table = Some("Catalog.Test".into());
+        settings.server_state_xml = calculated_path.map(|path| {
+            format!(
+                r#"<ServerState xmlns:dcssch="http://v8.1c.ru/8.1/data-composition-system/schema"><CalculatedField><dcssch:dataPath>{path}</dcssch:dataPath></CalculatedField></ServerState>"#
+            )
+        });
+        let facts = FormDynamicListFieldFacts::read(
+            &bag,
+            Some(&settings),
+            &object_refs,
+            Some(&declarations),
+            None,
+        )
+        .unwrap();
+        assert!(facts.universe.is_some());
+        facts.use_always("List", Some(&settings))
+    }
+
+    #[test]
+    fn use_always_auto_fill_controls_implicit_deletion_mark() {
+        for auto_fill in [None, Some(true)] {
+            assert_eq!(
+                deletion_mark_paths("0", auto_fill, None, None),
+                ["List.DeletionMark"],
+            );
+            assert_eq!(
+                deletion_mark_paths("1", auto_fill, None, None),
+                ["List.DeletionMark"],
+            );
+        }
+        for script_code in ["0", "1"] {
+            assert_eq!(
+                deletion_mark_paths(script_code, Some(false), None, None),
+                ["~List.DeletionMark"],
+            );
+        }
+    }
+
+    #[test]
+    fn use_always_calculated_membership_is_distinct_from_leaf_name_similarity() {
+        for path in ["DeletionMark", "dElEtIoNmArK"] {
+            assert_eq!(
+                deletion_mark_paths("1", Some(false), Some(path), None),
+                ["List.DeletionMark"],
+            );
+        }
+        for path in ["Other.DeletionMark", "Unrelated"] {
+            assert_eq!(
+                deletion_mark_paths("1", Some(false), Some(path), None),
+                ["~List.DeletionMark"],
+            );
+        }
+    }
+
+    #[test]
+    fn use_always_localized_twin_requires_real_universe_membership() {
+        assert_eq!(
+            deletion_mark_paths("1", None, None, Some("ПометкаУдаления")),
+            ["List.DeletionMark"],
+        );
+        assert_eq!(
+            deletion_mark_paths("1", Some(false), None, Some("ПометкаУдаления")),
+            ["~List.DeletionMark~List.ПометкаУдаления"],
+        );
+    }
+}
 #[test]
 fn tooltip_representation_production_has_no_corpus_literals() {
     let production = include_str!("../form_body.rs");
@@ -26451,38 +27052,52 @@ fn form_body_empty_auto_command_bar_rule_has_no_corpus_owner_literals() {
 }
 
 #[test]
-fn search_string_source_can_name_a_context_menu() {
-    let items = BTreeMap::from([("1672".to_owned(), "SearchContextMenu".to_owned())]);
+fn unnumbered_container_services_precede_child_services() {
+    let identified = |id| format!("{{{id},{FORM_ITEM_IDENTITY_UUID}}}");
+    let make = |group: &str, child_tip: &str, group_tip: &str| {
+        format!(
+            r#"{{50,{{22,{group},0,0,0,5,"Group",1,11111111-1111-4111-8111-111111111111,{{37,{},0,0,0,2,"Field",{{12,{child_tip},0,0,0,0,"FieldTip"}}}},{{12,{group_tip},0,0,0,0,"GroupTip"}}}}}}"#,
+            identified(6)
+        )
+    };
+    let source = make("{0}", "{0}", "{0}");
+    let expected = make(&identified(7), &identified(9), &identified(8));
     assert_eq!(
-        parse_form_search_string_non_table_source("{1672,0}", &items).as_deref(),
-        Some("SearchContextMenu")
-    );
-    assert_eq!(
-        parse_form_search_string_non_table_source("{1672,1}", &items),
-        None
-    );
-    assert_eq!(
-        parse_form_search_string_non_table_source("{-1,-1}", &items),
-        None
+        with_unidentified_form_items_numbered(&source),
+        Some(expected)
     );
 }
 
 #[test]
-fn document_list_keeps_standard_fields_after_renaming_the_reference() {
-    let selected = parse_form_dynamic_list_query_selection(
-        "ВЫБРАТЬ Rows.Ссылка КАК RowReference ИЗ Документ.Rows КАК Rows",
-    )
-    .unwrap();
-    let fields = form_dynamic_list_main_table_auto_fields(
-        "Document.Rows",
-        &selected,
-        &BTreeMap::new(),
-        None,
-        None,
-    )
-    .unwrap();
-    for name in ["ПометкаУдаления", "Проведен", "Дата"] {
-        assert!(fields.contains(name), "{name}");
-    }
-    assert!(!fields.contains("Ссылка"));
+fn item_numbering_does_not_rewrite_identity_like_quoted_text() {
+    let layout = r#"{50,"Caption {22,{0},0,0,0,9,""Quoted""}"}"#;
+    assert_eq!(with_unidentified_form_items_numbered(layout), None);
+}
+
+#[test]
+fn quoted_identity_does_not_raise_the_next_form_item_id() {
+    let make = |identity: &str| {
+        format!(
+            r#"{{50,"Caption {{999,{FORM_ITEM_IDENTITY_UUID}}}",{{22,{identity},0,0,0,9,"Real"}}}}"#
+        )
+    };
+    let source = make("{0}");
+    let expected = make(&format!("{{1,{FORM_ITEM_IDENTITY_UUID}}}"));
+    assert_eq!(
+        with_unidentified_form_items_numbered(&source),
+        Some(expected)
+    );
+}
+
+#[test]
+fn quoted_hidden_group_does_not_hide_real_form_items() {
+    let make = |identity: &str| {
+        format!(r#"{{50,"Caption {{22,{{0}},0,0,0,7,""Text""",{{22,{identity},0,0,0,9,"Real"}}}}"#)
+    };
+    let source = make("{0}");
+    let expected = make(&format!("{{1,{FORM_ITEM_IDENTITY_UUID}}}"));
+    assert_eq!(
+        with_unidentified_form_items_numbered(&source),
+        Some(expected)
+    );
 }
