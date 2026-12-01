@@ -1,0 +1,11 @@
+{
+  "equal": [
+    "CovErpParityCustomQuery",
+    "CovErpParityHelpNoExt",
+    "CovErpParityTemplate",
+    "CovErpParityUseAlways",
+    "CovErpParityZeroCode",
+    "CovErpParityZeroDesc",
+    "configuration"
+  ]
+}
