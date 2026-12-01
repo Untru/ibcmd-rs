@@ -1,0 +1,77 @@
+use crate::{DictionaryError, Domain, Storage, read_text};
+use serde::Deserialize;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/// The explicit read order in a translating project's Language Tool settings.
+/// Interface and model lookups filter the shared list to their own domain.
+pub struct StoragePreferences {
+    interface: Vec<Storage>,
+    model: Vec<Storage>,
+}
+
+#[derive(Deserialize)]
+struct SettingsFile {
+    read: Option<Vec<String>>,
+}
+
+impl StoragePreferences {
+    /// Read an explicitly configured storage order. A missing settings file
+    /// or read field leaves the caller's profile in control of lookup order.
+    pub fn read(project_root: &Path) -> Result<Option<Self>, DictionaryError> {
+        let settings = project_root.join(".settings/translation_storages.yml");
+        match fs::symlink_metadata(&settings) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(DictionaryError::file(&settings, err.to_string())),
+            Ok(metadata) if !metadata.is_file() || metadata.is_symlink() => {
+                return Err(DictionaryError::file(
+                    &settings,
+                    "expected a regular settings file",
+                ));
+            }
+            Ok(_) => (),
+        }
+        let text = read_text(&settings)?;
+        let config: Option<SettingsFile> = yaml_serde::from_str(&text)
+            .map_err(|err| DictionaryError::file(&settings, err.to_string()))?;
+        let Some(read) = config.and_then(|config| config.read) else {
+            return Ok(None);
+        };
+        let mut preferences = Self {
+            interface: Vec::new(),
+            model: Vec::new(),
+        };
+        for id in read {
+            let (storage, order) = match id.as_str() {
+                "context:interface" => (Storage::Context, &mut preferences.interface),
+                "context:model" => (Storage::Context, &mut preferences.model),
+                "dictionary:common-interface" => (Storage::Common, &mut preferences.interface),
+                "dictionary:common" => (Storage::Common, &mut preferences.model),
+                "dictionary:common-camelcase" => (Storage::CamelCase, &mut preferences.model),
+                "dictionary:common-legacy" => (Storage::LegacyCommon, &mut preferences.model),
+                _ => {
+                    return Err(DictionaryError::file(
+                        &settings,
+                        format!("unsupported storage id {id}"),
+                    ));
+                }
+            };
+            if order.contains(&storage) {
+                return Err(DictionaryError::file(
+                    &settings,
+                    format!("duplicate storage id {id}"),
+                ));
+            }
+            order.push(storage);
+        }
+        Ok(Some(preferences))
+    }
+
+    pub fn for_domain(&self, domain: Domain) -> &[Storage] {
+        match domain {
+            Domain::Interface => &self.interface,
+            Domain::Model => &self.model,
+        }
+    }
+}

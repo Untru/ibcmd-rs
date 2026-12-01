@@ -15,6 +15,7 @@ members = [
     "crates/ibcmd-v8",
     "crates/ibcmd-cf",
     "crates/ibcmd-edt",
+    "crates/ibcmd-translation",
     "crates/ibcmd-number-format",
     "crates/ibcmd-filedb",
     "crates/ibcmd-postgres",
