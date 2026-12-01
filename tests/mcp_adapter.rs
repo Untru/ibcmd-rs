@@ -192,6 +192,10 @@ async fn translation_preview_pins_the_configured_edt_base() {
     )
     .await;
     assert_eq!(rejected.is_error, Some(true));
+    translation_preview_fixture::set_bound_source_extension(&root, false);
+    let rejected = call(&client, "translation_preview", args.clone()).await;
+    assert_eq!(rejected.is_error, Some(true));
+    translation_preview_fixture::set_bound_source_extension(&root, true);
     let base = root.join("base");
     let moved = root.join("moved-base");
     fs::rename(&base, &moved).unwrap();

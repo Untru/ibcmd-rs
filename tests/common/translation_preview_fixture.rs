@@ -93,17 +93,12 @@ pub fn prepare_bound(root: &Path, settings: &Path) {
         "<projectDescription><name>PortableBase</name></projectDescription>",
     )
     .unwrap();
-    fs::write(
-        source_controls.join("PROJECT.PMF"),
-        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\nBase-Project: PortableBase\n",
-    )
-    .unwrap();
+    set_bound_source_extension(root, true);
     fs::write(
         base_controls.join("PROJECT.PMF"),
         "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
     )
     .unwrap();
-    fs::write(source_config.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001"><name>PortableExtension</name><configurationExtensionPurpose>Customization</configurationExtensionPurpose></mdclass:Configuration>"#).unwrap();
     fs::write(base_config.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000002"><name>PortableBase</name><languages><name>Romanian</name><languageCode>ro</languageCode></languages></mdclass:Configuration>"#).unwrap();
     fs::write(module.join("Module.bsl"), "Function Caption()\n    First = NStr(\"en='Local'\");\n    Return NStr(\"en='Inherited'\");\nEndFunction\n").unwrap();
     fs::write(
@@ -129,6 +124,23 @@ pub fn prepare_bound(root: &Path, settings: &Path) {
         ),
     )
     .unwrap();
+}
+
+pub fn set_bound_source_extension(root: &Path, extension: bool) {
+    let (purpose, binding) = if extension {
+        (
+            "<configurationExtensionPurpose>Customization</configurationExtensionPurpose>",
+            "Base-Project: PortableBase\n",
+        )
+    } else {
+        ("", "")
+    };
+    fs::write(
+        root.join("source/DT-INF/PROJECT.PMF"),
+        format!("Manifest-Version: 1.0\nRuntime-Version: 8.3.27\n{binding}"),
+    )
+    .unwrap();
+    fs::write(root.join("source/src/Configuration/Configuration.mdo"), format!(r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001"><name>PortableExtension</name>{purpose}</mdclass:Configuration>"#)).unwrap();
 }
 
 fn profile(
@@ -162,7 +174,7 @@ source-profile = "{profile}"
 source-language = "{source_language}"
 target-languages = ["{target}"]
 dictionary-projects = ["dictionary"]
-scopes = ["CommonModules/Portable"]
+scopes = ['CommonModules\Portable']
 {parts}
 "#
         ),

@@ -52,6 +52,28 @@ fn source(root: &Path, format: &str) -> PathBuf {
     PathBuf::from(module)
 }
 
+fn mark_extension(root: &Path, format: &str) {
+    let (path, end, controls) = if format == "xml" {
+        (
+            "Configuration.xml",
+            "</Properties>",
+            "<ObjectBelonging>Adopted</ObjectBelonging><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>",
+        )
+    } else {
+        (
+            "src/Configuration/Configuration.mdo",
+            "</mdclass:Configuration>",
+            "<objectBelonging>Adopted</objectBelonging><configurationExtensionPurpose>Customization</configurationExtensionPurpose>",
+        )
+    };
+    let config = fs::read_to_string(root.join(path)).unwrap();
+    write(
+        root,
+        path,
+        &config.replacen(end, &format!("{controls}{end}"), 1),
+    );
+}
+
 fn dictionary(root: &Path, contents: &str) {
     write(root, "src/CommonModules/Portable/Module_ro.lstr", contents);
 }
@@ -119,7 +141,14 @@ fn paired_formats_preview_then_publish_in_the_original_format_offline() {
         let preview = report(run(&input, &dict, format, &["--dry-run"], None), true);
         assert!(preview["published"].is_null());
         assert!(!dest.exists());
-        let applied = report(run(&input, &dict, format, &["--output"], Some(&dest)), true);
+        let applied = report(
+            interface_command(&input, &dict, format)
+                .args(["--scope", r"CommonModules\Portable", "--output"])
+                .arg(&dest)
+                .output()
+                .unwrap(),
+            true,
+        );
         assert_eq!(preview["inventory"], applied["inventory"]);
         let mut entry = applied["inventory"]["entries"][0].clone();
         assert_eq!(entry["status"], "translated");
@@ -318,18 +347,99 @@ fn preview_requires_the_same_registered_target_language_as_apply() {
 }
 
 #[test]
+fn only_extension_sources_can_inherit_translations_and_languages() {
+    let scratch = crate::common::temp_dir("translation-cli-extension-base");
+    let dict = scratch.join("dictionary");
+    dictionary(&dict, DICTIONARY);
+    write(
+        &dict,
+        "DT-INF/DEPENDENT.PMF",
+        "Manifest-Version: 1.0\nParent-Project: Base\n",
+    );
+    for format in ["xml", "edt"] {
+        let input = scratch.join(format!("input-{format}"));
+        let module = source(&input, format);
+        let (descriptor, registration) = if format == "xml" {
+            fs::remove_file(input.join("Languages/Romanian.xml")).unwrap();
+            ("Configuration.xml", "<Language>Romanian</Language>")
+        } else {
+            (
+                "src/Configuration/Configuration.mdo",
+                "<languages><name>Romanian</name><languageCode>ro</languageCode></languages>",
+            )
+        };
+        let config = fs::read_to_string(input.join(descriptor)).unwrap();
+        write(&input, descriptor, &config.replace(registration, ""));
+        let base = scratch.join(format!("base-{format}"));
+        source(&base, format);
+        if format == "edt" {
+            write(
+                &base,
+                ".project",
+                "<projectDescription><name>ExpectedBase</name></projectDescription>",
+            );
+        }
+        let destination = scratch.join(format!("out-{format}"));
+        let command = || {
+            let mut command = interface_command(&input, &dict, format);
+            command
+                .args(["--owner", "Local", "--base-owner", "Base", "--base"])
+                .arg(&base);
+            command
+        };
+        for action in ["--dry-run", "--output"] {
+            let mut ordinary = command();
+            ordinary.arg(action);
+            if action == "--output" {
+                ordinary.arg(&destination);
+            }
+            let refused = report(ordinary.output().unwrap(), false);
+            assert!(refused["inventory"].is_null());
+            assert!(
+                refused["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("--base requires a configuration extension source")
+            );
+            assert!(!destination.exists());
+        }
+
+        mark_extension(&input, format);
+        let preview = report(command().arg("--dry-run").output().unwrap(), true);
+        assert_eq!(preview["inventory"]["entries"][0]["value"], "Comandă %1");
+        if format == "edt" {
+            write(
+                &input,
+                "DT-INF/PROJECT.PMF",
+                "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\nBase-Project: ExpectedBase\n",
+            );
+        }
+        let applied = report(
+            command()
+                .arg("--output")
+                .arg(&destination)
+                .output()
+                .unwrap(),
+            true,
+        );
+        assert_eq!(preview["inventory"], applied["inventory"]);
+        assert!(
+            fs::read_to_string(destination.join(&module))
+                .unwrap()
+                .contains("ro = 'Comandă %1'")
+        );
+        assert_eq!(fs::read_to_string(input.join(module)).unwrap(), BSL);
+    }
+}
+
+#[test]
 fn rejects_the_wrong_edt_base_before_applying_inherited_translations() {
     let scratch = crate::common::temp_dir("translation-cli-wrong-base");
     let dict = scratch.join("dictionary");
     dictionary(&dict, DICTIONARY);
     let input = scratch.join("extension");
     source(&input, "edt");
-    let descriptor = "src/Configuration/Configuration.mdo";
-    let extension = fs::read_to_string(input.join(descriptor)).unwrap().replace(
-        "</mdclass:Configuration>",
-        "<configurationExtensionPurpose>Customization</configurationExtensionPurpose></mdclass:Configuration>",
-    );
-    write(&input, descriptor, &extension);
+    mark_extension(&input, "edt");
     write(
         &input,
         "DT-INF/PROJECT.PMF",
@@ -461,7 +571,7 @@ fn model_preview_and_apply_rewrite_paired_metadata_and_bsl_offline() {
         }
         let preview = report(
             model_command(&input, &dictionary, format)
-                .arg("--dry-run")
+                .args(["--scope", "CommonModules/Portable", "--dry-run"])
                 .output()
                 .unwrap(),
             true,
@@ -469,7 +579,7 @@ fn model_preview_and_apply_rewrite_paired_metadata_and_bsl_offline() {
         assert!(preview["published"].is_null() && !output.exists());
         let apply = report(
             model_command(&input, &dictionary, format)
-                .arg("--output")
+                .args(["--scope", r"CommonModules\Portable", "--output"])
                 .arg(&output)
                 .output()
                 .unwrap(),
@@ -518,6 +628,7 @@ fn model_apply_rejects_a_plan_that_modifies_the_read_only_base() {
     let input = scratch.join("input");
     let base = scratch.join("base");
     model_source(&input, "xml");
+    mark_extension(&input, "xml");
     let (_, _, configuration) = model_source(&base, "xml");
     let original = fs::read(base.join(&configuration)).unwrap();
     let output = scratch.join("translated");

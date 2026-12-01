@@ -201,6 +201,7 @@ impl BoundTranslation {
             .transpose()?
             .flatten();
         let tree = snapshot.take_tree()?;
+        self.profile.validate_base_source(&tree)?;
         let mut base_snapshot = self
             .base
             .as_ref()

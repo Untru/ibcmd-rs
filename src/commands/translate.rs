@@ -20,7 +20,10 @@ use ibcmd_translation::{
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
-    source_tree::{ReaderLimits, SourceEntry, SourceKind, SourceTree, SourceTreeWriter},
+    metadata::{PackageIntent, inspect_package_intent},
+    source_tree::{
+        ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, SourceTreeWriter,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -316,12 +319,24 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             )
         })
         .transpose()?;
-    for scope in &input.scopes {
-        ibcmd_xml::source_tree::SourcePath::new(scope)?;
-    }
+    let scope_paths = input
+        .scopes
+        .iter()
+        .map(SourcePath::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let scopes = scope_paths
+        .iter()
+        .map(SourcePath::as_str)
+        .collect::<Vec<_>>();
     let profile = SourceProfile::read(input.source_format, &input.source_profile)?;
     let tree = read_tree(input.source_format, &input.input)?;
     profile.validate(input.source_format, &tree)?;
+    if input.base.is_some() {
+        ensure!(
+            is_extension_source(input.source_format, &tree)?,
+            "--base requires a configuration extension source"
+        );
+    }
     let owner = owner_name(input.source_format, &tree, input.owner.as_deref())?;
     let base = input
         .base
@@ -348,7 +363,6 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let scopes = input.scopes.iter().map(String::as_str).collect::<Vec<_>>();
     let domain = input.mode.domain();
     let preferences = StoragePreferences::read(&input.input)?;
     let storages = preferences.as_ref().map_or_else(
@@ -859,6 +873,28 @@ fn eclipse_project_name(tree: &SourceTree) -> Result<Option<String>> {
     Ok(Some(name))
 }
 
+pub(crate) fn is_extension_source(format: SourceFormat, tree: &SourceTree) -> Result<bool> {
+    let document = XmlReader::from_slice(entry(tree, format.root_descriptor())?.bytes())?;
+    match format {
+        SourceFormat::Xml => {
+            Ok(inspect_package_intent(&document)? == Some(PackageIntent::Extension))
+        }
+        SourceFormat::Edt => {
+            let property = |name| {
+                child(document.root(), name)
+                    .filter(|node| node.name().prefix().is_none())
+                    .map(element_text)
+            };
+            Ok(
+                property("objectBelonging").is_some_and(|value| value.trim() == "Adopted")
+                    || property("configurationExtensionPurpose").is_some_and(|value| {
+                        matches!(value.trim(), "Patch" | "Customization" | "AddOn")
+                    }),
+            )
+        }
+    }
+}
+
 // Bind the extension to the operator's explicit base before using inherited
 // dictionary values or letting the codec consume the original Eclipse controls.
 pub(crate) fn validate_edt_base(
@@ -879,18 +915,16 @@ pub(crate) fn validate_edt_base(
             !binding.is_empty() && bindings.next().is_none(),
             "expected one EDT base project binding"
         );
-        let descriptor =
-            XmlReader::from_slice(entry(tree, SourceFormat::Edt.root_descriptor())?.bytes())?;
-        ensure!(
-            child(descriptor.root(), "configurationExtensionPurpose").is_some(),
-            "EDT base project binding belongs to a configuration extension"
-        );
         if let Some(base) = base {
             ensure!(
                 eclipse_project_name(base)?.as_deref() == Some(binding),
                 "--base does not match EDT Base-Project `{binding}`"
             );
         } else {
+            ensure!(
+                is_extension_source(SourceFormat::Edt, tree)?,
+                "EDT base project binding belongs to a configuration extension"
+            );
             ensure!(
                 !building,
                 "EDT archive build requires --base for the declared Base-Project"

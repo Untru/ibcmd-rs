@@ -106,6 +106,19 @@ fn translation_preview_uses_the_configured_edt_base() {
         ),
         ibcmd_rs::server::rpc::codes::OPERATION_FAILED
     );
+    fs::write(
+        corpus.root.join("base/.project"),
+        "<projectDescription><name>PortableBase</name></projectDescription>",
+    )
+    .unwrap();
+    translation_preview_fixture::set_bound_source_extension(&corpus.root, false);
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
     server.ok("shutdown", json!({}));
     assert_eq!(server.finish(true), 0);
 }
