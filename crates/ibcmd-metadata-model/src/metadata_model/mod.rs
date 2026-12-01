@@ -360,7 +360,17 @@ pub fn compile_descriptor(
     if kind == "Interface" {
         interface::validate_source(xml, &context.version)?;
     }
-    let doc = MetadataXml::parse(xml)?;
+    let mut doc = MetadataXml::parse(xml)?;
+    // Family compilers receive the object, so retain namespace declarations
+    // inherited from MetaDataObject for QName-valued properties.
+    let inherited = doc.root.namespaces.clone();
+    if let Some(element) = doc.root.children.first_mut() {
+        for (prefix, uri) in inherited {
+            if !element.namespaces.iter().any(|(p, _)| p == &prefix) {
+                element.namespaces.push((prefix, uri));
+            }
+        }
+    }
     let element = doc.object()?;
     if kind == "Configuration" {
         // The declaration is a separate coordinate from the storage context.

@@ -4007,6 +4007,8 @@ const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
         "d96b0c03-b209-4d01-a3fc-17a14f873b64",
     ),
     ("Table", false, "DeselectAll", TABLE_DESELECT_ALL_UUID),
+    // Native 8.5 Coverage stores the same exclusion on a DynamicList table.
+    ("Table", true, "DeselectAll", TABLE_DESELECT_ALL_UUID),
     (
         "Table",
         false,
@@ -7436,6 +7438,7 @@ pub struct NativeFormCommand<'a> {
     pub picture: &'a str,
     /// `<Action>`: the procedure the command runs.
     pub action: &'a str,
+    pub extra_actions: &'a [String],
     /// `<Representation>`: `Text`, `Picture`, `TextPicture` or `Auto`.
     pub representation: Option<&'a str>,
     pub modifies_saved_data: bool,
@@ -7458,6 +7461,7 @@ impl Default for NativeFormCommand<'_> {
             picture_index: "{0,0,0}",
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
             action: "",
+            extra_actions: &[],
             representation: None,
             modifies_saved_data: false,
             functional_options: "{0,0}",
@@ -7489,9 +7493,15 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         &[("Use", "0"), ("DontUse", "1"), ("Auto", "2")],
         "2",
     )?;
+    let extra_actions: String = command
+        .extra_actions
+        .iter()
+        .map(|handler| format!(",{},1", quoted(handler)))
+        .collect();
+    let bindings = command.extra_actions.len() + 1;
     Some(format!(
         "{{9,{{{id},{ns}}},{name},{title},{tooltip},{use_always},{picture_index},{picture},\
-         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},1,0,0,\
+         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},0{extra_actions},0,\
          {row_use_late}}}",
         id = command.id,
         ns = FORM_COMMAND_NAMESPACE_UUID,
@@ -7506,6 +7516,19 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         options = command.functional_options,
         fourteenth = command.fourteenth,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn writes_the_primary_and_later_form_command_actions() {
+    let record = format_form_command(&NativeFormCommand {
+        action: "RunHandler",
+        extra_actions: &["AfterHandler".to_owned()],
+        ..NativeFormCommand::default()
+    })
+    .expect("primary and later action bindings");
+    assert!(record.contains(r#""RunHandler",3,0,0,"#));
+    assert!(record.ends_with(r#",2,0,"AfterHandler",1,0,2}"#));
 }
 
 /// The `{0,…}` record of a form parameter.
@@ -10079,6 +10102,10 @@ mod tests {
         assert_eq!(
             table_item_standard_command_uuid("Table", false, Some("Rows"), "DeselectAll"),
             Some("03022d03-1986-4dc4-93c2-03d995332357")
+        );
+        assert_eq!(
+            table_item_standard_command_uuid("Table", true, Some("Rows"), "DeselectAll"),
+            Some(TABLE_DESELECT_ALL_UUID)
         );
         assert_eq!(
             table_item_standard_command_uuid("Table", false, Some("Rows"), "AddAutoSelectedField"),
