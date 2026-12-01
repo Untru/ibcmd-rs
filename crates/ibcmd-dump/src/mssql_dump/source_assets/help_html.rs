@@ -15,13 +15,14 @@ pub(super) fn canonicalize(page: Vec<u8>, has_attachment: impl Fn(&str) -> bool)
 
 fn serialize_document(page: &str, has_attachment: impl Fn(&str) -> bool) -> Option<String> {
     let source = page.strip_prefix(BOM).unwrap_or(page).trim();
-    let explicit_doctype = [SHORT_DOCTYPE, DEFAULT_DOCTYPE]
-        .into_iter()
-        .find(|doctype| {
-            source
-                .get(..doctype.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(doctype))
-        });
+    let explicit_doctype = if source.starts_with(DEFAULT_DOCTYPE) {
+        Some(DEFAULT_DOCTYPE)
+    } else {
+        source
+            .get(..SHORT_DOCTYPE.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(SHORT_DOCTYPE))
+            .map(|_| SHORT_DOCTYPE)
+    };
     let doctype = explicit_doctype.unwrap_or(DEFAULT_DOCTYPE);
     let mut source = explicit_doctype.map_or(source, |doctype| &source[doctype.len()..]);
 
@@ -126,7 +127,7 @@ fn serialize_document(page: &str, has_attachment: impl Fn(&str) -> bool) -> Opti
                 if !(text.trim().is_empty()
                     && (elements.is_empty() || elements.as_slice() == ["html"]))
                 {
-                    out.push_str(text);
+                    out.push_str(&escape::partial_escape(text));
                 }
             }
             Event::Comment(_) => out.push_str(source.get(start..end)?),
@@ -233,5 +234,21 @@ mod tests {
             assert_eq!(actual, expected.as_bytes());
             assert_eq!(canonicalize(actual, |_| true), expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn escapes_text_and_preserves_unmeasured_public_identifiers() {
+        let body = "<html><body>5 > 4 &gt; 3</body></html>";
+        let input = format!("{BOM}{DEFAULT_DOCTYPE}{body}");
+        let expected = format!("{BOM}{DEFAULT_DOCTYPE}<html><body>5 &gt; 4 &gt; 3</body></html>");
+        assert_eq!(
+            canonicalize(input.into_bytes(), |_| false),
+            expected.as_bytes()
+        );
+
+        let unmeasured =
+            format!("{BOM}<!DOCTYPE html PUBLIC \"-//w3c//dtd html 4.0 transitional//en\">{body}")
+                .into_bytes();
+        assert_eq!(canonicalize(unmeasured.clone(), |_| false), unmeasured);
     }
 }
