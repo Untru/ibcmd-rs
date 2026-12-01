@@ -273,7 +273,19 @@ fn module_inventory_preserves_context_source_and_navigation_in_both_formats() {
             "CommonModules/Orders/Ext/Module.bsl",
         ),
     ] {
-        let tree = SourceTree::new(vec![entry(path, "\u{feff}Function Caption()\r\n Return NStr(\"en='Order %1'; ro='Vechi %1'\");\r\nEndFunction\r\n")]).unwrap();
+        let active = "\u{feff}Function Caption()\r\n Return NStr(\"en='Order %1'; ro='Vechi %1'\");\r\nEndFunction\r\n";
+        let mut sources = vec![entry(path, active)];
+        if format == TranslationSourceFormat::Edt {
+            sources.push(entry(
+                ".ibcmd-provenance/xml/CommonModules/Orders/Ext/Module.bsl",
+                active,
+            ));
+            sources.push(entry(
+                ".ibcmd-provenance/xml/CommonForms/Order/Ext/Form.xml",
+                "<Form/>",
+            ));
+        }
+        let tree = SourceTree::new(sources).unwrap();
         let mut options = interface_options(format);
         options.target_languages = &["ro"];
         let report = preview(&tree, &dictionaries, &options).unwrap();

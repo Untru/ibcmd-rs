@@ -200,6 +200,62 @@ fn parenthesized_placeholders_are_validated_by_argument_number() {
 }
 
 #[test]
+fn malformed_numeric_placeholders_cannot_be_introduced() {
+    let source = concat!(
+        "Function Heading(Number)\n",
+        "\tReturn StrTemplate(NStr(\"en = 'Order %1'\"), Number);\n",
+        "EndFunction\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let key = "Method.Heading.NStr.Order\\ %1.Lines";
+    for malformed in ["%(3", "%(3x)", "%(0)"] {
+        let value = format!("Comanda %1 {malformed}");
+        let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
+        let preview = preview_nstr(source, &dictionaries, &options()).unwrap();
+        assert_eq!(preview[0].status, NstrStatus::InvalidTranslation, "{value}");
+        let error = translate_nstr(source, &dictionaries, &options())
+            .expect_err("a malformed placeholder must block apply");
+        assert!(error.message.contains("malformed placeholder"), "{error}");
+    }
+
+    let value = "%1 at 95%(before tax); escaped %%(3";
+    let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert!(result.text.contains(&format!("ro = '{value}'")));
+    assert_eq!(result.findings[0].status, NstrStatus::Translated);
+}
+
+#[test]
+fn dictionary_line_breaks_round_trip_through_bsl_continuations() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.Order\\ %1.Lines=Comanda %1\\r\\n\\nLinie\\rUltima\n",
+    )];
+    let value = "Comanda %1\n\nLinie\nUltima";
+    for line_break in ["\n", "\r\n", "\r"] {
+        let module = [
+            "Function Heading()",
+            "\tReturn NStr(\"en = 'Order %1'\");",
+            "EndFunction",
+            "",
+        ]
+        .join(line_break);
+        let result = translate_nstr(&module, &dictionaries, &options()).unwrap();
+        let again = preview_nstr(&result.text, &dictionaries, &options()).unwrap();
+        assert_eq!(again[0].status, NstrStatus::Unchanged, "{line_break:?}");
+        assert_eq!(again[0].previous.as_deref(), Some(value));
+        assert_eq!(again[0].value.as_deref(), Some(value));
+        assert_eq!(result.findings[0].value.as_deref(), Some(value));
+        assert!(result.text.contains(&format!(
+            "ro = 'Comanda %1{line_break}\t|{line_break}\t|Linie{line_break}\t|Ultima'"
+        )));
+        let repeated = translate_nstr(&result.text, &dictionaries, &options()).unwrap();
+        assert_eq!(repeated.text, result.text);
+    }
+}
+
+#[test]
 fn a_module_method_with_the_platform_name_blocks_builtin_assumption() {
     let source = concat!(
         "Function NStr(Value) Export\n",

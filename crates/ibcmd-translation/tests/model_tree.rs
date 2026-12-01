@@ -156,6 +156,7 @@ fn changes_configuration_language_without_rewriting_extension_checks() {
             r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:extra="urn:example">
 <Configuration xmlns:alias="http://v8.1c.ru/8.3/MDClasses"><InternalInfo><Properties><DefaultLanguage>Other</DefaultLanguage><ScriptVariant>Original</ScriptVariant></Properties></InternalInfo>
 <Properties><Name>Extension</Name><ScriptVariant>Russian</ScriptVariant><alias:DefaultLanguage>Language.Russian</alias:DefaultLanguage><extra:DefaultLanguage>Other</extra:DefaultLanguage><DefaultLanguage xmlns="urn:example">Other</DefaultLanguage></Properties>
+<ChildObjects><Language>English</Language></ChildObjects>
 </Configuration>
 </MetaDataObject>"#,
         ),
@@ -195,6 +196,53 @@ fn changes_configuration_language_without_rewriting_extension_checks() {
     assert!(designer.contains("<ScriptVariant>Original</ScriptVariant>"));
     assert!(designer.contains("<extra:DefaultLanguage>Other</extra:DefaultLanguage>"));
     assert!(designer.contains(r#"<DefaultLanguage xmlns="urn:example">Other</DefaultLanguage>"#));
+}
+
+#[test]
+fn designer_default_language_requires_local_or_inherited_registration() {
+    let extension_config = DESIGNER_CONFIGURATION.replace("<Language>English</Language>", "");
+    let orphan = DESIGNER_LANGUAGE.replace("<Name>English</Name>", "<Name>Unregistered</Name>");
+    let extension = tree(&[
+        ("Configuration.xml", &extension_config),
+        ("Languages/Unregistered.xml", &orphan),
+    ]);
+    let unbound = ModelTreeInput {
+        owner: "Extension",
+        base_owner: None,
+        format: DesignerXml,
+        source: &extension,
+    };
+    let error = translate_model_trees(&[unbound], &[], &options()).unwrap_err();
+    assert!(error.contains("Extension: configuration has no registered English language"));
+
+    let base = tree(&[
+        ("Configuration.xml", DESIGNER_CONFIGURATION),
+        ("Languages/English.xml", DESIGNER_LANGUAGE),
+    ]);
+    let result = translate_model_trees(
+        &[
+            ModelTreeInput {
+                owner: "Base",
+                base_owner: None,
+                format: DesignerXml,
+                source: &base,
+            },
+            ModelTreeInput {
+                owner: "Extension",
+                base_owner: Some("Base"),
+                format: DesignerXml,
+                source: &extension,
+            },
+        ],
+        &[],
+        &options(),
+    )
+    .unwrap();
+    assert!(
+        text(&result.trees[1], "Configuration.xml")
+            .contains("<DefaultLanguage>Language.English</DefaultLanguage>")
+    );
+    assert_eq!(text(&result.trees[1], "Languages/Unregistered.xml"), orphan);
 }
 
 #[test]
@@ -314,6 +362,84 @@ fn translates_both_formats_to_the_same_metadata_identity_references() {
 }
 
 #[test]
+fn a_typed_form_attribute_follows_its_metadata_member_in_both_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(&temp)];
+    let designer_catalog = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="{CATALOG}"><Properties><Name>CorpusList</Name></Properties><ChildObjects><Attribute><Properties><Name>SortKey</Name></Properties></Attribute></ChildObjects></Catalog></MetaDataObject>"#
+    );
+    let edt_catalog = format!(
+        r#"<Catalog uuid="{CATALOG}"><name>CorpusList</name><attributes><name>SortKey</name></attributes></Catalog>"#
+    );
+    for ambiguous in [false, true] {
+        let designer_alternative = if ambiguous {
+            "<v8:Type>cfg:DocumentObject.Shipment</v8:Type>"
+        } else {
+            ""
+        };
+        let designer_form = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"><ChildItems><InputField><DataPath>Record.SortKey</DataPath></InputField></ChildItems><Attributes><Attribute name="Record"><Type><v8:Type>cfg:CatalogObject.CorpusList</v8:Type>{designer_alternative}</Type></Attribute></Attributes></Form>"#
+        );
+        let designer_path = "CommonForms/Details/Ext/Form.xml";
+        let designer = tree(&[
+            ("Configuration.xml", DESIGNER_CONFIGURATION),
+            ("Languages/English.xml", DESIGNER_LANGUAGE),
+            ("Catalogs/CorpusList.xml", &designer_catalog),
+            (designer_path, &designer_form),
+        ]);
+        let edt_alternative = if ambiguous {
+            "<types>DocumentObject.Shipment</types>"
+        } else {
+            ""
+        };
+        let edt_form = format!(
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><items><dataPath>Record.SortKey</dataPath></items><attributes><name>Record</name><valueType><types>CatalogObject.CorpusList</types>{edt_alternative}</valueType></attributes></form:Form>"#
+        );
+        let edt_path = "src/CommonForms/Details/Form.form";
+        let edt = tree(&[
+            ("src/Configuration/Configuration.mdo", EDT_CONFIGURATION),
+            ("src/Catalogs/CorpusList/CorpusList.mdo", &edt_catalog),
+            (edt_path, &edt_form),
+        ]);
+        for (format, source, form_path, target_type) in [
+            (
+                DesignerXml,
+                &designer,
+                designer_path,
+                "cfg:CatalogObject.OrderLedger",
+            ),
+            (Edt, &edt, edt_path, "CatalogObject.OrderLedger"),
+        ] {
+            let result = translate_model_trees(
+                &[ModelTreeInput {
+                    owner: "Base",
+                    base_owner: None,
+                    format,
+                    source,
+                }],
+                &dictionaries,
+                &options(),
+            );
+            if ambiguous {
+                let error = result.unwrap_err();
+                assert!(error.contains(form_path), "{error}");
+                assert!(
+                    error.contains(
+                        r#"cannot resolve metadata owner for form data path "Record.SortKey""#
+                    ),
+                    "{error}"
+                );
+            } else {
+                let result = result.unwrap();
+                let form = text(&result.trees[0], form_path);
+                assert!(form.contains(target_type), "{form}");
+                assert!(form.contains("Record.RankKey"), "{form}");
+            }
+        }
+    }
+}
+
+#[test]
 fn borrowed_object_keeps_the_base_uuid_across_the_bundle() {
     let temp = tempfile::tempdir().unwrap();
     let dictionaries = [dictionary(&temp)];
@@ -375,6 +501,83 @@ fn borrowed_object_keeps_the_base_uuid_across_the_bundle() {
 }
 
 #[test]
+fn borrowed_declarations_must_match_the_base_family_and_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(&temp)];
+    let first_child = "c2ba4601-237e-46d0-b173-734fa5514ae0";
+    let other_catalog = "d22ee984-a761-44f7-89e0-996c29f60f91";
+    let other_child = "14ed5891-374e-4dfe-98e4-d0eb286c46e7";
+    let module_uuid = "3cb9c986-9cb6-445c-af5f-b594806b5a89";
+    let catalog = |name: &str, uuid: &str, child: &str| {
+        format!(
+            r#"<Catalog uuid="{uuid}"><name>{name}</name><attributes uuid="{child}"><name>SortKey</name></attributes></Catalog>"#
+        )
+    };
+    let first = catalog("CorpusList", CATALOG, first_child);
+    let other = catalog("Other", other_catalog, other_child);
+    let module =
+        format!(r#"<CommonModule uuid="{module_uuid}"><name>Shared</name></CommonModule>"#);
+    let base = tree(&[
+        ("src/Configuration/Configuration.mdo", EDT_CONFIGURATION),
+        ("src/Catalogs/CorpusList/CorpusList.mdo", &first),
+        ("src/Catalogs/Other/Other.mdo", &other),
+        ("src/CommonModules/Shared/Shared.mdo", &module),
+    ]);
+    for (catalog_origin, child_origin, expected_error) in [
+        (
+            module_uuid,
+            first_child,
+            Some("adopted metadata family mismatch"),
+        ),
+        (
+            CATALOG,
+            other_child,
+            Some("adopted metadata parent mismatch"),
+        ),
+        (CATALOG, first_child, None),
+    ] {
+        let adopted = format!(
+            r#"<Catalog uuid="{CATALOG_EXTENSION}"><name>CorpusList</name><extendedConfigurationObject>{catalog_origin}</extendedConfigurationObject><attributes uuid="69635a43-d891-4dd3-a438-1c473ae41ad7"><name>SortKey</name><extendedConfigurationObject>{child_origin}</extendedConfigurationObject></attributes></Catalog>"#
+        );
+        let extension = tree(&[
+            ("src/Configuration/Configuration.mdo", EDT_CONFIGURATION),
+            ("src/Catalogs/CorpusList/CorpusList.mdo", &adopted),
+        ]);
+        let result = translate_model_trees(
+            &[
+                ModelTreeInput {
+                    owner: "Base",
+                    base_owner: None,
+                    format: Edt,
+                    source: &base,
+                },
+                ModelTreeInput {
+                    owner: "Extension",
+                    base_owner: Some("Base"),
+                    format: Edt,
+                    source: &extension,
+                },
+            ],
+            &dictionaries,
+            &options(),
+        );
+        if let Some(expected) = expected_error {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("Extension:src/Catalogs/CorpusList/CorpusList.mdo"),
+                "{error}"
+            );
+            assert!(error.contains(expected), "{error}");
+        } else {
+            let result = result.unwrap();
+            let xml = text(&result.trees[1], "src/Catalogs/OrderLedger/OrderLedger.mdo");
+            assert!(xml.contains("<name>RankKey</name>"));
+            assert!(xml.contains(first_child));
+        }
+    }
+}
+
+#[test]
 fn interceptor_targets_the_renamed_method_of_the_borrowed_module() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("src/CommonModules/Orders");
@@ -431,4 +634,15 @@ fn interceptor_targets_the_renamed_method_of_the_borrowed_module() {
             .unwrap_err()
             .contains("unresolved interceptor target")
     );
+    for argument in ["\"Получить\" + \"Суффикс\"", "\"Получить\", \"Еще\""]
+    {
+        let computed = with_annotation(&format!(
+            "&Перед({argument})\nПроцедура BeforeFetch()\nКонецПроцедуры\n"
+        ));
+        assert!(
+            translate(&computed)
+                .unwrap_err()
+                .contains("must name its base method literally")
+        );
+    }
 }
