@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use crate::asset::{Asset, AssetReference};
 use crate::diagnostic::{DiagnosticReport, ObjectPath, PathSegment, PropertyPath};
 use crate::identity::ObjectUuid;
-use crate::model::{CanonicalConfiguration, CanonicalObject, ModelBuildError};
+use crate::model::{
+    CanonicalConfiguration, CanonicalConfigurationBudget, CanonicalObject, ModelBuildError,
+};
 use crate::opaque::OpaqueFacet;
 use crate::validate::{ValidatedConfiguration, validate_configuration};
 use crate::value::{CanonicalField, CanonicalValue, CanonicalValueKind};
@@ -128,6 +130,7 @@ pub fn merge_additive(
     use std::collections::btree_map::Entry;
 
     let mut objects = BTreeMap::new();
+    let mut budget = CanonicalConfigurationBudget::default();
     for object in left
         .configuration()
         .objects()
@@ -137,6 +140,7 @@ pub fn merge_additive(
         let uuid = object.identity().uuid();
         match objects.entry(uuid) {
             Entry::Vacant(entry) => {
+                budget.add_object(object).map_err(AdditiveMergeError::Build)?;
                 entry.insert(object);
             }
             Entry::Occupied(entry) if *entry.get() != object => {
