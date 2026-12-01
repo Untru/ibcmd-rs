@@ -478,7 +478,7 @@ pub(crate) fn plan_model(
                 resource,
                 key: Some(change.dictionary_key),
                 source_path: change.source_path.to_string(),
-                line: None,
+                line: change.line,
             },
             target_language: Some("en".to_owned()),
             source: Some(change.source),

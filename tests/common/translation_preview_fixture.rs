@@ -40,7 +40,7 @@ pub fn prepare_model(root: &Path, settings: &Path) {
     .unwrap();
     fs::write(configuration.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001"><name>PortableConfig</name><scriptVariant>Russian</scriptVariant><defaultLanguage>Language.Russian</defaultLanguage><languages><name>Russian</name><languageCode>ru</languageCode></languages><languages><name>English</name><languageCode>en</languageCode></languages><commonModules>CommonModule.Portable</commonModules></mdclass:Configuration>"#).unwrap();
     fs::write(module.join("Portable.mdo"), r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000004"><name>Portable</name></mdclass:CommonModule>"#).unwrap();
-    fs::write(module.join("Module.bsl"), "Функция Заголовок() Экспорт\n    Возврат НСтр(\"ru='Заказ'; en='Order'\");\nКонецФункции\n").unwrap();
+    fs::write(module.join("Module.bsl"), "// Caption source\nФункция Заголовок() Экспорт\n    Возврат НСтр(\"ru='Заказ'; en='Order'\");\nКонецФункции\n").unwrap();
     fs::write(
         dictionary.join("Module_en.trans"),
         "Method.Заголовок.Name=Caption\n",
@@ -127,6 +127,10 @@ pub fn expected(root: &Path, [format, profile, mode, source, target]: [&str; 5])
                 "{entries:?}"
             );
         }
+        assert!(entries.iter().any(|entry| {
+            entry["value"] == "CommonModules/Portable/Module.Method.Caption"
+                && entry["location"]["line"] == 2
+        }));
     }
     result["inventory"].clone()
 }

@@ -38,6 +38,7 @@ pub struct BslModelOptions<'a> {
 pub struct BslModelChange {
     pub source: String,
     pub target: String,
+    pub line: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -181,6 +182,7 @@ pub fn translate_bsl_model(
                     .map(|method| BslModelChange {
                         source: method.name.to_owned(),
                         target: plan.methods[&method.name.to_lowercase()].clone(),
+                        line: syntax.line(method.at),
                     })
                     .collect(),
                 diagnostics,
