@@ -1,7 +1,7 @@
 # File export acceptance for 0.7.0
 
 Measured on 2026-12-01 for #373, after integrating #752, #771 and the
-accepted parity changes. Product source: `2156168357c443ca968921b6dcb47ac2e7d59e2c`.
+accepted parity changes. Product source: `660e9e54cb31d37f2f15176c73d2de16adc77fc6`.
 All four complete exported trees match byte for byte, including
 `ConfigDumpInfo.xml`; no file, property, line ending or namespace is excluded.
 
@@ -12,7 +12,7 @@ All four complete exported trees match byte for byte, including
 | БСП 3.1.11.466 | 8.5.1.1529 | 9,175 | 9,175 | 0 / 0 / 0 |
 | ERP Управление холдингом 3.3.3.3 | 8.5.1.1529 | 140,712 | 140,712 | 0 / 0 / 0 |
 
-The [sanitized measurement](filedb-release-070-20261201.json) records the
+The [sanitized measurement](filedb-release-070-final-20261201.md) records the
 input CF hashes, both tool hashes, source revision, counts and complete tree
 digests. Application files, object paths, CF/1CD files and machine paths are
 not published. The installed 8.3.27.2214 is the maintainer-authorized
