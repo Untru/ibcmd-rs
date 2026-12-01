@@ -984,15 +984,50 @@ pub fn style_body_key_for_name(name: &str, source: Option<&dyn MetadataSource>) 
 }
 
 #[doc(hidden)]
-pub fn style_body_ref_key(reference: &str, source: Option<&dyn MetadataSource>) -> Result<String> {
+pub enum StyleBodyReference {
+    Standard(i32),
+    Custom(String),
+}
+
+#[doc(hidden)]
+pub fn resolve_style_body_reference(
+    reference: &str,
+    expected: Option<ibcmd_1c_vocab::style_item::Kind>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<StyleBodyReference> {
     let reference = reference.trim();
     let name = reference
         .strip_prefix("style:")
         .ok_or_else(|| anyhow!("unsupported Style reference: {reference}"))?;
-    if style_body_standard_code_for_name(name).is_some() || name.starts_with("StyleItem.") {
-        return style_body_key_for_name(name, source);
+    if let Some(item) = ibcmd_1c_vocab::style_item::by_name(name) {
+        if expected.is_some_and(|kind| kind != item.kind) {
+            return Err(anyhow!(
+                "incompatible standard Style reference: {reference}"
+            ));
+        }
+        return Ok(StyleBodyReference::Standard(item.code));
     }
-    style_body_key_for_name(&format!("StyleItem.{name}"), source)
+    let name = name.strip_prefix("StyleItem.").unwrap_or(name);
+    let name = format!("StyleItem.{name}");
+    let source = source
+        .ok_or_else(|| anyhow!("source root is required to resolve Style body reference {name}"))?;
+    Ok(StyleBodyReference::Custom(
+        source.resolve_style_item_uuid(&name)?,
+    ))
+}
+
+#[doc(hidden)]
+pub fn style_body_ref_key(
+    reference: &str,
+    expected: Option<ibcmd_1c_vocab::style_item::Kind>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<String> {
+    Ok(
+        match resolve_style_body_reference(reference, expected, source)? {
+            StyleBodyReference::Standard(code) => format!("{{{code}}}"),
+            StyleBodyReference::Custom(uuid) => format!("{{0,{uuid}}}"),
+        },
+    )
 }
 
 #[doc(hidden)]
@@ -1017,7 +1052,7 @@ pub fn format_style_body_color_value(
         return Ok(format!("{{4,2,{{{code}}},2}}"));
     }
     if value.starts_with("style:") {
-        let key = style_body_ref_key(value, source)?;
+        let key = style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?;
         return Ok(format!("{{4,3,{key},3}}"));
     }
     Err(anyhow!("unsupported Style color value: {value}"))
@@ -1029,7 +1064,9 @@ fn format_style_body_font_value(
 ) -> Result<String> {
     let reference = attrs
         .get("ref")
-        .map(|value| style_body_ref_key(value, source))
+        .map(|value| {
+            style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Font), source)
+        })
         .transpose()?
         .unwrap_or_else(|| "{-20}".to_string());
     let height = attrs
@@ -18034,7 +18071,7 @@ fn format_form_usual_group_title_text_color_value(
                 "unsupported Form UsualGroup system color reference: {value}"
             ));
         }
-        let key = style_body_ref_key(value, source)?;
+        let key = style_body_ref_key(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?;
         return Ok(format!("{{4,3,{key},3}}"));
     }
     format_style_body_color_value(value, source)

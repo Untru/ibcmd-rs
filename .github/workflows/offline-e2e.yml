@@ -84,6 +84,10 @@ jobs:
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot .
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot . -SelfTest
 
+      - name: Test Windows temporary-volume selection
+        shell: pwsh
+        run: ./scripts/select-ci-temp.ps1 -SelfTest
+
       - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -179,12 +183,7 @@ jobs:
 
       - name: Select a physical temporary directory
         shell: pwsh
-        run: |
-          $physicalTemp = Join-Path $env:RUNNER_TEMP 'ibcmd-physical-tmp'
-          New-Item -ItemType Directory -Force -Path $physicalTemp | Out-Null
-          foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) {
-            "$name=$physicalTemp" >> $env:GITHUB_ENV
-          }
+        run: ./scripts/select-ci-temp.ps1
 
       - name: Install Python
         uses: actions/setup-python@v5

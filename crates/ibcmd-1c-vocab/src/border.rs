@@ -15,17 +15,7 @@
 //!   which, is the point.
 
 /// The `ControlBorderType` a style item's border value stores.
-pub const CONTROL_BORDER_STYLES: &[(&str, i64)] = &[
-    ("WithoutBorder", 0),
-    ("Single", 1),
-    ("Embossed", 2),
-    ("Indented", 3),
-    ("Underline", 4),
-    ("DoubleUnderline", 5),
-    ("Rounded", 6),
-    ("Overline", 7),
-    ("Double", 200),
-];
+pub use ibcmd_schema::metadata_storage_facts::CONTROL_BORDER_STYLES;
 
 /// The `v8ui:ChartLineType` a planner chart line stores.
 pub const CHART_LINE_TYPES: &[(&str, i64)] = &[
@@ -72,16 +62,19 @@ mod tests {
         assert_eq!(control_border_name(8), None);
     }
 
-    /// `ibcmd-schema` owns the stored-code spelling the storage readers use;
-    /// this table is the same enumeration. `ibcmd-1c-vocab` depends on the
-    /// schema, so the check runs here rather than duplicating the mapping
-    /// there.
+    /// The schema's textual reader accepts the same canonical stored codes.
     #[test]
     fn the_schema_spells_the_same_control_border_styles() {
         for (name, code) in CONTROL_BORDER_STYLES {
             assert_eq!(
                 ibcmd_schema::metadata_storage_facts::border_style_xml(&code.to_string()),
                 Some(*name)
+            );
+        }
+        for invalid in ["01", "+1", "-0", "8"] {
+            assert_eq!(
+                ibcmd_schema::metadata_storage_facts::border_style_xml(invalid),
+                None
             );
         }
     }

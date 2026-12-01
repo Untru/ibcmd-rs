@@ -18846,20 +18846,29 @@ pub mod metadata_storage_facts {
         )
     }
 
+    /// Stored control border styles with their XML spellings.
+    pub const CONTROL_BORDER_STYLES: &[(&str, i64)] = &[
+        ("WithoutBorder", 0),
+        ("Single", 1),
+        ("Embossed", 2),
+        ("Indented", 3),
+        ("Underline", 4),
+        ("DoubleUnderline", 5),
+        ("Rounded", 6),
+        ("Overline", 7),
+        ("Double", 200),
+    ];
+
     /// Stored control border style to XML spelling.
     pub fn border_style_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("WithoutBorder"),
-            "1" => Some("Single"),
-            "2" => Some("Embossed"),
-            "3" => Some("Indented"),
-            "4" => Some("Underline"),
-            "5" => Some("DoubleUnderline"),
-            "6" => Some("Rounded"),
-            "7" => Some("Overline"),
-            "200" => Some("Double"),
-            _ => None,
+        let value = value.trim();
+        let code = value.parse::<i64>().ok()?;
+        if value != code.to_string() {
+            return None;
         }
+        CONTROL_BORDER_STYLES
+            .iter()
+            .find_map(|&(name, candidate)| (candidate == code).then_some(name))
     }
 
     /// Stored font kind that names the automatic GUI font.

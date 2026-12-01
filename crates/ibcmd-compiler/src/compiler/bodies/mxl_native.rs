@@ -1472,17 +1472,6 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let picture_size = required_text(drawing, "pictureSize", "drawing")?;
         let head = format!("{{{mask},{format}{members}}}");
         let record = match kind {
-            "Line" | "Rectangle" | "Text" => {
-                if picture_size != "Stretch" || drawing.child("pictureIndex").is_some() {
-                    bail!("a {kind} drawing spells a picture");
-                }
-                let code = match kind {
-                    "Line" => 1,
-                    "Rectangle" => 2,
-                    _ => 3,
-                };
-                format!("{{{head},{code},{geometry},{id},{auto_size}}}")
-            }
             "Picture" => {
                 let picture = required_usize(drawing, "pictureIndex", "drawing")?;
                 let picture = if picture == 0 {
@@ -1514,7 +1503,15 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 let (type_uuid, chart) = self.chart(object, kind == "GanttChart")?;
                 format!("{{{head},10,{geometry},{id},{type_uuid},{chart},0}}")
             }
-            other => bail!("a {other} drawing has no writer"),
+            other => {
+                let Some(code) = ibcmd_moxel::moxel_shape_code(other) else {
+                    bail!("a {other} drawing has no writer");
+                };
+                if picture_size != "Stretch" || drawing.child("pictureIndex").is_some() {
+                    bail!("a {kind} drawing spells a picture");
+                }
+                format!("{{{head},{code},{geometry},{id},{auto_size}}}")
+            }
         };
         if kind != "Chart" && kind != "GanttChart" && drawing.child("object").is_some() {
             bail!("a {kind} drawing carries an <object>");
@@ -2440,12 +2437,6 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             Some(WINDOWS_COLORS_NS) => {
                 let code = ibcmd_1c_vocab::windows_color::by_name(name)
                     .ok_or_else(|| anyhow!("windows colour {name} has no stored code"))?;
-                // `0` is the MXL palette's unset marker, not `ScrollBar`: the
-                // reader resolves a zero slot by position, so storing it here
-                // would lose the colour without an error.
-                if code == 0 {
-                    bail!("windows colour {name} is the palette's unset marker");
-                }
                 Ok((format!("{{3,1,{{{code}}}}}"), None))
             }
             _ => bail!("colour {spelled} names an unknown namespace"),
@@ -2778,19 +2769,20 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
     }
 
     /// A picture reference as the record stores it.
+    ///
+    /// `v8ui:` is shared by the platform's own pictures and a configuration's
+    /// common pictures, so a declared common picture wins; a platform icon is
+    /// stored by its negative code, everything else by a uuid.
     fn picture_reference(&self, reference: &str) -> Result<String> {
         let name = reference
             .strip_prefix("v8ui:")
             .ok_or_else(|| anyhow!("picture ref {reference} has no writer"))?;
-        match name {
-            "Print" => return Ok("{-13}".to_string()),
-            "InputFieldCalculator" => return Ok("{-6}".to_string()),
-            "Information" => return Ok("{0,4b54770b-d069-4c0e-9b17-5cc2a01134d9}".to_string()),
-            "SaveFile" => return Ok("{0,818ab7d0-4654-4542-bd5e-fd9d1352b5a1}".to_string()),
-            _ => {}
+        match ibcmd_metadata_blob::resolve_mxl_picture(name, self.source)? {
+            ibcmd_metadata_blob::MxlPictureReference::Code(code) => Ok(format!("{{{code}}}")),
+            ibcmd_metadata_blob::MxlPictureReference::Uuid(uuid) => {
+                Ok(format!("{{0,{}}}", uuid.to_ascii_lowercase()))
+            }
         }
-        let uuid = ibcmd_metadata_blob::resolve_mxl_picture_uuid(name, self.source)?;
-        Ok(format!("{{0,{}}}", uuid.to_ascii_lowercase()))
     }
 }
 
@@ -3247,6 +3239,45 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("web colour UnknownCoverageColor has no stored code")
+        );
+    }
+
+    /// An `Ellipse` drawing writes the tail-less record's kind 7 and the reader
+    /// names it back, so an exported template recompiles.
+    #[test]
+    fn an_ellipse_drawing_writes_kind_seven_and_reads_back() {
+        let native = String::from_utf8(sandy_brown_native_xml("8.3.27.2214")).unwrap();
+        let drawing = "\t<drawing>\n\
+\t\t<drawingType>Ellipse</drawingType>\n\
+\t\t<id>1</id>\n\
+\t\t<formatIndex>1</formatIndex>\n\
+\t\t<beginRow>0</beginRow>\n\
+\t\t<beginRowOffset>0</beginRowOffset>\n\
+\t\t<endRow>0</endRow>\n\
+\t\t<endRowOffset>100</endRowOffset>\n\
+\t\t<beginColumn>0</beginColumn>\n\
+\t\t<beginColumnOffset>0</beginColumnOffset>\n\
+\t\t<endColumn>0</endColumn>\n\
+\t\t<endColumnOffset>100</endColumnOffset>\n\
+\t\t<autoSize>false</autoSize>\n\
+\t\t<pictureSize>Stretch</pictureSize>\n\
+\t\t<zOrder>1</zOrder>\n\
+\t</drawing>\n";
+        let xml = native.replace("\t<font faceName=", &format!("{drawing}\t<font faceName="));
+        let body = write_native_moxel_body(xml.as_bytes(), None).expect("ellipse body");
+        assert!(body.replace(['\r', '\n'], "").contains(",7,"), "{body}");
+        let back = ibcmd_moxel::extract_moxel_body_xml(
+            &body,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .expect("ellipse xml");
+        assert!(
+            back.contains("<drawingType>Ellipse</drawingType>"),
+            "{back}"
         );
     }
 

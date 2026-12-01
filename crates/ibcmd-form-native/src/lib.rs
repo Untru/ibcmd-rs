@@ -96,8 +96,7 @@ pub fn format_native_color(
     // `pal:<name>`, a platform 8.5 palette colour: space 4 with kind 5, the
     // index the 2.21 spelling names (`ibcmd_1c_vocab::spellings::palette`).
     if let Some(name) = value.strip_prefix("pal:") {
-        let index = palette::index_of(name)?;
-        return Some(format!("{{4,4,{{{index}}},5}}"));
+        return palette::encode_native_record(name);
     }
     if let Some(name) = value.strip_prefix("win:") {
         let code = windows_color::by_name(name)?;

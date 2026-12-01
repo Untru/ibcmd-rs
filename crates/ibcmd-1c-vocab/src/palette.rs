@@ -31,6 +31,12 @@ pub fn index_of(name: &str) -> Option<u8> {
         .find_map(|(candidate, index)| (candidate == &name).then_some(*index))
 }
 
+/// The revision-four colour record shared by the form and spreadsheet writers.
+pub fn encode_native_record(name: &str) -> Option<String> {
+    let index = index_of(name)?;
+    Some(format!("{{4,4,{{{index}}},5}}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,5 +50,10 @@ mod tests {
         assert_eq!(index_of("Gray"), Some(15));
         assert_eq!(by_index(8), None);
         assert_eq!(by_index(16), None);
+        assert_eq!(
+            encode_native_record("Gray").as_deref(),
+            Some("{4,4,{15},5}")
+        );
+        assert_eq!(encode_native_record("Unknown"), None);
     }
 }
