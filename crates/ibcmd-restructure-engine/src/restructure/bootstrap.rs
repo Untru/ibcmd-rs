@@ -6,6 +6,7 @@
 
 mod forms;
 mod physical;
+mod root_assets;
 mod seeds;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -240,7 +241,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut common_forms = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
-    let mut kinds = BTreeMap::from([(uuid.clone(), "Configuration".to_owned())]);
+    let mut kinds = BTreeMap::from([(
+        root_facts.module_group_uuid.clone(),
+        "Configuration".to_owned(),
+    )]);
     let class_by_kind = collections(&root)
         .into_iter()
         .map(|collection| {
@@ -347,6 +351,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if root_assets::handles(route.role()) {
+                let forms = common_forms
+                    .iter()
+                    .map(|form| form.header.uuid.as_str())
+                    .collect();
+                root_assets::validate(route.role(), staged[name], &forms)
+                    .with_context(|| format!("invalid initial interface asset {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             if route.role() == SourceAssetRole::FormModule {
                 forms::validate_body(staged[name], &context)
                     .with_context(|| format!("invalid form bundle {name}"))?;

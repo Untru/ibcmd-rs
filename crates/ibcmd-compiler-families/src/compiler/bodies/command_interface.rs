@@ -16,7 +16,6 @@ use crate::compiler::families::native::{
 const LAYOUT_KEY: &str = "bootstrap.body.command_interface.layout";
 const LAYOUT: &str = "command-interface-v7-sections-v1-raw-deflate-utf8-bom";
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-const MAX_SECTION_ITEMS: usize = 100_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandInterfaceCodecProfile(SelectedBodyProfile);
@@ -137,7 +136,6 @@ pub fn compile_command_interface(
 pub(crate) fn compile_evidenced_command_interface(
     model: &CommandInterfaceModel,
 ) -> Result<Vec<u8>, CommandInterfaceCodecError> {
-    validate_model(model)?;
     raw_deflate(&native_from_model(model)).map_err(Into::into)
 }
 
@@ -145,8 +143,17 @@ pub(crate) fn compile_evidenced_command_interface(
 pub fn command_interface_plaintext(
     model: &CommandInterfaceModel,
 ) -> Result<Vec<u8>, CommandInterfaceCodecError> {
-    validate_model(model)?;
     serialize(&native_from_model(model)).map_err(Into::into)
+}
+
+/// Parse already inflated interface bytes without selecting a backend profile.
+/// The complete record grammar is shared with the profile-gated blob codec.
+pub fn parse_command_interface_plaintext(
+    bytes: &[u8],
+) -> Result<CommandInterfaceBody, CommandInterfaceCodecError> {
+    body_from_native(crate::compiler::families::native::parse_optional_bom(
+        bytes,
+    )?)
 }
 
 pub fn decode_command_interface(
@@ -162,7 +169,6 @@ fn body_from_native(
     native: NativeValue,
 ) -> Result<CommandInterfaceBody, CommandInterfaceCodecError> {
     let model = model_from_native(&native)?;
-    validate_model(&model)?;
     Ok(CommandInterfaceBody { native, model })
 }
 
@@ -274,6 +280,17 @@ fn model_from_native(
             command,
             common,
             values,
+        });
+    }
+
+    // The exporter measures a separate visibility-only profile: exactly
+    // three empty tail sections. It is a complete legacy shape, not a
+    // truncated prefix of the six-section layout. Keep its original bytes.
+    if matches!(fields.get(index..), Some([first, second, third]) if [first, second, third].into_iter().all(|field| field.as_token() == Some("0")))
+    {
+        return Ok(CommandInterfaceModel {
+            commands_visibility,
+            ..Default::default()
         });
     }
 
@@ -394,8 +411,8 @@ fn section_count(
                 .parse::<usize>()
                 .map_err(|_| CommandInterfaceCodecError::InvalidShape(name))?;
             *index += 1;
-            if count > MAX_SECTION_ITEMS {
-                return Err(CommandInterfaceCodecError::LimitExceeded(name));
+            if count > fields.len().saturating_sub(*index) {
+                return Err(CommandInterfaceCodecError::InvalidShape(name));
             }
             Ok(count)
         }
@@ -460,57 +477,44 @@ fn parse_boolean(value: &NativeValue) -> Result<bool, CommandInterfaceCodecError
     }
 }
 
-fn parse_visibility(
+pub(crate) fn parse_visibility(
     value: &NativeValue,
 ) -> Result<(bool, Vec<VisibilityValue>), CommandInterfaceCodecError> {
-    let outer = exact_list(value, 2, "command visibility wrapper")?;
-    exact_token(&outer[0], "0", "command visibility wrapper marker")?;
-    let inner = required_list(&outer[1], "command visibility payload")?;
-    if inner.len() < 3 {
+    let [marker, payload] = required_list(value, "command visibility wrapper")? else {
+        return Err(CommandInterfaceCodecError::InvalidShape(
+            "command visibility wrapper",
+        ));
+    };
+    exact_token(marker, "0", "command visibility wrapper marker")?;
+    let [marker, common, count, pairs @ ..] = required_list(payload, "command visibility payload")?
+    else {
         return Err(CommandInterfaceCodecError::InvalidShape(
             "command visibility payload",
         ));
-    }
-    exact_token(&inner[0], "0", "command visibility payload marker")?;
-    let common = parse_boolean(&inner[1])?;
-    let count = required_token(&inner[2], "command visibility override count")?
+    };
+    exact_token(marker, "0", "command visibility payload marker")?;
+    let common = parse_boolean(common)?;
+    let count = required_token(count, "command visibility override count")?
         .parse::<usize>()
         .map_err(|_| {
             CommandInterfaceCodecError::InvalidShape("command visibility override count")
         })?;
-    if count > MAX_SECTION_ITEMS || inner.len() != 3 + count * 2 {
+    if count.checked_mul(2) != Some(pairs.len()) {
         return Err(CommandInterfaceCodecError::InvalidShape(
             "command visibility override count",
         ));
     }
-    let mut values = Vec::with_capacity(count);
-    for pair in inner[3..].chunks_exact(2) {
+    let mut values = Vec::new();
+    for pair in pairs.chunks_exact(2) {
+        let [role, value] = pair else {
+            unreachable!("exact pair");
+        };
         values.push(VisibilityValue {
-            role: parse_uuid(&pair[0], "command visibility role")?,
-            value: parse_boolean(&pair[1])?,
+            role: parse_uuid(role, "command visibility role")?,
+            value: parse_boolean(value)?,
         });
     }
     Ok((common, values))
-}
-
-/// Bounds every section. Repeated entries are not an error: the platform
-/// stores them -- ERP УХ `Subsystems/Склад/Subsystems/КонтрольКачестваТоваров`
-/// orders two documents twice each, and two `Subsystems/ПодсистемыУХ/…` rows
-/// place one command five times -- and exports every one.
-fn validate_model(model: &CommandInterfaceModel) -> Result<(), CommandInterfaceCodecError> {
-    for (name, count) in [
-        ("visibility", model.commands_visibility.len()),
-        ("placement", model.commands_placement.len()),
-        ("command order", model.commands_order.len()),
-        ("subsystem order", model.subsystems_order.len()),
-        ("group order", model.groups_order.len()),
-        ("subsystem visibility", model.subsystems_visibility.len()),
-    ] {
-        if count > MAX_SECTION_ITEMS {
-            return Err(CommandInterfaceCodecError::LimitExceeded(name));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

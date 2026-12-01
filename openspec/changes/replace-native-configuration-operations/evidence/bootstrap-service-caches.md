@@ -237,13 +237,61 @@ away or hidden by a profile guess. The measurements establish same-OS
 Windows equality; platform/ABI initialization as the cause of Linux order
 is an inference, not a proven protocol rule.
 
-An additional retained two-form database provides a useful pending case:
-its valid configuration-contained asset uses the module-group identity
-rather than the configuration identity. Current owner admission refuses
-that root asset before publication. Only its form-type property projection
-was checked; this case is **not** included in the all-sixteen claim above.
-Root asset aliasing and its command-interface semantics need a later
-implementation increment.
+## Contained root-asset ownership and typed interface admission
+
+The additional retained two-form case originally failed because a valid
+root asset is owned by the Configuration properties/module-group UUID,
+which differs from the Configuration UUID. Its `.8` role is HomePageWorkArea,
+not CommandInterface (`.a`); it also carries ClientApplicationInterface `.b`.
+A generated-input red regression reproduced the same owner failure on 27.
+A second red regression reached the next missing interface-asset handler.
+
+ConfigurationServiceFacts now exposes the checked module-group identity
+from the existing root reader. Only that identity owns declared
+Configuration assets; the configuration registry record retains its own
+UUID. An unrelated configuration UUID, another descriptor UUID, nil or a
+malformed group cannot authorize an asset. This does not alias all seven
+contained sections or authorize an undeclared asset suffix.
+
+Portable interface-asset readers now invert the existing adjacent typed
+writers. They account for the full root, column/child counts, native node
+kinds, UUIDs, visibility records, panel-definition payloads and terminators.
+They reuse the existing work-area vocabulary and shared command visibility
+model. Home-page entries require an admitted form descriptor/bundle.
+CommandInterface and MainSectionCommandInterface reuse the existing complete
+command-interface decoder through a plaintext entry. The measured legacy
+visibility-only profile is admitted only with its exact three-empty-section
+tail; both incomplete and additional tails are still rejected. All original stored
+bytes remain unchanged; no unknown asset becomes an opaque success.
+A native standard-tag panel with a nonstandard UUID remains representable,
+and repeated definitions are preserved: the existing exporter already
+measures such a standard-tag case and applies its own rendering policy.
+
+The former fixed 100,000-command/visibility limit would have become a new
+restriction on this admission path. It is replaced with bounds derived
+from physically present fields, including checked override-pair arithmetic.
+A 100,001-entry regression verifies both serialization and full decoding;
+malformed huge declarations fail without allocating by the claimed count.
+The existing shared native codec's resource limits are unchanged.
+
+The retained reference input's SHA-256 is
+`f2a236f7babbc194655e903e24f7686d25dc368ec6c4d0dd61af047b8db8b86a`,
+identical to the already tracked public
+`tests/fixtures/external/home_page/two_variable/input.cf`. Its preparation
+receipt records native Windows **8.3.27.2214** create/import/apply. Reading
+that database without changing it now reproduces **all sixteen SI bodies
+byte for byte** with either selected portable profile. A permanent test
+reads the same public CF directly and compares every generated SI SHA-256
+against minimized native digests. This is one native 27 reference exercised
+through both profiles, not an independent native85 measurement. The prior
+native Windows85 default-button comparison remains a separate reference.
+
+All six public stored home-page variants (including the 8.5 one-column
+variant) pass the typed reader and model roundtrip. Further tests cover
+nested client nodes, retained panel definitions, missing form references,
+unknown revisions/nodes, invalid counts, invalid footer/tail state and
+trailing bytes. No new native process, export tree or raw fixture was
+created or committed for this increment.
 
 ## Acceptance still open
 

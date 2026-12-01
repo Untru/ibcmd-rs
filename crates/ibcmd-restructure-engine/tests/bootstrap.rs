@@ -1074,20 +1074,20 @@ fn catalog_and_document_declared_script_assets_preserve_their_payloads() {
 }
 
 fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
-    use ibcmd_restructure_engine::restructure::{
-        caches::root::{class_of_kind, collections},
-        plan::configuration_uuid,
-    };
-    let root = configuration_uuid(&input.staged_rows["root"]).unwrap();
+    let root =
+        ibcmd_restructure_engine::restructure::plan::configuration_uuid(&input.staged_rows["root"])
+            .unwrap();
     let tree = ibcmd_metadata_model::metadata_model::brace::parse_row(
         &inflate(&input.staged_rows[&root]).unwrap(),
     )
     .unwrap();
-    collections(&tree)
-        .into_iter()
-        .find(|collection| Some(collection.class.as_str()) == class_of_kind(kind))
+    ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts(&tree)
         .unwrap()
-        .objects
+        .children
+        .into_iter()
+        .find(|(candidate, _)| candidate == kind)
+        .unwrap()
+        .1
 }
 
 #[test]
@@ -1160,4 +1160,237 @@ fn initial_root_envelope_is_checked_in_full() {
         plan(&input, &options()).is_err(),
         "published an unknown root envelope"
     );
+}
+
+fn configuration_module_group(profile: BootstrapProfile) -> String {
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let source = match profile {
+        BootstrapProfile::Platform83 => fixtures.join("empty-xml-8.3.27/Configuration.xml"),
+        BootstrapProfile::Platform85 => fixtures.join("tiny-source/Configuration.xml"),
+    };
+    let bytes = std::fs::read(source).unwrap();
+    let xml = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&bytes).unwrap();
+    xml.object()
+        .unwrap()
+        .child("InternalInfo")
+        .unwrap()
+        .children_named("ContainedObject")
+        .next()
+        .unwrap()
+        .child_text("ObjectId")
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn configuration_assets_use_the_declared_module_group() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = profile_input(profile);
+        let group = configuration_module_group(profile);
+        let before = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let payload =
+            ibcmd_module_blob::pack_module_blob_bytes_base_free(b"// configuration script", None)
+                .unwrap()
+                .blob;
+        let name = format!("{group}.6");
+        input.staged_rows.insert(name.clone(), payload.clone());
+        regenerate_versions(&mut input);
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(result.asset_rows.contains(&name));
+        assert_eq!(input.staged_rows[&name], payload);
+        for row in &result.params {
+            if row.name.ends_with(".si") {
+                let original = before
+                    .params
+                    .iter()
+                    .find(|original| original.name == row.name)
+                    .unwrap();
+                assert_eq!(
+                    inflate(&row.bytes).unwrap(),
+                    inflate(&original.bytes).unwrap(),
+                    "{}",
+                    row.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn root_interface_assets_are_checked_and_preserved_on_both_profiles() {
+    use ibcmd_compiler_families::compiler::{
+        bodies::{
+            command_interface::{CommandInterfaceModel, command_interface_plaintext},
+            interface_assets::{
+                ClientApplicationInterfaceModel, HomePageWorkAreaModel,
+                client_application_interface_plaintext, home_page_work_area_plaintext,
+            },
+        },
+        families::assets::{SourceAssetRegistry, SourceAssetRole},
+    };
+    let source = [
+        (
+            SourceAssetRole::HomePageWorkArea,
+            home_page_work_area_plaintext(&HomePageWorkAreaModel {
+                template: "0",
+                left_column: Vec::new(),
+                right_column: Vec::new(),
+                ma_command_interface_displays: "2",
+            })
+            .unwrap(),
+        ),
+        (
+            SourceAssetRole::ClientApplicationInterface,
+            client_application_interface_plaintext(&ClientApplicationInterfaceModel {
+                top: Vec::new(),
+                left: Vec::new(),
+                bottom: Vec::new(),
+                panel_defs: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        (
+            SourceAssetRole::CommandInterface,
+            command_interface_plaintext(&CommandInterfaceModel::default()).unwrap(),
+        ),
+        (
+            SourceAssetRole::MainSectionCommandInterface,
+            command_interface_plaintext(&CommandInterfaceModel::default()).unwrap(),
+        ),
+    ];
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (role, plain) in &source {
+            let mut input = profile_input(profile);
+            let group = configuration_module_group(profile);
+            let route = SourceAssetRegistry.route("Configuration", *role).unwrap();
+            let name = format!("{group}{}", route.suffix());
+            let stored = deflate(plain).unwrap();
+            input.staged_rows.insert(name.clone(), stored.clone());
+            regenerate_versions(&mut input);
+            let result = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(result.asset_rows.contains(&name));
+            assert_eq!(input.staged_rows[&name], stored);
+            for plain in [b"{999}".to_vec(), [plain.as_slice(), b"{0}"].concat()] {
+                input
+                    .staged_rows
+                    .insert(name.clone(), deflate(&plain).unwrap());
+                assert!(
+                    plan(
+                        &input,
+                        &BootstrapOptions {
+                            profile,
+                            ..Default::default()
+                        }
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn configuration_assets_refuse_unrelated_or_descriptor_owners() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = profile_input(profile);
+        let configuration = ibcmd_restructure::configuration_service::parse_root_plain(
+            &inflate(&original.staged_rows["root"]).unwrap(),
+        )
+        .unwrap()
+        .configuration_uuid;
+        let mut owners = vec![configuration, Uuid::new_v4().to_string()];
+        owners.extend(descriptor_names(&original, "CommonModule"));
+        for owner in owners {
+            assert_ne!(owner, configuration_module_group(profile));
+            let mut input = original.clone();
+            input.staged_rows.insert(
+                format!("{owner}.6"),
+                ibcmd_module_blob::pack_module_blob_bytes_base_free(b"// script", None)
+                    .unwrap()
+                    .blob,
+            );
+            regenerate_versions(&mut input);
+            assert!(
+                plan(
+                    &input,
+                    &BootstrapOptions {
+                        profile,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn configuration_module_group_cannot_be_malformed_nil_or_a_child_descriptor() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    fn replace(node: &mut Brace, from: &str, to: &str) {
+        match node {
+            Brace::Atom(value) if value == from => {
+                *value = to.to_owned();
+            }
+            Brace::List(items) => {
+                for item in items {
+                    replace(item, from, to);
+                }
+            }
+            _ => {}
+        }
+    }
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = profile_input(profile);
+        let configuration = ibcmd_restructure::configuration_service::parse_root_plain(
+            &inflate(&original.staged_rows["root"]).unwrap(),
+        )
+        .unwrap()
+        .configuration_uuid;
+        let group = configuration_module_group(profile);
+        let child = descriptor_names(&original, "CommonModule")[0].clone();
+        for invalid in ["invalid-group".to_owned(), Uuid::nil().to_string(), child] {
+            let mut input = original.clone();
+            let mut row = parse_row(&inflate(&input.staged_rows[&configuration]).unwrap()).unwrap();
+            replace(&mut row, &group, &invalid);
+            input.staged_rows.insert(
+                configuration.clone(),
+                deflate(&serialize_row(&row)).unwrap(),
+            );
+            regenerate_versions(&mut input);
+            assert!(
+                plan(
+                    &input,
+                    &BootstrapOptions {
+                        profile,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
 }

@@ -262,6 +262,8 @@ pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigurationServiceFacts {
     pub uuid: String,
+    /// Checked contained properties/module-group identity which owns Configuration assets.
+    pub module_group_uuid: String,
     pub name: String,
     pub synonym: Brace,
     pub include_help_in_contents: bool,
@@ -284,8 +286,21 @@ pub fn configuration_service_facts(row: &Brace) -> Result<ConfigurationServiceFa
         children.push((rank, kind.to_owned(), objects));
     }
     children.sort_by_key(|(rank, _, _)| *rank);
+    let module_group_uuid = root.properties_header.uuid.to_ascii_lowercase();
+    let group = ibcmd_core::identity::ObjectUuid::parse(&module_group_uuid)
+        .map_err(|_| anyhow!("Configuration module group has an invalid UUID"))?;
+    if group.to_string() == NIL_UUID {
+        bail!("Configuration module group has a nil UUID");
+    }
+    if children
+        .iter()
+        .any(|(_, _, objects)| objects.iter().any(|object| object == &module_group_uuid))
+    {
+        bail!("Configuration module group conflicts with a declared descriptor identity");
+    }
     Ok(ConfigurationServiceFacts {
         uuid: root.uuid,
+        module_group_uuid,
         name: root.properties_header.name,
         synonym: root.properties_header.synonym,
         include_help_in_contents: include_help_flag(root.tuple)?.parse()?,

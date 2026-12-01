@@ -21,6 +21,8 @@ sha2 = "0.10"
 uuid = { version = "1.19", features = ["v4"] }
 
 [dev-dependencies]
+ibcmd-cf = { path = "../ibcmd-cf" }
+ibcmd-core = { path = "../ibcmd-core" }
 ibcmd-form-schema = { path = "../ibcmd-form-schema" }
 ibcmd-filedb = { path = "../ibcmd-filedb" }
 ibcmd-form-writer = { path = "../ibcmd-form-writer" }

@@ -84,6 +84,17 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** a missing bundle, unknown or incomplete envelope/root, invalid section count, unsupported footer or trailing bytes is rejected before publication
 - **AND** ordinary forms and additional unimplemented service properties remain explicit incomplete work
 
+#### Scenario: Configuration assets use their declared contained owner
+
+- **GIVEN** a Configuration descriptor whose properties/module-group UUID differs from its Configuration UUID
+- **WHEN** declared root scripts or interface assets are admitted
+- **THEN** their owner is the checked module-group UUID and the configuration registry identity remains unchanged
+- **AND** nil, malformed, child-descriptor or unrelated owner identities are refused
+- **AND** HomePageWorkArea, ClientApplicationInterface and both command-interface roles are parsed through complete portable typed models before their original bytes are retained
+- **AND** every home-page form reference has an admitted descriptor and bundle
+- **AND** declared counts are checked against the input rather than a fixed command-interface item ceiling
+- **AND** both selected profiles reproduce all sixteen SI digests of the retained native 27 reference for the same public CF input
+
 ### Requirement: Publish the first SQL Server configuration atomically
 
 The SQL Server executor SHALL apply the portable first-publication plan in
