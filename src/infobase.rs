@@ -294,7 +294,8 @@ pub fn save_config(args: &InfobaseConfigSaveArgs) -> Result<InfobaseConfigSaveRe
     use crate::mssql_dump::config_save::{ConfigSaveRequest, SavedConfiguration, save_config};
 
     let config = resolve_connection(args.connection())?;
-    if config.file_infobase.is_none() {
+    let postgres = config.postgres()?;
+    if config.file_infobase.is_none() && postgres.is_none() {
         ensure_mssql(&config.dbms)?;
     }
     let output = if args.output.is_absolute() {
@@ -303,8 +304,8 @@ pub fn save_config(args: &InfobaseConfigSaveArgs) -> Result<InfobaseConfigSaveRe
         env::current_dir()?.join(&args.output)
     };
     // A file infobase answers every read from its 1Cv8.1CD; no login.
-    let sql = if config.file_infobase.is_some() {
-        crate::sql::SqlExec::detached("the rows come from a file infobase")
+    let sql = if config.file_infobase.is_some() || postgres.is_some() {
+        crate::sql::SqlExec::detached("the existing offline row provider owns this save")
     } else {
         crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
             sqlcmd: args.sqlcmd.as_deref(),
@@ -321,6 +322,7 @@ pub fn save_config(args: &InfobaseConfigSaveArgs) -> Result<InfobaseConfigSaveRe
         database: &config.db_name,
         rows_dir: None,
         file_infobase: config.file_infobase.as_deref(),
+        postgres: postgres.as_ref(),
         configuration: if args.database_configuration {
             SavedConfiguration::Database
         } else {
@@ -331,7 +333,9 @@ pub fn save_config(args: &InfobaseConfigSaveArgs) -> Result<InfobaseConfigSaveRe
     })?;
     Ok(InfobaseConfigSaveReport {
         operation: "infobase config save",
-        backend: if config.file_infobase.is_some() {
+        backend: if postgres.is_some() {
+            "postgres-config-rows"
+        } else if config.file_infobase.is_some() {
             "file-infobase-config-rows"
         } else {
             "mssql-config-rows"

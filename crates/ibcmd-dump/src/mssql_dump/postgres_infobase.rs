@@ -88,6 +88,23 @@ pub(super) fn load_published(
 /// The configuration the database publishes, as offline rows; with
 /// `stored_only` its `config` table alone (`config save --db`).
 pub(crate) fn load(target: &PgTarget, stored_only: bool) -> Result<OfflineRows> {
+    Ok(load_snapshot(target, stored_only, false)?.0)
+}
+
+/// Preserve the actual Config inventory for save's unfinished-operation gate,
+/// including when a completed stage changes the published row inventory.
+pub(super) fn load_with_stored_names(
+    target: &PgTarget,
+    stored_only: bool,
+) -> Result<(OfflineRows, BTreeSet<String>)> {
+    load_snapshot(target, stored_only, true)
+}
+
+fn load_snapshot(
+    target: &PgTarget,
+    stored_only: bool,
+    lock_inputs: bool,
+) -> Result<(OfflineRows, BTreeSet<String>)> {
     PgClient::new(target.clone()).with_session(|connection| {
         connection.query(
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
@@ -95,7 +112,24 @@ pub(crate) fn load(target: &PgTarget, stored_only: bool) -> Result<OfflineRows> 
         )?;
         // CONFIG, the CONFIGSAVE census and its lazy payload must belong to the
         // same database generation even when an import/apply commits meanwhile.
-        match read_published(connection, stored_only) {
+        let read = (|| {
+            // Lock all selected inputs before the first MVCC read. Repeatable
+            // read alone cannot protect a table first accessed after TRUNCATE.
+            if lock_inputs {
+                connection.query("SET LOCAL search_path=pg_catalog,public", &mut |_| Ok(()))?;
+                let tables = if stored_only {
+                    "public.config"
+                } else {
+                    "public.config, public.configsave"
+                };
+                connection.query(
+                    &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
+                    &mut |_| Ok(()),
+                )?;
+            }
+            read_published(connection, stored_only)
+        })();
+        match read {
             Ok(rows) => {
                 connection.query("COMMIT", &mut |_| Ok(()))?;
                 Ok(rows)
@@ -108,10 +142,17 @@ pub(crate) fn load(target: &PgTarget, stored_only: bool) -> Result<OfflineRows> 
     })
 }
 
-fn read_published(connection: &mut PgConnection, stored_only: bool) -> Result<OfflineRows> {
+fn read_published(
+    connection: &mut PgConnection,
+    stored_only: bool,
+) -> Result<(OfflineRows, BTreeSet<String>)> {
     let config = read_table(connection, "config")?;
+    let stored_names = config.keys().cloned().collect();
     if stored_only {
-        return super::file_infobase::publish(config, &BTreeSet::new(), || Ok(BTreeMap::new()));
+        return Ok((
+            super::file_infobase::publish(config, &BTreeSet::new(), || Ok(BTreeMap::new()))?,
+            stored_names,
+        ));
     }
     let mut saved_names = BTreeSet::new();
     connection.query(
@@ -121,9 +162,10 @@ fn read_published(connection: &mut PgConnection, stored_only: bool) -> Result<Of
             Ok(())
         },
     )?;
-    super::file_infobase::publish(config, &saved_names, || {
+    let rows = super::file_infobase::publish(config, &saved_names, || {
         read_table(connection, "configsave")
-    })
+    })?;
+    Ok((rows, stored_names))
 }
 
 /// Every row of `table`, its parts joined.
@@ -321,6 +363,15 @@ mod tests {
     }
 
     fn capture(stored_only: bool, fail_config: bool, retain_snapshot: bool) -> (bool, Vec<String>) {
+        capture_mode(stored_only, fail_config, retain_snapshot, false)
+    }
+
+    fn capture_mode(
+        stored_only: bool,
+        fail_config: bool,
+        retain_snapshot: bool,
+        save: bool,
+    ) -> (bool, Vec<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -379,6 +430,8 @@ mod tests {
                 Ok(())
             })()
             .is_ok()
+        } else if save {
+            load_with_stored_names(&target, stored_only).is_ok()
         } else {
             load(&target, stored_only).is_ok()
         };
@@ -398,6 +451,35 @@ mod tests {
         assert!(queries[3].ends_with("FROM configsave"));
         assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
         assert_eq!(queries.len(), 5);
+    }
+
+    #[test]
+    fn postgres_save_locks_selected_inputs_before_its_snapshot_read() {
+        for stored_only in [false, true] {
+            let (ok, queries) = capture_mode(stored_only, false, false, true);
+            assert!(ok);
+            assert_eq!(
+                queries[0],
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+            );
+            let expected = if stored_only {
+                "LOCK TABLE public.config IN ACCESS SHARE MODE"
+            } else {
+                "LOCK TABLE public.config, public.configsave IN ACCESS SHARE MODE"
+            };
+            assert_eq!(queries[1], "SET LOCAL search_path=pg_catalog,public");
+            assert_eq!(queries[2], expected);
+            assert!(queries[3].ends_with("FROM config"));
+            assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
+            assert_eq!(queries.len(), if stored_only { 5 } else { 7 });
+        }
+    }
+
+    #[test]
+    fn postgres_save_read_failure_rolls_back_its_input_locks() {
+        let (ok, queries) = capture_mode(false, true, false, true);
+        assert!(!ok);
+        assert_eq!(queries.last().map(String::as_str), Some("ROLLBACK"));
     }
 
     #[test]

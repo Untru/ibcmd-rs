@@ -99,6 +99,8 @@ pub struct ConfigSaveRequest<'a> {
     /// A file infobase (the directory holding 1Cv8.1CD) read instead of a
     /// server (`--db-path`, #352).
     pub file_infobase: Option<&'a Path>,
+    /// PostgreSQL rows read through the existing repeatable-read snapshot.
+    pub postgres: Option<&'a crate::sql::postgres::PgTarget>,
     pub configuration: SavedConfiguration,
     pub output: &'a Path,
     /// Replace an existing file (the drop-in) instead of refusing it.
@@ -176,6 +178,7 @@ pub fn save_config_command(args: &MssqlSaveConfigArgs) -> Result<ConfigSaveRepor
         database: &args.database,
         rows_dir: args.rows_dir.as_deref(),
         file_infobase: None,
+        postgres: None,
         configuration,
         output: &args.output,
         overwrite: args.overwrite,
@@ -184,6 +187,10 @@ pub fn save_config_command(args: &MssqlSaveConfigArgs) -> Result<ConfigSaveRepor
 
 /// Reads the rows the request names and writes them as a `.cf`.
 pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> {
+    if request.postgres.is_some() && (request.rows_dir.is_some() || request.file_infobase.is_some())
+    {
+        bail!("PostgreSQL save cannot also select rows-dir or a file infobase");
+    }
     if request.rows_dir.is_none()
         && let Some(source) = request.file_infobase
     {
@@ -191,21 +198,31 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
     }
     // The view this save resolves ends with it (#409 F-2), as an export's.
     let _views = dynamic_generation::StorageViewScope::begin(request.database);
-    let (_offline, stored_names) = match (request.rows_dir, request.file_infobase) {
-        (Some(dir), _) => (Some(offline_rows::activate(dir)?), None),
-        // Keep stored CONFIG names distinct from the main configuration's
-        // completed CONFIGSAVE stage when checking unfinished operations.
-        (None, Some(path)) => {
-            let (rows, names) = match request.configuration {
-                SavedConfiguration::Main => {
-                    let (rows, names) = super::file_infobase::load_with_stored_names(path)?;
-                    (rows, Some(names))
-                }
-                SavedConfiguration::Database => (super::file_infobase::load_stored(path)?, None),
-            };
-            (Some(offline_rows::activate_rows(rows)?), names)
+    let (_offline, stored_names) = if let Some(target) = request.postgres {
+        let (rows, names) = super::postgres_infobase::load_with_stored_names(
+            target,
+            request.configuration == SavedConfiguration::Database,
+        )?;
+        (Some(offline_rows::activate_rows(rows)?), Some(names))
+    } else {
+        match (request.rows_dir, request.file_infobase) {
+            (Some(dir), _) => (Some(offline_rows::activate(dir)?), None),
+            // Keep stored CONFIG names distinct from the main configuration's
+            // completed CONFIGSAVE stage when checking unfinished operations.
+            (None, Some(path)) => {
+                let (rows, names) = match request.configuration {
+                    SavedConfiguration::Main => {
+                        let (rows, names) = super::file_infobase::load_with_stored_names(path)?;
+                        (rows, Some(names))
+                    }
+                    SavedConfiguration::Database => {
+                        (super::file_infobase::load_stored(path)?, None)
+                    }
+                };
+                (Some(offline_rows::activate_rows(rows)?), names)
+            }
+            (None, None) => (None, None),
         }
-        (None, None) => (None, None),
     };
     let published = published_rows(
         request.sql,
@@ -213,7 +230,9 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
         request.configuration == SavedConfiguration::Main,
         stored_names.as_ref(),
     )?;
-    let source = if request.rows_dir.is_some() {
+    let source = if request.postgres.is_some() {
+        "postgres-infobase"
+    } else if request.rows_dir.is_some() {
         "rows-dir"
     } else if request.file_infobase.is_some() {
         "file-infobase"

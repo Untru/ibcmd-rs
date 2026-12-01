@@ -532,6 +532,34 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
 }
 
 #[test]
+fn postgres_save_validates_its_target_and_preserves_prior_output() {
+    let out = TempDir::new("postgres-save-target");
+    let file = out.path().join("prior.cf");
+    let report = out.path().join("report.json");
+    fs::write(&file, b"prior CF remains intact").unwrap();
+    let output = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--dbms=PostgreSQL",
+        "--db-name=save_target",
+        "--db-server=127.0.0.1 port=0",
+        "--db",
+        &format!("--report={}", report.display()),
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "[INFO] Сохранение конфигурации в файл...\n"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"prior CF remains intact");
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["operation"], "infobase config save");
+    assert_eq!(report["ok"], false);
+}
+
+#[test]
 fn the_database_password_can_come_from_stdin() {
     let out = TempDir::new("stdin");
     fs::write(out.path().join("x.txt"), b"x").unwrap();
