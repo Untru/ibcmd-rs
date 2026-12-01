@@ -143,11 +143,7 @@ pub fn translate_bsl_model(
                     .is_some_and(|target| target != common.name)
             })
         })
-        || plans.iter().any(|plan| {
-            plan.methods
-                .iter()
-                .any(|(source, target)| source != &target.to_lowercase())
-        });
+        || plans.iter().any(|plan| renames_identifiers(&plan.methods));
     modules
         .iter()
         .zip(&parsed)
@@ -158,6 +154,7 @@ pub fn translate_bsl_model(
                 projects,
                 options,
             };
+            let renamed = renamed || renames_identifiers(&plan.variables);
             let mut edits = BTreeMap::new();
             let mut diagnostics = plan.diagnostics.clone();
             query::plan(&lookup, syntax, &mut edits, &mut diagnostics)?;
@@ -427,6 +424,9 @@ fn rewrite_token(
     };
     let call = syntax.is(index + 1, '(');
     let failure = |message| error(lookup.module, syntax.line(index), message);
+    let changes_dynamic_bindings = || renamed || locals.is_some_and(renames_identifiers);
+    let dynamic_failure =
+        || failure("dynamic BSL reference cannot be verified under this rename plan".to_owned());
     if let Some(at) = syntax.directive_at(index) {
         let region = syntax.word(at + 1).is_some_and(|directive| {
             matches!(directive.to_lowercase().as_str(), "область" | "region")
@@ -441,13 +441,8 @@ fn rewrite_token(
         return Ok(None);
     }
     if !syntax.prefixed(index, '.') {
-        if renamed
-            && (syntax.keyword(index) == Some("Execute")
-                || matches!(folded.as_str(), "вычислить" | "eval") && call)
-        {
-            return Err(failure(
-                "dynamic BSL reference cannot be verified under this rename plan".to_owned(),
-            ));
+        if syntax.keyword(index) == Some("Execute") && changes_dynamic_bindings() {
+            return Err(dynamic_failure());
         }
         if let Some(alias) = keyword(word) {
             return Ok((word != alias).then(|| alias.to_owned()));
@@ -499,6 +494,9 @@ fn rewrite_token(
             let Some(target) = global_function(&folded) else {
                 return Ok(None);
             };
+            if target == "Eval" && changes_dynamic_bindings() {
+                return Err(dynamic_failure());
+            }
             if has_target_name(&plan.methods, target) {
                 return Err(failure(format!(
                     "platform function {word:?} would be shadowed by local method {target:?}"
@@ -631,6 +629,12 @@ fn rewrite_token(
 fn has_target_name(names: &Names, name: &str) -> bool {
     let folded = name.to_lowercase();
     names.values().any(|target| target.to_lowercase() == folded)
+}
+
+fn renames_identifiers(names: &Names) -> bool {
+    names
+        .iter()
+        .any(|(source, target)| source != &target.to_lowercase())
 }
 
 fn common_module(

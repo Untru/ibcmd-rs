@@ -524,6 +524,88 @@ fn platform_fallback_preserves_source_method_precedence_and_unknown_calls() {
 }
 
 #[test]
+fn declared_eval_methods_keep_their_source_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[
+            ("Local", "Method.Eval.Name=EvaluateLocal\n"),
+            ("Global", "Method.Вычислить.Name=EvaluateGlobal\n"),
+        ],
+    );
+    let local = module(
+        "CommonModules/Local/Module",
+        "Local",
+        concat!(
+            "Function Eval(Value)\n    Return Value;\nEndFunction\n",
+            "Function Read()\n    Return Eval(1);\nEndFunction\n",
+        ),
+    );
+    let mut global = module(
+        "CommonModules/Global/Module",
+        "Global",
+        "Function Вычислить(Value) Export\n    Return Value;\nEndFunction\n",
+    );
+    global.common_module.as_mut().unwrap().global = true;
+    let caller = module(
+        "CommonModules/Caller/Module",
+        "Caller",
+        "Function Read()\n    Return Вычислить(1);\nEndFunction\n",
+    );
+    let result = translate_bsl_model(&[local, global, caller], &[project], &options()).unwrap();
+    assert!(result[0].text.contains("Function EvaluateLocal(Value)"));
+    assert!(result[0].text.contains("Return EvaluateLocal(1);"));
+    assert!(
+        result[1]
+            .text
+            .contains("Function EvaluateGlobal(Value) Export")
+    );
+    assert!(result[2].text.contains("Return EvaluateGlobal(1);"));
+}
+
+#[test]
+fn dynamic_platform_code_rejects_renamed_visible_variables() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Caller",
+            "Var.Сумма.Name=Total\nMethod.Read.Var.Сумма.Name=Total\n",
+        )],
+    );
+    for code in [
+        "Execute(\"Message(Сумма)\");",
+        "Выполнить(\"Сообщить(Сумма)\");",
+        "Value = Eval(\"Сумма\");",
+        "Value = Вычислить(\"Сумма\");",
+    ] {
+        for before_code in [
+            "Var Сумма;\nProcedure Read()\n",
+            "Procedure Read()\n    Var Сумма;\n",
+        ] {
+            let text = format!("{before_code}    {code}\nEndProcedure\n");
+            let caller = module("CommonModules/Caller/Module", "Caller", &text);
+            let error = translate_bsl_model(&[caller], std::slice::from_ref(&project), &options())
+                .unwrap_err();
+            assert_eq!(error.line, 3);
+            assert!(error.message.contains("dynamic BSL reference"));
+        }
+    }
+
+    let unrelated_scope = module(
+        "CommonModules/Caller/Module",
+        "Caller",
+        concat!(
+            "Procedure Read()\n    Var Сумма;\n    Сумма = 1;\nEndProcedure\n",
+            "Function Other()\n    Return Вычислить(\"1 + 1\");\nEndFunction\n",
+        ),
+    );
+    let result = translate_bsl_model(&[unrelated_scope], &[project], &options()).unwrap();
+    assert!(result[0].text.contains("Total = 1;"));
+    assert!(result[0].text.contains("Return Eval(\"1 + 1\");"));
+}
+
+#[test]
 fn module_variable_references_keep_their_original_binding() {
     let cases = [
         ("Местная", "sHaReD", "Местная = Модульная;", None),
