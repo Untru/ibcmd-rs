@@ -1378,6 +1378,18 @@
     "WebSocketClients/CovUseOSAuthentication_true",
     "WebSocketClients/CovUseOSProxy_true",
     "XDTOPackages/CovTemplate",
-    "configuration"
+    "configuration",
+    "CommonForms/CovHybridInputPictureExternalUser",
+    "CommonForms/CovHybridPictureAppearanceUpArrowGray",
+    "CommonForms/CovHybridPictureChar",
+    "CommonForms/CovHybridPictureDontNotify",
+    "CommonForms/CovHybridPictureStartVideoconference",
+    "CommonForms/CovModernInputPictureExternalUser",
+    "CommonForms/CovModernPictureAppearanceUpArrowGray",
+    "CommonForms/CovModernPictureChar",
+    "CommonForms/CovModernPictureDontNotify",
+    "CommonForms/CovModernPictureStartVideoconference",
+    "CommonForms/CovHybridPictureGrayedAll",
+    "CommonForms/CovModernPictureGrayedAll"
   ]
 }
