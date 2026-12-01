@@ -63,6 +63,10 @@ no missing entry in the gap baseline. The new
 before the inventory check (missing list empty instead of file infobase
 and EPF) and passed after it. The check now requires an actual measured
 combined case with platform-proven native files for each requested family;
-even entirely platform-refused fixtures do not satisfy the requirement.
-Absent coverage appears in the regression report without suppressing
-the other measured outcomes.
+entirely platform-refused fixtures do not satisfy the requirement. A second
+negative control proved that whole-set and individual conversion refusals
+must not count as coverage: the test returned only missing EPF instead of
+file infobase, CFE and EPF before matching the actual per-variant comparison
+verdict. Either equal or different XML counts as a completed comparison.
+Absent coverage appears in the regression report without suppressing the
+other measured outcomes.

@@ -110,13 +110,18 @@ fn is_combined(set: &Path, manifest: &Value) -> bool {
 /// Some whole container families have no entries in the known-gap baseline.
 /// A valid corpus without one of them would otherwise silently skip that route.
 fn missing_combined_families<'a>(
-    measured: impl IntoIterator<Item = (Route, &'a Value)>,
+    measured: impl IntoIterator<Item = (Route, &'a Value, &'a Outcome)>,
 ) -> Vec<&'static str> {
     const REQUIRED: [&str; 5] = ["CF", "file infobase", "CFE", "EPF", "ERF"];
     let mut covered = BTreeSet::new();
-    for (route, manifest) in measured {
+    for (route, manifest, outcome) in measured {
+        let Outcome::Compared(verdicts) = outcome else {
+            continue;
+        };
         for variant in manifest["variants"].as_array().into_iter().flatten() {
+            let verdict = variant["name"].as_str().and_then(|name| verdicts.get(name));
             if variant["status"] != "platform_proven"
+                || !matches!(verdict, Some((Verdict::Equal | Verdict::Different(_), _)))
                 || !variant["files"]
                     .as_array()
                     .is_some_and(|files| !files.is_empty())
@@ -146,18 +151,25 @@ fn missing_combined_families<'a>(
 
 #[test]
 fn round_trip_requires_a_proven_case_in_each_requested_family() {
+    let compared = || {
+        Outcome::Compared(BTreeMap::from([(
+            "Test".to_owned(),
+            (Verdict::Equal, None),
+        )]))
+    };
     let job = |route, kind, file, status| {
         (
             route,
-            PathBuf::new(),
             serde_json::json!({
                 "kind": kind,
                 "variants": [{
+                    "name": "Test",
                     "status": status,
                     "file": {"path": file},
                     "files": [{"path": "Test.xml"}]
                 }]
             }),
+            compared(),
         )
     };
     let mut jobs = vec![
@@ -192,13 +204,32 @@ fn round_trip_requires_a_proven_case_in_each_requested_family() {
             "platform_proven",
         ),
     ];
-    let missing = |jobs: &[(Route, PathBuf, Value)]| {
-        missing_combined_families(jobs.iter().map(|(route, _, manifest)| (*route, manifest)))
+    let missing = |jobs: &[(Route, Value, Outcome)]| {
+        missing_combined_families(
+            jobs.iter()
+                .map(|(route, manifest, outcome)| (*route, manifest, outcome)),
+        )
     };
+    jobs[4].2 = Outcome::Compared(BTreeMap::from([(
+        "Test".to_owned(),
+        (
+            Verdict::Different("a known XML difference".to_owned()),
+            None,
+        ),
+    )]));
     assert!(missing(&jobs).is_empty());
-    jobs[3].2["variants"][0]["status"] = serde_json::json!("platform_refused");
+    jobs[1].2 = Outcome::Refused(BTreeMap::from([(
+        "Test.xml".to_owned(),
+        "known refusal".to_owned(),
+    )]));
+    jobs[2].2 = Outcome::Compared(BTreeMap::from([(
+        "Test".to_owned(),
+        (Verdict::Refused, None),
+    )]));
+    jobs[3].1["variants"][0]["status"] = serde_json::json!("platform_refused");
+    assert_eq!(missing(&jobs), ["file infobase", "CFE", "EPF"]);
     jobs.remove(1);
-    assert_eq!(missing(&jobs), ["file infobase", "EPF"]);
+    assert_eq!(missing(&jobs), ["file infobase", "CFE", "EPF"]);
 }
 
 fn ibcmd_rs(args: &[&std::ffi::OsStr]) -> Output {
@@ -830,12 +861,12 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
     let mut report = check(&measured, &expectations());
     let measured_combined = jobs.iter().filter_map(|(route, set, manifest)| {
         measured
-            .contains_key(&(*route, set_key(set)))
-            .then_some((*route, manifest))
+            .get(&(*route, set_key(set)))
+            .map(|outcome| (*route, manifest, outcome))
     });
     for family in missing_combined_families(measured_combined) {
         report.regressions.push(format!(
-            "no platform-proven combined {family} case with native files in the pinned corpus"
+            "no combined {family} case compared against platform-proven native files"
         ));
     }
     if let Some(path) = std::env::var_os("IBCMD_ROUND_TRIP_REPORT") {

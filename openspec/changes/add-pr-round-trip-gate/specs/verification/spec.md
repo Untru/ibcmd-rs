@@ -20,7 +20,7 @@ Every pull request SHALL run the combined-corpus round trip on Windows with the 
 
 ### Requirement: The PR gate reports diagnostic outcomes before returning its verdict
 
-The round trip SHALL measure all applicable cases before returning its comparison verdict. Each required route or container family SHALL have a measured combined case with platform-proven native comparison files. It SHALL publish reproduced known gaps, resolved gaps, new or changed gaps and totals using the reviewed baseline without modifying it. A new or changed gap SHALL fail the required check after reporting. An infrastructure failure or absence of a complete report SHALL NOT pass the gate.
+The round trip SHALL measure all applicable cases before returning its comparison verdict. Each required route or container family SHALL complete at least one combined case comparison against platform-proven native files. A refusal alone SHALL NOT satisfy this coverage requirement. The gate SHALL publish reproduced known gaps, resolved gaps, new or changed gaps and totals using the reviewed baseline without modifying it. A new or changed gap SHALL fail the required check after reporting. An infrastructure failure or absence of a complete report SHALL NOT pass the gate.
 
 #### Scenario: A known issue and new failures coexist
 
@@ -39,3 +39,9 @@ The round trip SHALL measure all applicable cases before returning its compariso
 - **GIVEN** the corpus no longer includes any platform-proven combined EPF case with native comparison files
 - **WHEN** the round trip measures the other combined cases
 - **THEN** its report names the missing EPF coverage and the required check fails even if all other comparisons match their expectations
+
+#### Scenario: The only cases in a required route refuse conversion
+
+- **GIVEN** all combined cases for the file-infobase route are known refusals
+- **WHEN** the round trip records their outcomes without completing a comparison to native files on that route
+- **THEN** the report includes the refusals and the missing file-infobase coverage, and the required check fails
