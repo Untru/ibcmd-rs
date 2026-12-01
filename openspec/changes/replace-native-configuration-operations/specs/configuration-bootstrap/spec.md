@@ -98,6 +98,8 @@ SHALL continue through its existing admission and restructuring rules.
 - **WHEN** the exclusive apply runs
 - **THEN** it locks and verifies every configuration, service and schema preimage before publication
 - **AND** it binds the year-offset input and excludes conflicting existing extension state
+- **AND** both planning and locked execution reject pending CAS/CASSave or extension registries for the initial path
+- **AND** physical storage definitions and platform identity are checked under publication locks, so a saved plan cannot cross concurrent storage DDL
 - **AND** it creates the typed physical tables, publishes service rows and schema, consumes the stage, and checks all outputs before commit
 - **AND** a later no-stage apply changes no database state
 

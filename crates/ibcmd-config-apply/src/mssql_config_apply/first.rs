@@ -3,6 +3,8 @@
 //! Configuration semantics come from the portable planner. This adapter owns
 //! SQL Server locks, physical DDL, publication, verification and recovery.
 
+mod layout;
+
 use std::{fmt::Write as _, fs, io::Write as _, path::Path};
 
 use anyhow::{Context, Result, ensure};
@@ -30,6 +32,7 @@ use super::{
 pub(super) struct FirstPublication {
     source: ConfigurationSnapshot,
     publication: PublicationPlan,
+    layout: layout::Layout,
 }
 
 pub(super) fn plan(
@@ -37,7 +40,9 @@ pub(super) fn plan(
     options: &ConfigApplyOptions,
     mut report: ConfigApplyReport,
     staged: Vec<RowMeta>,
+    storage: &crate::mssql_platform_profile::MssqlStorageVerification,
 ) -> Result<ConfigApplyPlan> {
+    layout::require_empty_extensions(client, &options.database)?;
     let source = snapshot::mssql::read(client, &options.database)?;
     let db = quote_ident(&options.database)?;
     let offsets = client.query_rows(&format!("SELECT Offset FROM {db}.dbo._YearOffset"), &[])?;
@@ -61,7 +66,8 @@ pub(super) fn plan(
         },
         &now,
     )?;
-    let script = render(&source, &publication, options, offset)?;
+    let layout = layout::Layout::read(client, &options.database, storage)?;
+    let script = render(&source, &publication, options, offset, &layout)?;
     let sha = hex_lower(&Sha256::digest(script.as_bytes()));
     report.script_sha256 = Some(sha.clone());
     report.recovery_token = Some(sha[..16].to_owned());
@@ -128,6 +134,7 @@ pub(super) fn plan(
         first: Some(FirstPublication {
             source,
             publication,
+            layout,
         }),
     })
 }
@@ -252,6 +259,7 @@ fn render(
     plan: &PublicationPlan,
     options: &ConfigApplyOptions,
     offset: Option<i64>,
+    layout: &layout::Layout,
 ) -> Result<String> {
     plan.require_source(source)?;
     ensure!(
@@ -268,9 +276,10 @@ fn render(
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>{}{} THROW 57304,'_YearOffset changed since the plan was made',1;",usize::from(offset.is_some()),offset.map(|n|format!(" OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={n})")).unwrap_or_default()).unwrap();
     // An empty main Config cannot bootstrap against pre-existing extensions.
     // These dependencies are checked again while their locks are held.
-    for table in ["ConfigCAS", "_ExtensionsInfo", "_ExtensionsRestruct"] {
+    for table in layout::EXTENSION_TABLES {
         writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL BEGIN SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1; END;").unwrap();
     }
+    sql.push_str(&layout.guard_sql());
     for table in plan.created_tables() {
         identifier(&table.name)?;
         for column in &table.columns {
@@ -331,6 +340,7 @@ impl FirstPublication {
         let mut restore = transaction(&options.database)?;
         assert_snapshot(&mut restore, self.publication.output())?;
         assert_exclusive(&mut restore, options);
+        restore.push_str(&self.layout.guard_sql());
         for table in self.publication.created_tables() {
             assert_structure(&mut restore, table, "");
             writeln!(restore,"IF EXISTS(SELECT 1 FROM dbo.{} WITH(TABLOCKX,HOLDLOCK)) THROW 57304,'recovery would discard application records',1;",table.name).unwrap();
@@ -438,6 +448,7 @@ mod tests {
             FirstPublication {
                 source,
                 publication,
+                layout: layout::Layout::test_layout(),
             },
             options,
             dir,
@@ -449,9 +460,25 @@ mod tests {
         let (first, mut options, _scratch) = fixture();
         let mut changed = first.source.clone();
         changed.staged[0].attributes ^= 1;
-        assert!(render(&changed, &first.publication, &options, Some(2000)).is_err());
+        assert!(
+            render(
+                &changed,
+                &first.publication,
+                &options,
+                Some(2000),
+                &first.layout
+            )
+            .is_err()
+        );
         options.rehearse = true;
-        let script = render(&first.source, &first.publication, &options, Some(2000)).unwrap();
+        let script = render(
+            &first.source,
+            &first.publication,
+            &options,
+            Some(2000),
+            &first.layout,
+        )
+        .unwrap();
         assert_eq!(
             script
                 .matches("snapshot guard requires a transaction")

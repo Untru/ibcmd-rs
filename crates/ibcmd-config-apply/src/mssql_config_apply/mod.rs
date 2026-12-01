@@ -1018,7 +1018,7 @@ pub fn plan_with_gate(
         });
     }
     if scalar_i64(client, &format!("SELECT COUNT_BIG(*) FROM {db}.dbo.Config"))? == 0 {
-        let mut plan = first::plan(client, options, report, staged)?;
+        let mut plan = first::plan(client, options, report, staged, &storage)?;
         timings.inventory_ms = ms(started);
         timings.total_ms = ms(total);
         plan.report.timings = timings;

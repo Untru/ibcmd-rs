@@ -1066,20 +1066,9 @@ fn require_declared_fingerprint(
     }
 }
 
-/// Compares a live storage probe with what the claimed profile declares:
-/// the exact five-table column layout, then the profile's `IBVersion` and
-/// schema fingerprints. Returns the schema fingerprint.
-fn check_probe_against_profile(
-    claimed: MssqlNativePlatformProfile,
-    probe: &NativeStorageProbe,
-) -> Result<String> {
-    let required_tables = [
-        "Config",
-        "ConfigCAS",
-        "ConfigCASSave",
-        "ConfigSave",
-        "Params",
-    ];
+/// The measured five-table column contract shared by read-only verification
+/// and the transactional precondition, so they cannot admit different shapes.
+fn expected_storage_columns_for(required_tables: &[&str]) -> Vec<String> {
     let expected_columns = [
         (1, "FileName", "nvarchar", 256, 0, 0, 0),
         (2, "Creation", "datetime2", 6, 19, 0, 0),
@@ -1089,7 +1078,7 @@ fn check_probe_against_profile(
         (6, "BinaryData", "varbinary", -1, 0, 0, 0),
         (7, "PartNo", "int", 4, 10, 0, 0),
     ];
-    let expected = required_tables
+    required_tables
         .iter()
         .flat_map(|table| {
             expected_columns.iter().map(move |column| {
@@ -1099,7 +1088,50 @@ fn check_probe_against_profile(
                 )
             })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn expected_storage_columns() -> Vec<String> {
+    expected_storage_columns_for(&[
+        "Config",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "ConfigSave",
+        "Params",
+    ])
+}
+
+/// Recheck the same measured column contract inside a caller's publication
+/// transaction. The caller must already hold its storage table locks.
+pub fn storage_column_precondition_sql() -> String {
+    // Files uses the same seven-column row contract. It is checked for
+    // publication without changing the historical five-table profile hash.
+    let expected = expected_storage_columns_for(&[
+        "Config",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "ConfigSave",
+        "Files",
+        "Params",
+    ]);
+    let values = expected
+        .iter()
+        .map(|line| format!("(N'{}')", line.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(
+        "IF @@TRANCOUNT=0 THROW 57304,'storage profile guard requires a transaction',1;\nDECLARE @expected TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @expected VALUES {values};\nDECLARE @actual TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @actual SELECT CONCAT(N'COLUMN|',t.name,N'|',c.column_id,N'|',c.name,N'|',TYPE_NAME(c.user_type_id),N'|',c.max_length,N'|',c.precision,N'|',c.scale,N'|',CONVERT(int,c.is_nullable)) FROM sys.tables t JOIN sys.columns c ON c.object_id=t.object_id WHERE t.name IN(N'Config',N'ConfigCAS',N'ConfigCASSave',N'ConfigSave',N'Files',N'Params');\nIF (SELECT COUNT_BIG(*) FROM @actual)<>{} OR EXISTS(SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected) THROW 57304,'storage columns differ from the evidenced platform profile',1;\n",
+        expected.len()
+    );
+    format!("EXEC sys.sp_executesql N'{}';\n", body.replace('\'', "''"))
+}
+
+/// Compare the exact column layout and the profile's identity fingerprints.
+fn check_probe_against_profile(
+    claimed: MssqlNativePlatformProfile,
+    probe: &NativeStorageProbe,
+) -> Result<String> {
+    let expected = expected_storage_columns();
     if probe.columns != expected {
         bail!("native storage schema does not exactly match the evidenced five-table fingerprint");
     }
