@@ -27,6 +27,14 @@ fn entry(path: &str, text: &str) -> SourceEntry {
 }
 
 fn source(format: TranslationSourceFormat, cell: &str) -> SourceTree {
+    source_with_templates(format, cell, COMPOSITION)
+}
+
+fn source_with_templates(
+    format: TranslationSourceFormat,
+    cell: &str,
+    composition: &str,
+) -> SourceTree {
     let files = match format {
         Edt => vec![
             entry(
@@ -40,7 +48,7 @@ fn source(format: TranslationSourceFormat, cell: &str) -> SourceTree {
             ),
             entry(
                 "src/Reports/Report/Templates/Schema/Template.dcs",
-                COMPOSITION,
+                composition,
             ),
             entry(
                 "src/CommonTemplates/Notes/Template.html",
@@ -63,7 +71,7 @@ fn source(format: TranslationSourceFormat, cell: &str) -> SourceTree {
             ),
             entry(
                 "Reports/Report/Templates/Schema/Ext/Template.xml",
-                COMPOSITION,
+                composition,
             ),
             entry(
                 "CommonTemplates/Notes/Ext/Template.html",
@@ -106,6 +114,93 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
         storages: &[Storage::Context],
         key_case: KeyCase::Exact,
         scopes: &[],
+    }
+}
+
+#[test]
+fn malformed_localized_template_pairs_block_preview_and_apply() {
+    let cell = CELL.replace(
+        "<v8:content>Static</v8:content>",
+        "<v8:content>Static</v8:content><v8:content>Duplicate</v8:content>",
+    );
+    let composition = COMPOSITION.replacen(
+        "<v8:lang>en</v8:lang>",
+        "<foreign:lang xmlns:foreign=\"urn:foreign\">en</foreign:lang>",
+        1,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, &cell, &composition);
+        let before = tree.clone();
+        let options = options(format);
+        let report = preview(&tree, &dictionaries, &options).unwrap();
+        let template_entries: Vec<_> = report
+            .entries
+            .iter()
+            .filter(|item| {
+                let path = &item.location.source_path;
+                path.contains("Sheet/") || path.contains("Templates/Schema/")
+            })
+            .map(|item| &item.status)
+            .collect();
+        assert_eq!(
+            template_entries,
+            [&PreviewStatus::ReadError, &PreviewStatus::ReadError],
+            "{format:?}"
+        );
+        let error = apply_xml_translations(&tree, None, &dictionaries, &options)
+            .err()
+            .expect("malformed template pairs must block apply");
+        assert!(error.contains("ReadError"), "{format:?}: {error}");
+        assert_eq!(tree, before);
+    }
+}
+
+#[test]
+fn templates_resolve_inherited_prefixes_and_leave_foreign_fields_alone() {
+    const FOREIGN_CELL: &str = r#"<foreign:tl xmlns:foreign="urn:foreign"><loc:item><loc:lang>en</loc:lang><loc:content>Foreign cell</loc:content></loc:item></foreign:tl>"#;
+    const FOREIGN_TITLE: &str = r#"<foreign:title xmlns:foreign="urn:foreign"><loc:item><loc:lang>en</loc:lang><loc:content>Foreign title</loc:content></loc:item></foreign:title>"#;
+    const FOREIGN_SETTINGS: &str = r#"<foreign:languageSettings xmlns:foreign="urn:foreign"/>"#;
+    let cell = CELL
+        .replace(
+            "<languageSettings>",
+            &format!("{FOREIGN_SETTINGS}<languageSettings>"),
+        )
+        .replace("<row>", "<row xmlns:loc=\"http://v8.1c.ru/8.1/data/core\">")
+        .replace("<tl>", &format!("{FOREIGN_CELL}<tl>"))
+        .replace("v8:", "loc:");
+    let composition = COMPOSITION
+        .replace("<dataSet>", "<dataSet xmlns:loc=\"http://v8.1c.ru/8.1/data/core\">")
+        .replacen(
+            "<title><v8:item><v8:lang>en</v8:lang><v8:content>SameName</v8:content></v8:item></title>",
+            &format!("{FOREIGN_TITLE}<title><loc:item><loc:lang>en</loc:lang><loc:content>SameName</loc:content></loc:item></title>"),
+            1,
+        );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, &cell, &composition);
+        let result = apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        let mut template_count = 0;
+        for file in result.tree.entries() {
+            let path = file.path().as_str();
+            let text = std::str::from_utf8(file.bytes()).unwrap();
+            if path.contains("Sheet/") {
+                assert!(text.contains(FOREIGN_CELL), "{text}");
+                assert!(text.contains(FOREIGN_SETTINGS), "{text}");
+                assert!(
+                    text.contains("<loc:content>Text fix</loc:content>"),
+                    "{text}"
+                );
+                template_count += 1;
+            } else if path.contains("Templates/Schema/") {
+                assert!(text.contains(FOREIGN_TITLE), "{text}");
+                assert!(text.contains("<loc:content>Nume</loc:content>"), "{text}");
+                template_count += 1;
+            }
+        }
+        assert_eq!(template_count, 2);
     }
 }
 
