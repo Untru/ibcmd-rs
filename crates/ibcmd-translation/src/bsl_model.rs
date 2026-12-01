@@ -3,7 +3,7 @@ mod query;
 
 use self::parser::{Parsed, Scope, SymbolKind, directive, keyword};
 use crate::{DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, resolve};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// An owner-qualified set of BSL modules. Names and resources refer to the
@@ -135,6 +135,7 @@ pub fn translate_bsl_model(
         plans.push(lookup.plan(&syntax)?);
         parsed.push(syntax);
     }
+    check_global_export_collisions(modules, &parsed, &plans)?;
 
     let renamed = !options.references.is_empty()
         || modules.iter().any(|module| {
@@ -187,6 +188,79 @@ pub fn translate_bsl_model(
             })
         })
         .collect()
+}
+
+fn check_global_export_collisions(
+    modules: &[BslModelModule<'_>],
+    parsed: &[Parsed<'_>],
+    plans: &[ModulePlan],
+) -> Result<(), BslModelError> {
+    struct Export<'a> {
+        source: String,
+        target: &'a str,
+        target_key: String,
+        module: usize,
+        line: usize,
+    }
+
+    let mut exports = BTreeMap::<&str, Vec<Export<'_>>>::new();
+    for (index, module) in modules.iter().enumerate() {
+        if !module
+            .common_module
+            .as_ref()
+            .is_some_and(|common| common.global)
+        {
+            continue;
+        }
+        for method in parsed[index]
+            .methods
+            .iter()
+            .filter(|method| method.exported)
+        {
+            let source = method.name.to_lowercase();
+            let target = &plans[index].methods[&source];
+            exports.entry(module.owners[0]).or_default().push(Export {
+                source,
+                target,
+                target_key: target.to_lowercase(),
+                module: index,
+                line: parsed[index].line(method.at),
+            });
+        }
+    }
+    let scopes = modules
+        .iter()
+        .map(|module| module.owners)
+        .collect::<BTreeSet<_>>();
+    for scope in scopes {
+        let mut sources = BTreeSet::new();
+        let mut targets = BTreeMap::<&str, &Export<'_>>::new();
+        for owner in scope {
+            let Some(owned) = exports.get(owner) else {
+                continue;
+            };
+            for export in owned
+                .iter()
+                .filter(|export| !sources.contains(export.source.as_str()))
+            {
+                if let Some(previous) = targets.insert(&export.target_key, export)
+                    && previous.source != export.source
+                {
+                    return Err(error(
+                        &modules[export.module],
+                        export.line,
+                        format!(
+                            "global method name collision for {:?} with {}:{}",
+                            export.target, modules[previous.module].resource, previous.line,
+                        ),
+                    ));
+                }
+            }
+            // Calls resolve an original name in the nearest owner first.
+            sources.extend(owned.iter().map(|export| export.source.as_str()));
+        }
+    }
+    Ok(())
 }
 
 impl ModelLookup<'_, '_> {
