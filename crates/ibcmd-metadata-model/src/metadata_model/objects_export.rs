@@ -1142,19 +1142,13 @@ fn enum_value_color(node: &Brace) -> Result<String> {
     let fields = list(node)?;
     let index = number(item(list(item(fields, 2)?)?, 0)?)?;
     Ok(match (atom(item(fields, 3)?)?, index) {
-        ("4", 0) => "auto",
-        ("5", 0) => "pal:FirstBrand",
-        ("5", 1) => "pal:SecondBrand",
-        ("5", 2) => "pal:Red",
-        ("5", 3) => "pal:Orange",
-        ("5", 4) => "pal:Yellow",
-        ("5", 5) => "pal:Green",
-        ("5", 6) => "pal:LightBlue",
-        ("5", 7) => "pal:Blue",
-        ("5", 15) => "pal:Gray",
+        ("4", 0) => "auto".to_string(),
+        ("5", _) => u8::try_from(index)
+            .ok()
+            .and_then(ibcmd_1c_vocab::spellings::palette)
+            .ok_or_else(|| anyhow!("unsupported enum value colour {}", short(node)))?,
         _ => bail!("unsupported enum value colour {}", short(node)),
-    }
-    .to_string())
+    })
 }
 
 const INDEXING: &[(&str, i64)] = &[
