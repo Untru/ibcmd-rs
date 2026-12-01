@@ -1,6 +1,7 @@
 use crate::{
-    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project, bounded,
-    interfaces, provenance,
+    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project,
+    borrowed_languages::{self, BorrowedLanguages},
+    bounded, interfaces, provenance,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
@@ -745,7 +746,19 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         .map_err(EdtError::source)?;
     let src = stage.path().join("project");
     publish_new_with_limits(project.tree(), &src, large_limits()).map_err(EdtError::source)?;
-    let mut config = read_codec(Format::Edt, &src.join("src"), v)?;
+    let edt_root = src.join("src");
+    let borrowed = if has_base {
+        let bytes = std::fs::read(edt_root.join(borrowed_languages::CONFIGURATION))
+            .map_err(EdtError::source)?;
+        BorrowedLanguages::read(&bytes)?
+    } else {
+        BorrowedLanguages::default()
+    };
+    if let Some(bytes) = &borrowed.codec_input {
+        std::fs::write(edt_root.join(borrowed_languages::CONFIGURATION), bytes)
+            .map_err(EdtError::source)?;
+    }
+    let mut config = read_codec(Format::Edt, &edt_root, v)?;
     validate_base_project(has_base, &config)?;
     let iface_files =
         interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX, &config)?;
@@ -762,8 +775,14 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .iter()
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
             .map(|(p, e)| {
-                e.with_path(SourcePath::new(p).map_err(EdtError::source)?)
-                    .map_err(EdtError::source)
+                let path = SourcePath::new(p).map_err(EdtError::source)?;
+                if p == borrowed_languages::CONFIGURATION
+                    && let Some(bytes) = &borrowed.codec_input
+                {
+                    SourceEntry::from_bytes(path, bytes.clone()).map_err(EdtError::source)
+                } else {
+                    e.with_path(path).map_err(EdtError::source)
+                }
             })
             .collect::<Result<Vec<_>, _>>()?,
     )
@@ -842,13 +861,15 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         }
         None => {
             project_designer_script_default(&mut config);
-            render_with_interfaces(
-                Format::Designer,
-                &config,
-                &stage.path().join("xml"),
-                v,
-                &iface_files,
-            )?
+            let destination = stage.path().join("xml");
+            let rendered =
+                render_with_interfaces(Format::Designer, &config, &destination, v, &iface_files)?;
+            if has_base {
+                borrowed.write_designer(&destination)?;
+                bounded::read_tree(&destination, large_limits())?
+            } else {
+                rendered
+            }
         }
     };
     let canonical = canonical(&tree, o)?;
