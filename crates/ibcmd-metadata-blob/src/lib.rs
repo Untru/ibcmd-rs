@@ -1163,24 +1163,55 @@ impl MetadataSourceContext {
     }
 }
 
+/// How an MXL picture reference is stored: a negative code for a platform
+/// icon, or a uuid for everything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MxlPictureReference {
+    /// A platform icon, stored by its negative code.
+    Code(i64),
+    /// A picture stored by identifier.
+    Uuid(String),
+}
+
+/// Resolve an MXL picture name to the form its record stores.
+///
+/// The `v8ui:` space holds two kinds of picture: the identifiers in the
+/// platform table and a configuration's own common pictures. A declared common
+/// picture has priority, the same rule the style-item lookup follows; only an
+/// absent file permits the platform vocabulary. A platform icon is stored by a
+/// negative code, everything else by a uuid.
+pub fn resolve_mxl_picture(
+    name: &str,
+    source: Option<&dyn MetadataSource>,
+) -> Result<MxlPictureReference> {
+    if let Some(source) = source {
+        match source.resolve_common_picture_uuid(&format!("CommonPicture.{name}")) {
+            Ok(uuid) => return Ok(MxlPictureReference::Uuid(uuid)),
+            Err(error) => {
+                if !is_not_found(&error) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if let Some(code) = ibcmd_1c_vocab::picture_code(name) {
+        return Ok(MxlPictureReference::Code(code));
+    }
+    ibcmd_1c_vocab::standard_picture_uuid(&format!("StdPicture.{name}"))
+        .map(|uuid| MxlPictureReference::Uuid(uuid.to_owned()))
+        .ok_or_else(|| anyhow!("picture ref v8ui:{name} needs the configuration"))
+}
+
 /// Resolve an MXL picture name to a UUID. A declared common picture has
 /// priority over the platform vocabulary. Only an absent file permits the
 /// built-in fallback, so a damaged common picture remains an error.
 pub fn resolve_mxl_picture_uuid(name: &str, source: Option<&dyn MetadataSource>) -> Result<String> {
-    let builtin =
-        || ibcmd_1c_vocab::standard_picture_uuid(&format!("StdPicture.{name}")).map(str::to_owned);
-    let Some(source) = source else {
-        return builtin().ok_or_else(|| anyhow!("picture ref v8ui:{name} needs the configuration"));
-    };
-    source
-        .resolve_common_picture_uuid(&format!("CommonPicture.{name}"))
-        .or_else(|error| {
-            if is_not_found(&error) {
-                builtin().ok_or(error)
-            } else {
-                Err(error)
-            }
-        })
+    match resolve_mxl_picture(name, source)? {
+        MxlPictureReference::Uuid(uuid) => Ok(uuid),
+        MxlPictureReference::Code(_) => Err(anyhow!(
+            "picture ref v8ui:{name} is stored by a code, not by a uuid"
+        )),
+    }
 }
 
 /// Whether reading the tree failed because a file or a folder is not there.

@@ -2440,12 +2440,6 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             Some(WINDOWS_COLORS_NS) => {
                 let code = ibcmd_1c_vocab::windows_color::by_name(name)
                     .ok_or_else(|| anyhow!("windows colour {name} has no stored code"))?;
-                // `0` is the MXL palette's unset marker, not `ScrollBar`: the
-                // reader resolves a zero slot by position, so storing it here
-                // would lose the colour without an error.
-                if code == 0 {
-                    bail!("windows colour {name} is the palette's unset marker");
-                }
                 Ok((format!("{{3,1,{{{code}}}}}"), None))
             }
             _ => bail!("colour {spelled} names an unknown namespace"),
@@ -2779,19 +2773,20 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
     }
 
     /// A picture reference as the record stores it.
+    ///
+    /// `v8ui:` is shared by the platform's own pictures and a configuration's
+    /// common pictures, so a declared common picture wins; a platform icon is
+    /// stored by its negative code, everything else by a uuid.
     fn picture_reference(&self, reference: &str) -> Result<String> {
         let name = reference
             .strip_prefix("v8ui:")
             .ok_or_else(|| anyhow!("picture ref {reference} has no writer"))?;
-        match name {
-            "Print" => return Ok("{-13}".to_string()),
-            "InputFieldCalculator" => return Ok("{-6}".to_string()),
-            "Information" => return Ok("{0,4b54770b-d069-4c0e-9b17-5cc2a01134d9}".to_string()),
-            "SaveFile" => return Ok("{0,818ab7d0-4654-4542-bd5e-fd9d1352b5a1}".to_string()),
-            _ => {}
+        match ibcmd_metadata_blob::resolve_mxl_picture(name, self.source)? {
+            ibcmd_metadata_blob::MxlPictureReference::Code(code) => Ok(format!("{{{code}}}")),
+            ibcmd_metadata_blob::MxlPictureReference::Uuid(uuid) => {
+                Ok(format!("{{0,{}}}", uuid.to_ascii_lowercase()))
+            }
         }
-        let uuid = ibcmd_metadata_blob::resolve_mxl_picture_uuid(name, self.source)?;
-        Ok(format!("{{0,{}}}", uuid.to_ascii_lowercase()))
     }
 }
 

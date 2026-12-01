@@ -384,6 +384,14 @@ pub fn picture_code(name: &str) -> Option<i64> {
         .find_map(|(candidate, code)| (*candidate == bare).then_some(*code))
 }
 
+/// The name a stored negative picture code stands for, `None` for a code the
+/// table has not measured. The inverse of [`picture_code`].
+pub fn picture_name(code: i64) -> Option<&'static str> {
+    PICTURE_CODES
+        .iter()
+        .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
+}
+
 /// The code a command group stores for its own icon.
 pub const COMMAND_GROUP_PICTURE_CODES: &[(&str, i32)] = &[("StdPicture.Print", -13)];
 

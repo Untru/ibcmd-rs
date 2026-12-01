@@ -2191,13 +2191,22 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
     locate_moxel_style_ref_palette_span(&fields, object_refs).map_err(|()| {
         MxlDiagnostic::decoder(
             "mxl.decoder.canonical-ir",
-            "native MOXCEL palette contains an unsupported web colour",
+            "native MOXCEL palette contains a colour code the vocabulary cannot name",
         )
     })?;
     if !moxel_palette_overrides_are_supported(&fields, object_refs) {
         return Err(MxlDiagnostic::decoder(
             "mxl.decoder.canonical-ir",
             "native MOXCEL palette override contains an unsupported web colour",
+        ));
+    }
+    // A drawing the reader cannot decode is a lost shape, not an absent one:
+    // the record says a `<drawing>` the document carries, so the whole decode
+    // fails instead of exporting the document without it.
+    if let Some(rejected) = moxel_undecodable_drawing(&fields, object_refs) {
+        return Err(MxlDiagnostic::decoder(
+            "mxl.decoder.canonical-ir",
+            format!("native MOXCEL drawing record cannot be decoded: {rejected}"),
         ));
     }
     Ok(parse_moxel_spreadsheet_fields(
@@ -5529,7 +5538,17 @@ const MAX_MOXEL_LINE_TABLE_ENTRIES: usize = 2048;
 const MAX_MOXEL_LINE_WIDTH: usize = 1024;
 
 /// Drawing-line ordinals are independent of cell-line ordinals.
-pub const MOXEL_DRAWING_LINE_STYLES: &[&str] = &["None", "Solid", "Dashed", "Dotted", "DashDotted"];
+pub const MOXEL_DRAWING_LINE_STYLES: &[&str] = &[
+    "None",
+    "Solid",
+    "Dashed",
+    "Dotted",
+    "DashDotted",
+    // Code 5. The platform's own body for a `DashDottedDotted` drawing line
+    // stores `{0},5,…` (matrix case `LineDrawingDashDottedDotted`, 8.3.27.2214),
+    // and the palette reader must answer the same name back.
+    "DashDottedDotted",
+];
 
 /// Decodes the document's shared line table from its own root slot.
 ///
@@ -6516,12 +6535,16 @@ fn parse_moxel_picture_with_standard_names(
         .get(2)
         .and_then(|field| split_1c_braced_fields(field, 0))
         .and_then(|picture_ref| {
-            match picture_ref.first().map(|field| field.trim()) {
-                Some("-13") => return Some("v8ui:Print".to_string()),
-                Some("-6") => return Some("v8ui:InputFieldCalculator".to_string()),
-                _ => {}
+            // The platform's own icons are stored by a negative code; the
+            // vocabulary answers the name the XML spells for every measured
+            // code, so a code the table does not know is not renamed.
+            let first = picture_ref.first().map(|field| field.trim());
+            if let Some(code) = first.and_then(|field| field.parse::<i64>().ok()) {
+                if code < 0 {
+                    return ibcmd_1c_vocab::picture_name(code).map(|name| format!("v8ui:{name}"));
+                }
             }
-            if picture_ref.first().map(|field| field.trim()) != Some("0") {
+            if first != Some("0") {
                 return None;
             }
             let uuid = parse_uuid_field(picture_ref.get(1)?.trim())?;
@@ -6603,6 +6626,63 @@ pub fn parse_moxel_drawings(
         drawings.push(drawing);
     }
     drawings
+}
+
+/// The first root field that carries a drawing's whole head but cannot be
+/// decoded.
+///
+/// `parse_moxel_drawings` skips every record it cannot parse, which is right
+/// for a field that merely happens to hold twelve members; a field that carries
+/// the complete drawing head is a drawing, and dropping it silently loses a
+/// shape from the exported document. The platform's `Макеты/Макет1`
+/// (8.3.27.2214) exposed six such losses at once -- `Ellipse`, `Chart`,
+/// `GanttChart`, `PivotChart`, `Dendrogram` and `GeographicalSchema` -- while
+/// the export reported success.
+fn moxel_undecodable_drawing(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+) -> Option<String> {
+    for field in fields {
+        let Some(parts) = split_1c_braced_fields(field, 0) else {
+            continue;
+        };
+        if !moxel_drawing_head(&parts) {
+            continue;
+        }
+        if parse_moxel_drawing(field, object_refs).is_none() {
+            return Some(field.chars().take(96).collect());
+        }
+    }
+    None
+}
+
+/// Whether a record carries a drawing's own head: the member record, the eight
+/// arithmetic geometry slots and the id.
+///
+/// A cell note is the same record grammar under kind 6, but the platform
+/// publishes it as a note rather than as a `<drawing>`, so it is not a loss.
+fn moxel_drawing_head(parts: &[&str]) -> bool {
+    if !matches!(parts.len(), 12 | 14) {
+        return false;
+    }
+    if parse_moxel_drawing_format_record(parts.first().copied().unwrap_or("")).is_none() {
+        return false;
+    }
+    let geometry = (2..10).all(|index| {
+        parts
+            .get(index)
+            .is_some_and(|value| value.trim().parse::<i32>().is_ok())
+    });
+    if !geometry {
+        return false;
+    }
+    if !parts
+        .get(10)
+        .is_some_and(|value| value.trim().parse::<usize>().is_ok())
+    {
+        return false;
+    }
+    !(parts.len() == 14 && parts.get(1).map(|value| value.trim()) == Some("6"))
 }
 
 /// Members the drawing's leading record may carry, keyed by the mask bit that
@@ -6729,6 +6809,12 @@ pub fn parse_moxel_drawing(
             "1" => "Line",
             "2" => "Rectangle",
             "3" => "Text",
+            // Kind 7 is an ellipse. Evidence: platform 8.3.27.2214's own
+            // `Макеты/Макет1` stores `{0,21},7,2,8,60,42,3,14,84,3,3,0` as
+            // drawing id 3 and exports it `<drawingType>Ellipse</drawingType>`;
+            // that template carries one drawing of every kind and is the only
+            // measured record with kind 7.
+            "7" => "Ellipse",
             _ => return None,
         };
         // The tail-less record keeps its own `autoSize` in the slot the picture
@@ -10800,13 +10886,22 @@ pub fn parse_moxel_style_refs(
             }
         }
     }
+    // In the report palette the zeroed Windows slots are placeholders, not
+    // `ScrollBar`: the platform publishes `FormTextColor` for slot 1 there.
     if style_refs.len() >= 5
-        && style_refs.first().is_some_and(Option::is_none)
-        && style_refs.get(1).is_some_and(Option::is_none)
         && style_refs.get(2).and_then(|slot| slot.as_deref()) == Some("style:ReportLineColor")
         && style_refs.get(4).and_then(|slot| slot.as_deref()) == Some("auto")
     {
-        style_refs[1] = Some("style:FormTextColor".to_string());
+        for slot in &mut style_refs {
+            if slot.as_deref() == Some("windows:ScrollBar") {
+                *slot = None;
+            }
+        }
+        if style_refs.first().is_some_and(Option::is_none)
+            && style_refs.get(1).is_some_and(Option::is_none)
+        {
+            style_refs[1] = Some("style:FormTextColor".to_string());
+        }
     }
     style_refs
 }
@@ -10959,16 +11054,48 @@ fn locate_moxel_style_ref_palette_in(
     Ok(candidates.pop())
 }
 
-/// Locate a complete typed run even when a web ordinal cannot be named.
+/// Locate a complete typed run even when one of its codes cannot be named.
 /// The unresolved slot is rejected before formats can use compact defaults.
 fn parse_moxel_palette_slot_for_location(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Option<String>> {
     parse_moxel_style_ref_slot(text, object_refs).or_else(|| {
-        let (kind, payload) = moxel_style_ref_slot_fields(text)?;
-        (kind == "2" && payload.len() == 1).then_some(None)
+        // A structurally complete slot whose code the vocabulary does not name
+        // still belongs to the run. Keeping it here lets the strict pass below
+        // refuse the whole palette instead of the run silently disappearing --
+        // which is what happened when only an unresolved web slot was kept: an
+        // unknown Windows ordinal made every colour of the palette vanish.
+        moxel_style_ref_slot_is_typed(text).then_some(None)
     })
+}
+
+/// Whether the text has the shape of a palette slot, whatever its colour code
+/// means. Only the shape is checked: a code outside the tables is exactly the
+/// case the strict pass has to refuse, so the code itself is deliberately not
+/// parsed here -- an ordinal past `i32` still has to reach that pass.
+fn moxel_style_ref_slot_is_typed(text: &str) -> bool {
+    // The 8.5 palette slot: `{4,4,{index},5}`.
+    if let Some(fields) = split_1c_braced_fields(text, 0)
+        && fields.len() == 4
+        && fields[0].trim() == "4"
+        && fields[1].trim() == "4"
+        && fields[3].trim() == "5"
+        && let Some(payload) = split_1c_braced_fields(fields[2], 0)
+    {
+        return payload.len() == 1;
+    }
+    let Some((kind, payload)) = moxel_style_ref_slot_fields(text) else {
+        return false;
+    };
+    match kind {
+        // A single code: RGB, a Windows ordinal, a web ordinal or a style-item
+        // code. The code may be unknown; the slot is still a colour slot.
+        "0" | "1" | "2" => payload.len() == 1,
+        "3" => payload.len() == 1 || (payload.len() == 2 && payload[0].trim() == "0"),
+        "4" => payload.len() == 1 && payload[0].trim() == "0",
+        _ => false,
+    }
 }
 
 /// The palette-override container is one count-prefixed table of
@@ -11110,16 +11237,13 @@ pub fn parse_moxel_style_ref_slot(
             .filter(|value| value.trim().parse::<u32>().is_ok())
             .and_then(|value| parse_moxel_style_color(value.trim()))
             .map(Some),
-        // Kind 1 is a Windows system colour, named by its ordinal. `0` is the
-        // palette's unset marker and answers `Some(None)`; a code the table
-        // does not name leaves the slot unresolved, not empty.
+        // Kind 1 is a Windows system colour, named by its ordinal. `0` is
+        // `ScrollBar` -- the platform's own template writes
+        // `d3p1:ScrollBar` for it -- and a code the table does not name leaves
+        // the slot unresolved, not empty.
         "1" if payload.len() == 1 => {
             let code: i32 = payload.first()?.trim().parse().ok()?;
-            if code == 0 {
-                Some(None)
-            } else {
-                parse_moxel_windows_color(code).map(Some)
-            }
+            parse_moxel_windows_color(code).map(Some)
         }
         "2" if payload.len() == 1 => payload
             .first()
@@ -11293,14 +11417,9 @@ pub fn moxel_embedded_style_ref_for_uuid(
 /// | 4 | `MenuBar` | 2 | 1, 1 |
 /// | 11 | `InactiveBorder` | 6 | 1 each |
 fn parse_moxel_windows_color(code: i32) -> Option<String> {
-    // `0` is the MXL palette's unset marker, not its `ScrollBar`: a palette
-    // whose slots are zeroed is resolved by position
-    // (`parse_moxel_style_refs`), and form bodies -- a different layer -- are
-    // where the platform publishes `win:ScrollBar` for the same code. An
-    // ordinal outside the table stays unresolved.
-    if code == 0 {
-        return None;
-    }
+    // `0` is the platform's `ScrollBar` (its own template writes
+    // `d3p1:ScrollBar` for it). An ordinal outside the table stays
+    // unresolved.
     let name = ibcmd_1c_vocab::windows_color::by_code(code)?;
     Some(format!("windows:{name}"))
 }
@@ -15744,7 +15863,7 @@ mod moxel_exact_parity_tests {
     }
 
     #[test]
-    fn windows_slots_keep_the_unset_marker_and_refuse_unknown_ordinals() {
+    fn windows_slots_name_every_ordinal_and_refuse_unknown_ones() {
         let refs = BTreeMap::new();
         assert_eq!(
             parse_moxel_style_ref_slot("{3,1,{-1}}", &refs)
@@ -15758,11 +15877,81 @@ mod moxel_exact_parity_tests {
                 .as_deref(),
             Some("windows:MiddleGradientInactiveCaption")
         );
-        assert_eq!(parse_moxel_style_ref_slot("{3,1,{0}}", &refs), Some(None));
+        // Code 0 is the platform's own `ScrollBar`: the `Макеты/Макет1` body
+        // stores `{3,1,{0}}` and the platform exports `d3p1:ScrollBar`.
+        assert_eq!(
+            parse_moxel_style_ref_slot("{3,1,{0}}", &refs)
+                .flatten()
+                .as_deref(),
+            Some("windows:ScrollBar")
+        );
         assert_eq!(parse_moxel_style_ref_slot("{3,1,{-3}}", &refs), None);
         assert_eq!(parse_moxel_style_ref_slot("{3,1,{999}}", &refs), None);
         // `-18` is the standard control border, not a colour.
         assert_eq!(parse_moxel_style_ref_slot("{3,3,{-18}}", &refs), None);
+    }
+
+    /// An unknown colour code must refuse the palette, not make it disappear:
+    /// the run is still recognisable as a typed palette, so the strict pass
+    /// reaches it and answers `Err`, which the decoder turns into a failure.
+    #[test]
+    fn an_unknown_windows_code_refuses_the_whole_palette() {
+        let refs = BTreeMap::new();
+        let fields = ["1", "{3,1,{999}}"];
+        assert_eq!(locate_moxel_style_ref_palette_span(&fields, &refs), Err(()));
+        // A known code with the same shape locates.
+        let known = ["1", "{3,1,{0}}"];
+        assert!(locate_moxel_style_ref_palette_span(&known, &refs).is_ok());
+    }
+
+    /// The report palette keeps its zeroed Windows slots as placeholders and
+    /// synthesises `FormTextColor` in slot 1; it must not publish `ScrollBar`
+    /// there, which is what code 0 now means elsewhere.
+    #[test]
+    fn the_report_palette_keeps_zero_windows_slots_as_placeholders() {
+        let refs = BTreeMap::new();
+        let fields = [
+            "5",
+            "{3,1,{0}}",
+            "{3,1,{0}}",
+            "{3,3,{-28}}",
+            "{3,1,{0}}",
+            "{3,4,{0}}",
+        ];
+        let palette = parse_moxel_style_refs(&fields, &refs);
+        assert_eq!(
+            palette,
+            vec![
+                None,
+                Some("style:FormTextColor".to_string()),
+                Some("style:ReportLineColor".to_string()),
+                None,
+                Some("auto".to_string()),
+            ]
+        );
+    }
+
+    /// Kind 7 is an ellipse: the platform stores it in the tail-less record and
+    /// exports `<drawingType>Ellipse</drawingType>`.
+    #[test]
+    fn an_ellipse_drawing_record_decodes() {
+        let drawing = parse_moxel_drawing("{\n{0,21},7,2,8,60,42,3,14,84,3,3,0}", &BTreeMap::new())
+            .expect("ellipse drawing");
+        assert_eq!(drawing.id, 3);
+        assert!(matches!(drawing.kind, MoxelDrawingKind::Shape("Ellipse")));
+    }
+
+    /// A record with the full drawing head that cannot be decoded is reported,
+    /// so the document fails instead of exporting without the shape.
+    #[test]
+    fn an_undecodable_drawing_is_reported() {
+        let field = "{{0,21},10,2,17,177,3,4,21,21,9,5,\
+a8b97779-1a4b-4059-b09c-807f86d2a461,{0},0}";
+        let fields = [field];
+        assert!(moxel_undecodable_drawing(&fields, &BTreeMap::new()).is_some());
+        // A note (kind 6) is not a `<drawing>` and is not a loss.
+        let note = "{{0,21},6,2,8,60,42,3,14,84,3,3,0,{0}}";
+        assert!(moxel_undecodable_drawing(&[note], &BTreeMap::new()).is_none());
     }
 
     #[test]
