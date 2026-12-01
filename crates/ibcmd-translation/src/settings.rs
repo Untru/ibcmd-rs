@@ -20,7 +20,7 @@ impl StoragePreferences {
     /// Read an explicitly configured storage order. A missing settings file
     /// or read field leaves the caller's profile in control of lookup order.
     pub fn read(project_root: &Path) -> Result<Option<Self>, DictionaryError> {
-        let settings = project_root.join(".settings/translation_storages.yml");
+        let settings = project_root.join(ibcmd_edt::TRANSLATION_STORAGES_PATH);
         match fs::symlink_metadata(&settings) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(DictionaryError::file(&settings, err.to_string())),

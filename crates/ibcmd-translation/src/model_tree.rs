@@ -377,6 +377,21 @@ pub fn translate_model_trees(
         }
         trees.push(SourceTree::new(entries).map_err(|error| format!("{}: {error}", input.owner))?);
     }
+    // Variables and parameters are local to BSL and cannot rename XML references.
+    for (module, output) in modules.iter().zip(bsl) {
+        changes.extend(output.variable_renames.into_iter().map(|rename| {
+            let source = format!("{}.{}", rename.scope, rename.binding.source);
+            let target = format!("{}.{}", rename.scope, rename.binding.target);
+            ModelTreeChange {
+                owner: inputs[module.owner].owner.to_owned(),
+                source: format!("{}.{source}", module.resource),
+                target: format!("{}.{target}", module.resource),
+                line: Some(rename.binding.line),
+                source_path: module.file.path().clone(),
+                dictionary_key: format!("{source}.Name"),
+            }
+        }));
+    }
     Ok(ModelTreeOutput {
         trees,
         changes,

@@ -383,7 +383,8 @@ fn edt_to_xml(
             "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
         ) {
             codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
-        } else if !entry.path.starts_with(provenance::PREFIX)
+        } else if entry.path != crate::TRANSLATION_STORAGES_PATH
+            && !entry.path.starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(&entry.path)
         {
             return Err(EdtError::new(format!(
@@ -569,7 +570,7 @@ fn restore(
     let generated = project
         .entries
         .iter()
-        .filter(|entry| !entry.path.starts_with(provenance::PREFIX))
+        .filter(|entry| provenance::affects_snapshot(&entry.path))
         .map(|entry| (entry.path.clone(), disk::hex(entry.digest)))
         .collect::<std::collections::BTreeMap<_, _>>();
     if generated != manifest.generated || provenance::semantic_digest(config)? != manifest.semantics

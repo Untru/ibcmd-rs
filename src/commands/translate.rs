@@ -13,7 +13,7 @@ use ibcmd_translation::{
     DictionaryLocation, DictionaryProject, Domain, Inventory, KeyCase, Lookup, ModelTreeInput,
     ModelTreeOptions, NstrOptions, Outcome, PreviewEntry, PreviewOptions, PreviewStatus, Storage,
     StoragePreferences, TranslationLocation, apply_xml_translations, preview, resolve,
-    translate_model_trees, translate_nstr,
+    translate_model_trees, translate_nstr, validate_interface_languages,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cli::{CfArgs, CfBootstrapArgs, CfCommands, CfRevision},
-    conversion::{TemporaryDirectory, normalized_absolute, prepare_edt_import_stage},
+    conversion::{TemporaryDirectory, prepare_edt_import_stage},
     legacy_version::InfobaseConfigSourceVersion,
     platform::PlatformSpec,
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
@@ -170,14 +170,17 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
 }
 
 fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<Option<PathBuf>> {
-    if let Some(destination) = args.output.as_deref().or(args.build.as_deref()) {
-        validate_destination(
-            destination,
-            &args.input,
-            args.base.as_deref(),
-            &args.dictionary_projects,
-        )?;
-    }
+    let requested_destination = args.output.as_ref().or(args.build.as_ref());
+    let publication = requested_destination
+        .map(|path| {
+            validate_destination(
+                path,
+                &args.input,
+                args.base.as_deref(),
+                &args.dictionary_projects,
+            )
+        })
+        .transpose()?;
     ensure!(
         args.mode != TranslationMode::Model || args.target_languages.len() == 1,
         "model mode requires exactly one target language"
@@ -252,6 +255,8 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             let inventory = preview(&tree, &projects, &options).map_err(anyhow::Error::msg)?;
             check_inventory(args, report, inventory, None)?;
             if args.dry_run {
+                validate_interface_languages(&tree, base.as_ref(), &options)
+                    .map_err(anyhow::Error::msg)?;
                 return Ok(None);
             }
             translate_interface(&tree, base.as_ref(), &projects, &options)?
@@ -276,12 +281,13 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     } else {
         translated
     };
-    if let Some(output) = &args.output {
+    let output = requested_destination.context("expected an output action")?;
+    let destination = publication.context("expected a validated destination")?;
+    if args.output.is_some() {
         profile.validate(args.source_format, &translated)?;
-        SourceTreeWriter::publish_new(&translated, output)?;
+        SourceTreeWriter::publish_new(&translated, &destination)?;
         return Ok(Some(output.clone()));
     }
-    let output = args.build.as_ref().context("expected an output action")?;
     let platform = args.platform.context("a build requires --platform")?;
     ensure!(
         platform.xml_version() == profile.xml,
@@ -289,18 +295,6 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     );
     let stage = TemporaryDirectory::new("translation")?;
     let staged_source = stage.path().join("source");
-    let translated = if args.source_format == SourceFormat::Edt {
-        SourceTree::new(
-            translated
-                .entries()
-                .iter()
-                .filter(|entry| entry.path().as_str() != ".settings/translation_storages.yml")
-                .cloned()
-                .collect(),
-        )?
-    } else {
-        translated
-    };
     SourceTreeWriter::publish_new(&translated, &staged_source)?;
     let edt = if args.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage(
@@ -316,7 +310,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     super::cf::run(CfArgs {
         command: CfCommands::Bootstrap(CfBootstrapArgs {
             source_dir: build_source.to_owned(),
-            output: output.clone(),
+            output: destination,
             platform: Some(platform),
             source_version: profile.xml,
             target_profile: String::new(),
@@ -848,23 +842,37 @@ fn validate_destination(
     input: &Path,
     base: Option<&Path>,
     dictionaries: &[PathBuf],
-) -> Result<()> {
-    match fs::symlink_metadata(destination) {
+) -> Result<PathBuf> {
+    let name = destination
+        .file_name()
+        .context("destination has no file name")?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)
+        .with_context(|| format!("could not resolve destination parent: {}", parent.display()))?;
+    let resolved = parent.join(name);
+    match fs::symlink_metadata(&resolved) {
         Ok(_) => bail!("destination already exists: {}", destination.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.into()),
     }
-    let resolved = normalized_absolute(destination);
     for protected in std::iter::once(input)
         .chain(base)
         .chain(dictionaries.iter().map(PathBuf::as_path))
     {
-        let protected = normalized_absolute(protected);
+        let protected = fs::canonicalize(protected).with_context(|| {
+            format!(
+                "could not resolve translation root: {}",
+                protected.display()
+            )
+        })?;
         ensure!(
             !resolved.starts_with(&protected) && !protected.starts_with(&resolved),
             "destination must be separate from the source and dictionary roots: {}",
             destination.display()
         );
     }
-    Ok(())
+    Ok(resolved)
 }
