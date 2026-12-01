@@ -1,5 +1,6 @@
 use crate::{
-    DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, TranslationEntry, resolve,
+    DictionaryProject, Domain, KeyCase, Lookup, NstrOptions, NstrStatus, Outcome, Storage,
+    TranslationEntry, preview_nstr, resolve,
 };
 use ibcmd_edt::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
@@ -36,6 +37,7 @@ pub enum PreviewStatus {
     Conflict,
     Unsupported,
     ReadError,
+    InvalidTranslation,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -44,6 +46,8 @@ pub struct TranslationLocation {
     pub resource: String,
     pub key: Option<String>,
     pub source_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -91,6 +95,9 @@ impl fmt::Display for Inventory {
             if let Some(key) = &entry.location.key {
                 write!(f, " {key}")?;
             }
+            if let Some(line) = &entry.location.line {
+                write!(f, " ({}:{line})", entry.location.source_path)?;
+            }
             if let Some(lang) = &entry.target_language {
                 write!(f, " [{lang}]")?;
             }
@@ -112,6 +119,15 @@ pub fn preview(
     tree: &SourceTree,
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
+) -> Result<Inventory, String> {
+    preview_selected(tree, projects, options, |_| true)
+}
+
+pub(crate) fn preview_selected(
+    tree: &SourceTree,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+    include: impl Fn(TranslationResourceKind) -> bool,
 ) -> Result<Inventory, String> {
     let owner = options.owners.first().ok_or("missing translation owner")?;
     let source_language = options.source_language.to_ascii_lowercase();
@@ -164,17 +180,11 @@ pub fn preview(
             continue;
         };
         let context = resource.dictionary_path.as_str();
-        if !in_scope(context, options.scopes) {
+        if !include(resource.kind) || !in_scope(context, options.scopes) {
             continue;
         }
         if resource.kind == TranslationResourceKind::Module {
-            entries.push(file_diagnostic(
-                owner,
-                file.path(),
-                context,
-                PreviewStatus::Unsupported,
-                "BSL string and symbol extraction is unavailable",
-            ));
+            entries.extend(preview_module(file, owner, context, projects, options));
             continue;
         }
         if options.domain == Domain::Model
@@ -199,6 +209,7 @@ pub fn preview(
                                 resource: context.to_owned(),
                                 key: Some(key.clone()),
                                 source_path: file.path().as_str().to_owned(),
+                                line: None,
                             },
                             target_language: Some(target.clone()),
                             source: None,
@@ -240,15 +251,89 @@ pub fn preview(
             &a.location.key,
             &a.target_language,
             &a.location.source_path,
+            a.location.line,
         )
             .cmp(&(
                 &b.location.resource,
                 &b.location.key,
                 &b.target_language,
                 &b.location.source_path,
+                b.location.line,
             ))
     });
     Ok(Inventory { entries })
+}
+
+fn preview_module(
+    file: &ibcmd_xml::source_tree::SourceEntry,
+    owner: &str,
+    context: &str,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Vec<PreviewEntry> {
+    let diagnostic = |status, detail| file_diagnostic(owner, file.path(), context, status, detail);
+    if options.domain == Domain::Model {
+        return vec![diagnostic(
+            PreviewStatus::Unsupported,
+            "BSL model symbols have no verified extraction",
+        )];
+    }
+    let module = match std::str::from_utf8(file.bytes()) {
+        Ok(module) => module,
+        Err(error) => return vec![diagnostic(PreviewStatus::ReadError, &error.to_string())],
+    };
+    let nstr = NstrOptions {
+        resource: context,
+        owners: options.owners,
+        source_language: options.source_language,
+        target_languages: options.target_languages,
+        storages: options.storages,
+        key_case: options.key_case,
+    };
+    let findings = match preview_nstr(module, projects, &nstr) {
+        Ok(findings) => findings,
+        Err(error) => {
+            let mut entry = diagnostic(PreviewStatus::ReadError, &error.message);
+            entry.location.line = Some(error.line);
+            return vec![entry];
+        }
+    };
+    findings
+        .into_iter()
+        .map(|finding| PreviewEntry {
+            location: TranslationLocation {
+                owner: owner.to_owned(),
+                resource: context.to_owned(),
+                key: finding.key,
+                source_path: file.path().as_str().to_owned(),
+                line: Some(finding.line),
+            },
+            target_language: finding.target_language,
+            source: finding.source,
+            previous: finding.previous,
+            value: finding.value,
+            status: match finding.status {
+                NstrStatus::Translated => PreviewStatus::Translated,
+                NstrStatus::Unchanged => PreviewStatus::Unchanged,
+                NstrStatus::Missing => PreviewStatus::Missing,
+                NstrStatus::MissingSource => PreviewStatus::MissingSource,
+                NstrStatus::Empty => PreviewStatus::Empty,
+                NstrStatus::Unsupported => PreviewStatus::Unsupported,
+                NstrStatus::Conflict => PreviewStatus::Conflict,
+                NstrStatus::InvalidTranslation => PreviewStatus::InvalidTranslation,
+            },
+            dictionary: finding
+                .origins
+                .into_iter()
+                .map(|origin| DictionaryLocation {
+                    path: origin.path,
+                    line: origin.line,
+                    key: origin.key,
+                })
+                .collect(),
+            detail: finding.description,
+        })
+        .collect()
 }
 
 fn apply_lookup(entry: &mut PreviewEntry, outcome: Outcome<'_>) {
@@ -297,6 +382,7 @@ fn file_diagnostic(
             resource: resource.to_owned(),
             key: None,
             source_path: path.as_str().to_owned(),
+            line: None,
         },
         target_language: None,
         source: None,

@@ -1,0 +1,199 @@
+use ibcmd_translation::{
+    DictionaryProject, KeyCase, NstrOptions, NstrStatus, Storage, preview_nstr, translate_nstr,
+};
+use std::fs;
+
+fn dictionary(root: &std::path::Path, entries: &str) -> DictionaryProject {
+    let file = root.join("src/CommonModules/Labels/Module_ro.lstr");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, entries).unwrap();
+    DictionaryProject::read(root, "Main").unwrap()
+}
+
+fn options() -> NstrOptions<'static> {
+    NstrOptions {
+        resource: "CommonModules/Labels/Module",
+        owners: &["Main"],
+        source_language: "en",
+        target_languages: &["ro"],
+        storages: &[Storage::Context],
+        key_case: KeyCase::Exact,
+    }
+}
+
+#[test]
+fn separate_methods_get_different_values_and_explicit_language_argument_is_preserved() {
+    let source = concat!(
+        "Function Heading() Export\r\n",
+        "\tReturn NStr(\"en = 'Order %1'; ru = 'Заказ %1'\", \"ro\");\r\n",
+        "EndFunction\r\n",
+        "\r\n",
+        "Function Shipping() Export\r\n",
+        "\tReturn NStr(\"en = 'Order %1'\");\r\n",
+        "EndFunction\r\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.Order\\ %1.Lines=Comanda %1\nMethod.Shipping.NStr.Order\\ %1.Lines=Expediere %1\n",
+    )];
+    let first = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(
+        first.text,
+        concat!(
+            "Function Heading() Export\r\n",
+            "\tReturn NStr(\"en = 'Order %1'; ru = 'Заказ %1'; ro = 'Comanda %1'\", \"ro\");\r\n",
+            "EndFunction\r\n",
+            "\r\n",
+            "Function Shipping() Export\r\n",
+            "\tReturn NStr(\"en = 'Order %1'; ro = 'Expediere %1'\");\r\n",
+            "EndFunction\r\n",
+        )
+    );
+    assert_eq!(first.findings[0].line, 2);
+    assert_eq!(first.findings[0].status, NstrStatus::Translated);
+    assert_eq!(first.findings[1].line, 6);
+    let second = translate_nstr(&first.text, &dictionaries, &options()).unwrap();
+    assert_eq!(second.text, first.text);
+    assert!(
+        second
+            .findings
+            .iter()
+            .all(|finding| finding.status == NstrStatus::Unchanged)
+    );
+}
+
+#[test]
+fn russian_nstr_and_multiline_values_preserve_quotes_and_placeholders() {
+    let source = concat!(
+        "\u{feff}Функция Заголовок() Экспорт\r\n",
+        "\tВозврат НСтр(\"en = 'O''Brien %1;\r\n",
+        "\t\t|\"\"label\"\" %2'; ru = 'Метка %1 %2'\");\r\n",
+        "КонецФункции\r\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Заголовок.NStr.O'Brien\\ %1;\\n\"label\"\\ %2.Lines=%2 anunț\\nO'Brien %1\n",
+    )];
+    let translated = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert!(translated.text.starts_with('\u{feff}'));
+    assert!(
+        translated
+            .text
+            .contains("en = 'O''Brien %1;\r\n\t\t|\"\"label\"\" %2'")
+    );
+    assert!(translated.text.contains("ru = 'Метка %1 %2'"));
+    assert!(
+        translated
+            .text
+            .contains("ro = '%2 anunț\r\n\t\t|O''Brien %1'")
+    );
+    assert_eq!(translated.findings[0].status, NstrStatus::Translated);
+    assert_eq!(
+        translate_nstr(&translated.text, &dictionaries, &options())
+            .unwrap()
+            .text,
+        translated.text
+    );
+}
+
+#[test]
+fn comments_qualified_calls_and_computed_arguments_do_not_change() {
+    let source = concat!(
+        "Procedure ShowText() Export\n",
+        "\t// NStr(\"en = 'Ignored'\")\n",
+        "\tValue = NStr(Prefix + Suffix);\n",
+        "\tOther = NStr(\"en = 'One'\" + Tail);\n",
+        "\tLocalValue = Obj.NStr(\"en = 'Ignored'\");\n",
+        "EndProcedure\n",
+    );
+    let result = translate_nstr(source, &[], &options()).unwrap();
+    assert_eq!(result.text, source);
+    assert_eq!(
+        result
+            .findings
+            .iter()
+            .map(|finding| finding.line)
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(
+        result
+            .findings
+            .iter()
+            .all(|finding| finding.status == NstrStatus::Unsupported)
+    );
+}
+
+#[test]
+fn changed_placeholder_refuses_a_module_plan() {
+    let source = "Function Heading()\n\tReturn NStr(\"en = '%%3 %1 %2'\");\nEndFunction\n";
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.%%3\\ %1\\ %2.Lines=%%3 %2\n",
+    )];
+    let error = translate_nstr(source, &dictionaries, &options())
+        .err()
+        .unwrap();
+    assert_eq!(error.line, 2);
+    assert!(error.message.contains("changed placeholders"));
+    let report = preview_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(report[0].status, NstrStatus::InvalidTranslation);
+    assert_eq!(report[0].source.as_deref(), Some("%%3 %1 %2"));
+    assert_eq!(report[0].value.as_deref(), Some("%%3 %2"));
+    assert_eq!(report[0].origins[0].line, 1);
+}
+
+#[test]
+fn preview_keeps_a_conflict_alongside_an_unrelated_call() {
+    let source = "Procedure Heading()\nMessage(NStr(\"en='Order'\"));\nMessage(NStr(\"en='Ship'; ro='Vechi'\"));\nEndProcedure\n";
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.Order.Lines=A\nMethod.Heading.NStr.Order.Lines=B\nMethod.Heading.NStr.Ship.Lines=Expediere\n",
+    )];
+    let report = preview_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(report[0].status, NstrStatus::Conflict);
+    assert_eq!(report[0].origins.len(), 2);
+    assert_eq!(report[1].status, NstrStatus::Translated);
+    assert_eq!(report[1].previous.as_deref(), Some("Vechi"));
+    assert_eq!(report[1].value.as_deref(), Some("Expediere"));
+    assert!(translate_nstr(source, &dictionaries, &options()).is_err());
+}
+
+#[test]
+fn percent_escape_is_literal_and_placeholder_order_can_change() {
+    let source = "Function Heading()\n\tReturn NStr(\"en = '%%3 %1 %2'\");\nEndFunction\n";
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.%%3\\ %1\\ %2.Lines=%2 procent %%3 %1\n",
+    )];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert!(result.text.contains("ro = '%2 procent %%3 %1'"));
+}
+
+#[test]
+fn a_module_method_with_the_platform_name_blocks_builtin_assumption() {
+    let source = concat!(
+        "Function NStr(Value) Export\n",
+        "\tReturn Value;\n",
+        "EndFunction\n",
+        "\n",
+        "Function Heading()\n",
+        "\tReturn NStr(\"en = 'Order %1'\");\n",
+        "EndFunction\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.Order\\ %1.Lines=Comanda %1\n",
+    )];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(result.text, source);
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].status, NstrStatus::Unsupported);
+    assert_eq!(result.findings[0].line, 6);
+}

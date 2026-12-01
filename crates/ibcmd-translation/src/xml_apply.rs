@@ -1,8 +1,8 @@
 use crate::inventory::{
     canonical_field, child, children, field_key, form_member, leaf_text, metadata_properties,
-    nested_edt_form_prefix,
+    nested_edt_form_prefix, preview_selected,
 };
-use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus, preview};
+use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
 use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
@@ -29,7 +29,9 @@ pub fn apply_xml_translations(
     if options.domain != Domain::Interface {
         return Err("XML interface translation requires the interface domain".into());
     }
-    let inventory = preview(tree, projects, options)?;
+    let inventory = preview_selected(tree, projects, options, |kind| {
+        kind != TranslationResourceKind::Module
+    })?;
     let mut languages = registered_languages(tree, options.format)?;
     if let Some(base) = base {
         languages.extend(registered_languages(base, options.format)?);
