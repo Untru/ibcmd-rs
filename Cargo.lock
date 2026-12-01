@@ -748,6 +748,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "ibcmd-1c-text",
+ "ibcmd-1c-vocab",
  "ibcmd-cf",
  "ibcmd-core",
  "ibcmd-module-blob",
@@ -918,6 +919,7 @@ name = "ibcmd-form-native"
 version = "0.1.0"
 dependencies = [
  "ibcmd-1c-text",
+ "ibcmd-1c-vocab",
 ]
 
 [[package]]
@@ -1019,6 +1021,7 @@ name = "ibcmd-moxel"
 version = "0.1.0"
 dependencies = [
  "ibcmd-1c-text",
+ "ibcmd-1c-vocab",
  "ibcmd-schema",
  "serde",
 ]
