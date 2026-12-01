@@ -63,6 +63,19 @@ same owner proves original process completion, both pipes, its exclusive
 journal and private process/listener absence through owned cold shutdown.
 A no-op source or activation still proves that cold shutdown before returning.
 
+Allow space in the worker port range for both workers and the manager helpers
+when clients need a fast switch. In the 2342 lab, four worker ports were
+occupied and the replacement had to wait to reuse the original port. With
+the larger range the replacement listened on another port while the original
+was serving. Both ordinary publications delivered the new marker to the
+original client. See the [same-client measurements](evidence/issue409-worker-current.md).
+
+The owner sends one turn-off command and observes the rotation under one
+timeout budget. While both workers are present, it checks their identities;
+completion requires the original process handle to have signalled exit and
+the sole replacement to belong to the same target. A timeout after commit
+retains that publication state for recovery.
+
 If creation returns `Retained`, or registration, source staging, publication,
 handoff or cold proof fails, the command prints a nonsecret `managed UNKNOWN`
 location/phase diagnostic and stays resident. It keeps the original runtime,

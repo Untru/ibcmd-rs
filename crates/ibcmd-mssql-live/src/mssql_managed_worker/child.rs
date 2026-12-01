@@ -571,15 +571,24 @@ impl KernelProcess {
     }
 
     pub(crate) fn require_exited(&self) -> Result<()> {
+        if self.has_exited()? {
+            return Ok(());
+        }
+        bail!("original shutdown descendant exit unproved");
+    }
+
+    pub(crate) fn has_exited(&self) -> Result<bool> {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::System::Threading::WaitForSingleObject;
-            if unsafe { WaitForSingleObject(self.handle.as_raw_handle() as _, 0) } == 0 {
-                return Ok(());
+            match unsafe { WaitForSingleObject(self.handle.as_raw_handle() as _, 0) } {
+                0 => return Ok(true),
+                258 => return Ok(false),
+                _ => {}
             }
         }
-        bail!("original shutdown descendant exit unproved");
+        bail!("original managed descendant handle wait unproved");
     }
 
     pub(crate) fn stop_exact(&self, row: &CensusIdentity, timeout: Duration) -> Result<()> {
@@ -616,6 +625,10 @@ impl KernelProcess {
                 bail!("original managed descendant exited or handle wait unproved");
             }
         }
+        self.require_census_identity(row)
+    }
+
+    pub(crate) fn require_census_identity(&self, row: &CensusIdentity) -> Result<()> {
         let end = row
             .birth_filetime
             .checked_add(9)

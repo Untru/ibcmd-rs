@@ -457,15 +457,38 @@ pub fn create(options: CreatorOptions) -> Result<Creation> {
     }
 }
 
-impl OwnedRuntime for NativeRuntime {
-    fn observe(&mut self) -> Result<Observation> {
+type WorkingProcess = (Uuid, ProcessIdentity);
+
+struct WorkerObservation {
+    observation: Observation,
+    workers: Vec<WorkingProcess>,
+    stable_census: bool,
+}
+
+impl NativeRuntime {
+    fn observe_workers(&mut self, retiring: Option<&WorkingProcess>) -> Result<WorkerObservation> {
         self.rac.check()?;
         self.pwsh.check()?;
         self.require_admins()?;
         if !self.authenticated_boundary {
             bail!("managed administration boundary is not independently proved");
         }
+        let cluster = self.binding.cluster;
+        let args = |what: &str| {
+            vec![
+                what.to_owned(),
+                "list".into(),
+                format!("--cluster={cluster}"),
+            ]
+        };
         let first = self.census()?;
+        // Bracket the transition RAC list with the two owned process censuses.
+        // A newly listed worker can then be bound to the second census.
+        let transition_processes = if retiring.is_some() {
+            Some(blocks(&self.rac(args("process"), false, true)?)?)
+        } else {
+            None
+        };
         let second = self.census()?;
         for (anchor, expected) in [
             (&mut self.agent, &self.binding.agent),
@@ -487,30 +510,49 @@ impl OwnedRuntime for NativeRuntime {
         }
         let owned_first = self.descendants(&first)?;
         let owned = self.descendants(&second)?;
-        if owned_first.len() != owned.len() {
-            bail!("managed ancestry changed during observation");
-        }
-        for p in &owned {
-            let old = owned_first
-                .iter()
-                .find(|old| old.pid == p.pid)
-                .context("managed ancestry process drift")?;
-            if old.parent != p.parent
-                || old.birth_filetime != p.birth_filetime
-                || old.executable != p.executable
-                || old.command != p.command
-            {
-                bail!("managed ancestry complete identity drift");
+        let retiring_handle = retiring
+            .map(|(id, identity)| {
+                let handle = self
+                    .workers
+                    .get(id)
+                    .context("original managed worker handle absent")?;
+                if &handle.identity != identity {
+                    bail!("original managed worker handle identity drift");
+                }
+                Ok(handle)
+            })
+            .transpose()?;
+        let mut stable_census = true;
+        for old in &owned_first {
+            if !owned.iter().any(|current| current.pid == old.pid) {
+                let handle = retiring_handle
+                    .filter(|handle| handle.identity.pid == old.pid)
+                    .context("managed ancestry changed during observation")?;
+                handle.require_census_identity(old)?;
+                if !handle.has_exited()? {
+                    bail!("original managed worker missing from census but its exit is unproved");
+                }
+                stable_census = false;
             }
         }
-        let cluster = self.binding.cluster;
-        let args = |what: &str| {
-            vec![
-                what.to_owned(),
-                "list".into(),
-                format!("--cluster={cluster}"),
-            ]
-        };
+        let mut appeared = None;
+        for p in &owned {
+            if let Some(old) = owned_first.iter().find(|old| old.pid == p.pid) {
+                if old.parent != p.parent
+                    || old.birth_filetime != p.birth_filetime
+                    || old.executable != p.executable
+                    || old.command != p.command
+                {
+                    bail!("managed ancestry complete identity drift");
+                }
+            } else {
+                let original = retiring.context("managed ancestry process drift")?;
+                if p.pid == original.1.pid || appeared.replace(p.pid).is_some() {
+                    bail!("managed handoff ancestry process drift is ambiguous");
+                }
+                stable_census = false;
+            }
+        }
         let registrations = blocks(&self.rac(
             vec![
                 "infobase".into(),
@@ -535,19 +577,38 @@ impl OwnedRuntime for NativeRuntime {
                 )?);
             }
         }
-        let processes = blocks(&self.rac(args("process"), false, true)?)?;
-        if processes.len() > 1 {
-            bail!("managed single working process required");
+        let processes = match transition_processes {
+            Some(processes) => processes,
+            None => blocks(&self.rac(args("process"), false, true)?)?,
+        };
+        let max_workers = if retiring.is_some() { 2 } else { 1 };
+        if processes.len() > max_workers {
+            bail!("managed working process inventory is ambiguous");
         }
-        let worker = processes
-            .first()
+        let workers = processes
+            .iter()
             .map(|r| -> Result<_> {
                 let id = Uuid::parse_str(r.get("process").context("working UUID missing")?)?;
                 let pid: u32 = r.get("pid").context("working PID missing")?.parse()?;
-                let p = owned
-                    .iter()
-                    .find(|p| p.pid == pid)
-                    .context("working process is not owned descendant")?;
+                if id.is_nil() || pid == 0 {
+                    bail!("managed working process UUID or PID missing");
+                }
+                let census = owned.iter().find(|p| p.pid == pid);
+                if let Some((original_id, original)) = retiring {
+                    if id == *original_id && pid == original.pid {
+                        let handle = self
+                            .workers
+                            .get(&id)
+                            .context("original managed worker handle absent")?;
+                        if let Some(row) = census {
+                            handle.require_census_identity(row)?;
+                        } else if !handle.has_exited()? {
+                            bail!("original managed worker absent from census while still alive");
+                        }
+                        return Ok((id, original.clone()));
+                    }
+                }
+                let p = census.context("working process is not owned descendant")?;
                 let image = self
                     .anchor_tools
                     .iter()
@@ -569,17 +630,34 @@ impl OwnedRuntime for NativeRuntime {
                         .clone(),
                 ))
             })
-            .transpose()?;
-        Ok(Observation {
-            binding: self.binding.clone(),
-            registrations,
-            loaded,
-            worker,
-            password_only_admins_exact: true,
-            authenticated_inventory_exact: true,
-            lease_original_handle_exact: true,
-            unknown_administration: false,
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(pid) = appeared {
+            if !workers.iter().any(|(_, worker)| worker.pid == pid) {
+                bail!("new managed descendant is absent from the authenticated RAC inventory");
+            }
+        }
+        Ok(WorkerObservation {
+            observation: Observation {
+                binding: self.binding.clone(),
+                registrations,
+                loaded,
+                worker: None,
+                password_only_admins_exact: true,
+                authenticated_inventory_exact: true,
+                lease_original_handle_exact: true,
+                unknown_administration: false,
+            },
+            workers,
+            stable_census,
         })
+    }
+}
+
+impl OwnedRuntime for NativeRuntime {
+    fn observe(&mut self) -> Result<Observation> {
+        let mut observed = self.observe_workers(None)?;
+        observed.observation.worker = observed.workers.pop();
+        Ok(observed.observation)
     }
 
     fn register(&mut self) -> Result<Uuid> {
@@ -638,22 +716,73 @@ impl OwnedRuntime for NativeRuntime {
     }
 
     fn turn_off(&mut self, worker_id: Uuid, identity: &ProcessIdentity) -> Result<()> {
-        let current = self.observe()?;
-        require_sole_target_inventory(&current, &self.binding, &self.admitted_load)?;
-        if current.worker != Some((worker_id, identity.clone())) {
-            bail!("managed handoff identity drift");
+        if self.startup_deadline.is_some() {
+            bail!("managed handoff deadline already set");
         }
-        self.rac(
-            vec![
-                "process".into(),
-                "turn-off".into(),
-                format!("--cluster={}", self.binding.cluster),
-                format!("--process={worker_id}"),
-            ],
-            false,
-            true,
-        )?;
-        Ok(())
+        self.startup_deadline = Some(
+            Instant::now()
+                .checked_add(self.options.timeout)
+                .context("managed handoff deadline overflow")?,
+        );
+        let result = (|| {
+            let current = self.observe()?;
+            require_sole_target_inventory(&current, &self.binding, &self.admitted_load)?;
+            if current.worker.as_ref() != Some(&(worker_id, identity.clone())) {
+                bail!("managed handoff identity drift");
+            }
+            self.rac(
+                vec![
+                    "process".into(),
+                    "turn-off".into(),
+                    format!("--cluster={}", self.binding.cluster),
+                    format!("--process={worker_id}"),
+                ],
+                false,
+                true,
+            )?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.startup_deadline = None;
+        }
+        result
+    }
+
+    fn wait_for_replacement(
+        &mut self,
+        original: &WorkingProcess,
+        journal: &Journal,
+    ) -> Result<Observation> {
+        let deadline = self
+            .startup_deadline
+            .context("managed handoff deadline missing")?;
+        let result = await_replacement(deadline, original, || {
+            journal.require_original()?;
+            let observed = self.observe_workers(Some(original))?;
+            require_sole_target_inventory(
+                &observed.observation,
+                &self.binding,
+                &self.admitted_load,
+            )?;
+            let original_exited = self
+                .workers
+                .get(&original.0)
+                .context("original managed worker handle absent")?
+                .has_exited()?;
+            journal.require_original()?;
+            Ok((observed, original_exited))
+        })
+        .and_then(|observation| {
+            let (id, identity) = observation.worker.as_ref().context("replacement absent")?;
+            let handle = self.workers.get(id).context("replacement handle absent")?;
+            if handle.identity != *identity || handle.has_exited()? {
+                bail!("managed replacement exited or changed before handoff confirmation");
+            }
+            self.startup_remaining()?;
+            Ok(observation)
+        });
+        self.startup_deadline = None;
+        result
     }
 
     fn stop_owned(&mut self, journal: &mut Journal) -> Result<()> {
@@ -1512,6 +1641,67 @@ fn require_shutdown_identity(row: &CensusIdentity, expected: &ProcessIdentity) -
     Ok(())
 }
 
+fn await_replacement(
+    deadline: Instant,
+    original: &WorkingProcess,
+    mut observe: impl FnMut() -> Result<(WorkerObservation, bool)>,
+) -> Result<Observation> {
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .context("handoff command returned but replacement not proved before deadline")
+    };
+    let mut candidate = None;
+    loop {
+        remaining()?;
+        let (mut observed, original_exited) = observe()?;
+        remaining()?;
+        if replacement_confirmed(original, &observed.workers, original_exited, &mut candidate)?
+            && observed.stable_census
+        {
+            observed.observation.worker = candidate;
+            return Ok(observed.observation);
+        }
+        std::thread::sleep(Duration::from_millis(100).min(remaining()?));
+    }
+}
+
+fn replacement_confirmed(
+    original: &WorkingProcess,
+    workers: &[WorkingProcess],
+    original_exited: bool,
+    candidate: &mut Option<WorkingProcess>,
+) -> Result<bool> {
+    let mut old = false;
+    let mut new = None;
+    for worker in workers {
+        if worker == original {
+            if old {
+                bail!("managed original worker inventory conflicts with its handle");
+            }
+            old = true;
+        } else {
+            if new.is_some()
+                || worker.0 == original.0
+                || worker.1.pid == original.1.pid
+                || worker.1.birth_100ns <= original.1.birth_100ns
+            {
+                bail!("managed replacement worker identity is ambiguous");
+            }
+            new = Some(worker);
+        }
+    }
+    if let Some(previous) = candidate.as_ref() {
+        if new != Some(previous) {
+            bail!("managed replacement worker changed during handoff");
+        }
+    } else {
+        *candidate = new.cloned();
+    }
+    Ok(new.is_some() && !old && original_exited)
+}
+
 fn require_sole_target_inventory(
     observation: &Observation,
     binding: &LifetimeBinding,
@@ -1699,6 +1889,116 @@ fn blocks(text: &str) -> Result<Vec<BTreeMap<String, String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn handoff_worker(pid: u32) -> WorkingProcess {
+        (
+            Uuid::from_u128(u128::from(pid)),
+            ProcessIdentity {
+                pid,
+                parent: 1,
+                birth_100ns: u64::from(pid),
+                executable: std::env::temp_dir().join("rphost.exe"),
+                command_sha256: "a".repeat(64),
+            },
+        )
+    }
+
+    #[test]
+    fn replacement_wait_requires_single_stable_new_worker_and_original_exit() {
+        let old = handoff_worker(2);
+        let new = handoff_worker(3);
+        let mut candidate = None;
+        assert!(
+            !replacement_confirmed(&old, std::slice::from_ref(&old), false, &mut candidate)
+                .unwrap()
+        );
+        assert!(!replacement_confirmed(&old, &[], false, &mut candidate).unwrap());
+        assert!(
+            !replacement_confirmed(&old, &[old.clone(), new.clone()], false, &mut candidate)
+                .unwrap()
+        );
+        assert!(
+            !replacement_confirmed(&old, std::slice::from_ref(&new), false, &mut candidate)
+                .unwrap()
+        );
+        assert!(
+            !replacement_confirmed(&old, &[old.clone(), new.clone()], true, &mut candidate)
+                .unwrap()
+        );
+        assert!(
+            replacement_confirmed(&old, std::slice::from_ref(&new), true, &mut candidate).unwrap()
+        );
+        assert_eq!(candidate, Some(new));
+    }
+
+    #[test]
+    fn replacement_wait_refuses_ambiguous_or_drifting_worker() {
+        let old = handoff_worker(2);
+        let new = handoff_worker(3);
+        let other = handoff_worker(4);
+        assert!(
+            replacement_confirmed(&old, &[new.clone(), other.clone()], false, &mut None).is_err()
+        );
+        let reused_uuid = (old.0, new.1.clone());
+        assert!(replacement_confirmed(&old, &[reused_uuid], true, &mut None).is_err());
+        let reused_pid = (new.0, old.1.clone());
+        assert!(replacement_confirmed(&old, &[reused_pid], true, &mut None).is_err());
+        assert!(replacement_confirmed(&old, &[other], true, &mut Some(new.clone())).is_err());
+        assert!(replacement_confirmed(&old, &[], true, &mut Some(new)).is_err());
+        assert!(replacement_confirmed(&old, &[old.clone(), old.clone()], true, &mut None).is_err());
+    }
+
+    #[test]
+    fn replacement_wait_refuses_expired_deadline_and_observation_errors() {
+        let old = handoff_worker(2);
+        let expired = await_replacement(Instant::now(), &old, || panic!("late observation"));
+        assert!(expired.unwrap_err().to_string().contains("before deadline"));
+        let mut calls = 0;
+        let lost = await_replacement(Instant::now() + Duration::from_secs(5), &old, || {
+            calls += 1;
+            bail!("authority lost");
+        });
+        assert_eq!(lost.unwrap_err().to_string(), "authority lost");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn replacement_wait_rereads_after_an_attributed_census_transition() {
+        let old = handoff_worker(2);
+        let new = handoff_worker(3);
+        let mut stable = [false, true].into_iter();
+        let binding = LifetimeBinding {
+            nonce: Uuid::new_v4(),
+            root: std::env::temp_dir(),
+            cluster: Uuid::new_v4(),
+            infobase: Uuid::new_v4(),
+            database: "one".into(),
+            agent: handoff_worker(10).1,
+            ras: handoff_worker(11).1,
+        };
+        let observed = await_replacement(Instant::now() + Duration::from_secs(5), &old, || {
+            Ok((
+                WorkerObservation {
+                    observation: Observation {
+                        binding: binding.clone(),
+                        registrations: BTreeSet::from([binding.infobase]),
+                        loaded: BTreeSet::from([binding.infobase]),
+                        worker: None,
+                        password_only_admins_exact: true,
+                        authenticated_inventory_exact: true,
+                        lease_original_handle_exact: true,
+                        unknown_administration: false,
+                    },
+                    workers: vec![new.clone()],
+                    stable_census: stable.next().expect("at most two observations"),
+                },
+                true,
+            ))
+        })
+        .unwrap();
+        assert_eq!(observed.worker, Some(new));
+        assert_eq!(stable.next(), None);
+    }
 
     #[test]
     fn protected_foreign_census_is_opaque_and_cannot_own_listener_or_descendant() {

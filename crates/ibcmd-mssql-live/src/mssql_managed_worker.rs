@@ -65,6 +65,14 @@ pub(crate) trait OwnedRuntime {
     fn register(&mut self) -> Result<Uuid>;
     fn load(&mut self, infobase: Uuid) -> Result<()>;
     fn turn_off(&mut self, worker_id: Uuid, identity: &ProcessIdentity) -> Result<()>;
+    fn wait_for_replacement(
+        &mut self,
+        _original: &(Uuid, ProcessIdentity),
+        journal: &Journal,
+    ) -> Result<Observation> {
+        journal.require_original()?;
+        self.observe()
+    }
     fn stop_owned(&mut self, _journal: &mut Journal) -> Result<()> {
         bail!("owned cold shutdown is unsupported by this runtime")
     }
@@ -276,12 +284,19 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
     }
 
     fn checked_observation(&mut self) -> Result<Observation> {
+        self.check_observation(|runtime, _| runtime.observe())
+    }
+
+    fn check_observation(
+        &mut self,
+        observe: impl FnOnce(&mut R, &Journal) -> Result<Observation>,
+    ) -> Result<Observation> {
         if self.tainted || self.journal.failed || self.stopped {
             bail!("managed lifetime already unproved; retained journal requires recovery");
         }
         let result = (|| -> Result<Observation> {
             self.journal.require_original()?;
-            let o = self.runtime.observe()?;
+            let o = observe(&mut self.runtime, &self.journal)?;
             if o.binding != self.binding
                 || !o.password_only_admins_exact
                 || !o.authenticated_inventory_exact
@@ -363,6 +378,11 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
     // authorize a switch or establish which infobase a replacement serves.
     fn checked_target_observation(&mut self) -> Result<Observation> {
         let observation = self.checked_observation()?;
+        self.require_target_observation(&observation)?;
+        Ok(observation)
+    }
+
+    fn require_target_observation(&self, observation: &Observation) -> Result<()> {
         let target = BTreeSet::from([self.binding.infobase]);
         if !self.registered
             || self.ever_loaded != target
@@ -371,7 +391,7 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
         {
             bail!("sole managed target registration and retained load intent required");
         }
-        Ok(observation)
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -478,7 +498,11 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
             self.journal
                 .append("handoff_command_confirmed", &original)?;
             // Successful RAC exit is not proof of a replacement process.
-            let replacement = self.checked_target_observation()?;
+            let original_worker = (worker_id, original.clone());
+            let replacement = self.check_observation(|runtime, journal| {
+                runtime.wait_for_replacement(&original_worker, journal)
+            })?;
+            self.require_target_observation(&replacement)?;
             let (replacement_id, replacement_worker) =
                 replacement.worker.context("replacement process missing")?;
             if replacement_worker == original || replacement_id == worker_id {
