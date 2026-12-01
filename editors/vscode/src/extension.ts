@@ -569,12 +569,18 @@ export async function activate(context: vscode.ExtensionContext) {
         );
         if (!targetLanguage) return;
         const result: {
-          inventory: { entries: TranslationEntry[] };
+          inventory: {
+            entries: TranslationEntry[];
+            interface_parts?: Record<string, ("captions" | "nstr")[]>;
+          };
           sourceRoots: Record<string, string>;
         } = await rpc.request("translation/preview", {
           profile: profile.id,
           targetLanguage,
         });
+        const parts = result.inventory.interface_parts?.[
+          targetLanguage.toLowerCase()
+        ];
         if (!result.inventory.entries.length) {
           void vscode.window.showInformationMessage(
             "Нет элементов перевода в настроенной области.",
@@ -595,6 +601,9 @@ export async function activate(context: vscode.ExtensionContext) {
             entry,
           })),
           {
+            title: parts
+              ?.map((part) => (part === "captions" ? "Подписи" : "Строки НСтр"))
+              .join(" · "),
             placeHolder: "Изменения, пропуски и конфликты перевода",
             matchOnDescription: true,
             matchOnDetail: true,
