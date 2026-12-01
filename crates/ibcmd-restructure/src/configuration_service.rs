@@ -11,6 +11,49 @@ use anyhow::{Context, Result, bail, ensure};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Native configuration root-v2 envelope. Its supplier signature is opaque
+/// data in a known field; readers retain it rather than interpreting or forging it.
+pub const CONFIGURATION_ROOT_FORMAT: u32 = 2;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigurationRoot {
+    pub configuration_uuid: String,
+    pub signature: Brace,
+}
+pub fn parse_root_plain(bytes: &[u8]) -> Result<ConfigurationRoot> {
+    // parse_row proves complete framing but intentionally discards a trailing
+    // empty atom. The shared splitter retains the root's empty signature field.
+    parse_row(bytes).context("configuration root")?;
+    let text = std::str::from_utf8(bytes).context("configuration root is not UTF-8")?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+    let fields = ibcmd_1c_text::split_1c_braced_fields(text, 0)
+        .context("configuration root fields are malformed")?;
+    let [format, identity, signature] = fields.as_slice() else {
+        bail!("configuration root has an unknown shape")
+    };
+    ensure!(
+        number::<u32>(&Brace::atom(*format), "configuration root format")?
+            == CONFIGURATION_ROOT_FORMAT,
+        "unsupported configuration root format"
+    );
+    let signature = if signature.is_empty() {
+        Brace::atom("")
+    } else {
+        let wrapped = parse_row(format!("{{{signature}}}").as_bytes())
+            .context("configuration root signature framing")?;
+        let [value] = wrapped
+            .as_list()
+            .context("configuration root signature is not structured")?
+        else {
+            bail!("configuration root signature has an unknown shape")
+        };
+        value.clone()
+    };
+    Ok(ConfigurationRoot {
+        configuration_uuid: uuid(&Brace::atom(*identity), "root configuration identity")?,
+        signature,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigurationVersionFormat {
     V216,
@@ -241,6 +284,26 @@ mod tests {
     use super::*;
     use crate::names::deflate;
     const ID: &str = "11111111-1111-4111-8111-111111111111";
+    #[test]
+    fn root_envelope_is_complete_and_keeps_its_signature_field() {
+        let row = format!("{{2,{ID},}}");
+        let parsed = parse_root_plain(row.as_bytes()).unwrap();
+        assert_eq!(parsed.configuration_uuid, ID);
+        assert_eq!(parsed.signature, Brace::atom(""));
+        let opaque = format!("{{2,{ID},{{1,opaque}}}}");
+        assert_eq!(
+            parse_root_plain(opaque.as_bytes()).unwrap().signature,
+            Brace::List(vec![Brace::num(1), Brace::atom("opaque")])
+        );
+        for bad in [
+            format!("{{999,{ID},}}"),
+            format!("{{2,{ID}}}"),
+            format!("{{2,{ID},,extra}}"),
+            "{2,bad,}".into(),
+        ] {
+            assert!(parse_root_plain(bad.as_bytes()).is_err());
+        }
+    }
     #[test]
     fn strict_version_shape_and_features() {
         assert_eq!(

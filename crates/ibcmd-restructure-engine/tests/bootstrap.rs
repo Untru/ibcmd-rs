@@ -1014,3 +1014,150 @@ fn native_initial_versions_may_omit_embedded_service_names() {
     );
     assert!(plan(&input, &options()).is_ok());
 }
+
+#[test]
+fn catalog_and_document_declared_script_assets_preserve_their_payloads() {
+    use ibcmd_compiler_families::compiler::families::assets::{
+        SourceAssetRegistry, SourceAssetRole,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = object_input(profile, false, Some(1));
+        let mut options = options();
+        options.profile = profile;
+        let before = plan(&input, &options).unwrap();
+        let body = input
+            .staged_rows
+            .iter()
+            .find(|(name, _)| name.ends_with(".0"))
+            .unwrap()
+            .1
+            .clone();
+        let mut added = Vec::new();
+        for kind in ["Catalog", "Document"] {
+            let uuids = descriptor_names(&input, kind);
+            assert_eq!(uuids.len(), 1);
+            for route in SourceAssetRegistry.routes_for_family(kind).filter(|route| {
+                matches!(
+                    route.role(),
+                    SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule
+                )
+            }) {
+                let name = format!("{}{}", uuids[0], route.suffix());
+                input.staged_rows.insert(name.clone(), body.clone());
+                added.push(name);
+            }
+        }
+        assert_eq!(added.len(), 4);
+        regenerate_versions(&mut input);
+        let after = plan(&input, &options).unwrap();
+        for name in added {
+            assert!(after.asset_rows.contains(&name));
+            assert_eq!(input.staged_rows[&name], body);
+        }
+        assert_eq!(after.schema, before.schema);
+        assert_eq!(after.names, before.names);
+        for row in after.params.iter().filter(|row| row.name.ends_with(".si")) {
+            assert_eq!(
+                inflate(&row.bytes).unwrap(),
+                inflate(
+                    &before
+                        .params
+                        .iter()
+                        .find(|other| other.name == row.name)
+                        .unwrap()
+                        .bytes
+                )
+                .unwrap()
+            );
+        }
+    }
+}
+
+fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
+    use ibcmd_restructure_engine::restructure::{
+        caches::root::{class_of_kind, collections},
+        plan::configuration_uuid,
+    };
+    let root = configuration_uuid(&input.staged_rows["root"]).unwrap();
+    let tree = ibcmd_metadata_model::metadata_model::brace::parse_row(
+        &inflate(&input.staged_rows[&root]).unwrap(),
+    )
+    .unwrap();
+    collections(&tree)
+        .into_iter()
+        .find(|collection| Some(collection.class.as_str()) == class_of_kind(kind))
+        .unwrap()
+        .objects
+}
+
+#[test]
+fn initial_descriptor_identity_must_match_its_stored_row() {
+    let mut input = object_input(BootstrapProfile::Platform85, false, Some(2));
+    let keys = descriptor_names(&input, "Catalog");
+    let first = inflate(&input.staged_rows[&keys[0]]).unwrap();
+    let second = inflate(&input.staged_rows[&keys[1]]).unwrap();
+    input.staged_rows.insert(
+        keys[0].clone(),
+        deflate(
+            String::from_utf8(first)
+                .unwrap()
+                .replace(&keys[0], &keys[1])
+                .as_bytes(),
+        )
+        .unwrap(),
+    );
+    input.staged_rows.insert(
+        keys[1].clone(),
+        deflate(
+            String::from_utf8(second)
+                .unwrap()
+                .replace(&keys[1], &keys[0])
+                .as_bytes(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        plan(&input, &options()).is_err(),
+        "published descriptors with swapped identities"
+    );
+}
+
+#[test]
+fn initial_descriptor_unknown_tag_must_not_skip_physical_generation() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    let mut input = object_input(BootstrapProfile::Platform85, false, Some(1));
+    let name = descriptor_names(&input, "Catalog").pop().unwrap();
+    let mut tree = parse_row(&inflate(&input.staged_rows[&name]).unwrap()).unwrap();
+    let Brace::List(outer) = &mut tree else {
+        unreachable!()
+    };
+    let Brace::List(owner) = &mut outer[1] else {
+        unreachable!()
+    };
+    owner[0] = Brace::num(999);
+    input
+        .staged_rows
+        .insert(name, deflate(&serialize_row(&tree)).unwrap());
+    assert!(
+        plan(&input, &options()).is_err(),
+        "published physical metadata with an unknown record tag"
+    );
+}
+
+#[test]
+fn initial_root_envelope_is_checked_in_full() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    let mut input = input();
+    let mut tree = parse_row(&inflate(&input.staged_rows["root"]).unwrap()).unwrap();
+    let Brace::List(outer) = &mut tree else {
+        unreachable!()
+    };
+    outer[0] = Brace::num(999);
+    input
+        .staged_rows
+        .insert("root".into(), deflate(&serialize_row(&tree)).unwrap());
+    assert!(
+        plan(&input, &options()).is_err(),
+        "published an unknown root envelope"
+    );
+}

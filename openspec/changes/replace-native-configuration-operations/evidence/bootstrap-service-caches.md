@@ -170,6 +170,27 @@ implemented; this parser does not discard or invent them. A validated empty `del
 marker is consumed by the portable publication kernel, with the original
 snapshot still fingerprinted, before calling this initial planner.
 
+## Descriptor and script-asset admission
+
+Further red-first regressions demonstrated that positional ObjectFacts
+alone was insufficient admission: swapped descriptor identities, an unknown
+Catalog record tag and an unknown root-envelope tag were accepted. Initial
+admission now builds the shared name index from all declared descriptors,
+checks stored identities and runs the metadata-model decoder for physical
+families before using their positional facts. Every admitted physical object
+must receive a planned table name. Root-v2 framing is checked in full with
+the shared text splitter retaining its trailing empty signature field; a
+known opaque signature field is retained rather than interpreted or forged.
+
+Catalog and Document ObjectModule/ManagerModule assets now use their
+existing SourceAssetRegistry routes and module codecs, the same roles the
+incremental create planner already treats as unchanged payloads. Both
+profiles test all four declared object/manager routes, unchanged payloads,
+unchanged schema/names and all sixteen unchanged cache bodies. Protected
+module payload handling keeps its existing byte-preserving behavior. This
+step uses captured references and existing codecs; it creates no new native
+session or database.
+
 ## Acceptance still open
 
 This portable metadata/service generator is not an executor or proof of

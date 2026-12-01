@@ -39,6 +39,13 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** unknown feature IDs and unclassified inventory entries cannot be published
 - **AND** absent optional module bodies remain admissible when their ordinary initial inventory is consistent
 
+#### Scenario: Invalid physical descriptor projection
+
+- **WHEN** a declared physical descriptor has an unknown owner tag, a stored UUID mismatch or no complete physical plan
+- **THEN** metadata-model admission rejects it before publication
+- **AND** positional slot projections alone cannot authorize it
+- **AND** declared Catalog and Document object/manager modules use existing asset routes and preserve their payloads
+
 ### Requirement: Preserve platform-owned housekeeping explicitly
 
 The portable plan SHALL distinguish generated configuration service state

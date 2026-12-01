@@ -14,7 +14,7 @@ use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, S
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
     common::Header,
-    export::{ExportContext, NameIndex, decode_object, write_document},
+    export::{ExportContext, NameIndex, decode_object, object_names, write_document},
     objects::parts::Compat,
     root::export::configuration_service_facts,
     xml::MetadataXml,
@@ -31,7 +31,7 @@ use crate::restructure::caches::{
     root::{collections, kind_of_class},
 };
 use crate::restructure::names::{DbNames, deflate};
-use crate::restructure::plan::{configuration_uuid, row_bytes};
+use crate::restructure::plan::row_bytes;
 use crate::restructure::schema::{DbSchema, PhysicalTable};
 use crate::si::NewRecord;
 
@@ -173,7 +173,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             "first application needs ConfigSave.{service}"
         );
     }
-    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use ibcmd_restructure::configuration_service::{
+        inflate_complete_row, parse_root_plain, parse_versions_plain,
+    };
     for (name, bytes) in &staged {
         if Uuid::parse_str(name).is_ok()
             || [
@@ -186,7 +188,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             inflate_complete_row(bytes).with_context(|| format!("ConfigSave.{name}"))?;
         }
     }
-    let uuid = configuration_uuid(staged[configuration_rows::ROOT])?;
+    let uuid = parse_root_plain(&inflate_complete_row(staged[configuration_rows::ROOT])?)?
+        .configuration_uuid;
     let descriptor = staged
         .get(&uuid)
         .context("first application needs the root configuration descriptor")?;
@@ -196,7 +199,23 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         uuid == root_facts.uuid,
         "root and configuration descriptor identities differ"
     );
-    let context = options.profile.context(root_facts.compatibility)?;
+    let mut context = options.profile.context(root_facts.compatibility)?;
+    context.names.add(&object_names("Configuration", &root)?);
+    for (kind, objects) in &root_facts.children {
+        for object in objects {
+            let blob = staged
+                .get(object)
+                .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
+            let tree = parse_row(&row_bytes(blob))?;
+            let names = object_names(kind, &tree)?;
+            ensure!(
+                names.uuid == *object,
+                "{kind} descriptor identity {} differs from staged row {object}",
+                names.uuid
+            );
+            context.names.add(&names);
+        }
+    }
     let version =
         inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
     ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
@@ -249,8 +268,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row(&row_bytes(blob))?;
+                    decode_object(&kind, &tree, &context)
+                        .with_context(|| format!("invalid {kind} descriptor {object}"))?;
                     let facts =
                         crate::restructure::caches::facts::ObjectFacts::parse(&kind, &tree)?;
+                    ensure!(
+                        facts.uuid == object,
+                        "{kind} descriptor identity differs from staged row {object}"
+                    );
                     let members =
                         crate::restructure::caches::members::Members::parse(&kind, &tree)?;
                     physical_objects.push((kind.clone(), facts, members));
@@ -309,6 +334,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let admitted = matches!(
                 route.role(),
                 SourceAssetRole::Module
+                    | SourceAssetRole::ObjectModule
+                    | SourceAssetRole::ManagerModule
                     | SourceAssetRole::OrdinaryApplicationModule
                     | SourceAssetRole::ExternalConnectionModule
                     | SourceAssetRole::ManagedApplicationModule
@@ -341,6 +368,21 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         schema,
         &mut service,
     )?;
+    for (kind, facts, _) in &physical_objects {
+        let object_kind = match kind.as_str() {
+            CATALOG_KIND => crate::restructure::object::ObjectKind::Catalog,
+            DOCUMENT_KIND => crate::restructure::object::ObjectKind::Document,
+            _ => unreachable!("admitted physical family"),
+        };
+        ensure!(
+            physical
+                .names
+                .number_of(&facts.uuid, object_kind.table_kind())
+                .is_some(),
+            "{kind} descriptor {} was not physically planned",
+            facts.uuid
+        );
+    }
     let mut params = Vec::new();
     if !physical.tables.is_empty() {
         params.push(ServiceRow {

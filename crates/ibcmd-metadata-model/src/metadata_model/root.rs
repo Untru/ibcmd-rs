@@ -134,7 +134,9 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
 /// unsigned root is what every 8.3.27 and 8.5 row of ERP УХ carries.
 pub fn root_row(facts: &ConfigurationFacts) -> Vec<u8> {
     serialize_row(&brace_list![
-        Brace::num(2),
+        Brace::num(i64::from(
+            ibcmd_restructure::configuration_service::CONFIGURATION_ROOT_FORMAT
+        )),
         Brace::uuid(&facts.uuid),
         Brace::atom(""),
     ])
