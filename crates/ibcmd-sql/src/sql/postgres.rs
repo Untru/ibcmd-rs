@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{Dbms, ScriptVariables, SqlClient, SqlParam, SqlRow, SqlValue};
 
-pub use ibcmd_postgres::{PgConnection, PgTarget, decode_bytea};
+pub use ibcmd_postgres::{PgConnection, PgTarget, TransactionStatus, decode_bytea};
 
 /// Built-in PostgreSQL backend for the shared SQL interface.
 pub struct PgClient {
@@ -112,6 +112,17 @@ pub fn copy_rows<'a>(
 }
 
 fn query(
+    connection: &mut PgConnection,
+    statement: &str,
+    params: &[SqlParam<'_>],
+    each: &mut dyn FnMut(SqlRow) -> Result<()>,
+) -> Result<u64> {
+    query_on(connection, statement, params, each)
+}
+
+/// Decode rows using the shared SQL types on a caller-owned connection.
+/// Transaction and lock state remain on that connection for the whole operation.
+pub fn query_on(
     connection: &mut PgConnection,
     statement: &str,
     params: &[SqlParam<'_>],

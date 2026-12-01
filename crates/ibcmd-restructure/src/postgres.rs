@@ -843,4 +843,36 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn text_bounds_count_postgresql_characters_and_prevent_explicit_cast_loss() {
+        // The 1C mchar extension counts Unicode scalars, not UTF-16 units:
+        // a supplementary character fits a one-character PostgreSQL field.
+        for ty in [SqlType::NChar(1), SqlType::NVarChar(1)] {
+            assert!(
+                renderer()
+                    .value(&column(ty.clone()), Value::Text("😀"))
+                    .is_ok()
+            );
+            for text in ["😀a", "e\u{301}", "ab", "a "] {
+                assert!(
+                    renderer()
+                        .value(&column(ty.clone()), Value::Text(text))
+                        .is_err()
+                );
+            }
+        }
+        for ty in [SqlType::NChar(2), SqlType::NVarChar(2)] {
+            assert!(
+                renderer()
+                    .value(&column(ty.clone()), Value::Text("😀a"))
+                    .is_ok()
+            );
+            assert!(
+                renderer()
+                    .value(&column(ty), Value::Text("e\u{301}"))
+                    .is_ok()
+            );
+        }
+    }
 }
