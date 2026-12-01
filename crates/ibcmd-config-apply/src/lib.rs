@@ -8,6 +8,7 @@
 
 pub mod mssql_config_apply;
 pub mod restructure;
+pub mod snapshot;
 
 // The crates behind the root facades the moved code names by their root
 // paths (`crate::sql::…`, `crate::metadata_model::…`, `crate::apply_check::…`,
