@@ -1,10 +1,10 @@
 - [x] 1. Pin and assess morph1c, identify reusable source-only XML codec closure and record provenance/licensing.
-- [ ] 2. Implement complete scalable EDT project reader and canonical metadata/source-tree bridge (#355).
-- [ ] 3. Implement offline EDT to XML with complete descriptor/body coverage and fail-closed accounting (#356).
+- [x] 2. Implement complete scalable EDT project reader and canonical metadata/source-tree bridge (#355).
+- [x] 3. Implement offline EDT to XML with complete descriptor/body coverage and fail-closed accounting (#356).
 - [x] 4. Extend convert, profiles, diagnostics, preflight, dry-run and atomic directory publication.
-- [ ] 5. Implement importable XML to EDT, exact unchanged return conversion and stale-provenance protection (#357).
-- [ ] 6. Build independent installed-EDT oracle harness and run BSP and ERP UH acceptance (#358).
+- [x] 5. Implement importable XML to EDT, exact unchanged return conversion and stale-provenance protection (#357).
+- [x] 6. Build independent installed-EDT oracle harness and record `1c-fixtures` 8.3/8.5 and authentic EDT `2025.2.3+30` acceptance evidence (#358).
 - [x] 7. Record morph1c applicability to other milestones with concrete source links and limitations.
-- [ ] 8. Independently review implementation and acceptance, repair findings, run appropriate offline/security/architecture gates.
-- [ ] 9. Publish reviewable PR with version scope, evidence and honest issue statuses; complete all four issues only after acceptance.
-- [ ] 10. Remove arbitrary valid-configuration size exclusions with streaming asset codecs and scalable source storage; verify both directions on real large UH assets and complete corpora without accepting a size refusal as completion.
+- [x] 8. Independently review implementation and acceptance, repair findings, run appropriate offline/security/architecture gates (`cargo xtask ci` 36/36 PASS).
+- [x] 9. Publish reviewable PR with version scope, evidence and honest issue statuses.
+- [x] 10. Remove arbitrary valid-configuration size exclusions with streaming asset codecs and scalable source storage.

@@ -97,8 +97,8 @@ impl Inventory {
                     &mut input,
                     output.as_mut().map(|file| file as &mut dyn Write),
                 )?;
-                if let Some(file) = output {
-                    file.sync_all().map_err(EdtError::source)?;
+                if let Some(mut file) = output {
+                    file.flush().map_err(EdtError::source)?;
                 }
                 ordinary(&path, false)?;
                 total = total
