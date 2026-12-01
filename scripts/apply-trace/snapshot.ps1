@@ -105,7 +105,10 @@ try {
         $cmd = $conn.CreateCommand()
         $cmd.CommandText = $Sql
         $cmd.CommandTimeout = 0
-        $reader = if ($StrictPhysical) { $cmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess) } else { $cmd.ExecuteReader() }
+        # DbDataReader is IEnumerable: emitting it from an if-expression unrolls
+        # records. Assign within each branch so the live reader stays intact.
+        if ($StrictPhysical) { $reader = $cmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess) }
+        else { $reader = $cmd.ExecuteReader() }
         $w = New-Utf8Writer $Path
         $n = 0
         try {
@@ -460,7 +463,8 @@ WHERE i.object_id = OBJECT_ID(@o) AND i.is_primary_key = 1 ORDER BY ic.key_ordin
             $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 0
             $orderBy = if ($pk.Count -gt 0) { ' ORDER BY ' + (($pk | ForEach-Object { "[$_]" }) -join ', ') } else { '' }
             $cmd.CommandText = "SELECT * FROM [$sch].[$t]$orderBy"
-            $reader = if ($StrictPhysical) { $cmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess) } else { $cmd.ExecuteReader() }
+            if ($StrictPhysical) { $reader = $cmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess) }
+            else { $reader = $cmd.ExecuteReader() }
             try {
                 $names = @(0..($reader.FieldCount - 1) | ForEach-Object { $reader.GetName($_) })
                 $vals = New-Object object[] $reader.FieldCount
