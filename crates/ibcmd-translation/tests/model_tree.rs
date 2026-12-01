@@ -66,6 +66,67 @@ const DESIGNER_LANGUAGE: &str = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MD
 const EDT_CONFIGURATION: &str = r#"<Configuration><name>Configuration</name><scriptVariant>Russian</scriptVariant><defaultLanguage>Language.Russian</defaultLanguage><languages><name>English</name><languageCode>en</languageCode></languages><catalogs>Catalog.CorpusList</catalogs></Configuration>"#;
 
 #[test]
+fn changes_configuration_language_without_rewriting_extension_checks() {
+    let edt = tree(&[(
+        "src/Configuration/Configuration.mdo",
+        r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<name>Extension</name>
+<objectBelonging>Adopted</objectBelonging>
+<extension xsi:type="mdclassExtension:ConfigurationExtension"><defaultLanguage>Checked</defaultLanguage><interfaceCompatibilityMode>Checked</interfaceCompatibilityMode></extension>
+<scriptVariant>Russian</scriptVariant>
+<defaultLanguage>Language.Russian</defaultLanguage>
+<defaultLanguage xmlns="urn:example">Other</defaultLanguage>
+<languages><name>English</name><languageCode>en</languageCode></languages>
+</mdclass:Configuration>"#,
+    )]);
+    let designer = tree(&[
+        (
+            "Configuration.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:extra="urn:example">
+<Configuration xmlns:alias="http://v8.1c.ru/8.3/MDClasses"><InternalInfo><Properties><DefaultLanguage>Other</DefaultLanguage><ScriptVariant>Original</ScriptVariant></Properties></InternalInfo>
+<Properties><Name>Extension</Name><ScriptVariant>Russian</ScriptVariant><alias:DefaultLanguage>Language.Russian</alias:DefaultLanguage><extra:DefaultLanguage>Other</extra:DefaultLanguage><DefaultLanguage xmlns="urn:example">Other</DefaultLanguage></Properties>
+</Configuration>
+</MetaDataObject>"#,
+        ),
+        ("Languages/English.xml", DESIGNER_LANGUAGE),
+    ]);
+    let output = translate_model_trees(
+        &[
+            ModelTreeInput {
+                owner: "EdtExtension",
+                base_owner: None,
+                format: Edt,
+                source: &edt,
+            },
+            ModelTreeInput {
+                owner: "DesignerExtension",
+                base_owner: None,
+                format: DesignerXml,
+                source: &designer,
+            },
+        ],
+        &[],
+        &options(),
+    )
+    .unwrap();
+    let edt = text(&output.trees[0], "src/Configuration/Configuration.mdo");
+    assert!(edt.contains("<scriptVariant>English</scriptVariant>"));
+    assert!(edt.contains("<defaultLanguage>Language.English</defaultLanguage>"));
+    assert!(edt.contains(r#"<defaultLanguage xmlns="urn:example">Other</defaultLanguage>"#));
+    assert!(edt.contains(concat!(
+        "<defaultLanguage>Checked</defaultLanguage>",
+        "<interfaceCompatibilityMode>Checked</interfaceCompatibilityMode></extension>",
+    )));
+    let designer = text(&output.trees[1], "Configuration.xml");
+    assert!(designer.contains("<ScriptVariant>English</ScriptVariant>"));
+    assert!(designer.contains("<alias:DefaultLanguage>Language.English</alias:DefaultLanguage>"));
+    assert!(designer.contains("<DefaultLanguage>Other</DefaultLanguage>"));
+    assert!(designer.contains("<ScriptVariant>Original</ScriptVariant>"));
+    assert!(designer.contains("<extra:DefaultLanguage>Other</extra:DefaultLanguage>"));
+    assert!(designer.contains(r#"<DefaultLanguage xmlns="urn:example">Other</DefaultLanguage>"#));
+}
+
+#[test]
 fn translates_both_formats_to_the_same_metadata_identity_references() {
     let temp = tempfile::tempdir().unwrap();
     let dictionaries = [dictionary(&temp)];
