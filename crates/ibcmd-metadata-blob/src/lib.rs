@@ -47,13 +47,14 @@ mod source_seam_tests;
 // helpers they share with it by these names.
 use ibcmd_form_writer::{
     ALWAYS_USED_CONSTANTS_CLEAR, ALWAYS_USED_CONSTANTS_SOURCE, MetadataTypePatternElement,
-    NATIVE_ZERO_UUID, StringAllowedLengthCoding, common_command_group_uuid, compact_1c_value,
-    format_1c_synonyms, format_metadata_type_pattern, format_metadata_type_pattern_element,
-    format_schedule_date, format_schedule_time, format_style_body_color_value,
-    one_c_values_equal_ignoring_ws, pack_form_body_blob_from_form_xml_base_free_through,
-    pack_form_body_blob_from_form_xml_through, parse_metadata_type_pattern_elements,
-    parse_optional_xml_bool, parse_xml_bool_text, path_ends_with, style_body_key_for_name,
-    style_body_ref_key, style_body_standard_code_for_name, xml_attrs_map,
+    NATIVE_ZERO_UUID, StringAllowedLengthCoding, StyleBodyReference, common_command_group_uuid,
+    compact_1c_value, format_1c_synonyms, format_metadata_type_pattern,
+    format_metadata_type_pattern_element, format_schedule_date, format_schedule_time,
+    format_style_body_color_value, one_c_values_equal_ignoring_ws,
+    pack_form_body_blob_from_form_xml_base_free_through, pack_form_body_blob_from_form_xml_through,
+    parse_metadata_type_pattern_elements, parse_optional_xml_bool, parse_xml_bool_text,
+    path_ends_with, resolve_style_body_reference, style_body_key_for_name, style_body_ref_key,
+    style_body_standard_code_for_name, xml_attrs_map,
 };
 pub use ibcmd_form_writer::{
     FORM_DYNAMIC_LIST_TYPE_UUID, FormXmlAttribute, FormXmlBodyProperties,
@@ -1564,16 +1565,19 @@ fn style_body_key_node(name: &str, source: Option<&MetadataSourceContext>) -> Re
 
 fn style_body_ref_node(
     reference: &str,
+    expected: Option<ibcmd_1c_vocab::style_item::Kind>,
     source: Option<&MetadataSourceContext>,
 ) -> Result<StyleNode> {
-    let reference = reference.trim();
-    let name = reference
-        .strip_prefix("style:")
-        .ok_or_else(|| anyhow!("unsupported Style reference: {reference}"))?;
-    if style_body_standard_code_for_name(name).is_some() || name.starts_with("StyleItem.") {
-        return style_body_key_node(name, source);
-    }
-    style_body_key_node(&format!("StyleItem.{name}"), source)
+    let reference = resolve_style_body_reference(
+        reference,
+        expected,
+        source.map(|source| source as &dyn MetadataSource),
+    )?;
+    let values = match reference {
+        StyleBodyReference::Standard(code) => vec![StyleNode::token(code.to_string())],
+        StyleBodyReference::Custom(uuid) => vec![StyleNode::token("0"), StyleNode::token(uuid)],
+    };
+    Ok(StyleNode::List(values))
 }
 
 /// One `{<key>,<kind>,<value>}` item: kind 0 a color `{3,<variant>,<code>}`
@@ -1599,7 +1603,7 @@ fn style_body_item_node(
                 StyleNode::List(vec![
                     StyleNode::token("3"),
                     StyleNode::token("1"),
-                    style_body_ref_node(reference, source)?,
+                    style_body_ref_node(reference, None, source)?,
                     StyleNode::token("0"),
                     StyleNode::token("0"),
                     StyleNode::token("0"),
@@ -1675,7 +1679,10 @@ fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) ->
             StyleNode::List(vec![StyleNode::token(code.to_string())]),
         )
     } else if value.starts_with("style:") {
-        ("3", style_body_ref_node(value, source)?)
+        (
+            "3",
+            style_body_ref_node(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?,
+        )
     } else {
         return Err(anyhow!("unsupported Style color value: {value}"));
     };
@@ -1735,7 +1742,11 @@ fn style_body_font_node(
         StyleNode::token("7"),
         StyleNode::token("2"),
         StyleNode::token(mask.to_string()),
-        style_body_ref_node(reference, source)?,
+        style_body_ref_node(
+            reference,
+            Some(ibcmd_1c_vocab::style_item::Kind::Font),
+            source,
+        )?,
     ];
     values.extend(members);
     values.push(StyleNode::token("1"));
@@ -2141,7 +2152,13 @@ fn format_style_body_border_value(
 ) -> Result<String> {
     let reference = attrs
         .get("ref")
-        .map(|value| style_body_ref_key(value, source.map(|source| source as &dyn MetadataSource)))
+        .map(|value| {
+            style_body_ref_key(
+                value,
+                None,
+                source.map(|source| source as &dyn MetadataSource),
+            )
+        })
         .transpose()?
         .unwrap_or_else(|| "{-18}".to_string());
     Ok(format!("{{3,1,{reference},0,0,0}}"))
@@ -9622,6 +9639,26 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
                 text.contains(&format!("{{{{{code}}},1,{{7,2,0,{{{code}}},1,100}}}}")),
                 "{text}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_platform_border_as_style_colour_or_font() -> anyhow::Result<()> {
+        let base = super::deflate_raw(b"{2,0,{0}}")?;
+        for item in [
+            r#"<Item name="FormTextColor"><Color>style:ControlBorder</Color></Item>"#,
+            r#"<Item name="NormalTextFont"><Font kind="StyleItem" ref="style:ControlBorder"/></Item>"#,
+        ] {
+            let xml = format!("<Style>{item}</Style>");
+            for base in [&[][..], base.as_slice()] {
+                let result =
+                    super::pack_style_body_blob_from_xml_with_base(base, xml.as_bytes(), None);
+                assert!(
+                    result.is_err(),
+                    "accepted incompatible Style reference: {item}"
+                );
+            }
         }
         Ok(())
     }

@@ -11206,18 +11206,27 @@ pub use ibcmd_1c_vocab::palette::encode_native_record as moxel_palette_color_rec
 /// The 2.20 spreadsheet export writes the revision-four Gray background as
 /// automatic. The 2.21 export preserves the palette name.
 pub fn with_moxel_2_20_color_defaults(xml: String) -> String {
-    let qualified = format!("<backColor xmlns:pal=\"{PALETTE_COLORS_NS}\">pal:Gray</backColor>");
+    let binding = moxel_palette_namespace_declaration();
+    let qualified = format!("<backColor{binding}>pal:Gray</backColor>");
     const UNQUALIFIED: &str = "<backColor>pal:Gray</backColor>";
     const AUTO: &str = "<backColor>auto</backColor>";
+    if !xml.contains(&qualified) && !xml.contains(UNQUALIFIED) {
+        return xml;
+    }
     let xml = if xml.contains(&qualified) {
         xml.replace(&qualified, AUTO)
     } else {
         xml
     };
-    if xml.contains(UNQUALIFIED) {
+    let xml = if xml.contains(UNQUALIFIED) {
         xml.replace(UNQUALIFIED, AUTO)
     } else {
         xml
+    };
+    if xml.contains(">pal:") {
+        xml
+    } else {
+        xml.replacen(&binding, "", 1)
     }
 }
 
@@ -12422,7 +12431,29 @@ fn render_moxel_spreadsheet_xml(
         push_moxel_picture_xml(&mut xml, picture);
     }
     xml.push_str("</document>");
-    Ok(xml)
+    Ok(moxel_bind_palette_at_document_root(xml))
+}
+
+fn moxel_palette_namespace_declaration() -> String {
+    format!(" xmlns:pal=\"{PALETTE_COLORS_NS}\"")
+}
+
+/// A standalone colour emitter declares the namespace on its own element.
+/// In a complete MOXCEL document the native XML declares it at the root,
+/// before the style namespace.
+fn moxel_bind_palette_at_document_root(mut xml: String) -> String {
+    let binding = moxel_palette_namespace_declaration();
+    let local = format!("{binding}>pal:");
+    if let Some(root_style_at) = xml.find(" xmlns:style=")
+        && xml.contains(&local)
+    {
+        let already_bound = xml[..root_style_at].contains(&binding);
+        xml = xml.replace(&local, ">pal:");
+        if !already_bound {
+            xml.insert_str(root_style_at, &binding);
+        }
+    }
+    xml
 }
 
 /// Emits a group/header color with its native document-local namespace.
@@ -16026,8 +16057,24 @@ mod moxel_exact_parity_tests {
             )
         );
         assert_eq!(
-            with_moxel_2_20_color_defaults(modern),
+            with_moxel_2_20_color_defaults(modern.clone()),
             format!("\t\t<backColor>auto</backColor>\r\n{red_line}{gray_text}")
+        );
+        let document = moxel_bind_palette_at_document_root(format!(
+            "<document xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\">{modern}</document>"
+        ));
+        assert_eq!(document.matches("xmlns:pal=").count(), 1);
+        assert!(document.contains("<backColor>pal:Gray</backColor>"));
+        let legacy = with_moxel_2_20_color_defaults(document);
+        assert_eq!(legacy.matches("xmlns:pal=").count(), 1);
+        assert!(legacy.contains("<backColor>auto</backColor>"));
+        assert!(legacy.contains("<backColor>pal:Red</backColor>"));
+        let gray_only = format!(
+            "<document xmlns:pal=\"{namespace}\"><backColor>pal:Gray</backColor></document>"
+        );
+        assert_eq!(
+            with_moxel_2_20_color_defaults(gray_only),
+            "<document><backColor>auto</backColor></document>"
         );
         assert_eq!(
             with_moxel_2_20_color_defaults("<backColor>pal:Gray</backColor>".into()),
