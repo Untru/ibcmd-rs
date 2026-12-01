@@ -29,10 +29,13 @@ not complete its parent task. The full File/PostgreSQL/MSSQL cycle remains
 the acceptance target. Apply `subagent-dev` to independent implementations
 and `verify-change` / `review-change` to each integrated increment.
 
-- [ ] 3a. In `crates/ibcmd-config-apply/src/`, model an uninitialized active
+- [x] 3a. In `crates/ibcmd-config-apply/src/`, model an uninitialized active
   configuration explicitly, retaining complete row preconditions. Test an
   empty Config, missing versions in a nonempty Config, stale stage and
   interrupted schema state. Do not synthesize an active generation.
+  Evidence: [snapshot verification](evidence/initial-state-snapshot-verification.md)
+  and the unchanged-native-fixture cases in
+  [portable first publication](evidence/portable-first-publication.md).
 - [ ] 3b. Extract the configuration/service/schema snapshot and typed
   mutations from `mssql_config_apply` and `ibcmd-restructure-engine`.
   Existing MSSQL admission, row headers and recovery tests must still pass.
@@ -45,10 +48,11 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 4b. Connect the typed apply plan to File in `src/dropin/apply.rs` and
   `src/dropin/mod.rs`. Check source snapshots under the writer lock, publish
   all changes once and verify service/schema state. Depends on 3b and 4a.
-- [ ] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
+- [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported
   cases. No platform process and no new external dependency.
+  Evidence: [typed DDL verification](evidence/postgres-schema-rendering.md).
 - [ ] 5b. Add a PostgreSQL snapshot and transaction executor in
   `crates/ibcmd-config-apply/src/` and connect `src/postgres_infobase.rs`
   / `src/dropin/apply.rs`. Read and write on one connection, lock/check

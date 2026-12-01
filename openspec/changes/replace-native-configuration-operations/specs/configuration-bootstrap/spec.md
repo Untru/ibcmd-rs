@@ -46,6 +46,37 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** positional slot projections alone cannot authorize it
 - **AND** declared Catalog and Document object/manager modules use existing asset routes and preserve their payloads
 
+### Requirement: Publish the first SQL Server configuration atomically
+
+The SQL Server executor SHALL apply the portable first-publication plan in
+one checked serializable transaction. It SHALL retain the existing dry-run,
+rehearsal, exclusivity and recovery behavior without fabricating an active
+generation or invoking a platform executable. Existing-configuration apply
+SHALL continue through its existing admission and restructuring rules.
+
+#### Scenario: Own-created database receives its first configuration
+
+- **GIVEN** an own-created database with empty Config and a complete admitted ConfigSave
+- **WHEN** the exclusive apply runs
+- **THEN** it locks and verifies every configuration, service and schema preimage before publication
+- **AND** it binds the year-offset input and excludes conflicting existing extension state
+- **AND** it creates the typed physical tables, publishes service rows and schema, consumes the stage, and checks all outputs before commit
+- **AND** a later no-stage apply changes no database state
+
+#### Scenario: First-publication recovery
+
+- **WHEN** a first-publication recovery artifact is requested with bytes
+- **THEN** it preserves the exact source stage, configuration, service rows and schema before execution
+- **AND** it never overwrites an existing recovery artifact
+- **AND** restoring refuses changed published metadata or application records in newly created tables
+- **AND** a successful restoration returns the exact pre-publication state in one transaction
+
+#### Scenario: Rehearsal or late failure
+
+- **WHEN** the first-publication transaction rehearses, observes source drift or fails a postcondition
+- **THEN** all publication and physical DDL changes roll back
+- **AND** unrelated existing application data remains unchanged
+
 ### Requirement: Preserve platform-owned housekeeping explicitly
 
 The portable plan SHALL distinguish generated configuration service state

@@ -1,0 +1,498 @@
+//! A genuine first publication, without inventing an active generation.
+//!
+//! Configuration semantics come from the portable planner. This adapter owns
+//! SQL Server locks, physical DDL, publication, verification and recovery.
+
+use std::{fmt::Write as _, fs, io::Write as _, path::Path};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_restructure::{
+    extension::assert_structure,
+    schema::{create_index_sql, create_table_sql},
+};
+use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    portable::{self, PublicationPlan},
+    snapshot::{self, ConfigurationSnapshot, StoredRow, StoredTimestamp},
+    sql::SqlClient,
+};
+
+use super::{
+    ConfigApplyOptions, ConfigApplyPlan, ConfigApplyReport, Exclusivity, RecoveryBlobs,
+    StageSummary,
+    model::{self, RowMeta, hex_lower, hex_upper, quote_ident, quote_string},
+    objects, registrations, removals,
+    sqlgen::code,
+};
+
+pub(super) struct FirstPublication {
+    source: ConfigurationSnapshot,
+    publication: PublicationPlan,
+}
+
+pub(super) fn plan(
+    client: &dyn SqlClient,
+    options: &ConfigApplyOptions,
+    mut report: ConfigApplyReport,
+    staged: Vec<RowMeta>,
+) -> Result<ConfigApplyPlan> {
+    let source = snapshot::mssql::read(client, &options.database)?;
+    let db = quote_ident(&options.database)?;
+    let offsets = client.query_rows(&format!("SELECT Offset FROM {db}.dbo._YearOffset"), &[])?;
+    ensure!(offsets.len() <= 1, "_YearOffset contains more than one row");
+    let offset = offsets.first().map(|r| r.i64(0)).transpose()?;
+    let offset_value = offset.unwrap_or(0);
+    let clock = client.query_rows(&format!("SELECT CONVERT(varchar(33), DATEADD(year, {offset_value}, CONVERT(datetime2(0), SYSDATETIME())),126)"), &[])?;
+    ensure!(clock.len() == 1, "publication clock did not return one row");
+    let now = StoredTimestamp::SqlServer(clock[0].text(0)?.to_owned());
+    let profile = match options.platform_profile {
+        crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150 => {
+            BootstrapProfile::Platform85
+        }
+        _ => BootstrapProfile::Platform83,
+    };
+    let publication = portable::plan_first(
+        &source,
+        &BootstrapOptions {
+            profile,
+            ..Default::default()
+        },
+        &now,
+    )?;
+    let script = render(&source, &publication, options, offset)?;
+    let sha = hex_lower(&Sha256::digest(script.as_bytes()));
+    report.script_sha256 = Some(sha.clone());
+    report.recovery_token = Some(sha[..16].to_owned());
+    report.new_generation = Some(publication.generation().to_string());
+    let mut summary = StageSummary {
+        rows: source.staged.len(),
+        bytes: 0,
+        descriptors: 0,
+        bodies: 0,
+        service_rows: 0,
+        new_rows: 0,
+        identical_rows: 0,
+        replaced_rows: 0,
+        replaced_parts_dropped: 0,
+        consumed_rows: 0,
+    };
+    for row in &source.staged {
+        summary.bytes = summary
+            .bytes
+            .checked_add(i64::try_from(row.bytes.len())?)
+            .context("stage byte count overflow")?;
+        if row.name.eq_ignore_ascii_case("deleted") {
+            summary.consumed_rows += 1;
+        } else {
+            summary.new_rows += 1;
+            match model::classify_name(&row.name) {
+                model::RowName::Descriptor(_) => summary.descriptors += 1,
+                model::RowName::Body { .. } => summary.bodies += 1,
+                model::RowName::Service(_) => summary.service_rows += 1,
+                model::RowName::Other => {}
+            }
+        }
+    }
+    report.stage = Some(summary);
+    report.tables_touched = [
+        "Config",
+        "ConfigSave",
+        "Params",
+        "Files",
+        "DBSchema",
+        "SchemaStorage",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    report
+        .tables_touched
+        .extend(publication.created_tables().iter().map(|t| t.name.clone()));
+    report.not_written.extend(
+        publication
+            .preserved_platform_state()
+            .iter()
+            .map(|s| (*s).to_owned()),
+    );
+    Ok(ConfigApplyPlan {
+        report,
+        script: Some(script),
+        inputs: None,
+        staged,
+        replaced: Vec::new(),
+        mobile_versions_before: None,
+        new: objects::NewObjects::default(),
+        registration: registrations::RegistrationPlan::default(),
+        removals: removals::Removals::default(),
+        first: Some(FirstPublication {
+            source,
+            publication,
+        }),
+    })
+}
+
+fn identifier(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !name.as_bytes()[0].is_ascii_digit(),
+        "invalid generated SQL identifier {name:?}"
+    );
+    Ok(())
+}
+
+fn timestamp(value: &StoredTimestamp) -> Result<String> {
+    let StoredTimestamp::SqlServer(value) = value else {
+        anyhow::bail!("SQL Server publication requires SQL Server timestamps")
+    };
+    ensure!(
+        value.len() <= 33 && !value.contains('\0'),
+        "invalid SQL timestamp"
+    );
+    Ok(format!(
+        "CONVERT(datetime2(0),N'{}',126)",
+        quote_string(value)
+    ))
+}
+
+fn insert_rows(sql: &mut String, table: &str, rows: &[StoredRow]) -> Result<()> {
+    for row in rows {
+        let attr = i16::from_le_bytes(u16::try_from(row.attributes)?.to_le_bytes());
+        let part = i32::try_from(row.part)?;
+        let size = i64::try_from(row.data_size)?;
+        writeln!(sql, "INSERT INTO dbo.{table} (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES (N'{}',{},{},{attr},{size},0x{},{part});", quote_string(&row.name), timestamp(&row.creation)?, timestamp(&row.modified)?, hex_upper(&row.bytes)).unwrap();
+    }
+    Ok(())
+}
+
+fn services(
+    sql: &mut String,
+    table: &str,
+    before: &[StoredRow],
+    after: &[StoredRow],
+) -> Result<()> {
+    let names: std::collections::BTreeSet<_> = after
+        .iter()
+        .filter(|r| !before.contains(r))
+        .map(|r| r.name.to_lowercase())
+        .collect();
+    for name in names {
+        writeln!(
+            sql,
+            "DELETE FROM dbo.{table} WHERE FileName=N'{}';",
+            quote_string(&name)
+        )
+        .unwrap();
+        let rows = after
+            .iter()
+            .filter(|r| r.name.to_lowercase() == name)
+            .cloned()
+            .collect::<Vec<_>>();
+        insert_rows(sql, table, &rows)?;
+    }
+    Ok(())
+}
+
+fn schema(sql: &mut String, value: &ConfigurationSnapshot) {
+    writeln!(
+        sql,
+        "UPDATE dbo.DBSchema SET SerializedData=0x{};",
+        hex_upper(&value.published_schema)
+    )
+    .unwrap();
+    for state in &value.schema_storage {
+        writeln!(sql, "UPDATE dbo.SchemaStorage SET Status={},CurrentSchema=0x{},NewGenCreated=0x{},NewGenDropped=0x{} WHERE SchemaID={};", state.status, hex_upper(&state.current_schema), hex_upper(&state.new_generation_created), hex_upper(&state.new_generation_dropped), state.id).unwrap();
+    }
+}
+
+fn assert_snapshot(sql: &mut String, value: &ConfigurationSnapshot) -> Result<()> {
+    // Its declarations have their own scope; the transaction/locks remain
+    // the caller's, including postconditions before COMMIT or ROLLBACK.
+    writeln!(
+        sql,
+        "EXEC sys.sp_executesql N'{}';",
+        quote_string(&snapshot::mssql::guard_sql(value)?)
+    )
+    .unwrap();
+    Ok(())
+}
+
+fn transaction(database: &str) -> Result<String> {
+    Ok(format!(
+        "SET NOCOUNT ON;\nSET XACT_ABORT ON;\nSET LOCK_TIMEOUT 30000;\nUSE {};\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nBEGIN TRY\nBEGIN TRANSACTION;\nDECLARE @ibcmd817_lock int;\nEXEC @ibcmd817_lock=sys.sp_getapplock @Resource=N'ibcmd-rs:config-apply',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0;\nIF @ibcmd817_lock<0 THROW {},'the config apply application lock is busy',1;\n",
+        quote_ident(database)?,
+        code::LOCK_BUSY
+    ))
+}
+
+fn finish(sql: &mut String, rehearse: bool) {
+    sql.push_str(if rehearse {
+        "ROLLBACK TRANSACTION;\n"
+    } else {
+        "COMMIT TRANSACTION;\n"
+    });
+    sql.push_str(
+        "END TRY\nBEGIN CATCH\nIF @@TRANCOUNT>0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH;\n",
+    );
+}
+
+fn assert_exclusive(sql: &mut String, options: &ConfigApplyOptions) {
+    if options.exclusivity == Exclusivity::SqlSessions {
+        sql.push_str(&crate::mssql_platform_profile::session_visibility_gate(
+            code::NO_VIEW_SERVER_STATE,
+        ));
+        writeln!(sql, "IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE is_user_process=1 AND session_id<>@@SPID AND database_id=DB_ID() AND ISNULL(host_process_id,-1)<>{}{}) THROW {},'another session is connected to the database',1;",std::process::id(),crate::mssql_platform_profile::session_exemption(&options.own_ras_processes),code::OTHER_SESSIONS).unwrap();
+    }
+}
+
+fn render(
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    options: &ConfigApplyOptions,
+    offset: Option<i64>,
+) -> Result<String> {
+    plan.require_source(source)?;
+    ensure!(
+        source.active.is_empty(),
+        "first publication has an active configuration"
+    );
+    let mut sql = transaction(&options.database)?;
+    assert_snapshot(&mut sql, source)?;
+    if let Some(original) = &options.source_preimages {
+        sql.push_str(&original.precondition_sql(&options.database)?);
+    }
+    assert_exclusive(&mut sql, options);
+    sql.push_str("DECLARE @ibcmd817_offset_touch int;\nSELECT TOP (1) @ibcmd817_offset_touch=Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK);\n");
+    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>{}{} THROW 57304,'_YearOffset changed since the plan was made',1;",usize::from(offset.is_some()),offset.map(|n|format!(" OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={n})")).unwrap_or_default()).unwrap();
+    // An empty main Config cannot bootstrap against pre-existing extensions.
+    // These dependencies are checked again while their locks are held.
+    for table in ["ConfigCAS", "_ExtensionsInfo", "_ExtensionsRestruct"] {
+        writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL BEGIN SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1; END;").unwrap();
+    }
+    for table in plan.created_tables() {
+        identifier(&table.name)?;
+        for column in &table.columns {
+            identifier(&column.name)?;
+            ensure!(
+                !column.identity,
+                "first publication cannot discard identity semantics"
+            );
+        }
+        for index in &table.indexes {
+            identifier(&index.name)?;
+            for column in &index.columns {
+                identifier(column)?;
+            }
+        }
+        writeln!(sql, "IF OBJECT_ID(N'dbo.{}') IS NOT NULL THROW 57304,'first publication table already exists',1;", table.name).unwrap();
+        sql.push_str(&create_table_sql(table, ""));
+        sql.push('\n');
+        for index in &table.indexes {
+            sql.push_str(&create_index_sql(&table.name, index, ""));
+            sql.push('\n');
+        }
+    }
+    let output = plan.output();
+    let now = output
+        .active
+        .first()
+        .context("first publication has no configuration rows")?;
+    writeln!(sql, "INSERT INTO dbo.Config (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,{},{},Attributes,DataSize,BinaryData,PartNo FROM dbo.ConfigSave WHERE FileName<>N'deleted';\nDELETE FROM dbo.ConfigSave;",timestamp(&now.creation)?, timestamp(&now.modified)?).unwrap();
+    services(&mut sql, "Params", &source.params, &output.params)?;
+    services(&mut sql, "Files", &source.files, &output.files)?;
+    schema(&mut sql, output);
+    for table in plan.created_tables() {
+        assert_structure(&mut sql, table, "");
+        writeln!(
+            sql,
+            "IF EXISTS(SELECT 1 FROM dbo.{}) THROW 57304,'first publication table is not empty',1;",
+            table.name
+        )
+        .unwrap();
+    }
+    assert_snapshot(&mut sql, output)?;
+    finish(&mut sql, options.rehearse);
+    Ok(sql)
+}
+
+impl FirstPublication {
+    pub(super) fn write_recovery(
+        &self,
+        options: &ConfigApplyOptions,
+        dir: &Path,
+        token: &str,
+    ) -> Result<()> {
+        // Never replace an earlier successful run's preimages.
+        fs::create_dir_all(dir.parent().context("recovery directory has no parent")?)?;
+        fs::create_dir(dir)
+            .with_context(|| format!("cannot create new recovery artifact {}", dir.display()))?;
+        let mut restore = transaction(&options.database)?;
+        assert_snapshot(&mut restore, self.publication.output())?;
+        assert_exclusive(&mut restore, options);
+        for table in self.publication.created_tables() {
+            assert_structure(&mut restore, table, "");
+            writeln!(restore,"IF EXISTS(SELECT 1 FROM dbo.{} WITH(TABLOCKX,HOLDLOCK)) THROW 57304,'recovery would discard application records',1;",table.name).unwrap();
+        }
+        for (table, rows) in [
+            ("Config", &self.source.active),
+            ("ConfigSave", &self.source.staged),
+            ("Params", &self.source.params),
+            ("Files", &self.source.files),
+        ] {
+            writeln!(restore, "DELETE FROM dbo.{table};").unwrap();
+            insert_rows(&mut restore, table, rows)?;
+        }
+        schema(&mut restore, &self.source);
+        for table in self.publication.created_tables().iter().rev() {
+            writeln!(restore, "DROP TABLE dbo.{};", table.name).unwrap();
+        }
+        assert_snapshot(&mut restore, &self.source)?;
+        finish(&mut restore, false);
+        let write = |name: &str, bytes: &[u8]| -> Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(name))?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        };
+        let keeps_blobs = options.recovery_blobs == RecoveryBlobs::Changed;
+        if keeps_blobs {
+            write("restore.sql", restore.as_bytes())?;
+        }
+        let manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&self.publication.output().fingerprint()?),"restore_sql_sha256":keeps_blobs.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs});
+        write("README.txt",b"First-publication recovery. restore.sql restores the exact pre-apply configuration, stage, service rows and schema in one checked transaction. It refuses changed configuration state or application records in new tables. Run only against the original disposable database with exclusive access. Manifest-only artifacts cannot restore bytes.\n")?;
+        write("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        mssql_main_activation::{MainActivationRowSource, MainStorageRow},
+        sql::SqlExec,
+        test_scratch::TestScratch,
+    };
+    use std::{collections::BTreeSet, io::Read, path::PathBuf};
+
+    #[derive(Debug)]
+    struct UnusedActivation;
+    impl MainActivationRowSource for UnusedActivation {
+        fn fetch_rows(
+            &self,
+            _: &SqlExec,
+            _: &str,
+            _: &str,
+            _: &BTreeSet<String>,
+        ) -> Result<Vec<MainStorageRow>> {
+            anyhow::bail!("first publication must not read an existing activation")
+        }
+    }
+
+    fn fixture() -> (FirstPublication, ConfigApplyOptions, TestScratch) {
+        let dir = TestScratch::adopt(
+            std::env::temp_dir().join(format!("ibcmd-first-sql-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&dir).unwrap();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/tiny.1CD.gz");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(dir.join("1Cv8.1CD"), bytes).unwrap();
+        let mut session = ibcmd_filedb::open_for_write(&dir).unwrap();
+        let mut source = snapshot::file::read(&mut session).unwrap().configuration;
+        drop(session);
+        source.staged = std::mem::take(&mut source.active);
+        source
+            .params
+            .retain(|r| !r.name.ends_with(".si") && !r.name.eq_ignore_ascii_case("siVersions"));
+        source
+            .files
+            .retain(|r| !r.name.eq_ignore_ascii_case("MobileVersions.dat"));
+        let now = StoredTimestamp::SqlServer("4026-12-01T23:00:00".into());
+        for row in source
+            .staged
+            .iter_mut()
+            .chain(&mut source.params)
+            .chain(&mut source.files)
+        {
+            row.creation = now.clone();
+            row.modified = now.clone();
+        }
+        let publication =
+            portable::plan_first(&source, &BootstrapOptions::default(), &now).unwrap();
+        let options = ConfigApplyOptions::new(
+            "ibcmd_first_test",
+            crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150,
+            |_, _| anyhow::bail!("unused adoption reader"),
+            &UnusedActivation,
+        );
+        (
+            FirstPublication {
+                source,
+                publication,
+            },
+            options,
+            dir,
+        )
+    }
+
+    #[test]
+    fn source_drift_refuses_rendering_and_rehearsal_keeps_postconditions() {
+        let (first, mut options, _scratch) = fixture();
+        let mut changed = first.source.clone();
+        changed.staged[0].attributes ^= 1;
+        assert!(render(&changed, &first.publication, &options, Some(2000)).is_err());
+        options.rehearse = true;
+        let script = render(&first.source, &first.publication, &options, Some(2000)).unwrap();
+        assert_eq!(
+            script
+                .matches("snapshot guard requires a transaction")
+                .count(),
+            2
+        );
+        assert!(script.contains("_YearOffset changed since the plan was made"));
+        assert!(script.contains("first publication found existing extension state"));
+        assert!(!script.contains("COMMIT TRANSACTION"));
+        assert!(script.contains("DELETE FROM dbo.ConfigSave;"));
+        assert!(script.contains("ROLLBACK TRANSACTION;\nEND TRY"));
+    }
+
+    #[test]
+    fn recovery_preimages_are_complete_and_never_overwrite_an_earlier_artifact() {
+        let (first, mut options, scratch) = fixture();
+        let directory = scratch.join("recovery");
+        first
+            .write_recovery(&options, &directory, "first-test")
+            .unwrap();
+        let restore = fs::read(directory.join("restore.sql")).unwrap();
+        let manifest = fs::read(directory.join("manifest.json")).unwrap();
+        assert!(
+            first
+                .write_recovery(&options, &directory, "second-test")
+                .is_err()
+        );
+        assert_eq!(fs::read(directory.join("restore.sql")).unwrap(), restore);
+        assert_eq!(fs::read(directory.join("manifest.json")).unwrap(), manifest);
+        let script = String::from_utf8(restore).unwrap();
+        assert_eq!(
+            script.matches("INSERT INTO dbo.ConfigSave ").count(),
+            first.source.staged.len()
+        );
+        assert!(script.contains("COMMIT TRANSACTION;"));
+        options.recovery_blobs = RecoveryBlobs::None;
+        let manifest_only = scratch.join("manifest-only");
+        first
+            .write_recovery(&options, &manifest_only, "no-bytes")
+            .unwrap();
+        assert!(!manifest_only.join("restore.sql").exists());
+        assert!(manifest_only.join("manifest.json").is_file());
+    }
+}

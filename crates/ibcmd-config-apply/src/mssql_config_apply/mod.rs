@@ -27,6 +27,7 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
+mod first;
 pub mod gate;
 pub mod model;
 pub mod objects;
@@ -961,6 +962,7 @@ pub struct ConfigApplyPlan {
     new: objects::NewObjects,
     registration: registrations::RegistrationPlan,
     removals: removals::Removals,
+    first: Option<first::FirstPublication>,
 }
 
 pub fn plan(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<ConfigApplyPlan> {
@@ -1012,7 +1014,15 @@ pub fn plan_with_gate(
             new: objects::NewObjects::default(),
             registration: registrations::RegistrationPlan::default(),
             removals: removals::Removals::default(),
+            first: None,
         });
+    }
+    if scalar_i64(client, &format!("SELECT COUNT_BIG(*) FROM {db}.dbo.Config"))? == 0 {
+        let mut plan = first::plan(client, options, report, staged)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
     }
     let replaced = read_row_metas(
         client,
@@ -1751,6 +1761,7 @@ pub fn plan_with_gate(
         new,
         registration,
         removals,
+        first: None,
     })
 }
 
@@ -1865,33 +1876,37 @@ pub fn apply_with_gate(
     });
     plan.report.backup = backup;
     plan.report.timings.backup_ms = backup_ms;
-    recovery::write_recovery(
-        client,
-        &recovery::RecoveryRequest {
-            database: &options.database,
-            dir: &dir,
-            token: &token,
-            blobs: options.recovery_blobs,
-            staged: &plan.staged,
-            replaced: &plan.replaced,
-            mobile_versions_before: plan.mobile_versions_before.as_deref(),
-            reset_change_registrations: plan
-                .inputs
-                .as_ref()
-                .is_some_and(|inputs| inputs.reset_change_registrations),
-            new_objects: &plan.new,
-            removals: &plan.removals,
-            registration: &plan.registration,
-            params_rewrites: plan
-                .inputs
-                .as_ref()
-                .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
-            bound_params_preimages: None,
-            backup: plan.report.backup.as_ref(),
-            dynamic_generation: None,
-            appended_existing_rows: &[],
-        },
-    )?;
+    if let Some(first) = &plan.first {
+        first.write_recovery(options, &dir, &token)?;
+    } else {
+        recovery::write_recovery(
+            client,
+            &recovery::RecoveryRequest {
+                database: &options.database,
+                dir: &dir,
+                token: &token,
+                blobs: options.recovery_blobs,
+                staged: &plan.staged,
+                replaced: &plan.replaced,
+                mobile_versions_before: plan.mobile_versions_before.as_deref(),
+                reset_change_registrations: plan
+                    .inputs
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.reset_change_registrations),
+                new_objects: &plan.new,
+                removals: &plan.removals,
+                registration: &plan.registration,
+                params_rewrites: plan
+                    .inputs
+                    .as_ref()
+                    .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
+                bound_params_preimages: None,
+                backup: plan.report.backup.as_ref(),
+                dynamic_generation: None,
+                appended_existing_rows: &[],
+            },
+        )?;
+    }
     plan.report.recovery_dir = Some(dir);
     plan.report.timings.recovery_ms = ms(started);
 
