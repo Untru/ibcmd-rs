@@ -371,6 +371,7 @@ fn edt_to_xml(
         .inventory
         .entry("src/Configuration/Configuration.mdo")
         .ok_or_else(|| EdtError::new("missing src/Configuration/Configuration.mdo"))?;
+    let mut extension_nature = false;
     for (index, entry) in source
         .inventory
         .entries
@@ -382,7 +383,8 @@ fn edt_to_xml(
             entry.path.as_str(),
             "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
         ) {
-            codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
+            extension_nature |=
+                codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
         } else if entry.path != crate::TRANSLATION_STORAGES_PATH
             && !entry.path.starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(&entry.path)
@@ -418,7 +420,7 @@ fn edt_to_xml(
         typed_source
     };
     let mut config = read_config(Format::Edt, &typed_source, version)?;
-    codec::validate_base_project(has_base, &config)?;
+    codec::validate_project_root(has_base, extension_nature, &config)?;
     let iface_files =
         interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
