@@ -202,6 +202,19 @@ namespace ApplyTraceKit
 
         public bool Has(string sha) { return known.Contains(sha); }
 
+        // GZipStream on both supported PowerShell runtimes can emit no member
+        // at all for zero input, even after Write with a count of zero. An
+        // indexed empty blob still needs a complete RFC 1952 gzip member:
+        // header, final empty deflate block, CRC32=0 and ISIZE=0.
+        private void EnsureGzipMember(long offset, long rawSize)
+        {
+            if (pack.Position != offset) return;
+            if (rawSize != 0) throw new InvalidDataException("missing gzip member for nonempty blob");
+            byte[] empty = new byte[] { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff,
+                                        3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            pack.Write(empty, 0, empty.Length);
+        }
+
         // true when the blob was new
         public bool Add(string sha, byte[] data)
         {
@@ -211,6 +224,7 @@ namespace ApplyTraceKit
             {
                 gz.Write(data, 0, data.Length);
             }
+            EnsureGzipMember(off, data.LongLength);
             long len = pack.Position - off;
             pending.Append(sha).Append('\t').Append(packName).Append('\t').Append(off).Append('\t').Append(len).Append('\t').Append(data.Length).Append('\n');
             known.Add(sha);
@@ -245,6 +259,7 @@ namespace ApplyTraceKit
                 if (Codec.HexLower(hash.Hash) != sha || input.Length != size)
                     throw new InvalidDataException("spooled blob bytes changed");
             }
+            EnsureGzipMember(off, size);
             long length = pack.Position - off;
             pack.Flush();
             pending.Append(sha).Append('\t').Append(packName).Append('\t').Append(off).Append('\t').Append(length).Append('\t').Append(size).Append('\n');
