@@ -6,6 +6,7 @@ mod settings;
 pub use settings::StoragePreferences;
 
 use quick_xml::Reader;
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
 use std::collections::HashMap;
 use std::error::Error;
@@ -133,7 +134,8 @@ impl DictionaryProject {
                     let text = properties::normalize(&text);
                     let format = FileFormat::detect(&path, extension, &text)?;
                     let relative = path.strip_prefix(&src).expect("files collected below src");
-                    let (language, resource) = file_identity(relative, format.storage, &languages)?;
+                    let (language, resource) =
+                        file_identity(&path, relative, format.storage, &languages)?;
                     for property in properties::parse(&path, &text)? {
                         let key = IndexKey {
                             domain: format.domain,
@@ -335,6 +337,7 @@ fn fold_char(c: char) -> char {
 
 fn file_identity(
     path: &Path,
+    relative: &Path,
     storage: Storage,
     languages: &[String],
 ) -> Result<(String, Option<String>), DictionaryError> {
@@ -360,7 +363,7 @@ fn file_identity(
         })?;
     let resource = if storage == Storage::Context {
         let mut parts = Vec::new();
-        for segment in path.parent().expect("relative file path has a parent") {
+        for segment in relative.parent().expect("relative file path has a parent") {
             parts.push(segment.to_str().ok_or_else(|| {
                 DictionaryError::file(path, "context path contains a non-Unicode component")
             })?);
@@ -390,16 +393,16 @@ fn read_language(path: &Path) -> Result<String, DictionaryError> {
                 depth = 1;
             }
             Ok(Event::Start(tag)) if depth == 1 && tag.local_name().as_ref() == b"languageCode" => {
-                let code = reader
-                    .read_text(tag.name())
-                    .map_err(|err| DictionaryError::file(path, err.to_string()))?;
+                reader.config_mut().trim_text(false);
+                let code = read_language_code(&mut reader, path)?;
+                reader.config_mut().trim_text(true);
                 if language.is_some() || !language_code(&code) {
                     return Err(DictionaryError::file(
                         path,
                         "invalid or repeated languageCode in TLX",
                     ));
                 }
-                language = Some(code.into_owned());
+                language = Some(code);
             }
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => {
@@ -416,7 +419,16 @@ fn read_language(path: &Path) -> Result<String, DictionaryError> {
                     "unexpected top-level element in TLX",
                 ));
             }
+            Ok(Event::Empty(tag)) if depth == 1 && tag.local_name().as_ref() == b"languageCode" => {
+                return Err(DictionaryError::file(
+                    path,
+                    "invalid or repeated languageCode in TLX",
+                ));
+            }
             Ok(Event::Text(text)) if depth == 0 && !text.as_ref().is_empty() => {
+                return Err(DictionaryError::file(path, "text outside the TLX root"));
+            }
+            Ok(Event::CData(_) | Event::GeneralRef(_)) if depth == 0 => {
                 return Err(DictionaryError::file(path, "text outside the TLX root"));
             }
             Ok(Event::Eof) => {
@@ -426,6 +438,40 @@ fn read_language(path: &Path) -> Result<String, DictionaryError> {
             }
             Err(err) => return Err(DictionaryError::file(path, err.to_string())),
             _ => (),
+        }
+    }
+}
+
+fn read_language_code(reader: &mut Reader<&[u8]>, path: &Path) -> Result<String, DictionaryError> {
+    let mut code = String::new();
+    let xml_error = |error: quick_xml::Error| DictionaryError::file(path, error.to_string());
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Text(text) => {
+                code.push_str(&text.decode().map_err(|error| xml_error(error.into()))?)
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(character) = reference.resolve_char_ref().map_err(xml_error)? {
+                    code.push(character);
+                } else {
+                    let name = reference
+                        .decode()
+                        .map_err(|error| xml_error(error.into()))?;
+                    code.push_str(resolve_xml_entity(&name).ok_or_else(|| {
+                        DictionaryError::file(
+                            path,
+                            format!("unrecognized XML reference &{name}; in languageCode"),
+                        )
+                    })?);
+                }
+            }
+            Event::End(_) => return Ok(code),
+            _ => {
+                return Err(DictionaryError::file(
+                    path,
+                    "languageCode in TLX must contain only text and XML references",
+                ));
+            }
         }
     }
 }

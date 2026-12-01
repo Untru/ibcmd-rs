@@ -25,9 +25,10 @@ pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, Dictionary
             continue;
         }
         let number = number + 1;
-        let mut logical_line = line.to_owned();
-        while has_continuation(&logical_line) {
-            logical_line.pop();
+        let mut natural_line = line;
+        let mut logical_line = String::new();
+        while has_continuation(natural_line) {
+            logical_line.push_str(&natural_line[..natural_line.len() - 1]);
             let Some((_, next)) = lines.next() else {
                 return Err(DictionaryError::at(
                     path,
@@ -35,8 +36,9 @@ pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, Dictionary
                     "unterminated line continuation",
                 ));
             };
-            logical_line.push_str(next.trim_start_matches(is_separator_space));
+            natural_line = next.trim_start_matches(is_separator_space);
         }
+        logical_line.push_str(natural_line);
         let (key, value) = split_property(&logical_line);
         let key = unescape(key).map_err(|reason| DictionaryError::at(path, number, reason))?;
         let value = unescape(value).map_err(|reason| DictionaryError::at(path, number, reason))?;
