@@ -89,6 +89,132 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
     }
 }
 
+fn module_with_pair(
+    format: TranslationSourceFormat,
+    replacement: &str,
+) -> (SourceTree, &'static str) {
+    let (path, original, pair) = match format {
+        Edt => (
+            "src/CommonModules/Orders/Orders.mdo",
+            MODULE_EDT,
+            "<synonym><key>ro</key><value/></synonym>",
+        ),
+        DesignerXml => (
+            "CommonModules/Orders.xml",
+            MODULE_NATIVE,
+            "<v8:item><v8:lang>ro</v8:lang><v8:content/></v8:item>",
+        ),
+    };
+    let modified = original.replace(pair, replacement);
+    assert_ne!(modified, original);
+    let tree = source(format, true);
+    let entries = tree
+        .entries()
+        .iter()
+        .map(|file| {
+            if file.path().as_str() == path {
+                entry(path, &modified)
+            } else {
+                file.clone()
+            }
+        })
+        .collect();
+    (SourceTree::new(entries).unwrap(), path)
+}
+
+#[test]
+fn preview_and_apply_refuse_malformed_pairs_in_both_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path(), "a", "Comandă")];
+    let cases = [
+        (
+            "repeated language",
+            "<synonym><key>ro</key><key>de</key><value/></synonym>",
+            "<v8:item><v8:lang>ro</v8:lang><v8:lang>de</v8:lang><v8:content/></v8:item>",
+        ),
+        (
+            "repeated text",
+            "<synonym><key>ro</key><value/><value>Other</value></synonym>",
+            "<v8:item><v8:lang>ro</v8:lang><v8:content/><v8:content>Other</v8:content></v8:item>",
+        ),
+        (
+            "missing text",
+            "<synonym><key>ro</key></synonym>",
+            "<v8:item><v8:lang>ro</v8:lang></v8:item>",
+        ),
+        (
+            "missing language",
+            "<synonym><value/></synonym>",
+            "<v8:item><v8:content/></v8:item>",
+        ),
+        (
+            "foreign text that shadows the valid text",
+            r#"<synonym><key>ro</key><value/><foreign:value xmlns:foreign="urn:custom"/></synonym>"#,
+            r#"<v8:item><v8:lang>ro</v8:lang><v8:content/><foreign:content xmlns:foreign="urn:custom"/></v8:item>"#,
+        ),
+        (
+            "namespace changed on the language element",
+            r#"<synonym><key xmlns="urn:custom">ro</key><value/></synonym>"#,
+            r#"<v8:item><v8:lang xmlns:v8="urn:custom">ro</v8:lang><v8:content/></v8:item>"#,
+        ),
+    ];
+    for (case, edt, xml) in cases {
+        for (format, replacement) in [(Edt, edt), (DesignerXml, xml)] {
+            let (tree, path) = module_with_pair(format, replacement);
+            let before = tree.clone();
+            let report = preview(&tree, &dictionaries, &options(format)).unwrap();
+            let module_entries: Vec<_> = report
+                .entries
+                .iter()
+                .filter(|item| item.location.source_path == path)
+                .map(|item| &item.status)
+                .collect();
+            assert_eq!(
+                module_entries,
+                [&PreviewStatus::ReadError],
+                "{format:?}: {case}"
+            );
+            let error = apply_xml_translations(&tree, None, &dictionaries, &options(format))
+                .err()
+                .expect("malformed pairs must block apply");
+            assert!(
+                error.contains(path) && error.contains("ReadError"),
+                "{format:?}: {error}"
+            );
+            assert_eq!(tree, before);
+        }
+    }
+}
+
+#[test]
+fn comments_and_alternate_namespace_prefix_survive_pair_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path(), "a", "Comandă")];
+    for (format, replacement, expected) in [
+        (
+            Edt,
+            "<synonym><key>ro</key><!-- pair --><value><!-- text --></value></synonym>",
+            "<key>ro</key><!-- pair --><value>Comandă<!-- text --></value>",
+        ),
+        (
+            DesignerXml,
+            r#"<data:item xmlns:data="http://v8.1c.ru/8.1/data/core"><data:lang>ro</data:lang><!-- pair --><data:content><!-- text --></data:content></data:item>"#,
+            "<data:lang>ro</data:lang><!-- pair --><data:content>Comandă<!-- text --></data:content>",
+        ),
+    ] {
+        let (tree, path) = module_with_pair(format, replacement);
+        let result = apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        let updated = result
+            .tree
+            .entries()
+            .iter()
+            .find(|item| item.path().as_str() == path)
+            .unwrap();
+        let text = std::str::from_utf8(updated.bytes()).unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
 #[test]
 fn writes_equivalent_values_and_keeps_unrelated_source_bytes() {
     let temp = tempfile::tempdir().unwrap();
