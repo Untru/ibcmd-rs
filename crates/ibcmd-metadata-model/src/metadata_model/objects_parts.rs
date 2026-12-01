@@ -1324,19 +1324,16 @@ fn enum_value_color(text: &str) -> Result<Brace> {
     if text.is_empty() || text == "auto" {
         return Ok(brace_list![num(4), num(4), brace_list![num(0)], num(4)]);
     }
-    let index = match text {
-        "pal:FirstBrand" => 0,
-        "pal:SecondBrand" => 1,
-        "pal:Red" => 2,
-        "pal:Orange" => 3,
-        "pal:Yellow" => 4,
-        "pal:Green" => 5,
-        "pal:LightBlue" => 6,
-        "pal:Blue" => 7,
-        "pal:Gray" => 15,
-        other => bail!("unsupported enum value colour {other}"),
+    let Some(index) = ibcmd_1c_vocab::palette::index_of(text.strip_prefix("pal:").unwrap_or(text))
+    else {
+        bail!("unsupported enum value colour {text}");
     };
-    Ok(brace_list![num(4), num(4), brace_list![num(index)], num(5)])
+    Ok(brace_list![
+        num(4),
+        num(4),
+        brace_list![num(i64::from(index))],
+        num(5)
+    ])
 }
 
 /// The seam to the simple-objects track (`types.rs`, `attribute.rs`): type
