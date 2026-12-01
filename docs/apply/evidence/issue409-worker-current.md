@@ -42,6 +42,13 @@ laboratory teardown confirmed no remaining owned process or private listener.
 The sanitized receipts are in
 `C:/oc-work/issue409-worker-current/native-auth.jsonl`.
 
+The installed 8.3.27.2214 client lacked the server and administration
+components. On the public managed CLI, selecting the 2214 profile without a
+SQL user returned exit 1 with `fresh managed worker requires explicit
+--sql-user`. The unique creator parent stayed empty and none of the 35
+selected ports gained a listener. This checks the public credential gate;
+no 2214 server process started.
+
 ## Database control
 
 Native `ibcmd.exe` 8.3.27.2342 created a disposable `ibcmd_rs_409_worker_2342`
@@ -186,3 +193,163 @@ Two headless controls verify that a stalled child exits while an unrelated
 child survives, and that continued appends and normal watchdog shutdown
 leave the observed child running. The reusable watchdog and its tests are in
 `scripts/apply-lab/worker-observer`.
+
+## Turn-off control without publishing any configuration
+
+The host ran the existing sentinel-2 fixture on 8.3.27.2342, with one
+registration on the private cluster and the original four-port worker range
+18460–18463. The built-in observer ran the original thin client on a private
+Windows desktop. Its process handle remained live throughout the test and
+the watchdog did not expire.
+
+RAC turned off worker PID 40896, UUID
+`ee999ff7-d853-453c-ad99-a587c5d2d210`, at 2026-12-01 20:59:20 UTC. The
+replacement PID 51160, UUID
+`e8b248cb-1ad4-4b3d-9811-a99f52f09de8`, listened on the same TCP port 18460
+about 61 seconds after turn-off. Thin client PID 45980 retained session UUID
+`a199485b-08ad-4108-be3d-e13df9d87616`. Four successful server-side
+sentinel-2 polls followed the confirmed replacement, with zero observer
+errors. All four narrow-range TCP ports were allocated during the wait.
+Cleanup removed the registration and left zero private listeners and
+owned processes.
+
+The receipts are `native-worker-ctl-none.jsonl` and
+`client-polls-ctl-none.log` under the private lab root.
+
+## Ordinary promotion with a 32-port worker range
+
+A native offline import/apply reset the same fixture to sentinel 1. Native
+import then staged the sentinel-2 XML without applying it. SQL readback
+showed 9 active and 7 staged rows, with no dynamic-generation rows. The
+private cluster on 8.3.27.2342 used worker ports 18460–18491. Its expiry
+timeout was 60 seconds, lifetime limit 0, session fault tolerance 0, and
+its restart schedule empty. The observer used the private Windows desktop,
+without /Execute.
+
+The lab SQL transaction mirrored the ordinary row transition of Worker:
+replace Config rows by staged key, preserve all seven staged row fields,
+and empty ConfigSave. Its fixture-specific guards required no dynamic
+markers or aliases. This was the SQL transition and authenticated RAC
+handoff on a single private registration; the public managed creator was
+outside this control. The transaction exited 0 in 0.110 s, reporting
+7 promoted and 9 active rows. The original client continued to report
+sentinel 1 before the worker signal.
+
+RAC turned off PID 47856
+(`c3d134ed-2583-4253-823c-1969f9f8b154`) at 21:05:47.832 UTC on
+2026-12-01. The old process listened on 18460. By 21:05:50.131 UTC the
+replacement PID 36784
+(`f5f519b3-f40d-49e3-93c9-7f79cc9bfca4`) listened on 18464 at the same
+time. The old listener was gone at 21:05:55.783 UTC. This demonstrates
+overlapping listener availability on the expanded range. The eight
+worker/helper listeners recorded in the wide trial occupied only five
+distinct worker ports across IPv4 and IPv6.
+
+The original client PID 18756 and session UUID
+`96c03512-2d7f-4897-aa0c-d6a0517fc7cb` stayed live. Sentinel 2 first
+appeared at 21:05:54 UTC. Three more consecutive sentinel-2 polls followed
+confirmed RAC/OS replacement attribution. No observer errors or watchdog
+expiry occurred. The raw output is `native-worker-ctl-ordinary-wide-r2.jsonl`,
+`client-polls-ctl-ordinary-wide-r2.log`, `transition-ctl-ordinary-wide-r2.jsonl`
+and `native-online-ctl-ordinary-wide-r2.log` under the private lab root.
+
+## Ordinary promotion with four worker ports
+
+The same XML fixture was reset and staged again using the native import.
+This stage included an additional part-zero `version` row whose body
+equalled the active body. The guarded ordinary SQL transaction reported
+eight promoted rows and nine active rows at exit 0. The original client
+PID 16196 had session UUID `260ae928-0923-4a01-8842-50a98c15a2fc`.
+
+RAC turned off PID 40108 (`ececcd1d-633b-4b56-8504-7f3a07d74a1b`) at
+21:12:15.946 UTC. The other three worker-range ports remained allocated
+to DbDA. The old worker's listener on 18460 vanished at 21:13:16.140 UTC.
+The replacement PID 50564 (`8a3e0f2f-2b38-4f5d-882d-39d206ef8105`)
+listened on 18460 by 21:13:18.545 UTC. These listeners did not overlap.
+The original client recorded sentinel 2 from 21:13:20 UTC, approximately 64
+seconds after turn-off. Three more consecutive sentinel-2 polls followed
+confirmed RAC/OS replacement attribution. The original process handle
+stayed live, and the observer recorded zero errors. The narrower range
+delayed the worker and the marker without preventing either. The receipts
+use the `ctl-ordinary-narrow` suffix under the private lab root.
+
+## Native dynamic apply on the same 32-port range
+
+The comparison reset the same fixture to sentinel 1 and staged the same
+sentinel-2 XML. Native apply with `--dynamic=force` returned 0 in 6.234 s.
+SQL showed 17 active rows, including seven `_dynupdate_` aliases, and
+zero staged rows. The pre-signal client still returned sentinel 1.
+
+RAC turned off PID 16936 (`5d4b5d54-e978-489a-ae84-e38b79dcd59c`) at
+21:08:52 UTC. By 21:08:54.671 UTC, it still listened on 18460 while
+replacement PID 50564 (`6feae56d-acb5-4ed4-b004-5050ce9baabb`) was
+listening on 18464. RAC attributed the existing client PID 45584 and
+session UUID `719ddd00-66de-40ae-8c73-965af45ca8f5` to the new worker.
+The last poll was at 21:09:35 UTC. All 25 polls after confirmed handoff
+read sentinel 1. The client stayed responsive, including on the private
+desktop, and its watchdog did not expire. This comparison therefore
+passed application continuity and failed adoption of the new marker.
+
+The wide range enabled the same early overlapping worker startup in each
+publication mode. At that width only the ordinary transition delivered
+sentinel 2 to the already-open client. The earlier narrow dynamic
+trial had lost its original observer after transport handoff. The
+receipts for the wide dynamic trial use the `ctl-dynamic-wide` suffix
+under the private lab root.
+
+## Native dynamic apply repeated with four worker ports
+
+The same hidden runner reproduced the loss of application polling. Before
+apply, SQL had 9 active and 8 staged rows with no dynamic markers. Native
+dynamic apply exited 0 in 12.079 s. SQL then had 17 active rows, including
+seven dynamic aliases, zero staged rows, and the marker in both Config
+and Params. The full row inventories with per-row SHA-256 are in
+`ctl-dynamic-narrow-before.sqlrows` and `ctl-dynamic-narrow-after.sqlrows`.
+
+RAC turned off PID 2848 (`c7c496c5-399f-4dea-87cf-6dfd09e504ed`) at
+21:16:42.409 UTC. Its listener on 18460 went away by 21:17:43.217 UTC.
+Replacement PID 11408 (`d6e732fe-cde6-4729-89ad-6d4017f3cebb`) listened on
+18460 by 21:17:46.477 UTC. The other three worker-range ports stayed
+allocated to DbDA. The RAC transport probe selected the replacement by
+the original client PID 18756's session UUID
+`af52fa8e-4739-4b93-8507-bceb8187f627` and its thin-client connection
+inventory. The original process had last returned sentinel 1 at
+21:17:42 UTC. No application polls followed. The private desktop
+observer found a secondary 1C window at 21:17:50.818 UTC. Its text was
+unavailable. The heartbeat watchdog terminated only the original
+process handle after thirty seconds without a poll.
+
+The window sampler encountered an empty-desktop enumeration error
+after the watchdog terminated the client, so the aggregate replacement
+record was omitted. The transition journal
+through the appearance of the secondary window, the watchdog expiry,
+the RAC readback of the replacement, and clean teardown were all
+recorded. The lab runner now handles that empty-desktop case. The
+raw runtime receipts use the `ctl-dynamic-narrow` suffix. Cleanup
+removed the sole registration and left zero owned processes or
+listeners. This was the final native control.
+
+## Handoff control results
+
+The table measures the interval from the RAC turn-off response to the
+first sample that recorded the replacement listener. All four trials
+used the same 8.3.27.2342 XML fixture and original-process observer.
+
+| Publication control | Worker ports | Replacement listener and overlap | Original client after RAC handoff |
+| --- | --- | --- | --- |
+| Ordinary SQL | 18460–18463 | About 63 s, reused 18460 after the old listener closed | Same PID and session, sentinel 2; 3 confirmed polls |
+| Ordinary SQL | 18460–18491 | About 2 s, 18464 overlapped 18460 | Same PID and session, sentinel 2; 3 confirmed polls |
+| Native dynamic apply | 18460–18463 | About 64 s, reused 18460 after the old listener closed | No polls, secondary 1C window, watchdog expiry |
+| Native dynamic apply | 18460–18491 | About 2 s, 18464 overlapped 18460 | Same PID and session, 25 polls with sentinel 1 |
+
+On this host the four-port range was fully allocated while the old
+worker was live. Expanding it let the new worker listen concurrently
+and removed roughly one minute from its observed startup after
+turn-off. The narrow dynamic control reproduced the original loss
+of polls and secondary window, while the wide dynamic control
+preserved polling with the old marker. The internal platform reason
+for the initial fatal dialog remains unproved. Ordinary promotion
+delivered the new marker even on the narrow range. These are native
+lab controls with an isolated cluster and a lab SQL transaction for
+ordinary promotion. The public Rust CLI remained outside these
+handoff trials.
