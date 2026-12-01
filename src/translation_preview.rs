@@ -55,6 +55,13 @@ pub(crate) struct Choice<'a> {
     mode: TranslationMode,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryPreview<'a> {
+    inventory: Inventory,
+    source_roots: BTreeMap<String, &'a Path>,
+}
+
 #[derive(Deserialize)]
 struct Configured {
     #[serde(default)]
@@ -202,7 +209,7 @@ impl Profile {
         }
     }
 
-    pub(crate) fn preview_directory(&self, target: &str) -> Result<Inventory> {
+    pub(crate) fn preview_directory(&self, target: &str) -> Result<DirectoryPreview<'_>> {
         self.target(target)?;
         let tree = read_tree(self.source_format, &self.source_root)?;
         let base = self
@@ -217,13 +224,22 @@ impl Profile {
             .map(|path| DictionaryProject::read(path, &owner))
             .collect::<Result<Vec<_>, _>>()?;
         let preferences = StoragePreferences::read(&self.source_root)?;
-        self.preview_tree(
+        let inventory = self.preview_tree(
             &tree,
             &owner,
             base_owner.as_deref().zip(base.as_ref()),
             &dictionaries,
             target,
             preferences.as_ref(),
-        )
+        )?;
+        let mut source_roots = BTreeMap::new();
+        if let Some((base_owner, base_root)) = base_owner.zip(self.base_root.as_deref()) {
+            source_roots.insert(base_owner, base_root);
+        }
+        source_roots.insert(owner, self.source_root.as_path());
+        Ok(DirectoryPreview {
+            inventory,
+            source_roots,
+        })
     }
 }

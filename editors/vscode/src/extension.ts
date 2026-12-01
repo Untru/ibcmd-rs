@@ -23,6 +23,7 @@ interface TranslationProfile {
 
 interface TranslationEntry {
   location: {
+    owner: string;
     resource: string;
     key?: string;
     source_path: string;
@@ -567,11 +568,13 @@ export async function activate(context: vscode.ExtensionContext) {
           { placeHolder: "Выберите целевой язык" },
         );
         if (!targetLanguage) return;
-        const result: { inventory: { entries: TranslationEntry[] } } =
-          await rpc.request("translation/preview", {
-            profile: profile.id,
-            targetLanguage,
-          });
+        const result: {
+          inventory: { entries: TranslationEntry[] };
+          sourceRoots: Record<string, string>;
+        } = await rpc.request("translation/preview", {
+          profile: profile.id,
+          targetLanguage,
+        });
         if (!result.inventory.entries.length) {
           void vscode.window.showInformationMessage(
             "Нет элементов перевода в настроенной области.",
@@ -599,8 +602,12 @@ export async function activate(context: vscode.ExtensionContext) {
         );
         if (!selected) return;
         const location = selected.entry.location;
-        const absolute = path.resolve(profile.sourceRoot, location.source_path);
-        const relative = path.relative(profile.sourceRoot, absolute);
+        const sourceRoot = Object.hasOwn(result.sourceRoots, location.owner)
+          ? result.sourceRoots[location.owner]
+          : undefined;
+        if (!sourceRoot) throw new Error("Unknown translation source owner");
+        const absolute = path.resolve(sourceRoot, location.source_path);
+        const relative = path.relative(sourceRoot, absolute);
         if (
           !relative ||
           path.isAbsolute(location.source_path) ||

@@ -78,6 +78,14 @@ fn translation_preview_uses_the_configured_edt_base() {
         json!({"profile":"test","targetLanguage":"ro"}),
     );
     assert_eq!(report["inventory"], expected);
+    assert_eq!(
+        report["sourceRoots"]["LocalOwner"],
+        json!(corpus.root.join("source"))
+    );
+    assert_eq!(
+        report["sourceRoots"]["BaseOwner"],
+        json!(corpus.root.join("base"))
+    );
     fs::write(
         corpus.root.join("base/.project"),
         "<projectDescription><name>WrongBase</name></projectDescription>",

@@ -605,10 +605,10 @@ impl State {
         let profile = profiles
             .get(&params.profile)
             .ok_or_else(|| RpcError::invalid_params("unknown translation profile"))?;
-        let inventory = profile
+        let preview = profile
             .preview_directory(&params.target_language)
             .map_err(failure)?;
-        let value = json!({"inventory": inventory});
+        let value = serde_json::to_value(preview).map_err(|error| failure(error.into()))?;
         if serde_json::to_vec(&value)
             .map_err(|error| failure(error.into()))?
             .len()
