@@ -164,6 +164,10 @@ formats-designer = { path = "crates/ibcmd-edt/vendor/morph1c/crates/formats/desi
 name = "integration"
 path = "tests/integration.rs"
 
+[[test]]
+name = "coverage_round_trip"
+path = "tests/coverage_round_trip.rs"
+
 # Suites that run engine operations in the test process itself, which keep
 # process-wide state for the one operation a process runs: cancellation
 # scopes (editor_partial_import), the once-per-process offline compile
