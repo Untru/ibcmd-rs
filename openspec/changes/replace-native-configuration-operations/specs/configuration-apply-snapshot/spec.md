@@ -38,3 +38,26 @@ unfinished schema generations SHALL be rejected before publication.
 
 - **WHEN** SchemaStorage is not idle or differs from the published main schema
 - **THEN** first-application classification does not admit the unfinished state
+
+### Requirement: File preimages retain their publication descriptor
+
+The File snapshot reader SHALL use the same descriptor and write lock for
+configuration rows, service records and physical table descriptions. It SHALL
+select schema fields by validated names and native types, preserve File
+timestamp bytes and return a complete file/filesystem identity. Snapshot-bound
+publication SHALL recheck that identity before work and after the final caller
+check, without reopening the source or weakening existing recovery, identity
+or permission gates.
+
+#### Scenario: A File schema description changes field order
+
+- **WHEN** supported service columns are described in a different order
+- **THEN** the snapshot reads their values by name and validated native types
+- **AND** duplicate columns or values of an incompatible type are rejected
+
+#### Scenario: The physical source changes at the final check
+
+- **GIVEN** a completed private generation and an earlier File source identity
+- **WHEN** the held source descriptor no longer hashes to that identity
+- **THEN** publication is refused and the previous backup remains untouched
+- **AND** no partial private generation is published

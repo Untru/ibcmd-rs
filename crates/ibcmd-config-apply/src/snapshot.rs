@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::mssql_config_apply::versions::{VersionsRow, parse_dynamic_history, parse_versions};
 
+pub mod file;
 pub mod mssql;
 pub mod postgres;
 
