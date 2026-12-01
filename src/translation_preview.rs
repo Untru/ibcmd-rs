@@ -15,8 +15,8 @@ use ibcmd_xml::source_tree::{SourcePath, SourceTree};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::translate::{
-    SourceFormat, SourceProfile, TranslationMode, default_storages, owner_name, plan_model,
-    read_tree, validate_edt_base,
+    SourceFormat, SourceProfile, TranslationMode, default_storages, is_extension_source,
+    owner_name, plan_model, read_tree, validate_edt_base,
 };
 
 #[cfg(unix)]
@@ -98,8 +98,8 @@ pub(crate) fn profiles(text: &str, settings: &Path) -> Result<BTreeMap<String, P
             "translation profile {} requires base-root with base-owner",
             profile.id
         );
-        for scope in &profile.scopes {
-            SourcePath::new(scope)?;
+        for scope in &mut profile.scopes {
+            *scope = SourcePath::new(scope.as_str())?.as_str().to_owned();
         }
         profile.source_root = parent.join(profile.source_root);
         profile.base_root = profile.base_root.map(|root| parent.join(root));
@@ -130,6 +130,14 @@ pub(crate) fn load_profiles(
 }
 
 impl Profile {
+    pub(crate) fn validate_base_source(&self, tree: &SourceTree) -> Result<()> {
+        ensure!(
+            self.base_root.is_none() || is_extension_source(self.source_format, tree)?,
+            "a translation profile can use base-root only for a configuration extension"
+        );
+        Ok(())
+    }
+
     pub(crate) fn choice(&self) -> Choice<'_> {
         Choice {
             id: &self.id,
@@ -216,6 +224,7 @@ impl Profile {
     pub(crate) fn preview_directory(&self, target: &str) -> Result<DirectoryPreview<'_>> {
         self.target(target)?;
         let tree = read_tree(self.source_format, &self.source_root)?;
+        self.validate_base_source(&tree)?;
         let base = self
             .base_root
             .as_ref()
