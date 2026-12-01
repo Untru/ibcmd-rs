@@ -1,0 +1,579 @@
+use crate::{
+    DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, TranslationEntry, language_code,
+    resolve,
+};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::iter::Peekable;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::str::Chars;
+
+pub struct NstrOptions<'a> {
+    pub resource: &'a str,
+    pub owners: &'a [&'a str],
+    pub source_language: &'a str,
+    pub target_languages: &'a [&'a str],
+    pub storages: &'a [Storage],
+    pub key_case: KeyCase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NstrStatus {
+    Translated,
+    Unchanged,
+    Missing,
+    MissingSource,
+    Empty,
+    Unsupported,
+    Conflict,
+    InvalidTranslation,
+}
+
+#[derive(Debug)]
+pub struct NstrOrigin {
+    pub path: PathBuf,
+    pub line: usize,
+    pub key: String,
+}
+
+impl From<&TranslationEntry> for NstrOrigin {
+    fn from(entry: &TranslationEntry) -> Self {
+        Self {
+            path: entry.file.clone(),
+            line: entry.line,
+            key: entry.key.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct NstrFinding {
+    pub line: usize,
+    pub status: NstrStatus,
+    pub key: Option<String>,
+    pub target_language: Option<String>,
+    pub source: Option<String>,
+    pub previous: Option<String>,
+    pub value: Option<String>,
+    pub origins: Vec<NstrOrigin>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct NstrTranslation {
+    pub text: String,
+    pub findings: Vec<NstrFinding>,
+}
+
+#[derive(Debug)]
+pub struct NstrError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl fmt::Display for NstrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BSL line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for NstrError {}
+
+/// Translate literal, unqualified NStr calls within named methods. The input
+/// module is borrowed and only a successful complete plan yields edited text.
+pub fn translate_nstr(
+    module: &str,
+    projects: &[DictionaryProject],
+    options: &NstrOptions<'_>,
+) -> Result<NstrTranslation, NstrError> {
+    let NstrPlan { edits, findings } = plan_nstr(module, projects, options, true)?;
+    let mut text = module.to_owned();
+    for (span, replacement) in edits.into_iter().rev() {
+        text.replace_range(span, &replacement);
+    }
+    Ok(NstrTranslation { text, findings })
+}
+
+/// Report decisions without producing replacement text. Conflicts and unsafe
+/// placeholder changes remain visible alongside decisions for other calls.
+pub fn preview_nstr(
+    module: &str,
+    projects: &[DictionaryProject],
+    options: &NstrOptions<'_>,
+) -> Result<Vec<NstrFinding>, NstrError> {
+    Ok(plan_nstr(module, projects, options, false)?.findings)
+}
+
+struct NstrPlan {
+    edits: Vec<(Range<usize>, String)>,
+    findings: Vec<NstrFinding>,
+}
+
+fn plan_nstr(
+    module: &str,
+    projects: &[DictionaryProject],
+    options: &NstrOptions<'_>,
+    apply: bool,
+) -> Result<NstrPlan, NstrError> {
+    let source_language = options.source_language.to_ascii_lowercase();
+    let mut targets = options
+        .target_languages
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    if options
+        .owners
+        .first()
+        .is_none_or(|owner| owner.trim().is_empty())
+        || options.resource.is_empty()
+        || !language_code(&source_language)
+        || targets.is_empty()
+        || targets
+            .iter()
+            .any(|lang| !language_code(lang) || *lang == source_language)
+    {
+        return Err(at(1, "invalid resource, owner or language selection"));
+    }
+    targets.sort();
+    targets.dedup();
+    let line_starts = line_starts(module);
+    let tokens = tokenize(module, &line_starts)?;
+    let shadows_nstr = tokens.windows(2).any(|pair| {
+        matches!((&pair[0].kind, &pair[1].kind),
+            (TokenKind::Identifier(keyword), TokenKind::Identifier(name))
+                if is_method_start(keyword) && matches!(name.to_lowercase().as_str(), "nstr" | "нстр"))
+    });
+    let mut method = None;
+    let mut findings = Vec::new();
+    let mut edits = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let TokenKind::Identifier(name) = token.kind else {
+            continue;
+        };
+        let unqualified = index == 0 || !tokens[index - 1].is_punctuation('.');
+        if !unqualified {
+            continue;
+        }
+        match name.to_lowercase().as_str() {
+            "procedure" | "function" | "процедура" | "функция" => {
+                method = match tokens.get(index + 1).map(|token| &token.kind) {
+                    Some(TokenKind::Identifier(name)) => Some(*name),
+                    _ => None,
+                };
+            }
+            "endprocedure" | "endfunction" | "конецпроцедуры" | "конецфункции" => {
+                method = None
+            }
+            "nstr" | "нстр"
+                if tokens
+                    .get(index + 1)
+                    .is_some_and(|token| token.is_punctuation('(')) =>
+            {
+                if index > 0
+                    && matches!(tokens[index - 1].kind, TokenKind::Identifier(keyword) if is_method_start(keyword))
+                {
+                    continue;
+                }
+                let line = line_at(&line_starts, token.span.start);
+                if shadows_nstr {
+                    findings.push(unsupported(
+                        line,
+                        "a local method with this name prevents builtin resolution",
+                    ));
+                    continue;
+                }
+                let Some(method) = method else {
+                    findings.push(unsupported(
+                        line,
+                        "NStr outside a named method has no verified address",
+                    ));
+                    continue;
+                };
+                let Some(literal) = tokens.get(index + 2) else {
+                    findings.push(unsupported(line, "NStr has no literal first argument"));
+                    continue;
+                };
+                let TokenKind::String(value) = &literal.kind else {
+                    findings.push(unsupported(
+                        line,
+                        "NStr has a computed or missing first argument",
+                    ));
+                    continue;
+                };
+                if !tokens
+                    .get(index + 3)
+                    .is_some_and(|token| token.is_punctuation(',') || token.is_punctuation(')'))
+                {
+                    findings.push(unsupported(line, "NStr has a computed first argument"));
+                    continue;
+                }
+
+                let mut variants = parse_variants(value).map_err(|reason| at(line, reason))?;
+                let Some(source) = variants
+                    .iter()
+                    .find_map(|(lang, text)| (*lang == source_language).then(|| text.clone()))
+                else {
+                    let mut finding = unsupported(line, &format!("no {source_language} variant"));
+                    finding.status = NstrStatus::MissingSource;
+                    findings.push(finding);
+                    continue;
+                };
+                let key = format!("Method.{method}.NStr.{source}.Lines");
+                let expected = placeholders(&source);
+                let mut changed = false;
+                for target in &targets {
+                    let request = Lookup {
+                        domain: Domain::Interface,
+                        language: target,
+                        owners: options.owners,
+                        storages: options.storages,
+                        key_case: options.key_case,
+                        context: Some((options.resource, &key)),
+                        source: &source,
+                    };
+                    let mut previous = variants.iter_mut().find(|(lang, _)| lang == target);
+                    let mut finding = NstrFinding {
+                        line,
+                        status: NstrStatus::Missing,
+                        key: Some(key.clone()),
+                        target_language: Some(target.clone()),
+                        source: Some(source.clone()),
+                        previous: previous.as_ref().map(|(_, text)| text.clone()),
+                        value: None,
+                        origins: Vec::new(),
+                        description: None,
+                    };
+                    match resolve(projects, &request) {
+                        Outcome::Missing => (),
+                        Outcome::Empty(entries) => {
+                            finding.status = NstrStatus::Empty;
+                            finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                        }
+                        Outcome::Conflict(entries) => {
+                            let origins = entries
+                                .iter()
+                                .map(|entry| format!("{}:{}", entry.file.display(), entry.line))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let message = format!("conflicting {target} translations in {origins}");
+                            if apply {
+                                return Err(at(line, message));
+                            }
+                            finding.description = Some(message);
+                            finding.status = NstrStatus::Conflict;
+                            finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
+                        }
+                        Outcome::Translated(entry) => {
+                            finding.origins.push(entry.into());
+                            finding.value = Some(entry.value.clone());
+                            if placeholders(&entry.value) != expected {
+                                let message = format!(
+                                    "changed placeholders in {target} translation from {}:{}",
+                                    entry.file.display(),
+                                    entry.line
+                                );
+                                if apply {
+                                    return Err(at(line, message));
+                                }
+                                finding.description = Some(message);
+                                finding.status = NstrStatus::InvalidTranslation;
+                                findings.push(finding);
+                                continue;
+                            }
+                            if finding.previous.as_deref() == Some(entry.value.as_str()) {
+                                finding.status = NstrStatus::Unchanged;
+                            } else {
+                                finding.status = NstrStatus::Translated;
+                                if apply {
+                                    if let Some((_, previous)) = previous.take() {
+                                        *previous = entry.value.clone();
+                                    } else {
+                                        variants.push((target.clone(), entry.value.clone()));
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    findings.push(finding);
+                }
+                if changed {
+                    let raw = &module[literal.span.clone()];
+                    edits.push((literal.span.clone(), encode_literal(&variants, raw, module)));
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(NstrPlan { edits, findings })
+}
+
+fn unsupported(line: usize, reason: &str) -> NstrFinding {
+    NstrFinding {
+        line,
+        status: NstrStatus::Unsupported,
+        key: None,
+        target_language: None,
+        source: None,
+        previous: None,
+        value: None,
+        origins: Vec::new(),
+        description: Some(reason.to_owned()),
+    }
+}
+
+fn is_method_start(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "procedure" | "function" | "процедура" | "функция"
+    )
+}
+
+fn at(line: usize, message: impl Into<String>) -> NstrError {
+    NstrError {
+        line,
+        message: message.into(),
+    }
+}
+
+fn line_starts(module: &str) -> Vec<usize> {
+    let bytes = module.as_bytes();
+    let mut starts = vec![0];
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' || *byte == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+fn line_at(starts: &[usize], offset: usize) -> usize {
+    starts.partition_point(|start| *start <= offset)
+}
+
+struct Token<'a> {
+    kind: TokenKind<'a>,
+    span: Range<usize>,
+}
+
+impl Token<'_> {
+    fn is_punctuation(&self, value: char) -> bool {
+        matches!(self.kind, TokenKind::Punctuation(actual) if actual == value)
+    }
+}
+
+enum TokenKind<'a> {
+    Identifier(&'a str),
+    String(String),
+    Punctuation(char),
+}
+
+fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, NstrError> {
+    let mut tokens = Vec::new();
+    let mut offset = 0;
+    while offset < module.len() {
+        let remaining = &module[offset..];
+        let c = remaining.chars().next().expect("nonempty remainder");
+        if c.is_whitespace() || offset == 0 && c == '\u{feff}' {
+            offset += c.len_utf8();
+            continue;
+        }
+        if remaining.starts_with("//") {
+            offset += remaining.find(['\r', '\n']).unwrap_or(remaining.len());
+            continue;
+        }
+        let start = offset;
+        let kind = if c == '"' {
+            let (len, value) =
+                bsl_string(remaining).map_err(|reason| at(line_at(lines, start), reason))?;
+            offset += len;
+            TokenKind::String(value)
+        } else if c.is_alphabetic() || c == '_' {
+            let length = remaining
+                .char_indices()
+                .find(|(_, c)| !c.is_alphanumeric() && *c != '_')
+                .map_or(remaining.len(), |(offset, _)| offset);
+            offset += length;
+            TokenKind::Identifier(&module[start..offset])
+        } else {
+            offset += c.len_utf8();
+            TokenKind::Punctuation(c)
+        };
+        tokens.push(Token {
+            kind,
+            span: start..offset,
+        });
+    }
+    Ok(tokens)
+}
+
+fn bsl_string(input: &str) -> Result<(usize, String), &'static str> {
+    let mut chars = input.char_indices().skip(1).peekable();
+    let mut output = String::new();
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            '"' if chars.peek().is_some_and(|(_, next)| *next == '"') => {
+                chars.next();
+                output.push('"');
+            }
+            '"' => return Ok((offset + 1, output)),
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                    chars.next();
+                }
+                while chars
+                    .peek()
+                    .is_some_and(|(_, next)| matches!(next, ' ' | '\t'))
+                {
+                    chars.next();
+                }
+                if chars.next().is_none_or(|(_, next)| next != '|') {
+                    return Err("missing continuation in multiline string");
+                }
+                output.push('\n');
+            }
+            _ => output.push(c),
+        }
+    }
+    Err("unterminated BSL string")
+}
+
+fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
+    let mut chars = input.chars().peekable();
+    let mut result = Vec::new();
+    loop {
+        skip_space(&mut chars);
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut code = String::new();
+        while chars
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            code.push(chars.next().expect("peeked"));
+        }
+        if !language_code(&code) {
+            return Err("invalid NStr language code");
+        }
+        skip_space(&mut chars);
+        if chars.next() != Some('=') {
+            return Err("expected = after NStr language code");
+        }
+        skip_space(&mut chars);
+        if chars.next() != Some('\'') {
+            return Err("expected a quoted NStr value");
+        }
+        let value = variant_text(&mut chars)?;
+        let code = code.to_ascii_lowercase();
+        if result.iter().any(|(lang, _)| *lang == code) {
+            return Err("repeated NStr language code");
+        }
+        result.push((code, value));
+        skip_space(&mut chars);
+        match chars.next() {
+            None => break,
+            Some(';') => (),
+            _ => return Err("expected ; between NStr variants"),
+        }
+    }
+    if result.is_empty() {
+        Err("NStr has no language variants")
+    } else {
+        Ok(result)
+    }
+}
+
+fn skip_space(chars: &mut Peekable<Chars<'_>>) {
+    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        chars.next();
+    }
+}
+
+fn variant_text(chars: &mut Peekable<Chars<'_>>) -> Result<String, &'static str> {
+    let mut text = String::new();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            text.push(c);
+        } else if chars.peek() == Some(&'\'') {
+            chars.next();
+            text.push('\'');
+        } else {
+            return Ok(text);
+        }
+    }
+    Err("unterminated NStr value")
+}
+
+fn encode_literal(variants: &[(String, String)], original: &str, module: &str) -> String {
+    let line_break = if module.contains("\r\n") {
+        "\r\n"
+    } else if module.contains('\r') && !module.contains('\n') {
+        "\r"
+    } else {
+        "\n"
+    };
+    let indent = original
+        .split(['\r', '\n'])
+        .skip(1)
+        .find_map(|line| {
+            let (indent, _) = line.split_once('|')?;
+            indent
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t'))
+                .then_some(indent)
+        })
+        .unwrap_or("\t");
+    let mut encoded = String::from("\"");
+    for (index, (lang, text)) in variants.iter().enumerate() {
+        if index > 0 {
+            encoded.push_str("; ");
+        }
+        encoded.push_str(lang);
+        encoded.push_str(" = '");
+        for c in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+            match c {
+                '\'' => encoded.push_str("''"),
+                '"' => encoded.push_str("\"\""),
+                '\n' => {
+                    encoded.push_str(line_break);
+                    encoded.push_str(indent);
+                    encoded.push('|');
+                }
+                _ => encoded.push(c),
+            }
+        }
+        encoded.push('\'');
+    }
+    encoded.push('"');
+    encoded
+}
+
+fn placeholders(text: &str) -> BTreeMap<&str, usize> {
+    let mut result = BTreeMap::new();
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if bytes[offset] == b'%' {
+            match bytes.get(offset + 1) {
+                Some(b'%') => {
+                    offset += 2;
+                    continue;
+                }
+                Some(b'1'..=b'9') => {
+                    let first = offset + 1;
+                    offset = first + 1;
+                    while bytes.get(offset).is_some_and(u8::is_ascii_digit) {
+                        offset += 1;
+                    }
+                    *result.entry(&text[first..offset]).or_insert(0) += 1;
+                    continue;
+                }
+                _ => (),
+            }
+        }
+        offset += 1;
+    }
+    result
+}

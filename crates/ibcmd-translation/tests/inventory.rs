@@ -196,7 +196,7 @@ fn preview_reports_conflicts_read_errors_and_unsupported_files() {
         entry("CommonForms/Unbound/Ext/Form.xml", invalid),
         entry(
             "CommonForms/Orders/Ext/Form/Module.bsl",
-            "Procedure T() Export\nEndProcedure",
+            "Procedure T() Export\nMessage(NStr(Resource));\nEndProcedure",
         ),
     ])
     .unwrap();
@@ -227,4 +227,44 @@ fn preview_reports_conflicts_read_errors_and_unsupported_files() {
     options.scopes = &["CommonForms/Orders"];
     let scoped = preview(&tree, &dictionaries, &options).unwrap();
     assert_eq!(scoped.entries.len(), 2);
+}
+
+#[test]
+fn module_inventory_preserves_context_source_and_navigation_in_both_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        temp.path(),
+        "src/CommonModules/Orders/Module_ro.lstr",
+        "Method.Caption.NStr.Order\\ %1.Lines=Comanda %1\n",
+    );
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    for (format, path) in [
+        (
+            TranslationSourceFormat::Edt,
+            "src/CommonModules/Orders/Module.bsl",
+        ),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "CommonModules/Orders/Ext/Module.bsl",
+        ),
+    ] {
+        let tree = SourceTree::new(vec![entry(path, "\u{feff}Function Caption()\r\n Return NStr(\"en='Order %1'; ro='Vechi %1'\");\r\nEndFunction\r\n")]).unwrap();
+        let mut options = interface_options(format);
+        options.target_languages = &["ro"];
+        let report = preview(&tree, &dictionaries, &options).unwrap();
+        assert_eq!(report.entries.len(), 1);
+        let result = &report.entries[0];
+        assert_eq!(result.location.source_path, path);
+        assert_eq!(result.location.line, Some(2));
+        assert_eq!(result.location.resource, "CommonModules/Orders/Module");
+        assert_eq!(
+            result.location.key.as_deref(),
+            Some("Method.Caption.NStr.Order %1.Lines")
+        );
+        assert_eq!(result.status, PreviewStatus::Translated);
+        assert_eq!(result.source.as_deref(), Some("Order %1"));
+        assert_eq!(result.previous.as_deref(), Some("Vechi %1"));
+        assert_eq!(result.value.as_deref(), Some("Comanda %1"));
+        assert_eq!(result.dictionary[0].line, 1);
+    }
 }

@@ -1,9 +1,14 @@
 //! Storage formats and ordered lookup for 1C translation projects.
 
+mod bsl;
 mod inventory;
 mod properties;
 mod settings;
 
+pub use bsl::{
+    NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrStatus, NstrTranslation, preview_nstr,
+    translate_nstr,
+};
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
     TranslationLocation, preview,
