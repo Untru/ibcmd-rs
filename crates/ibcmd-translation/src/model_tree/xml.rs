@@ -11,6 +11,8 @@ use ibcmd_xml::{
 };
 use std::collections::BTreeMap;
 
+const DESIGNER_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
+
 pub(super) struct MetadataNode<'a> {
     pub qualified: String,
     pub dictionary_key: String,
@@ -382,26 +384,50 @@ pub(super) fn rewrite_file(
         .as_ref()
         .map_or_else(BTreeMap::new, |_| data_bindings(root));
     // EDT also uses defaultLanguage for a Checked flag inside the extension block.
-    let configuration_properties = match (input.format, file.path().as_str()) {
-        (TranslationSourceFormat::Edt, "src/Configuration/Configuration.mdo") => Some((root, None)),
-        (TranslationSourceFormat::DesignerXml, "Configuration.xml") => child(root, "Configuration")
-            .and_then(|configuration| child(configuration, "Properties"))
-            .map(|properties| (properties, properties.name().prefix())),
-        _ => None,
+    let configuration_scope = match (input.format, file.path().as_str()) {
+        (TranslationSourceFormat::Edt, "src/Configuration/Configuration.mdo")
+            if root.name().local() == "Configuration" =>
+        {
+            vec![root]
+        }
+        (TranslationSourceFormat::DesignerXml, "Configuration.xml") => {
+            let configuration = children(root).find(|element| {
+                element.name().local() == "Configuration"
+                    && uses_namespace(element, &[root], DESIGNER_METADATA_NAMESPACE)
+            });
+            configuration
+                .and_then(|configuration| {
+                    let properties = children(configuration).find(|element| {
+                        element.name().local() == "Properties"
+                            && uses_namespace(
+                                element,
+                                &[configuration, root],
+                                DESIGNER_METADATA_NAMESPACE,
+                            )
+                    })?;
+                    Some(vec![properties, configuration, root])
+                })
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
     };
-    let (script_variant, default_language) = match input.format {
-        TranslationSourceFormat::Edt => ("scriptVariant", "defaultLanguage"),
-        TranslationSourceFormat::DesignerXml => ("ScriptVariant", "DefaultLanguage"),
+    let (script_variant, default_language, namespace) = match input.format {
+        TranslationSourceFormat::Edt => ("scriptVariant", "defaultLanguage", ""),
+        TranslationSourceFormat::DesignerXml => (
+            "ScriptVariant",
+            "DefaultLanguage",
+            DESIGNER_METADATA_NAMESPACE,
+        ),
     };
     let mut changed = false;
     let rewritten = rewrite(root, |original, parent, output| {
         let tag = original.name().local();
-        let configuration_property =
-            configuration_properties
-                .zip(parent)
-                .is_some_and(|((properties, prefix), parent)| {
-                    std::ptr::eq(properties, parent) && original.name().prefix() == prefix
-                });
+        let configuration_property = configuration_scope
+            .first()
+            .copied()
+            .zip(parent)
+            .is_some_and(|(properties, parent)| std::ptr::eq(properties, parent))
+            && uses_namespace(original, &configuration_scope, namespace);
         let value = if let Some(target) = declarations_by_node.get(&(original as *const XmlElement))
         {
             Some(target.clone())
@@ -497,6 +523,22 @@ pub(super) fn rewrite_file(
     )
     .map(Some)
     .map_err(|error| error.to_string())
+}
+
+fn uses_namespace(element: &XmlElement, ancestors: &[&XmlElement], expected: &str) -> bool {
+    let prefix = element.name().prefix();
+    if prefix.is_some() && expected.is_empty() {
+        return false;
+    }
+    let namespace = std::iter::once(element)
+        .chain(ancestors.iter().copied())
+        .find_map(|frame| {
+            frame.attributes().iter().find_map(|attribute| {
+                matches!(attribute.kind(), AttributeKind::Namespace(name) if name.as_deref() == prefix)
+                    .then(|| attribute.value())
+            })
+        });
+    namespace.unwrap_or("") == expected
 }
 
 fn registration_path(
