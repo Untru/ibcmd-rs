@@ -278,9 +278,9 @@ the shared documented schema and clean-room model tests, rather than a
 claimed new native 49 measurement. The permanent public-CF regression
 retains the 222 recognized roots from the tracked inputs. Typical
 configuration paths, names, source text and raw layout records are not
-part of the repository evidence. This validates required root framing. At this increment, nested control
-payloads are checked as balanced records; their complete typed grammar and
-remaining UI-property semantics are separate admission work.
+part of the repository evidence. That increment validated required root framing only. The control-framing
+follow-up below replaces its balanced-record-only child admission. Remaining
+UI-property value semantics are separate work.
 
 ## Contained root-asset ownership and typed interface admission
 
@@ -345,3 +345,52 @@ the complete apply cycle. Nested members and other metadata families,
 real backend publication and application-startup checks remain work under
 #817. They must be implemented and verified; promotion of Config rows
 alone does not satisfy that acceptance.
+
+## Complete control framing before publication
+
+A separate failing regression preserved the tracked native default-button
+fixture's complete envelope/root and each preceding control-class UUID,
+while replacing its control record with `{999}`. Both `parse_complete` and
+the bootstrap planner incorrectly succeeded before this change. That exact
+computed-slot regression now fails admission. Additional tests cover known
+control headers with malformed identity/name/discriminator/options, broken
+embedded menu/tooltip payloads, malformed functional-options tuples, wrong
+nested identity bindings and impossible child counts.
+
+`FormControlFramingSchema` follows the existing native control writers and
+the reader's measured short-revision normalization. It accounts for fixed
+member roles, declared optional records, property bags and child counts,
+including nested table columns, menus, bars, tooltips, search additions and
+Gantt-owned tables. An iterative work list visits every declared control;
+unknown records cannot disappear through the tolerant exporter's skip loop.
+The class UUID is checked through the existing shared native vocabulary.
+Anonymous auxiliary `{0}` identities remain valid in their declared typed
+service roles; the public stored dynamic-list fixture is a counterexample
+to universally requiring a two-member identity on auxiliaries. Functional
+prefixes reuse the complete visibility/role model and checked role counts.
+
+The source writer also has compact controls whose local item UUID occurs
+both before the record and in its identity. Its exact paired writer grammar
+is admitted only under the explicit source envelope and local-identity
+binding. It is never a fallback for a failed native record. Positive tests
+cover eleven compact control kinds, eight extended writer cases, nested
+source controls, conditional tooltips and a group with 201 children. A
+native envelope carrying compact source controls is a negative regression.
+These are source-writer/admission checks, not a new platform-runtime
+acceptance measurement for the compact source grammar.
+
+The existing public-CF framing regression now checks the complete native
+control graph as well. A read-only audit on the same 88 retained archives
+and metadata-selected File form bundles checks all 759 previously counted
+roots and their control graphs (755 root 50; four root 59). No 49 input is
+newly claimed. The semantic control-kind vocabulary is reused by the
+existing field-capability reader. The policy baseline adds only the five
+reviewed diagnostic strings attached to typed schema results; every prior
+baseline record remains unchanged.
+
+This is complete control **framing/type** admission for the measured known
+layouts, with typed property-bag revisions and existing readers. It does
+not claim that every possible UI-property value, adoption/extension
+semantic, backend transition or application-startup scenario is implemented.
+No native process or new native export/raw fixture is needed for this
+increment, and no stored form body is re-encoded by admission.

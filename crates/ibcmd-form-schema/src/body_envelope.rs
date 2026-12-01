@@ -60,6 +60,11 @@ impl FormBodyEnvelopeSchema {
         })
     }
 
+    /// The compact source writer binds controls by their local identity UUID.
+    pub fn allows_local_control_ids(&self) -> bool {
+        self.roles == SOURCE
+    }
+
     pub fn roles(&self) -> &'static [FormBodyFieldRole] {
         self.roles
     }

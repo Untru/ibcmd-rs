@@ -159,6 +159,9 @@ fn known_native_form_roots_keep_their_complete_prefix_and_footer_bounds() {
                 .is_some(),
                 "native footer: {path}"
             );
+            if let Err(error) = body.validate_native_layout() {
+                panic!("native control admission: {path}: {error:#}");
+            }
             roots += 1;
         }
     }

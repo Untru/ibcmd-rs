@@ -22830,7 +22830,9 @@ fn form_property_bag_canonical_revision(lead: &str, len: usize) -> Option<(&'sta
 
 /// Rewrite a short property-bag revision into its canonical one, or `None`
 /// when the block already declares the canonical revision.
-fn normalize_form_property_bag_revision<'a>(options: &[&'a str]) -> Option<Vec<&'a str>> {
+pub(super) fn normalize_form_property_bag_revision<'a>(
+    options: &[&'a str],
+) -> Option<Vec<&'a str>> {
     let lead = options.first()?.trim();
     let (canonical, dropped_trailing) = form_property_bag_canonical_revision(lead, options.len())?;
     let mut normalized = Vec::with_capacity(options.len() + dropped_trailing);
@@ -22871,7 +22873,7 @@ fn form_button_record_is_full_length_30(fields: &[&str]) -> bool {
 /// Rewrite a short item-record revision into its canonical one, or `None` when
 /// the record already declares the canonical revision (the overwhelmingly
 /// common case, which stays allocation-free).
-fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+pub(super) fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let wrapper = fields.first()?.trim();
     let (canonical, dropped_trailing) = if form_button_record_is_full_length_30(fields) {
         ("31", 0)

@@ -447,3 +447,370 @@ fn a_native_59_root_footer_cannot_replace_its_required_prefix() {
         assert!(plan(&reference.input, &BootstrapOptions::default()).is_err());
     }
 }
+
+#[test]
+fn a_child_class_uuid_does_not_make_an_unknown_payload_valid() {
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let native = ibcmd_1c_text::split_1c_braced_fields(envelope[1], 0).unwrap();
+    let body = ibcmd_form_body::parse_form_body_plain(text).unwrap();
+    let classic = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&body)
+        .unwrap()
+        .0;
+    let fields = ibcmd_1c_text::split_1c_braced_fields(&classic.layout, 0).unwrap();
+    let prefix = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&fields, |slot| {
+        let value = fields[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    assert!(!prefix.child_pairs().is_empty());
+    for pair in prefix.child_pairs().step_by(2) {
+        let mut root = native.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        root[pair + 1] = "{999}".to_owned();
+        let mut broken = envelope.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        broken[1] = format!("{{{}}}", root.join(","));
+        let broken = format!("{{{}}}", broken.join(","));
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        let reader =
+            ibcmd_form_body::FormBodyContainer::parse_complete(&broken, &BTreeMap::new()).is_ok();
+        let planner = plan(&reference.input, &BootstrapOptions::default()).is_ok();
+        assert!(
+            !reader && !planner,
+            "child pair={pair}: reader={reader}, planner={planner}"
+        );
+    }
+}
+
+#[test]
+fn source_writer_compact_controls_keep_their_typed_frames() {
+    for tag in [
+        "UsualGroup",
+        "Button",
+        "InputField",
+        "LabelField",
+        "CheckBoxField",
+        "TextDocumentField",
+        "PictureDecoration",
+        "SearchStringAddition",
+        "ViewStatusAddition",
+        "SearchControlAddition",
+        "Table",
+    ] {
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><{tag} name="Item" id="1"/></ChildItems></Form>"#
+        );
+        let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
+            xml.as_bytes(),
+            None,
+            None,
+        )
+        .unwrap();
+        let plain = inflate_complete_row(&packed.blob).unwrap();
+        let result = ibcmd_form_body::FormBodyContainer::parse_complete(
+            std::str::from_utf8(&plain).unwrap(),
+            &BTreeMap::new(),
+        );
+        assert!(result.is_ok(), "{tag}: {:#?}", result.err());
+    }
+}
+
+#[test]
+fn source_writer_extended_controls_keep_their_typed_frames() {
+    for child in [
+        r#"<UsualGroup name="Item" id="1"><Behavior>Collapsible</Behavior></UsualGroup>"#,
+        r#"<Button name="Item" id="1"><DefaultButton>true</DefaultButton></Button>"#,
+        r#"<InputField name="Item" id="1"><Width>20</Width></InputField>"#,
+        r#"<InputField name="Item" id="1"><ReadOnly>true</ReadOnly></InputField>"#,
+        r#"<LabelField name="Item" id="1"><ShowInHeader>false</ShowInHeader></LabelField>"#,
+        r#"<CheckBoxField name="Item" id="1"><ShowInHeader>false</ShowInHeader></CheckBoxField>"#,
+        r#"<Table name="Item" id="1"><DataPath>Value</DataPath></Table>"#,
+        r#"<Page name="Item" id="1"><ScrollOnCompress>true</ScrollOnCompress></Page>"#,
+    ] {
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems>{child}</ChildItems></Form>"#
+        );
+        let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
+            xml.as_bytes(),
+            None,
+            None,
+        )
+        .unwrap();
+        let plain = inflate_complete_row(&packed.blob).unwrap();
+        let result = ibcmd_form_body::FormBodyContainer::parse_complete(
+            std::str::from_utf8(&plain).unwrap(),
+            &BTreeMap::new(),
+        );
+        assert!(result.is_ok(), "{child}: {:#?}", result.err());
+    }
+}
+
+fn control_member_kind(value: &str) -> ibcmd_form_schema::FormControlMemberKind {
+    use ibcmd_form_schema::FormControlMemberKind::*;
+    if value.starts_with('{') {
+        Record
+    } else if value.starts_with('"') {
+        Quoted
+    } else if value.parse::<f64>().is_ok() {
+        Number
+    } else {
+        Other
+    }
+}
+
+#[test]
+fn known_control_headers_options_and_embedded_payloads_are_checked() {
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let body = ibcmd_form_body::parse_form_body_plain(text).unwrap();
+    let classic = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&body)
+        .unwrap()
+        .0;
+    let root = ibcmd_1c_text::split_1c_braced_fields(&classic.layout, 0).unwrap();
+    let prefix = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&root, |slot| {
+        let value = root[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    let pair = prefix.child_pairs().start;
+    let control = ibcmd_1c_text::split_1c_braced_fields(root[pair + 1], 0).unwrap();
+    let schema = ibcmd_form_schema::FormControlFramingSchema::from_raw_layout(&control, |slot| {
+        control
+            .get(slot)
+            .map_or(ibcmd_form_schema::FormControlMemberKind::Other, |v| {
+                control_member_kind(v)
+            })
+    })
+    .unwrap();
+    let mut mutations = vec![
+        (schema.name_slot(), "0"),
+        (schema.discriminator_slot(), "999"),
+        (
+            ibcmd_form_schema::FormControlFramingSchema::IDENTITY_SLOT,
+            "{42}",
+        ),
+    ];
+    if let Some(slot) = schema.options_slot() {
+        mutations.push((slot, "{999}"));
+    }
+    mutations.extend(
+        schema
+            .embedded_controls()
+            .iter()
+            .map(|(slot, _)| (*slot, "{999}")),
+    );
+    assert!(mutations.len() >= 5);
+    for (slot, value) in mutations {
+        let mut changed = control.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        changed[slot] = value.to_owned();
+        let mut changed_root = root.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        changed_root[pair + 1] = format!("{{{}}}", changed.join(","));
+        let mut env = envelope.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        env[1] = format!("{{{}}}", changed_root.join(","));
+        let broken = format!("{{{}}}", env.join(","));
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        assert!(
+            ibcmd_form_body::FormBodyContainer::parse_complete(&broken, &BTreeMap::new()).is_err(),
+            "control slot {slot}"
+        );
+        assert!(
+            plan(&reference.input, &BootstrapOptions::default()).is_err(),
+            "control slot {slot}"
+        );
+    }
+}
+
+#[test]
+fn compact_source_children_are_checked_recursively_and_bound_to_their_identity() {
+    let xml=br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><UsualGroup name="Group" id="1"><ChildItems><Button name="Child" id="2"/></ChildItems></UsualGroup></ChildItems></Form>"#;
+    let packed =
+        ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(xml, None, None)
+            .unwrap();
+    let plain = inflate_complete_row(&packed.blob).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    assert!(ibcmd_form_body::FormBodyContainer::parse_complete(text, &BTreeMap::new()).is_ok());
+    let env = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let root = ibcmd_1c_text::split_1c_braced_fields(env[1], 0).unwrap();
+    let prefix = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&root, |slot| {
+        let value = root[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    let pair = prefix.child_pairs().start;
+    let group = ibcmd_1c_text::split_1c_braced_fields(root[pair + 1], 0).unwrap();
+    let frame = ibcmd_form_schema::FormControlFramingSchema::from_source_layout(&group, |slot| {
+        group
+            .get(slot)
+            .map_or(ibcmd_form_schema::FormControlMemberKind::Other, |v| {
+                control_member_kind(v)
+            })
+    })
+    .unwrap();
+    assert_eq!(frame.child_pairs().len(), 2);
+    for (slot, value) in [
+        (frame.child_pairs().start + 1, "{999}".to_owned()),
+        (frame.child_pairs().start, Uuid::new_v4().to_string()),
+        (frame.child_pairs().start - 1, usize::MAX.to_string()),
+    ] {
+        let mut g = group.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        g[slot] = value;
+        let mut r = root.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        r[pair + 1] = format!("{{{}}}", g.join(","));
+        let mut e = env.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        e[1] = format!("{{{}}}", r.join(","));
+        let broken = format!("{{{}}}", e.join(","));
+        assert!(
+            ibcmd_form_body::FormBodyContainer::parse_complete(&broken, &BTreeMap::new()).is_err()
+        );
+    }
+}
+
+#[test]
+fn control_traversal_does_not_introduce_the_tolerant_readers_item_limit() {
+    let mut children = String::new();
+    for id in 2..=202 {
+        children.push_str(&format!(r#"<Button name="Child{id}" id="{id}"/>"#));
+    }
+    let xml = format!(
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><UsualGroup name="Group" id="1"><ChildItems>{children}</ChildItems></UsualGroup></ChildItems></Form>"#
+    );
+    let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
+        xml.as_bytes(),
+        None,
+        None,
+    )
+    .unwrap();
+    let plain = inflate_complete_row(&packed.blob).unwrap();
+    ibcmd_form_body::FormBodyContainer::parse_complete(
+        std::str::from_utf8(&plain).unwrap(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_native_envelope_cannot_fall_back_to_compact_source_controls() {
+    let xml=br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><UsualGroup name="Group" id="1"/></ChildItems></Form>"#;
+    let packed =
+        ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(xml, None, None)
+            .unwrap();
+    let plain = inflate_complete_row(&packed.blob).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    ibcmd_form_body::FormBodyContainer::parse_complete(text, &BTreeMap::new()).unwrap();
+    let mut env = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    env.extend(["{0,0}", "0", "0"]);
+    let native = format!("{{{}}}", env.join(","));
+    assert!(ibcmd_form_body::FormBodyContainer::parse_complete(&native, &BTreeMap::new()).is_err());
+}
+
+#[test]
+fn conditional_tooltip_prefix_is_typed_without_changing_the_payload() {
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let body = ibcmd_form_body::parse_form_body_plain(text).unwrap();
+    let classic = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&body)
+        .unwrap()
+        .0;
+    let root = ibcmd_1c_text::split_1c_braced_fields(&classic.layout, 0).unwrap();
+    let prefix = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&root, |slot| {
+        let value = root[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    let pair = prefix.child_pairs().start;
+    let control = ibcmd_1c_text::split_1c_braced_fields(root[pair + 1], 0).unwrap();
+    let frame = ibcmd_form_schema::FormControlFramingSchema::from_raw_layout(&control, |slot| {
+        control
+            .get(slot)
+            .map_or(ibcmd_form_schema::FormControlMemberKind::Other, |v| {
+                control_member_kind(v)
+            })
+    })
+    .unwrap();
+    let tip_slot = frame
+        .embedded_controls()
+        .iter()
+        .find(|(_, role)| *role == ibcmd_form_schema::FormEmbeddedControlKind::ExtendedTooltip)
+        .unwrap()
+        .0;
+    let tip = ibcmd_1c_text::split_1c_braced_fields(control[tip_slot], 0).unwrap();
+    let tip_frame = ibcmd_form_schema::FormControlFramingSchema::from_raw_layout(&tip, |slot| {
+        tip.get(slot)
+            .map_or(ibcmd_form_schema::FormControlMemberKind::Other, |v| {
+                control_member_kind(v)
+            })
+    })
+    .unwrap();
+    assert_eq!(tip_frame.offset(), 0);
+    let flag = tip_frame.functional_options_presence_slot();
+    for (rights, valid) in [(r#"{0,{0,{"B",0},0}}"#, true), ("{999}", false)] {
+        let mut changed_tip = tip.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        changed_tip[flag] = "1".to_owned();
+        changed_tip.insert(flag + 1, rights.to_owned());
+        let mut changed = control.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        changed[tip_slot] = format!("{{{}}}", changed_tip.join(","));
+        let mut r = root.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        r[pair + 1] = format!("{{{}}}", changed.join(","));
+        let mut e = envelope.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        e[1] = format!("{{{}}}", r.join(","));
+        let candidate = format!("{{{}}}", e.join(","));
+        reference.input.staged_rows.insert(
+            reference.body.clone(),
+            deflate(candidate.as_bytes()).unwrap(),
+        );
+        assert_eq!(
+            ibcmd_form_body::FormBodyContainer::parse_complete(&candidate, &BTreeMap::new())
+                .is_ok(),
+            valid
+        );
+        assert_eq!(
+            plan(&reference.input, &BootstrapOptions::default()).is_ok(),
+            valid
+        );
+    }
+}

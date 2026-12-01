@@ -93,6 +93,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** valid source seven-field and native ten-field bodies remain byte-preserved
 - **AND** required framing imposes no fixed child-count ceiling
 
+#### Scenario: A declared control class hides an invalid control body
+
+- **WHEN** a managed-form body retains a valid root and a valid control-class UUID but its control payload is unknown, incomplete or has inconsistent declared child counts
+- **THEN** complete form admission and the bootstrap planner reject it before publication
+- **AND** traversal validates nested child pairs, context menus, command bars, tooltips, additions and nested tables through schema-owned framing and existing typed readers
+- **AND** control identities, auxiliary roles and functional-options prefixes are checked without resolving configuration-specific item names
+- **AND** the compact source grammar is bound to its explicit source envelope and local identities rather than used as a fallback for a failed native record
+- **AND** original body bytes remain unchanged and traversal imposes no fixed child-count ceiling
+
 #### Scenario: Configuration assets use their declared contained owner
 
 - **GIVEN** a Configuration descriptor whose properties/module-group UUID differs from its Configuration UUID

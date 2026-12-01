@@ -2,6 +2,8 @@
 //! tolerant exporter reader: every envelope role is accounted for, while the
 //! original body remains untouched. Typed root/section readers own the layout.
 
+mod controls;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
@@ -41,7 +43,7 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
             converted.layout.as_str()
         }
     };
-    validate_root_framing(layout)?;
+    validate_root_framing(layout, schema.allows_local_control_ids())?;
     for (role, field) in schema.roles().iter().copied().zip(envelope) {
         use FormBodyFieldRole::*;
         match role {
@@ -89,8 +91,8 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
 }
 
 /// Complete root framing, separate from the exporter's tolerant suffix search.
-pub(crate) fn validate_root_framing(layout: &str) -> Result<()> {
-    let root = fields(layout)?;
+pub(crate) fn validate_root_framing(layout: &str, source_controls: bool) -> Result<()> {
+    let root = fields(layout).context("native root complete framing")?;
     let prefix = FormRootPrefixSchema::from_raw_layout(&root, |slot| {
         let Some(value) = root.get(slot).map(|value| value.trim()) else {
             return FormRootMemberKind::Other;
@@ -113,6 +115,7 @@ pub(crate) fn validate_root_framing(layout: &str) -> Result<()> {
         form_root_trailer_optional_blocks(root.first().copied(), trailer).is_some(),
         "managed-form root has an unknown child/trailer layout"
     );
+    controls::validate(&root, &prefix, source_controls)?;
     Ok(())
 }
 

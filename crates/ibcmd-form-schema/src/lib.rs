@@ -9,6 +9,10 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod control_kind;
+pub use control_kind::FormControlKind;
+mod control_frame;
+pub use control_frame::{FormControlFramingSchema, FormControlMemberKind, FormEmbeddedControlKind};
 mod body_envelope;
 pub mod embedded_spreadsheet;
 mod root_prefix;
@@ -4516,21 +4520,8 @@ impl FormFieldSchema {
     }
 
     pub fn supports_item_tag(item_tag: &str) -> bool {
-        matches!(
-            item_tag,
-            "LabelField"
-                | "InputField"
-                | "CheckBoxField"
-                | "PictureField"
-                | "RadioButtonField"
-                | "SpreadSheetDocumentField"
-                | "TextDocumentField"
-                | "CalendarField"
-                | "GraphicalSchemaField"
-                | "HTMLDocumentField"
-                | "FormattedDocumentField"
-                | "PeriodField"
-        )
+        FormControlKind::from_xml_tag(item_tag)
+            .is_some_and(FormControlKind::is_legacy_standard_field)
     }
 
     pub fn from_raw_layout(
@@ -6183,7 +6174,7 @@ pub struct FormCommandBarSchema;
 
 impl FormCommandBarSchema {
     pub const OPTIONS_SLOT: usize = 20;
-    const CHILD_COUNT_SLOT: usize = 21;
+    const CHILD_COUNT_SLOT: usize = FormControlFramingSchema::GROUP_CHILD_COUNT_SLOT;
     const ENABLED_SLOT: usize = 10;
     const WIDTH_SLOT: usize = 12;
     const HEIGHT_SLOT: usize = 13;
