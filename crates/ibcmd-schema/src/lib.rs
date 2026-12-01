@@ -35,6 +35,75 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// Settings pictures in a 2.21 DCS template use one companion file per
+/// observed PNG. Multiple references to the same picture share that file.
+pub const DCS_PICTURE_PNG_FILE: &str = "value.png";
+pub const DCS_INLINE_PICTURE_NS: &str = "http://v8.1c.ru/8.1/data/ui";
+pub const DCS_PICTURE_PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+pub const DCS_NONTRANSPARENT_ATTRIBUTE: &str = " t=\"false\"";
+
+pub fn dcs_readable_picture_xml(
+    tag: &str,
+    prefix: &str,
+    namespace: &str,
+    reference: &str,
+    transparent: bool,
+) -> String {
+    format!(
+        "<{tag} xmlns:{prefix}=\"{namespace}\" xsi:type=\"{prefix}:Picture\">\r\n\
+         \t<{prefix}:Ref>{reference}</{prefix}:Ref>\r\n\
+         \t<{prefix}:LoadTransparent>{transparent}</{prefix}:LoadTransparent>\r\n\
+         </{tag}>\r\n"
+    )
+}
+
+pub fn dcs_readable_picture_members<'a>(
+    prefix: &str,
+    reference: &'a str,
+    transparency: &str,
+) -> Option<(&'a str, bool)> {
+    let reference = reference
+        .strip_prefix(&format!("<{prefix}:Ref>"))?
+        .strip_suffix(&format!("</{prefix}:Ref>"))?;
+    let transparent = transparency
+        .strip_prefix(&format!("<{prefix}:LoadTransparent>"))?
+        .strip_suffix(&format!("</{prefix}:LoadTransparent>"))?
+        .parse()
+        .ok()?;
+    Some((reference, transparent))
+}
+
+pub fn dcs_picture_ends_line(closing_tag_and_tail: &str, tag: &str) -> bool {
+    closing_tag_and_tail
+        .strip_prefix(&format!("</{tag}>"))
+        .is_some_and(|trailing| trailing.trim().is_empty())
+}
+
+pub fn dcs_inline_picture_xml(tag: &str, base64: &str) -> String {
+    format!("<{tag} xsi:type=\"v8ui:Picture\">{base64}</{tag}>\r\n")
+}
+
+pub fn dcs_nontransparent_picture_xml(tag: &str, reference: &str) -> String {
+    format!("<{tag} xsi:type=\"v8ui:Picture\" t=\"false\" ref=\"{reference}\"/>\r\n")
+}
+
+pub fn dcs_absolute_picture_xml(tag: &str, prefix: &str, namespace: &str) -> String {
+    let [absolute, transparent] = dcs_absolute_picture_members(prefix);
+    format!(
+        "<{tag} xmlns:{prefix}=\"{namespace}\" xsi:type=\"{prefix}:Picture\">\r\n\
+         \t{absolute}\r\n\
+         \t{transparent}\r\n\
+         </{tag}>\r\n"
+    )
+}
+
+pub fn dcs_absolute_picture_members(prefix: &str) -> [String; 2] {
+    [
+        format!("<{prefix}:Abs>{DCS_PICTURE_PNG_FILE}</{prefix}:Abs>"),
+        format!("<{prefix}:LoadTransparent>true</{prefix}:LoadTransparent>"),
+    ]
+}
+
 /// Empty action panels generated in the appended field and table tails by 8.5.
 #[derive(Clone, Copy)]
 pub struct FormGeneratedActionPanel {
@@ -76,7 +145,7 @@ impl FormGeneratedActionPanel {
     pub fn slots(
         owner_revision: &str,
         owner_len: usize,
-        has_field_prefix: bool,
+        has_common_prefix: bool,
     ) -> impl Iterator<Item = (usize, usize, Self)> + '_ {
         FORM_GENERATED_ACTION_PANELS
             .into_iter()
@@ -85,8 +154,7 @@ impl FormGeneratedActionPanel {
                     return None;
                 }
                 let slot = owner_len.checked_sub(panel.tail_offset)?;
-                let name =
-                    panel.owner_name_slot + usize::from(has_field_prefix && owner_revision == "48");
+                let name = panel.owner_name_slot + usize::from(has_common_prefix);
                 Some((slot, name, panel))
             })
     }

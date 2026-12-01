@@ -4483,6 +4483,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
         picture_transparent_pixel: None,
         shortcut: None,
         action: "КомандаВыполнить".to_string(),
+        extra_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -4543,6 +4544,7 @@ fn formatter_emits_form_command_children_in_native_order() {
         picture_transparent_pixel: None,
         shortcut: None,
         action: "ЗаписатьИЗакрытьВыполнить".to_string(),
+        extra_actions: Vec::new(),
         representation: Some("TextPicture"),
         functional_options: vec!["FunctionalOption.ИспользоватьФункцию".to_string()],
         modifies_saved_data: Some(true),
@@ -9358,6 +9360,37 @@ fn extracts_a_form_command_whose_only_action_is_a_later_binding() {
     assert!(command.picture_ref.is_none());
 }
 
+#[test]
+fn extracts_primary_and_later_form_command_actions() {
+    let command = parse_form_command(
+        r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#,
+        &BTreeMap::new(),
+    )
+    .expect("primary and later action bindings");
+    assert_eq!(command.action, "RunHandler");
+    assert_eq!(command.extra_actions, ["AfterHandler"]);
+}
+
+#[test]
+fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
+    let command = parse_form_command(
+        r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"",3,0,0,{0,0},1,0,3,0,"FirstHandler",1,"SecondHandler",1,0,2}"#,
+        &BTreeMap::new(),
+    )
+    .expect("later action bindings");
+    assert_eq!(command.action, "FirstHandler");
+    assert_eq!(command.extra_actions, ["SecondHandler"]);
+}
+
+#[test]
+fn extracts_deselect_all_from_a_native_table_exclusion() {
+    let fields = ["{2,03022d03-1986-4dc4-93c2-03d995332357,51c99108-107c-43e1-8918-e48835bf2495}"];
+    assert_eq!(
+        parse_form_table_command_set_excluded_commands(&fields),
+        ["DeselectAll", "SelectAll"]
+    );
+}
+
 /// One event of one item can be bound more than once, and every binding is
 /// written, each behind the head binding of its own event.
 ///
@@ -12393,6 +12426,7 @@ fn extracts_table_service_child_items_from_layout_fields() {
         picture_transparent_pixel: None,
         shortcut: None,
         action: String::new(),
+        extra_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,

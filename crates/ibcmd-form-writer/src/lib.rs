@@ -270,6 +270,7 @@ struct FormXmlCommand {
     title: Vec<LocalizedString>,
     tooltip: Vec<LocalizedString>,
     action: Option<String>,
+    extra_actions: Vec<String>,
     functional_options: Vec<String>,
     modifies_saved_data: Option<bool>,
     /// `<Representation>`, member 10. Absent stores 3 and the three words 0,
@@ -7400,6 +7401,7 @@ fn format_native_form_body(
                 title: &title,
                 tooltip: &tooltip,
                 action: command.action.as_deref().unwrap_or(""),
+                extra_actions: &command.extra_actions,
                 representation: command.representation.as_deref(),
                 picture: &command_picture,
                 functional_options: &command_options,
@@ -11167,7 +11169,12 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                         if path_ends_with(&path, &["Form", "Commands", "Command", "Action"]) =>
                     {
                         if let Some(command) = current_command.as_mut() {
-                            command.action = Some(text_value.trim().to_string());
+                            let handler = text_value.trim().to_string();
+                            if command.action.is_some() {
+                                command.extra_actions.push(handler);
+                            } else {
+                                command.action = Some(handler);
+                            }
                         }
                     }
                     "ModifiesSavedData"
@@ -13407,6 +13414,7 @@ fn parse_form_command_xml(event: &BytesStart<'_>) -> Result<Option<FormXmlComman
         title: Vec::new(),
         tooltip: Vec::new(),
         action: None,
+        extra_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         picture: None,
@@ -14128,16 +14136,9 @@ fn apply_form_choice_list_part(
     Ok(())
 }
 
-fn form_child_item_supports_control_border(tag: &str) -> bool {
-    matches!(
-        tag,
-        "LabelField" | "PictureField" | "LabelDecoration" | "PictureDecoration" | "CalendarField"
-    )
-}
-
 fn path_ends_with_for_current_border_owner(path: &[String], items: &[FormXmlChildItem]) -> bool {
     items.last().is_some_and(|item| {
-        form_child_item_supports_control_border(&item.tag)
+        ibcmd_form_schema::FormControlBorderSchema::supports_item(&item.tag)
             && path.last().map(String::as_str) == Some(item.tag.as_str())
     })
 }
@@ -14146,7 +14147,7 @@ fn path_ends_with_for_child_control_border(path: &[String], items: &[FormXmlChil
     let Some(item) = items.last() else {
         return false;
     };
-    form_child_item_supports_control_border(&item.tag)
+    ibcmd_form_schema::FormControlBorderSchema::supports_item(&item.tag)
         && path_ends_with(path, &[item.tag.as_str(), "Border"])
 }
 
@@ -14157,7 +14158,7 @@ fn path_ends_with_for_child_control_border_style(
     let Some(item) = items.last() else {
         return false;
     };
-    form_child_item_supports_control_border(&item.tag)
+    ibcmd_form_schema::FormControlBorderSchema::supports_item(&item.tag)
         && path_ends_with(path, &[item.tag.as_str(), "Border", "style"])
 }
 
@@ -23285,6 +23286,12 @@ fn patch_form_body_command_entry(
     if !matches_command {
         return Ok(false);
     }
+    if !command.extra_actions.is_empty() {
+        anyhow::bail!(
+            "the form template patcher cannot replace multiple actions for command {}",
+            command.name
+        );
+    }
 
     let mut replacements = Vec::<(Range<usize>, String)>::new();
 
@@ -23562,6 +23569,12 @@ fn format_form_body_new_command(
     uuid: &str,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
+    if !command.extra_actions.is_empty() {
+        anyhow::bail!(
+            "the form template patcher cannot add multiple actions for command {}",
+            command.name
+        );
+    }
     let action = command.action.as_deref().unwrap_or("");
     let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
         "1"
@@ -24585,6 +24598,27 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn template_commands_refuse_to_drop_supplementary_actions() -> anyhow::Result<()> {
+        let properties = super::parse_form_xml_body_properties(
+            br#"<Form><Commands><Command name="Run" id="1"><Action>First</Action><Action>Second</Action></Command></Commands></Form>"#,
+        )?;
+        let command = &properties.commands[0];
+        let mut record = r#"{9,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run"}"#.to_owned();
+        let before = record.clone();
+        assert!(super::patch_form_body_command_entry(&mut record, command, None).is_err());
+        assert_eq!(record, before);
+        assert!(
+            super::format_form_body_new_command(
+                command,
+                "409b9a53-7f7e-4178-86c1-33176c7c7a7a",
+                None
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     /// Every `<ExcludedCommand>` name the compiler accepts must be the name the
     /// export writes for the uuid it packs, and no accepted name may share its
     /// uuid with another accepted name -- otherwise a form would be packed with

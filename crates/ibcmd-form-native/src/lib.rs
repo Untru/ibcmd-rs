@@ -97,10 +97,7 @@ pub fn format_native_color(
     // `pal:<name>`, a platform 8.5 palette colour: space 4 with kind 5, the
     // index the 2.21 exporter names (`layout_8_5_1::palette_color_name_8_5_1`).
     if let Some(name) = value.strip_prefix("pal:") {
-        let index = PALETTE_COLORS_8_5_1
-            .iter()
-            .find_map(|(candidate, index)| (*candidate == name).then_some(*index))?;
-        return Some(format!("{{4,4,{{{index}}},5}}"));
+        return ibcmd_1c_text::encode_palette_color_8_5_1(name);
     }
     if let Some(name) = value.strip_prefix("win:") {
         let code = WINDOWS_COLOR_CODES
@@ -118,18 +115,7 @@ pub fn format_native_color(
     style_item_uuid(name).map(|uuid| format!("{{3,3,{{0,{uuid}}}}}"))
 }
 
-/// The platform 8.5 palette, by the index a colour tuple stores.
-pub const PALETTE_COLORS_8_5_1: &[(&str, u8)] = &[
-    ("FirstBrand", 0),
-    ("SecondBrand", 1),
-    ("Red", 2),
-    ("Orange", 3),
-    ("Yellow", 4),
-    ("Green", 5),
-    ("LightBlue", 6),
-    ("Blue", 7),
-    ("Gray", 15),
-];
+pub use ibcmd_1c_text::PALETTE_COLORS_8_5_1;
 
 /// The codes the platform's own style colours carry, as the corpus spells
 /// them.
@@ -7725,6 +7711,7 @@ pub struct NativeFormCommand<'a> {
     pub picture: &'a str,
     /// `<Action>`: the procedure the command runs.
     pub action: &'a str,
+    pub extra_actions: &'a [String],
     /// `<Representation>`: `Text`, `Picture`, `TextPicture` or `Auto`.
     pub representation: Option<&'a str>,
     pub modifies_saved_data: bool,
@@ -7747,6 +7734,7 @@ impl Default for NativeFormCommand<'_> {
             picture_index: "{0,0,0}",
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
             action: "",
+            extra_actions: &[],
             representation: None,
             modifies_saved_data: false,
             functional_options: "{0,0}",
@@ -7778,9 +7766,15 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         &[("Use", "0"), ("DontUse", "1"), ("Auto", "2")],
         "2",
     )?;
+    let extra_actions: String = command
+        .extra_actions
+        .iter()
+        .map(|handler| format!(",{},1", quoted(handler)))
+        .collect();
+    let bindings = command.extra_actions.len() + 1;
     Some(format!(
         "{{9,{{{id},{ns}}},{name},{title},{tooltip},{use_always},{picture_index},{picture},\
-         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},1,0,0,\
+         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},0{extra_actions},0,\
          {row_use_late}}}",
         id = command.id,
         ns = FORM_COMMAND_NAMESPACE_UUID,
@@ -7795,6 +7789,19 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         options = command.functional_options,
         fourteenth = command.fourteenth,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn writes_the_primary_and_later_form_command_actions() {
+    let record = format_form_command(&NativeFormCommand {
+        action: "RunHandler",
+        extra_actions: &["AfterHandler".to_owned()],
+        ..NativeFormCommand::default()
+    })
+    .expect("primary and later action bindings");
+    assert!(record.contains(r#""RunHandler",3,0,0,"#));
+    assert!(record.ends_with(r#",2,0,"AfterHandler",1,0,2}"#));
 }
 
 /// The `{0,…}` record of a form parameter.
