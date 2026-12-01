@@ -550,6 +550,58 @@ fn empty_configuration_supports_base_and_sync_exports() {
 }
 
 #[test]
+fn an_empty_row_folder_exports_the_same_native_default_as_an_empty_infobase() {
+    for (platform, version, language) in [
+        ("8.3.27", "2.20", "ru"),
+        ("8.5.1", "2.21", "ru"),
+        ("8.5.1", "2.21", "en"),
+    ] {
+        let (_file_dir, file_export) = export_empty(platform, language);
+        let dir = scratch(&format!("empty-rows-{version}-{language}"));
+        let rows = dir.join("rows");
+        let out = dir.join("xml");
+        fs::create_dir(&rows).unwrap();
+        let run = |out: &Path| {
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .env("IBCMD_RS_LANGUAGE", language)
+                .env("LANG", "en_US.UTF-8")
+                .env("LC_ALL", "en_US.UTF-8")
+                .args([
+                    "mssql-dump-config",
+                    "--source-version",
+                    version,
+                    "--rows-dir",
+                ])
+                .arg(&rows)
+                .args([
+                    "--extract-metadata-xml",
+                    "--extract-module-text",
+                    "--no-binary-rows",
+                    "-o",
+                ])
+                .arg(out)
+                .output()
+                .unwrap()
+        };
+        ok(&run(&out));
+        let mut actual = masked(&out);
+        let manifest: serde_json::Value =
+            serde_json::from_str(&actual.remove("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["tables"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["tables"][0]["rows"], serde_json::json!([]));
+        assert_eq!(manifest["source_assets"]["status"], "complete");
+        assert_eq!(manifest["source_assets"]["expected"], 0);
+        assert_eq!(actual, masked(&file_export), "{version}/{language}");
+        assert_eq!(files(&out).len(), 4); // Three source files plus the dump's diagnostic manifest.
+        // Unknown files do not turn a malformed snapshot into an empty Config.
+        fs::write(rows.join("unrecognized.bin"), b"not a stored row").unwrap();
+        let bad = dir.join("bad");
+        assert!(!run(&bad).status.success());
+        assert!(!bad.join("Configuration.xml").exists());
+    }
+}
+
+#[test]
 fn empty_configuration_has_complete_zero_inventories() {
     let dir = scratch("empty-completeness");
     let db = infobase(&dir, "empty");
@@ -580,6 +632,126 @@ fn empty_configuration_has_complete_zero_inventories() {
     assert_eq!(assets["candidate_set_complete"], true);
     assert_eq!(assets["expected"], 0);
     assert!(out.join("Configuration.xml").is_file());
+}
+
+fn rows_export_with_context(rows: &Path, out: &Path, version: &str, conf: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .env_remove("IBCMD_RS_LANGUAGE")
+        .env("IBCMD_RS_1C_CONF", conf)
+        .args([
+            "mssql-dump-config",
+            "--extract-metadata-xml",
+            "--extract-module-text",
+            "--no-binary-rows",
+            "--source-version",
+            version,
+            "--rows-dir",
+        ])
+        .arg(rows)
+        .arg("--output-dir")
+        .arg(out);
+    command
+}
+
+#[test]
+fn empty_rows_use_selected_language_context_before_os_fallback() {
+    for (platform, version) in [("8.3.27", "2.20"), ("8.5.1", "2.21")] {
+        for (language, locale) in [("ru", "en_US.UTF-8"), ("en", "ru_RU.UTF-8")] {
+            let dir = scratch("rows-language-context");
+            let rows = dir.join("rows");
+            fs::create_dir(&rows).unwrap();
+            let conf = dir.join("conf.cfg");
+            fs::write(&conf, format!("SystemLanguage={language}\n")).unwrap();
+            let out = dir.join("xml");
+            ok(&rows_export_with_context(&rows, &out, version, &conf)
+                .env("LANG", locale)
+                .env("LC_ALL", locale)
+                .output()
+                .unwrap());
+            let mut actual = masked(&out);
+            let manifest: serde_json::Value =
+                serde_json::from_str(&actual.remove("manifest.json").unwrap()).unwrap();
+            assert_eq!(manifest["tables"].as_array().unwrap().len(), 1);
+            assert_eq!(manifest["tables"][0]["rows"], serde_json::json!([]));
+            assert_eq!(manifest["source_assets"]["status"], "complete");
+            assert_eq!(manifest["source_assets"]["expected"], 0);
+            let (_reference, expected) = export_empty(platform, language);
+            assert_eq!(actual, masked(&expected), "{version}/{language}");
+        }
+    }
+}
+
+#[test]
+fn invalid_rows_language_context_preserves_the_whole_overwritten_tree() {
+    for version in ["2.20", "2.21"] {
+        let dir = scratch("rows-language-refusal");
+        let rows = dir.join("rows");
+        fs::create_dir(&rows).unwrap();
+        let conf = dir.join("conf.cfg");
+        let out = dir.join("xml");
+        fs::create_dir_all(out.join("nested")).unwrap();
+        fs::write(out.join("existing.txt"), b"existing output").unwrap();
+        fs::write(out.join("nested/data.bin"), [0, 255, 17]).unwrap();
+        let before = files(&out);
+        for settings in [
+            None,
+            Some("SystemLanguage=ru\nSystemLanguage=en\n"),
+            Some("SystemLanguage=de\n"),
+        ] {
+            if let Some(settings) = settings {
+                fs::write(&conf, settings).unwrap();
+            }
+            let result = rows_export_with_context(&rows, &out, version, &conf)
+                .arg("--overwrite")
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("conf.cfg"));
+            assert_eq!(files(&out), before, "{version}/{settings:?}");
+        }
+        fs::remove_file(&conf).unwrap();
+        let platform = if version == "2.20" { "8.3.27" } else { "8.5.1" };
+        for language in ["ru", "en"] {
+            let overridden = dir.join(language);
+            ok(
+                &rows_export_with_context(&rows, &overridden, version, &conf)
+                    .env("IBCMD_RS_LANGUAGE", language)
+                    .output()
+                    .unwrap(),
+            );
+            let mut actual = masked(&overridden);
+            assert!(actual.remove("manifest.json").is_some());
+            let (_reference, expected) = export_empty(platform, language);
+            assert_eq!(actual, masked(&expected), "{version}/{language}");
+        }
+    }
+}
+
+#[test]
+fn nonempty_and_completed_file_states_ignore_default_language_context() {
+    for name in ["tiny", "empty"] {
+        let dir = scratch("stored-language-context");
+        let db = infobase(&dir, name);
+        if name == "empty" {
+            ok(&import(&db, &fixtures().join("tiny-xml")));
+        }
+        let out = dir.join("xml");
+        ok(&Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env_remove("IBCMD_RS_LANGUAGE")
+            .env("IBCMD_RS_1C_CONF", dir.join("absent.cfg"))
+            .args(["infobase", "config", "export", "--platform=8.5.1"])
+            .arg(db_path(&db))
+            .arg(&out)
+            .output()
+            .unwrap());
+        let ignored = if name == "empty" {
+            &["ConfigDumpInfo.xml"][..]
+        } else {
+            &[][..]
+        };
+        assert_same_tree(&fixtures().join("tiny-xml"), &out, ignored);
+    }
 }
 
 fn save(db: &Path, cf: &Path, database_configuration: bool) -> Output {

@@ -1080,61 +1080,18 @@ fn builtin_command_group(reference: &str) -> Option<ObjectUuid> {
 
 fn standard_picture_code(reference: &str, command_group: bool) -> Option<i32> {
     if command_group {
-        return (reference == "StdPicture.Print").then_some(-13);
+        return ibcmd_1c_vocab::command_group_code(reference);
     }
-    match reference {
-        "StdPicture.InputFieldClear" => Some(-2),
-        "StdPicture.MoveUp" => Some(-3),
-        "StdPicture.MoveDown" => Some(-4),
-        "StdPicture.InputFieldOpen" => Some(-7),
-        "StdPicture.MoveRight" => Some(-9),
-        "StdPicture.CheckAll" => Some(-10),
-        "StdPicture.UncheckAll" => Some(-11),
-        _ => None,
-    }
+    ibcmd_1c_vocab::command_code(reference)
 }
 
 fn standard_picture_uuid(reference: &str, command_group: bool) -> Option<ObjectUuid> {
-    let value = if command_group {
-        match reference {
-            "StdPicture.InformationRegister" => "5b87ad1b-d8cc-43c1-b5c4-dc43613c518c",
-            _ => return None,
-        }
-    } else {
-        match reference {
-            "StdPicture.Information" => "4b54770b-d069-4c0e-9b17-5cc2a01134d9",
-            "StdPicture.SaveFile" => "818ab7d0-4654-4542-bd5e-fd9d1352b5a1",
-            "StdPicture.User" => "6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f",
-            "StdPicture.LoadReportSettings" => "283ecabd-aaed-41d1-ad46-6cca91c29120",
-            "StdPicture.Change" => "97b2cc97-d5c6-45fb-9824-9d6d73db21fe",
-            "StdPicture.Task" => "37cf7cc0-abad-4385-b597-6fd2d8dc085a",
-            "StdPicture.ChooseValue" => "2f130057-bb2a-4e22-bba5-e108fac26940",
-            "StdPicture.DataHistory" => "e8a49985-fef7-45a9-b6bb-ddd2b9028172",
-            "StdPicture.BusinessProcessObject" => "a24cff7f-a1a5-4403-af82-a7b31852cde9",
-            "StdPicture.CloneObject" => "f6532868-30b9-44ab-803c-78f0f0b06b02",
-            "StdPicture.CloneListItem" => "448d6f55-d885-496c-870d-d1bd78374745",
-            "StdPicture.EventLog" => "723765ab-0b92-4745-a621-1ba0f77c92c9",
-            "StdPicture.EventLogByUser" => "4fddea39-5129-4b4c-83fe-4e443cd61940",
-            "StdPicture.Find" => "ffab30f1-da11-44b5-b34c-24da22badcf4",
-            "StdPicture.CreateInitialImage" => "4d2570b5-205f-413c-b4cc-b2097f61684f",
-            "StdPicture.GenerateReport" => "0ce78048-0196-4f80-a781-9829cdb7f43e",
-            "StdPicture.MarkToDelete" => "18492a87-2fe4-44af-b218-304897fed020",
-            "StdPicture.Post" => "20ebc47b-f4d9-439c-acd3-fdc624fbac2a",
-            "StdPicture.Reread" => "8f29e0e2-d5e6-41e8-a34d-9a0288156322",
-            "StdPicture.Report" => "db817ee1-fd28-4e7f-bb4a-53686b2b153c",
-            "StdPicture.ScheduledJob" => "1970a480-9b38-405e-9d9e-8209f3fad5f1",
-            "StdPicture.SetDateInterval" => "58174855-39be-462e-8723-cb2d95182146",
-            "StdPicture.SetTime" => "55ef0776-5ee4-4daf-9a9b-70d63643ab8d",
-            "StdPicture.Refresh" => "fc4f29e0-d168-4fe0-8e64-e982fabf2595",
-            "StdPicture.SortListAsc" => "91022b99-b610-48ad-954e-a297848081ce",
-            "StdPicture.SortListDesc" => "1fa32fdb-a180-418f-a6eb-db7516b7a30b",
-            "StdPicture.UndoPosting" => "8ca4ea33-603d-4992-8a41-c7924b5bd40b",
-            "StdPicture.Write" => "894cf65b-4109-4533-a1d7-c87b1fcc80a3",
-            "StdPicture.WriteAndClose" => "e6fc55a0-3d58-4b15-bdd3-717453929598",
-            "StdPicture.Delete" => "08a45a70-c221-4339-b3b1-9f11cb22147d",
-            _ => return None,
-        }
-    };
+    // A command group names one platform icon of its own; the object and
+    // register commands draw on the shared standard-picture table.
+    if command_group && reference != "StdPicture.InformationRegister" {
+        return None;
+    }
+    let value = ibcmd_1c_vocab::standard_picture_uuid(reference)?;
     Some(ObjectUuid::parse(value).expect("evidenced standard-picture UUID is canonical"))
 }
 

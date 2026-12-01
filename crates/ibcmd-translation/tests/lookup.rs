@@ -203,7 +203,7 @@ fn storage_preferences_preserve_domain_order_and_common_segments() {
     write(
         root,
         "src/common_camelcase_en.dict",
-        "#Translations for: common-camelcase\nExample=FromCamelCase\n",
+        "\u{feff}\r\n# generated dictionary\r\n #Translations for: common-camelcase\r\nExample=FromCamelCase\r\n",
     );
     write(
         root,
@@ -213,7 +213,7 @@ fn storage_preferences_preserve_domain_order_and_common_segments() {
     write(
         root,
         "src/CommonModules/OrderLabels/Module_en.properties",
-        "#Translations for: model\nMethod.Example.Name=FromContext\n",
+        "#Translations for: model\rMethod.Example.Name=FromContext\r",
     );
     let projects = [DictionaryProject::read(root, "Main").unwrap()];
     let config = StoragePreferences::read(root).unwrap().unwrap();
@@ -235,12 +235,32 @@ fn storage_preferences_preserve_domain_order_and_common_segments() {
         panic!("storage order missing")
     };
     assert_eq!(first.value, "FromCamelCase");
+    assert_eq!(first.line, 4);
 
     lookup.storages = &[Storage::Context];
     let Outcome::Translated(context) = resolve(&projects, &lookup) else {
         panic!("properties context missing")
     };
     assert_eq!(context.value, "FromContext");
+    assert_eq!(context.line, 2);
+}
+
+#[test]
+fn invalid_storage_headers_in_the_preamble_report_their_line() {
+    for (preamble, diagnostic) in [
+        ("! header follows\n", "unrecognized storage header"),
+        ("#Translations for: common\n", "conflicting storage headers"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write(
+            temp.path(),
+            "src/common_en.dict",
+            &format!("{preamble}#Translations for: unknown\nKey=Value\n"),
+        );
+        let error = DictionaryProject::read(temp.path(), "Main").err().unwrap();
+        assert_eq!(error.line, Some(2));
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
 }
 
 #[test]
