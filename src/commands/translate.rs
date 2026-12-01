@@ -717,10 +717,23 @@ pub(crate) fn is_extension_source(format: SourceFormat, tree: &SourceTree) -> Re
             Ok(inspect_package_intent(&document)? == Some(PackageIntent::Extension))
         }
         SourceFormat::Edt => {
+            let root = document.root();
             let property = |name| {
-                child(document.root(), name)
-                    .filter(|node| node.name().prefix().is_none())
-                    .map(element_text)
+                root.children().iter().find_map(|node| match node {
+                    XmlNode::Element(field)
+                        if field.name().raw() == name
+                            && [field, root]
+                                .into_iter()
+                                .flat_map(XmlElement::attributes)
+                                .find(|attribute| {
+                                    matches!(attribute.kind(), AttributeKind::Namespace(None))
+                                })
+                                .is_none_or(|attribute| attribute.value().is_empty()) =>
+                    {
+                        Some(element_text(field))
+                    }
+                    _ => None,
+                })
             };
             Ok(
                 property("objectBelonging").is_some_and(|value| value.trim() == "Adopted")

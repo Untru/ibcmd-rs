@@ -433,6 +433,62 @@ fn only_extension_sources_can_inherit_translations_and_languages() {
 }
 
 #[test]
+fn edt_base_admission_uses_the_effective_extension_control_namespace() {
+    let scratch = crate::common::temp_dir("translation-cli-edt-base-namespace");
+    let input = scratch.join("input");
+    let base = scratch.join("base");
+    let dict = scratch.join("dictionary");
+    source(&input, "edt");
+    source(&base, "edt");
+    dictionary(&dict, DICTIONARY);
+    let descriptor = "src/Configuration/Configuration.mdo";
+    let clean = fs::read_to_string(input.join(descriptor)).unwrap();
+    let foreign_default = clean
+        .replace(
+            "<mdclass:Configuration ",
+            r#"<mdclass:Configuration xmlns="urn:foreign" "#,
+        )
+        .replace("<name>PortableConfig", r#"<name xmlns="">PortableConfig"#)
+        .replace("<languages>", r#"<languages xmlns="">"#);
+    for (property, value) in [
+        ("objectBelonging", "Adopted"),
+        ("configurationExtensionPurpose", "Customization"),
+    ] {
+        for (source, namespace, allowed) in [
+            (&clean, r#" xmlns="urn:foreign""#, false),
+            (&foreign_default, "", false),
+            (&foreign_default, r#" xmlns="""#, true),
+        ] {
+            let xml = source.replace(
+                "</mdclass:Configuration>",
+                &format!("<{property}{namespace}>{value}</{property}></mdclass:Configuration>"),
+            );
+            write(&input, descriptor, &xml);
+            let result = report(
+                interface_command(&input, &dict, "edt")
+                    .arg("--base")
+                    .arg(&base)
+                    .arg("--dry-run")
+                    .output()
+                    .unwrap(),
+                allowed,
+            );
+            if allowed {
+                assert_eq!(result["inventory"]["entries"][0]["value"], "Comandă %1");
+            } else {
+                assert!(result["inventory"].is_null());
+                assert!(
+                    result["errors"][0]
+                        .as_str()
+                        .unwrap()
+                        .contains("--base requires a configuration extension source")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn rejects_the_wrong_edt_base_before_applying_inherited_translations() {
     let scratch = crate::common::temp_dir("translation-cli-wrong-base");
     let dict = scratch.join("dictionary");
