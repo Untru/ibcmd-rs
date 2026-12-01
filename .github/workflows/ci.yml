@@ -65,6 +65,7 @@ jobs:
 
   legacy-windows:
     name: Legacy Root (Windows)
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
       - name: Checkout
