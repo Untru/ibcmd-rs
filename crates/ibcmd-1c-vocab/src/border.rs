@@ -72,6 +72,20 @@ mod tests {
         assert_eq!(control_border_name(8), None);
     }
 
+    /// `ibcmd-schema` owns the stored-code spelling the storage readers use;
+    /// this table is the same enumeration. `ibcmd-1c-vocab` depends on the
+    /// schema, so the check runs here rather than duplicating the mapping
+    /// there.
+    #[test]
+    fn the_schema_spells_the_same_control_border_styles() {
+        for (name, code) in CONTROL_BORDER_STYLES {
+            assert_eq!(
+                ibcmd_schema::metadata_storage_facts::border_style_xml(&code.to_string()),
+                Some(*name)
+            );
+        }
+    }
+
     #[test]
     fn chart_lines_keep_their_own_codes() {
         assert_eq!(chart_line_type_code("None"), Some(0));

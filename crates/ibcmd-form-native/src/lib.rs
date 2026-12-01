@@ -6590,21 +6590,10 @@ pub fn format_decoration_item(decoration: &NativeDecorationItem<'_>) -> Option<S
 /// and stores `{3,1,{-18},1,1,0}` -- a six-member tuple of a different shape
 /// entirely -- are refused by the caller rather than written with width 1.
 pub fn format_native_control_border(style: Option<&str>, width: &str) -> Option<String> {
-    let code = root_code(
-        style,
-        &[
-            ("WithoutBorder", "0"),
-            ("Single", "1"),
-            ("Embossed", "2"),
-            ("Indented", "3"),
-            ("Underline", "4"),
-            ("Overline", "7"),
-            ("DoubleUnderline", "5"),
-            ("Rounded", "6"),
-            ("Double", "200"),
-        ],
-        "0",
-    )?;
+    let code = match style {
+        None => "0".to_string(),
+        Some(style) => ibcmd_1c_vocab::border::control_border_code(style)?.to_string(),
+    };
     Some(format!(
         "{{3,0,{{0}},{code},{width},0,{DEFAULT_APPEARANCE_UUID}}}"
     ))

@@ -40,7 +40,7 @@ use ibcmd_1c_vocab::{
     inflate_raw_deflate, information_register_decimal_is_valid, is_svg_content,
     metadata_choice_folders_and_items_xml, metadata_reference_is_type_set,
     metadata_type_pattern_field_type_id, parse_common_command_picture_value,
-    parse_common_command_shortcut_value, parse_design_time_reference, spellings, style_item,
+    parse_common_command_shortcut_value, parse_design_time_reference, spellings,
     unique_metadata_type_reference,
 };
 use ibcmd_core::artifact::ProfileId;
@@ -20568,7 +20568,7 @@ pub(super) fn parse_form_font_style_ref(
         if code == 0 {
             return Some(code.to_string());
         }
-        return style_item::by_code(code).map(|item| format!("style:{}", item.name));
+        return spellings::style_font(code);
     }
     if style_slot.first().map(|value| value.trim()) != Some("0") {
         return None;
