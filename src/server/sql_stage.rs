@@ -126,6 +126,7 @@ fn compile(request: Request) -> Result<crate::mssql::StageSourceObjectsReport> {
     crate::settings::commands::check_tree(platform, &request.source_root, &request.database)?;
     let args = crate::cli::MssqlStageSourceObjectsArgs {
         server: request.server,
+        trust_server_certificate: true,
         database: request.database,
         sql_user: None,
         sql_pwd: None,

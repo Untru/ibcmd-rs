@@ -863,8 +863,8 @@ fn convert_items(
     Ok(Node::List(members))
 }
 
-/// Form commands: `{11,{<id>,<form command class>},...}` with 21 members, the
-/// 8.3.27 `{9,...}` with 19 plus two appended.
+/// Form commands append two members to the 8.3.27 record, after all action
+/// bindings. Native 8.5.1.1529 ERP УХ commands with two actions have 23 members.
 fn convert_values_and_commands(node: Node, facts: &mut FormFactsV8_5_1) -> Result<Node> {
     let Node::List(members) = node else {
         return Ok(node);
@@ -882,16 +882,20 @@ fn convert_values_and_commands(node: Node, facts: &mut FormFactsV8_5_1) -> Resul
         _ => None,
     };
     if let Some(id) = command_id {
-        match (members[0].leaf(), members.len()) {
-            (Some("11"), 21) => {
-                let tail = members.split_off(19);
-                members[0] = Node::Leaf("9".to_owned());
-                facts.commands.insert(id, tail);
-            }
-            (lead, len) => {
-                bail!("8.5 form command {id} declares unknown revision {lead:?} with {len} members")
-            }
-        }
+        let lead = members[0].leaf();
+        let len = members.len();
+        let body_len = members
+            .get(ibcmd_form_schema::FormCommandSchema::ACTION_BINDING_COUNT_SLOT)
+            .and_then(Node::leaf)
+            .and_then(|bindings| bindings.parse().ok())
+            .and_then(ibcmd_form_schema::FormCommandSchema::member_count_8_3_27)
+            .filter(|count| count.checked_add(2) == Some(len));
+        let Some(body_len) = body_len.filter(|_| lead == Some("11")) else {
+            bail!("8.5 form command {id} declares unknown revision {lead:?} with {len} members");
+        };
+        let tail = members.split_off(body_len);
+        members[0] = Node::Leaf("9".to_owned());
+        facts.commands.insert(id, tail);
         return Ok(Node::List(members));
     }
     // A choice-list value: `{"#",<value class>,{1,...}}` with seven members,
@@ -1204,5 +1208,21 @@ mod tests {
         let mut legacy = optional_panel_body(0);
         legacy.layout = legacy.layout.replacen("{59,", "{50,", 1);
         assert!(!is_form_body_8_5_1(&legacy));
+    }
+    #[test]
+    fn a_tables_common_prefix_shifts_the_generated_panel_owner_name() {
+        let mut owner = vec![Node::Leaf("0".to_owned()); 80];
+        owner[0] = Node::Leaf("73".to_owned());
+        owner[1] = parse_node("{4,02023637-7868-4a5f-8576-835a76e0c9ba}").unwrap();
+        owner[5] = parse_node(r#"{0,{0,{"B",1},0}}"#).unwrap();
+        owner[6] = Node::Leaf(r#""Rows""#.to_owned());
+        let panel = concat!(
+            "{22,{66,02023637-7868-4a5f-8576-835a76e0c9ba},1,0,0,10,",
+            r#""RowsПанельДействийВыделенныхСтрок","#,
+            "{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,",
+            "{0,1,0,1},0,1,0,0,0,3,3,0}"
+        );
+        owner[60] = convert_primitives(parse_node(panel).unwrap(), &mut FormFactsV8_5_1::default());
+        assert_eq!(default_action_panel_slots(&owner).collect::<Vec<_>>(), [60]);
     }
 }
