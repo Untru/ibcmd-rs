@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+const NESTED_METADATA_SCOPES: &[(&str, &str)] = &[("Form.", "Forms"), ("Template.", "Templates")];
+
 pub struct PreviewOptions<'a> {
     pub format: TranslationSourceFormat,
     /// The source owner, followed by any explicitly inherited owners.
@@ -23,7 +25,7 @@ pub struct PreviewOptions<'a> {
     pub target_languages: &'a [&'a str],
     pub storages: &'a [Storage],
     pub key_case: KeyCase,
-    /// Logical path prefixes. An empty slice inventories the entire tree.
+    /// Logical resource or nested-object prefixes. An empty slice inventories the entire tree.
     pub scopes: &'a [&'a str],
 }
 
@@ -162,6 +164,11 @@ pub(crate) fn preview_selected(
         .collect::<BTreeMap<_, _>>();
     let mut entries = Vec::new();
     for file in tree.entries() {
+        if options.format == TranslationSourceFormat::Edt
+            && file.path().as_str().starts_with(".ibcmd-provenance/")
+        {
+            continue;
+        }
         let Some(resource) = physical.remove(file.path()) else {
             let raw = file.path().as_str();
             let scope_path = raw.strip_prefix("src/").unwrap_or(raw);
@@ -186,7 +193,26 @@ pub(crate) fn preview_selected(
             continue;
         };
         let context = resource.dictionary_path.as_str();
-        if !include(resource.kind) || !in_scope(context, options.scopes) {
+        if !include(resource.kind) {
+            continue;
+        }
+        let resource_in_scope = in_scope(context, options.scopes)
+            || resource
+                .key_prefix
+                .as_deref()
+                .is_some_and(|prefix| nested_metadata_in_scope(context, prefix, options.scopes));
+        let contains_scoped_metadata = !resource_in_scope
+            && resource.kind == TranslationResourceKind::Metadata
+            && options.format == TranslationSourceFormat::Edt
+            && options.domain == Domain::Interface
+            && NESTED_METADATA_SCOPES.iter().any(|&(_, collection)| {
+                let directory = nested_metadata_directory(context, collection);
+                options
+                    .scopes
+                    .iter()
+                    .any(|scope| in_scope(scope, &[&directory]))
+            });
+        if !resource_in_scope && !contains_scoped_metadata {
             continue;
         }
         if resource.kind == TranslationResourceKind::Module {
@@ -205,7 +231,7 @@ pub(crate) fn preview_selected(
             ));
             continue;
         }
-        match read_fields(file.bytes(), options, resource) {
+        match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok(fields) => {
                 for (key, variants) in fields {
                     for target in &targets {
@@ -375,6 +401,24 @@ fn in_scope(context: &str, scopes: &[&str]) -> bool {
         })
 }
 
+fn nested_metadata_directory(context: &str, collection: &str) -> String {
+    let owner = context.rsplit_once('/').map_or(context, |(owner, _)| owner);
+    format!("{owner}/{collection}")
+}
+
+fn nested_metadata_in_scope(context: &str, prefix: &str, scopes: &[&str]) -> bool {
+    NESTED_METADATA_SCOPES
+        .iter()
+        .any(|&(key_prefix, collection)| {
+            prefix.strip_prefix(key_prefix).is_some_and(|name| {
+                in_scope(
+                    &format!("{}/{name}", nested_metadata_directory(context, collection)),
+                    scopes,
+                )
+            })
+        })
+}
+
 fn file_diagnostic(
     owner: &str,
     path: &SourcePath,
@@ -406,6 +450,7 @@ fn read_fields(
     bytes: &[u8],
     options: &PreviewOptions<'_>,
     resource: &TranslationResource,
+    resource_in_scope: bool,
 ) -> Result<Fields, TemplateProblem> {
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
@@ -413,15 +458,24 @@ fn read_fields(
     match (resource.kind, options.domain) {
         (TranslationResourceKind::Metadata, Domain::Interface) => {
             let properties = metadata_properties(root, options.format)?;
-            add_fields(
-                &mut fields,
-                options.format,
-                properties,
-                resource.key_prefix.as_deref(),
-            )?;
+            if resource_in_scope {
+                add_fields(
+                    &mut fields,
+                    options.format,
+                    properties,
+                    resource.key_prefix.as_deref(),
+                )?;
+            }
             if options.format == TranslationSourceFormat::Edt {
                 for member in children(properties) {
-                    if let Some(prefix) = nested_edt_metadata_prefix(member)? {
+                    if let Some(prefix) = nested_edt_metadata_prefix(member)?
+                        && (resource_in_scope
+                            || nested_metadata_in_scope(
+                                resource.dictionary_path.as_str(),
+                                &prefix,
+                                options.scopes,
+                            ))
+                    {
                         add_fields(&mut fields, options.format, member, Some(&prefix))?;
                     }
                 }

@@ -1,8 +1,8 @@
 use ibcmd_edt::{
-    ConversionOptions, Project, ReaderLimits, edt_to_xml, read_directory_source, read_xml_source,
-    xml_to_edt,
+    ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_to_xml,
+    read_directory_source, read_xml_source, xml_to_edt,
 };
-use ibcmd_xml::source_tree::{SourceTree, publish_new_with_limits};
+use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree, publish_new_with_limits};
 fn options() -> ConversionOptions {
     ConversionOptions {
         edt_version: "2025.2.3".into(),
@@ -213,6 +213,62 @@ fn disk_and_memory_both_routes_have_identical_outputs_models_and_accounting() {
     );
     assert!(returned.publish_new(&xml).is_err());
 }
+#[test]
+fn translation_storage_order_is_preserved_in_edt_without_changing_designer_conversion() {
+    let root = tempfile::tempdir().unwrap();
+    let original = source();
+    let generated = xml_to_edt(&original, &options()).unwrap().tree;
+    let settings = SourceEntry::from_bytes(
+        SourcePath::new(TRANSLATION_STORAGES_PATH).unwrap(),
+        b"read: [context:interface]\n".to_vec(),
+    )
+    .unwrap();
+    for retained in [true, false] {
+        let edt = root.path().join(format!("edt-{retained}"));
+        let xml = root.path().join(format!("xml-{retained}"));
+        let entries: Vec<_> = generated
+            .entries()
+            .iter()
+            .filter(|entry| retained || !entry.path().as_str().starts_with(".ibcmd-provenance/"))
+            .cloned()
+            .collect();
+        let baseline = edt_to_xml(
+            &Project::from_tree(SourceTree::new(entries.clone()).unwrap()).unwrap(),
+            &options(),
+        )
+        .unwrap();
+        let tree =
+            SourceTree::new(entries.into_iter().chain([settings.clone()]).collect()).unwrap();
+        let memory = edt_to_xml(&Project::from_tree(tree.clone()).unwrap(), &options()).unwrap();
+        assert_eq!(memory.tree, baseline.tree);
+        publish_new_with_limits(&tree, &edt, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&edt)
+            .unwrap()
+            .edt_to_xml(&options())
+            .unwrap();
+        assert!(
+            disk.accounting
+                .iter()
+                .any(|file| file.path == TRANSLATION_STORAGES_PATH)
+        );
+        assert!(
+            memory
+                .accounting
+                .iter()
+                .any(|file| file.path.as_str() == TRANSLATION_STORAGES_PATH)
+        );
+        disk.publish_new(&xml).unwrap();
+        assert_eq!(
+            read_xml_source(&xml, ReaderLimits::default()).unwrap(),
+            baseline.tree
+        );
+        assert_eq!(
+            std::fs::read(edt.join(TRANSLATION_STORAGES_PATH)).unwrap(),
+            settings.bytes()
+        );
+    }
+}
+
 #[test]
 fn stripped_provenance_disk_route_matches_the_public_typed_memory_route() {
     let root = tempfile::tempdir().unwrap();

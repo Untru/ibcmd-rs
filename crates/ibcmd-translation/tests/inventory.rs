@@ -125,7 +125,7 @@ fn nested_form_descriptor_uses_owner_dictionary_and_prefixed_key() {
         (
             TranslationSourceFormat::Edt,
             "src/Catalogs/Orders/Orders.mdo",
-            "<Catalog><name>Orders</name><forms><name>Details</name><synonym><key>en</key><value>Details</value></synonym></forms></Catalog>",
+            "<Catalog><name>Orders</name><synonym><key>en</key><value>Orders</value></synonym><forms><name>Details</name><synonym><key>en</key><value>Details</value></synonym></forms></Catalog>",
         ),
         (
             TranslationSourceFormat::DesignerXml,
@@ -133,16 +133,39 @@ fn nested_form_descriptor_uses_owner_dictionary_and_prefixed_key() {
             r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><Form><Properties><Name>Details</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Details</v8:content></v8:item></Synonym></Properties></Form></MetaDataObject>"#,
         ),
     ] {
-        let source = SourceTree::new(vec![entry(path, content)]).unwrap();
+        let mut files = vec![entry(path, content)];
+        if format == TranslationSourceFormat::DesignerXml {
+            files.push(entry(
+                "Catalogs/Orders.xml",
+                r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><Catalog><Properties><Name>Orders</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Orders</v8:content></v8:item></Synonym></Properties></Catalog></MetaDataObject>"#,
+            ));
+        }
+        let source = SourceTree::new(files).unwrap();
         let mut options = interface_options(format);
         options.target_languages = &["ro"];
         let report = preview(&source, &dictionaries, &options).unwrap();
-        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries.len(), 2);
         let entry = &report.entries[0];
         assert_eq!(entry.location.resource, "Catalogs/Orders/Orders");
         assert_eq!(entry.location.key.as_deref(), Some("Form.Details.Synonym"));
         assert_eq!(entry.location.source_path, path);
         assert_eq!(entry.value.as_deref(), Some("Detalii"));
+
+        for scopes in [
+            &["Catalogs/Orders/Forms"],
+            &["Catalogs/Orders/Forms/Details"],
+        ] {
+            options.scopes = scopes;
+            let scoped = preview(&source, &dictionaries, &options).unwrap();
+            assert_eq!(scoped.entries, std::slice::from_ref(entry));
+        }
+        options.scopes = &["Catalogs/Orders/Forms/Other"];
+        assert!(
+            preview(&source, &dictionaries, &options)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 }
 

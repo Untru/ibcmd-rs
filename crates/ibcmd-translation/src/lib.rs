@@ -15,7 +15,8 @@ pub use bsl::{
 };
 pub use bsl_model::{
     BslCommonModule, BslModelChange, BslModelDiagnostic, BslModelError, BslModelModule,
-    BslModelOptions, BslModelOutput, BslModelReference, translate_bsl_model,
+    BslModelOptions, BslModelOutput, BslModelReference, BslModelVariableRename,
+    translate_bsl_model,
 };
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
@@ -26,7 +27,7 @@ pub use model_tree::{
     translate_model_trees,
 };
 pub use settings::StoragePreferences;
-pub use xml_apply::{XmlTranslation, apply_xml_translations};
+pub use xml_apply::{XmlTranslation, apply_xml_translations, validate_interface_languages};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;

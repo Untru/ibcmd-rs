@@ -26,6 +26,8 @@ pub use translation_context::{
     nested_template_key_prefix, translation_resource, translation_resources,
 };
 
+pub const TRANSLATION_STORAGES_PATH: &str = ".settings/translation_storages.yml";
+
 #[derive(Clone, Debug)]
 pub struct ConversionOptions {
     /// Explicit supported EDT project model version; no latest-version fallback.
