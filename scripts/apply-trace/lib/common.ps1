@@ -101,6 +101,8 @@ function Invoke-SqlScalar {
 }
 
 # Returns every row as an ordered hashtable (use only for small result sets).
+# The unary return intentionally keeps one List[object], including zero/one row.
+# Assign/index it or use foreach; a direct function-to-pipeline sees the List.
 function Invoke-SqlRows {
     param($Conn, [string]$Sql, [hashtable]$Params = @{}, [int]$Timeout = 600)
     $cmd = $Conn.CreateCommand()

@@ -377,7 +377,10 @@ ORDER BY 1, 2, 3
         $count = if ($rowsByTable.ContainsKey($t)) { $rowsByTable[$t] } else { 0 }
         $path = Join-Path $Out "rows\$t.tsv"
         if ($StrictPhysical) {
-            $columns = @(Invoke-SqlRows $conn 'SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(@o) ORDER BY column_id' @{ '@o' = "[$sch].[$t]" } | ForEach-Object { $_['name'] })
+            $columns = @()
+            foreach ($column in (Invoke-SqlRows $conn 'SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(@o) ORDER BY column_id' @{ '@o' = "[$sch].[$t]" })) {
+                $columns += $column['name']
+            }
             $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 0
             $cmd.CommandText = Get-PhysicalFileQuery -Schema $sch -Table $t -ColumnNames $columns
             $reader = $null
