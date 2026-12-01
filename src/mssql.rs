@@ -2438,7 +2438,7 @@ fn template_bootstrap_rows(
                     // object's `InternalInfo` and `StyleItems/<Name>.xml`),
                     // and resolving them is this adapter's job, not the XML
                     // codec's.
-                    if let Err(error) = compile_dcs_template_body(&source, Some(source_context)) {
+                    if let Err(error) = compile_dcs_template_file(&body_path, &source, Some(source_context)) {
                         rows.push(bootstrap_row_report(
                             "metadata_object",
                             &properties.kind,
@@ -3743,19 +3743,7 @@ pub fn import_target_state(
         config_rows: i64,
         configuration_rows: i64,
     }
-    let sql_password = resolve_sqlcmd_password(
-        args.sql_user.as_deref(),
-        args.sql_pwd.as_deref(),
-        &args.sql_pwd_env,
-    );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
-        args.bcp_executable.as_deref(),
-        &args.server,
-        args.sql_user.as_deref(),
-        sql_password.as_deref(),
-        &args.sql_pwd_env,
-    )?;
+    let sql = source_stage_sql(args)?;
     let query = format!(
         "SET NOCOUNT ON; USE {db}; SELECT COUNT_BIG(*) AS config_rows, COUNT_BIG(CASE WHEN FileName = N'{uuid}' THEN 1 END) AS configuration_rows FROM dbo.Config FOR JSON PATH;",
         db = quote_ident(&args.database),
@@ -3853,19 +3841,7 @@ fn refuse_existing_stage(
     let sql = match sql_override {
         Some(sql) => sql,
         None => {
-            let password = resolve_sqlcmd_password(
-                args.sql_user.as_deref(),
-                args.sql_pwd.as_deref(),
-                &args.sql_pwd_env,
-            );
-            owned = stage_sql(
-                args.sqlcmd.as_deref(),
-                args.bcp_executable.as_deref(),
-                &args.server,
-                args.sql_user.as_deref(),
-                password.as_deref(),
-                &args.sql_pwd_env,
-            )?;
+            owned = source_stage_sql(args)?;
             &owned
         }
     };
@@ -3936,11 +3912,6 @@ fn stage_source_objects_patch(
     let source = original
         .cloned()
         .unwrap_or_else(|| MetadataSourceContext::new(args.source_root.clone()));
-    let sql_password = resolve_sqlcmd_password(
-        args.sql_user.as_deref(),
-        args.sql_pwd.as_deref(),
-        &args.sql_pwd_env,
-    );
     // `--script-only` with the base rows in files reaches no database at all
     // (and needs no login).
     let offline = args.script_only && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_some();
@@ -3950,14 +3921,7 @@ fn stage_source_objects_patch(
     } else if let Some(sql) = sql_override {
         sql
     } else {
-        stage_sql(
-            args.sqlcmd.as_deref(),
-            args.bcp_executable.as_deref(),
-            &args.server,
-            args.sql_user.as_deref(),
-            sql_password.as_deref(),
-            &args.sql_pwd_env,
-        )?
+        source_stage_sql(args)?
     };
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
     // What the target's rows cannot carry is built from the tree: the
@@ -5838,6 +5802,36 @@ fn ensure_template_axes(axes: &CompileAxes) -> Result<()> {
     }
 }
 
+pub(crate) fn prepare_dcs_template_source<'a>(
+    body_path: &Path,
+    bytes: &'a [u8],
+    source: Option<&MetadataSourceContext>,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let prepared = ibcmd_compiler::compiler::bodies::dcs_2_21::store_absolute_png_values(
+        std::str::from_utf8(&bytes).context("DCS Template XML is not UTF-8")?,
+        || {
+            let png = body_path
+                .with_extension("")
+                .join(ibcmd_schema::DCS_PICTURE_PNG_FILE);
+            Ok(read_stage_source(source, &png)
+                .with_context(|| format!("failed to read DCS picture companion {}", png.display()))?
+                .into_vec())
+        },
+    )?;
+    Ok(prepared
+        .map(|s| std::borrow::Cow::Owned(s.into_bytes()))
+        .unwrap_or(std::borrow::Cow::Borrowed(bytes)))
+}
+
+pub(crate) fn compile_dcs_template_file(
+    body_path: &Path,
+    bytes: &[u8],
+    source: Option<&MetadataSourceContext>,
+) -> Result<Vec<u8>> {
+    let prepared = prepare_dcs_template_source(body_path, bytes, source)?;
+    Ok(compile_dcs_template_body(&prepared, source)?)
+}
+
 fn prepare_raw_template_body_row(
     body_path: PathBuf,
     properties: &SimpleMetadataXmlProperties,
@@ -5865,9 +5859,9 @@ fn prepare_raw_template_body_row(
         bytes
     };
     let compiled = if kind == TemplateKind::DataCompositionSchema {
-        compile_dcs_template_body(&bytes, source)
+        compile_dcs_template_file(&body_path, &bytes, source)
     } else {
-        compile_evidenced_template(kind, TemplateSource::Bytes(&bytes))
+        compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).map_err(anyhow::Error::from)
     };
     let blob = compiled.with_context(|| {
         format!(
@@ -8721,9 +8715,26 @@ fn resolve_sqlcmd_password(
         .or_else(|| std::env::var(password_env).ok())
 }
 
-/// The SQL handle of a staging command: the built-in client, or sqlcmd (and
-/// bcp) when `--sqlcmd` names them. The certificate is trusted, as the
-/// `sqlcmd -C` of the 0.2 path did.
+/// Preserve the import certificate policy for target inspection and either
+/// staging mode, through both the built-in client and sqlcmd.
+pub(crate) fn source_stage_sql(args: &MssqlStageSourceObjectsArgs) -> Result<SqlExec> {
+    let password = resolve_sqlcmd_password(
+        args.sql_user.as_deref(),
+        args.sql_pwd.as_deref(),
+        &args.sql_pwd_env,
+    );
+    stage_sql_with_certificate_policy(
+        args.sqlcmd.as_deref(),
+        args.bcp_executable.as_deref(),
+        &args.server,
+        args.sql_user.as_deref(),
+        password.as_deref(),
+        &args.sql_pwd_env,
+        args.trust_server_certificate,
+    )
+}
+
+/// Diagnostic staging commands retain the explicit 0.2 `sqlcmd -C` policy.
 fn stage_sql(
     sqlcmd: Option<&Path>,
     bcp: Option<&Path>,
@@ -9827,7 +9838,7 @@ fn bulk_stage_paths(base: Option<&PathBuf>, database: &str) -> (PathBuf, PathBuf
 
 /// `bcp in` of a native-format rows file into the tempdb staging table (the
 /// `--sqlcmd` path).
-fn bcp_in_stage_rows(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Result<()> {
+fn bcp_in_stage_command(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Command {
     let mut command = Command::new(bcp);
     command
         .arg(table)
@@ -9835,8 +9846,11 @@ fn bcp_in_stage_rows(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Res
         .arg(file)
         .arg("-S")
         .arg(sql.server())
-        .arg("-n")
-        .arg("-u")
+        .arg("-n");
+    if sql.trust_server_certificate() {
+        command.arg("-u");
+    }
+    command
         .arg("-a")
         .arg("65535")
         .arg("-b")
@@ -9854,7 +9868,11 @@ fn bcp_in_stage_rows(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Res
             command.arg("-T");
         }
     }
-    run_bcp(command)
+    command
+}
+
+fn bcp_in_stage_rows(sql: &SqlExec, bcp: &Path, table: &str, file: &Path) -> Result<()> {
+    run_bcp(bcp_in_stage_command(sql, bcp, table, file))
 }
 
 /// Whether a bulk stage writes its rows as a bcp native-format file: the
@@ -15434,6 +15452,132 @@ mod tests {
     }
 
     #[test]
+    fn review_distinct_dcs_pngs_compile_export_and_compile_without_a_sidecar() {
+        let native = String::from_utf8(decode_base64_fixture(include_str!(concat!(
+            "../tests/fixtures/native-evidence/8.3.27.2214/",
+            "dcs-output-parameters/native-template.xml.b64"
+        ))))
+        .unwrap();
+        let marker = "<dcscor:value xsi:type=\"xs:string\">Probe Title</dcscor:value>";
+        let at = native.find(marker).unwrap();
+        let start = native[..at].rfind("<dcscor:item ").unwrap();
+        let end = at + native[at..].find("</dcscor:item>").unwrap() + "</dcscor:item>".len();
+        let item = &native[start..end];
+        let png = ibcmd_1c_text::decode_base64_mime("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5tUAAAAASUVORK5CYII=").unwrap();
+        let mut other = png.clone();
+        other.push(0);
+        let payloads = [
+            ibcmd_1c_text::encode_base64(&png),
+            ibcmd_1c_text::encode_base64(&other),
+        ];
+        let mut items = String::new();
+        for encoded in &payloads {
+            let value = ibcmd_schema::dcs_inline_picture_xml("dcscor:value", encoded);
+            items.push_str(&item.replace(marker, value.trim_end_matches(['\r', '\n'])));
+            items.push_str("\r\n\t\t\t\t");
+        }
+        let source = format!(
+            "{}{}{}",
+            &native[..start],
+            items.trim_end_matches(['\r', '\n', '\t']),
+            &native[end..]
+        );
+        let compiled = super::compile_dcs_template_body(source.as_bytes(), None).unwrap();
+        let body = crate::compiler::bodies::dcs::decode_compatible_dcs(
+            crate::compiler::bodies::dcs::DcsTemplateKind::Schema,
+            &compiled,
+        )
+        .unwrap();
+        let exported =
+            crate::mssql_dump::normalize_data_composition_schema_template_documents_with_profiles(
+                &body.documents(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &ibcmd_core::artifact::ProfileId::parse("provider:mssql-legacy").unwrap(),
+                &ibcmd_core::artifact::ProfileId::parse("xml-2.21").unwrap(),
+            )
+            .unwrap();
+        let xml = String::from_utf8(exported).unwrap();
+        for payload in &payloads {
+            assert_eq!(xml.matches(payload).count(), 1);
+        }
+        assert_eq!(
+            ibcmd_compiler::compiler::bodies::dcs_2_21::extract_absolute_png_values(&xml).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::compile_dcs_template_body(xml.as_bytes(), None).unwrap(),
+            compiled
+        );
+    }
+
+    #[test]
+    fn review_dcs_audit_and_import_share_companion_validation() {
+        let root = crate::test_scratch::TestScratch::new("ibcmd-review-dcs-companion");
+        let owner_path = root.join("CommonTemplates/Schema.xml");
+        let body_path = root.join("CommonTemplates/Schema/Ext/Template.xml");
+        let png_path = body_path
+            .with_extension("")
+            .join(ibcmd_schema::DCS_PICTURE_PNG_FILE);
+        fs::create_dir_all(png_path.parent().unwrap()).unwrap();
+        let owner = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><CommonTemplate uuid="dddddddd-dddd-4ddd-dddd-dddddddddddd"><Properties><Name>Schema</Name><TemplateType>DataCompositionSchema</TemplateType></Properties></CommonTemplate></MetaDataObject>"#;
+        fs::write(&owner_path, owner).unwrap();
+        let native = String::from_utf8(decode_base64_fixture(include_str!(concat!(
+            "../tests/fixtures/native-evidence/8.3.27.2214/",
+            "dcs-output-parameters/native-template.xml.b64"
+        ))))
+        .unwrap();
+        let value = ibcmd_schema::dcs_absolute_picture_xml(
+            "dcscor:value",
+            "d6p1",
+            "http://v8.1c.ru/8.3/xcf/readable",
+        );
+        let value = value
+            .trim_end_matches(['\r', '\n'])
+            .replace("\r\n", "\r\n\t\t\t\t\t");
+        let xml = native.replace(
+            "<dcscor:value xsi:type=\"xs:string\">Probe Title</dcscor:value>",
+            &value,
+        );
+        fs::write(&body_path, &xml).unwrap();
+        let properties = test_simple_metadata_properties(
+            "CommonTemplate",
+            "dddddddd-dddd-4ddd-dddd-dddddddddddd",
+            "Schema",
+        );
+        let png = ibcmd_1c_text::decode_base64_mime("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5tUAAAAASUVORK5CYII=").unwrap();
+        for companion in [None, Some(b"invalid PNG".as_slice()), Some(png.as_slice())] {
+            if let Some(bytes) = companion {
+                fs::write(&png_path, bytes).unwrap();
+            } else if png_path.exists() {
+                fs::remove_file(&png_path).unwrap();
+            }
+            let context = MetadataSourceContext::new(root.to_path_buf());
+            let production =
+                super::compile_dcs_template_file(&body_path, xml.as_bytes(), Some(&context));
+            assert_eq!(
+                production.is_ok(),
+                companion == Some(png.as_slice()),
+                "{production:?}"
+            );
+            let rows = super::template_bootstrap_rows(
+                &root,
+                &context,
+                &owner_path,
+                owner,
+                &properties,
+                "CommonTemplate.Schema",
+            )
+            .unwrap();
+            assert_eq!(
+                rows.iter().all(|r| r.generation != "requires_base_blob"),
+                production.is_ok(),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
     fn prepares_evidenced_dcs_template_without_fetching_base_blob() {
         let root = std::env::temp_dir().join(format!(
             "ibcmd-rs-dcs-template-no-fetch-{}",
@@ -17837,6 +17981,38 @@ mod tests {
         assert!(args.contains(&"-E".to_string()));
         assert!(!args.contains(&"-U".to_string()));
         assert!(!args.contains(&"-P".to_string()));
+    }
+
+    #[test]
+    fn review_bulk_stage_command_keeps_certificate_policy() {
+        for trust in [false, true] {
+            let sql = super::stage_sql_with_certificate_policy(
+                Some(Path::new("must-not-run")),
+                None,
+                "must-not-connect",
+                None,
+                None,
+                "MUST_NOT_READ",
+                trust,
+            )
+            .unwrap();
+            let command = super::bcp_in_stage_command(
+                &sql,
+                Path::new("must-not-run-bcp"),
+                "scratch",
+                Path::new("rows.bcp"),
+            );
+            let args = command
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let mut expected = vec!["scratch", "in", "rows.bcp", "-S", "must-not-connect", "-n"];
+            if trust {
+                expected.push("-u");
+            }
+            expected.extend(["-a", "65535", "-b", "2000", "-h", "TABLOCK", "-T"]);
+            assert_eq!(args, expected);
+        }
     }
 
     #[test]

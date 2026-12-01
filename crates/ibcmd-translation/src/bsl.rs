@@ -555,25 +555,31 @@ fn placeholders(text: &str) -> BTreeMap<&str, usize> {
     let bytes = text.as_bytes();
     let mut offset = 0;
     while offset < bytes.len() {
-        if bytes[offset] == b'%' {
-            match bytes.get(offset + 1) {
-                Some(b'%') => {
-                    offset += 2;
-                    continue;
-                }
-                Some(b'1'..=b'9') => {
-                    let first = offset + 1;
-                    offset = first + 1;
-                    while bytes.get(offset).is_some_and(u8::is_ascii_digit) {
-                        offset += 1;
-                    }
-                    *result.entry(&text[first..offset]).or_insert(0) += 1;
-                    continue;
-                }
-                _ => (),
-            }
+        if bytes[offset] != b'%' {
+            offset += 1;
+            continue;
         }
         offset += 1;
+        if bytes.get(offset) == Some(&b'%') {
+            offset += 1;
+            continue;
+        }
+
+        let parenthesized = bytes.get(offset) == Some(&b'(');
+        let first = offset + usize::from(parenthesized);
+        if !matches!(bytes.get(first), Some(b'1'..=b'9')) {
+            continue;
+        }
+        let mut end = first + 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if parenthesized && bytes.get(end) != Some(&b')') {
+            continue;
+        }
+
+        *result.entry(&text[first..end]).or_insert(0) += 1;
+        offset = end + usize::from(parenthesized);
     }
     result
 }
