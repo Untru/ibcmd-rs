@@ -15,6 +15,7 @@ pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
         sqlcmd: args.sqlcmd.as_deref(),
+        trust_server_certificate: args.trust_server_certificate,
         output_dir: &args.output_dir,
         overwrite: false,
         incremental: true,
@@ -28,6 +29,7 @@ pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
         &config,
         None,
         args.sqlcmd.as_deref(),
+        args.trust_server_certificate,
         &args.db_pwd_env,
         PathBuf::from("ibcmd-rs-inventory"),
         Vec::new(),
@@ -209,6 +211,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
         sqlcmd: args.sqlcmd.as_deref(),
+        trust_server_certificate: args.trust_server_certificate,
         output_dir: &args.output_dir,
         overwrite: false,
         incremental: true,
@@ -224,6 +227,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         &config,
         None,
         args.sqlcmd.as_deref(),
+        args.trust_server_certificate,
         &args.db_pwd_env,
         root.clone(),
         Vec::new(),

@@ -1789,6 +1789,7 @@ fn export_args(
         sql_user: None,
         sql_pwd: None,
         sql_pwd_env: crate::settings::ENV_DB_PASSWORD.to_string(),
+        trust_server_certificate: false,
         database: source.database().to_string(),
         rows_dir: match source {
             ConfigSource::RowsDir(dir) => Some(dir.clone()),

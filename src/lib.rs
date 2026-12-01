@@ -28,6 +28,7 @@ pub mod form_provenance;
 )]
 pub(crate) use ibcmd_form_schema as form_schema;
 pub mod infobase;
+pub mod infobase_create;
 #[cfg(feature = "platform-oracle")]
 pub mod infobase_oracle;
 // The historical XML selector and its version axes, moved to

@@ -97,7 +97,9 @@ pub fn attach_flowchart(
                 .into(),
         ));
     }
+    let resources = read_referenced_pictures(format, &path, &canon, kind, &obj.name)?;
     obj.flowchart = Some(canon);
+    obj.flowchart_resources = resources;
     Ok(())
 }
 
@@ -132,7 +134,69 @@ pub fn write_flowchart(
         object: obj.name.clone(),
         reason: "descriptor path has no parent/stem to anchor the flowchart sidecar at".into(),
     })?;
-    crate::form_write::write_file(&path, &serialize(format, canon))
+    crate::form_write::write_file(&path, &serialize(format, canon))?;
+    if !obj.flowchart_resources.is_empty() {
+        let root = flowchart_items_root(format, &path).ok_or_else(|| ConvertError::Io {
+            path: path.display().to_string(),
+            reason: "flowchart sidecar path has no parent to anchor Items/ at".into(),
+        })?;
+        for (key, bytes) in &obj.flowchart_resources {
+            let mut out_path = root.clone();
+            for part in key.split('/') {
+                out_path.push(part);
+            }
+            crate::form_write::write_file(&out_path, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn flowchart_items_root(format: Format, sidecar: &Path) -> Option<PathBuf> {
+    let dir = sidecar.parent()?;
+    Some(match format {
+        Format::Edt => dir.join("Items"),
+        Format::Designer => dir.join("Flowchart").join("Items"),
+        Format::Cf => return None,
+    })
+}
+
+fn read_referenced_pictures(
+    format: Format,
+    sidecar: &Path,
+    canon: &[u8],
+    kind: &str,
+    object: &str,
+) -> Result<Vec<(String, Vec<u8>)>, ConvertError> {
+    let refs = crate::graph_template_read::picture_refs(canon).map_err(|reason| {
+        ConvertError::Read {
+            kind: kind.to_string(),
+            object: object.to_string(),
+            reason: format!("flowchart {}: {reason}", sidecar.display()),
+        }
+    })?;
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = flowchart_items_root(format, sidecar).ok_or_else(|| ConvertError::Read {
+        kind: kind.to_string(),
+        object: object.to_string(),
+        reason: "flowchart sidecar path has no parent to anchor Items/ at".into(),
+    })?;
+    let mut out = Vec::with_capacity(refs.len());
+    for (item, file) in refs {
+        let path = root.join(&item).join(&file);
+        let bytes = std::fs::read(&path).map_err(|e| ConvertError::Read {
+            kind: kind.to_string(),
+            object: object.to_string(),
+            reason: format!(
+                "flowchart item {item:?} references picture {file:?}, but its sidecar {} is \
+                 unreadable ({e}) (§1.0)",
+                path.display()
+            ),
+        })?;
+        out.push((format!("{item}/{file}"), bytes));
+    }
+    Ok(out)
 }
 
 /// Путь сайдкара относительно дескриптора: EDT `<obj-dir>/Flowchart.scheme`,

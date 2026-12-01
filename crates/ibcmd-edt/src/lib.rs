@@ -12,6 +12,7 @@ mod codec;
 mod directory;
 mod disk;
 mod extensions;
+mod interfaces;
 mod provenance;
 
 pub use directory::{

@@ -19,7 +19,7 @@ pub fn decode(dialect: TypeDialect, container: &Element) -> Result<PropertyValue
         TypeDialect::Edt => ("types", ""),
         TypeDialect::Designer => ("Type", "v8"),
     };
-    let (num_block, str_block, date_block) = qualifier_block_tags(dialect);
+    let (num_block, str_block, date_block, bin_block) = qualifier_block_tags(dialect);
 
     for child in &container.children {
         if child.local == type_local && child.prefix == type_prefix {
@@ -134,6 +134,10 @@ pub fn decode(dialect: TypeDialect, container: &Element) -> Result<PropertyValue
             child.claim();
             let q = decode_date_qualifier(dialect, child)?;
             attach(&mut parts, q, "Date", &child.local)?;
+        } else if child.local == bin_block && child.prefix == type_prefix {
+            child.claim();
+            let q = decode_binary_qualifier(dialect, child)?;
+            attach(&mut parts, q, "BinaryData", &child.local)?;
         } else {
             return Err(format!(
                 "Type: unexpected child <{}> inside type host (§1.0: no silent skip)",
@@ -193,11 +197,23 @@ fn is_designer_typeset_host(dialect: TypeDialect, child: &Element) -> bool {
     matches!(dialect, TypeDialect::Designer) && child.local == "TypeSet" && child.prefix == "v8"
 }
 
-/// Имена тегов трёх квалификатор-блоков по диалекту: `(number, string, date)`.
-fn qualifier_block_tags(dialect: TypeDialect) -> (&'static str, &'static str, &'static str) {
+/// Имена тегов четырёх квалификатор-блоков по диалекту: `(number, string, date, binary)`.
+fn qualifier_block_tags(
+    dialect: TypeDialect,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     match dialect {
-        TypeDialect::Edt => ("numberQualifiers", "stringQualifiers", "dateQualifiers"),
-        TypeDialect::Designer => ("NumberQualifiers", "StringQualifiers", "DateQualifiers"),
+        TypeDialect::Edt => (
+            "numberQualifiers",
+            "stringQualifiers",
+            "dateQualifiers",
+            "binaryQualifiers",
+        ),
+        TypeDialect::Designer => (
+            "NumberQualifiers",
+            "StringQualifiers",
+            "DateQualifiers",
+            "BinaryDataQualifiers",
+        ),
     }
 }
 
@@ -316,6 +332,55 @@ fn decode_string_qualifier(dialect: TypeDialect, block: &Element) -> Result<Type
     Ok(TypeQualifier::String { length, fixed })
 }
 
+/// Декод binaryQualifiers / BinaryDataQualifiers. EDT sparse / Designer dense (Length+AllowedLength).
+fn decode_binary_qualifier(dialect: TypeDialect, block: &Element) -> Result<TypeQualifier, String> {
+    let (prefix, length_tag, allowed_tag) = match dialect {
+        TypeDialect::Edt => ("", "length", "fixed"),
+        TypeDialect::Designer => ("v8", "Length", "AllowedLength"),
+    };
+    let mut length = 0u32;
+    let mut fixed = false;
+    for leaf in &block.children {
+        if leaf.prefix != prefix {
+            return Err(format!(
+                "Type: binaryQualifiers child <{}> wrong ns",
+                qname(leaf)
+            ));
+        }
+        if leaf.local == length_tag {
+            leaf.claim_with_text();
+            length = parse_u32(&leaf.text, "length")?;
+        } else if leaf.local == allowed_tag {
+            leaf.claim_with_text();
+            fixed = match dialect {
+                TypeDialect::Edt => match leaf.text.as_str() {
+                    "true" => true,
+                    other => {
+                        return Err(format!(
+                            "Type: EDT binary fixed must be \"true\" (false is omitted), got {other:?}"
+                        ))
+                    }
+                },
+                TypeDialect::Designer => match leaf.text.as_str() {
+                    "Fixed" => true,
+                    "Variable" => false,
+                    other => {
+                        return Err(format!(
+                            "Type: BinaryDataQualifiers AllowedLength domain is {{Variable,Fixed}}, got {other:?} (§1.0)"
+                        ))
+                    }
+                },
+            };
+        } else {
+            return Err(format!(
+                "Type: unexpected binaryQualifiers child <{}> (§1.0)",
+                qname(leaf)
+            ));
+        }
+    }
+    Ok(TypeQualifier::Binary { length, fixed })
+}
+
 /// Декод dateQualifiers. EDT: пустой блок = DateTime; `<dateFractions>Date|Time`.
 /// Designer: всегда `<v8:DateFractions>DateTime|Date|Time`.
 fn decode_date_qualifier(dialect: TypeDialect, block: &Element) -> Result<TypeQualifier, String> {
@@ -364,7 +429,7 @@ pub fn claim(dialect: TypeDialect, container: &Element) {
         TypeDialect::Edt => ("types", ""),
         TypeDialect::Designer => ("Type", "v8"),
     };
-    let (num_block, str_block, date_block) = qualifier_block_tags(dialect);
+    let (num_block, str_block, date_block, bin_block) = qualifier_block_tags(dialect);
     for child in &container.children {
         if (child.local == type_local && child.prefix == type_prefix)
             || is_designer_typeset_host(dialect, child)
@@ -387,7 +452,8 @@ pub fn claim(dialect: TypeDialect, container: &Element) {
             }
         } else if (child.local == num_block
             || child.local == str_block
-            || child.local == date_block)
+            || child.local == date_block
+            || child.local == bin_block)
             && child.prefix == type_prefix
         {
             child.claim();

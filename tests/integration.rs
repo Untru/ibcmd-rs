@@ -57,6 +57,7 @@ mod coverage_observed_problems;
 mod coverage_round_trip;
 mod coverage_storage_records;
 mod default_style;
+mod direct_edt_import;
 mod dropin_cli;
 mod editor_native_status;
 mod edt_conversion_cli;

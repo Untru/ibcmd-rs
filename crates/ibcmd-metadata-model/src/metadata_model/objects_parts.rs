@@ -334,10 +334,25 @@ impl<'a> Obj<'a> {
                 Some(attributes) => standard_attribute_body(self, attributes, attribute_markers)?,
                 None => brace_list![num(0)],
             };
+            let synonym = {
+                let pairs = section
+                    .child("Synonym")
+                    .map(Element::localized)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(lang, _)| !lang.is_empty())
+                    .collect::<Vec<_>>();
+                let mut loc = vec![Brace::num(pairs.len() as i64)];
+                for (lang, content) in pairs {
+                    loc.push(Brace::str(lang));
+                    loc.push(Brace::str(crate::metadata_model::native_text(&content)));
+                }
+                Brace::List(loc)
+            };
             items.push(num(*marker));
             items.push(brace_list![
                 num(3),
-                localized(section.child("Synonym")),
+                synonym,
                 Brace::str(section.child_text("Comment").unwrap_or_default()),
                 code_of(section, "FillChecking", FILL_CHECKING)?,
                 num(0),
