@@ -8,11 +8,11 @@ admitted typed plan before backend SQL rendering. File and PostgreSQL executors
 SHALL consume typed operations and values, never translate SQL text. The
 existing MSSQL decision and refusal behavior SHALL be preserved.
 
-#### Scenario: A catalog gains a fixed-length string attribute
+#### Scenario: A catalog gains a variable-length string attribute
 
 - **WHEN** both existing decoders agree on the added attribute
 - **THEN** the common decision returns its table, schema, names and cache changes
-- **AND** the copied values retain explicit source table/column identities and the native blank-string default
+- **AND** the copied values retain explicit source table/column identities and the native empty-string default
 - **AND** MSSQL can render the same decision through its existing adapter
 
 #### Scenario: Another staged change is not covered by the plan
