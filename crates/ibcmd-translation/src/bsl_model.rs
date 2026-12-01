@@ -478,7 +478,7 @@ fn rewrite_token(
             for owner in lookup.module.owners {
                 let mut matches = global_exports(owner)
                     .filter(|(_, method)| method.name.to_lowercase() == folded);
-                if let Some((i, _)) = matches.next() {
+                if let Some((i, method)) = matches.next() {
                     if matches.next().is_some() {
                         return Err(failure(format!("ambiguous global method {word}")));
                     }
@@ -487,6 +487,28 @@ fn rewrite_token(
                         return Err(failure(format!(
                             "global method {word:?} would be shadowed by local method {value:?}"
                         )));
+                    }
+                    let target_key = value.to_lowercase();
+                    let target_binding = lookup.module.owners.iter().find_map(|owner| {
+                        let mut candidates = global_exports(owner).filter(|(module, method)| {
+                            plans[*module].methods[&method.name.to_lowercase()].to_lowercase()
+                                == target_key
+                        });
+                        let (module, method) = candidates.next()?;
+                        Some((module, method.at, candidates.next().is_some()))
+                    });
+                    if let Some((module, at, ambiguous)) = target_binding {
+                        if ambiguous {
+                            return Err(failure(format!(
+                                "global method {word:?} would be ambiguous as {value:?}"
+                            )));
+                        }
+                        if module != i || at != method.at {
+                            return Err(failure(format!(
+                                "global method {word:?} would resolve to {} as {value:?}",
+                                modules[module].resource
+                            )));
+                        }
                     }
                     return Ok((word != value).then(|| value.clone()));
                 }

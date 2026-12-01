@@ -276,6 +276,83 @@ fn global_export_collisions_only_block_shared_visibility() {
 }
 
 #[test]
+fn global_export_calls_keep_their_effective_owner_and_method() {
+    let cases = [
+        ("shared", &["Top", "Middle", "Main"][..], "Alpha", None),
+        (
+            "MiddleBeta",
+            &["Top", "Middle", "Main"],
+            "Alpha",
+            Some("Shared"),
+        ),
+        (
+            "shared",
+            &["Top", "Middle", "Main"],
+            "Beta",
+            Some("TopBeta"),
+        ),
+        ("shared", &["Top", "Main"], "Alpha", Some("Shared")),
+    ];
+    for (middle_target, caller_owners, call, expected) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let middle_entries = format!("Method.Beta.Name={middle_target}\n");
+        let project = dictionary(
+            &temp,
+            &[
+                ("Base", "Method.Alpha.Name=Shared\n"),
+                ("Middle", &middle_entries),
+                ("Top", "Method.Beta.Name=TopBeta\n"),
+            ],
+        );
+        let projects = [
+            project,
+            DictionaryProject::read(temp.path(), "Middle").unwrap(),
+            DictionaryProject::read(temp.path(), "Top").unwrap(),
+        ];
+        let mut base = module(
+            "CommonModules/Base/Module",
+            "Base",
+            "Function Alpha() Export\n    Return 1;\nEndFunction\n",
+        );
+        let mut middle = module(
+            "CommonModules/Middle/Module",
+            "Middle",
+            "Function Beta() Export\n    Return 2;\nEndFunction\n",
+        );
+        middle.owners = &["Middle"];
+        let mut top = module(
+            "CommonModules/Top/Module",
+            "Top",
+            "Function Beta() Export\n    Return 3;\nEndFunction\n",
+        );
+        top.owners = &["Top"];
+        for provider in [&mut base, &mut middle, &mut top] {
+            provider.common_module.as_mut().unwrap().global = true;
+        }
+        let text = format!("Function Read()\n    Return {call}();\nEndFunction\n");
+        let mut caller = module("CommonModules/Caller/Module", "Caller", &text);
+        caller.owners = caller_owners;
+        let result = translate_bsl_model(&[base, middle, top, caller], &projects, &options());
+        if let Some(expected) = expected {
+            assert!(
+                result.unwrap()[3]
+                    .text
+                    .contains(&format!("Return {expected}();"))
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.resource, "CommonModules/Caller/Module");
+            assert_eq!(error.line, 2);
+            assert!(
+                error
+                    .message
+                    .contains("would resolve to CommonModules/Middle/Module")
+            );
+        }
+    }
+}
+
+#[test]
 fn common_module_receivers_cannot_be_captured_by_translated_variables() {
     let cases = [
         (
