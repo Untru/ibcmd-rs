@@ -447,25 +447,29 @@ fn rewrite_token(
             if let Some(value) = plan.methods.get(&folded) {
                 return Ok((word != value).then(|| value.clone()));
             }
-            for owner in lookup.module.owners {
-                let mut matches = modules
+            let global_exports = |owner| {
+                modules
                     .iter()
                     .enumerate()
-                    .filter(|(_, module)| {
+                    .filter(move |(_, module)| {
                         module.owners.first() == Some(owner)
                             && module
                                 .common_module
                                 .as_ref()
                                 .is_some_and(|common| common.global)
                     })
-                    .filter_map(|(i, _)| {
+                    .flat_map(move |(i, _)| {
                         parsed[i]
                             .methods
                             .iter()
-                            .find(|m| m.exported && m.name.to_lowercase() == folded)
-                            .map(|_| i)
-                    });
-                if let Some(i) = matches.next() {
+                            .filter(|method| method.exported)
+                            .map(move |method| (i, method))
+                    })
+            };
+            for owner in lookup.module.owners {
+                let mut matches = global_exports(owner)
+                    .filter(|(_, method)| method.name.to_lowercase() == folded);
+                if let Some((i, _)) = matches.next() {
                     if matches.next().is_some() {
                         return Err(failure(format!("ambiguous global method {word}")));
                     }
@@ -478,7 +482,24 @@ fn rewrite_token(
                     return Ok((word != value).then(|| value.clone()));
                 }
             }
-            return Ok(global_function(&folded).map(str::to_owned));
+            let Some(target) = global_function(&folded) else {
+                return Ok(None);
+            };
+            if has_target_name(&plan.methods, target) {
+                return Err(failure(format!(
+                    "platform function {word:?} would be shadowed by local method {target:?}"
+                )));
+            }
+            if lookup.module.owners.iter().any(|owner| {
+                global_exports(owner).any(|(i, method)| {
+                    plans[i].methods[&method.name.to_lowercase()].eq_ignore_ascii_case(target)
+                })
+            }) {
+                return Err(failure(format!(
+                    "platform function {word:?} would be shadowed by global method {target:?}"
+                )));
+            }
+            return Ok((!word.eq_ignore_ascii_case(target)).then(|| target.to_owned()));
         }
         if let Some(value) = local(&folded) {
             if locals
@@ -598,15 +619,15 @@ fn valid_identifier(name: &str) -> bool {
 
 fn global_function(word: &str) -> Option<&'static str> {
     Some(match word {
-        "нстр" => "NStr",
-        "значениезаполнено" => "ValueIsFilled",
-        "сообщить" => "Message",
-        "стрдлина" => "StrLen",
-        "стрзаменить" => "StrReplace",
-        "сокрлп" => "TrimAll",
-        "тип" => "Type",
-        "типзнч" => "TypeOf",
-        "вычислить" => "Eval",
+        "нстр" | "nstr" => "NStr",
+        "значениезаполнено" | "valueisfilled" => "ValueIsFilled",
+        "сообщить" | "message" => "Message",
+        "стрдлина" | "strlen" => "StrLen",
+        "стрзаменить" | "strreplace" => "StrReplace",
+        "сокрлп" | "trimall" => "TrimAll",
+        "тип" | "type" => "Type",
+        "типзнч" | "typeof" => "TypeOf",
+        "вычислить" | "eval" => "Eval",
         _ => return None,
     })
 }

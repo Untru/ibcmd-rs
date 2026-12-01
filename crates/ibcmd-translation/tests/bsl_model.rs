@@ -368,6 +368,91 @@ fn global_export_calls_cannot_be_captured_by_translated_local_methods() {
 }
 
 #[test]
+fn platform_calls_cannot_be_captured_by_translated_methods() {
+    for call in ["Сообщить", "mEsSaGe"] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = dictionary(
+            &temp,
+            &[
+                ("Caller", "Method.Помощник.Name=mEsSaGe\n"),
+                ("Global", "Method.Помощник.Name=mEsSaGe\n"),
+            ],
+        );
+        let helper = "Procedure Помощник(Text) Export\nEndProcedure\n";
+        let caller_text = format!("Procedure Play()\n    {call}(\"Data\");\nEndProcedure\n");
+        let local_text = format!("{helper}{caller_text}");
+        let local = module("CommonModules/Caller/Module", "Caller", &local_text);
+        let error =
+            translate_bsl_model(&[local], std::slice::from_ref(&project), &options()).unwrap_err();
+        assert_eq!(error.line, 4);
+        assert!(error.message.contains("shadowed by local method"));
+
+        let mut global = module("CommonModules/Global/Module", "Global", helper);
+        global.common_module.as_mut().unwrap().global = true;
+        let caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+        let error = translate_bsl_model(&[global, caller], &[project], &options()).unwrap_err();
+        assert_eq!(error.resource, "CommonModules/Caller/Module");
+        assert_eq!(error.line, 2);
+        assert!(error.message.contains("shadowed by global method"));
+    }
+}
+
+#[test]
+fn platform_fallback_preserves_source_method_precedence_and_unknown_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[
+            (
+                "Local",
+                concat!(
+                    "Method.Сообщить.Name=LocalMessage\n",
+                    "Method.Helper.Name=Message\n",
+                ),
+            ),
+            (
+                "Vacates",
+                "Method.Message.Name=LocalMessage\nMethod.Helper.Name=UnknownBuiltin\n",
+            ),
+            ("Global", "Method.Сообщить.Name=GlobalMessage\n"),
+            ("Caller", "Method.Helper.Name=Message\n"),
+        ],
+    );
+    let declarations = "Procedure Helper()\nEndProcedure\n";
+    let aliased_call = "Procedure Play()\n    Сообщить(\"Data\");\nEndProcedure\n";
+    let local_text =
+        format!("Procedure Сообщить(Text)\nEndProcedure\n{declarations}{aliased_call}");
+    let local = module("CommonModules/Local/Module", "Local", &local_text);
+    let vacates = module(
+        "CommonModules/Vacates/Module",
+        "Vacates",
+        concat!(
+            "Procedure Message(Text)\nEndProcedure\n",
+            "Procedure Helper()\nEndProcedure\n",
+            "Procedure Play()\n    Сообщить(\"Data\");\n",
+            "    UnknownBuiltin();\n    Size = sTrLeN(\"Data\");\nEndProcedure\n",
+        ),
+    );
+    let project_ref = std::slice::from_ref(&project);
+    let result = translate_bsl_model(&[local, vacates], project_ref, &options()).unwrap();
+    assert!(result[0].text.contains("LocalMessage(\"Data\");"));
+    assert!(result[1].text.contains("Message(\"Data\");"));
+    assert!(result[1].text.contains("    UnknownBuiltin();"));
+    assert!(result[1].text.contains("    Size = sTrLeN(\"Data\");"));
+
+    let mut global = module(
+        "CommonModules/Global/Module",
+        "Global",
+        "Procedure Сообщить(Text) Export\nEndProcedure\n",
+    );
+    global.common_module.as_mut().unwrap().global = true;
+    let caller_text = format!("{declarations}{aliased_call}");
+    let caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+    let result = translate_bsl_model(&[global, caller], &[project], &options()).unwrap();
+    assert!(result[1].text.contains("GlobalMessage(\"Data\");"));
+}
+
+#[test]
 fn module_variable_references_keep_their_original_binding() {
     let cases = [
         ("Местная", "sHaReD", "Местная = Модульная;", None),
