@@ -163,24 +163,68 @@ mod tests {
 
     #[test]
     fn the_export_publishes_the_rows_its_platform_probe_read() {
-        let target = PgTarget::new("127.0.0.1:1", "probed", None, None).unwrap();
+        let target = snapshot_isolation_target();
         let rows = Arc::new(OfflineRows::from_memory([(
             "root".to_owned(),
             Arc::new(b"probe".to_vec()),
         )]));
         let snapshot = PostgresExportSnapshot::new(Arc::clone(&rows));
         let transferred = snapshot.transfer().unwrap().unwrap();
-        // Port 1 refuses a connection: the rows can only be the probe's.
+        // The owned endpoint closes any connection: rows can only be the probe's.
         let published = load_published(&target, Some(&transferred)).unwrap();
         assert!(Arc::ptr_eq(&published, &rows));
         assert!(snapshot.take_rows().unwrap().is_none());
         assert!(load_published(&target, Some(&transferred)).is_err());
     }
-    fn snapshot_isolation_target() -> PgTarget {
+    struct RefusingTarget {
+        target: PgTarget,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for RefusingTarget {
+        type Target = PgTarget;
+        fn deref(&self) -> &PgTarget {
+            &self.target
+        }
+    }
+
+    impl Drop for RefusingTarget {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(worker) = self.worker.take() {
+                worker.join().unwrap();
+            }
+        }
+    }
+
+    fn snapshot_isolation_target() -> RefusingTarget {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
-        PgTarget::new(&address.to_string(), "isolated", None, None).unwrap()
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        // Releasing an ephemeral listener before connect can self-connect
+        // on Windows when the client is assigned that same local port. Keep
+        // ownership until the test ends, refusing every accepted connection.
+        let worker = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("owned rejecting listener failed: {error}"),
+                }
+            }
+        });
+        RefusingTarget {
+            target: PgTarget::new(&address.to_string(), "isolated", None, None).unwrap(),
+            stop,
+            worker: Some(worker),
+        }
     }
 
     fn snapshot_isolation_rows(label: &[u8]) -> Arc<OfflineRows> {
