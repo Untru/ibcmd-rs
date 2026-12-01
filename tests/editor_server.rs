@@ -26,7 +26,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_ibcmd-rs");
 fn translation_preview_uses_the_same_fixture_decisions_as_the_cli() {
     let corpus = Corpus::new("translation-preview");
     translation_preview_fixture::prepare(&corpus.root, &corpus.settings);
-    let expected = translation_preview_fixture::expected(&corpus.root);
+    let expected =
+        translation_preview_fixture::expected(&corpus.root, translation_preview_fixture::INTERFACE);
     let mut server = Server::start(&corpus);
     server.ok("initialize", json!({"protocolVersion":"1.4"}));
     let profiles = server.ok("translation/list", json!({}));
@@ -42,6 +43,25 @@ fn translation_preview_uses_the_same_fixture_decisions_as_the_cli() {
         json!({"profile":"test","targetLanguage":"ro","path":"outside"}),
     );
     assert_eq!(forbidden, ibcmd_rs::server::rpc::codes::INVALID_PARAMS);
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[test]
+fn translation_model_preview_matches_the_edt_cli() {
+    let corpus = Corpus::new("translation-preview-model");
+    translation_preview_fixture::prepare_model(&corpus.root, &corpus.settings);
+    let expected =
+        translation_preview_fixture::expected(&corpus.root, translation_preview_fixture::MODEL);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let profiles = server.ok("translation/list", json!({}));
+    assert_eq!(profiles["profiles"][0]["mode"], "model");
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"en"}),
+    );
+    assert_eq!(report["inventory"], expected);
     server.ok("shutdown", json!({}));
     assert_eq!(server.finish(true), 0);
 }

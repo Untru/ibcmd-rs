@@ -8,13 +8,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_translation::{
-    DictionaryProject, Domain, Inventory, KeyCase, PreviewOptions, StoragePreferences, preview,
+    DictionaryProject, Inventory, KeyCase, PreviewOptions, StoragePreferences, preview,
 };
 use ibcmd_xml::source_tree::{SourcePath, SourceTree};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::translate::{
-    SourceFormat, SourceProfile, default_storages, owner_name, read_tree,
+    SourceFormat, SourceProfile, TranslationMode, default_storages, owner_name, plan_model,
+    read_tree, validate_edt_base,
 };
 
 #[cfg(unix)]
@@ -35,6 +36,12 @@ pub(crate) struct Profile {
     folded_keys: bool,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default = "interface_mode")]
+    mode: TranslationMode,
+}
+
+fn interface_mode() -> TranslationMode {
+    TranslationMode::Interface
 }
 
 #[derive(Serialize)]
@@ -43,6 +50,7 @@ pub(crate) struct Choice<'a> {
     id: &'a str,
     source_root: &'a Path,
     target_languages: &'a [String],
+    mode: TranslationMode,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +73,15 @@ pub(crate) fn profiles(text: &str, settings: &Path) -> Result<BTreeMap<String, P
             "translation profile {} needs a dictionary and target language",
             profile.id
         );
+        if profile.mode == TranslationMode::Model {
+            ensure!(
+                profile.source_language.eq_ignore_ascii_case("ru")
+                    && profile.target_languages.len() == 1
+                    && profile.target_languages[0].eq_ignore_ascii_case("en"),
+                "model profile {} requires Russian to English (ru to en)",
+                profile.id
+            );
+        }
         SourceProfile::read(profile.source_format, &profile.source_profile)?;
         for scope in &profile.scopes {
             SourcePath::new(scope)?;
@@ -102,6 +119,7 @@ impl Profile {
             id: &self.id,
             source_root: &self.source_root,
             target_languages: &self.target_languages,
+            mode: self.mode,
         }
     }
 
@@ -116,6 +134,9 @@ impl Profile {
     pub(crate) fn owner(&self, tree: &SourceTree) -> Result<String> {
         SourceProfile::read(self.source_format, &self.source_profile)?
             .validate(self.source_format, tree)?;
+        if self.source_format == SourceFormat::Edt {
+            validate_edt_base(tree, None, false)?;
+        }
         owner_name(self.source_format, tree, self.owner.as_deref())
     }
 
@@ -128,7 +149,7 @@ impl Profile {
         preferences: Option<&StoragePreferences>,
     ) -> Result<Inventory> {
         let target = self.target(target)?;
-        let domain = Domain::Interface;
+        let domain = self.mode.domain();
         let scopes = self.scopes.iter().map(String::as_str).collect::<Vec<_>>();
         let options = PreviewOptions {
             format: self.source_format.engine(),
@@ -147,7 +168,14 @@ impl Profile {
             },
             scopes: &scopes,
         };
-        preview(tree, projects, &options).map_err(anyhow::Error::msg)
+        match self.mode {
+            TranslationMode::Interface => {
+                preview(tree, projects, &options).map_err(anyhow::Error::msg)
+            }
+            TranslationMode::Model => {
+                plan_model(tree, None, projects, &options).map(|(inventory, _)| inventory)
+            }
+        }
     }
 
     pub(crate) fn preview_directory(&self, target: &str) -> Result<Inventory> {

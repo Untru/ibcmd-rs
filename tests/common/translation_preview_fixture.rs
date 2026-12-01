@@ -2,6 +2,9 @@ use std::{fs, path::Path, process::Command};
 
 use serde_json::Value;
 
+pub const INTERFACE: [&str; 5] = ["xml", "xml-2.20", "interface", "en", "ro"];
+pub const MODEL: [&str; 5] = ["edt", "edt-2025.2.3-xml-2.20", "model", "ru", "en"];
+
 pub fn prepare(root: &Path, settings: &Path) {
     let source = root.join("source");
     let module = source.join("CommonModules/Portable/Ext/Module.bsl");
@@ -14,10 +17,49 @@ pub fn prepare(root: &Path, settings: &Path) {
     let dictionary = root.join("dictionary/src/CommonModules/Portable/Module_ro.lstr");
     fs::create_dir_all(dictionary.parent().unwrap()).unwrap();
     fs::write(&dictionary, "Method.Caption.NStr.Order\\ %1.Lines=Comanda %1\nMethod.Caption.NStr.Ambiguous.Lines=First\nMethod.Caption.NStr.Ambiguous.Lines=Second\n").unwrap();
+    profile(root, settings, INTERFACE);
+}
+
+pub fn prepare_model(root: &Path, settings: &Path) {
+    let controls = root.join("source/DT-INF");
+    let configuration = root.join("source/src/Configuration");
+    let module = root.join("source/src/CommonModules/Portable");
+    let dictionary = root.join("dictionary/src/CommonModules/Portable");
+    for directory in [&controls, &configuration, &module, &dictionary] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(
+        root.join("source/.project"),
+        "<projectDescription><name>PortableConfig</name></projectDescription>",
+    )
+    .unwrap();
+    fs::write(
+        controls.join("PROJECT.PMF"),
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
+    )
+    .unwrap();
+    fs::write(configuration.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001"><name>PortableConfig</name><scriptVariant>Russian</scriptVariant><defaultLanguage>Language.Russian</defaultLanguage><commonModules>CommonModule.Portable</commonModules></mdclass:Configuration>"#).unwrap();
+    fs::write(module.join("Portable.mdo"), r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000004"><name>Portable</name></mdclass:CommonModule>"#).unwrap();
+    fs::write(module.join("Module.bsl"), "Функция Заголовок() Экспорт\n    Возврат НСтр(\"ru='Заказ'; en='Order'\");\nКонецФункции\n").unwrap();
+    fs::write(
+        dictionary.join("Module_en.trans"),
+        "Method.Заголовок.Name=Caption\n",
+    )
+    .unwrap();
+    fs::write(dictionary.join("Portable_en.trans"), "Name=PortableModel\n").unwrap();
+    profile(root, settings, MODEL);
+}
+
+fn profile(
+    root: &Path,
+    settings: &Path,
+    [format, profile, mode, source_language, target]: [&str; 5],
+) {
+    let source = root.join("source");
     fs::create_dir_all(source.join(".settings")).unwrap();
     fs::write(
         source.join(".settings/translation_storages.yml"),
-        "read: ['context:interface']\n",
+        "read: ['context:interface', 'context:model']\n",
     )
     .unwrap();
     let existing = fs::read_to_string(settings).unwrap();
@@ -27,11 +69,12 @@ pub fn prepare(root: &Path, settings: &Path) {
             r#"{existing}
 [[translation]]
 id = "test"
+mode = "{mode}"
 source-root = "source"
-source-format = "xml"
-source-profile = "xml-2.20"
-source-language = "en"
-target-languages = ["ro"]
+source-format = "{format}"
+source-profile = "{profile}"
+source-language = "{source_language}"
+target-languages = ["{target}"]
 dictionary-projects = ["dictionary"]
 scopes = ["CommonModules/Portable"]
 "#
@@ -40,21 +83,21 @@ scopes = ["CommonModules/Portable"]
     .unwrap();
 }
 
-pub fn expected(root: &Path) -> Value {
+pub fn expected(root: &Path, [format, profile, mode, source, target]: [&str; 5]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .arg("translate")
         .arg(root.join("source"))
         .args([
             "--source-format",
-            "xml",
+            format,
             "--source-profile",
-            "xml-2.20",
+            profile,
             "--mode",
-            "interface",
+            mode,
             "--source-language",
-            "en",
+            source,
             "--target-language",
-            "ro",
+            target,
             "--dictionary-project",
         ])
         .arg(root.join("dictionary"))
@@ -69,9 +112,21 @@ pub fn expected(root: &Path) -> Value {
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     let entries = result["inventory"]["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 3);
-    for status in ["translated", "conflict", "missing"] {
-        assert!(entries.iter().any(|entry| entry["status"] == status));
+    if mode == "interface" {
+        assert_eq!(entries.len(), 3);
+        for status in ["translated", "conflict", "missing"] {
+            assert!(entries.iter().any(|entry| entry["status"] == status));
+        }
+    } else {
+        for value in [
+            "CommonModule.PortableModel",
+            "CommonModules/Portable/Module.Method.Caption",
+        ] {
+            assert!(
+                entries.iter().any(|entry| entry["value"] == value),
+                "{entries:?}"
+            );
+        }
     }
     result["inventory"].clone()
 }

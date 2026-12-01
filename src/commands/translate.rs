@@ -373,6 +373,51 @@ fn translate_model(
     options: &PreviewOptions<'_>,
 ) -> Result<SourceTree> {
     let owner = options.owners[0];
+    let (inventory, outputs) = plan_model(tree, base, projects, options)?;
+    check_inventory(args, report, inventory, Some(owner))?;
+    let mut outputs = outputs.into_iter();
+    let translated = outputs
+        .next()
+        .context("model translation produced no source tree")?;
+    if !args.dry_run {
+        if let Some((_, base)) = base {
+            ensure!(
+                outputs.next().as_ref() == Some(base),
+                "model translation needs to modify --base, which is read-only"
+            );
+        }
+        if !options.scopes.is_empty() {
+            for entry in tree.entries() {
+                if entry.path().as_str() == args.source_format.root_descriptor() {
+                    continue;
+                }
+                let unchanged = translated
+                    .entries()
+                    .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
+                    .ok()
+                    .is_some_and(|i| translated.entries()[i] == *entry);
+                ensure!(
+                    unchanged
+                        || in_scope(
+                            &model_resource(options.format, owner, entry.path())?,
+                            options.scopes
+                        ),
+                    "model translation needs to modify {} outside --scope",
+                    entry.path(),
+                );
+            }
+        }
+    }
+    Ok(translated)
+}
+
+pub(crate) fn plan_model(
+    tree: &SourceTree,
+    base: Option<(&str, &SourceTree)>,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Result<(Inventory, Vec<SourceTree>)> {
+    let owner = options.owners[0];
     let mut inputs = vec![ModelTreeInput {
         owner,
         base_owner: base.map(|(owner, _)| owner),
@@ -481,41 +526,7 @@ fn translate_model(
             &b.key,
         ))
     });
-    check_inventory(args, report, inventory, Some(owner))?;
-    let mut outputs = result.trees.into_iter();
-    let translated = outputs
-        .next()
-        .context("model translation produced no source tree")?;
-    if !args.dry_run {
-        if let Some((_, base)) = base {
-            ensure!(
-                outputs.next().as_ref() == Some(base),
-                "model translation needs to modify --base, which is read-only"
-            );
-        }
-        if !options.scopes.is_empty() {
-            for entry in tree.entries() {
-                if entry.path().as_str() == args.source_format.root_descriptor() {
-                    continue;
-                }
-                let unchanged = translated
-                    .entries()
-                    .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
-                    .ok()
-                    .is_some_and(|i| translated.entries()[i] == *entry);
-                ensure!(
-                    unchanged
-                        || in_scope(
-                            &model_resource(options.format, owner, entry.path())?,
-                            options.scopes
-                        ),
-                    "model translation needs to modify {} outside --scope",
-                    entry.path(),
-                );
-            }
-        }
-    }
-    Ok(translated)
+    Ok((inventory, result.trees))
 }
 
 fn model_resource(
@@ -683,7 +694,11 @@ fn eclipse_project_name(tree: &SourceTree) -> Result<Option<String>> {
 
 // Bind the extension to the operator's explicit base before using inherited
 // dictionary values or letting the codec consume the original Eclipse controls.
-fn validate_edt_base(tree: &SourceTree, base: Option<&SourceTree>, building: bool) -> Result<()> {
+pub(crate) fn validate_edt_base(
+    tree: &SourceTree,
+    base: Option<&SourceTree>,
+    building: bool,
+) -> Result<()> {
     const MANIFEST: &str = "DT-INF/PROJECT.PMF";
     const PREFIX: &str = "Base-Project:";
     let manifest = std::str::from_utf8(entry(tree, MANIFEST)?.bytes())?;

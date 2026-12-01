@@ -18,6 +18,7 @@ interface TranslationProfile {
   id: string;
   sourceRoot: string;
   targetLanguages: string[];
+  mode: "interface" | "model";
 }
 
 interface TranslationEntry {
@@ -553,7 +554,8 @@ export async function activate(context: vscode.ExtensionContext) {
         const selection = await vscode.window.showQuickPick(
           profiles.map((profile) => ({
             label: profile.id,
-            description: profile.sourceRoot,
+            description: profile.mode === "model" ? "Модель" : "Интерфейс",
+            detail: profile.sourceRoot,
             profile,
           })),
           { placeHolder: "Выберите проект перевода" },

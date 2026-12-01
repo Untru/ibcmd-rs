@@ -73,7 +73,10 @@ async fn translation_preview_uses_the_cli_plan_and_accepts_only_a_configured_lan
         format!("{original}translation-profile = \"test\"\n"),
     )
     .unwrap();
-    let expected = translation_preview_fixture::expected(&root.canonicalize().unwrap());
+    let expected = translation_preview_fixture::expected(
+        &root.canonicalize().unwrap(),
+        translation_preview_fixture::INTERFACE,
+    );
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
     command
         .arg("mcp")
@@ -114,6 +117,39 @@ async fn translation_preview_uses_the_cli_plan_and_accepts_only_a_configured_lan
     )
     .await;
     assert_eq!(rejected.is_error, Some(true));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn translation_model_preview_matches_the_edt_cli() {
+    let (root, settings, policy) = corpus();
+    translation_preview_fixture::prepare_model(&root, &settings);
+    let original = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!("{original}translation-profile = \"test\"\n"),
+    )
+    .unwrap();
+    let expected = translation_preview_fixture::expected(
+        &root.canonicalize().unwrap(),
+        translation_preview_fixture::MODEL,
+    );
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .arg("mcp")
+        .arg("--settings")
+        .arg(&settings)
+        .arg("--policy")
+        .arg(&policy)
+        .stderr(Stdio::piped());
+    let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
+    let reply = call(
+        &client,
+        "translation_preview",
+        json!({"targetLanguage":"en"}),
+    )
+    .await;
+    assert_eq!(value(&reply)["inventory"], expected);
     client.cancel().await.unwrap();
 }
 #[tokio::test]
