@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Cell, ConfigRow, Mutation, Row, Timestamp, WriteSession, open_for_write};
 use serde::Serialize;
 
-use crate::portable::{PublicationPlan, plan_first};
+use crate::portable::{ChangeContext, PublicationPlan, plan_change, plan_first};
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use crate::snapshot::{
     ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp,
@@ -29,6 +29,7 @@ pub struct FileApplyReport {
     pub created_tables: usize,
     pub backup: Option<PathBuf>,
     pub preserved_platform_state: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
@@ -44,6 +45,7 @@ fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
         created_tables: 0,
         backup: None,
         preserved_platform_state: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 
@@ -69,8 +71,65 @@ pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApply
         ..BootstrapOptions::default()
     };
     let now = StoredTimestamp::File(Timestamp::now_utc().0);
-    let plan = plan_first(&source.configuration, &options, &now)?;
+    let plan = if state.is_first_application() {
+        plan_first(&source.configuration, &options, &now)?
+    } else {
+        let context = read_change_context(&mut session, &source, profile)?;
+        plan_change(&source.configuration, &context, &now)?
+    };
     apply_plan(session, &source, &plan)
+}
+
+/// Read backend facts through the same publication descriptor. The returned
+/// context cannot be constructed or edited by an external caller.
+pub fn read_change_context(
+    session: &mut WriteSession,
+    source: &FileSnapshot,
+    profile: BootstrapProfile,
+) -> Result<ChangeContext> {
+    use crate::restructure::names::DbNames;
+    use ibcmd_restructure::service_cache::{DB_NAMES, DB_NAMES_EXTENSION_PREFIX};
+    source.require_current(session)?;
+    let books = source
+        .configuration
+        .params
+        .iter()
+        .filter(|row| {
+            row.part == 0
+                && (row.name.eq_ignore_ascii_case(DB_NAMES)
+                    || row
+                        .name
+                        .to_ascii_lowercase()
+                        .starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase()))
+        })
+        .map(|row| row.name.clone())
+        .collect::<Vec<_>>();
+    ensure!(
+        books.iter().any(|name| name.eq_ignore_ascii_case(DB_NAMES)),
+        "existing File context has no main DBNames"
+    );
+    let mut registration_work = false;
+    for name in books {
+        let bytes =
+            logical(&source.configuration.params, &name).context("context DBNames vanished")?;
+        let names = DbNames::parse_row(&bytes)?;
+        registration_work |= names.numbers_of("Node").next().is_some();
+    }
+    for logical_name in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
+        let name = session
+            .tables()
+            .find(|table| table.name.eq_ignore_ascii_case(logical_name))
+            .map(|table| table.name.clone());
+        if let Some(name) = name {
+            registration_work |= !session.rows(&name)?.is_empty();
+        }
+    }
+    ChangeContext::verified(
+        &source.configuration,
+        source.source_identity().to_owned(),
+        profile,
+        registration_work,
+    )
 }
 
 fn logical(rows: &[StoredRow], name: &str) -> Option<Vec<u8>> {
@@ -121,6 +180,7 @@ pub fn apply_plan(
 ) -> Result<FileApplyReport> {
     source.require_current(&session)?;
     plan.require_source(&source.configuration)?;
+    plan.require_context_binding(source.source_identity())?;
     if source.configuration.validate()?.is_first_application() {
         initial::require_environment(&mut session, &source.configuration)?;
     }
@@ -177,6 +237,7 @@ pub fn apply_plan(
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());
     result.created_tables = definitions.len();
+    result.warnings = plan.warnings().to_vec();
     result.preserved_platform_state = plan
         .preserved_platform_state()
         .iter()

@@ -1,5 +1,38 @@
 ## ADDED Requirements
 
+### Requirement: Existing-publication plans reuse shared admission
+
+The existing-configuration planner SHALL run the shared apply-check Inputs and
+RowProvider rules over complete validated logical rows. It SHALL bind actual
+backend context, preserve staged row headers, include required service/data/schema
+transitions and return one immutable output. It SHALL NOT substitute first-load
+bootstrap for an existing configuration or manufacture a SQL client.
+
+#### Scenario: An existing common module changes its code
+
+- **WHEN** a complete stage changes a common module body and source context proves no pending registration work
+- **THEN** the shared rules account for the change without restructuring
+- **AND** one publication promotes the staged rows and advances mobile version state
+- **AND** application and extension state retain their bound source identity
+
+#### Scenario: Required backend context is unavailable
+
+- **WHEN** planning requires application, registration or extension facts not bound to its source
+- **THEN** planning fails before returning a publishable output
+- **AND** no executor interprets missing context as empty tables or absent extensions
+
+#### Scenario: A saved context is attached to another physical preimage
+
+- **WHEN** application state changes while the configuration fingerprint remains equal
+- **THEN** the public executor rejects a plan carrying the old backend binding
+- **AND** the source file and previous recovery copy remain unchanged
+
+#### Scenario: A copy-ready module body has invalid framing
+
+- **WHEN** a staged body is classified by the shared typed Module codec but its complete payload is malformed
+- **THEN** planning rejects the body before publication
+- **AND** bootstrap and existing publication apply the same payload-framing rule
+
 ### Requirement: Typed existing-record migration
 
 The existing-configuration planner SHALL describe every copied or defaulted

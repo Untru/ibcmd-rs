@@ -111,6 +111,14 @@ impl DbNames {
             .map(|entry| entry.number)
     }
 
+    /// Every allocated number of a schema-owned kind, in allocation order.
+    pub fn numbers_of<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.kind == kind)
+            .map(|entry| entry.number)
+    }
+
     /// Every entry of an object (any kind).
     pub fn entries_of<'a>(&'a self, uuid: &'a str) -> impl Iterator<Item = &'a NameEntry> {
         self.entries
@@ -213,6 +221,14 @@ mod tests {
         let row = names.to_row().unwrap();
         assert_eq!(inflate(&row).unwrap(), SAMPLE.as_bytes());
         assert_eq!(DbNames::parse_row(&row).unwrap(), names);
+    }
+
+    #[test]
+    fn allocated_numbers_keep_kind_and_allocation_order() {
+        let names = DbNames::parse(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(names.numbers_of("Reference").collect::<Vec<_>>(), [20]);
+        assert_eq!(names.numbers_of("Fld").collect::<Vec<_>>(), [11034, 10824]);
+        assert_eq!(names.numbers_of("Node").next(), None);
     }
 
     #[test]

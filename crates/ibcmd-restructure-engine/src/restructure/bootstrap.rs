@@ -383,14 +383,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 route.role()
             );
             let blob = staged[name];
-            if ibcmd_module_blob::unpack_plain_text_module_body(blob).is_none() {
-                let container = inflate_complete_row(blob)
-                    .with_context(|| format!("module {name} is not raw DEFLATE"))?;
-                // Validate framing while retaining the text element as bytes:
-                // a protected module may carry ciphertext rather than UTF-8.
-                ibcmd_module_blob::unpack_module_container_text(&container)
-                    .with_context(|| format!("module {name} has invalid container framing"))?;
-            }
+            validate_module_payload(blob).with_context(|| format!("module {name}"))?;
             asset_rows.push(name.clone());
         }
     }
@@ -492,6 +485,18 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             "_DbCopiesInfoBaseUse platform host descriptions",
         ],
     })
+}
+
+/// The same copy-ready framing for initial and subsequent module publication.
+/// Protected text remains bytes; this does not require readable UTF-8 BSL.
+pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
+    if ibcmd_module_blob::unpack_plain_text_module_body(blob).is_none() {
+        let container = ibcmd_restructure::configuration_service::inflate_complete_row(blob)
+            .context("module is not raw DEFLATE")?;
+        ibcmd_module_blob::unpack_module_container_text(&container)
+            .context("module has invalid container framing")?;
+    }
+    Ok(())
 }
 
 fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<Header> {

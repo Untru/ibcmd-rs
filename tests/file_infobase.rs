@@ -311,6 +311,136 @@ fn own_file_first_apply_publishes_service_state_and_repeat_is_read_only() {
 }
 
 #[test]
+fn own_file_module_change_roundtrips_on_both_profiles_without_platform_tools() {
+    for version in ["8.3.27.2214", "8.5.1.1150"] {
+        let dir = scratch("own-module-change");
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform = std::ffi::OsString::from(format!("--platform={version}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        let source = dir.join("source");
+        let for_profile = |path: &str, content: Vec<u8>| {
+            if version.starts_with("8.3.") && path.ends_with(".xml") {
+                String::from_utf8(content)
+                    .unwrap()
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    )
+                    .into_bytes()
+            } else {
+                content
+            }
+        };
+        let mut input = files(&fixtures().join("tiny-source"));
+        if version.starts_with("8.3.") {
+            input.retain(|path, _| path.starts_with("CommonModules/"));
+            input.extend(files(&fixtures().join("empty-xml-8.3.27")));
+            input.remove("ConfigDumpInfo.xml");
+            let configuration = input.get_mut("Configuration.xml").unwrap();
+            *configuration = String::from_utf8(configuration.clone())
+                .unwrap()
+                .replace(
+                    "<Language>Русский</Language>",
+                    "<Language>Русский</Language>\r\n\t\t\t<CommonModule>ФайловаяБазаПроверка</CommonModule>",
+                )
+                .into_bytes();
+        }
+        for (path, content) in input {
+            let content = for_profile(&path, content);
+            let target = source.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, content).unwrap();
+        }
+        let import = vec![
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform.clone(),
+            source.clone().into_os_string(),
+        ];
+        let apply = vec![
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+            platform.clone(),
+            "--dynamic=disable".into(),
+        ];
+        ok(&run_without_platform(&import));
+        ok(&run_without_platform(&apply));
+        let baseline = dir.join("before-export");
+        let export = |out: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg.clone(),
+                platform.clone(),
+                out.to_owned().into_os_string(),
+            ])
+        };
+        ok(&export(&baseline));
+        if version.starts_with("8.5.") {
+            assert_same_tree(
+                &fixtures().join("tiny-xml"),
+                &baseline,
+                &["ConfigDumpInfo.xml"],
+            );
+        }
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        let params = stored.config_rows("PARAMS").unwrap();
+        let schema = stored.rows("DBSCHEMA").unwrap();
+        let schema_storage = stored.rows("SCHEMASTORAGE").unwrap();
+        drop(stored);
+        let (path, content) = files(&source)
+            .into_iter()
+            .find(|(path, _)| path.ends_with("/Module.bsl"))
+            .unwrap();
+        let text = String::from_utf8(content).unwrap();
+        let changed = text.replace("Возврат 42;", "Возврат 43;");
+        assert_ne!(text, changed);
+        fs::write(source.join(&path), changed.as_bytes()).unwrap();
+        ok(&run_without_platform(&import));
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&run_without_platform(&apply));
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert_eq!(stored.config_rows("PARAMS").unwrap(), params);
+        assert_eq!(stored.rows("DBSCHEMA").unwrap(), schema);
+        assert_eq!(stored.rows("SCHEMASTORAGE").unwrap(), schema_storage);
+        drop(stored);
+        let out = dir.join("export");
+        ok(&export(&out));
+        let mut expected = files(&baseline);
+        let baseline_module = expected.get_mut(&path).unwrap();
+        *baseline_module = String::from_utf8(baseline_module.clone())
+            .unwrap()
+            .replace("Возврат 42;", "Возврат 43;")
+            .into_bytes();
+        expected.remove("ConfigDumpInfo.xml");
+        let mut actual = files(&out);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(actual, expected, "{version} modified XML tree");
+        let applied = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        ok(&run_without_platform(&apply));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");

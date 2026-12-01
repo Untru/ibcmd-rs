@@ -1,0 +1,154 @@
+//! The existing default apply-check rules over complete in-memory row preimages.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_apply_check::apply_check::{Inputs, RowProvider, Verdict};
+use ibcmd_restructure_engine::restructure::{bootstrap::BootstrapProfile, plan::row_bytes};
+
+use crate::snapshot::{ActiveConfiguration, ConfigurationSnapshot, StoredRow};
+
+pub(super) struct Rows<'a> {
+    rows: BTreeMap<String, Vec<&'a StoredRow>>,
+}
+
+impl<'a> Rows<'a> {
+    pub(super) fn new(rows: &'a [StoredRow]) -> Self {
+        let mut groups: BTreeMap<String, Vec<&StoredRow>> = BTreeMap::new();
+        for row in rows {
+            groups.entry(row.name.to_lowercase()).or_default().push(row);
+        }
+        for parts in groups.values_mut() {
+            parts.sort_by_key(|row| row.part);
+        }
+        Self { rows: groups }
+    }
+
+    pub(super) fn stored(&self, name: &str) -> Option<Vec<u8>> {
+        self.rows.get(&name.to_lowercase()).map(|parts| {
+            parts
+                .iter()
+                .flat_map(|row| row.bytes.iter().copied())
+                .collect()
+        })
+    }
+
+    pub(super) fn content(&self, name: &str) -> Option<Vec<u8>> {
+        self.stored(name).map(|row| row_bytes(&row))
+    }
+
+    fn descriptors(&self) -> BTreeMap<String, Vec<u8>> {
+        self.rows
+            .keys()
+            .filter(|name| uuid::Uuid::parse_str(name).is_ok())
+            .map(|name| {
+                (
+                    name.clone(),
+                    self.content(name).expect("indexed logical row"),
+                )
+            })
+            .collect()
+    }
+
+    fn selected(&self, names: &[String]) -> BTreeMap<String, Vec<u8>> {
+        names
+            .iter()
+            .filter_map(|name| self.content(name).map(|bytes| (name.clone(), bytes)))
+            .collect()
+    }
+}
+
+struct Provider<'a> {
+    old: Rows<'a>,
+    staged: Rows<'a>,
+}
+
+impl RowProvider for Provider<'_> {
+    fn old_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+        Ok(self.old.selected(names))
+    }
+    fn staged_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+        Ok(self.staged.selected(names))
+    }
+
+    fn validate_copy_body(&self, name: &str, owner_kind: &str, suffix: &str) -> Result<()> {
+        use ibcmd_compiler_families::compiler::families::assets::{
+            SourceAssetCodec, SourceAssetRegistry,
+        };
+        if SourceAssetRegistry
+            .route_by_suffix(owner_kind, suffix)
+            .is_some_and(|route| route.codec() == SourceAssetCodec::Module)
+        {
+            let blob = self
+                .staged
+                .stored(name)
+                .context("classified module body vanished")?;
+            ibcmd_restructure_engine::restructure::bootstrap::validate_module_payload(&blob)?;
+        }
+        Ok(())
+    }
+}
+
+/// This is admission only. A safe structural verdict does not supply cache,
+/// registration, schema or data mutations; publication planning must add those.
+pub fn check_change(source: &ConfigurationSnapshot, profile: BootstrapProfile) -> Result<Verdict> {
+    let state = source.validate()?;
+    let ActiveConfiguration::Applied(active) = state.active else {
+        anyhow::bail!("existing apply requires an applied source configuration");
+    };
+    let staged = state
+        .staged
+        .context("existing apply has no staged generation")?;
+    let provider = Provider {
+        old: Rows::new(&source.active),
+        staged: Rows::new(&source.staged),
+    };
+    let mut staged_names = provider
+        .staged
+        .rows
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let deleted = provider.staged.content("deleted");
+    if deleted.as_ref().is_some_and(|bytes| {
+        std::str::from_utf8(bytes)
+            .is_ok_and(|text| text.trim_start_matches('\u{feff}').trim() == "0")
+    }) {
+        staged_names.remove("deleted");
+    }
+    let versions = |row: crate::mssql_config_apply::versions::VersionsRow| {
+        row.entries
+            .into_iter()
+            .map(|(name, id)| (name.to_lowercase(), id.to_string()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let old_versions = versions(active);
+    let new_versions = versions(staged);
+    let inputs = Inputs {
+        xml_version: Some(
+            match profile {
+                BootstrapProfile::Platform83 => "2.20",
+                BootstrapProfile::Platform85 => "2.21",
+            }
+            .into(),
+        ),
+        old_descriptors: provider.old.descriptors(),
+        old_root: provider.old.content("root"),
+        old_version: provider.old.content("version"),
+        old_inventory: old_versions.keys().cloned().collect(),
+        new_inventory: new_versions.keys().cloned().collect(),
+        old_versions,
+        new_versions,
+        staged_descriptors: provider.staged.descriptors(),
+        staged_root: provider.staged.content("root"),
+        staged_version: provider.staged.content("version"),
+        staged_deleted: deleted,
+        staged_has_versions: true,
+        staged_names,
+    };
+    ensure!(
+        inputs.old_root.is_some(),
+        "active configuration has no root"
+    );
+    Ok(ibcmd_apply_check::apply_check::check(&inputs, &provider))
+}

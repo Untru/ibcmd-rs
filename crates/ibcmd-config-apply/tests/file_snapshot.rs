@@ -359,6 +359,168 @@ fn an_existing_configuration_snapshot_does_not_blanket_refuse_extension_storage(
 }
 
 #[test]
+fn an_existing_file_module_change_uses_shared_admission_and_advances_mobile_state() {
+    use ibcmd_config_apply::restructure::bootstrap::BootstrapProfile;
+    let scratch = staged_tiny();
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap();
+    let (stage, params_before, mobile_before) = stage_module_change(&scratch);
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let result =
+        ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85))
+            .unwrap();
+    assert!(!result.nothing_to_apply);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        before
+    );
+    let mut after = FileDb::open(&scratch.0).unwrap();
+    assert_eq!(after.config_rows("CONFIG").unwrap(), stage);
+    assert!(after.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert_eq!(after.config_rows("PARAMS").unwrap(), params_before);
+    let mobile = after
+        .config_rows("FILES")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == "MobileVersions.dat")
+        .unwrap()
+        .binary;
+    assert_ne!(mobile, mobile_before);
+    assert!(
+        String::from_utf8(mobile)
+            .unwrap()
+            .trim_start_matches('\u{feff}')
+            .starts_with("{2,")
+    );
+}
+
+#[test]
+fn stale_backend_context_cannot_be_rebound_to_a_fresh_semantic_snapshot() {
+    use ibcmd_config_apply::{portable::plan_change, restructure::bootstrap::BootstrapProfile};
+    use ibcmd_filedb::{Cell, Field, FieldKind, Mutation, TableDefinition};
+    let scratch = staged_tiny();
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap();
+    stage_module_change(&scratch);
+    let (context, fingerprint) = {
+        let mut session = open_for_write(&scratch.0).unwrap();
+        let source = file::read(&mut session).unwrap();
+        let context = ibcmd_config_apply::file_apply::read_change_context(
+            &mut session,
+            &source,
+            BootstrapProfile::Platform85,
+        )
+        .unwrap();
+        (context, source.configuration.fingerprint().unwrap())
+    };
+    let control = TableDefinition {
+        name: "CONTEXTCONTROL".into(),
+        fields: vec![Field {
+            name: "ID".into(),
+            kind: FieldKind::Binary,
+            nullable: false,
+            length: 16,
+            precision: 0,
+            case_insensitive: false,
+        }],
+        indexes: vec![],
+    };
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &control,
+            rows: &[vec![Cell::Binary(vec![17; 16])]],
+        }])
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"prior backup").unwrap();
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let fresh = file::read(&mut session).unwrap();
+    assert_eq!(fresh.configuration.fingerprint().unwrap(), fingerprint);
+    let plan = plan_change(
+        &fresh.configuration,
+        &context,
+        &StoredTimestamp::File(Timestamp::now_utc().0),
+    )
+    .unwrap();
+    let error = ibcmd_config_apply::file_apply::apply_plan(session, &fresh, &plan).unwrap_err();
+    assert!(error.to_string().contains("context"), "{error:#}");
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"prior backup"
+    );
+}
+
+#[test]
+fn existing_registration_facts_are_not_assumed_to_be_empty() {
+    use ibcmd_config_apply::restructure::{bootstrap::BootstrapProfile, names::DbNames};
+    let scratch = staged_tiny();
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap();
+    stage_module_change(&scratch);
+    let mut params = FileDb::open(&scratch.0)
+        .unwrap()
+        .config_rows("PARAMS")
+        .unwrap();
+    let book = params
+        .iter_mut()
+        .find(|row| row.file_name == "DBNames")
+        .unwrap();
+    let mut names = DbNames::parse_row(&book.binary).unwrap();
+    names
+        .append(
+            "e28db98c-7f8d-451c-a255-3ad765829cb6",
+            "Node",
+            names.max + 1,
+        )
+        .unwrap();
+    book.binary = names.to_row().unwrap();
+    book.data_size = book.binary.len() as u64;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("PARAMS", &params)
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"prior backup").unwrap();
+    let error =
+        ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85))
+            .unwrap_err();
+    assert!(error.to_string().contains("registration"), "{error:#}");
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"prior backup"
+    );
+}
+
+#[test]
+fn an_existing_module_with_unknown_payload_framing_is_not_published() {
+    use ibcmd_config_apply::restructure::bootstrap::BootstrapProfile;
+    let scratch = staged_tiny();
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap();
+    let (mut stage, _, _) = stage_module_change(&scratch);
+    let module = stage
+        .iter_mut()
+        .find(|row| row.file_name == "6d1c2a0e-1cd0-4f00-9a00-000000000001.0")
+        .unwrap();
+    module.binary = vec![42];
+    module.data_size = 1;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"prior backup").unwrap();
+    assert!(
+        ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85))
+            .is_err()
+    );
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"prior backup"
+    );
+}
+
+#[test]
 fn first_file_publication_preserves_unrelated_records_and_repeat_is_read_only() {
     use ibcmd_filedb::{
         Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
@@ -658,4 +820,50 @@ fn duplicate_schema_ids_pending_state_and_multiple_published_rows_are_refused() 
         drop(session);
         assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
     }
+}
+
+fn stage_module_change(scratch: &Scratch) -> (Vec<ConfigRow>, Vec<ConfigRow>, Vec<u8>) {
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut stage = db.config_rows("CONFIG").unwrap();
+    let params_before = db.config_rows("PARAMS").unwrap();
+    let mobile_before = db
+        .config_rows("FILES")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == "MobileVersions.dat")
+        .unwrap()
+        .binary;
+    drop(db);
+    let module = stage
+        .iter_mut()
+        .find(|row| row.file_name == "6d1c2a0e-1cd0-4f00-9a00-000000000001.0")
+        .unwrap();
+    let text =
+        String::from_utf8(ibcmd_module_blob::unpack_module_blob_text(&module.binary).unwrap())
+            .unwrap();
+    let changed = text.replace("Возврат 42;", "Возврат 43;");
+    assert_ne!(text, changed);
+    module.binary =
+        ibcmd_module_blob::pack_module_blob_bytes(changed.as_bytes(), Some(&module.binary), None)
+            .unwrap()
+            .blob;
+    module.data_size = module.binary.len() as u64;
+    module.modified = Timestamp::new(2026, 12, 2, 1, 2, 3).unwrap();
+    let version = stage
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    version.binary = ibcmd_module_blob::patch_versions_blob_bytes(
+        &version.binary,
+        &["6d1c2a0e-1cd0-4f00-9a00-000000000001.0".into()],
+        false,
+    )
+    .unwrap()
+    .blob;
+    version.data_size = version.binary.len() as u64;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    (stage, params_before, mobile_before)
 }
