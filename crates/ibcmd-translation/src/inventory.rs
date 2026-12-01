@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+const NESTED_METADATA_SCOPES: &[(&str, &str)] = &[("Form.", "Forms"), ("Template.", "Templates")];
+
 pub struct PreviewOptions<'a> {
     pub format: TranslationSourceFormat,
     /// The source owner, followed by any explicitly inherited owners.
@@ -193,19 +195,19 @@ pub(crate) fn preview_selected(
             || resource
                 .key_prefix
                 .as_deref()
-                .is_some_and(|prefix| nested_form_in_scope(context, prefix, options.scopes));
-        let contains_scoped_forms = !resource_in_scope
+                .is_some_and(|prefix| nested_metadata_in_scope(context, prefix, options.scopes));
+        let contains_scoped_metadata = !resource_in_scope
             && resource.kind == TranslationResourceKind::Metadata
             && options.format == TranslationSourceFormat::Edt
             && options.domain == Domain::Interface
-            && {
-                let directory = nested_form_directory(context);
+            && NESTED_METADATA_SCOPES.iter().any(|&(_, collection)| {
+                let directory = nested_metadata_directory(context, collection);
                 options
                     .scopes
                     .iter()
                     .any(|scope| in_scope(scope, &[&directory]))
-            };
-        if !resource_in_scope && !contains_scoped_forms {
+            });
+        if !resource_in_scope && !contains_scoped_metadata {
             continue;
         }
         if resource.kind == TranslationResourceKind::Module {
@@ -394,18 +396,22 @@ fn in_scope(context: &str, scopes: &[&str]) -> bool {
         })
 }
 
-fn nested_form_directory(context: &str) -> String {
+fn nested_metadata_directory(context: &str, collection: &str) -> String {
     let owner = context.rsplit_once('/').map_or(context, |(owner, _)| owner);
-    format!("{owner}/Forms")
+    format!("{owner}/{collection}")
 }
 
-fn nested_form_in_scope(context: &str, prefix: &str, scopes: &[&str]) -> bool {
-    prefix.strip_prefix("Form.").is_some_and(|form| {
-        in_scope(
-            &format!("{}/{form}", nested_form_directory(context)),
-            scopes,
-        )
-    })
+fn nested_metadata_in_scope(context: &str, prefix: &str, scopes: &[&str]) -> bool {
+    NESTED_METADATA_SCOPES
+        .iter()
+        .any(|&(key_prefix, collection)| {
+            prefix.strip_prefix(key_prefix).is_some_and(|name| {
+                in_scope(
+                    &format!("{}/{name}", nested_metadata_directory(context, collection)),
+                    scopes,
+                )
+            })
+        })
 }
 
 fn file_diagnostic(
@@ -459,7 +465,7 @@ fn read_fields(
                 for member in children(properties) {
                     if let Some(prefix) = nested_edt_metadata_prefix(member)?
                         && (resource_in_scope
-                            || nested_form_in_scope(
+                            || nested_metadata_in_scope(
                                 resource.dictionary_path.as_str(),
                                 &prefix,
                                 options.scopes,
