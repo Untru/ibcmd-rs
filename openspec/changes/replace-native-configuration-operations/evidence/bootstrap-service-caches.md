@@ -82,10 +82,58 @@ DbCopiesInfoBaseUse. The native reference also changes that housekeeping;
 the generator neither copies signed opaque values nor invents their
 licensing semantics.
 
+## Initial catalogs and documents
+
+Eight additional independently measured first-apply cases use only public,
+synthetic Coverage metadata XML: an empty Catalog, an empty Document, one
+of each, and two Catalogs plus one Document, on each supported platform.
+Own create/import run with the native executable absent from PATH; native
+apply and repeat are separate reference steps. Every step exited zero,
+every after snapshot exactly equals its repeat snapshot, and all eight
+owned disposable SQL databases were dropped successfully.
+
+| Profile | Metadata | Reference | Tables before / after | Final DBNames counter |
+|---|---|---|---|---|
+| 8.3.27.2214 | Catalog | `9b05558a` | 72 / 73 | 55 |
+| 8.3.27.2214 | Document | `afecf230` | 72 / 73 | 54 |
+| 8.3.27.2214 | Catalog + Document | `a5896b33` | 72 / 74 | 56 |
+| 8.3.27.2214 | two Catalogs + Document | `4f1502f7` | 72 / 75 | 58 |
+| 8.5.1.1150 | Catalog | `078eebb0` | 72 / 73 | 55 |
+| 8.5.1.1150 | Document | `0c87eed0` | 72 / 73 | 54 |
+| 8.5.1.1150 | Catalog + Document | `3d949a46` | 72 / 74 | 56 |
+| 8.5.1.1150 | two Catalogs + Document | `163caa41` | 72 / 75 | 58 |
+
+The metadata traversal allocates all main-table numbers first, reserves a
+number per Catalog and allocates the `Consts` singleton name even without
+Constants. Language/CommonModule-only configurations do not allocate it.
+The initial property cache inserts global properties after the metadata
+walk. The complete known insertion history allows exact hash-container
+ordering; incremental insertion's approximate ordering is not used.
+
+The second component constructs real physical tables using the existing
+schema and physical-table model. It constructs NamesTables, TypeIndex,
+OwnerMap, TypeSets, HelpProps, presentations and XDTO from their typed
+models, without fabricating an old configuration or predecessor. The table
+entry and XDTO block writers are shared with existing incremental callers.
+All sixteen inflated SI rows match independent native hashes in all four
+mixed-family cases, and all generated schema-entry hashes match both
+profiles. A separate private comparison seeded the plan with the actual
+before service schema/names: its full resulting DbSchema and DbNames models
+are equal to native after in all four mixed-family cases. The full
+canonical schema hashes are:
+
+- one Catalog + Document: `7b80b481c29caee39b375ce9480e171431e6bd16a7fe11cd31d667c46afb0de5`;
+- two Catalogs + Document: `2dd61bdd997e9cf3debfb1c2d4787a6950c28ab823326518b186298915cb8543`.
+
+This is initial generation only. Attribute/tabular-section caches, other
+families and additional object assets remain explicit errors until their
+complete rules are implemented and verified; the planner does not report
+them as successful configuration promotion.
+
 ## Acceptance still open
 
-This is a portable metadata/service generator, not an executor or proof of
-the complete apply cycle. Physical schema and service generation for the
-other metadata families, real backend publication and application-startup
-checks remain work under #817. They must be implemented and verified;
-promotion of Config rows alone does not satisfy that acceptance.
+This portable metadata/service generator is not an executor or proof of
+the complete apply cycle. Nested members and other metadata families,
+real backend publication and application-startup checks remain work under
+#817. They must be implemented and verified; promotion of Config rows
+alone does not satisfy that acceptance.

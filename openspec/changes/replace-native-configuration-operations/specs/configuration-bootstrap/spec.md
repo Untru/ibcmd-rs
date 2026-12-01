@@ -16,6 +16,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** it initializes MobileVersions.dat with the planned generation
 - **AND** both platform profiles reproduce the independently measured cache semantics
 
+#### Scenario: Initial catalogs and documents
+
+- **GIVEN** a complete staged configuration containing admitted Catalog and Document objects
+- **WHEN** initial schema and caches are generated
+- **THEN** all objects of each family are traversed together, without an incremental one-object-per-kind limit
+- **AND** physical tables, DBNames and all affected service rows are generated using the shared models
+- **AND** initial maps use their complete measured insertion history and do not require a fabricated old neighbour
+- **AND** either supported profile reproduces its independently measured native schema and cache results
+
 #### Scenario: Physical metadata needs additional generation
 
 - **WHEN** a staged family needs physical tables or nonempty service-cache structures

@@ -77,10 +77,7 @@ pub struct Created {
 }
 
 fn kind_name(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Catalog => "Catalog",
-        ObjectKind::Document => "Document",
-    }
+    kind.metadata_kind()
 }
 
 fn entry_kind(kind: ObjectKind) -> Kind {

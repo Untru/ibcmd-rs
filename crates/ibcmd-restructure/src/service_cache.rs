@@ -9,7 +9,9 @@
 //! `docs/apply/derived-caches.md`. These are native protocol facts, not EDT
 //! metadata-object slots or per-application identities.
 
-pub use ibcmd_schema::metadata_kind::{COMMON_MODULE_KIND, LANGUAGE_KIND};
+pub use ibcmd_schema::metadata_kind::{
+    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
+};
 
 pub mod configuration_rows {
     pub const ROOT: &str = "root";

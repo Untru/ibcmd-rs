@@ -34,6 +34,23 @@ fn localized_variant(xml: String) -> String {
 }
 
 fn property_input(profile: BootstrapProfile, nondefault: bool) -> BootstrapInput {
+    object_input(profile, nondefault, None)
+}
+
+fn object_input(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+) -> BootstrapInput {
+    single_source_input(profile, nondefault, catalogs, true)
+}
+
+fn single_source_input(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+) -> BootstrapInput {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let (source, version) = match profile {
@@ -61,6 +78,22 @@ fn property_input(profile: BootstrapProfile, nondefault: bool) -> BootstrapInput
                 .replace("<ScriptVariant>English", "<ScriptVariant>Russian"),
         )
         .into_bytes();
+    }
+    if let Some(count) = catalogs {
+        let mut extra = String::new();
+        if count > 0 {
+            extra.push_str("<Catalog>CovTemplate</Catalog>");
+        }
+        if count > 1 {
+            extra.push_str("<Catalog>CovUseStandardCommands_false</Catalog>");
+        }
+        if document {
+            extra.push_str("<Document>CovTemplate</Document>");
+        }
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace("</ChildObjects>", &(extra + "</ChildObjects>"))
+            .into_bytes();
     }
     let mut files = vec![(
         source.join("Configuration.xml"),
@@ -96,6 +129,32 @@ fn property_input(profile: BootstrapProfile, nondefault: bool) -> BootstrapInput
             );
     }
     files.push((module_path, Arc::new(module.into_bytes())));
+    if let Some(count) = catalogs {
+        let coverage = fixtures.join("../1c-fixtures/coverage");
+        let native = match profile {
+            BootstrapProfile::Platform83 => coverage.join("8.3.27.2342"),
+            BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
+        };
+        for (kind, folder, name) in [
+            ("Catalogs", "catalogs", "CovTemplate"),
+            ("Documents", "documents", "CovTemplate"),
+            ("Catalogs", "catalogs", "CovUseStandardCommands_false"),
+        ] {
+            if (kind == "Catalogs" && count == 0)
+                || (kind == "Documents" && !document)
+                || (count < 2 && name != "CovTemplate")
+            {
+                continue;
+            }
+            let native = if profile == BootstrapProfile::Platform83 {
+                native.join(folder)
+            } else {
+                native.clone()
+            };
+            let xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
+        }
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -394,4 +453,436 @@ fn malformed_module_framing_stops_bootstrap() {
         .staged_rows
         .insert("6d1c2a0e-1cd0-4f00-9a00-000000000001.0".into(), vec![42]);
     assert!(plan(&input, &options()).is_err());
+}
+
+#[test]
+fn initial_catalogs_and_documents_match_native_on_both_profiles() {
+    for (profile, count, expected_registry, expected_types) in [
+        (
+            BootstrapProfile::Platform83,
+            1,
+            "6513220c21e85916aae143820c869589d4c3990b4992cbb212c471158f97889b",
+            "1e5e2df819e30a6d3fbf29f877decab2b59cc1b6ef17b3138882ee7bded4d18c",
+        ),
+        (
+            BootstrapProfile::Platform83,
+            2,
+            "7f4b27c9e5b499c301f3ccdc722c5df765fd6ca5c7c735b6f86a23a3b8433b29",
+            "3c35bb89d0f0e151a262e0f99712cc254963b08a66e630a10300e4157c1733aa",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            1,
+            "d0c3e065d12e7c95c9e5744024663af7289d5997714e0b3618c16bcfa4358904",
+            "aefa45a4426444b5b29da93b40ea29408b10573aa0752a707c8cade34e5b2d5b",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            2,
+            "4cc80825a2dfc1e2914e637acfd403e73c647bc6ffeee7585406f387ffff2f11",
+            "327b76e8c4c35ed41c0d5195f9058ccaa13beafa1dc22ecde786e3865d72fb6e",
+        ),
+    ] {
+        let mut options = options();
+        options.profile = profile;
+        let result = plan(&object_input(profile, false, Some(count)), &options).unwrap();
+        assert_eq!(result.created_tables.len(), count + 1);
+        assert_eq!(result.names.max, 54 + count as u64 * 2);
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(result.names.max)
+        );
+        let expected_schema = if count == 1 {
+            vec![
+                "d77aa8bdb9a449e171ac3691a78d2d3cbfb5d456eb730c4d88a2a71863b55e4b",
+                "c246825a260a2b10c53884ce79cf89ff7521d373982dfa1909d41da9aca869a7",
+            ]
+        } else {
+            vec![
+                "d77aa8bdb9a449e171ac3691a78d2d3cbfb5d456eb730c4d88a2a71863b55e4b",
+                "6ae90e56218b059576f51420185fa3935baf00af9f56dc8fa137d359b98a7d0b",
+                "e1b00ed4dc93ec7e292630b87d4ef43a9a15000ec3dbb635f295db3f1912bb95",
+            ]
+        };
+        let actual_schema = result
+            .schema
+            .tables()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{:x}",
+                    Sha256::digest(ibcmd_metadata_model::metadata_model::brace::serialize_row(
+                        entry
+                    ))
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual_schema, expected_schema,
+            "{profile:?}/{count} schema entries"
+        );
+        let all_expected: &[(&str, &str)] = match (profile, count) {
+            (BootstrapProfile::Platform83, 1) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "6513220c21e85916aae143820c869589d4c3990b4992cbb212c471158f97889b",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "1e5e2df819e30a6d3fbf29f877decab2b59cc1b6ef17b3138882ee7bded4d18c",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "97e94b893d5702fe542e449b34cf8b2bae6745f7ecac651d35fd55651a212ecc",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "9ca89fe58f376de515d521d6cecc4f5dcb593d8a2c2ccb2e29011b709c048612",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "864990e2d07585a8637442d9b5024dfbf34993749d47fdbd7727592a88aca660",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "c09766aebc3cc399db7a7e26cc2993c9876073c0107545d4ed84dc8d469c99f6",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "9a21cf78b1dc8f3874563ecfb4d75878f4fe81cf450dd433b57a7efa5152e9d9",
+                ),
+            ],
+            (BootstrapProfile::Platform83, 2) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "7f4b27c9e5b499c301f3ccdc722c5df765fd6ca5c7c735b6f86a23a3b8433b29",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "3c35bb89d0f0e151a262e0f99712cc254963b08a66e630a10300e4157c1733aa",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "d949a5f23a2fd073b3b5d3e7789b5d5b9f213447b9f37b8e12ec5b5e34c927c5",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "448a90ed4363ad603132abbd8fbd93507ff18b502a1c52b4dc2a9335f46bd9da",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "8f58c3400cbc1ca20520101c9d72d2aec031960024a71c65eec09d456b863f36",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "71e76bc0f9af1332c20da4f71d3d5c7cb36008fbd8d5c0d604362e815b422e9d",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "f5883bd4bee1852bfcd1b6ad10aadad7cae7e247e077e49593fdf2fc25c7d685",
+                ),
+            ],
+            (BootstrapProfile::Platform85, 1) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "d0c3e065d12e7c95c9e5744024663af7289d5997714e0b3618c16bcfa4358904",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "aefa45a4426444b5b29da93b40ea29408b10573aa0752a707c8cade34e5b2d5b",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "2fe4095bfc8c941be083a21b8822dd2321bb8160fc8114659bd0a271d5afc59f",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "a6f73e312234a5a1828805b49542902c97f4a504e08f7a1f27f0403746731d78",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "e79981475d61b079a55fcdd452836bc8e2c428167306c521e2af5283f7eb3246",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "c09766aebc3cc399db7a7e26cc2993c9876073c0107545d4ed84dc8d469c99f6",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "9aabef7be04f84d11b5b08afee14af4a420e3be2d9eff02684e72a0b198cbb42",
+                ),
+            ],
+            (BootstrapProfile::Platform85, 2) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "4cc80825a2dfc1e2914e637acfd403e73c647bc6ffeee7585406f387ffff2f11",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "327b76e8c4c35ed41c0d5195f9058ccaa13beafa1dc22ecde786e3865d72fb6e",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "446f8efd183e2f4da276fb59675353f375721f8540b034cd33fa82fd5e711703",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "df64d6fc65fff16a7d7a5c0ac88c0d0c89c3a8287cd3a392b42e823f79ad3440",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "45ba6024828b734bc95b41c6fd38d1a95a83f6af3be4edb56c73870d1017273c",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "71e76bc0f9af1332c20da4f71d3d5c7cb36008fbd8d5c0d604362e815b422e9d",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "64f6988d8fa39051f7f8b23a1d97303308b6b0c584fa4d4a744deec64854fa84",
+                ),
+            ],
+            _ => unreachable!(),
+        };
+        assert_eq!(all_expected.len(), 16);
+        for (name, expected) in all_expected {
+            let row = result.params.iter().find(|row| row.name == *name).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(inflate(&row.bytes).unwrap())),
+                *expected,
+                "{profile:?}/{count}/{name}"
+            );
+        }
+        for (name, expected) in [
+            ("1a621f0f-5568-4183-bd9f-f6ef670e7090.si", expected_registry),
+            ("2203278d-ef4f-4f68-98f1-feb257d53ecc.si", expected_types),
+        ] {
+            let row = result.params.iter().find(|row| row.name == name).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(inflate(&row.bytes).unwrap())),
+                expected,
+                "{profile:?}/{count}/{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn either_initial_physical_family_matches_native_without_a_neighbour() {
+    for (profile, catalogs, document, expected) in [
+        (
+            BootstrapProfile::Platform83,
+            1,
+            false,
+            "5d6b55a6f8810f81594327c11dd172a1799a252aa13a0545a76ee728c807b051",
+        ),
+        (
+            BootstrapProfile::Platform83,
+            0,
+            true,
+            "fa2f312f0cd6db69f3eca45007049cbdbf9e731028b0120630824b6dda727b3b",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            1,
+            false,
+            "3d9f285d53a58c9e2120c0bb6ada37b4c6fd818dd5208b8289670f7eaf3fae56",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            0,
+            true,
+            "fb357e0aa1da089cd5faca3a166bc5fe68bb9227a9dd09232098147d7e5674f5",
+        ),
+    ] {
+        let mut options = options();
+        options.profile = profile;
+        let result = plan(
+            &single_source_input(profile, false, Some(catalogs), document),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(result.created_tables.len(), 1);
+        assert_eq!(result.names.max, if document { 54 } else { 55 });
+        let rows = result
+            .params
+            .iter()
+            .filter(|row| row.name.ends_with(".si"))
+            .map(|row| (&row.name, inflate(&row.bytes).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(rows.len(), 16);
+        let mut hash = Sha256::new();
+        for (name, data) in rows {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update((data.len() as u64).to_le_bytes());
+            hash.update(data);
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            expected,
+            "{profile:?}/{catalogs}/{document}"
+        );
+    }
+}
+
+#[test]
+fn initial_allocation_refuses_an_exhausted_counter_before_output() {
+    let mut input = object_input(BootstrapProfile::Platform85, false, Some(1));
+    input.params.insert(
+        "DBNames".into(),
+        deflate(b"{18446744073709551615,{0}}").unwrap(),
+    );
+    assert!(
+        plan(&input, &options())
+            .unwrap_err()
+            .to_string()
+            .contains("counter exhausted")
+    );
 }

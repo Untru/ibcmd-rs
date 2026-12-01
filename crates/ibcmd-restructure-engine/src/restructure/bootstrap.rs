@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod physical;
 mod seeds;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +20,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, COMMON_MODULE_KIND, LANGUAGE_KIND, configuration_rows,
+    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
+    configuration_rows,
 };
 use uuid::Uuid;
 
@@ -189,6 +191,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         flags: (u8::from(root_facts.include_help_in_contents), 0),
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
+    let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(uuid.clone(), "Configuration".to_owned())]);
     let class_by_kind = collections(&root)
@@ -218,6 +221,15 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let header = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
+                CATALOG_KIND | DOCUMENT_KIND => {
+                    let tree = parse_row(&row_bytes(blob))?;
+                    let facts =
+                        crate::restructure::caches::facts::ObjectFacts::parse(&kind, &tree)?;
+                    let members =
+                        crate::restructure::caches::members::Members::parse(&kind, &tree)?;
+                    physical_objects.push((kind.clone(), facts, members));
+                    continue;
+                }
                 other => bail!(
                     "first-application schema/service generation for {other} is not implemented"
                 ),
@@ -235,6 +247,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 synonyms: escaped_synonyms(header.synonym),
                 flags: (0, 0),
             });
+        }
+    }
+    if !physical_objects.is_empty() {
+        let main = crate::si::parse(&registry_text(&classes, &records))?;
+        for (kind, facts, members) in &physical_objects {
+            records.extend(crate::restructure::caches::registry::object_records(
+                &main, kind, facts, members, &uuid,
+            )?);
         }
     }
     let mut asset_rows = Vec::new();
@@ -287,7 +307,25 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     }
     let mut service = seeds::cache_rows();
     service.insert(seeds::REGISTRY, registry_text(&classes, &records));
+    let physical = physical::build(
+        &staged,
+        &root,
+        staged[configuration_rows::ROOT],
+        names,
+        schema,
+        &mut service,
+    )?;
     let mut params = Vec::new();
+    if !physical.tables.is_empty() {
+        params.push(ServiceRow {
+            name: protocol::DB_NAMES.to_owned(),
+            bytes: physical.names.to_row()?,
+        });
+        params.push(ServiceRow {
+            name: "DBNamesVersion-DBNames".into(),
+            bytes: crate::restructure::names::version_row(&Uuid::new_v4().to_string()),
+        });
+    }
     let mut versions = format!("\u{feff}{{0,{}", seeds::CACHE_ORDER.len());
     for &name in seeds::CACHE_ORDER {
         let text = service
@@ -325,11 +363,11 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         bytes: format!("\u{feff}{{1,{}}}", options.mobile_generation).into_bytes(),
     }];
     Ok(BootstrapPlan {
-        schema,
-        names,
+        schema: physical.schema,
+        names: physical.names,
         params,
         files,
-        created_tables: Vec::new(),
+        created_tables: physical.tables,
         asset_rows,
         preserved_platform_state: vec![
             "Params .ui licensing records",
