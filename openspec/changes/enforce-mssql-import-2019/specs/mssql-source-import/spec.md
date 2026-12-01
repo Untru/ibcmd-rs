@@ -3,6 +3,14 @@
 ### Requirement: Supported engine and transport admission
 Direct MSSQL XML import SHALL require SQL Server 2019 (15.x) or newer and retain
 the caller's encrypted transport and certificate policy without automatic downgrade.
+The supported transport SHALL be the built-in TDS client. An external sqlcmd/bcp
+backend SHALL refuse locally before starting a process or issuing a database request.
+
+#### Scenario: External tools cannot establish the import transport contract
+- **GIVEN** an external sqlcmd/bcp backend, with either certificate-trust setting
+- **WHEN** standard direct import is prepared
+- **THEN** it refuses with a diagnostic requiring the built-in encrypted TDS client
+- **AND** no executable is started and no network, target or temporary write occurs
 
 #### Scenario: Older or unknown server
 - **GIVEN** an engine older than 15.x or unavailable version facts

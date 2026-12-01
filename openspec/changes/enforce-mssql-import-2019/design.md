@@ -3,6 +3,10 @@
 The standard XML import keeps one SQL handle with the requested certificate
 policy. A plain engine probe precedes engine-specific preparation. Older or
 unknown versions refuse before target or temporary database writes.
+Standard import admits only the built-in TDS client. External sqlcmd/bcp helpers
+cannot establish the mandatory encryption and certificate contract and therefore
+refuse locally before process launch or any database request, even when certificate
+trust is explicitly requested. Their other research consumers are unchanged.
 
 Before mode selection and any target-dependent compilation, take a short locked
 snapshot of complete Config and ConfigSave rows and the dynamic Params records.

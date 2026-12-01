@@ -11,6 +11,8 @@ the exact target and bytes that the publication transaction consumes.
 - Require SQL Server 2019 (15.x) or newer before database preparation writes.
 - Read initial results without server-side JSON and retain the caller's TLS and
   certificate policy, with no automatic retry under weaker settings.
+- Admit only the built-in encrypted TDS transport; refuse the external sqlcmd/bcp
+  backend before process launch or a database request, for either trust setting.
 - Bind preparation to complete Config/ConfigSave and dynamic Params state and
   reject concurrent changes under publication locks.
 - Compare every prepared staged part's complete SHA-256, size and identity before

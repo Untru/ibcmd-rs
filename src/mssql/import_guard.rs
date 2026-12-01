@@ -1,6 +1,6 @@
 //! Standard XML import keeps one transport policy and a target-bound preparation.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ibcmd_sql::mssql_import::{self, ImportSnapshot, PreparedPart};
 
 use super::{BulkStageRow, CONFIG_ROW_PART_BYTES, ImportTargetState, bulk_stage_parts};
@@ -21,43 +21,35 @@ impl PreparedImport {
     }
 }
 
-fn text_reply(sql: &SqlExec, query: &str, prefix: &str) -> Result<String> {
-    super::ensure_online("read import preparation")?;
+fn import_client(sql: &SqlExec) -> Result<&dyn crate::sql::SqlClient> {
     match sql.backend() {
-        SqlBackend::Client(client) => {
-            let mut rows = client.query_rows(query, &[])?;
-            ensure!(
-                rows.len() == 1 && !rows[0].values.is_empty(),
-                "import preparation returned an unexpected result shape"
-            );
-            let reply = rows
-                .remove(0)
-                .values
-                .iter()
-                .map(crate::sql::SqlValue::to_text)
-                .collect::<Vec<_>>()
-                .join("|");
-            ensure!(
-                reply.starts_with(prefix),
-                "import preparation returned an unknown record"
-            );
-            Ok(reply)
-        }
-        SqlBackend::Tools(tools) => {
-            let stdout = super::sqlcmd_capture(sql, tools, query)?;
-            let protocol = prefix.trim_end_matches('|');
-            let rows = stdout
-                .lines()
-                .map(|line| line.split_whitespace().collect::<Vec<_>>())
-                .filter(|fields| fields.first() == Some(&protocol))
-                .collect::<Vec<_>>();
-            ensure!(
-                rows.len() == 1,
-                "import preparation returned an unexpected result shape"
-            );
-            Ok(rows[0].join("|"))
-        }
+        SqlBackend::Client(client) => Ok(client),
+        SqlBackend::Tools(_) => bail!(
+            "direct XML import requires the built-in encrypted TDS client; the external sqlcmd/bcp backend is unsupported"
+        ),
     }
+}
+
+fn text_reply(sql: &SqlExec, query: &str, prefix: &str) -> Result<String> {
+    let client = import_client(sql)?;
+    super::ensure_online("read import preparation")?;
+    let mut rows = client.query_rows(query, &[])?;
+    ensure!(
+        rows.len() == 1 && !rows[0].values.is_empty(),
+        "import preparation returned an unexpected result shape"
+    );
+    let reply = rows
+        .remove(0)
+        .values
+        .iter()
+        .map(crate::sql::SqlValue::to_text)
+        .collect::<Vec<_>>()
+        .join("|");
+    ensure!(
+        reply.starts_with(prefix),
+        "import preparation returned an unknown record"
+    );
+    Ok(reply)
 }
 
 pub(super) fn prepare(
@@ -87,6 +79,7 @@ fn prepare_with_sql(
     database: &str,
     configuration_uuid: Option<&str>,
 ) -> Result<PreparedImport> {
+    import_client(&sql)?;
     let reply = super::timed_stage_step("check SQL Server import capabilities", || {
         text_reply(&sql, &mssql_import::engine_query(database), "IBCMD_ENGINE|")
     })
@@ -136,7 +129,7 @@ pub(super) fn protect(
 mod tests {
     use super::*;
     use crate::sql::{
-        Dbms, ScriptVariables, SqlClient, SqlLogin, SqlParam, SqlRow, SqlTarget, SqlValue,
+        Dbms, ScriptVariables, SqlClient, SqlLogin, SqlParam, SqlRow, SqlTarget, SqlTools, SqlValue,
     };
     use anyhow::bail;
     use std::sync::{
@@ -199,9 +192,9 @@ mod tests {
     }
 
     #[test]
-    fn initial_supported_and_unsupported_reads_never_serialize_json_or_write() {
+    fn builtin_initial_reads_preserve_certificate_policy_without_json_or_writes() {
         for trust in [false, true] {
-            for version in ["11.0.7001.0", "14.0.1000.1", "15.0.2210.4", "17.0.1135.8"] {
+            for version in ["15.0.2210.4", "17.0.1135.8"] {
                 let reads = Arc::new(AtomicUsize::new(0));
                 let writes = Arc::new(AtomicUsize::new(0));
                 let sql = SqlExec::with_client(
@@ -217,26 +210,77 @@ mod tests {
                         writes: writes.clone(),
                     }),
                 );
-                let outcome =
-                    prepare_with_sql(sql, "db", Some("11111111-1111-4111-8111-111111111111"));
-                if version.starts_with("11.") || version.starts_with("14.") {
-                    assert!(
-                        outcome
-                            .err()
-                            .unwrap()
-                            .to_string()
-                            .contains("SQL Server 2019")
-                    );
-                    assert_eq!(reads.load(Ordering::SeqCst), 1);
-                } else {
-                    let prepared = outcome.unwrap();
-                    assert_eq!(prepared.sql.trust_server_certificate(), trust);
-                    assert!(prepared.target().holds_configuration);
-                    assert_eq!(prepared.target().config_rows, 1);
-                    assert_eq!(reads.load(Ordering::SeqCst), 2);
-                }
+                let prepared =
+                    prepare_with_sql(sql, "db", Some("11111111-1111-4111-8111-111111111111"))
+                        .unwrap();
+                assert_eq!(prepared.sql.trust_server_certificate(), trust);
+                assert!(prepared.target().holds_configuration);
+                assert_eq!(prepared.target().config_rows, 1);
+                assert_eq!(reads.load(Ordering::SeqCst), 2);
                 assert_eq!(writes.load(Ordering::SeqCst), 0);
             }
         }
+    }
+
+    #[test]
+    fn builtin_old_or_unknown_engine_refuses_before_snapshot_or_writes() {
+        for version in ["11.0.7001.0", "14.0.1000.1", "15.x", ""] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let writes = Arc::new(AtomicUsize::new(0));
+            let sql = SqlExec::with_client(
+                SqlTarget {
+                    server: "must-not-connect".into(),
+                    database: None,
+                    login: SqlLogin::Integrated,
+                    trust_server_certificate: false,
+                },
+                Box::new(Probe {
+                    version,
+                    reads: reads.clone(),
+                    writes: writes.clone(),
+                }),
+            );
+            let error = prepare_with_sql(sql, "db", None).err().unwrap();
+            assert!(error.to_string().contains("SQL Server 2019"), "{error:#}");
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    fn tools_transport_refusal(trust_server_certificate: bool) {
+        // An unsupported backend must refuse without trying to start even a
+        // nonexistent executable. No external SQL process or network is used.
+        let executable = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("ibcmd-rs-test-missing-sqlcmd-572.exe");
+        assert!(!executable.exists());
+        let sql = SqlExec::with_tools(
+            SqlTarget {
+                server: "must-not-connect".into(),
+                database: None,
+                login: SqlLogin::Integrated,
+                trust_server_certificate,
+            },
+            SqlTools::new(&executable, Some(&executable)),
+        );
+        let error = prepare_with_sql(sql, "db", None).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("requires the built-in encrypted TDS client"),
+            "Tools must refuse before invoking an executable: {error:#}"
+        );
+    }
+
+    #[test]
+    fn tools_transport_refuses_with_certificate_validation() {
+        tools_transport_refusal(false);
+    }
+
+    #[test]
+    fn certificate_trust_does_not_admit_the_tools_transport() {
+        tools_transport_refusal(true);
     }
 }

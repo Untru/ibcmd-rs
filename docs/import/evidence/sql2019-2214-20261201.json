@@ -276,7 +276,8 @@
     "all_previous_records_identical": true,
     "scanner_output": "Physical-adapter policy guard passed.",
     "no_new_uuid_or_xml_policy": true,
-    "no_numeric_slot_policy_changed": true
+    "no_numeric_slot_policy_changed": true,
+    "recorded_at_initial_measurement_freeze": true
   },
   "receipt_sha256": {
     "sql2019-outer-transaction-final-receipt.json": "f8529f12d3c2af94bdb95349413adb3060ea4e621c5b659b9a9acb47b0ba99e5",
@@ -360,5 +361,6 @@
       "excluded_from_successful_performance": true,
       "fixture_sha256": "14dc70fa3297ed3c43d3b7962392b5f9b24859f64e202188cd05736c265d6f73"
     }
-  }
+  },
+  "measurement_source_commit": "846c5d0624508c5f007fc118027f44062a1ab426"
 }
