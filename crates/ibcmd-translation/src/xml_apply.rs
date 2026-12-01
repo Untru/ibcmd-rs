@@ -102,7 +102,7 @@ pub fn apply_xml_translations(
     })
 }
 
-fn registered_languages(
+pub(crate) fn registered_languages(
     tree: &SourceTree,
     format: TranslationSourceFormat,
 ) -> Result<BTreeMap<String, String>, String> {
