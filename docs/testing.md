@@ -121,7 +121,7 @@ SQL. It compares the native XML variant by variant, excluding
 `ConfigDumpInfo.xml` as in the corpus protocol.
 
 The same target still runs under `--test '*'` in full master and release
-verification. PR jobs publish their build/test durations, the JSON verdict,
+verification. The Windows PR job publishes its build/test durations, the JSON verdict,
 and logs even when a regression is found. The verdict distinguishes exact
 known gaps, resolved entries, and new/changed failures. Locally, set
 `IBCMD_ROUND_TRIP_REPORT` to a new file in an existing directory to keep

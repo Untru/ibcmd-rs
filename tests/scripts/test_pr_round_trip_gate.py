@@ -60,7 +60,11 @@ class EventRoutingTests(unittest.TestCase):
         full = jobs["offline-full"]
         self.assertIn("if: github.event_name == 'pull_request'", focused)
         self.assertIn("name: Offline matrix (${{ matrix.name }})", focused)
-        self.assertEqual(re.findall(r"(?m)^          - name: (.+)$", focused), ["Linux", "Windows"])
+        self.assertEqual(re.findall(r"(?m)^          - name: (.+)$", focused), ["Windows"])
+        self.assertEqual(
+            re.findall(r"(?m)^          - name: (.+)$", full),
+            ["Linux", "Windows", "Linux ARM64", "macOS ARM64"],
+        )
         self.assertNotIn("needs:", focused)
         self.assertIn("--test coverage_round_trip", focused)
         self.assertIn("submodule update --init --checkout --depth 1", focused)

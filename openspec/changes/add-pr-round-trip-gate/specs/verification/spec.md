@@ -4,13 +4,13 @@
 
 ### Requirement: Pull requests run the focused portable round trip
 
-Every pull request SHALL run the combined-corpus round trip on Linux and Windows with the candidate's own binary and pinned native XML. Configurations SHALL use both the CF and file-infobase routes, and CFE, EPF and ERF SHALL use their corresponding container routes. The required status names SHALL stay stable. Full offline and release verification SHALL remain available after merge and for release.
+Every pull request SHALL run the combined-corpus round trip on Windows with the candidate's own binary and pinned native XML. Configurations SHALL use both the CF and file-infobase routes, and CFE, EPF and ERF SHALL use their corresponding container routes. The required Windows, OpenSpec and Quality status names SHALL stay stable. Full offline and release verification SHALL remain available after merge and for release, including Linux.
 
 #### Scenario: A candidate is tested before merge
 
 - **GIVEN** the pinned combined configurations, extensions and external files
 - **WHEN** the pull request checks run
-- **THEN** both hosts compare the candidate's written and re-exported files with the native references without invoking installed 1C or live SQL
+- **THEN** Windows compares the candidate's written and re-exported files with the native references without invoking installed 1C or live SQL
 - **AND** they do not build release archives or run the entire workspace suite on the PR critical path
 
 #### Scenario: A commit reaches master

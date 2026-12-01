@@ -8,15 +8,14 @@ platform oracle are outside that boundary.
 ## Required merge checks
 
 The `Offline E2E` workflow is the source of merge evidence. Repository branch
-rules must require all four named checks:
+rules must require these three named checks:
 
 - `OpenSpec (strict)`;
 - `Quality`;
-- `Offline matrix (Linux)`;
 - `Offline matrix (Windows)`.
 
-Every PR runs the focused `coverage_round_trip` target on Linux x64 and
-Windows x64 alongside OpenSpec and Quality. It writes and re-exports the
+Every PR runs the focused `coverage_round_trip` target on Windows x64
+alongside OpenSpec and Quality. It writes and re-exports the
 pinned combined Coverage configurations via CF and disposable file infobases,
 and CFE, EPF and ERF via their containers. It compares the result against the
 native XML, including the established CF class fallback for a refused
@@ -53,9 +52,12 @@ probes and the live database tests are behind the `research-corpus-tests` and
 `mssql-live-tests` features, which these gates never enable.
 
 GitHub Actions can report these checks but cannot make them mandatory by
-itself. After the workflow exists on the default branch, the branch protection
-rule or repository ruleset must require the four check names above and reject
-force-push bypasses for ordinary contributors.
+itself. For #822, verify that the three checks above pass on the Windows-only
+PR before the owner retires only the previous `Offline matrix (Linux)`
+requirement. The Windows, Quality and OpenSpec names, strict up-to-date checks
+and all other protection settings remain in force. Linux still runs in the
+full matrix; do not substitute a skipped or placeholder check for retirement
+of the old requirement.
 
 ## Milestone check before tagging
 
