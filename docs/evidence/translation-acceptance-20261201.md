@@ -151,12 +151,23 @@ Language.English is not in the tree`. Добавьте язык в расшир�
 ibcmd-rs translate extension --source-format xml --source-profile xml-2.21 \
   --mode model --source-language ru --target-language en \
   --dictionary-project model-dictionary --base english-base \
-  --build model.cfe --platform 8.5.1.1529 --json
+  --scope CommonModules/TranslationProbe_Labels --strict \
+  --build designer-model.cfe --platform 8.5.1.1529 --json
+ibcmd-rs translate ModelExtension \
+  --source-format edt --source-profile edt-2025.2.3-xml-2.21 \
+  --mode model --source-language ru --target-language en \
+  --dictionary-project model-dictionary --base ModelExtensionBase \
+  --scope CommonModules/TranslationProbe_Labels --strict \
+  --build edt-model.cfe --platform 8.5.1.1529 --json
 ```
 
-Платформа загрузила и применила CFE из Designer XML
-и подтвердила его синтаксис и метаданные с селектором расширения. В нативной
-повторной выгрузке сохранились новый метод, `ScriptVariant=English`,
+Обе сборки с исправлением `e006298` дали побайтово одинаковый CFE, SHA-256
+`83d8c8f46b77361be5ba542ef80548c3f5d4580a17afa3460c02237da939abb8`.
+Платформа загрузила и применила оба архива и выполнила проверку метаданных
+через `infobase config check --extension=TranslationProbe`. Конфигуратор
+проверил синтаксис и ссылки с `-Extension TranslationProbe`, в обоих отчётах
+`Ошибок не обнаружено`. В повторных офлайн- и нативных выгрузках сохранились
+`Function ProductCaption() Export`, `ScriptVariant=English`,
 `DefaultLanguage=Language.English`, версия `1.0.0.1` и привязки обоих языков
 к исходным UUID базы.
 
