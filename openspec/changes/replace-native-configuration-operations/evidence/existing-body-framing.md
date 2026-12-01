@@ -34,3 +34,23 @@ Private receipts: `existing-form-framing-red.log`,
 `existing-module-framing-red.log`, and `existing-payload-framing-green.log`.
 These checks supplement the earlier component and two-profile cycle evidence;
 final integrated CI and independent re-review are still required.
+
+The follow-up checks additionally reproduced publication of an incomplete
+compressed `root` row. Descriptor/root/version admission now uses complete
+inflation before comparison, so readable prefixes from the tolerant exporter
+cannot authorize publication. The regression covers all three metadata roles.
+
+The typed main-section command interface is admitted explicitly through its
+existing reader even though the asset registry marks its codec deferred.
+An actual File module-change regression retains that unchanged body; this
+avoids refusing a valid complete import. No other deferred role is widened.
+
+The reused Help reader also had untrusted-count preallocation: a tiny record
+declaring `usize::MAX` pages/files panicked with capacity overflow. The failing
+test was observed before replacing both preallocations with incremental
+vectors. Existing field reads bound work by the actual input and produce an
+error for missing records, with no arbitrary count limit.
+
+Receipts: `existing-metadata-framing-red.log`, `existing-root-interface-red.log`,
+`existing-metadata-interface-green.log` (24 File snapshot tests), and
+`help-count-framing-red.log`.

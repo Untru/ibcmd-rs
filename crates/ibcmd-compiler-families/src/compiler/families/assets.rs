@@ -1298,7 +1298,7 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
     exact_token(&fields[0], "5", "Help marker").map_err(native_error)?;
     let page_count = parse_count(&fields[1], "Help page count")?;
     let mut index = 2usize;
-    let mut pages = Vec::with_capacity(page_count);
+    let mut pages = Vec::new();
     for _ in 0..page_count {
         let name = required_text(
             fields
@@ -1325,7 +1325,7 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         "Help file count",
     )?;
     index += 1;
-    let mut files = Vec::with_capacity(file_count);
+    let mut files = Vec::new();
     for _ in 0..file_count {
         let name = required_text(
             fields
@@ -1888,6 +1888,17 @@ mod tests {
             decoded.files[0].asset.sha256(),
             help.files[0].asset.sha256()
         );
+    }
+
+    #[test]
+    fn help_payload_counts_do_not_preallocate_from_untrusted_tokens() {
+        for plain in [
+            format!("{{5,{},0}}", usize::MAX),
+            format!("{{5,0,{}}}", usize::MAX),
+        ] {
+            let blob = deflate_bytes(plain.as_bytes()).unwrap();
+            assert!(decode_source_asset_payload(&blob, SourceAssetCodec::Help).is_err());
+        }
     }
 
     #[test]

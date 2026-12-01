@@ -37,15 +37,25 @@ impl<'a> Rows<'a> {
         self.stored(name).map(|row| row_bytes(&row))
     }
 
-    fn descriptors(&self) -> BTreeMap<String, Vec<u8>> {
+    fn complete_content(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.stored(name)
+            .map(|bytes| {
+                ibcmd_restructure::configuration_service::inflate_complete_row(&bytes)
+                    .with_context(|| format!("metadata row {name} has invalid compression"))
+            })
+            .transpose()
+    }
+
+    fn descriptors(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         self.rows
             .keys()
             .filter(|name| uuid::Uuid::parse_str(name).is_ok())
             .map(|name| {
-                (
+                Ok((
                     name.clone(),
-                    self.content(name).expect("indexed logical row"),
-                )
+                    self.complete_content(name)?
+                        .context("indexed descriptor vanished")?,
+                ))
             })
             .collect()
     }
@@ -107,6 +117,10 @@ impl RowProvider for Provider<'_> {
                 decode_source_asset_payload(&blob, route.codec())?;
             }
             _ => match route.role() {
+                SourceAssetRole::CommandInterface
+                | SourceAssetRole::MainSectionCommandInterface => {
+                    parse_command_interface_plaintext(&plain)?;
+                }
                 SourceAssetRole::HomePageWorkArea => {
                     parse_home_page_work_area_plaintext(&plain)?;
                 }
@@ -166,16 +180,16 @@ pub fn check_change(source: &ConfigurationSnapshot, profile: BootstrapProfile) -
             }
             .into(),
         ),
-        old_descriptors: provider.old.descriptors(),
-        old_root: provider.old.content("root"),
-        old_version: provider.old.content("version"),
+        old_descriptors: provider.old.descriptors()?,
+        old_root: provider.old.complete_content("root")?,
+        old_version: provider.old.complete_content("version")?,
         old_inventory: old_versions.keys().cloned().collect(),
         new_inventory: new_versions.keys().cloned().collect(),
         old_versions,
         new_versions,
-        staged_descriptors: provider.staged.descriptors(),
-        staged_root: provider.staged.content("root"),
-        staged_version: provider.staged.content("version"),
+        staged_descriptors: provider.staged.descriptors()?,
+        staged_root: provider.staged.complete_content("root")?,
+        staged_version: provider.staged.complete_content("version")?,
         staged_deleted: deleted,
         staged_has_versions: true,
         staged_names,

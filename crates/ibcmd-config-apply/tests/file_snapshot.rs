@@ -983,3 +983,95 @@ fn existing_plain_module_requires_a_complete_deflate_stream() {
         assert_eq!(fs::read(backup).unwrap(), b"earlier valid backup");
     }
 }
+
+#[test]
+fn existing_metadata_rows_require_complete_compression_before_publication() {
+    use ibcmd_config_apply::restructure::bootstrap::BootstrapProfile;
+    for name in ["root", "version", "6d1c2a0e-1cd0-4f00-9a00-000000000001"] {
+        let scratch = fixture("tiny");
+        let (mut stage, _, _) = stage_module_change(&scratch);
+        let row = stage.iter_mut().find(|row| row.file_name == name).unwrap();
+        let plain =
+            ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary).unwrap();
+        let length = u16::try_from(plain.len()).unwrap();
+        let mut incomplete = vec![0];
+        incomplete.extend_from_slice(&length.to_le_bytes());
+        incomplete.extend_from_slice(&(!length).to_le_bytes());
+        incomplete.extend_from_slice(&plain);
+        row.binary = incomplete;
+        row.data_size = row.binary.len() as u64;
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIGSAVE", &stage)
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&scratch.0);
+        fs::write(&backup, b"earlier valid backup").unwrap();
+        let result =
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85));
+        assert!(
+            result.is_err(),
+            "incomplete {name} was published: {result:?}"
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(backup).unwrap(), b"earlier valid backup");
+    }
+}
+
+#[test]
+fn an_existing_module_change_preserves_a_typed_main_section_command_interface() {
+    use ibcmd_config_apply::restructure::{bootstrap::BootstrapProfile, plan::configuration_uuid};
+    use ibcmd_metadata_model::metadata_model::{
+        brace::parse_row, root::export::configuration_service_facts,
+    };
+    let scratch = fixture("tiny");
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut rows = db.config_rows("CONFIG").unwrap();
+    drop(db);
+    let root = rows.iter().find(|row| row.file_name == "root").unwrap();
+    let owner = configuration_uuid(&root.binary).unwrap();
+    let descriptor = rows.iter().find(|row| row.file_name == owner).unwrap();
+    let plain =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&descriptor.binary).unwrap();
+    let facts = configuration_service_facts(&parse_row(&plain).unwrap()).unwrap();
+    let name = format!("{}.9", facts.module_group_uuid);
+    let plain =
+        ibcmd_compiler_families::compiler::bodies::command_interface::command_interface_plaintext(
+            &Default::default(),
+        )
+        .unwrap();
+    let mut asset = rows[0].clone();
+    asset.file_name = name.clone();
+    asset.binary = ibcmd_module_blob::deflate_raw(&plain).unwrap();
+    asset.data_size = asset.binary.len() as u64;
+    let expected = asset.binary.clone();
+    rows.push(asset);
+    let versions = rows
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    versions.binary = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+        &versions.binary,
+        std::slice::from_ref(&name),
+        false,
+    )
+    .unwrap()
+    .blob;
+    versions.data_size = versions.binary.len() as u64;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIG", &rows)
+        .unwrap();
+    stage_module_change(&scratch);
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let published = db.config_rows("CONFIG").unwrap();
+    assert_eq!(
+        published
+            .iter()
+            .find(|row| row.file_name == name)
+            .unwrap()
+            .binary,
+        expected
+    );
+}
