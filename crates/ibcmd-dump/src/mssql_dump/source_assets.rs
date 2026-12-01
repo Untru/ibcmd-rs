@@ -811,6 +811,8 @@ pub(super) struct SourceAsset {
 }
 
 pub(super) enum WrittenSourceAsset {
+    /// The platform retains the storage row in its inventory and writes no file.
+    NativeOmission,
     Emitted {
         primary_path: PathBuf,
         diagnostics: Vec<FormSourceAssetDiagnostic>,
@@ -2731,12 +2733,19 @@ fn write_source_asset_inner(
             timings.source_asset_form_xml_cpu_ms += elapsed_ms(form_xml_started);
         }
         SourceAssetKind::Help => {
-            let help = parse_help_blob(bytes).with_context(|| {
+            let is_template = !asset.primary_path.ends_with(
+                ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                    .help_relative_path(),
+            );
+            let help = parse_help_blob_inner(bytes, is_template).with_context(|| {
                 format!(
                     "failed to extract help from source asset {}",
                     asset.primary_path.display()
                 )
             })?;
+            if help.pages.is_empty() {
+                return Ok(WrittenSourceAsset::NativeOmission);
+            }
             let mut seen_pages = BTreeSet::new();
             for page in &help.pages {
                 if !seen_pages.insert(page.file_name.to_lowercase()) {
@@ -3804,6 +3813,10 @@ pub(super) fn parse_help_blob_pages(bytes: &[u8]) -> Option<Vec<HelpPage>> {
 }
 
 pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
+    parse_help_blob_inner(bytes, false)
+}
+
+fn parse_help_blob_inner(bytes: &[u8], allow_empty_template: bool) -> Option<HelpContent> {
     let inflated = inflate_raw_deflate(bytes).ok()?;
     let text = String::from_utf8(inflated).ok()?;
     let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
@@ -3811,6 +3824,16 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
         return None;
     }
     let page_count = fields.get(1)?.trim().parse::<usize>().ok()?;
+    if page_count == 0 {
+        // Native keeps the empty HTMLDocument body row in ConfigDumpInfo
+        // but emits neither Template.xml nor page or attachment files.
+        return (allow_empty_template
+            && matches!(fields.as_slice(), [_, _, count] if count.trim().parse::<usize>() == Ok(0)))
+        .then(|| HelpContent {
+            pages: Vec::new(),
+            files: Vec::new(),
+        });
+    }
     let mut index = 2usize;
     let mut pages = Vec::with_capacity(page_count);
     for _ in 0..page_count {
@@ -3825,10 +3848,6 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
             page,
             content,
         });
-    }
-
-    if pages.is_empty() {
-        return None;
     }
 
     let mut files = Vec::new();

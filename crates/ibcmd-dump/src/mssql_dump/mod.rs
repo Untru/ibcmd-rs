@@ -7819,18 +7819,21 @@ fn dump_table_row_bytes(
                     &mut timings,
                 )?;
                 let (emitted, primary_path, form_diagnostics, typed_rejection) = match written {
+                    WrittenSourceAsset::NativeOmission => {
+                        (None, asset.primary_path.clone(), Vec::new(), None)
+                    }
                     WrittenSourceAsset::Emitted {
                         primary_path,
                         diagnostics,
-                    } => (true, primary_path, diagnostics, None),
+                    } => (Some(true), primary_path, diagnostics, None),
                     WrittenSourceAsset::OpaqueNotEmitted {
                         primary_path,
                         diagnostics,
-                    } => (false, primary_path, diagnostics, None),
+                    } => (Some(false), primary_path, diagnostics, None),
                     WrittenSourceAsset::RejectedNotEmitted {
                         primary_path,
                         diagnostics,
-                    } => (false, primary_path, diagnostics, None),
+                    } => (Some(false), primary_path, diagnostics, None),
                     WrittenSourceAsset::TypedRejectionNotEmitted {
                         primary_path,
                         family,
@@ -7839,18 +7842,22 @@ fn dump_table_row_bytes(
                         raw_length,
                         raw_sha256,
                     } => (
-                        false,
+                        Some(false),
                         primary_path,
                         Vec::new(),
                         Some((family, code, classification, raw_length, raw_sha256)),
                     ),
                 };
-                if !emitted && form_diagnostics.is_empty() && typed_rejection.is_none() {
+                if emitted == Some(false)
+                    && form_diagnostics.is_empty()
+                    && typed_rejection.is_none()
+                {
                     bail!(
                         "source asset {} was suppressed without an opaque diagnostic",
                         primary_path.display()
                     );
                 }
+                let emitted = emitted == Some(true);
                 source_asset_rows = usize::from(emitted);
                 let asset_path = primary_path.to_string_lossy().replace('\\', "/");
                 let mut diagnostics = form_diagnostics
@@ -7896,11 +7903,10 @@ fn dump_table_row_bytes(
                         raw_sha256,
                     });
                 }
-                if diagnostics.is_empty() {
-                    debug_assert!(emitted);
+                if emitted && diagnostics.is_empty() {
                     source_assets.record_emitted();
                     emitted_help = matches!(asset.kind, SourceAssetKind::Help);
-                } else {
+                } else if !diagnostics.is_empty() {
                     source_assets.record_opaque(diagnostics);
                 }
                 let elapsed = elapsed_ms(started);

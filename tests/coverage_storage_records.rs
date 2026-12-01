@@ -634,7 +634,7 @@ fn minimized_xml_probes_keep_their_precise_contracts() {
 }
 
 #[test]
-fn coverage_empty_html_stored_record_has_a_precise_known_gap() {
+fn empty_html_template_has_no_source_body_and_preserves_its_native_descriptor() {
     let root = coverage_paths::root();
     let fixture = root.join("coverage/8.3.27.2342/commontemplates");
     let temp = std::env::temp_dir().join(format!(
@@ -684,42 +684,49 @@ fn coverage_empty_html_stored_record_has_a_precise_known_gap() {
         encoded,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-        .args(["mssql-dump-config", "--rows-dir"])
-        .arg(temp.join("rows"))
-        .args([
-            "--extract-metadata-xml",
-            "--no-binary-rows",
-            "--platform",
+    for (platform, native_sha256) in [
+        (
             "8.3.27.2214",
-            "--output-dir",
-        ])
-        .arg(temp.join("out"))
-        .env("PATH", "")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.success() {
-        // A future fix is accepted only if the body remains an empty HTML template.
-        let xml =
-            fs::read_to_string(temp.join("out/CommonTemplates/CovTemplateType_HTMLDocument.xml"));
+            "c2b120f68d5e5c838b62177abebf20e8582b713a68a381a760f80f6cae9d0528",
+        ),
+        (
+            "8.5.1.1529",
+            "ff7ef3753a29e96ea653fd41fd7c44d85361fbd206ed8d17963c64dd383e34b0",
+        ),
+    ] {
+        let out = temp.join(platform);
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["mssql-dump-config", "--rows-dir"])
+            .arg(temp.join("rows"))
+            .args([
+                "--extract-metadata-xml",
+                "--no-binary-rows",
+                "--platform",
+                platform,
+                "--output-dir",
+            ])
+            .arg(&out)
+            .env("PATH", "")
+            .output()
+            .unwrap();
         assert!(
-            xml.as_ref()
-                .is_ok_and(|s| s.contains("<TemplateType>HTMLDocument</TemplateType>")),
-            "fixed export must retain the descriptor: {stderr}"
+            output.status.success(),
+            "{platform}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        println!("coverage stored-empty-html: newly equal");
-    } else {
+        let path = out.join("CommonTemplates/CovTemplateType_HTMLDocument");
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(fs::read(path.with_extension("xml")).unwrap())
+            ),
+            native_sha256,
+            "{platform}: complete descriptor"
+        );
         assert!(
-            stderr.contains("failed to extract help")
-                && stderr.contains("CovTemplateType_HTMLDocument"),
-            "unexpected refusal: {stderr}"
+            !path.exists(),
+            "{platform}: native omits the body directory"
         );
-        println!("coverage stored-empty-html: refused (known, not in parity baseline): {stderr}");
-    }
-    let manifest_path = temp.join("out/manifest.json");
-    if let Ok(bytes) = fs::read(manifest_path) {
-        let _: Value = serde_json::from_slice(&bytes).unwrap();
     }
 }
 
