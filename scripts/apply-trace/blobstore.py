@@ -11,6 +11,8 @@ A store is a folder with append-only pack-*.bin files (concatenated gzip members
 """
 
 import hashlib
+import gzip
+from pathlib import Path
 import os
 import sys
 import zlib
@@ -104,14 +106,52 @@ def verify(store):
     bad = 0
     entries = read_index(store)
     for sha, (pack, off, length, raw_len) in entries.items():
-        with open(os.path.join(store, pack), "rb") as fh:
-            fh.seek(off)
-            raw = zlib.decompress(fh.read(length), 31)
-        if hashlib.sha256(raw).hexdigest() != sha or len(raw) != raw_len:
+        try:
+            verify_entry(store, (pack, off, length, raw_len), sha, raw_len)
+        except (OSError, ValueError, EOFError):
             bad += 1
             print("bad entry", sha)
     print(f"{len(entries)} entries, {bad} bad")
     return 1 if bad else 0
+
+
+def verify_entry(store, entry, sha, expected_size):
+    """Verify one exact gzip member with bounded compressed/raw reads."""
+    pack, offset, length, raw_length = entry
+    root = Path(store).resolve()
+    path = (root / pack).resolve()
+    if '/' in pack or '\\' in pack or Path(pack).name != pack or not path.is_relative_to(root):
+        raise ValueError('blob pack escapes store')
+    if offset < 0 or length <= 0 or raw_length != expected_size or raw_length < 0:
+        raise ValueError('invalid required blob range/size')
+
+    class Range:
+        def __init__(self, source):
+            self.source, self.remaining = source, length
+
+        def read(self, size=-1):
+            count = min(65536, self.remaining, size if size >= 0 else 65536)
+            data = self.source.read(count)
+            self.remaining -= len(data)
+            return data
+
+    with path.open('rb') as source:
+        if offset > path.stat().st_size or length > path.stat().st_size - offset:
+            raise ValueError('incomplete required blob range')
+        source.seek(offset)
+        limited = Range(source)
+        digest, total = hashlib.sha256(), 0
+        with gzip.GzipFile(fileobj=limited) as decoded:
+            while True:
+                data = decoded.read(65536)
+                if not data:
+                    break
+                total += len(data)
+                if total > raw_length:
+                    raise ValueError('required blob exceeds recorded size')
+                digest.update(data)
+        if limited.remaining or total != raw_length or digest.hexdigest() != sha:
+            raise ValueError('required blob digest, size or range mismatch')
 
 
 def stats(store):

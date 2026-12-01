@@ -45,6 +45,35 @@ class CaptureGateTest(unittest.TestCase):
     def test_complete_is_only_artifact_gate(self):
         self.assertEqual(CHECK.check_capture(self.root), [])
 
+    def test_strict_capture_refuses_legacy_and_incomplete_snapshots(self):
+        self.assertTrue(any('strict physical' in e for e in CHECK.check_capture(self.root, require_physical=True)))
+        for phase in ('before', 'after'):
+            self.mutate(phase+'/meta.json', 'strict_physical', True)
+            self.mutate(phase+'/meta.json', 'physical_format', 'file-parts-v1')
+            self.mutate(phase+'/meta.json', 'physical_tables', {'Config': {'rows': 0, 'files': 0, 'payload_bytes': 0}})
+            self.write(phase+'/physical/Config.tsv', 'header\n')
+        self.assertEqual(CHECK.check_capture(self.root, require_physical=True), [])
+        self.write('before/incomplete.json', {})
+        self.assertTrue(any('incomplete' in e for e in CHECK.check_capture(self.root, require_physical=True)))
+
+    def test_strict_physical_counters_require_measured_integers(self):
+        self.mutate('before/meta.json', 'strict_physical', True)
+        self.mutate('before/meta.json', 'physical_format', 'file-parts-v1')
+        self.mutate('before/meta.json', 'physical_tables', {'Config': {'rows': False, 'files': 0, 'payload_bytes': 0}})
+        self.write('before/physical/Config.tsv', 'header\n')
+        self.assertTrue(any('physical counters' in e for e in CHECK.check_capture(self.root)))
+
+    def test_strict_empty_new_database_before_snapshot(self):
+        self.mutate('before/meta.json', 'strict_physical', True)
+        self.mutate('before/meta.json', 'physical_format', 'file-parts-v1')
+        self.mutate('before/meta.json', 'physical_tables', {})
+        self.mutate('before/meta.json', 'service_rows', {})
+        self.mutate('before/meta.json', 'service_tables', [])
+        self.mutate('before/meta.json', 'tables', 0)
+        self.assertEqual(CHECK.check_capture(self.root), [])
+        self.mutate('before/meta.json', 'tables', False)
+        self.assertTrue(any('service_rows' in e for e in CHECK.check_capture(self.root)))
+
     def test_loss_and_unknown_are_not_zero(self):
         for value in (None, False, '0', 1):
             self.mutate('trace/trace-meta.json', 'dropped_events', value)
@@ -76,8 +105,29 @@ class CaptureGateTest(unittest.TestCase):
     def test_symlink_escape(self):
         outside = self.root.parent / (self.root.name + '-outside')
         outside.write_text('{}')
-        (self.root / 'diff/diff.json').rename(self.root / 'diff/retained.json')
-        (self.root / 'diff/diff.json').symlink_to(outside)
+        if os.name == 'nt':
+            # Directory junctions exercise the same resolve/boundary check on
+            # Windows without changing the machine's symlink privileges.
+            outside_dir = self.root.parent / (self.root.name + '-outside-dir')
+            self.assertTrue(outside_dir.resolve().is_relative_to(self.root.parent.resolve()))
+            outside_dir.mkdir()
+            (outside_dir / 'diff.json').write_text('{}')
+            original, retained = self.root / 'diff', self.root / 'retained-diff'
+            for path in (original, retained):
+                self.assertTrue(path.resolve().is_relative_to(self.root.resolve()))
+            original.rename(retained)
+            env = dict(os.environ, IBCMD_TEST_LINK=str(original), IBCMD_TEST_TARGET=str(outside_dir))
+            result = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                 'New-Item -ItemType Junction -Path $env:IBCMD_TEST_LINK '
+                 '-Target $env:IBCMD_TEST_TARGET | Out-Null'],
+                env=env, capture_output=True, text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(original.resolve(), outside_dir.resolve())
+        else:
+            (self.root / 'diff/diff.json').rename(self.root / 'diff/retained.json')
+            (self.root / 'diff/diff.json').symlink_to(outside)
         self.assertTrue(any('escapes' in e for e in CHECK.check_capture(self.root)))
 
     def test_report_retains_intermediate_when_requested(self):
@@ -96,6 +146,11 @@ class CaptureGateTest(unittest.TestCase):
     def test_statement_level_required(self):
         self.mutate('trace/trace-meta.json', 'include_statements', False)
         self.assertTrue(any('statement-level' in e for e in CHECK.check_capture(self.root)))
+
+    def test_an_explicit_unconfirmed_stop_is_not_success(self):
+        for value in (False, None, 'true'):
+            self.mutate('trace/trace-meta.json', 'stop_confirmed', value)
+            self.assertTrue(any('stop' in e for e in CHECK.check_capture(self.root)))
 
 
 if __name__ == '__main__':
