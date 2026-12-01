@@ -473,14 +473,11 @@ fn eclipse_project_name(tree: &SourceTree) -> Result<Option<String>> {
     Ok(Some(name))
 }
 
-// An extension's Eclipse base binding is consumed against the explicit source
-// tree before conversion. Only the compiler's private input drops that control.
+// Bind the extension to the operator's explicit base before the EDT codec
+// consumes the original Eclipse controls in the compiler's private input.
 fn edt_build_source(tree: &SourceTree, base: Option<&SourceTree>) -> Result<SourceTree> {
     const MANIFEST: &str = "DT-INF/PROJECT.PMF";
     const PREFIX: &str = "Base-Project:";
-    const EXTENSION_NATURE: &str = "<nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature>";
-    const CONFIGURATION_NATURE: &str =
-        "<nature>com._1c.g5.v8.dt.core.V8ConfigurationNature</nature>";
     let manifest = std::str::from_utf8(entry(tree, MANIFEST)?.bytes())?;
     let mut bindings = manifest
         .lines()
@@ -505,29 +502,13 @@ fn edt_build_source(tree: &SourceTree, base: Option<&SourceTree>) -> Result<Sour
             "--base does not match EDT Base-Project `{binding}`"
         );
     }
-    let mut entries = Vec::with_capacity(tree.entries().len());
-    for original in tree.entries() {
-        let replacement = match original.path().as_str() {
-            ".settings/translation_storages.yml" => continue,
-            MANIFEST if binding.is_some() => Some(
-                manifest
-                    .split_inclusive('\n')
-                    .filter(|line| !line.starts_with(PREFIX))
-                    .collect::<String>(),
-            ),
-            ".project" if binding.is_some() => {
-                let control = std::str::from_utf8(original.bytes())?;
-                Some(control.replacen(EXTENSION_NATURE, CONFIGURATION_NATURE, 1))
-            }
-            _ => None,
-        };
-        entries.push(if let Some(replacement) = replacement {
-            SourceEntry::from_bytes(original.path().clone(), replacement.into_bytes())?
-        } else {
-            original.clone()
-        });
-    }
-    Ok(SourceTree::new(entries)?)
+    Ok(SourceTree::new(
+        tree.entries()
+            .iter()
+            .filter(|entry| entry.path().as_str() != ".settings/translation_storages.yml")
+            .cloned()
+            .collect(),
+    )?)
 }
 
 pub(crate) struct SourceProfile {
