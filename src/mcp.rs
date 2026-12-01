@@ -593,7 +593,7 @@ struct PreparedImport {
 struct SourceSnapshot {
     files: BTreeMap<String, Vec<u8>>,
     #[cfg(unix)]
-    stamps: BTreeMap<String, FileStamp>,
+    stamps: BTreeMap<String, SourceWitness>,
     /// The entry names of every directory: a file added or renamed within one
     /// tick of the file system's coarse timestamp clock leaves the
     /// directory's stamp unchanged.
@@ -609,6 +609,13 @@ struct FileStamp {
     modified: (i64, i64),
     changed: (i64, i64),
     directory: bool,
+}
+#[cfg(unix)]
+struct SourceWitness {
+    stamp: FileStamp,
+    // Prepared imports release snapshot payloads before the final census.
+    // Keep the content fact when equal metadata can hide a same-tick rewrite.
+    content_digest: Option<sha2::digest::Output<Sha256>>,
 }
 #[cfg(unix)]
 impl FileStamp {
@@ -637,8 +644,9 @@ impl SourceSnapshot {
         Ok(snapshot)
     }
     fn validate(&self, root: &fs::File) -> Result<()> {
-        for (path, stamp) in &self.stamps {
+        for (path, witness) in &self.stamps {
             crate::cancel::check()?;
+            let stamp = &witness.stamp;
             let file = if path.is_empty() {
                 root.try_clone()?
             } else {
@@ -654,6 +662,18 @@ impl SourceSnapshot {
                     "source census changed; retry required"
                 );
             }
+            if !stamp.directory {
+                let expected = witness
+                    .content_digest
+                    .as_ref()
+                    .context("source content witness missing")?;
+                let limit = usize::try_from(stamp.len).context("source input limit")?;
+                let bytes = read_bounded_data(&file, limit)?;
+                ensure!(
+                    &source_content_digest(&bytes)? == expected,
+                    "source census changed; retry required"
+                );
+            }
         }
         Ok(())
     }
@@ -663,6 +683,16 @@ impl SourceSnapshot {
     fn validate(&self, _: &fs::File) -> Result<()> {
         bail!("secure source snapshots require Unix")
     }
+}
+
+#[cfg(unix)]
+fn source_content_digest(bytes: &[u8]) -> Result<sha2::digest::Output<Sha256>> {
+    let mut digest = Sha256::new();
+    for chunk in bytes.chunks(64 * 1024) {
+        crate::cancel::check()?;
+        digest.update(chunk);
+    }
+    Ok(digest.finalize())
 }
 
 #[cfg(unix)]
@@ -724,9 +754,13 @@ fn walk_source(
             *used = used
                 .checked_add(bytes.len())
                 .context("source input limit")?;
-            snapshot
-                .stamps
-                .insert(path.clone(), FileStamp::of(&metadata));
+            snapshot.stamps.insert(
+                path.clone(),
+                SourceWitness {
+                    stamp: FileStamp::of(&metadata),
+                    content_digest: Some(source_content_digest(&bytes)?),
+                },
+            );
             snapshot.files.insert(path, bytes);
         }
     }
@@ -734,7 +768,13 @@ fn walk_source(
         FileStamp::of(&directory.metadata()?) == before,
         "source directory changed during enumeration"
     );
-    snapshot.stamps.insert(prefix.to_string(), before);
+    snapshot.stamps.insert(
+        prefix.to_string(),
+        SourceWitness {
+            stamp: before,
+            content_digest: None,
+        },
+    );
     names.sort();
     snapshot.listings.insert(prefix.to_string(), names);
     Ok(())
@@ -1153,11 +1193,60 @@ mod source_snapshot_tests {
         fs::write(root.join("Ext/New.bsl"), "new local-only module").unwrap();
         for (path, directory) in [("", root.to_path_buf()), ("Ext", root.join("Ext"))] {
             let stamp = FileStamp::of(&fs::metadata(directory).unwrap());
-            snapshot.stamps.insert(path.to_owned(), stamp);
+            snapshot.stamps.get_mut(path).unwrap().stamp = stamp;
         }
         assert!(snapshot.validate(&handle).is_err());
         assert_eq!(snapshot.listings["Ext"], ["Existing.bsl"]);
     }
+
+    fn same_stamp_rewrite(
+        release_payloads: bool,
+        final_bytes: &[u8],
+    ) -> (TestScratch, fs::File, SourceSnapshot) {
+        let root = scratch_root();
+        fs::create_dir(root.join("Ext")).unwrap();
+        let path = root.join("Ext/Existing.bsl");
+        fs::write(&path, b"AAAA").unwrap();
+        let handle = fs::File::open(&root).unwrap();
+        let mut snapshot = SourceSnapshot::capture(&handle).unwrap();
+        assert_eq!(snapshot.files["Ext/Existing.bsl"], b"AAAA");
+        if release_payloads {
+            // prepare_import releases these payloads before retaining the census.
+            snapshot.files.clear();
+            assert!(snapshot.files.is_empty());
+        }
+        fs::write(&path, b"BBBB").unwrap();
+        fs::write(&path, final_bytes).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 4);
+        assert_eq!(snapshot.listings["Ext"], ["Existing.bsl"]);
+        // Model aliased coarse-clock metadata without timing assumptions or
+        // attempting to restore ctime. Keep the original content expectation.
+        for (relative, witness) in &mut snapshot.stamps {
+            witness.stamp = FileStamp::of(&fs::metadata(root.join(relative)).unwrap());
+        }
+        (root, handle, snapshot)
+    }
+
+    #[test]
+    fn same_stamp_content_drift_invalidates_snapshot() {
+        let (_root, handle, snapshot) = same_stamp_rewrite(false, b"BBBB");
+        assert!(snapshot.validate(&handle).is_err());
+    }
+
+    #[test]
+    fn same_stamp_content_drift_after_payload_release_invalidates_snapshot() {
+        let (_root, handle, snapshot) = same_stamp_rewrite(true, b"BBBB");
+        assert!(snapshot.validate(&handle).is_err());
+    }
+
+    #[test]
+    fn same_stamp_identical_final_bytes_validate() {
+        for release_payloads in [false, true] {
+            let (_root, handle, snapshot) = same_stamp_rewrite(release_payloads, b"AAAA");
+            snapshot.validate(&handle).unwrap();
+        }
+    }
+
     #[test]
     fn outside_root_symlinks_are_refused() {
         let root = scratch_root();
