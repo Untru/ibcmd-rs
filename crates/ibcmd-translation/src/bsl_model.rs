@@ -41,6 +41,13 @@ pub struct BslModelChange {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BslModelVariableRename {
+    /// Dictionary key prefix for this declaration's scope and kind.
+    pub scope: String,
+    pub binding: BslModelChange,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BslModelDiagnostic {
     pub line: usize,
     pub key: Option<String>,
@@ -52,6 +59,8 @@ pub struct BslModelOutput {
     pub text: String,
     /// All resolved method declarations, including unchanged bindings.
     pub methods: Vec<BslModelChange>,
+    /// Renamed module variables, local variables and parameters.
+    pub variable_renames: Vec<BslModelVariableRename>,
     pub diagnostics: Vec<BslModelDiagnostic>,
 }
 
@@ -76,6 +85,12 @@ struct ModulePlan {
     methods: Names,
     variables: Names,
     locals: Vec<Names>,
+    findings: ModelFindings,
+}
+
+#[derive(Default)]
+struct ModelFindings {
+    variable_renames: Vec<BslModelVariableRename>,
     diagnostics: Vec<BslModelDiagnostic>,
 }
 
@@ -160,7 +175,7 @@ pub fn translate_bsl_model(
                 options,
             };
             let mut edits = BTreeMap::new();
-            let mut diagnostics = plan.diagnostics.clone();
+            let mut diagnostics = plan.findings.diagnostics.clone();
             query::plan(&lookup, syntax, &mut edits, &mut diagnostics)?;
             for index in 0..syntax.tokens.len() {
                 if let Some(replacement) = rewrite_token(
@@ -183,6 +198,7 @@ pub fn translate_bsl_model(
                         target: plan.methods[&method.name.to_lowercase()].clone(),
                     })
                     .collect(),
+                variable_renames: plan.findings.variable_renames.clone(),
                 diagnostics,
             })
         })
@@ -212,19 +228,24 @@ impl ModelLookup<'_, '_> {
     }
 
     fn plan(&self, syntax: &Parsed<'_>) -> Result<ModulePlan, BslModelError> {
-        let mut diagnostics = Vec::new();
+        let mut findings = ModelFindings::default();
         let mut methods = Names::new();
         for method in &syntax.methods {
             let key = format!("Method.{}.Name", method.name);
-            let value = self.name(&key, method.name, syntax.line(method.at), &mut diagnostics)?;
+            let value = self.name(
+                &key,
+                method.name,
+                syntax.line(method.at),
+                &mut findings.diagnostics,
+            )?;
             methods.insert(method.name.to_lowercase(), value);
         }
         self.check_collision(&methods, 1, "methods")?;
-        let variables = self.scope_names(syntax, &syntax.module, None, &mut diagnostics)?;
+        let variables = self.scope_names(syntax, &syntax.module, None, &mut findings)?;
         let mut locals = Vec::new();
         for method in &syntax.methods {
             let names =
-                self.scope_names(syntax, &method.scope, Some(method.name), &mut diagnostics)?;
+                self.scope_names(syntax, &method.scope, Some(method.name), &mut findings)?;
             for (source, target) in &names {
                 if variables.iter().any(|(global, value)| {
                     global != source
@@ -244,7 +265,7 @@ impl ModelLookup<'_, '_> {
             methods,
             variables,
             locals,
-            diagnostics,
+            findings,
         })
     }
 
@@ -253,7 +274,7 @@ impl ModelLookup<'_, '_> {
         syntax: &Parsed<'_>,
         scope: &Scope<'_>,
         method: Option<&str>,
-        diagnostics: &mut Vec<BslModelDiagnostic>,
+        findings: &mut ModelFindings,
     ) -> Result<Names, BslModelError> {
         let mut names = Names::new();
         for (folded, symbol) in &scope.symbols {
@@ -261,12 +282,26 @@ impl ModelLookup<'_, '_> {
                 SymbolKind::Parameter => "Param",
                 SymbolKind::Variable => "Var",
             };
-            let key = if let Some(method) = method {
-                format!("Method.{method}.{class}.{}.Name", symbol.name)
-            } else {
-                format!("{class}.{}.Name", symbol.name)
-            };
-            let target = self.name(&key, symbol.name, syntax.line(symbol.at), diagnostics)?;
+            let prefix = method.map_or_else(
+                || class.to_owned(),
+                |method| format!("Method.{method}.{class}"),
+            );
+            let key = format!("{prefix}.{}.Name", symbol.name);
+            let target = self.name(
+                &key,
+                symbol.name,
+                syntax.line(symbol.at),
+                &mut findings.diagnostics,
+            )?;
+            if target != symbol.name {
+                findings.variable_renames.push(BslModelVariableRename {
+                    scope: prefix,
+                    binding: BslModelChange {
+                        source: symbol.name.to_owned(),
+                        target: target.clone(),
+                    },
+                });
+            }
             names.insert(folded.clone(), target);
         }
         self.check_collision(&names, 1, method.unwrap_or("module variables"))?;

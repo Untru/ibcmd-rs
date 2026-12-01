@@ -1,6 +1,7 @@
 use ibcmd_edt::TranslationSourceFormat::{DesignerXml, Edt};
 use ibcmd_translation::{
-    DictionaryProject, KeyCase, ModelTreeInput, ModelTreeOptions, Storage, translate_model_trees,
+    DictionaryProject, KeyCase, ModelTreeChange, ModelTreeInput, ModelTreeOptions, Storage,
+    translate_model_trees,
 };
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 
@@ -64,6 +65,71 @@ const FORM_BSL: &str = "Процедура ОбновитьСписок()\n\tС�
 const DESIGNER_CONFIGURATION: &str = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration uuid="c2022924-410c-4b11-a998-2870154afc4c"><Properties><Name>Configuration</Name><ScriptVariant>Russian</ScriptVariant><DefaultLanguage>Language.Russian</DefaultLanguage></Properties><ChildObjects><Language>English</Language><Catalog>CorpusList</Catalog></ChildObjects></Configuration></MetaDataObject>"#;
 const DESIGNER_LANGUAGE: &str = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Language uuid="b7b98933-1d75-4762-9aae-cd01e39a07a9"><Properties><Name>English</Name><LanguageCode>en</LanguageCode></Properties></Language></MetaDataObject>"#;
 const EDT_CONFIGURATION: &str = r#"<Configuration><name>Configuration</name><scriptVariant>Russian</scriptVariant><defaultLanguage>Language.Russian</defaultLanguage><languages><name>English</name><languageCode>en</languageCode></languages><catalogs>Catalog.CorpusList</catalogs></Configuration>"#;
+
+#[test]
+fn reports_scoped_bsl_renames_with_their_dictionary_keys_in_both_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("src/CommonModules/Orders");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("Module_en.trans"),
+        concat!(
+            "Method.Caption.Name=Caption\n",
+            "Var.Итог.Name=Total\n",
+            "Method.Caption.Param.Запись.Name=Record\n",
+            "Method.Caption.Var.Итог.Name=Subtotal\n",
+        ),
+    )
+    .unwrap();
+    let projects = [DictionaryProject::read(temp.path(), "Base").unwrap()];
+    let module = "Var Итог;\nFunction Caption(Запись) Export\n    Var Итог;\n    Итог = Запись;\n    Return Итог;\nEndFunction\n";
+    let designer_path = "CommonModules/Orders/Ext/Module.bsl";
+    let designer = tree(&[
+        ("Configuration.xml", DESIGNER_CONFIGURATION),
+        ("Languages/English.xml", DESIGNER_LANGUAGE),
+        (designer_path, module),
+    ]);
+    let edt_path = "src/CommonModules/Orders/Module.bsl";
+    let edt = tree(&[
+        ("src/Configuration/Configuration.mdo", EDT_CONFIGURATION),
+        (edt_path, module),
+    ]);
+
+    for (format, source, path) in [
+        (DesignerXml, &designer, designer_path),
+        (Edt, &edt, edt_path),
+    ] {
+        let output = translate_model_trees(
+            &[ModelTreeInput {
+                owner: "Base",
+                base_owner: None,
+                format,
+                source,
+            }],
+            &projects,
+            &options(),
+        )
+        .unwrap();
+        let expected = [
+            ("Var.Итог", "Var.Total"),
+            ("Method.Caption.Param.Запись", "Method.Caption.Param.Record"),
+            ("Method.Caption.Var.Итог", "Method.Caption.Var.Subtotal"),
+        ]
+        .map(|(source, target)| ModelTreeChange {
+            owner: "Base".to_owned(),
+            source: format!("CommonModules/Orders/Module.{source}"),
+            target: format!("CommonModules/Orders/Module.{target}"),
+            source_path: SourcePath::new(path).unwrap(),
+            dictionary_key: format!("{source}.Name"),
+        });
+        assert_eq!(output.changes, expected);
+        assert!(output.diagnostics.is_empty());
+        assert_eq!(
+            text(&output.trees[0], path),
+            "Var Total;\nFunction Caption(Record) Export\n    Var Subtotal;\n    Subtotal = Record;\n    Return Subtotal;\nEndFunction\n"
+        );
+    }
+}
 
 #[test]
 fn changes_configuration_language_without_rewriting_extension_checks() {

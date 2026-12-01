@@ -15,7 +15,8 @@ pub use bsl::{
 };
 pub use bsl_model::{
     BslCommonModule, BslModelChange, BslModelDiagnostic, BslModelError, BslModelModule,
-    BslModelOptions, BslModelOutput, BslModelReference, translate_bsl_model,
+    BslModelOptions, BslModelOutput, BslModelReference, BslModelVariableRename,
+    translate_bsl_model,
 };
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
