@@ -1,5 +1,34 @@
 ## ADDED Requirements
 
+### Requirement: Shared first-publication plan
+
+The first-application planner SHALL derive one backend-independent output
+snapshot from the validated stage and the measured bootstrap generator.
+It SHALL bind its input fingerprint, preserve staged payloads and attributes,
+consume ConfigSave, and include service and schema changes together.
+Executors SHALL check that preimage before writing and the complete planned
+postconditions before publication. A backend-specific timestamp SHALL be
+provided explicitly; a timestamp from another backend SHALL be refused.
+
+#### Scenario: A first stage needs no application tables
+
+- **WHEN** a valid first stage contains languages and common modules
+- **THEN** the plan contains Config, derived SI and mobile version state
+- **AND** unrelated source rows and the input snapshot remain unchanged
+- **AND** there is no fabricated old configuration generation
+
+#### Scenario: A derived cache spans native storage parts
+
+- **WHEN** a logical service payload exceeds one native storage part
+- **THEN** the plan splits it into contiguous parts carrying the total size
+- **AND** it imposes no limit on the logical payload size or part count
+
+#### Scenario: Bootstrap cannot account for a metadata family
+
+- **WHEN** the bootstrap generator cannot build the family's schema or caches
+- **THEN** planning fails before returning a publishable output
+- **AND** no executor substitutes a promotion-only result or native fallback
+
 ### Requirement: Explicit initial configuration state
 
 The shared apply snapshot SHALL distinguish an empty active configuration

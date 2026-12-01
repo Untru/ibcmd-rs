@@ -14,6 +14,8 @@ pub use ibcmd_schema::metadata_kind::{
 };
 
 pub mod configuration_rows {
+    /// Import's removal list; a first publication consumes its empty marker.
+    pub const DELETED: &str = "deleted";
     pub const ROOT: &str = "root";
     pub const VERSION: &str = "version";
     pub const VERSIONS: &str = "versions";

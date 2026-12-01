@@ -7,6 +7,7 @@
 //! `run_command`, stays in the root.
 
 pub mod mssql_config_apply;
+pub mod portable;
 pub mod restructure;
 pub mod snapshot;
 
