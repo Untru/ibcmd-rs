@@ -1,5 +1,6 @@
 mod xml;
 
+use crate::xml_apply::registered_languages;
 use crate::{
     BslCommonModule, BslModelChange, BslModelModule, BslModelOptions, BslModelReference,
     DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, resolve, translate_bsl_model,
@@ -90,7 +91,14 @@ pub fn translate_model_trees(
     let mut diagnostics = Vec::new();
     let mut declarations = Vec::new();
     let mut modules = Vec::new();
-    let mut languages = vec![None; inputs.len()];
+    let languages = inputs
+        .iter()
+        .map(|input| {
+            registered_languages(input.source, input.format)
+                .map(|mut languages| languages.remove("en"))
+                .map_err(|error| format!("{}: {error}", input.owner))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     for (owner, input) in inputs.iter().enumerate() {
         for file in input.source.entries() {
             let path = file.path();
@@ -107,24 +115,14 @@ pub fn translate_model_trees(
             };
             match resource.kind {
                 TranslationResourceKind::Metadata => {
-                    let document = XmlReader::from_slice(file.bytes())
-                        .map_err(|error| located(input, path, error))?;
                     if resource.dictionary_path.as_str() == "Configuration/Configuration" {
-                        if input.format == TranslationSourceFormat::Edt {
-                            languages[owner] = xml::edt_language(document.root(), "en");
-                        }
                         continue;
                     }
+                    let document = XmlReader::from_slice(file.bytes())
+                        .map_err(|error| located(input, path, error))?;
                     let found = xml::declarations(document.root(), input.format, &resource)
                         .map_err(|reason| located(input, path, reason))?;
                     for node in found {
-                        if input.format == TranslationSourceFormat::DesignerXml
-                            && node.qualified.starts_with("Language.")
-                            && xml::designer_language(node.properties, "en")
-                        {
-                            languages[owner] =
-                                node.qualified.strip_prefix("Language.").map(str::to_owned);
-                        }
                         let mut declaration = Declaration {
                             owner,
                             path: path.clone(),
@@ -213,7 +211,7 @@ pub fn translate_model_trees(
         }
     }
 
-    bind_adoption(inputs, &dependencies, &mut declarations)?;
+    let adoptions = bind_adoption(inputs, &dependencies, &mut declarations)?;
     let mut changes = plan_names(inputs, &dependencies, &declarations)?;
     for module in &mut modules {
         if let Some(name) = module
@@ -330,16 +328,8 @@ pub fn translate_model_trees(
                 let module = &modules[*index];
                 let mut text = bsl[*index].text.clone();
                 if input.base_owner.is_some() {
-                    let declaration = module_declaration(module, &declarations);
-                    let base = declaration
-                        .and_then(|i| declarations[i].borrowed.as_deref())
-                        .and_then(|uuid| {
-                            dependencies[owner].iter().skip(1).find_map(|base| {
-                                declarations.iter().position(|item| {
-                                    item.owner == *base && item.uuid.as_deref() == Some(uuid)
-                                })
-                            })
-                        })
+                    let base = module_declaration(module, &declarations)
+                        .and_then(|declaration| adoptions[declaration])
                         .and_then(|base| {
                             modules.iter().position(|module| {
                                 module_declaration(module, &declarations) == Some(base)
@@ -451,11 +441,11 @@ fn bind_adoption(
     inputs: &[ModelTreeInput<'_>],
     dependencies: &[Vec<usize>],
     declarations: &mut [Declaration],
-) -> Result<(), String> {
+) -> Result<Vec<Option<usize>>, String> {
     let mut ordered = (0..declarations.len()).collect::<Vec<_>>();
     ordered.sort_by_key(|i| dependencies[declarations[*i].owner].len());
-    for i in ordered {
-        let declaration = &declarations[i];
+    let mut adoptions = vec![None; declarations.len()];
+    for (i, declaration) in declarations.iter().enumerate() {
         let Some(uuid) = declaration.borrowed.as_deref() else {
             continue;
         };
@@ -467,7 +457,7 @@ fn bind_adoption(
             .find_map(|base| {
                 declarations
                     .iter()
-                    .find(|other| other.owner == *base && other.uuid.as_deref() == Some(uuid))
+                    .position(|other| other.owner == *base && other.uuid.as_deref() == Some(uuid))
             })
             .ok_or_else(|| {
                 located(
@@ -476,6 +466,57 @@ fn bind_adoption(
                     format!("unresolved adopted object UUID {uuid}"),
                 )
             })?;
+        adoptions[i] = Some(base);
+    }
+    let origin = |mut declaration: usize| {
+        while let Some(base) = adoptions[declaration] {
+            declaration = base;
+        }
+        declaration
+    };
+    for i in ordered {
+        let Some(base) = adoptions[i] else {
+            continue;
+        };
+        let declaration = &declarations[i];
+        let base = &declarations[base];
+        let input = &inputs[declaration.owner];
+        let path = &declaration.path;
+        let (family, parent) = declaration_shape(&declaration.source);
+        let (base_family, base_parent) = declaration_shape(&base.source);
+        if family != base_family || parent.is_some() != base_parent.is_some() {
+            return Err(located(
+                input,
+                path,
+                format!(
+                    "adopted metadata family mismatch: {} refers to {}",
+                    declaration.source, base.source
+                ),
+            ));
+        }
+        if let (Some(parent), Some(base_parent)) = (parent, base_parent) {
+            let parent_index = |owner, name: &str| {
+                let folded = name.to_lowercase();
+                declarations
+                    .iter()
+                    .position(|item| item.owner == owner && item.source.to_lowercase() == folded)
+            };
+            let same_parent = parent_index(declaration.owner, parent)
+                .zip(parent_index(base.owner, base_parent))
+                .is_some_and(|(parent, base_parent)| {
+                    adoptions[parent].is_some() && origin(parent) == origin(base_parent)
+                });
+            if !same_parent {
+                return Err(located(
+                    input,
+                    path,
+                    format!(
+                        "adopted metadata parent mismatch: {} refers to {}",
+                        declaration.source, base.source
+                    ),
+                ));
+            }
+        }
         if declaration.explicit && declaration.target != base.target {
             return Err(located(
                 input,
@@ -488,7 +529,14 @@ fn bind_adoption(
         }
         declarations[i].target = base.target.clone();
     }
-    Ok(())
+    Ok(adoptions)
+}
+
+fn declaration_shape(source: &str) -> (&str, Option<&str>) {
+    let (prefix, _) = source.rsplit_once('.').expect("qualified declaration");
+    prefix
+        .rsplit_once('.')
+        .map_or((prefix, None), |(parent, family)| (family, Some(parent)))
 }
 
 fn plan_names(
