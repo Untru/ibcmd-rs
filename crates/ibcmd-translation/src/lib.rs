@@ -1,8 +1,10 @@
 //! Storage formats and ordered lookup for 1C translation projects.
 
+mod bsl;
 mod properties;
 mod settings;
 
+pub use bsl::{NstrError, NstrFinding, NstrOptions, NstrStatus, NstrTranslation, translate_nstr};
 pub use settings::StoragePreferences;
 
 use quick_xml::Reader;
