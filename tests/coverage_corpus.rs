@@ -21,10 +21,10 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub(crate) use crate::coverage_compare::{TempDirectory, cf_export, read_tree};
 use crate::coverage_compare::{
     Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
 };
+pub(crate) use crate::coverage_compare::{TempDirectory, cf_export, read_tree};
 
 #[test]
 fn release_070_writer_witnesses_match_complete_native_files() {
