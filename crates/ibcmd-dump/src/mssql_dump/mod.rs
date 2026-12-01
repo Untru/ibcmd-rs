@@ -9141,8 +9141,8 @@ fn parse_flowchart_font_tuple(text: &str) -> Option<FlowchartFont> {
             let reference = split_1c_braced_fields(fields.get(3)?, 0)?
                 .first()
                 .and_then(|code| code.trim().parse::<i32>().ok())
-                .and_then(style_item::order_and_name)
-                .map(|(_, name)| format!("style:{name}"))?;
+                .and_then(style_item::font_by_code)
+                .map(|item| format!("style:{}", item.name))?;
             (reference, "StyleItem")
         }
         "3" => {
@@ -37254,11 +37254,17 @@ fn style_body_item_name(
     None
 }
 
-fn style_body_ref_name(ref_value: &str, object_refs: &BTreeMap<String, String>) -> Option<String> {
+fn style_body_ref_name(
+    ref_value: &str,
+    object_refs: &BTreeMap<String, String>,
+    lookup: fn(i32) -> Option<ibcmd_1c_vocab::style_item::StyleItem>,
+) -> Option<String> {
     let fields = split_1c_braced_fields(ref_value, 0)?;
     if fields.len() == 1 {
         let code = fields.first()?.trim().parse::<i32>().ok()?;
-        return style_item::order_and_name(code).map(|(_, name)| format!("style:{name}"));
+        // The expected kind is the caller's: a border code in a colour or font
+        // reference is not that reference, and must stay unresolved.
+        return lookup(code).map(|item| format!("style:{}", item.name));
     }
     if fields.first()?.trim() == "0" {
         let uuid = parse_uuid_field(fields.get(1)?.trim())?;
@@ -37293,7 +37299,7 @@ fn parse_style_body_color_value(
     match variant {
         0 => parse_moxel_direct_color(&code.to_string()),
         2 => spellings::web(code),
-        3 => style_body_ref_name(fields.get(2)?, object_refs),
+        3 => style_body_ref_name(fields.get(2)?, object_refs, style_item::color_by_code),
         _ => None,
     }
 }
@@ -37328,7 +37334,10 @@ fn parse_style_body_font_xml(
         return None;
     }
     let mut attrs = Vec::<(&str, String)>::new();
-    attrs.push(("ref", style_body_ref_name(fields.get(3)?, object_refs)?));
+    attrs.push((
+        "ref",
+        style_body_ref_name(fields.get(3)?, object_refs, style_item::font_by_code)?,
+    ));
 
     let mask = fields.get(2)?.trim().parse::<u32>().ok()?;
     let mut cursor = 4usize;
@@ -37374,7 +37383,7 @@ fn parse_style_body_border_xml(
     if fields.first()?.trim() != STYLE_BODY_BORDER_TAG {
         return None;
     }
-    let reference = style_body_ref_name(fields.get(2)?, object_refs)?;
+    let reference = style_body_ref_name(fields.get(2)?, object_refs, style_item::by_code)?;
     Some(format_empty_style_body_value(
         "Border",
         &[("ref", reference)],
@@ -37453,7 +37462,7 @@ fn parse_style_color_value(value: &str) -> Option<String> {
         // of them is refused below rather than written as a bare code.
         1 => spellings::win(code),
         2 => spellings::web(code),
-        3 => style_item::order_and_name(code).map(|(_, name)| format!("style:{name}")),
+        3 => style_item::color_by_code(code).map(|item| format!("style:{}", item.name)),
         // The automatic colour names no value: the platform writes `auto`.
         4 => Some("auto".to_owned()),
         _ => None,
@@ -37610,9 +37619,9 @@ fn parse_style_font_value_xml(value: &str) -> String {
             if let Some(code) = raw_fields
                 .first()
                 .and_then(|field| field.trim().parse::<i32>().ok())
-                && let Some((_, name)) = style_item::order_and_name(code)
+                && let Some(item) = style_item::font_by_code(code)
             {
-                attrs.push(("ref", format!("style:{name}")));
+                attrs.push(("ref", format!("style:{}", item.name)));
             }
         }
         let mask = font_fields
