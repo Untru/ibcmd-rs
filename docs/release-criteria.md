@@ -8,14 +8,25 @@ platform oracle are outside that boundary.
 ## Required merge checks
 
 The `Offline E2E` workflow is the source of merge evidence. Repository branch
-rules must require all four named checks:
+rules must require these three named checks:
 
 - `OpenSpec (strict)`;
 - `Quality`;
-- `Offline matrix (Linux)`;
 - `Offline matrix (Windows)`.
 
-The matrix fetches the locked dependency set once and then sets
+Every PR runs the focused `coverage_round_trip` target on Windows x64
+alongside OpenSpec and Quality. It writes and re-exports the
+pinned combined Coverage configurations via CF and disposable file infobases,
+and CFE, EPF and ERF via their containers. It compares the result against the
+native XML, including the established CF class fallback for a refused
+combined configuration. The report distinguishes known, resolved, and
+new/changed gaps. Only an unchanged exact baseline entry is accepted; a
+regression or an incomplete run fails after any available report/log is
+published. No production database or platform is required. Use
+`cargo xtask pr-ci` for the same test on one host.
+
+On pushes to master and manual runs the separate **Full offline matrix**
+fetches the locked dependency set once and then sets
 `CARGO_NET_OFFLINE=true` for compilation, tests, release build, and SBOM
 generation. It runs:
 
@@ -33,22 +44,20 @@ generation. It runs:
 8. a release-binary boundary audit with an empty child-process `PATH` and all
    known 1C/Java discovery variables removed.
 
-On a pull request the matrix skips the steps the changed files cannot
-affect (`scripts/ci_scope.py`, see `docs/testing.md`); the job always runs,
-so the four required checks always report. On a pull request the release
-binary is built and audited (item 8, the SBOM and packaging) on Linux x86_64
-only, and Windows PowerShell 5.1 validates the corpus only when its inputs
-change; every push to master builds and audits the release binary on all
-four targets and runs Windows PowerShell 5.1 on Windows, and `Standalone
-Release` builds, packages and audits all four targets again. The root library's unit tests
+Full runs build and audit the release binary on all four targets and
+run Windows PowerShell 5.1 on Windows. `Standalone Release` still builds,
+packages and audits all four targets again. The root library's unit tests
 run in full on every target; the research
 probes and the live database tests are behind the `research-corpus-tests` and
 `mssql-live-tests` features, which these gates never enable.
 
 GitHub Actions can report these checks but cannot make them mandatory by
-itself. After the workflow exists on the default branch, the branch protection
-rule or repository ruleset must require the four check names above and reject
-force-push bypasses for ordinary contributors.
+itself. For #822, verify that the three checks above pass on the Windows-only
+PR before the owner retires only the previous `Offline matrix (Linux)`
+requirement. The Windows, Quality and OpenSpec names, strict up-to-date checks
+and all other protection settings remain in force. Linux still runs in the
+full matrix; do not substitute a skipped or placeholder check for retirement
+of the old requirement.
 
 ## Milestone check before tagging
 
