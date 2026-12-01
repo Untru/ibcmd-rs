@@ -68,6 +68,8 @@ pub struct StagedImage {
 pub struct Inputs {
     /// `SchemaStorage.CurrentSchema` of `SchemaID 0`.
     pub schema: Vec<u8>,
+    /// The companion SQL schema, used to verify the restored short index format.
+    pub serialized_schema: Option<Vec<u8>>,
     /// `Params.DBNames`, as stored.
     pub main_names: Vec<u8>,
     /// `Params.DBNames-Ext-*`, as stored, by row name.
@@ -310,6 +312,7 @@ pub struct Plan {
     /// The new `DBNamesVersion-DBNames` row.
     pub names_version_row: Vec<u8>,
     pub old_schema_sha256: String,
+    pub old_serialized_schema_sha256: Option<String>,
     /// Size and SHA-256 (hex) of the stored `DBNames` row the plan was made from.
     pub old_names_size: usize,
     pub old_names_sha256: String,
@@ -431,6 +434,16 @@ impl ObjectPlan {
 }
 
 impl Plan {
+    pub(super) fn serialized_schema_drift(&self) -> Option<String> {
+        let hash = self.old_serialized_schema_sha256.as_ref()?;
+        Some(format!(
+            "(SELECT COUNT_BIG(*) FROM dbo.DBSchema WITH (UPDLOCK, HOLDLOCK) \
+             WHERE CONVERT(varchar(64), HASHBYTES('SHA2_256', SerializedData), 2) = '{}') <> 1 \
+             OR (SELECT COUNT_BIG(*) FROM dbo.DBSchema WITH (UPDLOCK, HOLDLOCK)) <> 1",
+            hash.to_ascii_uppercase()
+        ))
+    }
+
     /// Every physical table of every rebuilt object.
     pub fn tables(&self) -> impl Iterator<Item = &TablePlan> {
         self.objects.iter().flat_map(|object| object.tables.iter())
@@ -1078,7 +1091,8 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         .collect();
     check_deleted(&inputs.staged, &removed_everywhere)?;
 
-    let schema = DbSchema::parse(&inputs.schema).context("the stored DBSchema")?;
+    let schema = DbSchema::for_apply(&inputs.schema, inputs.serialized_schema.as_deref())
+        .context("the stored main schema")?;
     let main_names = DbNames::parse_row(&inputs.main_names).context("the stored DBNames")?;
     let extension_names = inputs
         .extension_names
@@ -1348,6 +1362,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         new_names_row,
         names_version_row: version_row(&version),
         old_schema_sha256: sha256_hex(&inputs.schema),
+        old_serialized_schema_sha256: inputs.serialized_schema.as_deref().map(sha256_hex),
         old_names_size: inputs.main_names.len(),
         old_names_sha256: sha256_hex(&inputs.main_names),
         method: options.method,
@@ -2535,6 +2550,15 @@ impl Plan {
             Vec::new(),
             None,
         );
+        if let Some(predicate) = self.serialized_schema_drift() {
+            push(
+                Phase::Guard,
+                "DBSchema has not changed".to_owned(),
+                format!("IF {predicate} THROW 51000, 'DBSchema has changed', 1;"),
+                Vec::new(),
+                None,
+            );
+        }
         if self.method == Method::AlterAdd {
             for object in &self.objects {
                 for added in &object.alter {

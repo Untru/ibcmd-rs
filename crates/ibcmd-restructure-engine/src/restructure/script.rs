@@ -213,6 +213,14 @@ impl Plan {
             code::SCHEMA_DRIFTED,
             "SchemaStorage is not idle or its schema is not the one the restructure was planned from",
         );
+        if let Some(predicate) = self.serialized_schema_drift() {
+            assert_that(
+                &mut sql,
+                &predicate,
+                code::SCHEMA_DRIFTED,
+                "DBSchema has changed",
+            );
+        }
         assert_that(
             &mut sql,
             &format!(
