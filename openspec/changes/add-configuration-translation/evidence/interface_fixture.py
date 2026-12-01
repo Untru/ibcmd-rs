@@ -96,7 +96,7 @@ def verify(edt, dictionary, exported):
         edt_module = edt / "src/CommonModules" / name
         dictionary_module = dictionary / "src/CommonModules" / name
         source_bsl = read(edt_module / "Module.bsl")
-        if """NStr("en = 'Order %1'")""" not in source_bsl:
+        if nstr_variants(source_bsl) != {"en": "Order %1"}:
             raise ValueError(f"{name} does not retain the English-only NStr")
 
         for lang, expected in (("ro", romanian), ("ru", russian)):

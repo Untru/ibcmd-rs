@@ -71,11 +71,17 @@ def create_pair(destination):
         extension_properties = ''
         extension_element = ''
         if extension:
-            extension_properties = '<ObjectBelonging>Adopted</ObjectBelonging><Version>1.0.0.1</Version>'
+            extension_properties = (
+                '<ObjectBelonging>Adopted</ObjectBelonging>'
+                '<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>'
+                '<NamePrefix>PairExtension_</NamePrefix><Version>1.0.0.1</Version>'
+            )
             extension_element = (
                 '<objectBelonging>Adopted</objectBelonging>'
                 '<extension xsi:type="mdclassExtension:ConfigurationExtension">'
-                '<defaultLanguage>Checked</defaultLanguage></extension><version>1.0.0.1</version>'
+                '<defaultLanguage>Checked</defaultLanguage></extension>'
+                '<configurationExtensionPurpose>Customization</configurationExtensionPurpose>'
+                '<namePrefix>PairExtension_</namePrefix><version>1.0.0.1</version>'
             )
         configuration = designer_object("Configuration", owner, extension_properties + root_properties)
         configuration = configuration.replace("</Configuration>", f"<ChildObjects>{children}</ChildObjects></Configuration>")
@@ -94,6 +100,16 @@ def create_pair(destination):
         if extension:
             pmf += f"Base-Project: {BASE}\n"
         write(edt / "DT-INF/PROJECT.PMF", pmf)
+        project_kind = "V8ExtensionNature" if extension else "V8ConfigurationNature"
+        write(edt / ".project", (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<projectDescription><name>{owner}</name><comment/><projects/>'
+            '<buildSpec><buildCommand><name>org.eclipse.xtext.ui.shared.xtextBuilder</name>'
+            '<arguments/></buildCommand></buildSpec><natures>'
+            f'<nature>com._1c.g5.v8.dt.core.{project_kind}</nature>'
+            '<nature>org.eclipse.xtext.ui.shared.xtextNature</nature>'
+            '</natures></projectDescription>\n'
+        ))
         write(designer / f"CommonModules/{module}.xml", designer_object(
             "CommonModule", module,
             '<Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Order</v8:content></v8:item></Synonym>',

@@ -88,9 +88,12 @@ Choose exactly one action: `--dry-run`, `--output <new-dir>`, or
 `--build <new.cf|new.cfe> --platform <version>`. `--json` writes a report
 to stdout on success or failure. Failed validation or publication returns
 exit code 2. `--strict` treats missing and empty entries and unsupported
-resources as blocking. A base used for language or reference resolution is
-read-only. Publish all edited inputs in one transaction if the requested
-model conversion writes multiple related trees.
+resources as blocking. The first CLI action edits one input tree. A base
+used for language or reference resolution is read-only. If the model plan
+requires editing that base or another project not supplied as writable,
+the CLI refuses publication. The downstream model planner may evaluate
+several related writable trees together. Any future CLI mode exposing
+that aggregate must publish all of its outputs as one transaction.
 
 Preview reports addressed edits, skipped resources, missing values and
 blocking problems without changing any input or output tree. A missing
