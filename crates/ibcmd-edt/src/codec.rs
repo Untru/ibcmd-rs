@@ -123,15 +123,22 @@ pub(crate) fn project_version_bytes(
     Ok(base_seen)
 }
 
-pub(crate) fn validate_base_project(
+pub(crate) fn validate_project_root(
     has_base: bool,
+    extension_nature: bool,
     config: &Configuration,
 ) -> Result<(), EdtError> {
-    if has_base
-        && !morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties)
-    {
+    let extension =
+        morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties);
+    if has_base && !extension {
         return Err(EdtError::new(
             "PROJECT.PMF Base-Project requires an extension configuration root",
+        ));
+    }
+    // The generic ConfigurationNature is also emitted for converted extensions.
+    if extension_nature && !extension {
+        return Err(EdtError::new(
+            "Eclipse project nature V8ExtensionNature requires an extension configuration root",
         ));
     }
     Ok(())
@@ -162,13 +169,14 @@ pub(crate) fn project_designer_script_default(config: &mut Configuration) {
     }
 }
 
-fn validate_controls(tree: &SourceTree) -> Result<(), EdtError> {
+fn validate_controls(tree: &SourceTree) -> Result<bool, EdtError> {
+    let mut extension_nature = false;
     for e in tree.entries() {
-        validate_control(e.path().as_str(), e.bytes())?;
+        extension_nature |= validate_control(e.path().as_str(), e.bytes())?;
     }
-    Ok(())
+    Ok(extension_nature)
 }
-pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError> {
+pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<bool, EdtError> {
     match path {
         ".settings/org.eclipse.core.resources.prefs" => {
             let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
@@ -240,6 +248,7 @@ pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError>
                 return Err(EdtError::new("unexpected Eclipse project root"));
             }
             let mut fields = BTreeSet::new();
+            let mut extension_nature = false;
             for field in elements(doc.root())? {
                 let name = field.name().local();
                 if !fields.insert(name) {
@@ -337,6 +346,7 @@ pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError>
                         {
                             return Err(EdtError::new("unsupported Eclipse project natures"));
                         }
+                        extension_nature = extension;
                     }
                     _ => return Err(EdtError::new("unknown Eclipse project control field")),
                 }
@@ -347,10 +357,11 @@ pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError>
             {
                 return Err(EdtError::new("incomplete Eclipse project description"));
             }
+            return Ok(extension_nature);
         }
         _ => {}
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Stage only a validated, immutable snapshot. Borrowed readers never see the
@@ -739,7 +750,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     let v = options(o)?;
     let has_base = project_version(project.tree(), o, v)?;
     bounded::validate_tree(project.tree())?;
-    validate_controls(project.tree())?;
+    let extension_nature = validate_controls(project.tree())?;
     let stage = tempfile::Builder::new()
         .prefix("ibcmd-edt-")
         .tempdir()
@@ -759,7 +770,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .map_err(EdtError::source)?;
     }
     let mut config = read_codec(Format::Edt, &edt_root, v)?;
-    validate_base_project(has_base, &config)?;
+    validate_project_root(has_base, extension_nature, &config)?;
     let iface_files =
         interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
