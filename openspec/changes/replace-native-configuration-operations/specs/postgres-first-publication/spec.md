@@ -39,3 +39,26 @@ overwrite later work, and SHALL restore the captured initial state atomically.
 - **WHEN** a committed first publication is recovered from its artifact
 - **THEN** exact preimages SHALL be restored and owned new tables removed
 - **AND** a modified postimage SHALL be refused before recovery writes.
+
+### Requirement: PostgreSQL physical identifiers remain exact
+
+Discovered PostgreSQL catalog identifiers SHALL retain exact case and be
+safely quoted through locking, reads, fingerprints and recovery. Logical
+native DDL names SHALL be converted explicitly at the renderer boundary.
+Distinct physical names SHALL never be merged by case folding. Apply and
+recovery SHALL compare the complete discovered relation inventory under
+their initial locks before reading configuration preimages.
+
+#### Scenario: Physical tables differ only by case
+
+- **GIVEN** two physical tables whose quoted names differ only by case
+- **WHEN** either table has a conflicting writer
+- **THEN** apply and recovery SHALL refuse before publication
+- **AND** their rows and recovery fingerprints SHALL remain distinct
+- **AND** an unmodified pair SHALL remain usable without a case-alias ban.
+
+#### Scenario: A relation appears after inventory discovery
+
+- **GIVEN** a complete discovered public relation inventory
+- **WHEN** a new relation exists by the locked inventory check
+- **THEN** the transaction SHALL roll back before configuration snapshot reads.

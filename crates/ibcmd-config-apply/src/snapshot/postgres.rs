@@ -151,7 +151,7 @@ fn lockset(additional: &[&str], max_identifier_bytes: usize) -> Result<BTreeSet<
             !name.is_empty() && !name.contains('\0') && name.len() <= max_identifier_bytes,
             "invalid PostgreSQL relation identifier"
         );
-        names.insert(name.to_ascii_lowercase());
+        names.insert(name.to_owned());
     }
     Ok(names)
 }
@@ -169,11 +169,30 @@ impl<'c> LockedSnapshot<'c> {
 
     /// Discover the plan's affected application tables before entering this
     /// transaction, lock the complete set here, then reread/compare metadata.
+    /// These are exact physical catalog names, not logical native DDL names.
     /// Adding application locks after the first SELECT is not sufficient for
     /// a serializable MVCC snapshot to see their latest committed data.
     pub fn begin_with_lockset(
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
+    ) -> Result<Self> {
+        Self::begin_checked(connection, additional_relations, false)
+    }
+
+    /// Lock a complete discovered public relation inventory and compare it
+    /// under those locks before reading the configuration snapshot. Physical
+    /// catalog names retain their exact case and quoting throughout.
+    pub fn begin_with_full_inventory(
+        connection: &'c mut PgConnection,
+        discovered_relations: &[&str],
+    ) -> Result<Self> {
+        Self::begin_checked(connection, discovered_relations, true)
+    }
+
+    fn begin_checked(
+        connection: &'c mut PgConnection,
+        additional_relations: &[&str],
+        full_inventory: bool,
     ) -> Result<Self> {
         crate::cancel::check()?;
         ensure!(
@@ -225,12 +244,16 @@ impl<'c> LockedSnapshot<'c> {
             "PostgreSQL input locks are outside the apply transaction"
         );
         let mut seen = BTreeSet::new();
+        let mut current_inventory = BTreeSet::new();
         query_on(
             rollback.connection,
-            "SELECT c.relname::text, (c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'",
+            "SELECT c.relname::text, (c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)), (c.relkind IN ('r','p','f','v','m')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'",
             &[],
             &mut |mut row| {
                 let name = row.take_text(0)?;
+                if row.i64(2)? == 1 {
+                    current_inventory.insert(name.clone());
+                }
                 if locked_relations.contains(&name) {
                     ensure!(
                         row.i64(1)? == 1,
@@ -244,6 +267,10 @@ impl<'c> LockedSnapshot<'c> {
         ensure!(
             seen == locked_relations,
             "PostgreSQL apply lock set changed"
+        );
+        ensure!(
+            !full_inventory || current_inventory == locked_relations,
+            "PostgreSQL relation inventory changed before configuration snapshot"
         );
         crate::cancel::check()?;
         let snapshot = read(rollback.connection)?;
@@ -276,8 +303,7 @@ impl<'c> LockedSnapshot<'c> {
     pub fn require_locked(&self, relation: &str) -> Result<()> {
         self.require_active()?;
         ensure!(
-            self.locked_relations
-                .contains(&relation.to_ascii_lowercase()),
+            self.locked_relations.contains(relation),
             "PostgreSQL relation {relation:?} was not in the initial apply lock set"
         );
         Ok(())
@@ -337,7 +363,7 @@ mod tests {
     use crate::sql::SqlValue;
 
     #[test]
-    fn complete_locksets_fold_quote_and_sort_without_truncation() {
+    fn complete_locksets_keep_exact_physical_case_quote_and_sort_without_truncation() {
         let names = lockset(
             &[
                 "_Reference53",
@@ -348,8 +374,11 @@ mod tests {
             63,
         )
         .unwrap();
-        assert_eq!(names.len(), 9);
-        assert_eq!(names.first().unwrap(), "_reference53");
+        assert_eq!(names.len(), 10);
+        assert_eq!(names.first().unwrap(), "_REFERENCE53");
+        assert!(names.contains("_Reference53"));
+        assert!(names.contains("_REFERENCE53"));
+        assert!(!names.contains("_reference53"));
         assert_eq!(
             quoted_relation("strange\"table"),
             "public.\"strange\"\"table\""

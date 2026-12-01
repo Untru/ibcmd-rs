@@ -46,7 +46,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         // public table before its first SELECT and binds its actual inventory.
         let discovered = physical::relations(connection)?;
         let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut transaction = LockedSnapshot::begin_with_lockset(connection, &names)?;
+        let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
         ensure!(
             physical::relations(transaction.connection())? == discovered,
             "PostgreSQL relation inventory changed before apply"
@@ -172,7 +172,11 @@ pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
     client.with_session(|connection| {
         let names = physical::relations(connection)?;
         let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut transaction = LockedSnapshot::begin_with_lockset(connection, &refs)?;
+        let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &refs)?;
+        ensure!(
+            physical::relations(transaction.connection())? == names,
+            "PostgreSQL relation inventory changed before recovery"
+        );
         physical::canonical_output(transaction.connection())?;
         recovery.require_postimage(transaction.snapshot())?;
         physical::require_core_layout(transaction.connection())?;

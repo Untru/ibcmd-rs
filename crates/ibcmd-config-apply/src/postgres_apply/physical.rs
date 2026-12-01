@@ -29,10 +29,7 @@ pub(super) fn qualified(name: &str) -> Result<String> {
         !name.is_empty() && !name.contains('\0'),
         "invalid PostgreSQL relation name"
     );
-    Ok(format!(
-        "public.\"{}\"",
-        name.to_ascii_lowercase().replace('"', "\"\"")
-    ))
+    Ok(format!("public.\"{}\"", name.replace('"', "\"\"")))
 }
 
 pub(super) fn identifier_bound(connection: &mut PgConnection) -> Result<usize> {
@@ -319,12 +316,15 @@ pub(super) fn verify_created(
     table: &PhysicalTable,
     renderer: &Renderer,
 ) -> Result<()> {
+    // Typed native DDL uses the renderer's canonical storage spelling. Only
+    // this logical-to-physical boundary folds; discovered catalog names do not.
+    let physical_name = table.name.to_ascii_lowercase();
     ensure!(
-        row_count(connection, &table.name)? == 0,
+        row_count(connection, &physical_name)? == 0,
         "new PostgreSQL table is not empty: {}",
         table.name
     );
-    let actual = definition(connection, &table.name)?;
+    let actual = definition(connection, &physical_name)?;
     ensure!(
         actual.columns.len() == table.columns.len()
             && actual.triggers == 0

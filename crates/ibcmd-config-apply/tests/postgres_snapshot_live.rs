@@ -95,8 +95,13 @@ fn locked_snapshot_preserves_headers_and_rolls_back_every_unpublished_path() -> 
         ensure!(connection.transaction_status() == Some(TransactionStatus::Idle));
         writer.query("COMMIT", &mut |_| Ok(()))?;
         let mut transaction =
-            LockedSnapshot::begin_with_lockset(connection, &["_IBCMD817_SNAPSHOT_APP"])?;
+            LockedSnapshot::begin_with_lockset(connection, &["_ibcmd817_snapshot_app"])?;
         transaction.require_locked("_ibcmd817_snapshot_app")?;
+        ensure!(
+            transaction
+                .require_locked("_IBCMD817_SNAPSHOT_APP")
+                .is_err()
+        );
         ensure!(transaction.require_locked("_not_initially_locked").is_err());
         ensure!(transaction.locked_relations().len() == 7);
         let mut values = Vec::new();
