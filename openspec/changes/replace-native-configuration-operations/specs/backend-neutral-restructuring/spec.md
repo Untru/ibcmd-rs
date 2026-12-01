@@ -1,0 +1,40 @@
+## ADDED Requirements
+
+### Requirement: Reuse the measured structural decision as a typed plan
+
+The shared apply planner SHALL reuse the existing S1 classification, independent
+descriptor cross-check and physical/schema/cache plan. It SHALL expose the
+admitted typed plan before backend SQL rendering. File and PostgreSQL executors
+SHALL consume typed operations and values, never translate SQL text. The
+existing MSSQL decision and refusal behavior SHALL be preserved.
+
+#### Scenario: A catalog gains a fixed-length string attribute
+
+- **WHEN** both existing decoders agree on the added attribute
+- **THEN** the common decision returns its table, schema, names and cache changes
+- **AND** the copied values retain explicit source table/column identities and the native blank-string default
+- **AND** MSSQL can render the same decision through its existing adapter
+
+#### Scenario: Another staged change is not covered by the plan
+
+- **WHEN** classification or the remaining blockers identify an unexplained change
+- **THEN** no typed structural plan is admitted for publication
+
+### Requirement: Bind genuine backend facts and execute the entire plan
+
+Structural publication SHALL bind actual predefined-data, extension and
+registration facts from the locked backend, along with its physical preimage.
+The executor SHALL apply the planned data, table, schema and service-cache
+changes together and verify the complete result. Missing backend facts or an
+unimplemented physical mutation SHALL fail before publication.
+
+#### Scenario: The configuration fingerprint is unchanged but application state changes
+
+- **WHEN** the physical source or facts used to plan migration no longer match
+- **THEN** the executor refuses the stale plan without changing data or an earlier backup
+
+#### Scenario: A backend has not implemented a native default
+
+- **WHEN** a typed migration requires an unmeasured physical value or row-version transition
+- **THEN** it is recorded as unfinished implementation and refused before writing
+- **AND** the executor does not substitute another backend's SQL literal

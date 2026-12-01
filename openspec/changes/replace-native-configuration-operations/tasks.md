@@ -40,6 +40,10 @@ and `verify-change` / `review-change` to each integrated increment.
   mutations from `mssql_config_apply` and `ibcmd-restructure-engine`.
   Existing MSSQL admission, row headers and recovery tests must still pass.
   Depends on 3a.
+- [ ] 3b1. Expose the existing pure S1 decision before SQL rendering,
+  retaining all classification, cross-decoder and unexplained-change checks.
+- [ ] 3b2. Bind genuine backend structural facts and connect the typed
+  schema/names/cache/data transition to the common publication plan.
 - [ ] 4a. Extend `crates/ibcmd-filedb/src/` with general table records and
   schema mutations needed by service and application tables, joining
   CONFIG-family changes in the same locked, verified private generation.
