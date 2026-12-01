@@ -363,7 +363,8 @@ fn edt_to_xml(
         .inventory
         .entry("DT-INF/PROJECT.PMF")
         .ok_or_else(|| EdtError::new("PROJECT.PMF missing"))?;
-    codec::project_version_bytes(&source.inventory.read_entry(manifest)?, options, version)?;
+    let has_base =
+        codec::project_version_bytes(&source.inventory.read_entry(manifest)?, options, version)?;
     if source
         .inventory
         .entry("src/Configuration/Configuration.mdo")
@@ -394,7 +395,8 @@ fn edt_to_xml(
     }
     let owner = stage()?;
     let typed_source = Inventory::scan(&source.inventory.root.join("src"))?;
-    let config = read_config(Format::Edt, &typed_source, version)?;
+    let mut config = read_config(Format::Edt, &typed_source, version)?;
+    codec::validate_base_project(has_base, &config)?;
     let iface_files =
         interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
@@ -426,13 +428,6 @@ fn edt_to_xml(
             }),
     );
     cleanup_stage(&rebuilt.root)?;
-    let rendered = render_with_interfaces(
-        Format::Designer,
-        &config,
-        &owner.path().join("rendered"),
-        version,
-        &iface_files,
-    )?;
     let output = match restore(&source.inventory, options, &config)? {
         Some(original) => {
             let original_config = read_config(Format::Designer, &original, version)?;
@@ -467,7 +462,16 @@ fn edt_to_xml(
             cleanup_stage(&original_rebuilt.root)?;
             original.copy_to(&owner.path().join("restored"))?
         }
-        None => rendered,
+        None => {
+            codec::project_designer_script_default(&mut config);
+            render_with_interfaces(
+                Format::Designer,
+                &config,
+                &owner.path().join("rendered"),
+                version,
+                &iface_files,
+            )?
+        }
     };
     let canonical = codec::canonical_inventory_with_policy(
         &output,
