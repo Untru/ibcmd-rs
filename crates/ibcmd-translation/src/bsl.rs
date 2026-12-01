@@ -337,7 +337,7 @@ fn at(line: usize, message: impl Into<String>) -> NstrError {
     }
 }
 
-fn line_starts(module: &str) -> Vec<usize> {
+pub(crate) fn line_starts(module: &str) -> Vec<usize> {
     let bytes = module.as_bytes();
     let mut starts = vec![0];
     for (index, byte) in bytes.iter().enumerate() {
@@ -348,28 +348,28 @@ fn line_starts(module: &str) -> Vec<usize> {
     starts
 }
 
-fn line_at(starts: &[usize], offset: usize) -> usize {
+pub(crate) fn line_at(starts: &[usize], offset: usize) -> usize {
     starts.partition_point(|start| *start <= offset)
 }
 
-struct Token<'a> {
-    kind: TokenKind<'a>,
-    span: Range<usize>,
+pub(crate) struct Token<'a> {
+    pub(crate) kind: TokenKind<'a>,
+    pub(crate) span: Range<usize>,
 }
 
 impl Token<'_> {
-    fn is_punctuation(&self, value: char) -> bool {
+    pub(crate) fn is_punctuation(&self, value: char) -> bool {
         matches!(self.kind, TokenKind::Punctuation(actual) if actual == value)
     }
 }
 
-enum TokenKind<'a> {
+pub(crate) enum TokenKind<'a> {
     Identifier(&'a str),
     String(String),
     Punctuation(char),
 }
 
-fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, NstrError> {
+pub(crate) fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, NstrError> {
     let mut tokens = Vec::new();
     let mut offset = 0;
     while offset < module.len() {
