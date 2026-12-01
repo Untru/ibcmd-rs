@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn authored_help_reads_back_as_canonical_html() {
         let authored = b"<!doctype html><HTML><BODY><IMG src=\"_files/Pic1\"></BODY></HTML>";
-        let has_attachment = |name| name == "Pic1";
+        let has_attachment = |name: &str| name == "Pic1";
         let stored = html_page_storage_bytes_with_attachments(
             authored,
             HtmlPageOwner::Help,
