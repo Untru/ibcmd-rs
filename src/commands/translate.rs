@@ -271,6 +271,11 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             translated
         }
     };
+    let translated = if args.source_format == SourceFormat::Edt {
+        invalidate_edt_provenance(&tree, translated)?
+    } else {
+        translated
+    };
     if let Some(output) = &args.output {
         profile.validate(args.source_format, &translated)?;
         SourceTreeWriter::publish_new(&translated, output)?;
@@ -324,6 +329,24 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         }),
     })?;
     Ok(Some(output.clone()))
+}
+
+fn invalidate_edt_provenance(original: &SourceTree, translated: SourceTree) -> Result<SourceTree> {
+    // The converter only restores a snapshot when the active EDT files still
+    // match it. A translated copy must use the typed conversion path.
+    let is_provenance =
+        |entry: &SourceEntry| entry.path().as_str().starts_with(".ibcmd-provenance/");
+    if !translated.entries().iter().any(is_provenance) || &translated == original {
+        return Ok(translated);
+    }
+    Ok(SourceTree::new(
+        translated
+            .entries()
+            .iter()
+            .filter(|entry| !is_provenance(entry))
+            .cloned()
+            .collect(),
+    )?)
 }
 
 fn check_inventory(

@@ -324,6 +324,10 @@ fn model_preview_and_apply_rewrite_paired_metadata_and_bsl_offline() {
         let input = scratch.join(format);
         let (original_module, translated_module, config) = model_source(&input, format);
         let output = scratch.join(format!("output-{format}"));
+        let archive = ".ibcmd-provenance/xml/CommonModules/Portable/Ext/Module.bsl";
+        if format == "edt" {
+            write(&input, archive, MODEL_MODULE);
+        }
         let preview = report(
             model_command(&input, &dictionary, format)
                 .arg("--dry-run")
@@ -365,6 +369,13 @@ fn model_preview_and_apply_rewrite_paired_metadata_and_bsl_offline() {
             fs::read_to_string(input.join(original_module)).unwrap(),
             MODEL_MODULE
         );
+        if format == "edt" {
+            assert_eq!(
+                fs::read_to_string(input.join(archive)).unwrap(),
+                MODEL_MODULE
+            );
+            assert!(!output.join(archive).exists());
+        }
     }
 }
 
