@@ -19,22 +19,42 @@ does not invalidate a context in the same operation. An ambiguous mapping
 produces a diagnostic with both candidates. Preserve original UUIDs, ownership
 and extension borrowing relations.
 
-Specify supported EDT and XML profiles as pairs. Existing conversion profiles
-are starting points for fixtures. The version of the EDT installation used
-to measure Language Tool is recorded separately and does not by itself
-qualify an ibcmd-rs input profile.
+The first profile pairs use `xml-2.20` and `edt-2025.2.3-xml-2.20` for
+runtime `8.3.27`, and `xml-2.21` and `edt-2025.2.3-xml-2.21` for runtime
+`8.5.1`. The installed reference EDT is 2026.1.2.2. Its version identifies
+the oracle and does not change the source profile selector. A build takes
+the platform selector of the existing CF/CFE compiler. Rebuilding an EDT
+extension with borrowed metadata additionally requires a typed conversion
+of that metadata to Designer XML.
 
 ## Dictionaries and language modes
 
-Read external projects from an explicitly ordered list. Classify common
-entries, contextual entries and resource-bound translations. For each
-supported profile, specify the encodings, escaping, case rules, key matching,
-meaning of an empty value and storage precedence once the reference cases
-are measured. Keep missing entries, explicit empty entries, ambiguous
-entries and invalid input distinguishable. Store provenance as the
-dictionary project and file, logical key and matched scope. Identical input
-produces the same ordering and decisions. An unknown format is reported
-explicitly.
+Read UTF-8 dictionaries, with an optional BOM, using properties-style key
+separators, escaping, Unicode escapes and line continuations. Contextual
+interface files are `.lstr` and contextual model files are `.trans`.
+Annotated `.properties` with `interface` or `model` headers use the same
+contextual layouts. Common interface dictionaries are `.lsdict` and common
+model dictionaries are `.dict`. The legacy `.nstr` suffix is recognized as
+unsupported in this profile. It was not loaded by the measured default EDT
+export route after substituting it for `.lstr`.
+
+Search the source owner before an explicitly inherited owner. For each
+owner, use the storage order from `read` in
+`.settings/translation_storages.yml`, when present. The default is context
+before common storage. Within a storage, use the caller's dictionary project
+order. Contextual lookup uses the logical resource path and exact property or
+method key. Common lookup uses the source value and trims ASCII control/space
+characters at its edges. Exact key comparison is the default. Folded lookup
+uses per-character case matching as in the reference dictionary index.
+
+Use the first rank with a nonempty value. An explicit empty allows lookup to
+continue and is distinguishable from a missing key if nothing resolves. A
+whitespace value that survives parsing is nonempty. Distinct nonempty values
+at one rank block the affected edit. The default EDT export probe retained
+the contextual value and did not reinsert a fallback for the empty context.
+The Rust contract defines the fallback explicitly for eligible stores in
+its profile. Report dictionary project, path, line and matched key for the
+result. Unknown encodings, file headers and storage IDs produce diagnostics.
 
 In interface mode, update the requested language values while retaining
 the source language, unrelated translations and identifiers. Handle
@@ -55,17 +75,22 @@ required scoping or reference checks.
 
 ## CLI, output and validation
 
-The intended entry point is `ibcmd-rs translate`. It accepts the input tree,
-a source format and profile, the mode, source and target languages, and one
-or more dictionary project paths in lookup order. Interface mode supports
-multiple target languages and model mode accepts one target language.
-Use the repository's existing format and profile vocabulary. Examples of
-the proposed translation arguments are `--mode interface`,
-`--source-language en`, `--target-language ro` and repeatable
-`--dictionary-project <dir>`. The command contract includes `--dry-run`,
-`--output <dir>`, a JSON report and strict coverage. Output for a supplied
-configuration and its extensions must have a single publication boundary.
-The build workflow uses the same translation engine and its result.
+`ibcmd-rs translate <tree>` requires `--source-format xml|edt`,
+`--source-profile <profile>`, `--mode interface|model`,
+`--source-language <code>`, `--target-language <code>` and one or more
+`--dictionary-project <dir>` arguments. `--target-language` is repeatable
+in interface mode. Model mode accepts one target. `--base <tree>` supplies
+the base of a bound extension. Use `--owner` and `--base-owner` to match
+explicit dictionary owner names when necessary and repeat `--scope` to
+limit logical paths.
+
+Choose exactly one action: `--dry-run`, `--output <new-dir>`, or
+`--build <new.cf|new.cfe> --platform <version>`. `--json` writes a report
+to stdout on success or failure. Failed validation or publication returns
+exit code 2. `--strict` treats missing and empty entries and unsupported
+resources as blocking. A base used for language or reference resolution is
+read-only. Publish all edited inputs in one transaction if the requested
+model conversion writes multiple related trees.
 
 Preview reports addressed edits, skipped resources, missing values and
 blocking problems without changing any input or output tree. A missing
@@ -89,8 +114,15 @@ CF and CFE by re-exporting and by checking a form and a message on a
 disposable platform instance. Keep this platform check separate from the
 offline CI suite, which runs both formats with fixed synthetic data.
 
-The release matrix distinguishes localization from model conversion and lists
-verified format profiles and resource types. An unverified resource type is
-reported with its location. Creating an apparently translated output from
-an unknown writer representation risks dropping properties, while a
-closed record of supported fields makes that failure visible.
+The first profile distinguishes these resource surfaces:
+
+| Surface | Interface localization | Model conversion |
+| --- | --- | --- |
+| Metadata and forms | Localized synonyms, titles, hints and supported managed form properties | Typed metadata names and their supported bound references |
+| BSL | Resource-bound literal `NStr` calls with validated placeholders | RU→EN grammar, platform aliases and measured declaration/reference contexts |
+| MXL | Static localized cells at measured row and column coordinates | Unsupported |
+| Data composition | Measured field and parameter titles and variant presentations | Unsupported |
+| HTML help, graphical schemes, repeated spreadsheet rows with localized content and unmeasured resource types | Report the resource and keep its original content | Unsupported |
+
+The platform gate requires native re-export of each accepted CF/CFE profile.
+An unsupported or ambiguous representation has a reported source location.

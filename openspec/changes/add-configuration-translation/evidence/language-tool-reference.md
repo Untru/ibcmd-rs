@@ -161,6 +161,24 @@ from this configuration. It does not establish general dictionary case
 rules or the lookup chain of different translation commands. The helper's
 `verify-priority <export-dir>` checks this output.
 
+The same project was then exported separately with each order in
+`.settings/translation_storages.yml`. The settings file contained the `read`
+list only. Both orders produced English-only `NStr` values for both modules.
+The result differs from the implicit profile, and store eligibility under
+that explicit configuration is unverified. The Rust lookup order is
+independently covered by the ordered-storage fixture in
+`crates/ibcmd-translation/tests/lookup.rs`.
+
+```yaml
+read:
+  - dictionary:common-interface
+  - context:interface
+```
+
+Run the standard Designer export into a fresh directory for this order and
+again with the list reversed. Use `verify-priority <export-dir>
+--explicit-read-only` for each result.
+
 The reference bundle's ordinary dictionary index
 (`StringDictionaryData`) was also checked in isolation. For a key inserted
 as `"  Заказ  "`, a lookup of `Заказ` returned `Order` with either flag.
@@ -168,6 +186,8 @@ A lookup of `заказ` returned no value with case matching enabled and
 `Order` with it disabled. An explicit empty record returned a zero-length
 value, while a missing key returned null. This checks the dictionary index
 and the configured setting independently of the Designer export route.
+Run `java -Dfile.encoding=UTF-8 --class-path <core-bundle.jar> CaseProbe.java`
+from this directory with Java 17 and the bundle identified above.
 
 ## Model and extension smoke probes
 
@@ -220,6 +240,42 @@ extension version, and the adopted Russian language kept the base-language
 UUID in `extendedConfigurationObject`. Language Tool listed the same
 five storage IDs for this extension. This probe exercised source admission
 and base binding, ahead of extension translation and rebuilt CFE checks.
+
+## Offline paired regression inputs
+
+`offline_pair.py` generates an English-source configuration and bound
+extension in both formats, a single RO dictionary project owned by the
+base, and `expected.json`. Both modules start with the same English
+synonym and literal `NStr`, then resolve to different Romanian values by
+context. The extension inherits the dictionary and Romanian language from
+its base. The fixture verifies both UUIDs and the reference to its borrowed
+language. It exercises source translation and leaves native compilation to
+the separate native probes.
+
+With the `ibcmd-rs` binary containing the translation command on `PATH`,
+run from this evidence directory in PowerShell:
+
+```powershell
+python offline_pair.py input-pair
+foreach ($wire in @('designer', 'edt')) {
+    $format = if ($wire -eq 'edt') { 'edt' } else { 'xml' }
+    $profile = if ($wire -eq 'edt') { 'edt-2025.2.3-xml-2.21' } else { 'xml-2.21' }
+    New-Item -ItemType Directory -Path "translated-pair/$wire" -Force | Out-Null
+    foreach ($owner in @('PairBase', 'PairExtension')) {
+        $base = if ($owner -eq 'PairExtension') { @('--base', "input-pair/$wire/PairBase") } else { @() }
+        ibcmd-rs translate "input-pair/$wire/$owner" --source-format $format --source-profile $profile --mode interface --source-language en --target-language ro --dictionary-project input-pair/dictionary --scope CommonModules --strict --output "translated-pair/$wire/$owner" @base
+        if ($LASTEXITCODE) { throw "translation failed for $wire/$owner" }
+    }
+}
+python offline_pair.py input-pair --translated translated-pair
+python interface_fixture.py verify-parser
+```
+
+The paired check passed all four source/owner combinations. The separate
+native UI probe imported Rust-translated Designer XML into 8.5.1.1529 and
+compared 15 language values after CF export. The bound extension CFE
+preserved both translated language values, its version and the borrowed
+language UUID. See [the native UI results](https://github.com/Untru/ibcmd-rs/pull/804#issuecomment-7316518572).
 
 ## Nested forms and template resources
 

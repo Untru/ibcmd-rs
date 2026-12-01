@@ -131,14 +131,32 @@ def verify(edt, dictionary, exported):
 
 
 def nstr_variants(content):
-    return dict(re.findall(r"([a-z]{2})\s*=\s*'([^']+)'", content))
+    calls = re.findall(
+        r'^[ \t]*Return[ \t]+NStr\([ \t]*"((?:""|[^"])*)"\)[ \t]*;[ \t]*$',
+        content,
+        flags=re.MULTILINE,
+    )
+    if len(calls) != 1:
+        raise ValueError("Expected one active Return NStr expression")
+    variants = {}
+    for raw in re.sub(r"\r?\n[ \t]*\|", " ", calls[0]).split(";"):
+        match = re.fullmatch(r"\s*([a-z]{2})\s*=\s*'((?:''|[^'])*)'\s*", raw)
+        if not match or match[1] in variants:
+            raise ValueError(f"Malformed or duplicate NStr variant: {raw!r}")
+        variants[match[1]] = match[2].replace("''", "'").replace('""', '"')
+    return variants
 
 
-def verify_priority(exported):
+def verify_priority(exported, explicit_read_only=False):
     """Check the context/common conflict and empty-context export results."""
     modules = exported / "CommonModules"
     order = nstr_variants(read(modules / "OrderLabels/Ext/Module.bsl"))
     shipment = nstr_variants(read(modules / "ShipmentLabels/Ext/Module.bsl"))
+    if explicit_read_only:
+        if order != {"en": "Order %1"} or shipment != order:
+            raise ValueError("The explicit read-only profile differs from the English-only observation")
+        print("Verified unchanged original values with the explicit read-only profile")
+        return
     if order != {"en": "Order %1", "ro": "Comanda %1", "ru": "Заказ %1"}:
         raise ValueError("OrderLabels did not keep the contextual value")
     if shipment != {"en": "Order %1", "ru": "Отправление %1"}:
@@ -184,6 +202,19 @@ def verify_model(exported, collision):
     print("Verified model language, UUIDs, renamed methods and the bound call")
 
 
+def verify_parser():
+    example = 'Return NStr("en = \'Order %1\';\n    |ro = \'Comandă %1\'");\n'
+    if nstr_variants(example) != {"en": "Order %1", "ro": "Comandă %1"}:
+        raise ValueError("The active fixture call did not parse")
+    for invalid in ("// " + example, example.replace("ro =", "en =")):
+        try:
+            nstr_variants(invalid)
+        except ValueError:
+            continue
+        raise ValueError("The verifier accepted a comment or a duplicate language")
+    print("Verified the active call and rejection of commented or duplicate variants")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -199,18 +230,22 @@ def main():
     verify_command.add_argument("exported", type=Path)
     priority_command = actions.add_parser("verify-priority")
     priority_command.add_argument("exported", type=Path)
+    priority_command.add_argument("--explicit-read-only", action="store_true")
     model_command = actions.add_parser("verify-model")
     model_command.add_argument("exported", type=Path)
     model_command.add_argument("--collision", action="store_true")
+    actions.add_parser("verify-parser")
     args = parser.parse_args()
     if args.action == "create":
         create(args.template, args.destination, args.english_source, args.russian_model)
     elif args.action == "verify":
         verify(args.edt, args.dictionary, args.exported)
     elif args.action == "verify-priority":
-        verify_priority(args.exported)
-    else:
+        verify_priority(args.exported, args.explicit_read_only)
+    elif args.action == "verify-model":
         verify_model(args.exported, args.collision)
+    else:
+        verify_parser()
 
 
 if __name__ == "__main__":

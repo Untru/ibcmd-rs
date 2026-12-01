@@ -12,7 +12,8 @@
 - [x] Exercise the RU→EN script conversion and the EDT admission of the
   synthetic Designer extension linked to its base.
 - [x] Prepare paired clean-room configuration and extension sources and one
-  external translation project.
+  external translation project. Verify the expected values and preserved
+  identities using the offline pair generator and the translation CLI.
 - [x] Record the Language Tool build and measure case matching, empty and
   missing entries, modern resource bindings, legacy admission and name
   collisions under the measured routes.

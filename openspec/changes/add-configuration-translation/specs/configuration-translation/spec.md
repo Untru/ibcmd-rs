@@ -26,6 +26,33 @@ offline without installed EDT, Java or the Language Tool plugin.
 - **WHEN** it is encountered during translation
 - **THEN** the report identifies the resource and the unresolved context, and an ambiguous edit is refused
 
+### Requirement: Deterministic dictionary resolution
+
+The translator SHALL read UTF-8 contextual and common dictionaries for the
+selected translation mode. It SHALL use owner order, configured storage
+order and then dictionary project order. The report SHALL distinguish
+missing and empty matches, reject different nonempty values at one rank and
+identify the selected file, line and logical key. An unsupported dictionary
+format or storage identity SHALL produce a diagnostic.
+
+#### Scenario: Reordered eligible storages
+
+- **GIVEN** one contextual entry and one common entry resolve the same source to different nonempty values
+- **WHEN** the caller changes the configured read order for the eligible storages
+- **THEN** the first eligible nonempty value changes with that order and the report identifies its origin
+
+#### Scenario: Empty value and unresolved conflict
+
+- **GIVEN** a higher ranked entry is explicitly empty and a lower ranked entry has a value
+- **WHEN** the translator resolves the corresponding resource
+- **THEN** it can select the lower-ranked entry and can distinguish an all-empty lookup from an absent key
+
+#### Scenario: Distinct values at the same rank
+
+- **GIVEN** two different nonempty values occur at the same rank
+- **WHEN** the translator resolves the corresponding resource
+- **THEN** it reports the conflict and blocks the affected publication
+
 ### Requirement: Interface localization
 
 Interface mode SHALL apply measured dictionary translations to supported
@@ -89,3 +116,24 @@ output has passed validation.
 - **GIVEN** strict coverage is requested and a required translation is missing
 - **WHEN** the user applies translation or builds an artifact
 - **THEN** the command fails with a location and writes no partial output
+
+### Requirement: Translation command arguments and reports
+
+`translate <tree>` SHALL accept `--source-format`, `--source-profile`,
+`--mode`, `--source-language`, `--target-language` and repeatable
+`--dictionary-project`. It SHALL require exactly one of `--dry-run`,
+`--output` and `--build`, with `--platform` required for an archive.
+With `--json`, stdout SHALL contain the report on success and on operation
+failure. An operation failure SHALL return exit code 2.
+
+#### Scenario: Invalid combination of publication modes
+
+- **GIVEN** the caller supplied both `--output` and `--build`
+- **WHEN** the CLI validates the arguments
+- **THEN** the CLI fails without publishing any source tree or archive
+
+#### Scenario: JSON report on a failed translation
+
+- **GIVEN** the caller enabled `--json` and validation found a conflict
+- **WHEN** the CLI returns the operation result
+- **THEN** stdout contains a JSON report and the process exit status is 2
