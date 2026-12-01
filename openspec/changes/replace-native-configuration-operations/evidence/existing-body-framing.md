@@ -54,3 +54,17 @@ error for missing records, with no arbitrary count limit.
 Receipts: `existing-metadata-framing-red.log`, `existing-root-interface-red.log`,
 `existing-metadata-interface-green.log` (24 File snapshot tests), and
 `help-count-framing-red.log`.
+
+A full stage can also repeat an existing known-role opaque body. Requiring a
+new codec for byte-identical active parts falsely refused an otherwise valid
+module update. The actual File regression first failed with the retained
+ParentConfigurations role, then passed with exact active-preimage retention.
+The guard compares every part, attributes, declared size and payload; timestamps
+may move without changing its interpretation. Changed bytes or attributes
+still refuse before writing and preserve the prior backup. This does not admit
+new opaque bodies or classify their content. The main-section interface
+positive now changes its compressed/text representation, so its explicit typed
+reader remains exercised. All 25 File snapshot tests and all-target clippy pass.
+
+Receipts: `unchanged-opaque-body-red.log`, `unchanged-opaque-body-green.log`,
+`unchanged-opaque-body-clippy.log`.

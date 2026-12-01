@@ -164,3 +164,10 @@ unfinished transition rather than publishing unchecked bytes.
 - **WHEN** a readable BOM-prefixed module lacks its final DEFLATE block or has trailing compressed bytes
 - **THEN** both first and subsequent publication reject the body
 - **AND** readable text from a tolerant exporter decoder does not bypass this check
+
+#### Scenario: A complete stage repeats an unchanged known body
+
+- **GIVEN** the metadata checker resolved its existing copy-only role
+- **WHEN** every stored part, attribute, declared size and payload matches the active preimage
+- **THEN** a code update preserves the body without requiring a new codec interpretation
+- **AND** a changed opaque payload or attributes still require implemented typed admission

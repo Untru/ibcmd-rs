@@ -37,6 +37,20 @@ impl<'a> Rows<'a> {
         self.stored(name).map(|row| row_bytes(&row))
     }
 
+    fn same_payload(&self, other: &Self, name: &str) -> bool {
+        let key = name.to_lowercase();
+        let (Some(old), Some(new)) = (self.rows.get(&key), other.rows.get(&key)) else {
+            return false;
+        };
+        old.len() == new.len()
+            && old.iter().zip(new).all(|(old, new)| {
+                old.part == new.part
+                    && old.attributes == new.attributes
+                    && old.data_size == new.data_size
+                    && old.bytes == new.bytes
+            })
+    }
+
     fn complete_content(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.stored(name)
             .map(|bytes| {
@@ -91,6 +105,11 @@ impl RowProvider for Provider<'_> {
         use ibcmd_compiler_families::compiler::families::assets::{
             SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, decode_source_asset_payload,
         };
+        // The metadata checker already resolved a known copy-only role. A
+        // byte-identical active preimage introduces no new payload to admit.
+        if self.old.same_payload(&self.staged, name) {
+            return Ok(());
+        }
         let route = SourceAssetRegistry
             .route_by_suffix(owner_kind, suffix)
             .context("copy body has no typed source-asset route")?;
