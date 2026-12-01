@@ -131,8 +131,9 @@ fn designer_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
         }
         [directory @ .., "Ext", file] => {
             let name = file.strip_suffix(".bsl")?;
-            // Designer form modules live under Ext/Form exclusively.
-            if is_form_directory(directory) {
+            // Form modules live under Ext/Form. Configuration modules use
+            // the tree's root Ext directory.
+            if is_form_directory(directory) || directory == ["Configuration"] {
                 return None;
             }
             is_module(directory, name).then(|| (Module, format!("{}/{name}", directory.join("/"))))

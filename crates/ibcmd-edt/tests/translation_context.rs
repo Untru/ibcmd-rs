@@ -103,19 +103,16 @@ fn equal_form_names_are_scoped_by_object_and_project() {
 }
 
 #[test]
-fn ambiguous_mapping_reports_both_physical_paths() {
+fn designer_root_modules_require_the_root_ext_directory() {
     let first = SourcePath::new("Ext/ManagedApplicationModule.bsl").unwrap();
     let alias = SourcePath::new("Configuration/Ext/ManagedApplicationModule.bsl").unwrap();
-    let err = translation_resources(
+    let resources = translation_resources(
         TranslationSourceFormat::DesignerXml,
         "Main",
         [&first, &alias],
     )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("ambiguous translation resource"));
-    assert!(err.contains(first.as_str()));
-    assert!(err.contains(alias.as_str()));
+    .unwrap();
+    assert_eq!(resources.values().collect::<Vec<_>>(), [&first]);
 }
 
 #[test]
