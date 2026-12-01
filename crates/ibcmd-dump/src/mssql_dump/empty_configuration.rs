@@ -107,10 +107,10 @@ fn fresh_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// The interface language the platform would run in: `IBCMD_RS_LANGUAGE`
-/// (`ru`/`en`) when set, else the system's -- the user's UI language on
-/// Windows, `LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere. Russian when it is
-/// Russian, English otherwise.
+/// Explicit `IBCMD_RS_LANGUAGE` (`ru`/`en`) selects the comparison's interface
+/// context. Otherwise use the user's UI language on Windows and
+/// `LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere. This OS fallback does not select an
+/// external 1C installation's conf.cfg or language resources (issue #777).
 fn interface_language() -> &'static Language {
     let russian = match std::env::var("IBCMD_RS_LANGUAGE") {
         Ok(value) if !value.trim().is_empty() => {

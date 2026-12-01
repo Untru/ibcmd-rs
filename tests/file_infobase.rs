@@ -409,6 +409,51 @@ fn empty_configuration_supports_base_and_sync_exports() {
 }
 
 #[test]
+fn an_empty_row_folder_exports_the_same_native_default_as_an_empty_infobase() {
+    for (platform, version, language) in [
+        ("8.3.27", "2.20", "ru"),
+        ("8.5.1", "2.21", "ru"),
+        ("8.5.1", "2.21", "en"),
+    ] {
+        let (_file_dir, file_export) = export_empty(platform, language);
+        let dir = scratch(&format!("empty-rows-{version}-{language}"));
+        let rows = dir.join("rows");
+        let out = dir.join("xml");
+        fs::create_dir(&rows).unwrap();
+        let run = |out: &Path| {
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .env("IBCMD_RS_LANGUAGE", language)
+                .env("LANG", "en_US.UTF-8")
+                .env("LC_ALL", "en_US.UTF-8")
+                .args([
+                    "mssql-dump-config",
+                    "--source-version",
+                    version,
+                    "--rows-dir",
+                ])
+                .arg(&rows)
+                .args([
+                    "--extract-metadata-xml",
+                    "--extract-module-text",
+                    "--no-binary-rows",
+                    "-o",
+                ])
+                .arg(out)
+                .output()
+                .unwrap()
+        };
+        ok(&run(&out));
+        assert_eq!(masked(&out), masked(&file_export), "{version}/{language}");
+        assert_eq!(files(&out).len(), 3);
+        // Unknown files do not turn a malformed snapshot into an empty Config.
+        fs::write(rows.join("unrecognized.bin"), b"not a stored row").unwrap();
+        let bad = dir.join("bad");
+        assert!(!run(&bad).status.success());
+        assert!(!bad.join("Configuration.xml").exists());
+    }
+}
+
+#[test]
 fn empty_configuration_has_complete_zero_inventories() {
     let dir = scratch("empty-completeness");
     let db = infobase(&dir, "empty");
