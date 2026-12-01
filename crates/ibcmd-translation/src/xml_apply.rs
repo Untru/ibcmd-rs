@@ -308,7 +308,7 @@ fn apply_template(
     })
 }
 
-fn rewrite(
+pub(crate) fn rewrite(
     root: &XmlElement,
     mut transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
 ) -> Result<XmlElement, String> {

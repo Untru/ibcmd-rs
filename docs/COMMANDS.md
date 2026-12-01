@@ -1002,6 +1002,8 @@ ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --
 ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --output localized-edt
 ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --build localized.cf --platform 8.5.1.1150
 ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-names --dry-run --json
+ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-names --build english.cf --platform 8.5.1.1150
 ```
 
 Из исходников расширения можно собрать `.cfe`. `--base <каталог>` задаёт
@@ -1014,8 +1016,12 @@ ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3
 `--strict` возвращает ошибку при пропуске перевода, пустой записи или
 неподдержанном элементе. При применении ошибка чтения, конфликт словарных
 значений или изменение состава подстановок в `НСтр/NStr` блокируют запись.
-Режим `model` принимает один целевой язык. Пока доступен предпросмотр имён
-метаданных. Публикация модели требует отдельного планировщика переименований.
+Режим `model` выполняет преобразование `ru` → `en` для поддерживаемых имён
+метаданных, объявлений и связанных ссылок BSL. Нужен объект языка с кодом
+`en` в исходниках или переданной базе. Для расширения `--base` доступна
+только для чтения. Если план требует изменить её файлы, публикация
+завершается ошибкой. Для предпросмотра `--scope` ограничивает отчёт. При
+записи все связанные изменения должны помещаться в заданную область.
 
 При явном `--json` отчёт печатается в stdout и для успешного прогона, и для
 ошибки. Ошибка завершает команду с кодом 2. `--output` сохраняет исходный формат.

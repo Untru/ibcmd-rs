@@ -1,0 +1,222 @@
+use ibcmd_translation::{
+    BslCommonModule, BslModelModule, BslModelOptions, BslModelReference, DictionaryProject,
+    KeyCase, Storage, translate_bsl_model,
+};
+
+fn dictionary(temp: &tempfile::TempDir, files: &[(&str, &str)]) -> DictionaryProject {
+    for (module, values) in files {
+        let directory = temp.path().join("src/CommonModules").join(module);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("Module_en.trans"), values).unwrap();
+    }
+    DictionaryProject::read(temp.path(), "Main").unwrap()
+}
+
+fn options() -> BslModelOptions<'static> {
+    BslModelOptions {
+        storages: &[Storage::Context],
+        key_case: KeyCase::Exact,
+        references: &[],
+    }
+}
+
+fn module<'a>(resource: &'a str, name: &'a str, text: &'a str) -> BslModelModule<'a> {
+    BslModelModule {
+        resource,
+        owners: &["Main"],
+        common_module: Some(BslCommonModule {
+            name,
+            target_name: None,
+            global: false,
+        }),
+        text,
+    }
+}
+
+#[test]
+fn renames_scoped_bindings_and_cross_module_calls_without_rewriting_literals() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[
+            (
+                "Orders",
+                concat!(
+                    "Method.Заголовок.Name=OrderCaption\n",
+                    "Method.Заголовок.Param.Вход.Name=OrderValue\n",
+                    "Method.Заголовок.Var.Результат.Name=OrderResult\n",
+                    "Method.Другой.Var.Результат.Name=OtherResult\n",
+                ),
+            ),
+            (
+                "Shipments",
+                concat!(
+                    "Method.Заголовок.Name=ShipmentCaption\n",
+                    "Method.Заголовок.Param.Вход.Name=ShipmentValue\n",
+                    "Method.Заголовок.Var.Результат.Name=ShipmentResult\n",
+                ),
+            ),
+        ],
+    );
+    let order = concat!(
+        "\u{feff}&НаСервере\r\n",
+        "Функция Заголовок(Вход = Неопределено) Экспорт\r\n",
+        "\tПерем Результат;\r\n",
+        "\tЕсли ЗначениеЗаполнено(Вход) Тогда\r\n",
+        "\t\tРезультат = НСтр(\"ru='Заголовок'; en='Heading'\"); // Результат\r\n",
+        "\tКонецЕсли;\r\n",
+        "\tВозврат Результат;\r\n",
+        "КонецФункции\r\n",
+        "Функция Другой()\r\n",
+        "\tРезультат = Заголовок();\r\n",
+        "\tВозврат Результат;\r\n",
+        "КонецФункции\r\n",
+    );
+    let shipping = concat!(
+        "Функция Заголовок(Вход) Экспорт\n",
+        "\tПерем Результат;\n",
+        "\tРезультат = Orders.Заголовок(Вход);\n",
+        "\tВозврат Результат;\n",
+        "КонецФункции\n",
+    );
+    let mut order_module = module("CommonModules/Orders/Module", "Orders", order);
+    order_module.common_module.as_mut().unwrap().target_name = Some("OrderMessages");
+    let result = translate_bsl_model(
+        &[
+            order_module,
+            module("CommonModules/Shipments/Module", "Shipments", shipping),
+        ],
+        &[project],
+        &options(),
+    )
+    .unwrap();
+    assert!(result[0].text.starts_with(
+        "\u{feff}&AtServer\r\nFunction OrderCaption(OrderValue = Undefined) Export\r\n"
+    ));
+    assert!(
+        result[0]
+            .text
+            .contains("Var OrderResult;\r\n\tIf ValueIsFilled(OrderValue) Then\r\n")
+    );
+    assert!(
+        result[0]
+            .text
+            .contains("OrderResult = NStr(\"ru='Заголовок'; en='Heading'\"); // Результат\r\n")
+    );
+    assert!(result[0].text.contains("OtherResult = OrderCaption();"));
+    assert_eq!(result[0].methods[0].source, "Заголовок");
+    assert_eq!(result[0].methods[0].target, "OrderCaption");
+    assert!(
+        result[1]
+            .text
+            .contains("ShipmentResult = OrderMessages.OrderCaption(ShipmentValue);")
+    );
+}
+
+#[test]
+fn literal_query_parameters_and_setters_share_a_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Orders",
+            concat!(
+                "Method.Заголовок.Name=OrderCaption\n",
+                "Method.Заголовок.Param.Фильтр.Name=FilterInput\n",
+                "Method.Заголовок.Var.ЗапросДанных.Name=OrderQuery\n",
+                "Method.Заголовок.Var.ЗапросДанных.Lines.Param.Фильтр.Name=SqlFilter\n",
+                "Method.Заголовок.Var.ЗапросДанных.Lines.Expr.Значение.Alias=DisplayValue\n",
+            ),
+        )],
+    );
+    let text = concat!(
+        "Функция Заголовок(Фильтр = Неопределено) Экспорт\r\n",
+        "\tЗапросДанных = Новый Запрос;\r\n",
+        "\tЗапросДанных.Текст = \"ВЫБРАТЬ\r\n\t|\t&Фильтр КАК Значение\";\r\n",
+        "\tЗапросДанных.УстановитьПараметр(\"Фильтр\", Фильтр);\r\n",
+        "\tВозврат ЗапросДанных.Выполнить();\r\n",
+        "КонецФункции\r\n",
+    );
+    let result = translate_bsl_model(
+        &[module("CommonModules/Orders/Module", "Orders", text)],
+        &[project],
+        &options(),
+    )
+    .unwrap();
+    assert!(result[0].text.contains("OrderQuery = New Query;\r\n"));
+    assert!(
+        result[0]
+            .text
+            .contains("OrderQuery.Text = \"SELECT\r\n\t|\t&SqlFilter AS DisplayValue\";\r\n")
+    );
+    assert!(
+        result[0]
+            .text
+            .contains("OrderQuery.SetParameter(\"SqlFilter\", FilterInput);")
+    );
+    assert!(result[0].text.contains("Return OrderQuery.Execute();"));
+}
+
+#[test]
+fn model_failures_never_return_a_partial_module_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Broken",
+            concat!("Method.Один.Name=Repeated\n", "Method.Два.Name=repeated\n",),
+        )],
+    );
+    let modules = [
+        module(
+            "CommonModules/Orders/Module",
+            "Orders",
+            "Процедура Работает()\nКонецПроцедуры\n",
+        ),
+        module(
+            "CommonModules/Broken/Module",
+            "Broken",
+            "Процедура Один()\nКонецПроцедуры\nПроцедура Два()\nКонецПроцедуры\n",
+        ),
+    ];
+    let error = translate_bsl_model(&modules, &[project], &options()).unwrap_err();
+    assert_eq!(error.resource, "CommonModules/Broken/Module");
+    assert!(error.message.contains("collides"));
+}
+
+#[test]
+fn applies_a_typed_metadata_reference_and_reports_a_dynamic_query() {
+    let text = concat!(
+        "Функция Заголовок(Текст) Экспорт\n",
+        "\tЗапросДанных = Новый Запрос;\n",
+        "\tЗапросДанных.Текст = \"ВЫБРАТЬ \" + Текст;\n",
+        "\tВозврат Справочники.CorpusList.ПустаяСсылка();\n",
+        "КонецФункции\n",
+    );
+    let references = [BslModelReference {
+        owner: None,
+        source: &["Catalogs", "CorpusList"],
+        target: &["Catalogs", "OrderLedger"],
+    }];
+    let result = translate_bsl_model(
+        &[module("CommonModules/Orders/Module", "Orders", text)],
+        &[],
+        &BslModelOptions {
+            references: &references,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert!(
+        result[0]
+            .text
+            .contains("Return Catalogs.OrderLedger.EmptyRef();")
+    );
+    assert!(result[0].text.contains(".Text = \"ВЫБРАТЬ \" + Текст;"));
+    assert!(
+        result[0]
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("dynamic"))
+    );
+}

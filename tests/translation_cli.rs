@@ -230,3 +230,172 @@ fn rejects_the_wrong_edt_base_before_applying_inherited_translations() {
     );
     assert!(!destination.exists());
 }
+
+const MODEL_MODULE: &str =
+    "Функция Заголовок() Экспорт\n    Возврат НСтр(\"ru='Заказ'; en='Order'\");\nКонецФункции\n";
+
+fn model_source(root: &Path, format: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let module = source(root, format);
+    write(root, module.to_str().unwrap(), MODEL_MODULE);
+    if format == "xml" {
+        let config = "Configuration.xml";
+        let configuration = fs::read_to_string(root.join(config)).unwrap().replace(
+            "</Properties>",
+            "<ScriptVariant>Russian</ScriptVariant><DefaultLanguage>Language.Russian</DefaultLanguage></Properties>",
+        ).replace("</ChildObjects>", "<CommonModule>Portable</CommonModule></ChildObjects>");
+        write(root, config, &configuration);
+        write(
+            root,
+            "CommonModules/Portable.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><CommonModule uuid="10000000-0000-4000-8000-000000000004"><Properties><Name>Portable</Name></Properties></CommonModule></MetaDataObject>"#,
+        );
+        (
+            module,
+            PathBuf::from("CommonModules/PortableModel/Ext/Module.bsl"),
+            PathBuf::from(config),
+        )
+    } else {
+        let config = "src/Configuration/Configuration.mdo";
+        let configuration = fs::read_to_string(root.join(config)).unwrap().replace(
+            "</mdclass:Configuration>",
+            "<scriptVariant>Russian</scriptVariant><defaultLanguage>Language.Russian</defaultLanguage><commonModules>CommonModule.Portable</commonModules></mdclass:Configuration>",
+        );
+        write(root, config, &configuration);
+        write(
+            root,
+            "src/CommonModules/Portable/Portable.mdo",
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000004"><name>Portable</name></mdclass:CommonModule>"#,
+        );
+        (
+            module,
+            PathBuf::from("src/CommonModules/PortableModel/Module.bsl"),
+            PathBuf::from(config),
+        )
+    }
+}
+
+fn model_dictionary(root: &Path) {
+    write(
+        root,
+        "src/CommonModules/Portable/Portable_en.trans",
+        "Name=PortableModel\n",
+    );
+    write(
+        root,
+        "src/CommonModules/Portable/Module_en.trans",
+        "Method.Заголовок.Name=Caption\n",
+    );
+}
+
+fn model_command(input: &Path, dictionary: &Path, format: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .arg("translate")
+        .arg(input)
+        .args([
+            "--source-format",
+            format,
+            "--source-profile",
+            if format == "xml" {
+                "xml-2.20"
+            } else {
+                "edt-2025.2.3-xml-2.20"
+            },
+            "--mode",
+            "model",
+            "--source-language",
+            "ru",
+            "--target-language",
+            "en",
+            "--dictionary-project",
+        ])
+        .arg(dictionary)
+        .arg("--json")
+        .env("PATH", "");
+    command
+}
+
+#[test]
+fn model_preview_and_apply_rewrite_paired_metadata_and_bsl_offline() {
+    let scratch = crate::common::temp_dir("translation-cli-model");
+    let dictionary = scratch.join("dictionary");
+    model_dictionary(&dictionary);
+    for format in ["xml", "edt"] {
+        let input = scratch.join(format);
+        let (original_module, translated_module, config) = model_source(&input, format);
+        let output = scratch.join(format!("output-{format}"));
+        let preview = report(
+            model_command(&input, &dictionary, format)
+                .arg("--dry-run")
+                .output()
+                .unwrap(),
+            true,
+        );
+        assert!(preview["published"].is_null() && !output.exists());
+        let apply = report(
+            model_command(&input, &dictionary, format)
+                .arg("--output")
+                .arg(&output)
+                .output()
+                .unwrap(),
+            true,
+        );
+        assert_eq!(preview["inventory"], apply["inventory"]);
+        let changes = apply["inventory"]["entries"].as_array().unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|entry| entry["value"] == "CommonModule.PortableModel")
+        );
+        assert!(changes.iter().any(|entry| {
+            entry["value"] == "CommonModules/Portable/Module.Method.Caption"
+                && entry["dictionary"][0]["line"] == 1
+        }));
+        assert!(
+            fs::read_to_string(output.join(config))
+                .unwrap()
+                .contains("Language.English")
+        );
+        let bsl = fs::read_to_string(output.join(translated_module)).unwrap();
+        assert!(
+            bsl.contains("Function Caption() Export")
+                && bsl.contains("Return NStr(\"ru='Заказ'; en='Order'\");")
+        );
+        assert_eq!(
+            fs::read_to_string(input.join(original_module)).unwrap(),
+            MODEL_MODULE
+        );
+    }
+}
+
+#[test]
+fn model_apply_rejects_a_plan_that_modifies_the_read_only_base() {
+    let scratch = crate::common::temp_dir("translation-cli-model-base");
+    let dictionary = scratch.join("dictionary");
+    model_dictionary(&dictionary);
+    let input = scratch.join("input");
+    let base = scratch.join("base");
+    model_source(&input, "xml");
+    let (_, _, configuration) = model_source(&base, "xml");
+    let original = fs::read(base.join(&configuration)).unwrap();
+    let output = scratch.join("translated");
+    let failure = report(
+        model_command(&input, &dictionary, "xml")
+            .args(["--owner", "Extension", "--base-owner", "Base", "--base"])
+            .arg(&base)
+            .arg("--output")
+            .arg(&output)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(
+        failure["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("--base, which is read-only")
+    );
+    assert!(failure["inventory"]["entries"].is_array());
+    assert!(!output.exists());
+    assert_eq!(fs::read(base.join(configuration)).unwrap(), original);
+}
