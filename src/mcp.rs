@@ -883,12 +883,14 @@ impl SourceSnapshot {
     fn take_tree(&mut self) -> Result<ibcmd_xml::source_tree::SourceTree> {
         use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 
-        Ok(SourceTree::new(
+        let tree = SourceTree::new(
             std::mem::take(&mut self.files)
                 .into_iter()
                 .map(|(path, bytes)| SourceEntry::from_bytes(SourcePath::new(path)?, bytes))
                 .collect::<Result<Vec<_>, _>>()?,
-        )?)
+        )?;
+        ibcmd_edt::validate_xml_source_tree(&tree)?;
+        Ok(tree)
     }
 
     fn capture(root: &fs::File) -> Result<Self> {

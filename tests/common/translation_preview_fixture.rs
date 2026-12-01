@@ -1,4 +1,8 @@
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
 
 use serde_json::Value;
 
@@ -155,7 +159,7 @@ scopes = ["CommonModules/Portable"]
 }
 
 pub fn expected_bound(root: &Path) -> Value {
-    let inventory = run_cli(root, BOUND, true);
+    let inventory = cli_inventory(bound_cli_output(root));
     let entries = inventory["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     for (source, translated) in [("Local", "Local override"), ("Inherited", "Base fallback")] {
@@ -169,7 +173,15 @@ pub fn expected_bound(root: &Path) -> Value {
     inventory
 }
 
-fn run_cli(root: &Path, [format, profile, mode, source, target]: [&str; 5], bound: bool) -> Value {
+pub fn bound_cli_output(root: &Path) -> Output {
+    cli_output(root, BOUND, true)
+}
+
+fn cli_output(
+    root: &Path,
+    [format, profile, mode, source, target]: [&str; 5],
+    bound: bool,
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
     command
         .arg("translate")
@@ -196,11 +208,14 @@ fn run_cli(root: &Path, [format, profile, mode, source, target]: [&str; 5], boun
             .arg(root.join("base"))
             .args(["--owner", "LocalOwner", "--base-owner", "BaseOwner"]);
     }
-    let output = command
+    command
         .args(["--scope", "CommonModules/Portable", "--dry-run", "--json"])
         .env("PATH", "")
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn cli_inventory(output: Output) -> Value {
     assert!(
         output.status.success(),
         "{:?}",
@@ -211,7 +226,7 @@ fn run_cli(root: &Path, [format, profile, mode, source, target]: [&str; 5], boun
 }
 
 pub fn expected(root: &Path, case: [&str; 5]) -> Value {
-    let inventory = run_cli(root, case, false);
+    let inventory = cli_inventory(cli_output(root, case, false));
     let entries = inventory["entries"].as_array().unwrap();
     let mode = case[2];
     if mode == "interface" {
