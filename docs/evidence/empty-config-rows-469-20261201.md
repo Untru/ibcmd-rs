@@ -1,8 +1,8 @@
 # Пустой Config: повторная приёмка #469
 
 Дата: 2026-12-01. Исполняемый файл собран из
-`e150a87059ca1d0fd3076174faf8f8cbe4e12a47`, версия `ibcmd-rs 0.7.0`, SHA-256
-`bd1948c86f032c3474eb45c15d805bd9f38e09c4b5e78ad1e0dccc5fb161f738`.
+`2156168357c443ca968921b6dcb47ac2e7d59e2c`, версия `ibcmd-rs 0.7.0`, SHA-256
+`d4ae22e80d4224e9047cb3b2d798a4cd4115ffb8ad26b414f0b5816cdfb0e6d4`.
 Команда сборки: `cargo build --locked --profile iter`, Rust 1.95.0.
 
 Закрыт оставшийся core-маршрут пустого `--rows-dir`: каталог без строк
