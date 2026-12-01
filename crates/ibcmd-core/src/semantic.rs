@@ -140,7 +140,9 @@ pub fn merge_additive(
         let uuid = object.identity().uuid();
         match objects.entry(uuid) {
             Entry::Vacant(entry) => {
-                budget.add_object(object).map_err(AdditiveMergeError::Build)?;
+                budget
+                    .add_object(object)
+                    .map_err(AdditiveMergeError::Build)?;
                 entry.insert(object);
             }
             Entry::Occupied(entry) if *entry.get() != object => {
