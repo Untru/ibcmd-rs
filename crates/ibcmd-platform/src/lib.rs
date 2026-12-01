@@ -67,6 +67,12 @@ fn parse_form_layout(text: &str) -> Option<FormLayout> {
 /// `platform.xml_format` declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XmlFormat {
+    /// XML 2.17 from 8.3.24.
+    V2_17,
+    /// XML 2.18 from 8.3.25.
+    V2_18,
+    /// XML 2.19 from 8.3.26.
+    V2_19,
     /// XML 2.20, read and written by 8.3.x.
     V2_20,
     /// XML 2.21, read and written by 8.5.x.
@@ -77,6 +83,9 @@ impl XmlFormat {
     /// The format as profiles and dialect names spell it: `2.20`, `2.21`.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::V2_17 => "2.17",
+            Self::V2_18 => "2.18",
+            Self::V2_19 => "2.19",
             Self::V2_20 => "2.20",
             Self::V2_21 => "2.21",
         }
@@ -215,6 +224,9 @@ fn build_entry(
         return Ok(None);
     };
     let xml = match xml {
+        "2.17" => XmlFormat::V2_17,
+        "2.18" => XmlFormat::V2_18,
+        "2.19" => XmlFormat::V2_19,
         "2.20" => XmlFormat::V2_20,
         "2.21" => XmlFormat::V2_21,
         other => bail!(
@@ -479,12 +491,14 @@ pub fn for_xml_format(xml: XmlFormat) -> Result<Platform> {
 /// Only when the bundled registry lacks the 8.3.27 or the 8.5.1 release,
 /// which its tests rule out.
 pub fn of_xml_dialect(dialect: &str) -> Platform {
-    let xml = if dialect == XmlFormat::V2_20.as_str() {
-        XmlFormat::V2_20
-    } else {
-        XmlFormat::V2_21
+    let xml = match dialect {
+        "2.17" => XmlFormat::V2_17,
+        "2.18" => XmlFormat::V2_18,
+        "2.19" => XmlFormat::V2_19,
+        "2.20" => XmlFormat::V2_20,
+        _ => XmlFormat::V2_21,
     };
-    for_xml_format(xml).expect("the bundled platform registry maps XML 2.20 and 2.21")
+    for_xml_format(xml).expect("the bundled platform registry maps the XML dialect")
 }
 
 /// Every known build and release, builds first, each in version order.

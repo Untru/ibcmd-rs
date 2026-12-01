@@ -31116,6 +31116,9 @@ fn extracts_configuration_xml_with_native_scalar_properties() {
         // 8.5 writes its own edition for a configuration still in the 8.3.27
         // tuple (ERP УХ stores `80327` and 8.5.1.1150 writes `Version8_5_1`).
         let extension_compatibility = match source_version {
+            InfobaseConfigSourceVersion::V2_17 => "Version8_3_24",
+            InfobaseConfigSourceVersion::V2_18 => "Version8_3_25",
+            InfobaseConfigSourceVersion::V2_19 => "Version8_3_26",
             InfobaseConfigSourceVersion::V2_20 => "Version8_3_27",
             InfobaseConfigSourceVersion::V2_21 => "Version8_5_1",
         };

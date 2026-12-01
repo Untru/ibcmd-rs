@@ -13,6 +13,15 @@ use ibcmd_core::version::{CompatibilityMode, ContainerRevision, PlatformBuild, X
 /// command that knows the platform takes `--platform` instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum InfobaseConfigSourceVersion {
+    /// XML dialect 2.17.
+    #[value(name = "2.17")]
+    V2_17,
+    /// XML dialect 2.18.
+    #[value(name = "2.18")]
+    V2_18,
+    /// XML dialect 2.19.
+    #[value(name = "2.19")]
+    V2_19,
     /// Legacy XML dialect 2.20.
     #[value(name = "2.20", alias = "20", alias = "8.3", alias = "8.3.27")]
     V2_20,
@@ -25,6 +34,9 @@ impl InfobaseConfigSourceVersion {
     /// Returns the historical canonical CLI value.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::V2_17 => "2.17",
+            Self::V2_18 => "2.18",
+            Self::V2_19 => "2.19",
             Self::V2_20 => "2.20",
             Self::V2_21 => "2.21",
         }
@@ -106,6 +118,9 @@ impl LegacyVersionAxes {
     /// This is a legacy-only bridge, not platform inference or migration.
     pub fn legacy_selector(&self) -> Option<InfobaseConfigSourceVersion> {
         match self.xml_dialect.as_version().components() {
+            [2, 17] => Some(InfobaseConfigSourceVersion::V2_17),
+            [2, 18] => Some(InfobaseConfigSourceVersion::V2_18),
+            [2, 19] => Some(InfobaseConfigSourceVersion::V2_19),
             [2, 20] => Some(InfobaseConfigSourceVersion::V2_20),
             [2, 21] => Some(InfobaseConfigSourceVersion::V2_21),
             _ => None,

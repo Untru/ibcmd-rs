@@ -1380,6 +1380,9 @@ fn parse_format(value: &str) -> Option<InfobaseConfigFormat> {
 fn parse_legacy_source_selector(value: &str) -> Option<InfobaseConfigSourceVersion> {
     let normalized = value.trim().to_ascii_lowercase();
     match normalized.as_str() {
+        "2.17" => Some(InfobaseConfigSourceVersion::V2_17),
+        "2.18" => Some(InfobaseConfigSourceVersion::V2_18),
+        "2.19" => Some(InfobaseConfigSourceVersion::V2_19),
         "2.20" | "20" | "8.3" | "8.3.27" => Some(InfobaseConfigSourceVersion::V2_20),
         "2.21" | "21" | "8.5" | "8.5.1" => Some(InfobaseConfigSourceVersion::V2_21),
         _ if normalized.starts_with("8.3.27.") => Some(InfobaseConfigSourceVersion::V2_20),

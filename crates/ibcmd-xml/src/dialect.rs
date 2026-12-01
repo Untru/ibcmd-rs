@@ -1468,6 +1468,8 @@ fn record_feature_with_limit(
 fn bundled_profiles() -> Result<ProfileRegistry, DialectError> {
     let docs = [
         ("2.17", include_str!("../../../profiles/xml/2.17.json")),
+        ("2.18", include_str!("../../../profiles/xml/2.18.json")),
+        ("2.19", include_str!("../../../profiles/xml/2.19.json")),
         ("2.20", include_str!("../../../profiles/xml/2.20.json")),
         ("2.21", include_str!("../../../profiles/xml/2.21.json")),
     ]
@@ -1519,7 +1521,7 @@ mod tests {
     #[test]
     fn descriptors_have_open_features_unknown_and_provenance() {
         let r = bundled_dialect_registry().unwrap();
-        assert_eq!(r.descriptors.len(), 3);
+        assert_eq!(r.descriptors.len(), 5);
         assert!(
             bundled_profiles()
                 .unwrap()
@@ -1543,7 +1545,7 @@ mod tests {
     }
     #[test]
     fn exact_versions_include_217() {
-        for version in ["2.17", "2.20", "2.21"] {
+        for version in ["2.17", "2.18", "2.19", "2.20", "2.21"] {
             let xml = format!(
                 "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='{version}'/>"
             );
@@ -1578,7 +1580,7 @@ mod tests {
                 .iter()
                 .map(|x| x.dialect().to_string())
                 .collect::<Vec<_>>(),
-            ["2.17", "2.20", "2.21"]
+            ["2.17", "2.18", "2.19", "2.20", "2.21"]
         );
     }
     #[test]

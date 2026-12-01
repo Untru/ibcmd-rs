@@ -85,6 +85,14 @@ pub const BUNDLED_PROFILES: &[BundledProfile<'static>] = &[
         json: include_str!("../../../profiles/xml/2.17.json"),
     },
     BundledProfile {
+        name: "profiles/xml/2.18.json",
+        json: include_str!("../../../profiles/xml/2.18.json"),
+    },
+    BundledProfile {
+        name: "profiles/xml/2.19.json",
+        json: include_str!("../../../profiles/xml/2.19.json"),
+    },
+    BundledProfile {
         name: "profiles/xml/2.20.json",
         json: include_str!("../../../profiles/xml/2.20.json"),
     },
@@ -274,7 +282,7 @@ mod tests {
     #[test]
     fn bundled_seed_profiles_keep_version_axes_independent() {
         let registry = load_bundled_profile_registry().unwrap();
-        assert_eq!(BUNDLED_PROFILES.len(), 13);
+        assert_eq!(BUNDLED_PROFILES.len(), 15);
         assert_eq!(registry.profiles().len(), BUNDLED_PROFILES.len());
 
         for version in ["2.17", "2.20", "2.21"] {
@@ -419,7 +427,13 @@ mod tests {
                 .map(|(key, value)| (key.as_str(), value.value.as_str()))
                 .collect::<Vec<_>>();
             match version {
-                "8.3.24.1819" => assert!(platform_constants.is_empty()),
+                "8.3.24.1819" => assert_eq!(
+                    platform_constants,
+                    [
+                        ("platform.form_layout", "8.3"),
+                        ("platform.xml_format", "2.17")
+                    ]
+                ),
                 "8.3.27.1989" | "8.3.27.2214" => assert_eq!(
                     platform_constants,
                     [
@@ -617,11 +631,8 @@ mod tests {
         ] {
             let id = ProfileId::parse(&format!("platform-{build}")).unwrap();
             let profile = registry.get(&id).unwrap();
-            assert_eq!(
-                profile.constants["platform.observed_xcf_version"].value,
-                dialect
-            );
-            assert!(!profile.constants.contains_key("platform.xml_format"));
+            assert_eq!(profile.constants["platform.xml_format"].value, dialect);
+            assert_eq!(profile.constants["platform.form_layout"].value, "8.3");
         }
         assert!(
             registry
@@ -658,7 +669,9 @@ mod tests {
             let observations =
                 DetectionObservations::try_new(None, None, [("xcf.version", dialect)]).unwrap();
             let result = detect_profiles(&registry, &observations);
-            assert!(require_exact_target(&result).is_err(), "{dialect}");
+            let target = require_exact_target(&result).unwrap();
+            assert_eq!(target.id().as_str(), format!("xml-{dialect}"));
+            assert!(target.profile.platform_build.is_none());
         }
         let xml_observations =
             DetectionObservations::try_new(None, None, [("xcf.version", "2.20")]).unwrap();

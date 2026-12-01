@@ -40154,7 +40154,7 @@ fn format_report_source_xml(
     // reports of the 8.5.1.1150 ERP УХ export).
     // 8.3.27.2214 reads an 8.5 report record without it (fixture `v85_form`).
     match &report.auxiliary_variant_form {
-        Some(_) if source_version == InfobaseConfigSourceVersion::V2_20 => {}
+        Some(_) if source_version != InfobaseConfigSourceVersion::V2_21 => {}
         Some(auxiliary_variant_form) => push_optional_text_element(
             &mut xml,
             "\t\t\t",

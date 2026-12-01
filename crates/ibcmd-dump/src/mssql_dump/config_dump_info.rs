@@ -1150,6 +1150,9 @@ fn format_config_dump_info_xml(
     metadata: Vec<ConfigDumpMetadata>,
 ) -> Result<Vec<u8>> {
     let version = match source_version {
+        InfobaseConfigSourceVersion::V2_17 => NativeVersion::V2_17,
+        InfobaseConfigSourceVersion::V2_18 => NativeVersion::V2_18,
+        InfobaseConfigSourceVersion::V2_19 => NativeVersion::V2_19,
         InfobaseConfigSourceVersion::V2_20 => NativeVersion::V2_20,
         InfobaseConfigSourceVersion::V2_21 => NativeVersion::V2_21,
     };

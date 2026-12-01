@@ -136,6 +136,9 @@ fn build_registry() -> Result<Registry> {
 
 fn xml_version(xml: XmlFormat) -> InfobaseConfigSourceVersion {
     match xml {
+        XmlFormat::V2_17 => InfobaseConfigSourceVersion::V2_17,
+        XmlFormat::V2_18 => InfobaseConfigSourceVersion::V2_18,
+        XmlFormat::V2_19 => InfobaseConfigSourceVersion::V2_19,
         XmlFormat::V2_20 => InfobaseConfigSourceVersion::V2_20,
         XmlFormat::V2_21 => InfobaseConfigSourceVersion::V2_21,
     }
@@ -143,6 +146,9 @@ fn xml_version(xml: XmlFormat) -> InfobaseConfigSourceVersion {
 
 fn xml_format(xml: InfobaseConfigSourceVersion) -> XmlFormat {
     match xml {
+        InfobaseConfigSourceVersion::V2_17 => XmlFormat::V2_17,
+        InfobaseConfigSourceVersion::V2_18 => XmlFormat::V2_18,
+        InfobaseConfigSourceVersion::V2_19 => XmlFormat::V2_19,
         InfobaseConfigSourceVersion::V2_20 => XmlFormat::V2_20,
         InfobaseConfigSourceVersion::V2_21 => XmlFormat::V2_21,
     }

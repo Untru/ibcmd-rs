@@ -12,16 +12,43 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
     assert_eq!(
         names,
         [
+            "8.3.24.1819",
+            "8.3.25.1633",
+            "8.3.26.1656",
             "8.3.27.1989",
             "8.3.27.2214",
             "8.3.27.2342",
             "8.5.1.1150",
             "8.5.1.1529",
+            "8.3.24",
+            "8.3.25",
+            "8.3.26",
             "8.3.27",
             "8.5.1"
         ]
     );
     for (name, xml, layout, exact, features) in [
+        (
+            "8.3.24.1819",
+            XmlFormat::V2_17,
+            FormLayout::V8_3,
+            true,
+            &[][..],
+        ),
+        (
+            "8.3.25.1633",
+            XmlFormat::V2_18,
+            FormLayout::V8_3,
+            true,
+            &[][..],
+        ),
+        (
+            "8.3.26.1656",
+            XmlFormat::V2_19,
+            FormLayout::V8_3,
+            true,
+            &[][..],
+        ),
         ("8.3.27", XmlFormat::V2_20, FormLayout::V8_3, false, &[][..]),
         (
             "8.3.27.1989",
@@ -116,6 +143,9 @@ fn a_feature_uuid_comes_from_the_builds_that_declare_it() {
 #[test]
 fn a_dialect_maps_to_the_release_that_writes_it() {
     for (dialect, name, release, packed, layout) in [
+        ("2.17", "8.3.24", [8, 3, 24], 80324, FormLayout::V8_3),
+        ("2.18", "8.3.25", [8, 3, 25], 80325, FormLayout::V8_3),
+        ("2.19", "8.3.26", [8, 3, 26], 80326, FormLayout::V8_3),
         ("2.20", "8.3.27", [8, 3, 27], 80327, FormLayout::V8_3),
         ("2.21", "8.5.1", [8, 5, 1], 80501, FormLayout::V8_5_1),
         ("", "8.5.1", [8, 5, 1], 80501, FormLayout::V8_5_1),
@@ -157,15 +187,7 @@ fn only_the_1529_build_writes_the_importance_of_a_default_button() {
 #[test]
 fn unknown_and_unsupported_versions_are_refused_by_name() {
     let message = |text: &str| format!("{:#}", parse(text).unwrap_err());
-    let known = "releases 8.3.27, 8.5.1; builds 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529";
-    for build in ["8.3.24.1819", "8.3.25.1633", "8.3.26.1656"] {
-        assert_eq!(
-            message(build),
-            format!(
-                "platform {build} is not supported: ibcmd-rs reads and writes only the XML of the platforms it knows ({known})"
-            )
-        );
-    }
+    let known = "releases 8.3.24, 8.3.25, 8.3.26, 8.3.27, 8.5.1; builds 8.3.24.1819, 8.3.25.1633, 8.3.26.1656, 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529";
     assert_eq!(
         message("8.3.27.9999"),
         format!("unknown platform build 8.3.27.9999: ibcmd-rs knows {known}")
