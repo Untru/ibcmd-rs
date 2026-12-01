@@ -1,6 +1,6 @@
 use crate::{
     Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project, bounded,
-    provenance,
+    interfaces, provenance,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
@@ -337,16 +337,20 @@ pub(crate) fn read_codec(
         _ => run(),
     }
 }
-fn render(
+fn render_with_interfaces(
     format: Format,
     config: &Configuration,
     dest: &Path,
     v: FormatVersion,
+    iface_files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<SourceTree, EdtError> {
     morph1c_core::version::with_roundtrip_target(v, || {
         morph1c_pipeline::write_config(format, config, dest)
     })
     .map_err(EdtError::source)?;
+    if format == Format::Designer {
+        interfaces::write_to_dir(dest, interfaces::DESIGNER_PREFIX, iface_files)?;
+    }
     bounded::read_tree(dest, large_limits())
 }
 
@@ -636,12 +640,25 @@ pub(crate) fn xml_to_edt(
     let src = stage.path().join("xml");
     publish_new_with_limits(source, &src, large_limits()).map_err(EdtError::source)?;
     let config = read_codec(Format::Designer, &src, v)?;
-    let rebuilt = render(Format::Designer, &config, &stage.path().join("rebuilt"), v)?;
+    let iface_files = interfaces::collect_from_tree(source, interfaces::DESIGNER_PREFIX, &config)?;
+    let rebuilt = render_with_interfaces(
+        Format::Designer,
+        &config,
+        &stage.path().join("rebuilt"),
+        v,
+        &iface_files,
+    )?;
     let forms = native_body_closure(&config, &rebuilt, &stage.path().join("rebuilt"), v)?;
     let accounting =
         inventory_accounting_with_profile(source, &rebuilt, Format::Designer, v, &forms)?;
     drop(rebuilt);
-    let converted = render(Format::Edt, &config, &stage.path().join("generated"), v)?;
+    let converted = render_with_interfaces(
+        Format::Edt,
+        &config,
+        &stage.path().join("generated"),
+        v,
+        &iface_files,
+    )?;
     let mut entries = Vec::new();
     for e in converted.entries() {
         entries.push(
@@ -650,6 +667,10 @@ pub(crate) fn xml_to_edt(
         );
     }
     drop(converted);
+    entries.extend(interfaces::entries_for_tree(
+        interfaces::EDT_PREFIX,
+        &iface_files,
+    )?);
     entries.extend(project_controls(&config, runtime)?);
     let project = SourceTree::new(entries).map_err(EdtError::source)?;
     let canonical = canonical(source, o)?;
@@ -683,7 +704,15 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     let src = stage.path().join("project");
     publish_new_with_limits(project.tree(), &src, large_limits()).map_err(EdtError::source)?;
     let config = read_codec(Format::Edt, &src.join("src"), v)?;
-    let rebuilt = render(Format::Edt, &config, &stage.path().join("rebuilt"), v)?;
+    let iface_files =
+        interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX, &config)?;
+    let rebuilt = render_with_interfaces(
+        Format::Edt,
+        &config,
+        &stage.path().join("rebuilt"),
+        v,
+        &iface_files,
+    )?;
     let src_tree = SourceTree::new(
         project
             .entries()
@@ -712,6 +741,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             e.path().as_str(),
             "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
         ) && !e.path().as_str().starts_with(provenance::PREFIX)
+            && !interfaces::is_edt_interface_path(e.path().as_str())
         {
             return Err(EdtError::new(format!(
                 "{}: unknown EDT project control file",
@@ -723,7 +753,13 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             disposition: Disposition::Converted,
         });
     }
-    let rendered = render(Format::Designer, &config, &stage.path().join("xml"), v)?;
+    let rendered = render_with_interfaces(
+        Format::Designer,
+        &config,
+        &stage.path().join("xml"),
+        v,
+        &iface_files,
+    )?;
     let tree = match provenance::restore(project.tree(), o, &config)? {
         Some(original) => {
             // Payload and manifest are untrusted. Hashes alone cannot establish
@@ -733,11 +769,17 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             publish_new_with_limits(&original, &original_path, large_limits())
                 .map_err(EdtError::source)?;
             let original_config = read_codec(Format::Designer, &original_path, v)?;
-            let original_regenerated = render(
+            let original_ifaces = interfaces::collect_from_tree(
+                &original,
+                interfaces::DESIGNER_PREFIX,
+                &original_config,
+            )?;
+            let original_regenerated = render_with_interfaces(
                 Format::Designer,
                 &original_config,
                 &stage.path().join("validated-original-rebuilt"),
                 v,
+                &original_ifaces,
             )?;
             let forms = native_body_closure(
                 &original_config,
@@ -754,6 +796,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             )?;
             if provenance::semantic_digest(&original_config)?
                 != provenance::semantic_digest(&config)?
+                || original_ifaces != iface_files
             {
                 return Err(EdtError::new(
                     "retained original XML disagrees with current typed EDT semantics",

@@ -2,12 +2,12 @@
 use crate::{
     ConversionOptions, Disposition, EdtError, codec,
     disk::{self, Inventory},
-    provenance,
+    interfaces, provenance,
 };
 use ibcmd_core::model::CanonicalConfiguration;
 use morph1c_core::{ir::Configuration, version::FormatVersion};
 use morph1c_pipeline::Format;
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Debug)]
 pub struct DirectoryFileAccounting {
@@ -89,6 +89,10 @@ impl DirectoryConversion {
     pub fn verify(&self) -> Result<(), EdtError> {
         self.output.verify()
     }
+    /// Private owned stage root holding the verified converted tree until dropped.
+    pub fn stage_root(&self) -> &Path {
+        &self.output.root
+    }
     /// Stream-copy into a sibling, verify all bytes and exclusively publish a new directory.
     pub fn publish_new(&self, destination: impl AsRef<Path>) -> Result<(), EdtError> {
         let destination = destination.as_ref();
@@ -133,16 +137,20 @@ fn stage() -> Result<tempfile::TempDir, EdtError> {
         .tempdir()
         .map_err(EdtError::source)
 }
-fn render(
+fn render_with_interfaces(
     format: Format,
     config: &Configuration,
     dest: &Path,
     version: FormatVersion,
+    iface_files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Inventory, EdtError> {
     morph1c_core::version::with_roundtrip_target(version, || {
         morph1c_pipeline::write_config(format, config, dest)
     })
     .map_err(EdtError::source)?;
+    if format == Format::Designer {
+        interfaces::write_to_dir(dest, interfaces::DESIGNER_PREFIX, iface_files)?;
+    }
     Inventory::scan(dest)
 }
 fn read_config(
@@ -287,11 +295,17 @@ fn xml_to_edt(
     }
     let owner = stage()?;
     let config = read_config(Format::Designer, &source.inventory, version)?;
-    let rebuilt = render(
+    let iface_files = interfaces::collect_from_inventory(
+        &source.inventory,
+        interfaces::DESIGNER_PREFIX,
+        &config,
+    )?;
+    let rebuilt = render_with_interfaces(
         Format::Designer,
         &config,
         &owner.path().join("rebuilt"),
         version,
+        &iface_files,
     )?;
     let forms = native_body_closure(&config, &rebuilt, version)?;
     let files = accounting(
@@ -304,7 +318,14 @@ fn xml_to_edt(
     cleanup_stage(&rebuilt.root)?;
     let project = owner.path().join("project");
     fs::create_dir(&project).map_err(EdtError::source)?;
-    render(Format::Edt, &config, &project.join("src"), version)?;
+    render_with_interfaces(
+        Format::Edt,
+        &config,
+        &project.join("src"),
+        version,
+        &iface_files,
+    )?;
+    interfaces::write_to_dir(&project, interfaces::EDT_PREFIX, &iface_files)?;
     // Identical profile/control serialization to the existing public memory lane.
     codec::write_project_controls(&config, &project, runtime)?;
     let generated = Inventory::scan(&project)?;
@@ -362,7 +383,9 @@ fn edt_to_xml(
             "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
         ) {
             codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
-        } else if !entry.path.starts_with(provenance::PREFIX) {
+        } else if !entry.path.starts_with(provenance::PREFIX)
+            && !interfaces::is_edt_interface_path(&entry.path)
+        {
             return Err(EdtError::new(format!(
                 "{}: unknown EDT project control file",
                 entry.path
@@ -372,7 +395,15 @@ fn edt_to_xml(
     let owner = stage()?;
     let typed_source = Inventory::scan(&source.inventory.root.join("src"))?;
     let config = read_config(Format::Edt, &typed_source, version)?;
-    let rebuilt = render(Format::Edt, &config, &owner.path().join("rebuilt"), version)?;
+    let iface_files =
+        interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX, &config)?;
+    let rebuilt = render_with_interfaces(
+        Format::Edt,
+        &config,
+        &owner.path().join("rebuilt"),
+        version,
+        &iface_files,
+    )?;
     let mut files = accounting(
         &typed_source,
         &rebuilt,
@@ -395,20 +426,27 @@ fn edt_to_xml(
             }),
     );
     cleanup_stage(&rebuilt.root)?;
-    let rendered = render(
+    let rendered = render_with_interfaces(
         Format::Designer,
         &config,
         &owner.path().join("rendered"),
         version,
+        &iface_files,
     )?;
     let output = match restore(&source.inventory, options, &config)? {
         Some(original) => {
             let original_config = read_config(Format::Designer, &original, version)?;
-            let original_rebuilt = render(
+            let original_ifaces = interfaces::collect_from_inventory(
+                &original,
+                interfaces::DESIGNER_PREFIX,
+                &original_config,
+            )?;
+            let original_rebuilt = render_with_interfaces(
                 Format::Designer,
                 &original_config,
                 &owner.path().join("original-rebuilt"),
                 version,
+                &original_ifaces,
             )?;
             let forms = native_body_closure(&original_config, &original_rebuilt, version)?;
             accounting(
@@ -420,6 +458,7 @@ fn edt_to_xml(
             )?;
             if provenance::semantic_digest(&original_config)?
                 != provenance::semantic_digest(&config)?
+                || original_ifaces != iface_files
             {
                 return Err(EdtError::new(
                     "retained original XML disagrees with current typed EDT semantics",

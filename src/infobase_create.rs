@@ -63,8 +63,11 @@ pub struct InfobaseCreateArgs {
     pub date_offset: i32,
     /// `--create-database`: create the SQL database or file directory if missing.
     pub create_database: bool,
-    /// `--import=<directory>`: stage an XML configuration tree after creation.
+    /// `--import=<directory>`: stage an XML or EDT configuration tree after creation.
     pub import_dir: Option<PathBuf>,
+    /// When set alongside `import_dir`, convert an EDT project via this explicit
+    /// EDT profile in an ephemeral private XML stage before creating the infobase.
+    pub edt_source_profile: Option<String>,
     /// `--load=<file.cf>`: stage a `.cf` configuration after creation.
     pub load_cf: Option<PathBuf>,
     /// Verification policy when `--import` is used.
@@ -214,8 +217,27 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
     if args.import_dir.is_some() && args.load_cf.is_some() {
         bail!("Параметры --import и --load нельзя указывать вместе");
     }
+    if args.edt_source_profile.is_some() && args.import_dir.is_none() {
+        bail!("Параметры --source-format edt и --source-profile требуют --import");
+    }
+    let prepared_edt = match (
+        args.import_dir.as_deref(),
+        args.edt_source_profile.as_deref(),
+    ) {
+        (Some(import_dir), Some(profile)) => Some(crate::conversion::prepare_edt_import_stage(
+            import_dir, profile,
+        )?),
+        _ => None,
+    };
     let locale = LocaleKind::parse(args.locale.as_deref())?;
-    let initial = InitialRows::generate(locale, wants_platform_8_5(args))?;
+    let platform_8_5 = wants_platform_8_5(args)
+        || (args.platform.is_none()
+            && args.source_version.is_none()
+            && matches!(
+                prepared_edt.as_ref().map(|stage| stage.source_version),
+                Some(InfobaseConfigSourceVersion::V2_21)
+            ));
+    let initial = InitialRows::generate(locale, platform_8_5)?;
 
     let mut report = if let Some(db_path) = args.db_path.as_deref() {
         create_file_infobase(db_path, args, locale, &initial)?
@@ -243,12 +265,19 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
     };
 
     if let Some(import_dir) = args.import_dir.as_ref() {
+        let effective_source_dir = prepared_edt
+            .as_ref()
+            .map(|stage| stage.stage_root().to_path_buf())
+            .unwrap_or_else(|| import_dir.clone());
+        let effective_source_version = args
+            .source_version
+            .or_else(|| prepared_edt.as_ref().map(|stage| stage.source_version));
         let import_args = InfobaseConfigImportArgs {
             settings: args.settings.clone(),
             native_config: args.native_config.clone(),
             format: None,
             platform: args.platform,
-            source_version: args.source_version,
+            source_version: effective_source_version,
             db_path: args.db_path.clone(),
             dbms: args.dbms.clone(),
             db_server: args.db_server.clone(),
@@ -270,9 +299,16 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             script_output: args.script_output.clone(),
             stage_mode: InfobaseImportStageMode::BaseFree,
             verify: args.verify,
-            source_dir: import_dir.clone(),
+            edt_source_profile: None,
+            source_dir: effective_source_dir,
         };
-        report.import = Some(crate::infobase::import_config(&import_args)?);
+        let mut import_report = crate::infobase::import_config(&import_args)?;
+        if prepared_edt.is_some() {
+            import_report.format = "edt";
+            import_report.source_dir =
+                crate::infobase::absolute_path(import_dir).unwrap_or_else(|_| import_dir.clone());
+        }
+        report.import = Some(import_report);
     } else if let Some(load_cf) = args.load_cf.as_ref() {
         let load_args = InfobaseConfigLoadArgs {
             settings: args.settings.clone(),
@@ -876,6 +912,7 @@ mod tests {
             date_offset: 2000,
             create_database: true,
             import_dir: None,
+            edt_source_profile: None,
             load_cf: None,
             verify: InfobaseImportVerify::Auto,
             script_output: None,

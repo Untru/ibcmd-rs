@@ -207,7 +207,7 @@ fn read_referenced_pictures(
 }
 
 /// Пары `(<ИмяЭлемента>, <файл из <Abs>>)` схемы в порядке элементов.
-fn picture_refs(canon: &[u8]) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn picture_refs(canon: &[u8]) -> Result<Vec<(String, String)>, String> {
     let doc = formats_xml::parse(canon).map_err(|e| format!("sidecar XML does not parse: {e}"))?;
     let mut out = Vec::new();
     let Some(items) = doc.root.child("Items") else {

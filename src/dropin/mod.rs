@@ -49,7 +49,7 @@ use crate::cli::{
 use crate::infobase::OutputDirectoryNotEmpty;
 pub use parse::{
     ApplyRequest, Common, CreateRequest, ExportRequest, ImportFilesRequest, ImportRequest,
-    Invocation, LoadRequest, Refusal, SaveRequest,
+    ImportSourceFormat, Invocation, LoadRequest, Refusal, SaveRequest,
 };
 
 const PLANNED: &str = "не поддерживается в этой версии ibcmd-rs (планируется в следующих)";
@@ -437,6 +437,9 @@ pub fn import_args(request: &ImportRequest) -> InfobaseConfigImportArgs {
         } else {
             InfobaseImportVerify::Auto
         },
+        edt_source_profile: (request.source_format == ImportSourceFormat::Edt)
+            .then(|| request.source_profile.clone())
+            .flatten(),
         source_dir: PathBuf::from(&request.path),
     }
 }
@@ -449,6 +452,8 @@ pub fn import_files_args(request: &ImportFilesRequest) -> InfobaseConfigImportAr
         base_free: false,
         verify: request.verify,
         no_verify: request.no_check,
+        source_format: ImportSourceFormat::Xml,
+        source_profile: None,
         path: request.base_dir.clone().into_os_string(),
     });
     args.stage_mode = InfobaseImportStageMode::Patch;
@@ -596,6 +601,12 @@ const IMPORT: Operation = Operation {
     ended: "завершен",
 };
 
+const IMPORT_EDT: Operation = Operation {
+    command: "infobase config import",
+    title: "Импорт конфигурации из EDT",
+    ended: "завершен",
+};
+
 /// The platform's own lines of `import files` (8.3.27 and 8.5, recorded in
 /// `docs/import/evidence/419/add85-vs-native.json` and
 /// `native-partial-rem-refusal.json`): `[INFO] Импорт файлов конфигурации из
@@ -645,6 +656,9 @@ pub fn create_args(request: &CreateRequest) -> crate::infobase_create::InfobaseC
         date_offset: request.date_offset,
         create_database: request.create_database,
         import_dir: request.import_dir.clone(),
+        edt_source_profile: (request.source_format == ImportSourceFormat::Edt)
+            .then(|| request.source_profile.clone())
+            .flatten(),
         load_cf: request.load_cf.clone(),
         verify: if request.no_verify {
             InfobaseImportVerify::Off
@@ -780,19 +794,24 @@ fn full_export_required_message(sync: bool) -> String {
 }
 
 fn run_import(mut request: ImportRequest) -> i32 {
+    let operation = if request.source_format == ImportSourceFormat::Edt {
+        IMPORT_EDT
+    } else {
+        IMPORT
+    };
     let report = request.common.report.clone();
     if let Err(message) = read_requested_password(&mut request.common) {
-        IMPORT.start();
-        return IMPORT.fail_with(&message, report.as_deref());
+        operation.start();
+        return operation.fail_with(&message, report.as_deref());
     }
     if request.common.extension.is_some() {
         return extension::run_import(&request);
     }
     let args = import_args(&request);
-    IMPORT.start();
+    operation.start();
     match crate::infobase::import_config(&args) {
-        Ok(value) => IMPORT.succeed(report.as_deref(), &value),
-        Err(error) => IMPORT.fail_with(&format!("{error:#}"), report.as_deref()),
+        Ok(value) => operation.succeed(report.as_deref(), &value),
+        Err(error) => operation.fail_with(&format!("{error:#}"), report.as_deref()),
     }
 }
 
@@ -1064,6 +1083,8 @@ mod tests {
             base_free: false,
             verify: false,
             no_verify: false,
+            source_format: ImportSourceFormat::Xml,
+            source_profile: None,
             path: OsString::from("tree"),
         };
         let args = import_args(&import);

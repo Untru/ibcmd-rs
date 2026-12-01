@@ -249,6 +249,7 @@ pub fn roundtrip_config(
         stage_mode: InfobaseImportStageMode::Patch,
         // A research sweep measures what the stage does; it is not refused.
         verify: InfobaseImportVerify::Off,
+        edt_source_profile: None,
         source_dir: baseline_dir.clone(),
     })?;
 
