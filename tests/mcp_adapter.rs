@@ -169,6 +169,7 @@ async fn translation_preview_pins_the_configured_edt_base() {
         .arg("mcp")
         .arg("--settings")
         .arg(&settings)
+        .arg("--policy")
         .arg(&policy)
         .stderr(Stdio::piped());
     let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
