@@ -11668,7 +11668,7 @@ fn formats_style_item_native_color_and_font_attrs() {
     );
 }
 
-/// `style_web_color_name` used to be missing 10 codes, one per real ERP УХ
+/// `web_color::by_code` used to be missing 10 codes, one per real ERP УХ
 /// 3.2.12.6 `StyleItems` object left `missing` at 2ccd98f: `parse_style_
 /// color_value` returning `None` for an unmapped code refuses the *whole*
 /// owning StyleItem (not a partial color), surfacing as "no legacy family
@@ -11973,25 +11973,33 @@ fn detects_style_colors_the_document_management_objects_attest() {
     // `uh` attests two more indexes the table read wrong: `64` is
     // `web:LemonChiffon`, not the `web:LightCoral` the table already gives 66,
     // and `-7` is `style:ButtonBackColor`, not `FieldBackColor`.
-    assert_eq!(style_web_color_name(64), Some("web:LemonChiffon"));
+    assert_eq!(spellings::web(64).as_deref(), Some("web:LemonChiffon"));
     assert_eq!(
-        standard_style_item_for_code(-7).map(|(_, name)| name),
+        style_item::order_and_name(-7).map(|(_, name)| name),
         Some("ButtonBackColor")
     );
     // Every style-palette index the style items of the stand exercise agrees
     // with the form palette.
-    for code in [-3, -7, -11, -16, -21, -23, -42] {
+    // The form corpus and the style items agreed on these indexes, and after
+    // the tables were unified there is one source for both to agree with.
+    for (code, name) in [
+        (-3, "FormTextColor"),
+        (-7, "ButtonBackColor"),
+        (-11, "FieldTextColor"),
+        (-16, "SpecialTextColor"),
+        (-21, "ButtonTextColor"),
+        (-23, "ToolTipBackColor"),
+        (-42, "NavigationColor"),
+    ] {
         assert_eq!(
-            standard_style_item_for_code(code)
-                .map(|(_, name)| format!("style:{name}"))
-                .as_deref(),
-            form_body::form_control_system_color_name(code),
+            style_item::order_and_name(code).map(|(_, found)| found),
+            Some(name),
             "style index {code}"
         );
     }
     // An index neither palette names still refuses the whole object.
-    assert_eq!(standard_style_item_for_code(-99), None);
-    assert_eq!(style_web_color_name(9_999), None);
+    assert_eq!(style_item::order_and_name(-99), None);
+    assert_eq!(spellings::web(9_999), None);
 }
 
 #[test]
@@ -17539,7 +17547,7 @@ fn formats_moxel_web_colors_embedded_styles_and_details_use() {
         &BTreeMap::new(),
     );
 
-    assert_eq!(style_refs[0], None);
+    assert_eq!(style_refs[0].as_deref(), Some("windows:MenuItemText"));
     assert_eq!(style_refs[1].as_deref(), Some("style:FormBackColor"));
     assert_eq!(style_refs[2].as_deref(), Some("style:FormTextColor"));
     assert_eq!(style_refs[3].as_deref(), Some("style:FieldBackColor"));
@@ -17587,7 +17595,7 @@ fn formats_moxel_web_color_table_covers_native_template_palette() {
     );
 
     assert_eq!(style_refs[0].as_deref(), Some("d3p1:DarkGreen"));
-    assert_eq!(style_refs[1].as_deref(), Some("d3p1:DarkGreen"));
+    assert_eq!(style_refs[1].as_deref(), Some("d3p1:DarkOrange"));
     assert_eq!(style_refs[2].as_deref(), Some("d3p1:HoneyDew"));
     assert_eq!(style_refs[3].as_deref(), Some("d3p1:LightCyan"));
     assert_eq!(style_refs[4].as_deref(), Some("d3p1:Red"));
@@ -18131,7 +18139,10 @@ fn moxel_style_refs_require_one_canonical_count_prefixed_span() {
         )]),
     );
     assert_eq!(refs[0].as_deref(), Some("style:FormBackColor"));
-    assert_eq!(refs[1], None, "mode 1 is a positional empty slot");
+    // `7` is the Win32 `MenuText` index, the numbering the measured codes
+    // `2`, `3`, `4`, `11`, `15` and `16` already follow; only `0` is the
+    // palette's empty marker.
+    assert_eq!(refs[1].as_deref(), Some("windows:MenuItemText"));
     assert_eq!(refs[2].as_deref(), Some("style:ReportHeaderBackColor"));
     assert_eq!(refs[3].as_deref(), Some("auto"));
     assert_eq!(refs[4].as_deref(), Some("#F4ECC5"));

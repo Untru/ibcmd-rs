@@ -5245,7 +5245,7 @@ fn moxel_named_predefined_font_style_ref(index: &str) -> Option<&'static str> {
         "-31" => Some("style:NormalTextFont"),
         "-32" => Some("style:LargeTextFont"),
         "-33" => Some("style:ExtraLargeTextFont"),
-        // Platform 8.5 standard style fonts (see `standard_style_item_for_code`).
+        // Platform 8.5 standard style fonts (see `ibcmd_1c_vocab::style_item`).
         "-50" => Some("style:TitleLevel3"),
         // 8.5.1.1529 ИТК `Reports/ИТК_СравнениеОбъектов/Templates/Макет`
         // against the 8.3.27.2214 dump of the same template (`-51`).
@@ -11069,8 +11069,18 @@ pub fn parse_moxel_empty_header_footer(text: &str) -> bool {
 }
 
 /// Measured palette-namespace colours retain their revision-four record.
-pub fn moxel_palette_color_record(name: &str) -> Option<&'static str> {
-    (name == "Gray").then_some("{4,4,{15},5}")
+pub fn moxel_palette_color_record(name: &str) -> Option<String> {
+    let index = ibcmd_1c_vocab::palette::index_of(name)?;
+    Some(format!("{{4,4,{{{index}}},5}}"))
+}
+
+/// The 2.20 spreadsheet export writes the revision-four Gray background as
+/// automatic. The 2.21 export preserves the palette name.
+pub fn with_moxel_2_20_color_defaults(xml: String) -> String {
+    xml.replace(
+        "<backColor>pal:Gray</backColor>",
+        "<backColor>auto</backColor>",
+    )
 }
 
 pub fn parse_moxel_style_ref_slot(
@@ -11084,8 +11094,14 @@ pub fn parse_moxel_style_ref_slot(
         && fields[3].trim() == "5"
     {
         let payload = split_1c_braced_fields(fields[2], 0)?;
-        return (payload.len() == 1 && payload[0].trim() == "15")
-            .then(|| Some("pal:Gray".to_string()));
+        if payload.len() != 1 {
+            return None;
+        }
+        // The same table the writer stores with: every `pal:` name resolves,
+        // not only `Gray`, or a template this crate wrote could not be read
+        // back. An index the table does not carry stays unresolved.
+        let index = payload[0].trim().parse::<u8>().ok()?;
+        return ibcmd_1c_vocab::palette::by_index(index).map(|name| Some(format!("pal:{name}")));
     }
     let (kind, payload) = moxel_style_ref_slot_fields(text)?;
     match kind {
@@ -11094,75 +11110,26 @@ pub fn parse_moxel_style_ref_slot(
             .filter(|value| value.trim().parse::<u32>().is_ok())
             .and_then(|value| parse_moxel_style_color(value.trim()))
             .map(Some),
-        // Kind 1 is a Windows system colour, named by its ordinal.
-        "1" => (payload.len() == 1 && payload.first()?.trim().parse::<u32>().is_ok())
-            .then(|| parse_moxel_windows_color(payload.first().map_or("", |v| v.trim()))),
+        // Kind 1 is a Windows system colour, named by its ordinal. `0` is the
+        // palette's unset marker and answers `Some(None)`; a code the table
+        // does not name leaves the slot unresolved, not empty.
+        "1" if payload.len() == 1 => {
+            let code: i32 = payload.first()?.trim().parse().ok()?;
+            if code == 0 {
+                Some(None)
+            } else {
+                parse_moxel_windows_color(code).map(Some)
+            }
+        }
         "2" if payload.len() == 1 => payload
             .first()
             .filter(|value| value.trim().parse::<u32>().is_ok())
             .and_then(|value| parse_moxel_web_color(value.trim()))
             .map(Some),
-        "3" if payload.len() == 1 => match payload.first()?.trim() {
-            "-1" => Some(Some("style:FormBackColor".to_string())),
-            "-3" => Some(Some("style:FormTextColor".to_string())),
-            "-10" => Some(Some("style:FieldBackColor".to_string())),
-            "-11" => Some(Some("style:FieldTextColor".to_string())),
-            // Evidence (native 1С:УТ 11.5.27.75): `-13` occurs in exactly one
-            // document, `ПечатьСтатусовТоваровФСС/.../ДанныеПроверкиТоваровФСС`,
-            // whose palette is `-1, -3, -13` and whose only published style name
-            // is `FieldAlternativeBackColor` - `-1` and `-3` publish nothing
-            // there, so no other slot can account for it.
-            "-13" => Some(Some("style:FieldAlternativeBackColor".to_string())),
-            "-14" => Some(Some("style:FieldSelectionBackColor".to_string())),
-            "-16" => Some(Some("style:SpecialTextColor".to_string())),
-            "-17" => Some(Some("style:NegativeTextColor".to_string())),
-            // Likewise `-21` occurs once, in
-            // `ПечатьПодарочныхСертификатов/.../ПодарочныйСертификат`, whose
-            // palette is `-1, -3, -21, -16` and which publishes exactly
-            // `ButtonTextColor` and `SpecialTextColor`. `-16` is
-            // `SpecialTextColor` in all 13 documents that carry it, which
-            // leaves `ButtonTextColor` for `-21`.
-            "-21" => Some(Some("style:ButtonTextColor".to_string())),
-            "-23" => Some(Some("style:ToolTipBackColor".to_string())),
-            "-24" => Some(Some("style:ToolTipTextColor".to_string())),
-            "-7" => Some(Some("style:ButtonBackColor".to_string())),
-            // `-15` is `FieldSelectedTextColor`, not `ButtonTextColor`, which
-            // `-21` above already accounts for. Two ERP УХ 3.2.12.6 documents
-            // pair it unambiguously: `Catalogs/ИнвестиционныеПрограммы/
-            // Templates/МакетИтоговогоОтчетаИПР` carries `-1`, `-3`, `-13`,
-            // `-15`, a Windows colour and `-22`, and publishes `BorderColor`
-            // six times, `FieldAlternativeBackColor` six times and
-            // `FieldSelectedTextColor` twice -- no `ButtonTextColor` at all;
-            // `DataProcessors/АнализЗаполненияПоказателей/Templates/
-            // ШаблонПротоколаТестирования` carries `-10`, `-13`, `-15` and a
-            // configuration style item and publishes `FieldBackColor`,
-            // `FieldAlternativeBackColor`, `ДосьеРамкаСтрокиЦвет` and one
-            // `FieldSelectedTextColor`.
-            "-15" => Some(Some("style:FieldSelectedTextColor".to_string())),
-            "-22" => Some(Some("style:BorderColor".to_string())),
-            "-25" => Some(Some("style:ReportHeaderBackColor".to_string())),
-            "-26" => Some(Some("style:ReportGroup1BackColor".to_string())),
-            "-27" => Some(Some("style:ReportGroup2BackColor".to_string())),
-            "-28" => Some(Some("style:ReportLineColor".to_string())),
-            "-34" => Some(Some("style:ButtonBorderColor".to_string())),
-            "-35" => Some(Some("style:TableHeaderBackColor".to_string())),
-            "-36" => Some(Some("style:TableHeaderTextColor".to_string())),
-            "-37" => Some(Some("style:TableFooterBackColor".to_string())),
-            "-38" => Some(Some("style:TableFooterTextColor".to_string())),
-            "-42" => Some(Some("style:NavigationColor".to_string())),
-            "-43" => Some(Some("style:AuxiliaryNavigationColor".to_string())),
-            "-44" => Some(Some("style:ActivityColor".to_string())),
-            // `-46` is `AccentColor`, paired in three ERP УХ 3.2.12.6
-            // documents. `Reports/РегламентированныйОтчетПрибыль/Templates/
-            // СхемаВыгрузки510` carries `-1`, `-3`, two RGB slots, `-16`,
-            // `-24`, `-23` and `-46`, and publishes `AccentColor` seven
-            // times, `SpecialTextColor` three, `ToolTipBackColor` once and
-            // `ToolTipTextColor` once -- every other slot accounts for its
-            // own name. `Reports/РегламентированныйОтчетНДПИ/Templates/
-            // СхемаВыгрузки507` and `.../СхемаВыгрузки508` pair the same way.
-            "-46" => Some(Some("style:AccentColor".to_string())),
-            _ => None,
-        },
+        "3" if payload.len() == 1 => {
+            let code: i32 = payload.first()?.trim().parse().ok()?;
+            ibcmd_1c_vocab::spellings::style_color(code).map(Some)
+        }
         "3" if payload.len() == 2 && payload.first()?.trim() == "0" => {
             let uuid = parse_uuid_field(payload.get(1)?.trim())?;
             Some(moxel_style_ref_for_uuid(&uuid, object_refs))
@@ -11309,8 +11276,10 @@ pub fn moxel_embedded_style_ref_for_uuid(
 /// Evidence (native 1С:УТ 11.5.27.75): exactly one palette slot in the whole
 /// corpus is a Windows colour - ordinal 16 in
 /// `СервисShare/.../ТранспортныйКонтейнер` - and the fourteen formats that name
-/// it publish `d3p1:ButtonShadow` in the Windows colour namespace. No other
-/// ordinal appears, so no other ordinal is spelled.
+/// it publish `d3p1:ButtonShadow` in the Windows colour namespace. That was
+/// evidence for the ordinal, not a filter: the lookup is the platform's whole
+/// enumeration (`ibcmd_1c_vocab::windows_color`), so every ordinal the
+/// platform defines resolves except `0`, the palette's unset marker.
 /// The Windows system-colour palette slot's own enumeration.
 ///
 /// Measured the same way as `parse_moxel_web_color`: the palette's kind-1
@@ -11323,179 +11292,29 @@ pub fn moxel_embedded_style_ref_for_uuid(
 /// | 2 | `ActiveTitleBar` | 5 | 4, 8, 4, 4, 2 |
 /// | 4 | `MenuBar` | 2 | 1, 1 |
 /// | 11 | `InactiveBorder` | 6 | 1 each |
-fn parse_moxel_windows_color(value: &str) -> Option<String> {
-    match value.parse::<u32>().ok()? {
-        2 => Some("windows:ActiveTitleBar".to_string()),
-        // Code 3 is `InactiveTitleBar`, paired in two ERP УХ 3.2.12.6
-        // documents. `DataProcessors/МатрицаПравДоступаВидыОтчетов/Templates/
-        // Макет` carries kind-1 slots `2`, `3` and `4` and publishes
-        // `ActiveTitleBar` four times, `InactiveTitleBar` once and `MenuBar`
-        // once -- `2` and `4` account for their own names, so `3` is the
-        // remaining one. `Documents/НастраиваемыйОтчет/Templates/
-        // МакетКонтрольныеСоотношения` carries `3` as its only kind-1 slot
-        // and publishes `InactiveTitleBar` eight times and no other Windows
-        // colour.
-        3 => Some("windows:InactiveTitleBar".to_string()),
-        4 => Some("windows:MenuBar".to_string()),
-        11 => Some("windows:InactiveBorder".to_string()),
-        // Likewise `DataProcessors/АналитическийБланкСводнаяТаблица/
-        // Templates/МакетШаблонаСводнойТаблицы` carries `15` as its only
-        // kind-1 slot and publishes `ButtonFace` as its only Windows colour.
-        15 => Some("windows:ButtonFace".to_string()),
-        16 => Some("windows:ButtonShadow".to_string()),
-        _ => None,
+fn parse_moxel_windows_color(code: i32) -> Option<String> {
+    // `0` is the MXL palette's unset marker, not its `ScrollBar`: a palette
+    // whose slots are zeroed is resolved by position
+    // (`parse_moxel_style_refs`), and form bodies -- a different layer -- are
+    // where the platform publishes `win:ScrollBar` for the same code. An
+    // ordinal outside the table stays unresolved.
+    if code == 0 {
+        return None;
     }
+    let name = ibcmd_1c_vocab::windows_color::by_code(code)?;
+    Some(format!("windows:{name}"))
 }
 
-/// The web-colour palette slot's own enumeration.
-///
-/// Measured per document by pairing the palette's kind-2 slots with the
-/// `d3p1:` names the platform publishes for the same document: a format
-/// record cites a palette slot by index in members 5, 10, 11 and 13, so
-/// counting citations per slot and names per name gives two multisets that
-/// have to agree. Where the slots whose code this table already knew account
-/// for their names exactly, the remaining slot and the remaining name pair
-/// uniquely.
-///
-/// Eight codes were added that way on ERP УХ 3.2.12.6, each from at least
-/// one document where the pairing is unambiguous, with no conflict between
-/// documents:
-///
-/// | code | name | documents | citations |
-/// | ---: | --- | ---: | --- |
-/// | 2 | `AntiqueWhite` | 1 | 5 |
-/// | 5 | `Azure` | 2 | 1, 5 |
-/// | 49 | `GhostWhite` | 2 | 5, 5 |
-/// | 54 | `GreenYellow` | 2 | 3, 2 |
-/// | 59 | `Ivory` | 2 | 7, 7 |
-/// | 61 | `Lavender` | 1 | 9 |
-/// | 88 | `MediumGreen` | 2 | 11, 5 |
-/// | 93 | `MediumSpringGreen` | 1 | 1 |
-///
-/// (`РасшифровкаАктаСверкиСФНС_5_03_АктНеЕНП` cites codes 2 and 5 the same
-/// number of times and cannot separate them on its own; the two documents
-/// above that carry one each do, and this one then agrees with them.)
-///
-/// A code the corpus does not spell stays a typed refusal: an unresolvable
-/// slot makes the whole palette unusable rather than being guessed at.
-const MOXEL_WEB_COLORS: &[(u32, &str)] = &[
-    // `1` is pinned by a palette with one kind-2 slot and one published
-    // web colour: ERP УХ 3.3.3.3 `DataProcessors/
-    // РасшифровкаРассчитанныхЗначений/Templates/МакетРасшифровкиУсловийОплаты`
-    // carries `-1`, `-3`, a configuration style item and `1`, and its
-    // whole published pool holds one `d3p1:AliceBlue` and thirteen
-    // `style:СерыйФонШапкиОтчета`. Leaving it unnamed refused the whole
-    // palette, so that template published none of its colours or borders.
-    (1, "AliceBlue"),
-    (2, "AntiqueWhite"),
-    (5, "Azure"),
-    (6, "Beige"),
-    (8, "Black"),
-    (10, "Blue"),
-    (20, "Cream"),
-    (21, "Crimson"),
-    (23, "DarkBlue"),
-    (26, "DarkGray"),
-    (27, "DarkGreen"),
-    (31, "DarkGreen"),
-    (33, "DarkRed"),
-    (37, "DarkSlateGray"),
-    (42, "DimGray"),
-    (44, "FireBrick"),
-    (45, "FloralWhite"),
-    (46, "ForestGreen"),
-    (48, "Gainsboro"),
-    (49, "GhostWhite"),
-    (52, "Gray"),
-    (53, "Green"),
-    (54, "GreenYellow"),
-    (55, "HoneyDew"),
-    (59, "Ivory"),
-    (61, "Lavender"),
-    (64, "LemonChiffon"),
-    (67, "LightCyan"),
-    (68, "LightGoldenRod"),
-    (69, "LightGoldenRodYellow"),
-    // `70` and `138` are the two codes ERP УХ 3.2.12.6's `DataProcessors/
-    // ДиспетчированиеГрафикаПроизводства/Templates/ДиагностикаГрафика`
-    // and `Reports/ДиагностикаЭтапаПроизводства/Templates/
-    // ДиагностикаЭтапа` leave unnamed, and their two unaccounted
-    // published names -- `LightGreen` and `Tomato` -- are cited once
-    // each, so counting cannot orient them. Position can: the stored
-    // format records `{3008,0,48,6,0,7}` and `{3968,80,6,0,9,12}` are the
-    // only ones whose member set is "backColor = palette slot 7" and
-    // "textColor = slot 9, backColor = slot 12", and the published pool
-    // holds exactly one format carrying nothing but
-    // `backColor d3p1:LightGreen` and exactly one carrying
-    // `textColor d3p1:White` beside `backColor d3p1:Tomato`. Slot 9 is
-    // code `143` (`White`), already known, which pins the second pairing.
-    // (Note that `70` and `71` do not sit in ASCII order here; the
-    // enumeration's own order is not this table's evidence.)
-    (70, "LightGreen"),
-    (71, "LightGray"),
-    (72, "LightPink"),
-    // `73`/`75` are paired by position, not by count: `Reports/
-    // СхемаМаршрутнойКарты/Templates/Макет` cites its palette slots 2..11
-    // in one format record each, in order, and the published `<format>`
-    // pool spells `HoneyDew`, `AntiqueWhite`, `PaleGoldenrod`,
-    // `LightCyan`, `MediumGreen`, `#EBD0EB`, `Gainsboro`, `LightSkyBlue`,
-    // `LightSalmon`, `LightYellow` in the same order -- so the slot
-    // holding code `75` is `LightSkyBlue` and the one holding `73` is
-    // `LightSalmon`.
-    (73, "LightSalmon"),
-    (75, "LightSkyBlue"),
-    // `77` is pinned the same way, by a palette that leaves it alone:
-    // ERP УХ 3.3.3.3
-    // `Catalogs/ШаблоныНазначенийПлатежей/Templates/МакетТегов` carries
-    // the eight slots `-1, -3, -7, -10, 55, 77, -15, -14`, of which `55`
-    // is the already-known `HoneyDew` and `77` the only other kind-2 one,
-    // and the published pool holds exactly two `d3p1:HoneyDew` and one
-    // `d3p1:LightSlateGray`. Leaving it unnamed refused the whole palette
-    // -- a slot this table cannot name makes the candidate span
-    // unparseable -- so that template published none of its eight colours
-    // at all.
-    (77, "LightSlateGray"),
-    (79, "LightYellow"),
-    (84, "Maroon"),
-    (86, "MediumBlue"),
-    (87, "MediumGray"),
-    (88, "MediumGreen"),
-    (93, "MediumSpringGreen"),
-    (97, "MintCream"),
-    (98, "MistyRose"),
-    (108, "PaleGoldenrod"),
-    (119, "Red"),
-    (120, "RosyBrown"),
-    (121, "RoyalBlue"),
-    (122, "SaddleBrown"),
-    (124, "SandyBrown"),
-    (128, "Silver"),
-    (129, "SkyBlue"),
-    (130, "SlateBlue"),
-    // `Reports/ОценкаРискаНалоговойПроверки/Templates/МакетОтчета` carries
-    // `131` as its only kind-2 slot and publishes `SlateGray` five times
-    // as its only web colour.
-    (131, "SlateGray"),
-    (134, "SteelBlue"),
-    // Paired together with `70` -- see the note there.
-    (138, "Tomato"),
-    (140, "Violet"),
-    (141, "VioletRed"),
-    (143, "White"),
-    (144, "WhiteSmoke"),
-    (145, "Yellow"),
-];
-
-/// When a name has two measured ordinals, write the first one (DarkGreen = 27).
+/// The ordinal a `d3p1:<Name>` spelling is stored by. Every name in the
+/// platform's enumeration answers, so a colour the corpus never spelled is
+/// still writable.
 pub fn moxel_web_color_code(name: &str) -> Option<u32> {
-    MOXEL_WEB_COLORS
-        .iter()
-        .find_map(|&(code, color)| (name == color).then_some(code))
+    ibcmd_1c_vocab::web_color::by_name(name).and_then(|code| u32::try_from(code).ok())
 }
 
 pub fn parse_moxel_web_color(value: &str) -> Option<String> {
-    let ordinal = value.parse::<u32>().ok()?;
-    let (_, name) = MOXEL_WEB_COLORS.iter().find(|(code, _)| *code == ordinal)?;
+    let ordinal = i32::try_from(value.parse::<u32>().ok()?).ok()?;
+    let name = ibcmd_1c_vocab::web_color::by_code(ordinal)?;
     Some(format!("d3p1:{name}"))
 }
 
@@ -15922,6 +15741,28 @@ mod moxel_exact_parity_tests {
         assert_eq!(font.bold, Some(true));
         assert_eq!(font.scale, Some(100));
         assert!(parse_moxel_font(&raw.replace(",1}", ",1,100}"), &refs).is_none());
+    }
+
+    #[test]
+    fn windows_slots_keep_the_unset_marker_and_refuse_unknown_ordinals() {
+        let refs = BTreeMap::new();
+        assert_eq!(
+            parse_moxel_style_ref_slot("{3,1,{-1}}", &refs)
+                .flatten()
+                .as_deref(),
+            Some("windows:MiddleGradientActiveCaption")
+        );
+        assert_eq!(
+            parse_moxel_style_ref_slot("{3,1,{-2}}", &refs)
+                .flatten()
+                .as_deref(),
+            Some("windows:MiddleGradientInactiveCaption")
+        );
+        assert_eq!(parse_moxel_style_ref_slot("{3,1,{0}}", &refs), Some(None));
+        assert_eq!(parse_moxel_style_ref_slot("{3,1,{-3}}", &refs), None);
+        assert_eq!(parse_moxel_style_ref_slot("{3,1,{999}}", &refs), None);
+        // `-18` is the standard control border, not a colour.
+        assert_eq!(parse_moxel_style_ref_slot("{3,3,{-18}}", &refs), None);
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //! from them, standard attributes, style codes, command shortcuts, pictures
 //! and standard commands, the standard pictures, role rights and a few small
 //! property values, with the payload helpers the form reader uses beside
-//! them.
+//! them. The platform's own name tables live here once and only here: the web
+//! and Windows colours, the standard style items (colours and fonts), the 8.5
+//! palette and the border and chart-line spellings.
 //!
 //! Everything here moved from the root crate's `mssql_dump` (`mod.rs`, the
 //! picture-payload helpers from `source_assets.rs`, the standard command
@@ -31,18 +33,23 @@
 //! and their literals stay in the guard's baseline. A file added here is in
 //! the slice at once and fails the guard until its record is reviewed.
 
+pub mod border;
 mod builtin_type_ids;
 mod command_interface;
 mod commands;
+pub mod palette;
 mod patterns;
 mod pictures;
 mod role_rights;
+pub mod spellings;
 mod standard_attributes;
-mod style;
+pub mod style_item;
 mod support;
 mod type_xml;
 mod types;
 mod values;
+pub mod web_color;
+pub mod windows_color;
 
 pub use builtin_type_ids::{FIXED_ARRAY_TYPE, builtin_type_id, builtin_type_qname};
 pub use command_interface::{
@@ -58,7 +65,10 @@ pub use patterns::{
     metadata_type_pattern_field_type_id, parse_form_metadata_type_pattern,
     parse_metadata_type_pattern_element_with_builtin,
 };
-pub use pictures::{standard_picture_name, standard_picture_uuid};
+pub use pictures::{
+    COMMAND_GROUP_PICTURE_CODES, COMMAND_PICTURE_CODES, PICTURE_CODES, command_code,
+    command_group_code, picture_code, standard_picture_name, standard_picture_uuid,
+};
 pub use role_rights::{
     ROLE_RIGHTS_EXT_DIMENSION_FAMILY, ROLE_RIGHTS_EXT_DIMENSION_TYPE_FAMILY,
     ROLE_RIGHTS_STANDARD_ATTRIBUTE_FAMILY, ROLE_RIGHTS_STANDARD_TABULAR_SECTION_FAMILY,
@@ -76,10 +86,6 @@ pub use standard_attributes::{
     StandardTabularSectionDefinition, accumulation_register_record_set_standard_attribute_name,
     chart_of_accounts_sole_standard_tabular_section_name,
     chart_of_accounts_standard_attribute_definitions, chart_of_accounts_standard_tabular_section,
-};
-pub use style::{
-    standard_style_item_code_for_name, standard_style_item_for_code, style_web_color_name,
-    style_win_color_name,
 };
 pub use support::{elapsed_ms, ext_picture_file_name, inflate_raw_deflate, is_svg_content};
 pub use type_xml::{

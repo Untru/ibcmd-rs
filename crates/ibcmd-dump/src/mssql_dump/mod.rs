@@ -29,7 +29,7 @@ use ibcmd_1c_text::{
 // are wrappers further down (`parse_metadata_type_pattern_element_with_builtin`,
 // and `parse_form_metadata_type_pattern`, kept for tests: the form reader
 // passes the state it was built with).
-pub(crate) use ibcmd_1c_vocab::style_web_color_name;
+pub(crate) use ibcmd_1c_vocab::spellings;
 use ibcmd_1c_vocab::{
     ACCUMULATION_REGISTER_BALANCE_STANDARD_ATTRIBUTES,
     ACCUMULATION_REGISTER_TURNOVERS_STANDARD_ATTRIBUTES,
@@ -44,8 +44,7 @@ use ibcmd_1c_vocab::{
     metadata_type_xml_namespace_attr, number_allowed_sign_xml, parse_common_command_picture_value,
     parse_common_command_shortcut_value, parse_design_time_reference,
     platform_reference_family_type_reference, push_binary_data_qualifiers_xml, scoped_value_type,
-    standard_style_item_for_code, string_allowed_length_xml, style_win_color_name,
-    unique_metadata_type_reference,
+    string_allowed_length_xml, style_item, unique_metadata_type_reference,
 };
 pub(super) use ibcmd_1c_vocab::{
     ConstantValueType, DATA_PROCESSOR_SETTINGS_COMPOSER_TYPE_NAME,
@@ -2809,8 +2808,8 @@ fn dump_config_inner(
         if !hooks.native_versions {
             incremental::prepare_output_dir(&args.output_dir)?;
         }
-    } else if to_disk {
-        prepare_output_dir(&args.output_dir, args.overwrite)?;
+    } else if to_disk && !args.overwrite {
+        prepare_output_dir(&args.output_dir, false)?;
     }
     // Each run resolves the dynamic generation of the database it was given and
     // its view ends with it: the reads that follow in this process (the
@@ -2880,6 +2879,7 @@ fn dump_config_inner(
             &selected_file_names,
             inventory_plan,
             &args.output_dir,
+            to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
             args.inflate,
             args.extract_module_text,
@@ -2890,6 +2890,7 @@ fn dump_config_inner(
             model_export::requested(args.model_export, args.legacy_export),
             hooks.sink.clone(),
             args.main_configuration && !args.include_config_save,
+            args.rows_dir.is_some() && role == MssqlConfigurationTableRole::Current,
             incremental
                 .as_ref()
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
@@ -3139,6 +3140,7 @@ pub fn export_staged_state(
             output_root,
             false,
             false,
+            false,
             true,
             true,
             source_version,
@@ -3147,6 +3149,7 @@ pub fn export_staged_state(
             model_export::requested(false, false),
             Some(sink),
             // The state is the rows of the memory, not a database's tables.
+            false,
             false,
             None,
             false,
@@ -3872,6 +3875,15 @@ struct DumpedRow {
     timings: MssqlDumpTimingReport,
 }
 
+fn export_empty_dcs_picture_spelling() -> ibcmd_schema::dcs_picture_values::EmptyPictureSpelling {
+    use ibcmd_schema::dcs_picture_values::EmptyPictureSpelling;
+    if ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture() {
+        EmptyPictureSpelling::Readable
+    } else {
+        EmptyPictureSpelling::Stored
+    }
+}
+
 struct DumpRowContext<'a> {
     fail_on_model_fallback: bool,
     /// `--model-export`: descriptors of the modelled kinds go through it.
@@ -3884,6 +3896,7 @@ struct DumpRowContext<'a> {
     table: &'a str,
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    empty_dcs_picture: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
@@ -4625,6 +4638,7 @@ fn dump_table_rows_with_options_mode(
         table,
         source_version,
         chart_series_names: MoxelChartSeriesAutomaticName::Stored,
+        empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -4972,6 +4986,7 @@ fn dump_table_rows_streamed(
     selected_file_names: &BTreeSet<String>,
     inventory_plan: MssqlExportInventoryPlan,
     output_dir: &Path,
+    replace_output: bool,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
@@ -4982,6 +4997,7 @@ fn dump_table_rows_streamed(
     model_export: bool,
     sink: Option<Arc<dyn FileSink>>,
     main_configuration: bool,
+    empty_configuration_from_rows: bool,
     incremental: Option<&incremental::IncrementalExport>,
     selected_object_export: bool,
     editor_writer_scope: Option<bool>,
@@ -4997,25 +5013,6 @@ fn dump_table_rows_streamed(
         );
     }
     let (inventory_scope, source_asset_scope) = inventory_scopes(inventory_plan);
-    let table_dir = output_dir.join(table);
-    if write_binary_rows {
-        fs::create_dir_all(&table_dir)
-            .with_context(|| format!("failed to create {}", table_dir.display()))?;
-    }
-    let inflated_dir = output_dir.join(format!("{table}_inflated"));
-    if inflate {
-        fs::create_dir_all(&inflated_dir)
-            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
-    }
-    let module_text_dir = output_dir.join(format!("{table}_module_text"));
-    // See the identical comment in `dump_table_rows_with_options_mode`: only
-    // the legacy raw/debug fallback ever writes here, and strict source
-    // exports never take it.
-    if extract_module_text && write_binary_rows {
-        fs::create_dir_all(&module_text_dir)
-            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
-    }
-
     let headers_started = Instant::now();
     let headers = fetch_row_headers(sql, database, table, selected_file_names)?;
     // Everything below reads the configuration an active dynamic generation
@@ -5041,12 +5038,38 @@ fn dump_table_rows_streamed(
     };
     // An infobase right after `infobase create`: no row at all (#469). The
     // platform exports the default configuration it makes up for it.
-    if headers.is_empty()
-        && main_configuration
+    let default_language = (headers.is_empty()
+        && (main_configuration || empty_configuration_from_rows)
         && generate_config_dump_info
         && extract_metadata_xml
-        && selected_file_names.is_empty()
-    {
+        && selected_file_names.is_empty())
+    .then(empty_configuration::interface_language)
+    .transpose()?;
+    // Validate the default language before removing an existing export.
+    if replace_output {
+        prepare_output_dir(output_dir, true)?;
+    }
+
+    let table_dir = output_dir.join(table);
+    if write_binary_rows {
+        fs::create_dir_all(&table_dir)
+            .with_context(|| format!("failed to create {}", table_dir.display()))?;
+    }
+    let inflated_dir = output_dir.join(format!("{table}_inflated"));
+    if inflate {
+        fs::create_dir_all(&inflated_dir)
+            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
+    }
+    let module_text_dir = output_dir.join(format!("{table}_module_text"));
+    // See the identical comment in `dump_table_rows_with_options_mode`: only
+    // the legacy raw/debug fallback ever writes here, and strict source
+    // exports never take it.
+    if extract_module_text && write_binary_rows {
+        fs::create_dir_all(&module_text_dir)
+            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
+    }
+
+    if let Some(language) = default_language {
         // Empty storage still owns native full-export validation. A reference
         // containing removed rows must refuse before publishing defaults.
         let selection = incremental
@@ -5070,7 +5093,7 @@ fn dump_table_rows_streamed(
         } else {
             output
         };
-        empty_configuration::write(&output, output_dir, source_version)?;
+        empty_configuration::write(&output, output_dir, source_version, language)?;
         let (written, written_paths) = output.finish_with_written()?;
         timings.add_output_write(&written);
         let incremental = incremental
@@ -6471,6 +6494,7 @@ fn dump_table_rows_streamed(
         table,
         source_version,
         chart_series_names,
+        empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -9129,7 +9153,7 @@ fn parse_flowchart_font_tuple(text: &str) -> Option<FlowchartFont> {
             let reference = split_1c_braced_fields(fields.get(3)?, 0)?
                 .first()
                 .and_then(|code| code.trim().parse::<i32>().ok())
-                .and_then(standard_style_item_for_code)
+                .and_then(style_item::order_and_name)
                 .map(|(_, name)| format!("style:{name}"))?;
             (reference, "StyleItem")
         }
@@ -14336,7 +14360,6 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
         let color = metadata_object_fields(text)
             .and_then(|fields| fields.get(2).map(|field| field.trim().to_string()))?;
         let color = form::layout_8_5_1::palette_color_8_5_1(&color)
-            .map(ToOwned::to_owned)
             .or_else(|| form_body::parse_form_control_color(&color, object_refs))?;
         format_palette_color_source_xml(header, &color, source_version).into_bytes()
     } else if kind == "Bot" {
@@ -37229,7 +37252,7 @@ fn style_body_item_name(
     let fields = split_1c_braced_fields(key, 0)?;
     if fields.len() == 1 {
         let code = fields.first()?.trim().parse::<i32>().ok()?;
-        let (order, name) = standard_style_item_for_code(code)?;
+        let (order, name) = style_item::order_and_name(code)?;
         return Some((name.to_string(), Some(order), None));
     }
     if fields.first()?.trim() == "0" {
@@ -37247,7 +37270,7 @@ fn style_body_ref_name(ref_value: &str, object_refs: &BTreeMap<String, String>) 
     let fields = split_1c_braced_fields(ref_value, 0)?;
     if fields.len() == 1 {
         let code = fields.first()?.trim().parse::<i32>().ok()?;
-        return standard_style_item_for_code(code).map(|(_, name)| format!("style:{name}"));
+        return style_item::order_and_name(code).map(|(_, name)| format!("style:{name}"));
     }
     if fields.first()?.trim() == "0" {
         let uuid = parse_uuid_field(fields.get(1)?.trim())?;
@@ -37281,7 +37304,7 @@ fn parse_style_body_color_value(
     let code = code_fields.first()?.trim().parse::<i32>().ok()?;
     match variant {
         0 => parse_moxel_direct_color(&code.to_string()),
-        2 => style_web_color_name(code).map(ToOwned::to_owned),
+        2 => spellings::web(code),
         3 => style_body_ref_name(fields.get(2)?, object_refs),
         _ => None,
     }
@@ -37440,9 +37463,9 @@ fn parse_style_color_value(value: &str) -> Option<String> {
         // Variant 1 names the Windows palette, variant 2 the web palette,
         // variant 3 the standard style items; an item whose colour names none
         // of them is refused below rather than written as a bare code.
-        1 => style_win_color_name(code).map(ToOwned::to_owned),
-        2 => style_web_color_name(code).map(ToOwned::to_owned),
-        3 => standard_style_item_for_code(code).map(|(_, name)| format!("style:{name}")),
+        1 => spellings::win(code),
+        2 => spellings::web(code),
+        3 => style_item::order_and_name(code).map(|(_, name)| format!("style:{name}")),
         // The automatic colour names no value: the platform writes `auto`.
         4 => Some("auto".to_owned()),
         _ => None,
@@ -37463,7 +37486,7 @@ fn parse_style_border_value_xml(value: &str) -> Option<String> {
     if ibcmd_schema::metadata_storage_facts::border_carries_own_style(border_fields.get(1)?) {
         let reference = split_1c_braced_fields(border_fields.get(2)?, 0)?;
         let code = reference.first()?.trim().parse::<i32>().ok()?;
-        let (_, name) = standard_style_item_for_code(code)?;
+        let (_, name) = style_item::order_and_name(code)?;
         return Some(format!(
             "<Value xsi:type=\"v8ui:Border\" ref=\"style:{name}\"/>"
         ));
@@ -37599,7 +37622,7 @@ fn parse_style_font_value_xml(value: &str) -> String {
             if let Some(code) = raw_fields
                 .first()
                 .and_then(|field| field.trim().parse::<i32>().ok())
-                && let Some((_, name)) = standard_style_item_for_code(code)
+                && let Some((_, name)) = style_item::order_and_name(code)
             {
                 attrs.push(("ref", format!("style:{name}")));
             }
@@ -46169,13 +46192,9 @@ mod external_data_source_tests;
 fn extension_activation_web_colors_share_the_native_dictionary() {
     for (code, name) in [(82, "Linen"), (88, "MediumGreen"), (138, "Tomato")] {
         assert_eq!(
-            style_web_color_name(code),
+            spellings::web(code).as_deref(),
             Some(format!("web:{name}").as_str())
         );
-        assert!(
-            ibcmd_form_native::WEB_COLOR_CODES
-                .iter()
-                .any(|(n, c)| *n == name && c.parse::<i32>().ok() == Some(code))
-        );
+        assert_eq!(ibcmd_1c_vocab::web_color::by_name(name), Some(code));
     }
 }

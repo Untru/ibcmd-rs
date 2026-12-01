@@ -1632,7 +1632,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 .ok_or_else(|| anyhow!("a chart colour is not closed"))?;
             let name = &tail["style:".len()..end];
             match source.resolve_style_item_uuid(&format!("StyleItem.{name}")) {
-                Ok(uuid) if platform_style_color(name).is_none() => {
+                Ok(uuid) if ibcmd_1c_vocab::style_item::color_by_name(name).is_none() => {
                     out.push_str(&format!("0:{}", uuid.to_ascii_lowercase()));
                 }
                 _ => out.push_str(&tail[..end]),
@@ -2414,8 +2414,8 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     Some(format!("{{3,3,{{{code}}}}}")),
                 ));
             }
-            if let Some(code) = platform_style_color(name) {
-                return Ok((format!("{{3,3,{{{code}}}}}"), None));
+            if let Some(item) = ibcmd_1c_vocab::style_item::color_by_name(name) {
+                return Ok((format!("{{3,3,{{{}}}}}", item.code), None));
             }
             let source = self
                 .source
@@ -2430,7 +2430,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             Some(PALETTE_COLORS_NS) => {
                 let record = ibcmd_moxel::moxel_palette_color_record(name)
                     .ok_or_else(|| anyhow!("palette colour {name} has no stored code"))?;
-                Ok((record.to_owned(), None))
+                Ok((record, None))
             }
             Some(WEB_COLORS_NS) => {
                 let code = ibcmd_moxel::moxel_web_color_code(name)
@@ -2438,8 +2438,14 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 Ok((format!("{{3,2,{{{code}}}}}"), None))
             }
             Some(WINDOWS_COLORS_NS) => {
-                let code = windows_color_code(name)
+                let code = ibcmd_1c_vocab::windows_color::by_name(name)
                     .ok_or_else(|| anyhow!("windows colour {name} has no stored code"))?;
+                // `0` is the MXL palette's unset marker, not `ScrollBar`: the
+                // reader resolves a zero slot by position, so storing it here
+                // would lose the colour without an error.
+                if code == 0 {
+                    bail!("windows colour {name} is the palette's unset marker");
+                }
                 Ok((format!("{{3,1,{{{code}}}}}"), None))
             }
             _ => bail!("colour {spelled} names an unknown namespace"),
@@ -3169,36 +3175,6 @@ fn pattern_code(text: &str, what: &str) -> Result<usize> {
     }
 }
 
-/// The platform style colours a palette slot names by code.
-fn platform_style_color(name: &str) -> Option<i32> {
-    Some(match name {
-        "FormBackColor" => -1,
-        "FormTextColor" => -3,
-        "ButtonBackColor" => -7,
-        "FieldBackColor" => -10,
-        "FieldTextColor" => -11,
-        "FieldAlternativeBackColor" => -13,
-        "FieldSelectionBackColor" => -14,
-        "FieldSelectedTextColor" => -15,
-        "SpecialTextColor" => -16,
-        "NegativeTextColor" => -17,
-        "ButtonTextColor" => -21,
-        "BorderColor" => -22,
-        "ToolTipBackColor" => -23,
-        "ToolTipTextColor" => -24,
-        "ButtonBorderColor" => -34,
-        "TableHeaderBackColor" => -35,
-        "TableHeaderTextColor" => -36,
-        "TableFooterBackColor" => -37,
-        "TableFooterTextColor" => -38,
-        "NavigationColor" => -42,
-        "AuxiliaryNavigationColor" => -43,
-        "ActivityColor" => -44,
-        "AccentColor" => -46,
-        _ => return None,
-    })
-}
-
 /// The report colours: the slot stores the colour's own value and an
 /// override names the style. Every override of both corpora pairs each code
 /// with exactly this value.
@@ -3208,18 +3184,6 @@ fn report_style_color(name: &str) -> Option<(i32, u32)> {
         "ReportGroup1BackColor" => (-26, 14_217_976),
         "ReportGroup2BackColor" => (-27, 15_530_491),
         "ReportLineColor" => (-28, 8_765_644),
-        _ => return None,
-    })
-}
-
-fn windows_color_code(name: &str) -> Option<u32> {
-    Some(match name {
-        "ActiveTitleBar" => 2,
-        "InactiveTitleBar" => 3,
-        "MenuBar" => 4,
-        "InactiveBorder" => 11,
-        "ButtonFace" => 15,
-        "ButtonShadow" => 16,
         _ => return None,
     })
 }
