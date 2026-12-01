@@ -1,0 +1,148 @@
+use ibcmd_edt::{
+    TranslationResourceKind, TranslationSourceFormat, translation_resource, translation_resources,
+};
+use ibcmd_xml::source_tree::SourcePath;
+
+#[test]
+fn equivalent_resources_share_a_dictionary_path() {
+    let paths = [
+        (
+            "src/Configuration/Configuration.mdo",
+            "Configuration.xml",
+            "Configuration/Configuration",
+        ),
+        (
+            "src/Configuration/ManagedApplicationModule.bsl",
+            "Ext/ManagedApplicationModule.bsl",
+            "Configuration/ManagedApplicationModule",
+        ),
+        (
+            "src/CommonModules/OrderLabels/OrderLabels.mdo",
+            "CommonModules/OrderLabels.xml",
+            "CommonModules/OrderLabels/OrderLabels",
+        ),
+        (
+            "src/CommonModules/OrderLabels/Module.bsl",
+            "CommonModules/OrderLabels/Ext/Module.bsl",
+            "CommonModules/OrderLabels/Module",
+        ),
+        (
+            "src/CommonForms/Диалог/Диалог.mdo",
+            "CommonForms/Диалог.xml",
+            "CommonForms/Диалог/Диалог",
+        ),
+        (
+            "src/CommonForms/Диалог/Form.form",
+            "CommonForms/Диалог/Ext/Form.xml",
+            "CommonForms/Диалог/Form",
+        ),
+        (
+            "src/CommonForms/Диалог/Module.bsl",
+            "CommonForms/Диалог/Ext/Form/Module.bsl",
+            "CommonForms/Диалог/Module",
+        ),
+        (
+            "src/Catalogs/Orders/Forms/Details/Form.form",
+            "Catalogs/Orders/Forms/Details/Ext/Form.xml",
+            "Catalogs/Orders/Forms/Details/Form",
+        ),
+        (
+            "src/Catalogs/Orders/Forms/Details/Module.bsl",
+            "Catalogs/Orders/Forms/Details/Ext/Form/Module.bsl",
+            "Catalogs/Orders/Forms/Details/Module",
+        ),
+        (
+            "src/Catalogs/Orders/Commands/Print/CommandModule.bsl",
+            "Catalogs/Orders/Commands/Print/Ext/CommandModule.bsl",
+            "Catalogs/Orders/Commands/Print/CommandModule",
+        ),
+        (
+            "src/Catalogs/Orders/ObjectModule.bsl",
+            "Catalogs/Orders/Ext/ObjectModule.bsl",
+            "Catalogs/Orders/ObjectModule",
+        ),
+        (
+            "src/CommonCommands/Print/CommandModule.bsl",
+            "CommonCommands/Print/Ext/CommandModule.bsl",
+            "CommonCommands/Print/CommandModule",
+        ),
+    ];
+    for (edt, xml, expected) in paths {
+        let edt_path = SourcePath::new(edt).unwrap();
+        let xml_path = SourcePath::new(xml).unwrap();
+        let edt_resource = translation_resource(TranslationSourceFormat::Edt, "Main", &edt_path)
+            .unwrap()
+            .unwrap();
+        let xml_resource =
+            translation_resource(TranslationSourceFormat::DesignerXml, "Main", &xml_path)
+                .unwrap()
+                .unwrap();
+        assert_eq!(edt_resource, xml_resource, "resource differs for {edt}");
+        assert_eq!(edt_resource.dictionary_path.as_str(), expected);
+    }
+}
+
+#[test]
+fn equal_form_names_are_scoped_by_object_and_project() {
+    let first = SourcePath::new("Catalogs/Orders/Forms/Details/Ext/Form.xml").unwrap();
+    let second = SourcePath::new("Catalogs/Shipments/Forms/Details/Ext/Form.xml").unwrap();
+    let format = TranslationSourceFormat::DesignerXml;
+    let resources = translation_resources(format, "Main", [&first, &second]).unwrap();
+    assert_eq!(resources.len(), 2);
+
+    let base = translation_resource(format, "Main", &first)
+        .unwrap()
+        .unwrap();
+    let ext = translation_resource(format, "SalesExtension", &first)
+        .unwrap()
+        .unwrap();
+    assert_ne!(base, ext);
+    assert_eq!(base.kind, TranslationResourceKind::Form);
+    assert_eq!(base.dictionary_path, ext.dictionary_path);
+    assert_eq!(resources.get(&base), Some(&first));
+}
+
+#[test]
+fn ambiguous_mapping_reports_both_physical_paths() {
+    let first = SourcePath::new("Ext/ManagedApplicationModule.bsl").unwrap();
+    let alias = SourcePath::new("Configuration/Ext/ManagedApplicationModule.bsl").unwrap();
+    let err = translation_resources(
+        TranslationSourceFormat::DesignerXml,
+        "Main",
+        [&first, &alias],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ambiguous translation resource"));
+    assert!(err.contains(first.as_str()));
+    assert!(err.contains(alias.as_str()));
+}
+
+#[test]
+fn unrelated_source_files_and_unsupported_layouts_are_not_dictionary_contexts() {
+    let paths = [
+        (TranslationSourceFormat::Edt, "DT-INF/PROJECT.PMF"),
+        (TranslationSourceFormat::Edt, "src/Ext/Marker/Marker.mdo"),
+        (TranslationSourceFormat::DesignerXml, "ConfigDumpInfo.xml"),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders/Forms/Details/Ext/Module.bsl",
+        ),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders/Ext/UnknownModule.bsl",
+        ),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders/Forms/Details.xml",
+        ),
+    ];
+    for (format, path) in paths {
+        let source = SourcePath::new(path).unwrap();
+        assert_eq!(
+            translation_resource(format, "Main", &source).unwrap(),
+            None,
+            "{path}"
+        );
+    }
+}
