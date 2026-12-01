@@ -36,6 +36,7 @@ mod extension;
 mod file_apply;
 pub mod help;
 pub mod parse;
+mod postgres_apply;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -114,13 +115,13 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
             println!("ibcmd-rs {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        // PostgreSQL is exported and imported (#369, #370); the rest stays
-        // the platform's.
+        // Route supported PostgreSQL operations explicitly. Refused modes
+        // never launch the platform as a fallback.
         Ok(Invocation::ImportFiles(request)) if is_postgres(&request.common) => {
             refuse_postgres("infobase config import files")
         }
-        Ok(Invocation::Apply(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config apply")
+        Ok(Invocation::Apply(request)) if postgres_apply::requested(&request.common) => {
+            postgres_apply::run(request)
         }
         Ok(Invocation::Save(request)) if is_postgres(&request.common) => {
             refuse_postgres("infobase config save")

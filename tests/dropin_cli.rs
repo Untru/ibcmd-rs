@@ -703,9 +703,10 @@ fn apply_words_and_refusals_are_the_platforms_before_anything_runs() {
             &format!("СУБД `{dbms}` не поддерживается"),
         );
     }
-    assert_refused(
+    assert_exit(
         &["infobase", "config", "apply", "--dbms=PostgreSQL"],
-        "Команда `infobase config apply` для PostgreSQL не поддерживается",
+        FAILED,
+        "не указана информационная база",
     );
     // what the platform accepts is accepted: the short spellings, the
     // session options that need nobody connected, a stray argument; the
