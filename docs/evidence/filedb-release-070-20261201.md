@@ -1,7 +1,7 @@
 # File export acceptance for 0.7.0
 
 Measured on 2026-12-01 for #373, after integrating #752, #771 and the
-accepted parity changes. Product source: `8c67f5a16a02ddbd48822fc404bca558c1354b43`.
+accepted parity changes. Product source: `e150a87059ca1d0fd3076174faf8f8cbe4e12a47`.
 All four complete exported trees match byte for byte, including
 `ConfigDumpInfo.xml`; no file, property, line ending or namespace is excluded.
 
