@@ -42,7 +42,10 @@ use std::{
 
 use serde_json::Value;
 
-use crate::coverage_corpus::{TempDirectory, Verdict, compare, coverage_sets, read_tree};
+#[path = "common/coverage_compare.rs"]
+mod coverage_compare;
+
+use coverage_compare::{TempDirectory, Verdict, cf_export, compare, coverage_sets, read_tree};
 
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
@@ -222,7 +225,7 @@ fn through_cf(
         return Err(refused_files(&built));
     }
     let tree = output.with_extension("export");
-    match crate::coverage_corpus::cf_export(output, &tree, source_version) {
+    match cf_export(output, &tree, source_version) {
         Ok(exported) if exported.refusal.is_none() => Ok(exported.files),
         Ok(exported) => Err(BTreeMap::from([(
             "*".to_owned(),
@@ -539,13 +542,28 @@ fn listed_detail(reason: &str) -> &str {
     reason.split_once(": ").map_or(reason, |(_, detail)| detail)
 }
 
-/// The failures of `measured` against `expected`, and the report lines.
-fn check(
-    measured: &BTreeMap<(Route, String), Outcome>,
-    expected: &Value,
-) -> (Vec<String>, Vec<String>) {
-    let mut failures = Vec::new();
-    let mut report = Vec::new();
+#[derive(Default)]
+struct RoundTripReport {
+    regressions: Vec<String>,
+    known: Vec<String>,
+    resolved: Vec<String>,
+    summary: Vec<String>,
+}
+
+impl RoundTripReport {
+    fn json(&self) -> Value {
+        serde_json::json!({
+            "regressions": self.regressions,
+            "known": self.known,
+            "resolved": self.resolved,
+            "summary": self.summary,
+        })
+    }
+}
+
+/// Compare all measured outcomes before returning any regression verdict.
+fn check(measured: &BTreeMap<(Route, String), Outcome>, expected: &Value) -> RoundTripReport {
+    let mut report = RoundTripReport::default();
     for route in Route::ALL {
         let route_key = route.key();
         let expected_sets = expected[route_key].as_object().cloned().unwrap_or_default();
@@ -561,27 +579,29 @@ fn check(
             match outcome {
                 Outcome::Refused(files) => {
                     refused_sets += 1;
-                    report.push(format!(
+                    report.summary.push(format!(
                         "{route_key} {key}: refused, {} files named",
                         files.len()
                     ));
                     for (file, reason) in files {
                         match listed_refused.get(file) {
-                            None => failures.push(format!(
+                            None => report.regressions.push(format!(
                                 "{route_key} {key}: {file} is refused and not listed: {reason}"
                             )),
                             Some(listed) if listed_detail(listed) != reason => {
-                                failures.push(format!(
+                                report.regressions.push(format!(
                                     "{route_key} {key}: {file} is refused for another reason: {reason} (listed: {})",
                                     listed_detail(listed)
                                 ))
                             }
-                            Some(_) => {}
+                            Some(listed) => report.known.push(format!(
+                                "{route_key} {key}: still known refusal: {file} ({listed})"
+                            )),
                         }
                     }
                     for (file, reason) in &listed_refused {
                         if !files.contains_key(file) {
-                            report.push(format!(
+                            report.resolved.push(format!(
                                 "{route_key} {key}: no longer refused (remove from refused): {file} ({reason})"
                             ));
                         }
@@ -591,7 +611,7 @@ fn check(
                     if !listed_refused.is_empty() {
                         // Its variants are compared all the same: one that
                         // does not come back fails until it is listed.
-                        report.push(format!(
+                        report.resolved.push(format!(
                             "{route_key} {key}: no longer refused (replace refused with its gaps)"
                         ));
                     }
@@ -604,30 +624,35 @@ fn check(
                             (Verdict::Equal, None) => equal += 1,
                             (Verdict::Equal, Some(reason)) => {
                                 equal += 1;
-                                report.push(format!(
+                                report.resolved.push(format!(
                                     "{route_key} {key}: newly equal (remove from gaps): {variant} ({reason})"
                                 ));
                             }
                             (verdict, listed) => {
                                 let detail = gap_detail(verdict, message.as_deref());
                                 match listed {
-                                    None => failures.push(format!(
+                                    None => report.regressions.push(format!(
                                         "{route_key} {key}: {variant} does not round-trip: {detail}"
                                     )),
                                     Some(reason) if listed_detail(reason) != detail => {
-                                        failures.push(format!(
+                                        report.regressions.push(format!(
                                             "{route_key} {key}: {variant} does not round-trip another way: {detail} (listed: {})",
                                             listed_detail(reason)
                                         ))
                                     }
-                                    Some(_) => gaps += 1,
+                                    Some(reason) => {
+                                        gaps += 1;
+                                        report.known.push(format!(
+                                            "{route_key} {key}: still known gap: {variant} ({reason})"
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                     for variant in listed_gaps.keys() {
                         if !verdicts.contains_key(variant) {
-                            failures.push(format!(
+                            report.regressions.push(format!(
                                 "{route_key} {key}: gaps name {variant}, which the set does not have"
                             ));
                         }
@@ -637,16 +662,16 @@ fn check(
         }
         for key in expected_sets.keys() {
             if !measured.contains_key(&(route, key.clone())) {
-                failures.push(format!(
+                report.regressions.push(format!(
                     "{route_key}: {key} is listed but was not measured on this route"
                 ));
             }
         }
-        report.push(format!(
+        report.summary.push(format!(
             "{route_key}: sets {sets}, refused {refused_sets}; variants compared {variants}, equal {equal}, listed gaps {gaps}"
         ));
     }
-    (failures, report)
+    report
 }
 
 fn expectations() -> Value {
@@ -712,14 +737,23 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
     );
     let mut measured = measure_all(&jobs);
     measured.extend(measure_all(&fallback_jobs(&measured, &jobs)));
-    let (failures, report) = check(&measured, &expectations());
-    for line in &report {
+    let report = check(&measured, &expectations());
+    if let Some(path) = std::env::var_os("IBCMD_ROUND_TRIP_REPORT") {
+        let bytes = serde_json::to_vec_pretty(&report.json()).expect("encode round-trip report");
+        fs::write(PathBuf::from(path), bytes).expect("write round-trip report");
+    }
+    for line in report
+        .summary
+        .iter()
+        .chain(&report.known)
+        .chain(&report.resolved)
+    {
         println!("{line}");
     }
     assert!(
-        failures.is_empty(),
+        report.regressions.is_empty(),
         "coverage round trips regressed:\n{}",
-        failures.join("\n")
+        report.regressions.join("\n")
     );
 }
 
@@ -816,9 +850,9 @@ fn round_trip_expectations_fail_on_regressions_and_report_fixes() {
         },
         "xml-file-infobase-xml": {}
     });
-    let (failures, report) = check(&measured, &expected);
+    let report = check(&measured, &expected);
     assert_eq!(
-        failures,
+        report.regressions,
         [
             "xml-cf-xml p/a: Broken does not round-trip: Broken.xml differs",
             "xml-cf-xml p/a: Crashed does not round-trip another way: refused: * (listed: refused: Crashed.xml)",
@@ -832,14 +866,22 @@ fn round_trip_expectations_fail_on_regressions_and_report_fixes() {
         ]
     );
     for line in [
+        "xml-cf-xml p/a: still known gap: Known (#3: Known/Form.xml differs)",
+        "xml-cf-xml p/b: still known refusal: Known.xml (#6: listed)",
         "xml-cf-xml p/a: newly equal (remove from gaps): Fixed (#1: Fixed.xml differs)",
         "xml-cf-xml p/b: no longer refused (remove from refused): Healed.xml (#8: gone)",
         "xml-cf-xml p/d: no longer refused (replace refused with its gaps)",
         "xml-cf-xml: sets 3, refused 1; variants compared 8, equal 3, listed gaps 1",
     ] {
         assert!(
-            report.iter().any(|reported| reported == line),
-            "{line}\n{report:#?}"
+            report
+                .known
+                .iter()
+                .chain(&report.resolved)
+                .chain(&report.summary)
+                .any(|reported| reported == line),
+            "{line}\n{:#?}",
+            report.json()
         );
     }
 }

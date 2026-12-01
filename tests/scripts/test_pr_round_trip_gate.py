@@ -1,0 +1,76 @@
+"""Fast-gate control: a diagnostic report must never turn a regression green."""
+import importlib.util
+import io
+import json
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "tools/coverage/publish_round_trip.py"
+spec = importlib.util.spec_from_file_location("publish_round_trip", SCRIPT)
+publisher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(publisher)
+
+
+class ReportTests(unittest.TestCase):
+    def render(self, value):
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "report.json"
+            if value is not None:
+                path.write_text(json.dumps(value), encoding="utf-8")
+            output = io.StringIO()
+            status = publisher.publish(path, output)
+            return status, output.getvalue()
+
+    def test_publishes_multiple_failures_and_preserves_the_nonzero_verdict(self):
+        status, report = self.render(dict(
+            regressions=["new <first> gap", "changed second gap"],
+            resolved=["resolved third gap"], known=["expected fourth gap"],
+            summary=["both routes measured"],
+        ))
+        self.assertEqual(status, 1)
+        for evidence in ("new &lt;first&gt; gap", "changed second gap",
+                         "resolved third gap", "expected fourth gap"):
+            self.assertIn(evidence, report)
+
+    def test_identical_known_gap_and_resolved_gap_are_diagnostic_only(self):
+        status, report = self.render(dict(
+            regressions=[], resolved=["fixed"], known=["existing"], summary=["1 set"],
+        ))
+        self.assertEqual(status, 0)
+        self.assertIn("existing", report)
+
+    def test_missing_incomplete_or_empty_scope_does_not_pass(self):
+        for invalid in (None, {"regressions": []},
+                        dict(regressions=[], resolved=[], known=[], summary=[])):
+            with self.subTest(value=invalid):
+                status, report = self.render(invalid)
+                self.assertEqual(status, 1)
+                self.assertIn("No complete round-trip report", report)
+
+
+class EventRoutingTests(unittest.TestCase):
+    def test_required_pr_names_remain_and_full_jobs_run_only_after_pr(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        blocks = re.split(r"(?m)^  ([\w-]+):\n", workflow.split("\njobs:\n", 1)[1])
+        jobs = dict(zip(blocks[1::2], blocks[2::2]))
+        focused = jobs["offline-matrix"]
+        full = jobs["offline-full"]
+        self.assertIn("if: github.event_name == 'pull_request'", focused)
+        self.assertIn("name: Offline matrix (${{ matrix.name }})", focused)
+        self.assertEqual(re.findall(r"(?m)^          - name: (.+)$", focused), ["Linux", "Windows"])
+        self.assertNotIn("needs:", focused)
+        self.assertIn("--test coverage_round_trip", focused)
+        self.assertIn("if: always()", focused)
+        self.assertNotIn("continue-on-error:", focused)
+        self.assertNotIn("--workspace", focused)
+        self.assertNotIn("--release", focused)
+        self.assertIn("if: github.event_name != 'pull_request'", full)
+        self.assertIn("cargo test --locked --workspace", full)
+        self.assertIn("cargo build --locked --release", full)
+
+
+if __name__ == "__main__":
+    unittest.main()

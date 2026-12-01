@@ -1,0 +1,35 @@
+# Pull-request verification
+
+## ADDED Requirements
+
+### Requirement: Pull requests run the focused portable round trip
+
+Every pull request SHALL run the combined-corpus round trip on Linux and Windows with the candidate's own binary and pinned native XML. Configurations SHALL use both the CF and file-infobase routes, and CFE, EPF and ERF SHALL use their corresponding container routes. The required status names SHALL stay stable. Full offline and release verification SHALL remain available after merge and for release.
+
+#### Scenario: A candidate is tested before merge
+
+- **GIVEN** the pinned combined configurations, extensions and external files
+- **WHEN** the pull request checks run
+- **THEN** both hosts compare the candidate's written and re-exported files with the native references without invoking installed 1C or live SQL
+- **AND** they do not build release archives or run the entire workspace suite on the PR critical path
+
+#### Scenario: A commit reaches master
+
+- **WHEN** Offline E2E runs on a push to master
+- **THEN** it runs the complete platform matrix including unit and integration coverage, packaging evidence and release boundary audits
+
+### Requirement: The PR gate reports diagnostic outcomes before returning its verdict
+
+The round trip SHALL measure all applicable cases before returning its comparison verdict. It SHALL publish reproduced known gaps, resolved gaps, new or changed gaps and totals using the reviewed baseline without modifying it. A new or changed gap SHALL fail the required check after reporting. An infrastructure failure or absence of a complete report SHALL NOT pass the gate.
+
+#### Scenario: A known issue and new failures coexist
+
+- **GIVEN** a reproduced known gap and two distinct new regressions
+- **WHEN** the round trip completes
+- **THEN** the report includes the known gap and both new regressions, and the required check fails
+
+#### Scenario: A known gap disappears
+
+- **GIVEN** a recorded gap that now round-trips correctly
+- **WHEN** no new or changed gaps are found
+- **THEN** the report identifies the fix and the check passes without rewriting the baseline

@@ -110,6 +110,23 @@ does the same: its cargo test steps get a directory of their own,
 (a Unix socket path the tests bind must stay short), which it checks
 afterwards and then removes.
 
+## Focused pull-request gate
+
+`cargo xtask pr-ci` runs the dedicated `coverage_round_trip` target with
+default features disabled. Initialize the pinned public fixtures first:
+`git submodule update --init --recursive`. The test uses the existing
+combined configuration, CFE, EPF and ERF corpus, the prescribed CF fallback
+sets, and disposable file infobases. It never invokes installed 1C or live
+SQL. It compares the native XML variant by variant, excluding
+`ConfigDumpInfo.xml` as in the corpus protocol.
+
+The same target still runs under `--test '*'` in full master and release
+verification. PR jobs publish their build/test durations, the JSON verdict,
+and logs even when a regression is found. The verdict distinguishes exact
+known gaps, resolved entries, and new/changed failures. Locally, set
+`IBCMD_ROUND_TRIP_REPORT` to a new file in an existing directory to keep
+the same JSON; the test never updates the reviewed baseline.
+
 ## Research corpus suite
 
 Tests behind `research-corpus-tests` are opt-in manual probes. Most depend on
