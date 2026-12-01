@@ -398,6 +398,82 @@ fn recorded_lab(case: &str) -> (crate::common::Scratch, PathBuf, PathBuf) {
     fs::write(db.join("1Cv8.1CD"), bytes).unwrap();
     (root, db, fixture)
 }
+
+#[cfg(windows)]
+#[test]
+fn redirected_payloads_match_windows_native_console_bytes() {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let (root, db, _) = recorded_lab("change");
+    // cmd creates a fresh console so chcp does not change the test runner.
+    // The payload is redirected by cmd, never decoded by PowerShell or Rust.
+    let script = concat!(
+        "@echo off\r\n",
+        "chcp %1 >code-page.txt || exit /b 127\r\n",
+        "\"%IBCMD_RS_CONSOLE_TEST_EXE%\" infobase config export info ",
+        "--platform=8.5.1.1529 --db-path=\"%IBCMD_RS_CONSOLE_TEST_DB%\" >info.bin\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "\"%IBCMD_RS_CONSOLE_TEST_EXE%\" infobase config export status ",
+        "--platform=8.5.1.1529 --db-path=\"%IBCMD_RS_CONSOLE_TEST_DB%\" ",
+        "--base=\"%IBCMD_RS_CONSOLE_TEST_BASE%\" >status.bin\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "\"%IBCMD_RS_CONSOLE_TEST_EXE%\" infobase config export status ",
+        "--platform=8.5.1.1529 --db-path=\"%IBCMD_RS_CONSOLE_TEST_DB%\" ",
+        "--base=\"%IBCMD_RS_CONSOLE_TEST_BASE%\" --out=status.txt\r\n",
+        "exit /b %errorlevel%\r\n",
+    );
+    fs::write(root.join("probe.cmd"), script).unwrap();
+    for (page, info_expected, status_expected) in [
+        (
+            "866",
+            "f666bcf0964810251b5c1fd06922acc93e7807bb823d3123e65d004464fbf331",
+            "0a2590629fb757522f9c2760379710c98a5e5f81be70fa121cdd839d6f1dc41f",
+        ),
+        (
+            "65001",
+            "b6c3307cec55aad6fbc6ff46fd5131cb466a1b05b1a20392b935fd5d9b0b41e0",
+            "926fc64fffbdc671856d7dbc2968b5a7bebf645e506204d2fd8d5ed7178b268c",
+        ),
+    ] {
+        let output = Command::new("cmd.exe")
+            .current_dir(&*root)
+            .args(["/D", "/C", "probe.cmd", page])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .env("IBCMD_RS_CONSOLE_TEST_EXE", env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env("IBCMD_RS_CONSOLE_TEST_DB", &db)
+            .env(
+                "IBCMD_RS_CONSOLE_TEST_BASE",
+                fixture().join("tiny-xml/ConfigDumpInfo.xml"),
+            )
+            .status()
+            .unwrap();
+        assert!(output.success(), "console probe {page}: {output}");
+        let actual_page = fs::read(root.join("code-page.txt")).unwrap();
+        assert!(
+            String::from_utf8_lossy(&actual_page)
+                .trim_end()
+                .ends_with(page)
+        );
+        for (name, expected) in [
+            ("info.bin", info_expected),
+            ("status.bin", status_expected),
+            (
+                "status.txt",
+                "c77308aec54303f879445d2645daafcbc2e989c496234dfd2e3c829f079709b4",
+            ),
+        ] {
+            let bytes = fs::read(root.join(name)).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&bytes)),
+                expected,
+                "{page} {name}"
+            );
+        }
+    }
+}
+
 #[test]
 fn real_native_change_add_delete_rename_matrix_is_byte_exact() {
     for case in ["change", "add", "delete", "rename"] {
