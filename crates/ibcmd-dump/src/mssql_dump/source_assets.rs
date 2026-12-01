@@ -3848,7 +3848,6 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
     }
 
     let mut files = Vec::new();
-    let mut renamed = Vec::new();
     if let Some(count) = fields
         .get(index)
         .and_then(|field| field.trim().parse::<usize>().ok())
@@ -3873,9 +3872,6 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
                 trimmed
             }
             .to_owned();
-            if output_name != file_name {
-                renamed.push((file_name, output_name.clone()));
-            }
             if files
                 .iter()
                 .any(|file: &HelpFile| file.file_name.eq_ignore_ascii_case(&output_name))
@@ -3889,24 +3885,8 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
         }
     }
 
-    if !renamed.is_empty() {
-        for page in &mut pages {
-            if let Ok(html) = std::str::from_utf8(&page.content) {
-                let mut html = rewrite_help_attachment_folder_refs(html);
-                for (before, after) in &renamed {
-                    for quote in ['\"', '\'', '?', '#'] {
-                        html = html.replace(
-                            &format!("_files/{before}{quote}"),
-                            &format!("_files/{after}{quote}"),
-                        );
-                    }
-                }
-                page.content = html.into_bytes();
-            } else {
-                return None;
-            }
-        }
-    }
+    // Native normalizes attachment filenames while retaining the HTML's own
+    // URL spelling, including trailing dots. Do not rewrite the stored pages.
     Some(HelpContent { pages, files })
 }
 
@@ -6248,7 +6228,7 @@ mod help_attachment_tests {
     use std::io::Write;
 
     #[test]
-    fn review_help_attachment_renames_keep_html_links_valid() {
+    fn review_help_attachment_filename_sanitization_preserves_stored_html() {
         use std::io::Write;
         let html = r#"<img src="_files/Картинка1."><a href='_files/Картинка1.'>x</a><img src="_files/Картинка1.?v=1"><a href='_files/Картинка1.#anchor'>a</a><img src="_files/img.png">"#;
         let raw = format!(
@@ -6268,8 +6248,29 @@ mod help_attachment_tests {
         );
         assert_eq!(
             String::from_utf8(help.pages[0].content.clone()).unwrap(),
-            html.replace("Картинка1.", "Картинка1")
+            html
         );
+    }
+
+    #[test]
+    fn review_help_attachment_names_preserve_native_urls_and_unrelated_text() {
+        let html = concat!(
+            "<img src=\"_files/Pic1.\"><a href='_files/Pic1.?v=1#part'>local</a>",
+            "<a href=\"https://example.test/_files/Pic1.\">external</a>",
+            "<img src=\"other_files/Pic1.\"><img src=\"notauuid_files/Pic1.\">",
+            "<p>_files/Pic1. src=\"_files/Pic1.\"</p>",
+            "<!-- <img src=\"_files/Pic1.\"> -->",
+            "<script>const text='<img src=\"_files/Pic1.\">';</script>",
+        );
+        let raw = format!(
+            r#"{{5,1,"ru",{{#base64:{}}},1,"Pic1.",0,{{#base64:iVBORw0K}}}}"#,
+            ibcmd_1c_text::encode_base64(html.as_bytes())
+        );
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let help = parse_help_blob(&encoder.finish().unwrap()).unwrap();
+        assert_eq!(help.files[0].file_name, "Pic1");
+        assert_eq!(help.pages[0].content, html.as_bytes());
     }
 
     #[test]
