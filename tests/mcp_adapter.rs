@@ -200,6 +200,68 @@ async fn translation_preview_pins_the_configured_edt_base() {
     assert_eq!(rejected.is_error, Some(true));
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn bound_translation_preview_matches_cli_preflight_outside_scope() {
+    let (root, settings, policy) = corpus();
+    translation_preview_fixture::prepare_bound(&root, &settings);
+    let original = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!("{original}translation-profile = \"test\"\n"),
+    )
+    .unwrap();
+    let root_path = root.canonicalize().unwrap();
+    let expected = translation_preview_fixture::expected_bound(&root_path);
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .arg("mcp")
+        .arg("--settings")
+        .arg(&settings)
+        .arg("--policy")
+        .arg(&policy)
+        .stderr(Stdio::piped());
+    let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
+    let args = json!({"targetLanguage":"ro"});
+    assert_eq!(
+        value(&call(&client, "translation_preview", args.clone()).await)["inventory"],
+        expected
+    );
+
+    for input in ["source", "base"] {
+        let descriptor = root_path
+            .join(input)
+            .join("src/CommonModules/Outside/Outside.mdo");
+        fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+        fs::write(&descriptor, "<Broken>").unwrap();
+
+        let output = translation_preview_fixture::bound_cli_output(&root_path);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{input}: {report}");
+        assert_eq!(report["ok"], false, "{input}: {report}");
+        assert!(report["inventory"].is_null(), "{input}: {report}");
+        let error = report["errors"][0].as_str().unwrap();
+        assert!(
+            error.contains("UnclosedElement(\"Broken\")"),
+            "{input}: {error}"
+        );
+
+        let rejected = call(&client, "translation_preview", args.clone()).await;
+        assert_eq!(rejected.is_error, Some(true), "{input}: {rejected:?}");
+        assert_eq!(
+            rejected.content[0].as_text().unwrap().text,
+            "operation_denied_or_failed: policy, input, target stability or resource limit"
+        );
+        fs::remove_file(descriptor).unwrap();
+    }
+
+    assert_eq!(
+        value(&call(&client, "translation_preview", args).await)["inventory"],
+        expected
+    );
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn real_mcp_client_reads_fixed_fixture_and_enforces_policy() {
     let (root, settings, policy) = corpus();

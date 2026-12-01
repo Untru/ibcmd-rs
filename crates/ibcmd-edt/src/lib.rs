@@ -136,6 +136,11 @@ pub fn read_xml_source(
     bounded::read_tree(path.as_ref(), limits)
 }
 
+/// Apply the bounded XML source checks to a tree already captured by the caller.
+pub fn validate_xml_source_tree(tree: &SourceTree) -> Result<(), EdtError> {
+    bounded::validate_tree(tree)
+}
+
 pub fn edt_to_xml(project: &Project, options: &ConversionOptions) -> Result<Conversion, EdtError> {
     codec::edt_to_xml(project, options)
 }
