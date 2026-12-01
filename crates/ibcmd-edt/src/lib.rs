@@ -22,7 +22,7 @@ pub use directory::{
 };
 pub use translation_context::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
-    translation_resource, translation_resources,
+    nested_template_key_prefix, translation_resource, translation_resources,
 };
 
 #[derive(Clone, Debug)]
