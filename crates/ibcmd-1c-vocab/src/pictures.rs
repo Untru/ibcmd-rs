@@ -352,6 +352,38 @@ pub const COMMAND_PICTURE_CODES: &[(&str, i32)] = &[
     ("StdPicture.UncheckAll", -11),
 ];
 
+/// The standard pictures a descriptor or a form stores by a negative code
+/// rather than by uuid. None of them has a uuid in the table above: the two
+/// spaces are disjoint.
+pub const PICTURE_CODES: &[(&str, i64)] = &[
+    ("CheckAll", -10),
+    ("Clear", -200),
+    ("InputFieldCalculator", -6),
+    ("InputFieldCalendar", -5),
+    ("InputFieldChooseType", -14),
+    ("InputFieldClear", -2),
+    ("InputFieldOpen", -7),
+    ("InputFieldSelect", -1),
+    ("MoveDown", -4),
+    ("MoveLeft", -8),
+    ("MoveRight", -9),
+    ("MoveUp", -3),
+    ("Print", -13),
+    ("Select", -100),
+    ("UncheckAll", -11),
+    ("ZoomIn", -16),
+    ("ZoomOut", -15),
+];
+
+/// The code a `StdPicture.<Name>` is stored by, `None` when the picture is
+/// stored by uuid. A bare name is accepted.
+pub fn picture_code(name: &str) -> Option<i64> {
+    let bare = name.strip_prefix("StdPicture.").unwrap_or(name);
+    PICTURE_CODES
+        .iter()
+        .find_map(|(candidate, code)| (*candidate == bare).then_some(*code))
+}
+
 /// The code a command group stores for its own icon.
 pub const COMMAND_GROUP_PICTURE_CODES: &[(&str, i32)] = &[("StdPicture.Print", -13)];
 

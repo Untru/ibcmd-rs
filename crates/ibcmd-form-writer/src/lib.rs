@@ -5356,9 +5356,15 @@ fn native_picture_of(
     if let Some(name) = reference.strip_prefix("StdPicture.") {
         // The platform's own pictures the exporter names by uuid (including
         // 8.5's), stored `{0,<uuid>}` like every uuid entry of the table.
-        let value = ibcmd_1c_vocab::standard_picture_uuid(reference)
-            .map(|uuid| format!("{{0,{uuid}}}"))
-            .ok_or_else(|| anyhow!("no measured value for StdPicture.{name}"))?;
+        // A coded picture is `{-N}`, a uuid-stored one `{0,<uuid>}`; no name
+        // belongs to both spaces.
+        let value = if let Some(code) = ibcmd_1c_vocab::picture_code(name) {
+            format!("{{{code}}}")
+        } else {
+            ibcmd_1c_vocab::standard_picture_uuid(reference)
+                .map(|uuid| format!("{{0,{uuid}}}"))
+                .ok_or_else(|| anyhow!("no measured value for StdPicture.{name}"))?
+        };
         return Ok(native::format_native_std_picture(
             &value,
             picture.load_transparent.as_deref().map(str::trim) != Some("false"),

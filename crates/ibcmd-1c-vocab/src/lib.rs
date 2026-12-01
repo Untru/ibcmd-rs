@@ -66,8 +66,8 @@ pub use patterns::{
     parse_metadata_type_pattern_element_with_builtin,
 };
 pub use pictures::{
-    COMMAND_GROUP_PICTURE_CODES, COMMAND_PICTURE_CODES, command_code, command_group_code,
-    standard_picture_name, standard_picture_uuid,
+    COMMAND_GROUP_PICTURE_CODES, COMMAND_PICTURE_CODES, PICTURE_CODES, command_code,
+    command_group_code, picture_code, standard_picture_name, standard_picture_uuid,
 };
 pub use role_rights::{
     ROLE_RIGHTS_EXT_DIMENSION_FAMILY, ROLE_RIGHTS_EXT_DIMENSION_TYPE_FAMILY,
