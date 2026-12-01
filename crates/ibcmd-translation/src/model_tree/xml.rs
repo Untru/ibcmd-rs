@@ -39,13 +39,17 @@ pub(super) fn declarations<'a>(
     let Some((owner, _)) = rest.split_once('/') else {
         return Ok(Vec::new());
     };
+    let key_prefix = resource.key_prefix.as_deref();
+    if key_prefix.is_some_and(|prefix| !prefix.starts_with("Form.")) {
+        return Ok(Vec::new());
+    }
     let object = match format {
         TranslationSourceFormat::Edt => root,
         TranslationSourceFormat::DesignerXml => children(root)
             .next()
             .ok_or("metadata descriptor has no object")?,
     };
-    if let Some(form) = resource.key_prefix.as_deref() {
+    if let Some(form) = key_prefix {
         return Ok(vec![metadata_node(
             object,
             format,
