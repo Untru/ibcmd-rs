@@ -70,7 +70,25 @@ def verify_snapshot(root):
             columns.setdefault((row['schema'], row['table']), set()).add(row['column'])
             if len(columns) > 10000:
                 raise ValueError('file-layout column inventory exceeds bound')
-    file_tables = [name for (_, name), names in columns.items() if {'FileName', 'PartNo', 'BinaryData'} <= names]
+    file_keys = {key for key, names in columns.items() if {'FileName', 'PartNo', 'BinaryData'} <= names}
+    # The discriminator discovers candidates; it must not define their complete
+    # layout. Re-read all column rows for those candidates, including unknown
+    # and duplicate names, without accumulating generic-table column metadata.
+    known = {'FileName', 'PartNo', 'Creation', 'Modified', 'Attributes', 'DataSize', 'BinaryData'}
+    complete_columns = {key: [] for key in file_keys}
+    with (root/'columns.tsv').open(encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(bounded_lines(stream), delimiter='\t'):
+            key = (row['schema'], row['table'])
+            if key in complete_columns:
+                if row['column'] not in known or row['column'] in complete_columns[key]:
+                    raise ValueError('file layout requires exactly the seven distinct known columns')
+                complete_columns[key].append(row['column'])
+                if len(complete_columns[key]) > 7:
+                    raise ValueError('file layout requires exactly the seven distinct known columns')
+    for names in complete_columns.values():
+        if len(names) != 7 or set(names) != known:
+            raise ValueError('file layout requires exactly the seven distinct known columns')
+    file_tables = [name for _, name in file_keys]
     if len(file_tables) != len(set(file_tables)) or set(file_tables) != set(tables):
         raise ValueError('physical table inventory disagrees with complete columns')
     required, total_rows, total_bytes = {}, 0, 0

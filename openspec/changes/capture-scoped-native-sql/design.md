@@ -32,6 +32,14 @@ The source change has offline synthetic proof only. The preserved historical
 native trace remains bound to its earlier source bytes. Actual SQL reader and
 ERP native acceptance on this new source must be measured separately.
 
+The independent verifier uses the three identity/payload column names only to
+discover file-layout tables. It then checks their complete column inventories:
+exactly seven distinct known names, including all four headers, even for an
+empty table. Extra, missing and duplicate metadata rows refuse verification.
+Physical SQL column order may differ because the writer selects the seven
+fields explicitly by name. The existing canonical header-type admission stays
+unchanged; generic non-file tables do not acquire a new layout policy.
+
 # Scoped native capture
 
 Capture SQL connections use the existing System.Data.SqlClient dependency with
