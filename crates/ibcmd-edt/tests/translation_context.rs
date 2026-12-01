@@ -103,6 +103,60 @@ fn equal_form_names_are_scoped_by_object_and_project() {
 }
 
 #[test]
+fn nested_subsystem_descriptors_keep_their_ancestry_in_both_formats() {
+    let expected = [
+        "Subsystems/Orders/Orders",
+        "Subsystems/Orders/Subsystems/Shared/Shared",
+        "Subsystems/Orders/Subsystems/Shared/Subsystems/Nested/Nested",
+        "Subsystems/Shipments/Subsystems/Shared/Shared",
+    ];
+    for format in [
+        TranslationSourceFormat::Edt,
+        TranslationSourceFormat::DesignerXml,
+    ] {
+        let sources = expected.map(|resource| {
+            let path = match format {
+                TranslationSourceFormat::Edt => format!("src/{resource}.mdo"),
+                TranslationSourceFormat::DesignerXml => {
+                    let (descriptor, _) = resource.rsplit_once('/').unwrap();
+                    format!("{descriptor}.xml")
+                }
+            };
+            SourcePath::new(path).unwrap()
+        });
+        let mapped = translation_resources(format, "Main", &sources).unwrap();
+        assert_eq!(mapped.len(), expected.len());
+        let actual = mapped
+            .keys()
+            .map(|resource| {
+                assert_eq!(resource.kind, TranslationResourceKind::Metadata);
+                assert_eq!(resource.key_prefix, None);
+                resource.dictionary_path.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn witnessed_service_and_bot_module_slots_match_between_formats() {
+    for collection in ["HTTPServices", "WebServices", "IntegrationServices", "Bots"] {
+        let dictionary_path = format!("{collection}/Endpoint/Module");
+        let edt = SourcePath::new(format!("src/{dictionary_path}.bsl")).unwrap();
+        let xml = SourcePath::new(format!("{collection}/Endpoint/Ext/Module.bsl")).unwrap();
+        let edt = translation_resource(TranslationSourceFormat::Edt, "Main", &edt)
+            .unwrap()
+            .unwrap();
+        let xml = translation_resource(TranslationSourceFormat::DesignerXml, "Main", &xml)
+            .unwrap()
+            .unwrap();
+        assert_eq!(edt, xml);
+        assert_eq!(edt.kind, TranslationResourceKind::Module);
+        assert_eq!(edt.dictionary_path.as_str(), dictionary_path);
+    }
+}
+
+#[test]
 fn nested_designer_descriptor_contributes_to_its_parent_dictionary() {
     let format = TranslationSourceFormat::DesignerXml;
     let parent = SourcePath::new("Catalogs/Orders.xml").unwrap();
@@ -149,6 +203,14 @@ fn unrelated_source_files_and_unsupported_layouts_are_not_dictionary_contexts() 
         (
             TranslationSourceFormat::DesignerXml,
             "Catalogs/Orders/Ext/UnknownModule.bsl",
+        ),
+        (
+            TranslationSourceFormat::Edt,
+            "src/Catalogs/Orders/Module.bsl",
+        ),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders/Ext/Module.bsl",
         ),
     ];
     for (format, path) in paths {
