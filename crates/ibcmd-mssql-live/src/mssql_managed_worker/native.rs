@@ -595,19 +595,20 @@ impl NativeRuntime {
             .iter()
             .map(|&(id, pid)| -> Result<_> {
                 let census = owned.iter().find(|p| p.pid == pid);
-                if let Some((original_id, original)) = retiring {
-                    if id == *original_id && pid == original.pid {
-                        let handle = self
-                            .workers
-                            .get(&id)
-                            .context("original managed worker handle absent")?;
-                        if let Some(row) = census {
-                            handle.require_census_identity(row)?;
-                        } else if !handle.has_exited()? {
-                            bail!("original managed worker absent from census while still alive");
-                        }
-                        return Ok((id, original.clone()));
+                if let Some((original_id, original)) = retiring
+                    && id == *original_id
+                    && pid == original.pid
+                {
+                    let handle = self
+                        .workers
+                        .get(&id)
+                        .context("original managed worker handle absent")?;
+                    if let Some(row) = census {
+                        handle.require_census_identity(row)?;
+                    } else if !handle.has_exited()? {
+                        bail!("original managed worker absent from census while still alive");
                     }
+                    return Ok((id, original.clone()));
                 }
                 let p = census.context("working process is not owned descendant")?;
                 let image = self
