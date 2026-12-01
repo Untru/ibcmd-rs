@@ -988,6 +988,41 @@ ibcmd-rs convert native-xml edt-project --source-format xml --target-format edt 
 ibcmd-rs convert edt-project returned-xml --source-format edt --target-format xml --source-profile edt-2025.2.3-xml-2.21 --target-profile xml-2.21
 ```
 
+### Перевод исходников и сборка
+
+`ibcmd-rs translate` читает проект EDT или иерархическую выгрузку Конфигуратора.
+Передайте внешний проект словаря через `--dictionary-project`. Флаг можно
+повторять в порядке приоритета. По умолчанию имя владельца словаря берётся из
+исходников. Если в `DT-INF/DEPENDENT.PMF` словаря указано другое имя проекта,
+передайте его через `--owner`.
+
+```text
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --dry-run --json
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --output localized-xml
+ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --output localized-edt
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --build localized.cf --platform 8.5.1.1150
+```
+
+Из исходников расширения можно собрать `.cfe`. `--base <каталог>` задаёт
+базовую конфигурацию в том же формате и профиле для проверки языков и поиска
+унаследованных словарных записей. `--base-owner` задаёт имя владельца базового
+словаря, если оно отличается от имени в исходниках.
+
+Используйте `--scope <логический-путь>`, например `CommonModules/Sales`, чтобы
+ограничить область. В режиме `interface` можно повторять `--target-language`.
+`--strict` возвращает ошибку при пропуске перевода, пустой записи или
+неподдержанном элементе. При применении ошибка чтения, конфликт словарных
+значений или изменение состава подстановок в `НСтр/NStr` блокируют запись.
+Режим `model` принимает один целевой язык. Пока доступен предпросмотр имён
+метаданных. Публикация модели требует отдельного планировщика переименований.
+
+При явном `--json` отчёт печатается в stdout и для успешного прогона, и для
+ошибки. Ошибка завершает команду с кодом 2. `--output` сохраняет исходный формат.
+`--build` компилирует переведённое дерево во временной области и атомарно
+публикует готовый архив в новый файл. Исходный проект и словари остаются
+нетронутыми. Для сборки и перевода не требуется EDT, JVM или Language Tool.
+
 Назначение должно быть новым каталогом. `--dry-run` выполняет чтение, проверку
 и подготовку результата без публикации; `--report <файл>` сохраняет JSON-отчёт
 с этапами и учётом исходных файлов. Разные версии XML требуют отдельной

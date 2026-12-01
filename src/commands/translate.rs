@@ -1,0 +1,644 @@
+//! Offline command boundary shared by source translation and the archive compiler.
+
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{ArgGroup, Args, ValueEnum};
+use ibcmd_core::artifact::ProfileId;
+use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
+use ibcmd_translation::{
+    DictionaryProject, Domain, Inventory, KeyCase, NstrOptions, PreviewOptions, PreviewStatus,
+    Storage, StoragePreferences, apply_xml_translations, preview, translate_nstr,
+};
+use ibcmd_xml::{
+    AttributeKind, XmlElement, XmlNode, XmlReader,
+    source_tree::{ReaderLimits, SourceEntry, SourceTree, SourceTreeWriter},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    cli::{CfArgs, CfBootstrapArgs, CfCommands, CfRevision},
+    conversion::{TemporaryDirectory, normalized_absolute, prepare_edt_import_stage},
+    legacy_version::InfobaseConfigSourceVersion,
+    platform::PlatformSpec,
+    profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceFormat {
+    Xml,
+    Edt,
+}
+
+impl SourceFormat {
+    fn engine(self) -> TranslationSourceFormat {
+        match self {
+            Self::Xml => TranslationSourceFormat::DesignerXml,
+            Self::Edt => TranslationSourceFormat::Edt,
+        }
+    }
+
+    fn root_descriptor(self) -> &'static str {
+        match self {
+            Self::Xml => "Configuration.xml",
+            Self::Edt => "src/Configuration/Configuration.mdo",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationMode {
+    Interface,
+    Model,
+}
+
+impl TranslationMode {
+    pub(crate) fn domain(self) -> Domain {
+        match self {
+            Self::Interface => Domain::Interface,
+            Self::Model => Domain::Model,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("translation-action").required(true).args(["dry_run", "output", "build"])))]
+pub struct TranslateArgs {
+    /// EDT project or hierarchical Designer XML source tree.
+    pub input: PathBuf,
+    #[arg(long, value_enum)]
+    pub source_format: SourceFormat,
+    /// Exact bundled profile, such as xml-2.21 or edt-2025.2.3-xml-2.21.
+    #[arg(long)]
+    pub source_profile: String,
+    #[arg(long, value_enum)]
+    pub mode: TranslationMode,
+    #[arg(long)]
+    pub source_language: String,
+    /// Repeat for multiple target languages in interface mode.
+    #[arg(long = "target-language", required = true)]
+    pub target_languages: Vec<String>,
+    /// Dictionary project. Repeat in lookup order, highest priority first.
+    #[arg(long = "dictionary-project", required = true)]
+    pub dictionary_projects: Vec<PathBuf>,
+    /// Dictionary owner name, when it differs from the source configuration name.
+    #[arg(long)]
+    pub owner: Option<String>,
+    /// Base configuration source in the same format, for an extension.
+    #[arg(long)]
+    pub base: Option<PathBuf>,
+    /// Dictionary owner name for inherited translations from --base.
+    #[arg(long, requires = "base")]
+    pub base_owner: Option<String>,
+    /// Logical path prefix to translate. May be repeated.
+    #[arg(long = "scope")]
+    pub scopes: Vec<String>,
+    /// Match dictionary text keys regardless of case.
+    #[arg(long)]
+    pub folded_keys: bool,
+    /// Report the plan without writing files.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Write a translated tree in the same format to this new directory.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+    /// Build a translated .cf or .cfe directly at this new path.
+    #[arg(long, requires = "platform")]
+    pub build: Option<PathBuf>,
+    /// Target platform when building the translated artifact.
+    #[arg(long, requires = "build", value_parser = crate::platform::parse_flag)]
+    pub platform: Option<PlatformSpec>,
+    /// Treat missing, empty and unsupported entries as blocking.
+    #[arg(long)]
+    pub strict: bool,
+    /// Write the stable JSON report to stdout, including when translation fails.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TranslationReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub mode: TranslationMode,
+    pub strict: bool,
+    pub published: Option<PathBuf>,
+    pub inventory: Option<Inventory>,
+    pub errors: Vec<String>,
+}
+
+impl fmt::Display for TranslationReport {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(inventory) = &self.inventory {
+            write!(output, "{inventory}")?;
+        }
+        for error in &self.errors {
+            writeln!(output, "{error}")?;
+        }
+        if let Some(path) = &self.published {
+            writeln!(output, "Published {}", path.display())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn run(args: &TranslateArgs) -> TranslationReport {
+    let mut report = TranslationReport {
+        schema_version: 1,
+        ok: false,
+        mode: args.mode,
+        strict: args.strict,
+        published: None,
+        inventory: None,
+        errors: Vec::new(),
+    };
+    match run_workflow(args, &mut report) {
+        Ok(published) => {
+            report.published = published;
+            report.ok = true;
+        }
+        Err(error) => report.errors.push(format!("{error:#}")),
+    }
+    report
+}
+
+fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<Option<PathBuf>> {
+    if let Some(destination) = args.output.as_deref().or(args.build.as_deref()) {
+        validate_destination(
+            destination,
+            &args.input,
+            args.base.as_deref(),
+            &args.dictionary_projects,
+        )?;
+    }
+    ensure!(
+        args.mode != TranslationMode::Model || args.target_languages.len() == 1,
+        "model mode requires exactly one target language"
+    );
+    for scope in &args.scopes {
+        ibcmd_xml::source_tree::SourcePath::new(scope)?;
+    }
+    let profile = SourceProfile::read(args.source_format, &args.source_profile)?;
+    let tree = read_tree(args.source_format, &args.input)?;
+    profile.validate(args.source_format, &tree)?;
+    let owner = owner_name(args.source_format, &tree, args.owner.as_deref())?;
+    let base = args
+        .base
+        .as_ref()
+        .map(|path| {
+            let tree = read_tree(args.source_format, path)?;
+            profile.validate(args.source_format, &tree)?;
+            Ok::<_, anyhow::Error>(tree)
+        })
+        .transpose()?;
+    let base_owner = base
+        .as_ref()
+        .map(|tree| owner_name(args.source_format, tree, args.base_owner.as_deref()))
+        .transpose()?;
+    let owners = [Some(owner.as_str()), base_owner.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let targets = args
+        .target_languages
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let scopes = args.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+    let domain = args.mode.domain();
+    let preferences = StoragePreferences::read(&args.input)?;
+    let storages = preferences.as_ref().map_or_else(
+        || default_storages(domain),
+        |value| value.for_domain(domain),
+    );
+    let projects = args
+        .dictionary_projects
+        .iter()
+        .map(|path| DictionaryProject::read(path, &owner))
+        .collect::<Result<Vec<_>, _>>()?;
+    let options = PreviewOptions {
+        format: args.source_format.engine(),
+        owners: &owners,
+        domain,
+        source_language: &args.source_language,
+        target_languages: &targets,
+        storages,
+        key_case: if args.folded_keys {
+            KeyCase::Folded
+        } else {
+            KeyCase::Exact
+        },
+        scopes: &scopes,
+    };
+    let inventory = preview(&tree, &projects, &options).map_err(anyhow::Error::msg)?;
+    let blocked = inventory
+        .entries
+        .iter()
+        .filter(|entry| {
+            if args.strict
+                && matches!(
+                    entry.status,
+                    PreviewStatus::Missing
+                        | PreviewStatus::MissingSource
+                        | PreviewStatus::Empty
+                        | PreviewStatus::Unsupported
+                )
+            {
+                return true;
+            }
+            (!args.dry_run || args.strict)
+                && matches!(
+                    entry.status,
+                    PreviewStatus::Conflict
+                        | PreviewStatus::ReadError
+                        | PreviewStatus::InvalidTranslation
+                )
+        })
+        .count();
+    report.inventory = Some(inventory);
+    ensure!(
+        blocked == 0,
+        "translation blocked by {blocked} report entries"
+    );
+    if args.dry_run {
+        return Ok(None);
+    }
+    let translated = match args.mode {
+        TranslationMode::Interface => {
+            translate_interface(&tree, base.as_ref(), &projects, &options)?
+        }
+        TranslationMode::Model => {
+            bail!("model publication requires the semantic model translation adapter")
+        }
+    };
+    if let Some(output) = &args.output {
+        profile.validate(args.source_format, &translated)?;
+        SourceTreeWriter::publish_new(&translated, output)?;
+        return Ok(Some(output.clone()));
+    }
+    let output = args.build.as_ref().context("expected an output action")?;
+    let platform = args.platform.context("a build requires --platform")?;
+    ensure!(
+        platform.xml_version() == profile.xml,
+        "build platform and source profile use different Designer XML dialects"
+    );
+    let stage = TemporaryDirectory::new("translation")?;
+    let staged_source = stage.path().join("source");
+    let translated = if args.source_format == SourceFormat::Edt {
+        edt_build_source(&translated, base.as_ref())?
+    } else {
+        translated
+    };
+    SourceTreeWriter::publish_new(&translated, &staged_source)?;
+    let edt = if args.source_format == SourceFormat::Edt {
+        Some(prepare_edt_import_stage(
+            &staged_source,
+            &args.source_profile,
+        )?)
+    } else {
+        None
+    };
+    let build_source = edt
+        .as_ref()
+        .map_or(staged_source.as_path(), |prepared| prepared.stage_root());
+    super::cf::run(CfArgs {
+        command: CfCommands::Bootstrap(CfBootstrapArgs {
+            source_dir: build_source.to_owned(),
+            output: output.clone(),
+            platform: Some(platform),
+            source_version: profile.xml,
+            target_profile: String::new(),
+            profile_dir: None,
+            revision: CfRevision::Format16,
+            storage_version: 5,
+            page_size: None,
+            reserved: 0,
+            base_free: true,
+        }),
+    })?;
+    Ok(Some(output.clone()))
+}
+
+fn translate_interface(
+    tree: &SourceTree,
+    base: Option<&SourceTree>,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Result<SourceTree> {
+    let xml = apply_xml_translations(tree, base, projects, options).map_err(anyhow::Error::msg)?;
+    let mut entries = Vec::with_capacity(xml.tree.entries().len());
+    for entry in xml.tree.entries() {
+        let resource = translation_resource(options.format, options.owners[0], entry.path())?;
+        let Some(resource) =
+            resource.filter(|resource| resource.kind == TranslationResourceKind::Module)
+        else {
+            entries.push(entry.clone());
+            continue;
+        };
+        let path = resource.dictionary_path.as_str();
+        if !options.scopes.is_empty()
+            && !options.scopes.iter().any(|scope| {
+                path == *scope
+                    || path
+                        .strip_prefix(scope)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+        {
+            entries.push(entry.clone());
+            continue;
+        }
+        let source = std::str::from_utf8(entry.bytes())?;
+        let translated = translate_nstr(
+            source,
+            projects,
+            &NstrOptions {
+                resource: path,
+                owners: options.owners,
+                source_language: options.source_language,
+                target_languages: options.target_languages,
+                storages: options.storages,
+                key_case: options.key_case,
+            },
+        )
+        .with_context(|| format!("module {}", entry.path()))?;
+        if translated.text == source {
+            entries.push(entry.clone());
+        } else {
+            entries.push(SourceEntry::from_bytes(
+                entry.path().clone(),
+                translated.text.into_bytes(),
+            )?);
+        }
+    }
+    Ok(SourceTree::new(entries)?)
+}
+
+pub(crate) fn default_storages(domain: Domain) -> &'static [Storage] {
+    match domain {
+        Domain::Interface => &[Storage::Context, Storage::Common],
+        Domain::Model => &[
+            Storage::Context,
+            Storage::Common,
+            Storage::CamelCase,
+            Storage::LegacyCommon,
+        ],
+    }
+}
+
+pub(crate) fn read_tree(format: SourceFormat, path: &Path) -> Result<SourceTree> {
+    let limits = ReaderLimits::default();
+    match format {
+        SourceFormat::Xml => Ok(ibcmd_edt::read_xml_source(path, limits)?),
+        SourceFormat::Edt => Ok(ibcmd_edt::read_project(path, limits)?.tree().clone()),
+    }
+}
+
+fn entry<'a>(tree: &'a SourceTree, path: &str) -> Result<&'a SourceEntry> {
+    tree.entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == path)
+        .with_context(|| format!("missing source descriptor {path}"))
+}
+
+fn child<'a>(element: &'a XmlElement, local: &str) -> Option<&'a XmlElement> {
+    element.children().iter().find_map(|node| match node {
+        XmlNode::Element(child) if child.name().local() == local => Some(child),
+        _ => None,
+    })
+}
+
+pub(crate) fn owner_name(
+    format: SourceFormat,
+    tree: &SourceTree,
+    supplied: Option<&str>,
+) -> Result<String> {
+    if let Some(name) = supplied {
+        ensure!(!name.trim().is_empty(), "dictionary owner must be nonempty");
+        return Ok(name.to_owned());
+    }
+    if format == SourceFormat::Edt
+        && let Some(name) = eclipse_project_name(tree)?
+    {
+        return Ok(name);
+    }
+    let document = XmlReader::from_slice(entry(tree, format.root_descriptor())?.bytes())?;
+    let root = document.root();
+    let name = match format {
+        SourceFormat::Xml => child(root, "Configuration")
+            .and_then(|node| child(node, "Properties"))
+            .and_then(|node| child(node, "Name")),
+        SourceFormat::Edt => child(root, "name"),
+    }
+    .context("missing configuration name; supply --owner")?;
+    let name = element_text(name);
+    ensure!(
+        !name.trim().is_empty(),
+        "configuration name is empty; supply --owner"
+    );
+    Ok(name)
+}
+
+fn element_text(element: &XmlElement) -> String {
+    element
+        .children()
+        .iter()
+        .filter_map(|node| match node {
+            XmlNode::Text(value) => Some(value.value()),
+            _ => None,
+        })
+        .collect::<String>()
+}
+
+fn eclipse_project_name(tree: &SourceTree) -> Result<Option<String>> {
+    let Some(project) = tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == ".project")
+    else {
+        return Ok(None);
+    };
+    let document = XmlReader::from_slice(project.bytes())?;
+    let root = document.root();
+    ensure!(
+        root.name().local() == "projectDescription",
+        "invalid Eclipse project descriptor"
+    );
+    let name = element_text(child(root, "name").context("missing Eclipse project name")?);
+    ensure!(!name.trim().is_empty(), "Eclipse project name is empty");
+    Ok(Some(name))
+}
+
+// An extension's Eclipse base binding is consumed against the explicit source
+// tree before conversion. Only the compiler's private input drops that control.
+fn edt_build_source(tree: &SourceTree, base: Option<&SourceTree>) -> Result<SourceTree> {
+    const MANIFEST: &str = "DT-INF/PROJECT.PMF";
+    const PREFIX: &str = "Base-Project:";
+    const EXTENSION_NATURE: &str = "<nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature>";
+    const CONFIGURATION_NATURE: &str =
+        "<nature>com._1c.g5.v8.dt.core.V8ConfigurationNature</nature>";
+    let manifest = std::str::from_utf8(entry(tree, MANIFEST)?.bytes())?;
+    let mut bindings = manifest
+        .lines()
+        .filter_map(|line| line.strip_prefix(PREFIX))
+        .map(str::trim);
+    let binding = bindings.next();
+    if let Some(binding) = binding {
+        ensure!(
+            !binding.is_empty() && bindings.next().is_none(),
+            "expected one EDT base project binding"
+        );
+        let descriptor =
+            XmlReader::from_slice(entry(tree, SourceFormat::Edt.root_descriptor())?.bytes())?;
+        ensure!(
+            child(descriptor.root(), "configurationExtensionPurpose").is_some(),
+            "EDT base project binding belongs to a configuration extension"
+        );
+        let base =
+            base.context("EDT archive build requires --base for the declared Base-Project")?;
+        ensure!(
+            eclipse_project_name(base)?.as_deref() == Some(binding),
+            "--base does not match EDT Base-Project `{binding}`"
+        );
+    }
+    let mut entries = Vec::with_capacity(tree.entries().len());
+    for original in tree.entries() {
+        let replacement = match original.path().as_str() {
+            ".settings/translation_storages.yml" => continue,
+            MANIFEST if binding.is_some() => Some(
+                manifest
+                    .split_inclusive('\n')
+                    .filter(|line| !line.starts_with(PREFIX))
+                    .collect::<String>(),
+            ),
+            ".project" if binding.is_some() => {
+                let control = std::str::from_utf8(original.bytes())?;
+                Some(control.replacen(EXTENSION_NATURE, CONFIGURATION_NATURE, 1))
+            }
+            _ => None,
+        };
+        entries.push(if let Some(replacement) = replacement {
+            SourceEntry::from_bytes(original.path().clone(), replacement.into_bytes())?
+        } else {
+            original.clone()
+        });
+    }
+    Ok(SourceTree::new(entries)?)
+}
+
+pub(crate) struct SourceProfile {
+    xml: InfobaseConfigSourceVersion,
+    runtime: Option<String>,
+}
+
+impl SourceProfile {
+    pub(crate) fn read(format: SourceFormat, name: &str) -> Result<Self> {
+        let profiles =
+            load_profile_registry(BUNDLED_PROFILES, None, ProfileRegistryLimits::default())?;
+        let id = ProfileId::parse(name)
+            .map_err(|error| anyhow::anyhow!("invalid profile {name}: {error}"))?;
+        let profile = profiles
+            .get(&id)
+            .with_context(|| format!("unknown profile {name}"))?;
+        let edt = profile
+            .constants
+            .get("edt.project-format")
+            .is_some_and(|entry| entry.value == "mdo");
+        ensure!(
+            edt == (format == SourceFormat::Edt)
+                && profile.platform_build.is_none()
+                && profile.storage_profile.is_none(),
+            "profile {name} has the wrong source format"
+        );
+        let dialect = &profile
+            .xml_dialect
+            .as_ref()
+            .context("source profile has no Designer XML dialect")?
+            .value;
+        let xml = match dialect.to_string().as_str() {
+            "2.20" => InfobaseConfigSourceVersion::V2_20,
+            "2.21" => InfobaseConfigSourceVersion::V2_21,
+            _ => bail!("unsupported Designer XML dialect {dialect}"),
+        };
+        let runtime = if edt {
+            Some(
+                profile
+                    .constants
+                    .get("edt.runtime-version")
+                    .context("EDT runtime profile is missing")?
+                    .value
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        Ok(Self { xml, runtime })
+    }
+
+    pub(crate) fn validate(&self, format: SourceFormat, tree: &SourceTree) -> Result<()> {
+        let descriptor = entry(tree, format.root_descriptor())?;
+        let document = XmlReader::from_slice(descriptor.bytes())?;
+        match format {
+            SourceFormat::Xml => {
+                let root = document.root();
+                ensure!(
+                    root.name().local() == "MetaDataObject"
+                        && child(root, "Configuration").is_some(),
+                    "expected a Designer configuration descriptor"
+                );
+                let version = root.attributes().iter().find(|attr| matches!(attr.kind(), AttributeKind::Ordinary(name) if name.prefix().is_none() && name.local() == "version"));
+                ensure!(
+                    version.is_some_and(|attr| attr.value() == self.xml.as_str()),
+                    "Configuration.xml does not use the declared XML-{} profile",
+                    self.xml.as_str()
+                );
+            }
+            SourceFormat::Edt => {
+                ensure!(
+                    document.root().name().local() == "Configuration",
+                    "expected an EDT configuration descriptor"
+                );
+                let manifest = std::str::from_utf8(entry(tree, "DT-INF/PROJECT.PMF")?.bytes())?;
+                let mut runtime = manifest
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("Runtime-Version:"))
+                    .map(str::trim);
+                ensure!(
+                    runtime.next() == self.runtime.as_deref() && runtime.next().is_none(),
+                    "PROJECT.PMF Runtime-Version disagrees with the declared EDT profile"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_destination(
+    destination: &Path,
+    input: &Path,
+    base: Option<&Path>,
+    dictionaries: &[PathBuf],
+) -> Result<()> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => bail!("destination already exists: {}", destination.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let resolved = normalized_absolute(destination);
+    for protected in std::iter::once(input)
+        .chain(base)
+        .chain(dictionaries.iter().map(PathBuf::as_path))
+    {
+        let protected = normalized_absolute(protected);
+        ensure!(
+            !resolved.starts_with(&protected) && !protected.starts_with(&resolved),
+            "destination must be separate from the source and dictionary roots: {}",
+            destination.display()
+        );
+    }
+    Ok(())
+}

@@ -1553,7 +1553,7 @@ fn artifact_path_conflict(args: &ConvertArgs) -> bool {
         ) && input.starts_with(&output))
 }
 
-fn normalized_absolute(path: &Path) -> PathBuf {
+pub(crate) fn normalized_absolute(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let absolute = lexical_normalize(&absolute);
     let mut existing = absolute.clone();
@@ -1615,12 +1615,12 @@ fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-struct TemporaryDirectory {
+pub(crate) struct TemporaryDirectory {
     path: PathBuf,
 }
 
 impl TemporaryDirectory {
-    fn new(label: &str) -> std::io::Result<Self> {
+    pub(crate) fn new(label: &str) -> std::io::Result<Self> {
         let root = std::env::temp_dir();
         for attempt in 0_u32..1_024 {
             let path = root.join(format!(
@@ -1639,7 +1639,7 @@ impl TemporaryDirectory {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
