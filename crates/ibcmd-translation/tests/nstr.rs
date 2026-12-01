@@ -176,6 +176,30 @@ fn percent_escape_is_literal_and_placeholder_order_can_change() {
 }
 
 #[test]
+fn parenthesized_placeholders_are_validated_by_argument_number() {
+    let source = concat!(
+        "Function Heading(Number, Label)\n",
+        "\tReturn StrTemplate(NStr(\"en = 'Order %(1)0 %2 %%(3)'\"), Number, Label);\n",
+        "EndFunction\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let key = "Method.Heading.NStr.Order\\ %(1)0\\ %2\\ %%(3).Lines";
+
+    for value in ["Comanda %2 %%(3)", "Comanda %1 %2 %(3)", "Comanda %1 %(1)0"] {
+        let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
+        let preview = preview_nstr(source, &dictionaries, &options()).unwrap();
+        assert_eq!(preview[0].status, NstrStatus::InvalidTranslation, "{value}");
+        assert!(translate_nstr(source, &dictionaries, &options()).is_err());
+    }
+
+    let value = "Comanda %(2)0 %1 %%(3)";
+    let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert!(result.text.contains(&format!("ro = '{value}'")));
+    assert_eq!(result.findings[0].status, NstrStatus::Translated);
+}
+
+#[test]
 fn a_module_method_with_the_platform_name_blocks_builtin_assumption() {
     let source = concat!(
         "Function NStr(Value) Export\n",
