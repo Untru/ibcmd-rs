@@ -93,6 +93,58 @@ fn release_070_writer_witnesses_match_complete_native_files() {
 }
 
 #[test]
+fn stored_button_facts_match_the_complete_native_form() {
+    use ibcmd_form_body::layout_8_5_1::{FormFactsV8_5_1, down_convert_form_body_8_5_1};
+    use ibcmd_form_writer::form::xml_2_21_writer::apply_form_facts_8_5_1;
+    use ibcmd_v8::reader::StreamingReader;
+    use std::io::Cursor;
+
+    let set = coverage_paths::root().join("coverage/8.5.1.1529/combined");
+    let owner_path = "Reports/CovErpParityLegacyReport/Forms/ReportForm";
+    let metadata =
+        fs::read_to_string(set.join("native").join(format!("{owner_path}.xml"))).unwrap();
+    let owner = metadata
+        .split("<Form uuid=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
+    let blob = reader
+        .read_named_data(&format!("{owner}.0"))
+        .unwrap()
+        .unwrap();
+    let body = ibcmd_rs::module_blob::parse_form_body_blob(&blob).unwrap();
+    let (_, raw_facts) = down_convert_form_body_8_5_1(&body).unwrap();
+    let mut facts = FormFactsV8_5_1::default();
+    for id in ["2", "9"] {
+        let item = raw_facts
+            .items
+            .get(id)
+            .expect("both native button records must be present");
+        assert_eq!(item.revision, "34");
+        facts.items.insert(id.to_owned(), item.clone());
+    }
+    let native =
+        fs::read_to_string(set.join("native").join(owner_path).join("Ext/Form.xml")).unwrap();
+    let opening = "<Button name=\"ProbeButton\" id=\"2\">\r\n";
+    assert_eq!(native.matches(opening).count(), 1);
+    let intermediate = native.replace(
+        opening,
+        &format!("{opening}\t\t\t<BackColor>auto</BackColor>\r\n"),
+    );
+    let (written, assets) =
+        apply_form_facts_8_5_1(intermediate, &facts, &BTreeMap::new(), None, true).unwrap();
+    assert!(assets.is_empty());
+    assert_eq!(
+        written, native,
+        "native revision-34 facts omit auto and retain explicit red"
+    );
+}
+
+#[test]
 fn combined_release_witnesses_keep_the_complete_native_form_and_style() {
     let mut compared = 0;
     for build in ["8.3.27.2214", "8.5.1.1529"] {
