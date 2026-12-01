@@ -221,6 +221,42 @@ UUID in `extendedConfigurationObject`. Language Tool listed the same
 five storage IDs for this extension. This probe exercised source admission
 and base binding, ahead of extension translation and rebuilt CFE checks.
 
+## Nested forms and template resources
+
+Register the synthetic `CorpusList` catalog from the repository's
+`tests/fixtures/native-export-commands/owned/recursive` fixture in the
+multilingual Designer configuration. Add EN, RU and RO synonyms to its
+`ListForm` descriptor, import the configuration into EDT, and use the same
+`lt:convert-languages` invocation with a new external project. The form
+descriptor's `Form.ListForm.Synonym` key is in
+`src/Catalogs/CorpusList/CorpusList_ro.lstr`. An item label from the form
+body was written to `src/Catalogs/CorpusList/Forms/ListForm/Form_ru.lstr`.
+In EDT the descriptor lives inside the catalog's `.mdo` under `<forms>`.
+Designer stores the same descriptor separately at
+`Catalogs/CorpusList/Forms/ListForm.xml`.
+
+For the resource probe, register the `CovModernSheetBuiltinFont` common
+template from `corpus-modern-spreadsheet` and a report with the
+`dcs-core` synthetic schema as its `MainSchema` template. Supply a Romanian
+variant for the first static MXL cell, a field title in dataset `Rows`, the
+title of parameter `Caption` and the presentation of variant `Main`. Import
+into EDT and externalize RU and RO with `--storage context:interface
+--save-interface-to-storage true`. The Romanian dictionary output was:
+
+| Source asset in EDT | Dictionary key | Value |
+| --- | --- | --- |
+| `CommonTemplates/CovModernSheetBuiltinFont/Template.mxlx` | `Row.0.Cell.0.Content` | `Acoperire` |
+| `Reports/FilterProbeReport/Templates/MainSchema/Template.dcs` | `DataSet.Rows.Field.Name.Title.Content` | `Nume` |
+| Same schema | `Parameter.Caption.Title.Content` | `Legendă` |
+| Same schema | `Variant.Main.Presentation.Content` | `Principal` |
+
+Each dictionary was named `Template_ro.lstr` next to the matching resource
+path. Designer XML stores both resource types under `Ext/Template.xml`.
+The default Designer export contained the English originals. The Romanian
+values remained available in the dictionaries. This probe establishes
+resource addressing and extraction. Reapplying the values and rebuilding
+CF/CFE are separate checks.
+
 ## Paired measurement cases
 
 Start with an EDT project and a Designer XML dump of the same configuration
@@ -243,10 +279,10 @@ each mode and retain only minimal synthetic evidence.
 | --- | --- |
 | Designer import and EDT project | Imported a synthetic multilingual configuration and generated a separate external language project. Designer fixture generation and the comparison script are included. |
 | BSL interface resources | Export reconstructed contextual RU/RO `NStr` variants. The order and empty-entry experiment covered the default export path. |
-| Metadata UI | Common-module and common-form synonyms externalized, as did separate item and attribute titles on the common form. Default Designer export kept English for these properties. Further element types need field-specific probes. |
+| Metadata UI | Common-module and common-form synonyms externalized, as did separate item and attribute titles on the common form. A nested form synonym was stored in its parent catalog dictionary. Default Designer export kept English for the common modules and common form. Further element types need field-specific probes. |
 | Model names and BSL | `.trans` updated two module names, two method declarations and a bound call. A repeated-target experiment exposed a lossy oracle result, which ibcmd-rs must refuse. |
 | Extension identity | Imported with the base project, checked the adopted language UUID and version, and listed available storages. Translating a bound configuration/extension pair and loading the rebuilt CFE are part of #790 and #793. |
-| MXL, data composition and additional resources | Coverage awaits the resource-specific evidence in #787 and the round trips in #793. |
+| MXL, data composition and additional resources | A static spreadsheet cell and three data composition properties have measured dictionary keys. The corresponding Designer assets and default export were checked. The round trips in #787 and #793 and other resource classes still need verification. |
 
 [Language Tool scenarios](https://its.1c.ru/db/content/edtplugins/src/topics/t000004.html) ·
 [EDT CLI script and command reference](https://edt.1c.ru/dev/ru/docs/plugins/dev/cli-script/)
