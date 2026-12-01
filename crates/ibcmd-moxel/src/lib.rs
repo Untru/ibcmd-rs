@@ -10863,25 +10863,8 @@ pub fn parse_moxel_style_refs(
         return Vec::new();
     };
 
-    // Zeroed Windows slots in the report's base palette are placeholders.
-    // Recover them before applying indexed overrides, whose zero code can
-    // explicitly name ScrollBar.
-    if style_refs.len() >= 5
-        && style_refs.get(2).and_then(|slot| slot.as_deref()) == Some("style:ReportLineColor")
-        && style_refs.get(4).and_then(|slot| slot.as_deref()) == Some("auto")
-    {
-        for index in [0, 1, 3] {
-            let slot = &mut style_refs[index];
-            if slot.as_deref() == Some("windows:ScrollBar") {
-                *slot = None;
-            }
-        }
-        if style_refs.first().is_some_and(Option::is_none)
-            && style_refs.get(1).is_some_and(Option::is_none)
-        {
-            style_refs[1] = Some("style:FormTextColor".to_string());
-        }
-    }
+    let is_report_base = moxel_is_report_palette(&style_refs);
+    let mut overridden = [false; 4];
 
     // Overrides are deliberately limited to explicit root containers and are
     // applied only after the bounded base table was located.
@@ -10900,10 +10883,32 @@ pub fn parse_moxel_style_refs(
                     style_refs.resize(slot_index + 1, None);
                 }
                 style_refs[slot_index] = style_ref;
+                if let Some(overridden) = overridden.get_mut(slot_index) {
+                    *overridden = true;
+                }
             }
         }
     }
+    // Report placeholders occupy base slots 0, 1 and 3. The marker can be
+    // present in the base or supplied by an override. An explicit override
+    // in a placeholder position (including ScrollBar) must still win.
+    if is_report_base || moxel_is_report_palette(&style_refs) {
+        for index in [0, 1, 3] {
+            let slot = &mut style_refs[index];
+            if !overridden[index] && slot.as_deref() == Some("windows:ScrollBar") {
+                *slot = None;
+            }
+        }
+        if !overridden[1] && style_refs[0].is_none() && style_refs[1].is_none() {
+            style_refs[1] = Some("style:FormTextColor".to_string());
+        }
+    }
     style_refs
+}
+
+fn moxel_is_report_palette(style_refs: &[Option<String>]) -> bool {
+    style_refs.get(2).and_then(|slot| slot.as_deref()) == Some("style:ReportLineColor")
+        && style_refs.get(4).and_then(|slot| slot.as_deref()) == Some("auto")
 }
 
 fn parse_moxel_raw_palette_provenance(
@@ -15974,6 +15979,29 @@ mod moxel_exact_parity_tests {
                 Some("windows:ScrollBar".to_string()),
                 Some("auto".to_string()),
                 Some("windows:ScrollBar".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn report_palette_is_detected_through_its_explicit_line_colour() {
+        let fields = [
+            "5",
+            "{3,1,{0}}",
+            "{3,1,{0}}",
+            "{3,0,{8765644}}",
+            "{3,1,{0}}",
+            "{3,4,{0}}",
+            "{1,2,{3,3,{-28}}}",
+        ];
+        assert_eq!(
+            parse_moxel_style_refs(&fields, &BTreeMap::new()),
+            vec![
+                None,
+                Some("style:FormTextColor".to_string()),
+                Some("style:ReportLineColor".to_string()),
+                None,
+                Some("auto".to_string()),
             ]
         );
     }
