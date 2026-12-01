@@ -206,7 +206,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     )?;
     let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
         .context("ConfigSave.versions")?;
-    parse_versions_plain(&versions)?.validate_exact_inventory(&staged.keys().cloned().collect())?;
+    parse_versions_plain(&versions)?
+        .validate_initial_inventory(&staged.keys().cloned().collect())?;
     let mut records = vec![NewRecord {
         uuid: uuid.clone(),
         parent: NIL_UUID.to_owned(),

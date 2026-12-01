@@ -992,3 +992,25 @@ fn native_linux_85_legacy_version_is_admitted_without_rewriting_it() {
     old_profile.profile = BootstrapProfile::Platform83;
     assert!(plan(&input, &old_profile).is_err());
 }
+
+#[test]
+fn native_initial_versions_may_omit_embedded_service_names() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    let mut input = input();
+    let mut tree = parse_row(&inflate(&input.staged_rows["versions"]).unwrap()).unwrap();
+    let Brace::List(ref mut fields) = tree else {
+        unreachable!()
+    };
+    let mut kept = fields[..4].to_vec();
+    for pair in fields[4..].chunks_exact(2) {
+        if !["root", "version", "versions"].contains(&pair[0].as_str().unwrap()) {
+            kept.extend_from_slice(pair);
+        }
+    }
+    kept[1] = Brace::num((kept.len() / 2 - 1) as i64);
+    input.staged_rows.insert(
+        "versions".into(),
+        deflate(&serialize_row(&Brace::List(kept))).unwrap(),
+    );
+    assert!(plan(&input, &options()).is_ok());
+}

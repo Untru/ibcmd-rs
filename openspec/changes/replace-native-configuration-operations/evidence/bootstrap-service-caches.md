@@ -144,8 +144,9 @@ structured record, known format identity, counts, UUID syntax, duplicate
 features and duplicate names. The metadata-model writer and reader share
 `version_storage_format`; admission also checks descriptor compatibility,
 selected profile and feature IDs against the existing platform registry.
-The complete ordinary initial versions inventory is checked explicitly,
-including root/version/versions, root descriptor and present assets.
+The ordinary initial versions inventory binds every descriptor and present
+asset. Required root/version/versions rows must physically exist, but
+native maps may omit their embedded service-version entries.
 Absent optional module bodies stay optional when the map agrees.
 
 The tracked native Linux 8.5.1.1150 `tiny.1CD.gz` fixture provides a
@@ -157,13 +158,15 @@ format is not an exclusive reader rule. Both a direct service-reader test
 and the public bootstrap-planner test cover this native representation,
 while the 8.3 profile still rejects its newer compatibility.
 
-All twelve completed synthetic native references have an ordinary versions
-map whose declared count equals all pairs (including the generation pair),
-and whose named entries exactly cover their stored Config rows. This is
-evidence for the currently admitted first-configuration families, not a
-claim about virtual nested entries or dynamic-update maps. Such maps must
-be classified when those families are implemented. The parser itself does
-not discard or invent virtual entries. A validated empty `deleted` stage
+All twelve completed SQL reference runs accepted the own-import writer's
+expanded map: declared count equals all pairs (including the generation
+pair), and named entries cover every stored row. Those runs do not prove
+that native-produced maps always include embedded services. The unchanged
+tracked native Linux `tiny.1CD.gz` is the counterexample: its map omits
+root/version/versions. The reader accepts both proven forms while refusing
+missing descriptor/body versions and unbound rows. Virtual nested entries
+and dynamic updates still require classification when those families are
+implemented; this parser does not discard or invent them. A validated empty `deleted` stage
 marker is consumed by the portable publication kernel, with the original
 snapshot still fingerprinted, before calling this initial planner.
 

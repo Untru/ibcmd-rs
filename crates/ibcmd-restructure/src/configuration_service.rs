@@ -116,16 +116,42 @@ impl ConfigurationVersions {
     /// Exact coverage for a complete ordinary initial map. Callers handling
     /// virtual nested entries or dynamic updates must classify those first.
     pub fn validate_exact_inventory(&self, names: &BTreeSet<String>) -> Result<()> {
+        self.validate_inventory(names, &[])
+    }
+
+    /// Native initial maps may omit the three embedded service entries;
+    /// writer-expanded maps may list them. Descriptor and body coverage stays
+    /// exact, and listed optional names must still bind to physical rows.
+    pub fn validate_initial_inventory(&self, names: &BTreeSet<String>) -> Result<()> {
+        use crate::service_cache::configuration_rows;
+        let embedded = [
+            configuration_rows::ROOT,
+            configuration_rows::VERSION,
+            configuration_rows::VERSIONS,
+        ];
+        ensure!(
+            embedded
+                .iter()
+                .all(|service| names.iter().any(|name| name.eq_ignore_ascii_case(service))),
+            "initial inventory lacks required service rows"
+        );
+        self.validate_inventory(names, &embedded)
+    }
+
+    fn validate_inventory(&self, names: &BTreeSet<String>, optional: &[&str]) -> Result<()> {
         let listed = self.entries.keys().cloned().collect::<BTreeSet<_>>();
         let physical = names
             .iter()
             .map(|name| name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
+        let missing = physical
+            .difference(&listed)
+            .filter(|name| !optional.contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        let unbound = listed.difference(&physical).collect::<Vec<_>>();
         ensure!(
-            listed == physical,
-            "initial versions inventory differs: missing {:?}; unbound {:?}",
-            physical.difference(&listed).collect::<Vec<_>>(),
-            listed.difference(&physical).collect::<Vec<_>>()
+            missing.is_empty() && unbound.is_empty(),
+            "initial versions inventory differs: missing {missing:?}; unbound {unbound:?}"
         );
         Ok(())
     }
@@ -269,6 +295,28 @@ mod tests {
         ] {
             assert!(parse_versions_plain(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn native_initial_maps_omit_only_embedded_service_versions() {
+        let row = format!(r#"{{1,2,"",{ID},"body",{ID}}}"#);
+        let parsed = parse_versions_plain(row.as_bytes()).unwrap();
+        let names = BTreeSet::from([
+            "root".into(),
+            "version".into(),
+            "versions".into(),
+            "body".into(),
+        ]);
+        assert!(parsed.validate_initial_inventory(&names).is_ok());
+        assert!(parsed.validate_exact_inventory(&names).is_err());
+        let mut missing_body = names.clone();
+        missing_body.insert("missing-body".into());
+        assert!(parsed.validate_initial_inventory(&missing_body).is_err());
+        let mut unbound_body = names.clone();
+        unbound_body.remove("body");
+        assert!(parsed.validate_initial_inventory(&unbound_body).is_err());
+        let mut missing_service = names;
+        missing_service.remove("root");
+        assert!(parsed.validate_initial_inventory(&missing_service).is_err());
     }
     #[test]
     fn complete_deflate_framing_and_large_payload() {
