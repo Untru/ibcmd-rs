@@ -2771,13 +2771,22 @@ fn write_source_asset_inner(
                 .output
                 .create_dir_all(&help_dir)
                 .with_context(|| format!("failed to create {}", help_dir.display()))?;
+            let normalize_html = asset.primary_path.ends_with(
+                ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                    .help_relative_path(),
+            );
             for page in &help.pages {
                 let page_path = help_dir.join(&page.file_name);
                 context
                     .output
                     .write(
                         &page_path,
-                        render_help_page(&page.content, context.help_refs, &help.files),
+                        render_help_page(
+                            &page.content,
+                            context.help_refs,
+                            &help.files,
+                            normalize_html,
+                        ),
                     )
                     .with_context(|| format!("failed to write {}", page_path.display()))?;
             }
@@ -3875,8 +3884,13 @@ pub(super) fn render_help_page(
     content: &[u8],
     refs: &BTreeMap<String, String>,
     files: &[HelpFile],
+    normalize_html: bool,
 ) -> Vec<u8> {
-    normalize_help_html(rewrite_help_links(content, refs), |name| {
+    let linked = rewrite_help_links(content, refs);
+    if !normalize_html {
+        return linked;
+    }
+    normalize_help_html(linked, |name| {
         files.iter().any(|entry| entry.stored_name == name)
     })
 }

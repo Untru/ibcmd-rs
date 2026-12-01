@@ -44,6 +44,23 @@ impl OfflineHelpContext {
         plain: &[u8],
         source_version: InfobaseConfigSourceVersion,
     ) -> Result<RenderedHelp> {
+        self.render_page(plain, source_version, true)
+    }
+
+    pub fn render_template(
+        &self,
+        plain: &[u8],
+        source_version: InfobaseConfigSourceVersion,
+    ) -> Result<RenderedHelp> {
+        self.render_page(plain, source_version, false)
+    }
+
+    fn render_page(
+        &self,
+        plain: &[u8],
+        source_version: InfobaseConfigSourceVersion,
+        normalize_html: bool,
+    ) -> Result<RenderedHelp> {
         let blob = ibcmd_compiler_families::compiler::families::native::deflate_bytes(plain)
             .map_err(|error| anyhow!("failed to deflate the row: {error}"))?;
         let help = parse_help_blob(&blob).context("the exporter cannot read the help row")?;
@@ -60,7 +77,12 @@ impl OfflineHelpContext {
                 .map(|page| {
                     (
                         page.file_name.clone(),
-                        render_help_page(&page.content, &self.help_refs, &help.files),
+                        render_help_page(
+                            &page.content,
+                            &self.help_refs,
+                            &help.files,
+                            normalize_html,
+                        ),
                     )
                 })
                 .collect(),
@@ -70,5 +92,30 @@ impl OfflineHelpContext {
                 .map(|file| (file.file_name, file.content))
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_html_templates_keep_their_stored_layout() {
+        let context = OfflineHelpContext {
+            help_refs: BTreeMap::new(),
+        };
+        let row = br#"{5,1,"ru",{#base64:PGh0bWw+PGJvZHk+eDwvYm9keT48L2h0bWw+},0}"#;
+        let source_version = InfobaseConfigSourceVersion::V2_20;
+        let template = context.render_template(row, source_version).unwrap();
+        let help = context.render(row, source_version).unwrap();
+        assert_eq!(template.pages[0].1, b"<html><body>x</body></html>");
+        assert_eq!(
+            help.pages[0].1,
+            concat!(
+                "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">",
+                "<html><body>x</body></html>"
+            )
+            .as_bytes()
+        );
     }
 }
