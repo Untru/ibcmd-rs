@@ -293,6 +293,24 @@ fn ci_steps(root: &Path) -> Vec<Step> {
         let path = format!("tests/scripts/{script}.py");
         steps.push(Step::new(format!("python {script}"), python, &[path.as_str()]).needs_program());
     }
+    #[cfg(windows)]
+    steps.push(
+        Step::new(
+            "strict SQL trace portable tests",
+            python,
+            &[
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "scripts/apply-trace/tests",
+                "-p",
+                "test_*.py",
+            ],
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .needs_program(),
+    );
     let provenance_fixtures = root.join("target/xtask-fixtures/observer-provenance");
     let provenance_fixtures = provenance_fixtures.to_string_lossy();
     steps.push(

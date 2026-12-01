@@ -191,6 +191,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Test strict SQL trace tools without a database
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
+
       # A pull request runs only the lanes its changed files can affect
       # (scripts/ci_scope.py); pushes and manual runs run every lane. The
       # job itself always runs, so the required checks always report.
