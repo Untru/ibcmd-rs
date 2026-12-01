@@ -26,6 +26,166 @@ use sha2::{Digest, Sha256};
 const DUMP_INFO: &str = "ConfigDumpInfo.xml";
 
 #[test]
+fn release_070_writer_witnesses_match_complete_native_files() {
+    let mut differences = Vec::new();
+    for build in ["8.3.27.2214", "8.5.1.1529"] {
+        let mut names = vec![
+            "corpus-erp-parity-regressions",
+            "corpus-release-list-rules",
+            "corpus-release-sheet-colors",
+        ];
+        if build == "8.3.27.2214" {
+            names.extend([
+                "corpus-release-list-rules-from85",
+                "corpus-release-sheet-colors-from85",
+            ]);
+        }
+        for name in names {
+            let set = coverage_paths::root()
+                .join("coverage")
+                .join(build)
+                .join(name);
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+            let version = manifest["evidence"]["source_version"].as_str().unwrap();
+            let temp = TempDirectory::new();
+            let cf = temp.0.join("set.cf");
+            fs::write(
+                &cf,
+                decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+            )
+            .unwrap();
+            let exported = cf_export(&cf, &temp.0.join("out"), version).unwrap();
+            assert!(
+                exported.refusal.is_none(),
+                "{build}/{name}: {:?}",
+                exported.refusal
+            );
+            for variant in manifest["variants"].as_array().unwrap() {
+                if variant["status"] != "platform_proven" {
+                    continue;
+                }
+                for file in variant["files"].as_array().unwrap() {
+                    let path = file["path"].as_str().unwrap();
+                    if manifest["kind"] == "cross_version" && path == "Configuration.xml" {
+                        // The unchanged 8.5 root is V76. Its 2.20 projection
+                        // remains refused by the root-profile admission gate;
+                        // these witnesses measure stored form/template bodies.
+                        // Keep that refusal visible instead of baselining it.
+                        assert!(
+                            exported.files.get(path).is_none(),
+                            "V76 admission changed: measure the complete root before admitting its 2.20 projection"
+                        );
+                        continue;
+                    }
+                    let expected = fs::read(set.join("native").join(path)).unwrap();
+                    if exported.files.get(path) != Some(&expected) {
+                        differences.push(format!("{build}/{name}/{path}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "native differences: {differences:#?}"
+    );
+}
+
+#[test]
+fn stored_button_facts_match_the_complete_native_form() {
+    use ibcmd_form_body::layout_8_5_1::{FormFactsV8_5_1, down_convert_form_body_8_5_1};
+    use ibcmd_form_writer::form::xml_2_21_writer::apply_form_facts_8_5_1;
+    use ibcmd_v8::reader::StreamingReader;
+    use std::io::Cursor;
+
+    let set = coverage_paths::root().join("coverage/8.5.1.1529/combined");
+    let owner_path = "Reports/CovErpParityLegacyReport/Forms/ReportForm";
+    let metadata =
+        fs::read_to_string(set.join("native").join(format!("{owner_path}.xml"))).unwrap();
+    let owner = metadata
+        .split("<Form uuid=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
+    let blob = reader
+        .read_named_data(&format!("{owner}.0"))
+        .unwrap()
+        .unwrap();
+    let body = ibcmd_rs::module_blob::parse_form_body_blob(&blob).unwrap();
+    let (_, raw_facts) = down_convert_form_body_8_5_1(&body).unwrap();
+    let mut facts = FormFactsV8_5_1::default();
+    for id in ["2", "9"] {
+        let item = raw_facts
+            .items
+            .get(id)
+            .expect("both native button records must be present");
+        assert_eq!(item.revision, "34");
+        facts.items.insert(id.to_owned(), item.clone());
+    }
+    let native =
+        fs::read_to_string(set.join("native").join(owner_path).join("Ext/Form.xml")).unwrap();
+    let opening = "<Button name=\"ProbeButton\" id=\"2\">\r\n";
+    assert_eq!(native.matches(opening).count(), 1);
+    let intermediate = native.replace(
+        opening,
+        &format!("{opening}\t\t\t<BackColor>auto</BackColor>\r\n"),
+    );
+    let (written, assets) =
+        apply_form_facts_8_5_1(intermediate, &facts, &BTreeMap::new(), None, true).unwrap();
+    assert!(assets.is_empty());
+    assert_eq!(
+        written, native,
+        "native revision-34 facts omit auto and retain explicit red"
+    );
+}
+
+#[test]
+fn combined_release_witnesses_keep_the_complete_native_form_and_style() {
+    let mut compared = 0;
+    for build in ["8.3.27.2214", "8.5.1.1529"] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("combined");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let version = manifest["evidence"]["source_version"].as_str().unwrap();
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("set.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let exported = cf_export(&cf, &temp.0.join("out"), version).unwrap();
+        for variant in manifest["variants"].as_array().unwrap() {
+            for file in variant["files"].as_array().unwrap() {
+                let path = file["path"].as_str().unwrap();
+                if !path.contains("CovErpParity") && !path.contains("CovRelease") {
+                    continue;
+                }
+                let expected = fs::read(set.join("native").join(path)).unwrap();
+                assert_eq!(
+                    exported.files.get(path),
+                    Some(&expected),
+                    "{build}/combined/{path}"
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert!(
+        compared >= 40,
+        "all new native combined witnesses must be compared"
+    );
+}
+
+#[test]
 fn period_field_matches_complete_native_children_in_all_public_profiles() {
     let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
     let sets = coverage_sets()
@@ -2436,6 +2596,66 @@ fn english_composition_parameter_names_match_native() {
             assert!(compared > 0, "{platform}/{name}: no templates");
         }
     }
+}
+
+#[test]
+fn empty_composition_pictures_compile_to_the_native_stored_values() {
+    use ibcmd_compiler::compiler::bodies::{
+        dcs::{DcsTemplateKind, decode_compatible_dcs},
+        template::{TemplateKind, TemplateSource, compile_evidenced_template_with_resolvers},
+    };
+    use ibcmd_v8::reader::StreamingReader;
+    use std::io::Cursor;
+
+    let set = coverage_paths::root().join("coverage/8.5.1.1529/combined");
+    let path = "CommonTemplates/CovCompositionStandardPictures";
+    let metadata = fs::read_to_string(set.join("native").join(format!("{path}.xml"))).unwrap();
+    let owner = metadata
+        .split("<CommonTemplate uuid=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
+    let native_blob = reader
+        .read_named_data(&format!("{owner}.0"))
+        .unwrap()
+        .unwrap();
+    let source = fs::read(set.join("native").join(path).join("Ext/Template.xml")).unwrap();
+    let empty = BTreeMap::new();
+    let unresolved = |_: &str| None::<String>;
+    let compiled = compile_evidenced_template_with_resolvers(
+        TemplateKind::DataCompositionSchema,
+        TemplateSource::Bytes(&source),
+        &empty,
+        &unresolved,
+        Some(&empty),
+    )
+    .unwrap();
+    let pictures = |blob: &[u8]| {
+        let body = decode_compatible_dcs(DcsTemplateKind::Schema, blob).unwrap();
+        let mut values = Vec::new();
+        for document in body.documents() {
+            let xml = std::str::from_utf8(document).unwrap();
+            for fragment in xml.split('<').skip(1) {
+                let tag = fragment.split('>').next().unwrap();
+                if tag.contains(":Picture\"") && tag.ends_with('/') {
+                    values.push(format!("<{tag}>"));
+                }
+            }
+        }
+        values
+    };
+    let expected = pictures(&native_blob);
+    assert_eq!(expected.len(), 3);
+    assert!(
+        expected
+            .iter()
+            .all(|value| !value.contains(" t=") && !value.contains(" ref="))
+    );
+    assert_eq!(pictures(&compiled), expected);
 }
 
 #[test]

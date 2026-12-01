@@ -2892,6 +2892,7 @@ fn dump_config_inner(
             model_export::requested(args.model_export, args.legacy_export),
             hooks.sink.clone(),
             args.main_configuration && !args.include_config_save,
+            args.rows_dir.is_some() && role == MssqlConfigurationTableRole::Current,
             incremental
                 .as_ref()
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
@@ -3150,6 +3151,7 @@ pub fn export_staged_state(
             model_export::requested(false, false),
             Some(sink),
             // The state is the rows of the memory, not a database's tables.
+            false,
             false,
             None,
             false,
@@ -4986,6 +4988,7 @@ fn dump_table_rows_streamed(
     model_export: bool,
     sink: Option<Arc<dyn FileSink>>,
     main_configuration: bool,
+    empty_configuration_from_rows: bool,
     incremental: Option<&incremental::IncrementalExport>,
     selected_object_export: bool,
     editor_writer_scope: Option<bool>,
@@ -5027,7 +5030,7 @@ fn dump_table_rows_streamed(
     // An infobase right after `infobase create`: no row at all (#469). The
     // platform exports the default configuration it makes up for it.
     let default_language = (headers.is_empty()
-        && main_configuration
+        && (main_configuration || empty_configuration_from_rows)
         && generate_config_dump_info
         && extract_metadata_xml
         && selected_file_names.is_empty())

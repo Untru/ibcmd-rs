@@ -2,9 +2,8 @@
 
 The public case in [1c-fixtures#4](https://github.com/Untru/1c-fixtures/pull/4)
 provides the input storage record and full Help XML, HTML, and attachment
-oracles for Windows 8.3.27.2214 and 8.5.1.1529. The 1c-fixtures gitlink uses
-the same reviewed seven-file change on top of the prior consumer pin so it
-does not also pick up unrelated corpus updates.
+oracles for Windows 8.3.27.2214 and 8.5.1.1529. The 1c-fixtures gitlink pins
+the public fixture branch on top of the corpus already used by master.
 
 The test `coverage_corpus::raw_help_html_document_matches_both_native_writers`
 overlays the public raw input into the public configuration and checks all
