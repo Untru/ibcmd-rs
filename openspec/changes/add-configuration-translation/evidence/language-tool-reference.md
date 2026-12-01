@@ -171,9 +171,10 @@ and the configured setting independently of the Designer export route.
 
 ## Model and extension smoke probes
 
-For model synchronization, use the same synthetic configuration with the
-Russian default language and script variant. Add a method `Заголовок` to
-each module and a call to `OrderLabels.Заголовок()` from `ShipmentLabels`.
+For model synchronization, use the fixture helper's `create --russian-model`
+mode. It sets the Russian default language and script variant, adds a method
+`Заголовок` to each module and a call to `OrderLabels.Заголовок()` from
+`ShipmentLabels`.
 Externalize English and set the `.tlx` option to `MODEL_AND_INTERFACE`.
 The source project's `DT-INF/ModelEnglish.tpx` declares the translated
 project `ModelEnglish`, the default language `English`, interface
@@ -203,6 +204,8 @@ source methods were renamed independently. For the collision probe, set both
 module names to `OrderMessages`. Language Tool exited successfully but the
 export contained two registrations of `OrderMessages` and one metadata
 file. The Rust contract requires rejecting that collision before publication.
+Run the helper's `verify-model <export-dir>` on the translated tree and add
+`--collision` for the duplicate registration case.
 
 With the first module's contextual name and method values explicitly empty,
 the output kept their source names even with a hand-written

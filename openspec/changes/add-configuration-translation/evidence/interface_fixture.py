@@ -33,10 +33,13 @@ def replace_unique(content, old, new):
     return content.replace(old, new)
 
 
-def create(source, destination, english_source):
+def create(source, destination, english_source, russian_model):
     """Generate fresh Designer XML fixtures from the repository's tiny XML template."""
     destination.mkdir()
     configuration = read(source / "Configuration.xml")
+    if russian_model:
+        configuration = replace_unique(configuration, "<ScriptVariant>English", "<ScriptVariant>Russian")
+        configuration = replace_unique(configuration, "<DefaultLanguage>Language.English", "<DefaultLanguage>Language.Russian")
     objects = (
         "<Language>Romanian</Language>",
         "<Language>Russian</Language>",
@@ -75,6 +78,11 @@ def create(source, destination, english_source):
         write(destination / "CommonModules" / f"{name}.xml", xml)
         nstr = "; ".join(f"{lang} = '{text} %1'" for lang, text in localized)
         bsl = f'Function Heading() Export\n    Return NStr("{nstr}");\nEndFunction\n'
+        if russian_model:
+            expression = 'НСтр("ru = \'Заказ %1\'; en = \'Order %1\'")'
+            if name == "ShipmentLabels":
+                expression = "OrderLabels.Заголовок()"
+            bsl = f"Функция Заголовок() Экспорт\n    Возврат {expression};\nКонецФункции\n"
         write(destination / "CommonModules" / name / "Ext/Module.bsl", bsl)
 
 
@@ -138,26 +146,71 @@ def verify_priority(exported):
     print("Verified contextual precedence and the absent Romanian fallback in Designer export")
 
 
+
+def verify_model(exported, collision):
+    """Check the normal rename and the lossy collision reference exports."""
+    root = ElementTree.parse(exported / "Configuration.xml")
+    configuration = root.find(f"{{{METADATA}}}Configuration")
+    properties = configuration.find(f"{{{METADATA}}}Properties")
+    if properties.findtext(f"{{{METADATA}}}ScriptVariant") != "English":
+        raise ValueError("The exported configuration has the wrong script variant")
+    if properties.findtext(f"{{{METADATA}}}DefaultLanguage") != "Language.English":
+        raise ValueError("The exported configuration has the wrong default language")
+    child_objects = configuration.find(f"{{{METADATA}}}ChildObjects")
+    names = [node.text for node in child_objects.findall(f"{{{METADATA}}}CommonModule")]
+    expected_names = ["OrderMessages", "OrderMessages" if collision else "ShipmentMessages"]
+    if names != expected_names:
+        raise ValueError(f"Unexpected module registrations: {names}")
+    module_directory = exported / "CommonModules"
+    if collision:
+        if sorted(path.stem for path in module_directory.glob("*.xml")) != ["OrderMessages"]:
+            raise ValueError("The collision did not reproduce the observed lossy export")
+        print("Verified the duplicate registration and single output file on the collision route")
+        return
+
+    for translated, method, (_, uuid, _, _) in zip(
+        expected_names, ("OrderCaption", "ShipmentCaption"), MODULES, strict=True
+    ):
+        metadata = ElementTree.parse(module_directory / f"{translated}.xml")
+        module = metadata.find(f"{{{METADATA}}}CommonModule")
+        if module is None or module.attrib["uuid"] != uuid:
+            raise ValueError(f"{translated} did not keep its source UUID")
+        source = read(module_directory / translated / "Ext/Module.bsl")
+        if f"Function {method}() Export" not in source:
+            raise ValueError(f"{translated} did not rename its method")
+    shipment = read(module_directory / "ShipmentMessages/Ext/Module.bsl")
+    if "Return OrderMessages.OrderCaption();" not in shipment:
+        raise ValueError("The cross-module bound call was not renamed")
+    print("Verified model language, UUIDs, renamed methods and the bound call")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     create_command = actions.add_parser("create")
     create_command.add_argument("template", type=Path)
     create_command.add_argument("destination", type=Path)
-    create_command.add_argument("--english-source", action="store_true")
+    mode = create_command.add_mutually_exclusive_group()
+    mode.add_argument("--english-source", action="store_true")
+    mode.add_argument("--russian-model", action="store_true")
     verify_command = actions.add_parser("verify")
     verify_command.add_argument("edt", type=Path)
     verify_command.add_argument("dictionary", type=Path)
     verify_command.add_argument("exported", type=Path)
     priority_command = actions.add_parser("verify-priority")
     priority_command.add_argument("exported", type=Path)
+    model_command = actions.add_parser("verify-model")
+    model_command.add_argument("exported", type=Path)
+    model_command.add_argument("--collision", action="store_true")
     args = parser.parse_args()
     if args.action == "create":
-        create(args.template, args.destination, args.english_source)
+        create(args.template, args.destination, args.english_source, args.russian_model)
     elif args.action == "verify":
         verify(args.edt, args.dictionary, args.exported)
-    else:
+    elif args.action == "verify-priority":
         verify_priority(args.exported)
+    else:
+        verify_model(args.exported, args.collision)
 
 
 if __name__ == "__main__":
