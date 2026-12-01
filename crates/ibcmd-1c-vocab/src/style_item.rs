@@ -52,11 +52,15 @@
 //! | -46 | `AccentColor` | 63 |
 //! | -47 | `ImportantColor` | 32 |
 
-/// Whether a standard style item is a colour or a font.
+/// What a standard style item stores.
+///
+/// `Border` is the control border (`-18`, `ControlBorder`): it is neither a
+/// colour nor a font, so the colour and font lookups must not answer with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Color,
     Font,
+    Border,
 }
 
 /// One row of the platform's standard style items.
@@ -115,7 +119,7 @@ pub const STYLE_ITEMS: &[StyleItem] = &[
     StyleItem { code: -26, order: 15, name: "ReportGroup1BackColor", kind: Kind::Color },
     StyleItem { code: -27, order: 16, name: "ReportGroup2BackColor", kind: Kind::Color },
     StyleItem { code: -28, order: 17, name: "ReportLineColor", kind: Kind::Color },
-    StyleItem { code: -18, order: 18, name: "ControlBorder", kind: Kind::Color },
+    StyleItem { code: -18, order: 18, name: "ControlBorder", kind: Kind::Border },
     StyleItem { code: -20, order: 19, name: "TextFont", kind: Kind::Font },
     StyleItem { code: -30, order: 20, name: "SmallTextFont", kind: Kind::Font },
     StyleItem { code: -31, order: 21, name: "NormalTextFont", kind: Kind::Font },
@@ -247,6 +251,18 @@ mod tests {
         assert!(color_by_code(-20).is_none());
         assert!(font_by_name("NormalTextFont").is_some());
         assert!(color_by_name("NormalTextFont").is_none());
+    }
+
+    /// `ControlBorder` is a border: the colour and font lookups refuse it, and
+    /// the generic lookup still names it, which is how a border record reads.
+    #[test]
+    fn the_control_border_is_neither_a_colour_nor_a_font() {
+        assert_eq!(by_code(-18).map(|item| item.kind), Some(Kind::Border));
+        assert_eq!(by_name("ControlBorder").map(|item| item.code), Some(-18));
+        assert!(color_by_code(-18).is_none());
+        assert!(color_by_name("ControlBorder").is_none());
+        assert!(font_by_code(-18).is_none());
+        assert!(font_by_name("ControlBorder").is_none());
     }
 
     /// Two codes the moxel reader had to pair by hand, each from a single

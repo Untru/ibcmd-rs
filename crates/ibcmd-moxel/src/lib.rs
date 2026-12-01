@@ -11101,9 +11101,17 @@ pub fn parse_moxel_style_ref_slot(
             .filter(|value| value.trim().parse::<u32>().is_ok())
             .and_then(|value| parse_moxel_style_color(value.trim()))
             .map(Some),
-        // Kind 1 is a Windows system colour, named by its ordinal.
-        "1" => (payload.len() == 1 && payload.first()?.trim().parse::<i32>().is_ok())
-            .then(|| parse_moxel_windows_color(payload.first().map_or("", |v| v.trim()))),
+        // Kind 1 is a Windows system colour, named by its ordinal. `0` is the
+        // palette's unset marker and answers `Some(None)`; a code the table
+        // does not name leaves the slot unresolved, not empty.
+        "1" if payload.len() == 1 => {
+            let code: i32 = payload.first()?.trim().parse().ok()?;
+            if code == 0 {
+                Some(None)
+            } else {
+                parse_moxel_windows_color(code).map(Some)
+            }
+        }
         "2" if payload.len() == 1 => payload
             .first()
             .filter(|value| value.trim().parse::<u32>().is_ok())
@@ -11275,12 +11283,12 @@ pub fn moxel_embedded_style_ref_for_uuid(
 /// | 2 | `ActiveTitleBar` | 5 | 4, 8, 4, 4, 2 |
 /// | 4 | `MenuBar` | 2 | 1, 1 |
 /// | 11 | `InactiveBorder` | 6 | 1 each |
-fn parse_moxel_windows_color(value: &str) -> Option<String> {
-    let code = value.parse::<i32>().ok()?;
+fn parse_moxel_windows_color(code: i32) -> Option<String> {
     // `0` is the MXL palette's unset marker, not its `ScrollBar`: a palette
     // whose slots are zeroed is resolved by position
     // (`parse_moxel_style_refs`), and form bodies -- a different layer -- are
-    // where the platform publishes `win:ScrollBar` for the same code.
+    // where the platform publishes `win:ScrollBar` for the same code. An
+    // ordinal outside the table stays unresolved.
     if code == 0 {
         return None;
     }
@@ -15724,6 +15732,28 @@ mod moxel_exact_parity_tests {
         assert_eq!(font.bold, Some(true));
         assert_eq!(font.scale, Some(100));
         assert!(parse_moxel_font(&raw.replace(",1}", ",1,100}"), &refs).is_none());
+    }
+
+    #[test]
+    fn windows_slots_keep_the_unset_marker_and_refuse_unknown_ordinals() {
+        let refs = BTreeMap::new();
+        assert_eq!(
+            parse_moxel_style_ref_slot("{3,1,{-1}}", &refs)
+                .flatten()
+                .as_deref(),
+            Some("windows:MiddleGradientActiveCaption")
+        );
+        assert_eq!(
+            parse_moxel_style_ref_slot("{3,1,{-2}}", &refs)
+                .flatten()
+                .as_deref(),
+            Some("windows:MiddleGradientInactiveCaption")
+        );
+        assert_eq!(parse_moxel_style_ref_slot("{3,1,{0}}", &refs), Some(None));
+        assert_eq!(parse_moxel_style_ref_slot("{3,1,{-3}}", &refs), None);
+        assert_eq!(parse_moxel_style_ref_slot("{3,1,{999}}", &refs), None);
+        // `-18` is the standard control border, not a colour.
+        assert_eq!(parse_moxel_style_ref_slot("{3,3,{-18}}", &refs), None);
     }
 
     #[test]
