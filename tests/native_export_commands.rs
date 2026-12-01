@@ -34,8 +34,9 @@ fn run(db: &Path, words: &[&str], options: &[OsString]) -> Output {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // These byte assertions use the no-console UTF-8 path.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        // A hidden console still has a code page. Detach to test the
+        // no-console UTF-8 path independently of the test runner's locale.
+        command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
     }
     command
         .args(["infobase", "config", "export"])
