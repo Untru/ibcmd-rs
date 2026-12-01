@@ -3,10 +3,11 @@
 //!
 //! Codes 1..=146 are the platform's own enumeration. Every code maps to one
 //! name and every name to one code -- `27` is `DarkGreen` and `31` is
-//! `DarkOrange` -- which three independently measured tables agree on: the
-//! reader table here, the form writer's table and the report writer's table.
-//! The ordinals were read off the platform's own native output, not from
-//! .NET's `KnownColor` numbering, whose order is a different one.
+//! `DarkOrange` -- which every table that used to carry this palette agreed
+//! on. Those copies are gone; this is the only one, so the next correction
+//! happens here once. The ordinals were read off the platform's own native
+//! output, not from .NET's `KnownColor` numbering, whose order is a different
+//! one.
 //!
 //! `parse_style_item_properties_from_text` -> `parse_style_color_value` calls
 //! into this enumeration and treats an unnamed code as a refusal of the
@@ -102,6 +103,13 @@
 /// The platform's web colours, by the ordinal a native slot stores.
 #[rustfmt::skip]
 pub const WEB_COLORS: &[(i32, &str)] = &[
+    // `1` is pinned by a palette with one kind-2 slot and one published
+    // web colour: ERP УХ 3.3.3.3 `DataProcessors/
+    // РасшифровкаРассчитанныхЗначений/Templates/МакетРасшифровкиУсловийОплаты`
+    // carries `-1`, `-3`, a configuration style item and `1`, and its
+    // whole published pool holds one `d3p1:AliceBlue` and thirteen
+    // `style:СерыйФонШапкиОтчета`. Leaving it unnamed refused the whole
+    // palette, so that template published none of its colours or borders.
     (1, "AliceBlue"),
     (2, "AntiqueWhite"),
     (3, "Aqua"),
@@ -178,6 +186,16 @@ pub const WEB_COLORS: &[(i32, &str)] = &[
     (74, "LightSeaGreen"),
     (75, "LightSkyBlue"),
     (76, "LightSlateBlue"),
+    // `77` is pinned the same way, by a palette that leaves it alone:
+    // ERP УХ 3.3.3.3
+    // `Catalogs/ШаблоныНазначенийПлатежей/Templates/МакетТегов` carries
+    // the eight slots `-1, -3, -7, -10, 55, 77, -15, -14`, of which `55`
+    // is the already-known `HoneyDew` and `77` the only other kind-2 one,
+    // and the published pool holds exactly two `d3p1:HoneyDew` and one
+    // `d3p1:LightSlateGray`. Leaving it unnamed refused the whole palette
+    // -- a slot this table cannot name makes the candidate span
+    // unparseable -- so that template published none of its eight colours
+    // at all.
     (77, "LightSlateGray"),
     (78, "LightSteelBlue"),
     (79, "LightYellow"),

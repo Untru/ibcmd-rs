@@ -14335,7 +14335,6 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
         let color = metadata_object_fields(text)
             .and_then(|fields| fields.get(2).map(|field| field.trim().to_string()))?;
         let color = form::layout_8_5_1::palette_color_8_5_1(&color)
-            .map(ToOwned::to_owned)
             .or_else(|| form_body::parse_form_control_color(&color, object_refs))?;
         format_palette_color_source_xml(header, &color, source_version).into_bytes()
     } else if kind == "Bot" {

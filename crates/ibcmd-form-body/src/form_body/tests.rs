@@ -13473,8 +13473,9 @@ fn reads_every_form_control_colour_space_the_platform_writes() {
         ("{3,1,{17}}", Some("win:DisabledText")),
         ("{3,1,{18}}", Some("win:ButtonText")),
         ("{3,2,{42}}", Some("web:DimGray")),
-        // 31 is the index the shared style palette reads as `DarkGreen`, a name
-        // it already gives 27; the platform's form export writes `DarkOrange`.
+        // 31 is `DarkOrange` and 27 is `DarkGreen`: the shared table used to
+        // give 31 the same `DarkGreen` as 27, and the platform's form export
+        // corrected it.
         ("{3,2,{31}}", Some("web:DarkOrange")),
         ("{3,2,{100}}", Some("web:NavajoWhite")),
         ("{3,2,{119}}", Some("web:Red")),

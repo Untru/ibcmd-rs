@@ -1,7 +1,8 @@
 //! The platform's standard style items, by the code a native slot stores.
 //!
 //! One table covers both kinds: the colours (`-1`..`-47`) and the fonts
-//! (`-20`, `-30`..`-33` and the 8.5 additions `-48`..`-59`). The canonical
+//! (`-20`, `-30`..`-33` and the 8.5 additions `-48`, `-50`..`-57`, `-59`). The
+//! canonical
 //! `order` is the order the reader hands out, and the writer reads the same
 //! table back, so a code cannot be readable and unwritable at once.
 //!

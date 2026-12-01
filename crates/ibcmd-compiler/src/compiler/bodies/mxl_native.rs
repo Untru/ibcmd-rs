@@ -2440,6 +2440,12 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             Some(WINDOWS_COLORS_NS) => {
                 let code = ibcmd_1c_vocab::windows_color::by_name(name)
                     .ok_or_else(|| anyhow!("windows colour {name} has no stored code"))?;
+                // `0` is the MXL palette's unset marker, not `ScrollBar`: the
+                // reader resolves a zero slot by position, so storing it here
+                // would lose the colour without an error.
+                if code == 0 {
+                    bail!("windows colour {name} is the palette's unset marker");
+                }
                 Ok((format!("{{3,1,{{{code}}}}}"), None))
             }
             _ => bail!("colour {spelled} names an unknown namespace"),

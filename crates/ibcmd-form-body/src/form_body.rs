@@ -39573,10 +39573,11 @@ fn form_planner_border_xml(name: &str, field: &str, indent: usize) -> Option<Str
     {
         return None;
     }
-    let style = form_chart_code(
-        fields.get(3)?,
-        &[("0", "WithoutBorder"), ("1", "Single"), ("200", "Double")],
-    )?;
+    // The platform's whole `ControlBorderType`, not the three members this
+    // reader used to know: the planner writer stores every one of them, and a
+    // code it cannot name drops the whole planner element.
+    let style =
+        ibcmd_1c_vocab::border::control_border_name(fields.get(3)?.trim().parse::<i64>().ok()?)?;
     let width = form_chart_integer(fields.get(4)?)?;
     Some(format!(
         "{tab}<pl:{name} width=\"{width}\">\r\n\

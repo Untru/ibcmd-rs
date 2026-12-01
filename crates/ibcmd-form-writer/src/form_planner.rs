@@ -322,7 +322,7 @@ fn scale_line(node: &XmlNode) -> Result<String> {
     let spelled = style_of(node, "v8ui:ChartLineType")?;
     let style = ibcmd_1c_vocab::border::chart_line_type_code(spelled).ok_or_else(|| {
         anyhow!(
-            "<{}> names the line style {spelled}, which the planner writer has not measured",
+            "<{}> names the line style {spelled}, which is not a ChartLineType",
             node.name
         )
     })?;
@@ -341,7 +341,7 @@ fn planner_border(node: &XmlNode) -> Result<String> {
     let spelled = style_of(node, "v8ui:ControlBorderType")?;
     let style = ibcmd_1c_vocab::border::control_border_code(spelled).ok_or_else(|| {
         anyhow!(
-            "<{}> names the border style {spelled}, which the planner writer has not measured",
+            "<{}> names the border style {spelled}, which is not a ControlBorderType",
             node.name
         )
     })?;

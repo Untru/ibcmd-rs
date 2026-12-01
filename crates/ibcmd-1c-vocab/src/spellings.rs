@@ -6,7 +6,7 @@
 //! code into the name the platform writes, and back, so a prefix is spelled in
 //! one place and not in every reader and writer that needs it.
 
-use crate::{style_item, web_color, windows_color};
+use crate::{palette, style_item, web_color, windows_color};
 
 /// The `web:<Name>` the platform writes for a stored web-colour code.
 ///
@@ -31,8 +31,19 @@ pub fn win(code: i32) -> Option<String> {
     windows_color::by_code(code).map(|name| format!("win:{name}"))
 }
 
+/// The `pal:<Name>` the platform writes for a stored 8.5 palette index.
+pub fn palette(index: u8) -> Option<String> {
+    palette::by_index(index).map(|name| format!("pal:{name}"))
+}
+
 /// The `style:<Name>` the platform writes for a stored colour code, `None` for
 /// a code that names a font or nothing.
 pub fn style_color(code: i32) -> Option<String> {
     style_item::color_by_code(code).map(|item| format!("style:{}", item.name))
+}
+
+/// The `style:<Name>` the platform writes for a stored font code, `None` for a
+/// code that names a colour or nothing.
+pub fn style_font(code: i32) -> Option<String> {
+    style_item::font_by_code(code).map(|item| format!("style:{}", item.name))
 }

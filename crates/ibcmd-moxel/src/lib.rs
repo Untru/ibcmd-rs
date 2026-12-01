@@ -11102,7 +11102,7 @@ pub fn parse_moxel_style_ref_slot(
             .and_then(|value| parse_moxel_style_color(value.trim()))
             .map(Some),
         // Kind 1 is a Windows system colour, named by its ordinal.
-        "1" => (payload.len() == 1 && payload.first()?.trim().parse::<u32>().is_ok())
+        "1" => (payload.len() == 1 && payload.first()?.trim().parse::<i32>().is_ok())
             .then(|| parse_moxel_windows_color(payload.first().map_or("", |v| v.trim()))),
         "2" if payload.len() == 1 => payload
             .first()
@@ -11111,8 +11111,7 @@ pub fn parse_moxel_style_ref_slot(
             .map(Some),
         "3" if payload.len() == 1 => {
             let code: i32 = payload.first()?.trim().parse().ok()?;
-            ibcmd_1c_vocab::style_item::color_by_code(code)
-                .map(|item| Some(format!("style:{}", item.name)))
+            ibcmd_1c_vocab::spellings::style_color(code).map(Some)
         }
         "3" if payload.len() == 2 && payload.first()?.trim() == "0" => {
             let uuid = parse_uuid_field(payload.get(1)?.trim())?;
@@ -11260,8 +11259,10 @@ pub fn moxel_embedded_style_ref_for_uuid(
 /// Evidence (native 1С:УТ 11.5.27.75): exactly one palette slot in the whole
 /// corpus is a Windows colour - ordinal 16 in
 /// `СервисShare/.../ТранспортныйКонтейнер` - and the fourteen formats that name
-/// it publish `d3p1:ButtonShadow` in the Windows colour namespace. No other
-/// ordinal appears, so no other ordinal is spelled.
+/// it publish `d3p1:ButtonShadow` in the Windows colour namespace. That was
+/// evidence for the ordinal, not a filter: the lookup is the platform's whole
+/// enumeration (`ibcmd_1c_vocab::windows_color`), so every ordinal the
+/// platform defines resolves except `0`, the palette's unset marker.
 /// The Windows system-colour palette slot's own enumeration.
 ///
 /// Measured the same way as `parse_moxel_web_color`: the palette's kind-1
@@ -11275,7 +11276,7 @@ pub fn moxel_embedded_style_ref_for_uuid(
 /// | 4 | `MenuBar` | 2 | 1, 1 |
 /// | 11 | `InactiveBorder` | 6 | 1 each |
 fn parse_moxel_windows_color(value: &str) -> Option<String> {
-    let code = i32::try_from(value.parse::<u32>().ok()?).ok()?;
+    let code = value.parse::<i32>().ok()?;
     // `0` is the MXL palette's unset marker, not its `ScrollBar`: a palette
     // whose slots are zeroed is resolved by position
     // (`parse_moxel_style_refs`), and form bodies -- a different layer -- are

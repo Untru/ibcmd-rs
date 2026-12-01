@@ -58,10 +58,10 @@ use ibcmd_form_writer::{
 pub use ibcmd_form_writer::{
     FORM_DYNAMIC_LIST_TYPE_UUID, FormXmlAttribute, FormXmlBodyProperties,
     FormXmlDynamicListSettings, FormXmlListSettings, FormXmlListSettingsOrder, LocalizedString,
-    NATIVE_EMPTY_SETTINGS, STD_PICTURE_VALUES, XML_2_21_TREE_IN_LAYOUT_8_3,
-    compile_native_form_body_8_3, form_base_free_model_blockers, native_item_color,
-    native_picture_from_parts, parse_form_body_blob, parse_form_xml_body_properties,
-    validate_form_xml_document, xml_local_name,
+    NATIVE_EMPTY_SETTINGS, XML_2_21_TREE_IN_LAYOUT_8_3, compile_native_form_body_8_3,
+    form_base_free_model_blockers, native_item_color, native_picture_from_parts,
+    parse_form_body_blob, parse_form_xml_body_properties, validate_form_xml_document,
+    xml_local_name,
 };
 pub use ibcmd_form_writer::{dynamic_list, form_chart, form_planner};
 // What the tests here read of the writer.
@@ -123,11 +123,7 @@ use ibcmd_form_body::record_text::{
 pub use ibcmd_form_body::FormBodyRevision;
 
 // Platform-level 1C standard pictures and form type IDs, not database metadata UUIDs.
-const STD_PICTURE_USER_UUID: &str = "6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f";
 const STD_PICTURE_INFORMATION_REGISTER_UUID: &str = "5b87ad1b-d8cc-43c1-b5c4-dc43613c518c";
-const STD_PICTURE_INFORMATION_UUID: &str = "4b54770b-d069-4c0e-9b17-5cc2a01134d9";
-const STD_PICTURE_SAVE_FILE_UUID: &str = "818ab7d0-4654-4542-bd5e-fd9d1352b5a1";
-const STD_PICTURE_LOAD_REPORT_SETTINGS_UUID: &str = "283ecabd-aaed-41d1-ad46-6cca91c29120";
 
 #[derive(Debug, Serialize)]
 pub struct ModuleBlobPackReport {
@@ -6989,66 +6985,11 @@ fn parse_common_command_picture(
 }
 
 fn common_command_standard_picture_code(reference: &str) -> Option<i32> {
-    match reference.trim() {
-        "StdPicture.InputFieldClear" => Some(-2),
-        "StdPicture.MoveUp" => Some(-3),
-        "StdPicture.MoveDown" => Some(-4),
-        "StdPicture.InputFieldOpen" => Some(-7),
-        "StdPicture.MoveRight" => Some(-9),
-        "StdPicture.CheckAll" => Some(-10),
-        "StdPicture.UncheckAll" => Some(-11),
-        _ => None,
-    }
+    ibcmd_1c_vocab::command_code(reference.trim())
 }
 
 fn common_command_standard_picture_uuid(reference: &str) -> Option<&'static str> {
-    match reference.trim() {
-        "StdPicture.Information" => Some(STD_PICTURE_INFORMATION_UUID),
-        "StdPicture.SaveFile" => Some(STD_PICTURE_SAVE_FILE_UUID),
-        "StdPicture.User" => Some(STD_PICTURE_USER_UUID),
-        "StdPicture.LoadReportSettings" => Some(STD_PICTURE_LOAD_REPORT_SETTINGS_UUID),
-        "StdPicture.Change" => Some("97b2cc97-d5c6-45fb-9824-9d6d73db21fe"),
-        "StdPicture.Task" => Some("37cf7cc0-abad-4385-b597-6fd2d8dc085a"),
-        "StdPicture.ChooseValue" => Some("2f130057-bb2a-4e22-bba5-e108fac26940"),
-        "StdPicture.DataHistory" => Some("e8a49985-fef7-45a9-b6bb-ddd2b9028172"),
-        "StdPicture.BusinessProcessObject" => Some("a24cff7f-a1a5-4403-af82-a7b31852cde9"),
-        "StdPicture.CloneObject" => Some("f6532868-30b9-44ab-803c-78f0f0b06b02"),
-        "StdPicture.CloneListItem" => Some("448d6f55-d885-496c-870d-d1bd78374745"),
-        "StdPicture.EventLog" => Some("723765ab-0b92-4745-a621-1ba0f77c92c9"),
-        "StdPicture.EventLogByUser" => Some("4fddea39-5129-4b4c-83fe-4e443cd61940"),
-        "StdPicture.Find" => Some("ffab30f1-da11-44b5-b34c-24da22badcf4"),
-        "StdPicture.CreateInitialImage" => Some("4d2570b5-205f-413c-b4cc-b2097f61684f"),
-        "StdPicture.GenerateReport" => Some("0ce78048-0196-4f80-a781-9829cdb7f43e"),
-        "StdPicture.MarkToDelete" => Some("18492a87-2fe4-44af-b218-304897fed020"),
-        "StdPicture.Post" => Some("20ebc47b-f4d9-439c-acd3-fdc624fbac2a"),
-        "StdPicture.Reread" => Some("8f29e0e2-d5e6-41e8-a34d-9a0288156322"),
-        "StdPicture.Report" => Some("db817ee1-fd28-4e7f-bb4a-53686b2b153c"),
-        "StdPicture.ScheduledJob" => Some("1970a480-9b38-405e-9d9e-8209f3fad5f1"),
-        "StdPicture.SetDateInterval" => Some("58174855-39be-462e-8723-cb2d95182146"),
-        "StdPicture.SetTime" => Some("55ef0776-5ee4-4daf-9a9b-70d63643ab8d"),
-        "StdPicture.Refresh" => Some("fc4f29e0-d168-4fe0-8e64-e982fabf2595"),
-        "StdPicture.SortListAsc" => Some("91022b99-b610-48ad-954e-a297848081ce"),
-        "StdPicture.SortListDesc" => Some("1fa32fdb-a180-418f-a6eb-db7516b7a30b"),
-        "StdPicture.UndoPosting" => Some("8ca4ea33-603d-4992-8a41-c7924b5bd40b"),
-        "StdPicture.Write" => Some("894cf65b-4109-4533-a1d7-c87b1fcc80a3"),
-        "StdPicture.WriteAndClose" => Some("e6fc55a0-3d58-4b15-bdd3-717453929598"),
-        "StdPicture.Delete" => Some("08a45a70-c221-4339-b3b1-9f11cb22147d"),
-        other => std_picture_value_uuid(other),
-    }
-}
-
-/// The uuid a `StdPicture.<Name>` is stored under when the form writer's
-/// measured table (`STD_PICTURE_VALUES`) spells it `{0,<uuid>}` -- the same
-/// uuids the exporter names back.
-fn std_picture_value_uuid(reference: &str) -> Option<&'static str> {
-    let name = reference.trim().strip_prefix("StdPicture.")?;
-    let value = STD_PICTURE_VALUES
-        .iter()
-        .find_map(|(candidate, value)| (*candidate == name).then_some(*value))?;
-    value
-        .strip_prefix("{0,")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .filter(|uuid| is_uuid_like_ascii(uuid.as_bytes()))
+    ibcmd_1c_vocab::standard_picture_uuid(reference.trim())
 }
 
 fn parse_command_group_picture(
@@ -7078,7 +7019,7 @@ fn parse_command_group_picture(
             pixel,
         });
     }
-    if let Some(uuid) = std_picture_value_uuid(&reference) {
+    if let Some(uuid) = ibcmd_1c_vocab::standard_picture_uuid(&reference) {
         let load_transparent = parse_required_metadata_bool(
             "CommandGroup",
             "Picture/LoadTransparent",
@@ -16772,7 +16713,9 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
 
         let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, xml).unwrap();
         let inflated = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
-        assert!(inflated.contains(super::STD_PICTURE_USER_UUID));
+        assert!(
+            inflated.contains(ibcmd_1c_vocab::standard_picture_uuid("StdPicture.User").unwrap())
+        );
         assert!(
             inflated.contains("{4,1,{0,6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f},\"\",-1,-1,0,0,\"\"}")
         );
@@ -16828,7 +16771,9 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
 
         let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, xml).unwrap();
         let inflated = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
-        assert!(inflated.contains(super::STD_PICTURE_LOAD_REPORT_SETTINGS_UUID));
+        assert!(inflated.contains(
+            ibcmd_1c_vocab::standard_picture_uuid("StdPicture.LoadReportSettings").unwrap()
+        ));
         assert!(
             inflated.contains("{4,1,{0,283ecabd-aaed-41d1-ad46-6cca91c29120},\"\",-1,-1,1,0,\"\"}")
         );

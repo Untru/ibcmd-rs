@@ -26,7 +26,7 @@ use crate::metadata_model::export::{
     number, short, string, xml_text,
 };
 use crate::metadata_model::xml::Element;
-use ibcmd_1c_vocab::{border, palette, spellings, style_item};
+use ibcmd_1c_vocab::{border, palette, spellings};
 
 /// Decodes one stored row of a common kind into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
@@ -320,10 +320,8 @@ fn font_attributes(node: &Brace, names: &NameIndex) -> Result<Vec<(&'static str,
                     let code: i32 = atom(code)?
                         .parse()
                         .map_err(|_| anyhow!("unknown style font {}", short(node)))?;
-                    let name = style_item::font_by_code(code)
+                    spellings::style_font(code)
                         .ok_or_else(|| anyhow!("unknown style font {code}"))?
-                        .name;
-                    format!("style:{name}")
                 }
                 ("2", [zero, uuid]) if atom(zero)? == "0" => {
                     format!("style:{}", style_item_name(atom(uuid)?, names)?)

@@ -431,25 +431,18 @@ fn is_font_8_5_1(members: &[Node]) -> bool {
 /// 8.5.1.1150 BSP native tree: every item carrying exactly one palette tuple
 /// and one `pal:` element pairs index and name without exception over the 78
 /// such items. An index the table does not name refuses the body.
-pub fn palette_color_name_8_5_1(index: i64) -> Option<&'static str> {
-    Some(match index {
-        0 => "pal:FirstBrand",
-        1 => "pal:SecondBrand",
-        2 => "pal:Red",
-        3 => "pal:Orange",
-        4 => "pal:Yellow",
-        5 => "pal:Green",
-        6 => "pal:LightBlue",
-        // An enum value colour (`Enums/УдалитьСостоянияИнтеграцииОбъектов`),
-        // beside the same record's `pal:Red` (2) and `pal:Green` (5).
-        7 => "pal:Blue",
-        15 => "pal:Gray",
-        _ => return None,
-    })
+pub fn palette_color_name_8_5_1(index: i64) -> Option<String> {
+    // The shared 8.5 table (`ibcmd_1c_vocab::palette`): `7` is `Blue` and
+    // `15` is `Gray` -- an enum value colour
+    // (`Enums/УдалитьСостоянияИнтеграцииОбъектов`) sits beside the same
+    // record's `pal:Red` (2) and `pal:Green` (5).
+    u8::try_from(index)
+        .ok()
+        .and_then(ibcmd_1c_vocab::spellings::palette)
 }
 
 /// The 2.21 spelling of a palette colour tuple, if `text` is one.
-pub fn palette_color_8_5_1(text: &str) -> Option<&'static str> {
+pub fn palette_color_8_5_1(text: &str) -> Option<String> {
     palette_color_index_8_5_1(text.trim()).and_then(palette_color_name_8_5_1)
 }
 
