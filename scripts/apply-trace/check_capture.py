@@ -60,6 +60,10 @@ def check_capture(root):
         errors.append('trace: command did not complete successfully; retain failed capture separately')
     if trace.get('include_statements') is not True:
         errors.append('trace: statement-level capture required')
+    # Legacy metadata has no stop marker; it is still only a prerequisite gate.
+    # A collector that records a marker must never turn unknown/failed into success.
+    if 'stop_confirmed' in trace and trace['stop_confirmed'] is not True:
+        errors.append('trace: recorded XE stop must be confirmed true')
     for name in TRACE_FILES:
         artifact('trace/' + name, nonempty=name in ('events.xml.gz', 'events.tsv.gz', 'session.sql'))
     for phase in ('before', 'after'):

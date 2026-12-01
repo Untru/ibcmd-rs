@@ -43,6 +43,9 @@ param(
     [Parameter(Mandatory = $true)][string]$Database,
     [Parameter(Mandatory = $true)][string]$Out,
     [string]$Server = 'localhost',
+    [string]$SqlUser = '',
+    [string]$SqlPasswordEnv = 'IBCMD_DB_PSW',
+    [switch]$TrustServerCertificate,
     # content-addressed store of row bytes; default: <parent of -Out>\blobs
     [string]$BlobStore = '',
     # rows up to this stored size may keep their content
@@ -70,7 +73,7 @@ $Out = (Resolve-Path -LiteralPath $Out).Path
 if (-not $BlobStore) { $BlobStore = Join-Path (Split-Path -Parent $Out) 'blobs' }
 New-Item -ItemType Directory -Force -Path $BlobStore | Out-Null
 $BlobStore = (Resolve-Path -LiteralPath $BlobStore).Path
-$conn = Open-Sql -Server $Server -Database $Database -App 'ibcmd-rs apply-trace snapshot'
+$conn = Open-Sql -Server $Server -Database $Database -App 'ibcmd-rs apply-trace snapshot' -SqlUser $SqlUser -SqlPasswordEnv $SqlPasswordEnv -TrustServerCertificate:$TrustServerCertificate
 $pack = New-Object ApplyTraceKit.BlobPack($BlobStore)
 try {
     Invoke-SqlNonQuery $conn 'SET LOCK_TIMEOUT 120000'

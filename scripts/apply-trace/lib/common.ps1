@@ -1,8 +1,8 @@
 # Shared helpers of the apply-trace capture kit (dot-source this file).
 #
 # Everything here talks to SQL Server through System.Data.SqlClient with
-# Windows authentication (PowerShell 7 ships the assembly; Windows PowerShell
-# has it in the GAC), so the kit needs neither sqlcmd nor bcp on PATH.
+# Windows authentication or an existing SQL login (PowerShell 7 ships the
+# assembly; Windows PowerShell has it in the GAC). No sqlcmd or bcp is needed.
 # Nothing in the kit writes to the database it inspects: snapshots are
 # read-only, traces only create and drop an Extended Events session on the
 # server.
@@ -18,15 +18,65 @@ function Write-Log {
 }
 
 function Get-ConnectionString {
-    param([string]$Server = 'localhost', [string]$Database = 'master', [string]$App = 'ibcmd-rs apply-trace kit')
-    return "Server=$Server;Database=$Database;Integrated Security=True;TrustServerCertificate=True;Application Name=$App;Connect Timeout=30"
+    param([string]$Server = 'localhost', [string]$Database = 'master', [string]$App = 'ibcmd-rs apply-trace kit',
+          [string]$SqlUser = '', [switch]$TrustServerCertificate)
+    $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $builder['Data Source'] = $Server
+    $builder['Initial Catalog'] = $Database
+    $builder['Integrated Security'] = [string]::IsNullOrEmpty($SqlUser)
+    $builder['Encrypt'] = $true
+    $builder['TrustServerCertificate'] = [bool]$TrustServerCertificate
+    $builder['Application Name'] = $App
+    $builder['Connect Timeout'] = 30
+    return $builder.ConnectionString
+}
+
+function New-SqlConnection {
+    param([string]$Server = 'localhost', [string]$Database = 'master', [string]$App = 'ibcmd-rs apply-trace kit',
+          [string]$SqlUser = '', [string]$SqlPasswordEnv = 'IBCMD_DB_PSW', [switch]$TrustServerCertificate)
+    $options = @{ Server = $Server; Database = $Database; App = $App; SqlUser = $SqlUser;
+                  TrustServerCertificate = [bool]$TrustServerCertificate }
+    $connection = New-Object System.Data.SqlClient.SqlConnection (Get-ConnectionString @options)
+    if (-not [string]::IsNullOrEmpty($SqlUser)) {
+        $secret = [Environment]::GetEnvironmentVariable($SqlPasswordEnv)
+        if ([string]::IsNullOrEmpty($secret)) {
+            $connection.Dispose()
+            throw "SQL authentication: missing password environment variable $SqlPasswordEnv"
+        }
+        try {
+            $secure = ConvertTo-SecureString -String $secret -AsPlainText -Force
+            $secure.MakeReadOnly()
+            $connection.Credential = New-Object System.Data.SqlClient.SqlCredential($SqlUser, $secure)
+        } finally { $secret = $null }
+    }
+    return $connection
 }
 
 function Open-Sql {
-    param([string]$Server = 'localhost', [string]$Database = 'master', [string]$App = 'ibcmd-rs apply-trace kit')
-    $conn = New-Object System.Data.SqlClient.SqlConnection (Get-ConnectionString -Server $Server -Database $Database -App $App)
-    $conn.Open()
+    param([string]$Server = 'localhost', [string]$Database = 'master', [string]$App = 'ibcmd-rs apply-trace kit',
+          [string]$SqlUser = '', [string]$SqlPasswordEnv = 'IBCMD_DB_PSW', [switch]$TrustServerCertificate)
+    $conn = New-SqlConnection -Server $Server -Database $Database -App $App -SqlUser $SqlUser -SqlPasswordEnv $SqlPasswordEnv -TrustServerCertificate:$TrustServerCertificate
+    try { $conn.Open() } catch { $conn.Dispose(); throw }
     return $conn
+}
+
+function Assert-TraceScope {
+    param([ValidateRange(0, 2147483647)][int]$ClientProcessId = 0,
+          [switch]$AllDatabases, [string]$Predicate = '')
+    if ($ClientProcessId -gt 0 -and ($AllDatabases -or $Predicate)) {
+        throw '-ClientProcessId cannot combine with -AllDatabases or -Predicate'
+    }
+}
+
+function Get-TracePredicate {
+    param([int]$DatabaseId = 0, [ValidateRange(0, 2147483647)][int]$ClientProcessId = 0,
+          [switch]$AllDatabases, [string]$Predicate = '')
+    Assert-TraceScope -ClientProcessId $ClientProcessId -AllDatabases:$AllDatabases -Predicate $Predicate
+    if ($ClientProcessId -gt 0) { return "sqlserver.client_pid = $ClientProcessId" }
+    if ($Predicate) { return $Predicate }
+    if ($AllDatabases) { return 'sqlserver.is_system = 0' }
+    if ($DatabaseId -le 0) { throw 'a positive database ID or explicit capture scope is required' }
+    return "sqlserver.database_id = $DatabaseId"
 }
 
 # Runs a statement that returns no rows. Parameters: hashtable name -> value.

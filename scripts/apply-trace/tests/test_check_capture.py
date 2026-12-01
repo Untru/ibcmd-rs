@@ -76,8 +76,29 @@ class CaptureGateTest(unittest.TestCase):
     def test_symlink_escape(self):
         outside = self.root.parent / (self.root.name + '-outside')
         outside.write_text('{}')
-        (self.root / 'diff/diff.json').rename(self.root / 'diff/retained.json')
-        (self.root / 'diff/diff.json').symlink_to(outside)
+        if os.name == 'nt':
+            # Directory junctions exercise the same resolve/boundary check on
+            # Windows without changing the machine's symlink privileges.
+            outside_dir = self.root.parent / (self.root.name + '-outside-dir')
+            self.assertTrue(outside_dir.resolve().is_relative_to(self.root.parent.resolve()))
+            outside_dir.mkdir()
+            (outside_dir / 'diff.json').write_text('{}')
+            original, retained = self.root / 'diff', self.root / 'retained-diff'
+            for path in (original, retained):
+                self.assertTrue(path.resolve().is_relative_to(self.root.resolve()))
+            original.rename(retained)
+            env = dict(os.environ, IBCMD_TEST_LINK=str(original), IBCMD_TEST_TARGET=str(outside_dir))
+            result = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                 'New-Item -ItemType Junction -Path $env:IBCMD_TEST_LINK '
+                 '-Target $env:IBCMD_TEST_TARGET | Out-Null'],
+                env=env, capture_output=True, text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(original.resolve(), outside_dir.resolve())
+        else:
+            (self.root / 'diff/diff.json').rename(self.root / 'diff/retained.json')
+            (self.root / 'diff/diff.json').symlink_to(outside)
         self.assertTrue(any('escapes' in e for e in CHECK.check_capture(self.root)))
 
     def test_report_retains_intermediate_when_requested(self):
@@ -96,6 +117,11 @@ class CaptureGateTest(unittest.TestCase):
     def test_statement_level_required(self):
         self.mutate('trace/trace-meta.json', 'include_statements', False)
         self.assertTrue(any('statement-level' in e for e in CHECK.check_capture(self.root)))
+
+    def test_an_explicit_unconfirmed_stop_is_not_success(self):
+        for value in (False, None, 'true'):
+            self.mutate('trace/trace-meta.json', 'stop_confirmed', value)
+            self.assertTrue(any('stop' in e for e in CHECK.check_capture(self.root)))
 
 
 if __name__ == '__main__':
