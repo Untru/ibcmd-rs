@@ -6124,6 +6124,9 @@ pub fn native_rights(
 /// uuid where the skeleton has member 40's 0. The language record's third
 /// member is what a load from XML writes, 1. Anything else refuses.
 fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<String> {
+    use ibcmd_form_schema::EmbeddedSpreadsheetLanguage;
+    use ibcmd_form_schema::embedded_spreadsheet::{LANGUAGE_SETTINGS, NIL_UUID, VALUE_TYPE_UUID};
+
     if let Some(record) = embedded_spreadsheet::with_text_cells(form_text, attribute)? {
         return Ok(record);
     }
@@ -6172,8 +6175,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
         let to = body[from..].find(&close)? + from;
         Some(body[from..to].to_string())
     };
-    let mut ru = false;
-    let mut empty_languages = false;
+    let mut language = None;
     let mut columns = 0u32;
     let mut rows_seen = false;
     let mut template = "0";
@@ -6185,17 +6187,14 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     let mut names = Vec::new();
     for (name, attributes, body) in elements {
         match name {
-            "languageSettings"
-                if ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
-                    == Some(true) =>
-            {
-                ru = true
-            }
-            "languageSettings"
-                if ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
-                    == Some(false) =>
-            {
-                empty_languages = true;
+            LANGUAGE_SETTINGS => {
+                if language.is_some() {
+                    return Err(refuse());
+                }
+                language = Some(
+                    ibcmd_form_schema::embedded_spreadsheet_language_settings(body)
+                        .ok_or_else(refuse)?,
+                );
             }
             "columns" => {
                 columns = number(&child(body, "size").ok_or_else(refuse)?)?;
@@ -6221,11 +6220,9 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
                     .map(|value| number(&value))
                     .transpose()?
                     .unwrap_or(0);
-                merges.push(format!(
-                    "{{{column},{row},{},{},0}}",
-                    column + across,
-                    row + down
-                ));
+                let end_column = column.checked_add(across).ok_or_else(refuse)?;
+                let end_row = row.checked_add(down).ok_or_else(refuse)?;
+                merges.push(format!("{{{column},{row},{end_column},{end_row},0}}"));
             }
             "namedItem" if attributes.contains("NamedItemCells") => {
                 let item_name = child(body, "name").ok_or_else(refuse)?;
@@ -6236,7 +6233,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
                 let value =
                     |name: &str| -> Result<u32> { number(&child(&area, name).ok_or_else(refuse)?) };
                 names.push(format!(
-                    "{},{{1,{{3,{},{},{},{},00000000-0000-0000-0000-000000000000}},0}}",
+                    "{},{{1,{{3,{},{},{},{},{NIL_UUID}}},0}}",
                     format_1c_string(&item_name),
                     value("beginColumn")?,
                     value("beginRow")?,
@@ -6258,16 +6255,10 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
         return Err(refuse());
     }
     let filled = columns > 0 || height > 0 || !merges.is_empty() || !names.is_empty();
-    let language_tail = if filled { 1 } else { 0 };
-    let language = if empty_languages {
-        "{\"\",\"\",0,0,0}".to_string()
-    } else if ru {
-        format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{language_tail}}}")
-    } else {
-        format!(
-            "{{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{language_tail}}}"
-        )
-    };
+    let english = matches!(language, Some(EmbeddedSpreadsheetLanguage::English));
+    let language = language
+        .unwrap_or(EmbeddedSpreadsheetLanguage::PlatformDefault)
+        .stored_record(filled);
     let format = match width {
         Some(width) => format!("{{128,{width}}}"),
         None => "{0}".to_string(),
@@ -6282,20 +6273,24 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     } else {
         format!("{{{},{}}}", names.len(), names.join(","))
     };
-    let member_40 = if filled {
-        "1,00000000-0000-0000-0000-000000000000"
+    let member_40 = if filled && !english {
+        format!("1,{NIL_UUID}")
     } else {
-        "0"
+        "0".into()
     };
-    Ok(format!(
-        "{{0,1,\"Moxel\",{{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,{{8,1,12,{language},{format},{{0}},0,\
+    let record = format!(
+        "{{0,1,\"Moxel\",{{\"#\",{VALUE_TYPE_UUID},{{8,1,12,{language},{format},{{0}},0,\
          {{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{template},2,1,0,0,0,\
-         {{{columns},0,00000000-0000-0000-0000-000000000000,0}},{height},0,0,0,0,0,0,0,0,{merges},{{0}},{{0}},{names},\"\",\
+         {{{columns},0,{NIL_UUID},0}},{height},0,0,0,0,0,0,0,0,{merges},{{0}},{{0}},{names},\"\",\
          {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\
-         11,{{\"N\",1000}}}}}},{{0,-1,-1,-1,-1,00000000-0000-0000-0000-000000000000}},0,0,0,0,{member_40},0,0,1,0,\
+         11,{{\"N\",1000}}}}}},{{0,-1,-1,-1,-1,{NIL_UUID}}},0,0,0,0,{member_40},0,0,1,0,\
          1,0,0,0,0,0,2,{{3,3,{{-1}}}},{{3,3,{{-3}}}},0,0,0,\"\",0,\
          {{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0}},{{0}},0,0,0,1,0,0,0}}}}}}"
-    ))
+    );
+    if english {
+        embedded_spreadsheet::validate_cell_free_record(form_text, attribute, &record)?;
+    }
+    Ok(record)
 }
 
 #[cfg(test)]
