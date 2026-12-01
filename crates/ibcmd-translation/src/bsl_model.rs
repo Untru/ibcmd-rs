@@ -23,6 +23,7 @@ pub struct BslCommonModule<'a> {
 
 /// A typed configuration reference with canonical BSL manager names.
 pub struct BslModelReference<'a> {
+    pub owner: Option<&'a str>,
     pub source: &'a [&'a str],
     pub target: &'a [&'a str],
 }
@@ -49,6 +50,7 @@ pub struct BslModelDiagnostic {
 #[derive(Debug, Eq, PartialEq)]
 pub struct BslModelOutput {
     pub text: String,
+    /// All resolved method declarations, including unchanged bindings.
     pub methods: Vec<BslModelChange>,
     pub diagnostics: Vec<BslModelDiagnostic>,
 }
@@ -180,7 +182,6 @@ pub fn translate_bsl_model(
                         source: method.name.to_owned(),
                         target: plan.methods[&method.name.to_lowercase()].clone(),
                     })
-                    .filter(|change| change.source != change.target)
                     .collect(),
                 diagnostics,
             })
@@ -189,6 +190,27 @@ pub fn translate_bsl_model(
 }
 
 impl ModelLookup<'_, '_> {
+    fn reference(
+        &self,
+        matches: impl Fn(&BslModelReference<'_>) -> bool,
+    ) -> Option<&BslModelReference<'_>> {
+        self.module
+            .owners
+            .iter()
+            .find_map(|owner| {
+                self.options
+                    .references
+                    .iter()
+                    .find(|reference| reference.owner == Some(owner) && matches(reference))
+            })
+            .or_else(|| {
+                self.options
+                    .references
+                    .iter()
+                    .find(|reference| reference.owner.is_none() && matches(reference))
+            })
+    }
+
     fn plan(&self, syntax: &Parsed<'_>) -> Result<ModulePlan, BslModelError> {
         let mut diagnostics = Vec::new();
         let mut methods = Names::new();
@@ -452,7 +474,7 @@ fn rewrite_token(
                     "cannot resolve exported method {receiver}.{word}"
                 )));
             }
-            if let Some(reference) = lookup.options.references.iter().find(|reference| {
+            if let Some(reference) = lookup.reference(|reference| {
                 reference.source.len() == reference.target.len()
                     && reference.source.len() >= 2
                     && reference.source[0].to_lowercase()

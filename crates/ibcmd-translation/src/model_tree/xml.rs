@@ -1,0 +1,664 @@
+use super::{ModelTreeChange, ModelTreeInput, located};
+use crate::BslModelChange;
+use crate::bsl::{TokenKind, line_starts, tokenize};
+use crate::inventory::{child, children};
+use crate::xml_apply::rewrite;
+use ibcmd_core::source_policy::SourceOperationPolicy;
+use ibcmd_edt::{TranslationResource, TranslationSourceFormat, translation_resource};
+use ibcmd_xml::{
+    Attribute, AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter,
+    source_tree::{SourceEntry, SourcePath},
+};
+use std::collections::BTreeMap;
+
+pub(super) struct MetadataNode<'a> {
+    pub qualified: String,
+    pub dictionary_key: String,
+    pub name: &'a str,
+    pub name_node: &'a XmlElement,
+    pub properties: &'a XmlElement,
+    pub uuid: Option<String>,
+    pub borrowed: Option<String>,
+    pub global: bool,
+}
+
+pub(super) fn declarations<'a>(
+    root: &'a XmlElement,
+    format: TranslationSourceFormat,
+    resource: &TranslationResource,
+) -> Result<Vec<MetadataNode<'a>>, String> {
+    let Some((collection, rest)) = resource.dictionary_path.as_str().split_once('/') else {
+        return Ok(Vec::new());
+    };
+    let Some(kind) = kind_of_collection(collection) else {
+        return Ok(Vec::new());
+    };
+    let Some((owner, _)) = rest.split_once('/') else {
+        return Ok(Vec::new());
+    };
+    let object = match format {
+        TranslationSourceFormat::Edt => root,
+        TranslationSourceFormat::DesignerXml => children(root)
+            .next()
+            .ok_or("metadata descriptor has no object")?,
+    };
+    if let Some(form) = resource.key_prefix.as_deref() {
+        return Ok(vec![metadata_node(
+            object,
+            format,
+            &format!("{kind}.{owner}.Form"),
+            &format!("{form}.Name"),
+            "Form",
+        )?]);
+    }
+    let root_node = metadata_node(object, format, kind, "Name", kind)?;
+    let parent = root_node.qualified.clone();
+    let mut found = vec![root_node];
+    let nested = if format == TranslationSourceFormat::DesignerXml {
+        child(object, "ChildObjects")
+    } else {
+        Some(object)
+    };
+    if let Some(nested) = nested {
+        for item in children(nested) {
+            let family = match (format, item.name().local()) {
+                (TranslationSourceFormat::DesignerXml, "Attribute")
+                | (TranslationSourceFormat::Edt, "attributes") => "Attribute",
+                (TranslationSourceFormat::DesignerXml, "TabularSection")
+                | (TranslationSourceFormat::Edt, "tabularSections") => "TabularSection",
+                (TranslationSourceFormat::Edt, "forms") => "Form",
+                _ => continue,
+            };
+            let mut current = metadata_node(
+                item,
+                format,
+                &format!("{parent}.{family}"),
+                "",
+                item.name().local(),
+            )?;
+            current.dictionary_key = format!("{family}.{}.Name", current.name);
+            if family == "TabularSection" {
+                let attributes = if format == TranslationSourceFormat::DesignerXml {
+                    child(item, "ChildObjects")
+                } else {
+                    Some(item)
+                };
+                if let Some(attributes) = attributes {
+                    for attribute in children(attributes)
+                        .filter(|item| matches!(item.name().local(), "Attribute" | "attributes"))
+                    {
+                        let mut member = metadata_node(
+                            attribute,
+                            format,
+                            &format!("{}.Attribute", current.qualified),
+                            "",
+                            attribute.name().local(),
+                        )?;
+                        member.dictionary_key = format!(
+                            "TabularSection.{}.Attribute.{}.Name",
+                            current.name, member.name
+                        );
+                        found.push(member);
+                    }
+                }
+            }
+            found.push(current);
+        }
+    }
+    Ok(found)
+}
+
+fn metadata_node<'a>(
+    object: &'a XmlElement,
+    format: TranslationSourceFormat,
+    path: &str,
+    key: &str,
+    expected: &str,
+) -> Result<MetadataNode<'a>, String> {
+    if object.name().local() != expected {
+        return Err(format!(
+            "expected metadata object {expected}, got {}",
+            object.name().local()
+        ));
+    }
+    let (properties, name, adoption, global) = match format {
+        TranslationSourceFormat::Edt => (object, "name", "extendedConfigurationObject", "global"),
+        TranslationSourceFormat::DesignerXml => (
+            child(object, "Properties").ok_or("metadata object has no Properties")?,
+            "Name",
+            "ExtendedConfigurationObject",
+            "Global",
+        ),
+    };
+    let name_node = child(properties, name).ok_or("metadata object has no name")?;
+    let name = single_text(name_node).ok_or("metadata name must be plain text")?;
+    let uuid = attribute(object, "uuid").map(|uuid| uuid.to_ascii_lowercase());
+    let borrowed = child(properties, adoption)
+        .and_then(single_text)
+        .map(|uuid| uuid.to_ascii_lowercase());
+    let global = child(properties, global).and_then(single_text) == Some("true");
+    Ok(MetadataNode {
+        qualified: format!("{path}.{name}"),
+        dictionary_key: key.to_owned(),
+        name,
+        name_node,
+        properties,
+        uuid,
+        borrowed,
+        global,
+    })
+}
+
+fn single_text(element: &XmlElement) -> Option<&str> {
+    match element.children() {
+        [XmlNode::Text(text)] => Some(text.value()),
+        [XmlNode::CData(text)] => Some(text.value()),
+        _ => None,
+    }
+}
+
+fn attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {
+    element.attributes().iter().find_map(|attribute| {
+        matches!(attribute.kind(), AttributeKind::Ordinary(qname) if qname.local() == name)
+            .then_some(attribute.value())
+    })
+}
+
+pub(super) fn edt_language(root: &XmlElement, code: &str) -> Option<String> {
+    children(root)
+        .filter(|element| element.name().local() == "languages")
+        .find_map(|element| {
+            (child(element, "languageCode").and_then(single_text) == Some(code))
+                .then(|| child(element, "name").and_then(single_text))
+                .flatten()
+                .map(str::to_owned)
+        })
+}
+
+pub(super) fn designer_language(properties: &XmlElement, code: &str) -> bool {
+    child(properties, "LanguageCode").and_then(single_text) == Some(code)
+}
+
+pub(super) fn is_source_xml(path: &SourcePath) -> bool {
+    path.as_str()
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| matches!(extension, "xml" | "mdo" | "form" | "dcs" | "mxlx"))
+        && !path.as_str().starts_with(".ibcmd-provenance/")
+}
+
+pub(super) fn owner_form(resource: &TranslationResource) -> Option<String> {
+    form_from_segments(resource.dictionary_path.as_str())
+}
+
+pub(super) fn form_from_path(path: &SourcePath, format: TranslationSourceFormat) -> Option<String> {
+    let path = path.as_str().strip_prefix("src/").unwrap_or(path.as_str());
+    if matches!(format, TranslationSourceFormat::DesignerXml) && !path.ends_with("/Ext/Form.xml")
+        || matches!(format, TranslationSourceFormat::Edt) && !path.ends_with("/Form.form")
+    {
+        return None;
+    }
+    form_from_segments(path)
+}
+
+fn form_from_segments(path: &str) -> Option<String> {
+    let parts = path.split('/').collect::<Vec<_>>();
+    if let ["CommonForms", name, ..] = parts.as_slice() {
+        return Some(format!("CommonForm.{name}"));
+    }
+    if let [collection, owner, "Forms", form, ..] = parts.as_slice() {
+        let kind = kind_of_collection(collection)?;
+        return Some(format!("{kind}.{owner}.Form.{form}"));
+    }
+    None
+}
+
+pub(super) struct FileRenames<'a> {
+    names: BTreeMap<String, &'a str>,
+}
+
+impl<'a> FileRenames<'a> {
+    pub fn new(owners: &[&str], changes: &'a [ModelTreeChange]) -> Self {
+        let mut names = BTreeMap::new();
+        for owner in owners.iter().rev() {
+            for change in changes.iter().filter(|change| change.owner == *owner) {
+                names.insert(change.source.to_lowercase(), change.target.as_str());
+            }
+        }
+        Self { names }
+    }
+
+    fn target(&self, name: &str) -> Option<&str> {
+        self.names.get(&name.to_lowercase()).copied()
+    }
+
+    fn member(&self, name: &str) -> Option<&str> {
+        self.target(name)?.rsplit('.').next()
+    }
+
+    fn qualified(&self, text: &str) -> Option<String> {
+        let (namespace, raw) = text
+            .split_once(':')
+            .map_or(("", text), |(namespace, value)| (namespace, value));
+        let (head, suffix) = raw.split_once('.')?;
+        let kind = generated_kind(head).unwrap_or(head);
+        let canonical = format!("{kind}.{suffix}");
+        let mut candidate = canonical.as_str();
+        loop {
+            if let Some(new) = self.target(candidate) {
+                let (_, new_tail) = new.split_once('.')?;
+                let rest = &canonical[candidate.len()..];
+                let prefix = if namespace.is_empty() {
+                    String::new()
+                } else {
+                    format!("{namespace}:")
+                };
+                return Some(format!("{prefix}{head}.{new_tail}{rest}"));
+            }
+            candidate = candidate.rsplit_once('.')?.0;
+            if !candidate.contains('.') {
+                return None;
+            }
+        }
+    }
+
+    pub fn output_path(
+        &self,
+        path: &SourcePath,
+        format: TranslationSourceFormat,
+    ) -> Result<SourcePath, String> {
+        let mut parts = path
+            .as_str()
+            .split('/')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let start = usize::from(format == TranslationSourceFormat::Edt);
+        if parts.len() < start + 2 || (start == 1 && parts[0] != "src") {
+            return Ok(path.clone());
+        }
+        let Some(kind) = kind_of_collection(&parts[start]) else {
+            return Ok(path.clone());
+        };
+        let original = parts[start + 1].clone();
+        let (owner, extension) = original
+            .split_once('.')
+            .map_or((original.as_str(), ""), |(name, ext)| (name, ext));
+        let original_owner = format!("{kind}.{owner}");
+        if let Some(name) = self.member(&original_owner) {
+            parts[start + 1] = file_segment(name, extension);
+            if start == 1
+                && let Some(descriptor) = parts.get_mut(start + 2)
+                && *descriptor == format!("{owner}.mdo")
+            {
+                *descriptor = format!("{name}.mdo");
+            }
+        }
+        if parts.get(start + 2).is_some_and(|folder| folder == "Forms")
+            && let Some(form) = parts.get_mut(start + 3)
+        {
+            let (source, extension) = form
+                .split_once('.')
+                .map_or((form.as_str(), ""), |(name, ext)| (name, ext));
+            if let Some(name) = self.member(&format!("{original_owner}.Form.{source}")) {
+                *form = file_segment(name, extension);
+            }
+        }
+        SourcePath::new(parts.join("/")).map_err(|error| error.to_string())
+    }
+}
+
+fn file_segment(name: &str, extension: &str) -> String {
+    if extension.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}.{extension}")
+    }
+}
+
+fn kind_of_collection(collection: &str) -> Option<&'static str> {
+    Some(match collection {
+        "Catalogs" => "Catalog",
+        "Documents" => "Document",
+        "Enums" => "Enum",
+        "DataProcessors" => "DataProcessor",
+        "Reports" => "Report",
+        "Constants" => "Constant",
+        "InformationRegisters" => "InformationRegister",
+        "AccumulationRegisters" => "AccumulationRegister",
+        "CommonModules" => "CommonModule",
+        "CommonForms" => "CommonForm",
+        "CommonCommands" => "CommonCommand",
+        "Subsystems" => "Subsystem",
+        "Roles" => "Role",
+        "Languages" => "Language",
+        _ => return None,
+    })
+}
+
+fn generated_kind(type_name: &str) -> Option<&'static str> {
+    if matches!(
+        type_name,
+        "CatalogRef" | "CatalogObject" | "CatalogSelection" | "CatalogList" | "CatalogManager"
+    ) {
+        return Some("Catalog");
+    }
+    if matches!(
+        type_name,
+        "DocumentRef" | "DocumentObject" | "DocumentSelection" | "DocumentList" | "DocumentManager"
+    ) {
+        return Some("Document");
+    }
+    if matches!(type_name, "EnumRef" | "EnumManager") {
+        return Some("Enum");
+    }
+    None
+}
+
+pub(super) fn rewrite_file(
+    input: &ModelTreeInput<'_>,
+    file: &SourceEntry,
+    english: &str,
+    renames: &FileRenames<'_>,
+    methods: Option<&[BslModelChange]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
+    let root = document.root();
+    let mut declarations_by_node = BTreeMap::new();
+    let resource = translation_resource(input.format, input.owner, file.path())
+        .map_err(|error| error.to_string())?;
+    if let Some(resource) = &resource
+        && resource.kind == ibcmd_edt::TranslationResourceKind::Metadata
+    {
+        for node in declarations(root, input.format, resource)? {
+            if let Some(target) = renames
+                .member(&node.qualified)
+                .filter(|target| *target != node.name)
+            {
+                declarations_by_node.insert(node.name_node as *const XmlElement, target.to_owned());
+            }
+        }
+    }
+    let form = form_from_path(file.path(), input.format);
+    let form_bindings = form
+        .as_ref()
+        .map_or_else(BTreeMap::new, |_| data_bindings(root));
+    let config = matches!(
+        file.path().as_str(),
+        "Configuration.xml" | "src/Configuration/Configuration.mdo"
+    );
+    let mut changed = false;
+    let rewritten = rewrite(root, |original, parent, output| {
+        let tag = original.name().local();
+        let value = if let Some(target) = declarations_by_node.get(&(original as *const XmlElement))
+        {
+            Some(target.clone())
+        } else if let Some(text) = single_text(original) {
+            if config && matches!(tag, "ScriptVariant" | "scriptVariant") {
+                Some("English".to_owned())
+            } else if config && matches!(tag, "DefaultLanguage" | "defaultLanguage") {
+                Some(format!("Language.{english}"))
+            } else if matches!(
+                tag,
+                "DataPath" | "dataPath" | "RowPictureDataPath" | "rowPictureDataPath"
+            ) && form.is_some()
+            {
+                update_data_path(text, form.as_deref(), &form_bindings, renames)
+            } else if matches!(tag, "Event" | "event" | "Action" | "action" | "handler")
+                && form.is_some()
+            {
+                methods
+                    .and_then(|methods| {
+                        methods
+                            .iter()
+                            .find(|binding| binding.source.to_lowercase() == text.to_lowercase())
+                    })
+                    .map(|binding| binding.target.clone())
+            } else if let Some(name) = registration_path(original, parent, root, input.format, text)
+            {
+                renames.member(&name).map(str::to_owned)
+            } else if let Some(target) = renames.qualified(text) {
+                if reference_slot(tag, parent) {
+                    Some(target)
+                } else if matches!(
+                    tag,
+                    "Name" | "name" | "content" | "value" | "Comment" | "comment"
+                ) {
+                    None
+                } else {
+                    return Err(format!(
+                        "unrecognized metadata reference in <{tag}>: {text}"
+                    ));
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(value) = value.filter(|value| single_text(original) != Some(value)) {
+            output.retain(|node| !matches!(node, XmlNode::Text(_) | XmlNode::CData(_)));
+            output.insert(0, XmlNode::Text(XmlText::new(value)));
+            changed = true;
+        }
+        for child in output.iter_mut() {
+            let XmlNode::Element(element) = child else {
+                continue;
+            };
+            if !matches!(element.name().local(), "GeneratedType" | "Metadata") {
+                continue;
+            }
+            let mut edited = false;
+            let new = element
+                .attributes()
+                .iter()
+                .map(|attribute| {
+                    if let AttributeKind::Ordinary(name) = attribute.kind()
+                        && name.local() == "name"
+                        && let Some(value) = renames.qualified(attribute.value())
+                        && value != attribute.value()
+                    {
+                        edited = true;
+                        return Attribute::ordinary(name.clone(), value);
+                    }
+                    attribute.clone()
+                })
+                .collect::<Vec<_>>();
+            if edited {
+                *child = XmlNode::Element(XmlElement::with_parts(
+                    element.name().clone(),
+                    new,
+                    element.children().to_vec(),
+                ));
+                changed = true;
+            }
+        }
+        Ok(())
+    })?;
+    if !changed {
+        return Ok(None);
+    }
+    XmlWriter::to_vec_with_policy(
+        &document.with_root(rewritten),
+        LexicalPolicy::Preserve,
+        SourceOperationPolicy::Source,
+    )
+    .map(Some)
+    .map_err(|error| error.to_string())
+}
+
+fn registration_path(
+    node: &XmlElement,
+    parent: Option<&XmlElement>,
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+    text: &str,
+) -> Option<String> {
+    if format != TranslationSourceFormat::DesignerXml || parent?.name().local() != "ChildObjects" {
+        return None;
+    }
+    let class = node.name().local();
+    let object = children(root).next()?;
+    let metadata = object.name().local();
+    if metadata == "Configuration" && class != "Form" {
+        return Some(format!("{class}.{text}"));
+    }
+    if class == "Form" {
+        let name = child(child(object, "Properties")?, "Name").and_then(single_text)?;
+        return Some(format!("{metadata}.{name}.Form.{text}"));
+    }
+    None
+}
+
+fn reference_slot(tag: &str, parent: Option<&XmlElement>) -> bool {
+    matches!(
+        tag,
+        "Type"
+            | "type"
+            | "MainTable"
+            | "mainTable"
+            | "Field"
+            | "field"
+            | "object"
+            | "DefaultListForm"
+            | "defaultListForm"
+            | "DefaultObjectForm"
+            | "defaultObjectForm"
+            | "DefaultChoiceForm"
+            | "defaultChoiceForm"
+            | "AuxiliaryListForm"
+            | "auxiliaryListForm"
+            | "AuxiliaryObjectForm"
+            | "auxiliaryObjectForm"
+            | "AuxiliaryChoiceForm"
+            | "auxiliaryChoiceForm"
+            | "catalogs"
+            | "documents"
+            | "enums"
+            | "dataProcessors"
+            | "reports"
+            | "commonForms"
+            | "commonModules"
+            | "commonCommands"
+            | "informationRegisters"
+            | "accumulationRegisters"
+            | "constants"
+            | "roles"
+            | "subsystems"
+            | "Owner"
+            | "owner"
+            | "RegisterRecords"
+            | "registerRecords"
+            | "DefaultRole"
+            | "defaultRoles"
+    ) || matches!(
+        (tag, parent.map(|node| node.name().local())),
+        ("content", Some("Subsystem")) | ("Item" | "item", Some("Content" | "content"))
+    )
+}
+
+fn update_data_path(
+    text: &str,
+    form: Option<&str>,
+    bindings: &BTreeMap<String, String>,
+    renames: &FileRenames<'_>,
+) -> Option<String> {
+    let (root, suffix) = text.split_once('.')?;
+    let owner = bindings.get(root).map(String::as_str).or_else(|| {
+        (matches!(root, "Object" | "Объект"))
+            .then(|| form?.split_once(".Form.").map(|(owner, _)| owner))
+            .flatten()
+    })?;
+    let (member, rest) = suffix
+        .split_once('.')
+        .map_or((suffix, ""), |(member, rest)| (member, rest));
+    if let Some(new) = renames.member(&format!("{owner}.Attribute.{member}")) {
+        return Some(if rest.is_empty() {
+            format!("{root}.{new}")
+        } else {
+            format!("{root}.{new}.{rest}")
+        });
+    }
+    let (row, tail) = rest
+        .split_once('.')
+        .map_or((rest, ""), |(row, tail)| (row, tail));
+    let table = renames.member(&format!("{owner}.TabularSection.{member}"));
+    let field = renames.member(&format!("{owner}.TabularSection.{member}.Attribute.{row}"));
+    (table.is_some() || field.is_some()).then(|| {
+        [root, table.unwrap_or(member), field.unwrap_or(row), tail]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(".")
+    })
+}
+
+fn data_bindings(root: &XmlElement) -> BTreeMap<String, String> {
+    let mut bindings = BTreeMap::new();
+    let mut remaining = vec![root];
+    while let Some(node) = remaining.pop() {
+        if matches!(node.name().local(), "Attribute" | "attributes") {
+            let name =
+                attribute(node, "name").or_else(|| child(node, "name").and_then(single_text));
+            let mut children_remaining = vec![node];
+            while let Some(member) = children_remaining.pop() {
+                if matches!(member.name().local(), "MainTable" | "mainTable")
+                    && let (Some(name), Some(table)) = (name, single_text(member))
+                {
+                    bindings.insert(name.to_owned(), table.to_owned());
+                }
+                children_remaining.extend(children(member));
+            }
+        } else {
+            remaining.extend(children(node));
+        }
+    }
+    bindings
+}
+
+pub(super) fn interceptors(
+    input: &ModelTreeInput<'_>,
+    file: &SourcePath,
+    text: &str,
+    base_methods: Option<&[BslModelChange]>,
+) -> Result<String, String> {
+    let lines = line_starts(text);
+    let tokens = tokenize(text, &lines).map_err(|error| located(input, file, error))?;
+    let mut translated = text.to_owned();
+    for window in tokens.windows(4).rev() {
+        let TokenKind::Identifier(directive) = window[1].kind else {
+            continue;
+        };
+        if !window[0].is_punctuation('&')
+            || !window[2].is_punctuation('(')
+            || !matches!(
+                directive.to_ascii_lowercase().as_str(),
+                "before" | "after" | "instead" | "changeandvalidate"
+            )
+        {
+            continue;
+        }
+        let TokenKind::String(method) = &window[3].kind else {
+            return Err(located(
+                input,
+                file,
+                "an extension interceptor must name its base method literally",
+            ));
+        };
+        let binding = base_methods
+            .and_then(|methods| {
+                methods
+                    .iter()
+                    .find(|binding| binding.source.to_lowercase() == method.to_lowercase())
+            })
+            .ok_or_else(|| {
+                located(
+                    input,
+                    file,
+                    format!("unresolved interceptor target {method:?}"),
+                )
+            })?;
+        if binding.target != *method {
+            translated.replace_range(window[3].span.clone(), &format!("\"{}\"", binding.target));
+        }
+    }
+    Ok(translated)
+}

@@ -212,7 +212,7 @@ fn apply_file(
     SourceEntry::from_bytes(file.path().clone(), bytes).map_err(|error| error.to_string())
 }
 
-fn rewrite(
+pub(crate) fn rewrite(
     root: &XmlElement,
     mut transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
 ) -> Result<XmlElement, String> {
