@@ -80,6 +80,18 @@ pub enum XmlFormat {
 }
 
 impl XmlFormat {
+    fn from_dialect(dialect: &str) -> Option<Self> {
+        [
+            Self::V2_17,
+            Self::V2_18,
+            Self::V2_19,
+            Self::V2_20,
+            Self::V2_21,
+        ]
+        .into_iter()
+        .find(|version| version.as_str() == dialect)
+    }
+
     /// The format as profiles and dialect names spell it: `2.20`, `2.21`.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -223,17 +235,10 @@ fn build_entry(
     let Some(xml) = constant(CONSTANT_XML_FORMAT) else {
         return Ok(None);
     };
-    let xml = match xml {
-        "2.17" => XmlFormat::V2_17,
-        "2.18" => XmlFormat::V2_18,
-        "2.19" => XmlFormat::V2_19,
-        "2.20" => XmlFormat::V2_20,
-        "2.21" => XmlFormat::V2_21,
-        other => bail!(
-            "platform profile `{}` declares {CONSTANT_XML_FORMAT} `{other}`, which ibcmd-rs does not read or write",
-            profile.id
-        ),
-    };
+    let xml = XmlFormat::from_dialect(xml).ok_or_else(|| anyhow!(
+        "platform profile `{}` declares {CONSTANT_XML_FORMAT} `{xml}`, which ibcmd-rs does not read or write",
+        profile.id
+    ))?;
     let layout = constant(CONSTANT_FORM_LAYOUT).ok_or_else(|| {
         anyhow!(
             "platform profile `{}` declares its XML format but no {CONSTANT_FORM_LAYOUT}",
@@ -491,13 +496,7 @@ pub fn for_xml_format(xml: XmlFormat) -> Result<Platform> {
 /// Only when the bundled registry lacks the 8.3.27 or the 8.5.1 release,
 /// which its tests rule out.
 pub fn of_xml_dialect(dialect: &str) -> Platform {
-    let xml = match dialect {
-        "2.17" => XmlFormat::V2_17,
-        "2.18" => XmlFormat::V2_18,
-        "2.19" => XmlFormat::V2_19,
-        "2.20" => XmlFormat::V2_20,
-        _ => XmlFormat::V2_21,
-    };
+    let xml = XmlFormat::from_dialect(dialect).unwrap_or(XmlFormat::V2_21);
     for_xml_format(xml).expect("the bundled platform registry maps the XML dialect")
 }
 
