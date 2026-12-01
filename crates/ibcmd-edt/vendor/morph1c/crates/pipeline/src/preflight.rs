@@ -141,7 +141,7 @@ impl std::fmt::Display for PreflightReport {
 ///   ExtPicture wrapper + `Picture.<ext>`). The whole-config read attaches them to the root
 ///   object ([`crate::ext_read`]); they are per-ROOT companion files, not per-object
 ///   descriptors of a metadata kind.
-const DESIGNER_SIDECAR_DIRS: &[&str] = &["Ext", "Languages"];
+const DESIGNER_SIDECAR_DIRS: &[&str] = &["Ext", "Interfaces", "Languages"];
 
 /// Is `name` a recognized sidecar directory for `format` (consumed by an attach pass, not a
 /// convertible metadata kind)? Only Designer carries file-per-entity sidecar dirs here.
@@ -311,6 +311,7 @@ fn apply_declared_counts(
         }
     }
     declared.remove("Language");
+    declared.remove("Interface");
     for (kind, dec) in &declared {
         match entries.iter_mut().find(|e| &e.kind == kind) {
             Some(e) => {

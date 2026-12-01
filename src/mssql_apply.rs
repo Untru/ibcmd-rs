@@ -238,6 +238,7 @@ fn apply_source_change_inner(
                 sql_user: args.sql_user.clone(),
                 sql_pwd: args.sql_pwd.clone(),
                 sql_pwd_env: args.sql_pwd_env.clone(),
+                trust_server_certificate: args.sqlcmd_trust_cert,
                 database: args.database.clone(),
                 output_dir: active_root.clone(),
                 overwrite: false,

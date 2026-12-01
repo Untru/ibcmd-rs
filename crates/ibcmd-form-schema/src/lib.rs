@@ -32,6 +32,29 @@ pub use table_hierarchy::FormTableHierarchyPanelLocationSchema;
 /// public deep-binding native records store this member after Settings/Selection.
 pub const FORM_SETTINGS_SELECTION_USE_MEMBER: (&str, &str) = ("Use", "10000");
 
+/// Whether an object-reference path names a metadata tabular section.
+pub fn is_tabular_section_object_ref(reference: &str) -> bool {
+    reference.contains(".TabularSection.")
+}
+
+/// Whether a form item colour property spells the unset `auto` default.
+pub fn is_auto_color_spelling(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("auto")
+}
+
+/// Formatted property-bag value for `<ChoiceFoldersAndItems>` on `<Table>`.
+pub fn table_choice_folders_and_items_bag_value(value: &str) -> Option<String> {
+    let code = match value {
+        "Items" => "0",
+        "Folders" => "1",
+        "FoldersAndItems" => "2",
+        _ => return None,
+    };
+    Some(format!(
+        "{{\"#\",59ef2b80-c86b-11d5-a3c1-0050bae0a776,{code}}}"
+    ))
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormChildItemKind {
     UsualGroup,

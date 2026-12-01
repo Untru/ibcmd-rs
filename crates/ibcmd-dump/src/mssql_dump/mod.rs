@@ -2604,7 +2604,7 @@ fn sql_for_export(
         user: args.sql_user.as_deref(),
         password,
         password_env: &args.sql_pwd_env,
-        trust_server_certificate: false,
+        trust_server_certificate: args.trust_server_certificate,
     })
 }
 

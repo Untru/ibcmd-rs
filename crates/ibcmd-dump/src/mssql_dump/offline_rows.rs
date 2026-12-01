@@ -928,6 +928,7 @@ mod tests {
             sql_user: None,
             sql_pwd: None,
             sql_pwd_env: "IBCMD_DB_PSW".to_owned(),
+            trust_server_certificate: false,
             database: "f2_export".to_owned(),
             rows_dir: Some(dir.to_path_buf()),
             file_infobase: None,

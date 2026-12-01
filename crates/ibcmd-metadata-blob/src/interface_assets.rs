@@ -854,9 +854,10 @@ fn command_interface_model(root: &Node, resolver: &Resolver<'_>) -> Result<Comma
                 }
                 "GroupsOrder" => {
                     item.expect("Group")?.only_attributes(&[])?;
-                    model
-                        .groups_order
-                        .push(resolver.command_group(item.leaf()?.trim())?);
+                    let group = resolver.command_group(item.leaf()?.trim())?;
+                    if group.to_string() != NIL_UUID {
+                        model.groups_order.push(group);
+                    }
                 }
                 other => {
                     bail!("<CommandInterface> has the section <{other}> the writer cannot encode")
@@ -1200,4 +1201,26 @@ pub fn command_interface_base_free_blockers(xml: &[u8]) -> Result<Vec<String>> {
             )],
         },
     )
+}
+
+#[cfg(test)]
+mod nil_group_order_tests {
+    use super::*;
+
+    #[test]
+    fn groups_order_drops_nil_uuid_like_native_import() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CommandInterface xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+	<GroupsOrder>
+		<Group>00000000-0000-0000-0000-000000000000</Group>
+		<Group>NavigationPanelOrdinary</Group>
+	</GroupsOrder>
+</CommandInterface>"#;
+        let plain = String::from_utf8(
+            interface_asset_plaintext(InterfaceAssetSource::CommandInterface, xml, None).unwrap(),
+        )
+        .unwrap();
+        assert!(!plain.contains(NIL_UUID));
+        assert!(plain.contains(ibcmd_1c_vocab::COMMON_COMMAND_GROUPS[0].0));
+    }
 }

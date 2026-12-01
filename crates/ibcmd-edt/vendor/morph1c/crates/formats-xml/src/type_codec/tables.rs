@@ -9,6 +9,7 @@ pub(crate) const PRIMITIVES: &[(&str, &str)] = &[
     ("Number", "xs:decimal"),
     ("Date", "xs:dateTime"),
     ("Boolean", "xs:boolean"),
+    ("BinaryData", "xs:base64Binary"),
 ];
 
 /// Канон id платформенных типов с НЕТРИВИАЛЬНЫМ local-name алиасом (§1.2 ТРАП).
