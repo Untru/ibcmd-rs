@@ -1,5 +1,26 @@
 ## ADDED Requirements
 
+### Requirement: Typed existing-record migration
+
+The existing-configuration planner SHALL describe every copied or defaulted
+application column with a typed source or native default, including nullable
+folder predicates and logical field roles. File and PostgreSQL executors SHALL
+consume those values without parsing SQL. The compatibility MSSQL expressions
+SHALL be rendered from the same typed description and preserve measured output.
+
+#### Scenario: A hierarchical catalog receives an attribute
+
+- **WHEN** planning adds an item-only nullable attribute to an existing catalog
+- **THEN** its default has an explicit item predicate and native scalar value
+- **AND** unrelated columns retain their named physical source table and column
+- **AND** the existing MSSQL expression and refusal behavior remain unchanged
+
+#### Scenario: A column needs an unmeasured conversion
+
+- **WHEN** an existing field changes type outside the supported migration rules
+- **THEN** planning fails before returning a publishable transition
+- **AND** no backend substitutes a guessed conversion or native executable
+
 ### Requirement: Shared first-publication plan
 
 The first-application planner SHALL derive one backend-independent output
