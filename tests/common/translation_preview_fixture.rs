@@ -12,13 +12,20 @@ pub fn prepare(root: &Path, settings: &Path) {
     fs::create_dir_all(module.parent().unwrap()).unwrap();
     fs::write(
         source.join("Configuration.xml"),
-        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="10000000-0000-4000-8000-000000000001"><Properties><Name>PortableConfig</Name></Properties></Configuration></MetaDataObject>"#,
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="10000000-0000-4000-8000-000000000001"><Properties><Name>PortableConfig</Name></Properties><ChildObjects><Language>Romanian</Language></ChildObjects></Configuration></MetaDataObject>"#,
     ).unwrap();
+    set_designer_language_code(root, "ro");
     fs::write(&module, "Function Caption()\n    First = NStr(\"en='Order %1'\");\n    Second = NStr(\"en='Ambiguous'\");\n    Return NStr(\"en='Missing'\");\nEndFunction\n").unwrap();
     let dictionary = root.join("dictionary/src/CommonModules/Portable/Module_ro.lstr");
     fs::create_dir_all(dictionary.parent().unwrap()).unwrap();
     fs::write(&dictionary, "Method.Caption.NStr.Order\\ %1.Lines=Comanda %1\nMethod.Caption.NStr.Ambiguous.Lines=First\nMethod.Caption.NStr.Ambiguous.Lines=Second\n").unwrap();
     profile(root, settings, INTERFACE);
+}
+
+pub fn set_designer_language_code(root: &Path, code: &str) {
+    let languages = root.join("source/Languages");
+    fs::create_dir_all(&languages).unwrap();
+    fs::write(languages.join("Romanian.xml"), format!(r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Language uuid="10000000-0000-4000-8000-000000000005"><Properties><Name>Romanian</Name><LanguageCode>{code}</LanguageCode></Properties></Language></MetaDataObject>"#)).unwrap();
 }
 
 pub fn prepare_model(root: &Path, settings: &Path) {
@@ -87,7 +94,7 @@ pub fn prepare_bound(root: &Path, settings: &Path) {
     )
     .unwrap();
     fs::write(source_config.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001"><name>PortableExtension</name><configurationExtensionPurpose>Customization</configurationExtensionPurpose></mdclass:Configuration>"#).unwrap();
-    fs::write(base_config.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000002"><name>PortableBase</name></mdclass:Configuration>"#).unwrap();
+    fs::write(base_config.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000002"><name>PortableBase</name><languages><name>Romanian</name><languageCode>ro</languageCode></languages></mdclass:Configuration>"#).unwrap();
     fs::write(module.join("Module.bsl"), "Function Caption()\n    First = NStr(\"en='Local'\");\n    Return NStr(\"en='Inherited'\");\nEndFunction\n").unwrap();
     fs::write(
         local_dictionary.join("Module_ro.lstr"),
