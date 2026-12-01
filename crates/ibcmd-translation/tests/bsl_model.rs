@@ -276,6 +276,287 @@ fn global_export_collisions_only_block_shared_visibility() {
 }
 
 #[test]
+fn common_module_receivers_cannot_be_captured_by_translated_variables() {
+    let cases = [
+        (
+            "Источник",
+            Some("Shared"),
+            "Procedure Play()\n    Var Местная;\n    Источник.Run();\nEndProcedure\n",
+            "Method.Play.Var.Местная.Name=sHaReD\n",
+            None,
+        ),
+        (
+            "Shared",
+            None,
+            "Var Модульная;\nProcedure Play()\n    Shared.Run();\nEndProcedure\n",
+            "Var.Модульная.Name=shared\n",
+            None,
+        ),
+        (
+            "Источник",
+            Some("Shared"),
+            concat!(
+                "Var Shared;\nProcedure Play(Shared)\n",
+                "    Источник.Run();\nEndProcedure\n",
+            ),
+            "Var.Shared.Name=ModuleValue\nMethod.Play.Param.Shared.Name=Argument\n",
+            Some(concat!(
+                "Var ModuleValue;\nProcedure Play(Argument)\n",
+                "    Shared.Run();\nEndProcedure\n",
+            )),
+        ),
+    ];
+    for (source, target, caller, entries, expected) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let project = dictionary(&temp, &[("Caller", entries)]);
+        let mut common = module(
+            "CommonModules/Source/Module",
+            source,
+            "Procedure Run() Export\nEndProcedure\n",
+        );
+        common.common_module.as_mut().unwrap().target_name = target;
+        let caller = module("CommonModules/Caller/Module", "Caller", caller);
+        let result = translate_bsl_model(&[common, caller], &[project], &options());
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap()[1].text, expected);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.resource, "CommonModules/Caller/Module");
+            assert_eq!(error.line, 3);
+            assert!(error.message.contains("would be shadowed by variable"));
+        }
+    }
+}
+
+#[test]
+fn common_module_receivers_keep_their_visible_owner_after_renaming() {
+    let cases = [
+        (
+            ("Source", Some("Shared")),
+            ("Shared", None),
+            "Source.BaseRun()",
+            None,
+        ),
+        (
+            ("Shared", None),
+            ("Closer", Some("shared")),
+            "Shared.BaseRun()",
+            None,
+        ),
+        (
+            ("Source", Some("Shared")),
+            ("Shared", Some("Closer")),
+            "Source.BaseRun() + Shared.ExtensionRun()",
+            Some("Shared.BaseRun() + Closer.ExtensionRun()"),
+        ),
+        (
+            ("Shared", None),
+            ("Shared", None),
+            "Shared.ExtensionRun()",
+            Some("Shared.ExtensionRun()"),
+        ),
+        (
+            ("Source", Some("Shared")),
+            ("Closer", Some("Shared")),
+            "Closer.ExtensionRun()",
+            Some("Shared.ExtensionRun()"),
+        ),
+    ];
+    for ((base_source, base_target), (near_source, near_target), call, expected) in cases {
+        let mut base = module(
+            "CommonModules/Base/Module",
+            base_source,
+            "Function BaseRun() Export\n    Return 1;\nEndFunction\n",
+        );
+        base.common_module.as_mut().unwrap().target_name = base_target;
+        let mut nearer = module(
+            "CommonModules/Nearer/Module",
+            near_source,
+            "Function ExtensionRun() Export\n    Return 2;\nEndFunction\n",
+        );
+        nearer.common_module.as_mut().unwrap().target_name = near_target;
+        nearer.owners = &["Extension", "Main"];
+        let caller_text = format!("Function Probe()\n    Return {call};\nEndFunction\n");
+        let mut caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+        caller.owners = nearer.owners;
+        let result = translate_bsl_model(&[base, nearer, caller], &[], &options());
+        if let Some(expected) = expected {
+            assert!(
+                result.unwrap()[2]
+                    .text
+                    .contains(&format!("Return {expected};"))
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.resource, "CommonModules/Caller/Module");
+            assert_eq!(error.line, 2);
+            assert!(
+                error
+                    .message
+                    .contains("would resolve to CommonModules/Nearer/Module")
+            );
+        }
+    }
+}
+
+#[test]
+fn global_export_calls_cannot_be_captured_by_translated_local_methods() {
+    let cases = [
+        ("Пуск", "Shared", "Local", "sHaReD", None),
+        ("Пуск", "Shared", "Shared", "Shared", None),
+        ("Shared", "Shared", "Local", "shared", None),
+        ("Пуск", "Shared", "Shared", "Renamed", Some("Renamed")),
+    ];
+    for (global_source, global_target, local_source, local_target, vacated) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let global_entries = format!("Method.{global_source}.Name={global_target}\n");
+        let caller_entries = format!("Method.{local_source}.Name={local_target}\n");
+        let project = dictionary(
+            &temp,
+            &[("Global", &global_entries), ("Caller", &caller_entries)],
+        );
+        let global_text = format!("Procedure {global_source}() Export\nEndProcedure\n");
+        let mut global = module("CommonModules/Global/Module", "Global", &global_text);
+        global.common_module.as_mut().unwrap().global = true;
+        let caller_text = format!(
+            "Procedure {local_source}()\nEndProcedure\nProcedure Play()\n    {global_source}();\n    {local_source}();\nEndProcedure\n",
+        );
+        let caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+        let result = translate_bsl_model(&[global, caller], &[project], &options());
+        if let Some(vacated) = vacated {
+            assert!(
+                result.unwrap()[1]
+                    .text
+                    .contains(&format!("    {global_target}();\n    {vacated}();"))
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.resource, "CommonModules/Caller/Module");
+            assert_eq!(error.line, 4);
+            assert!(error.message.contains("would be shadowed by local method"));
+        }
+    }
+}
+
+#[test]
+fn platform_calls_cannot_be_captured_by_translated_methods() {
+    for call in ["Сообщить", "mEsSaGe"] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = dictionary(
+            &temp,
+            &[
+                ("Caller", "Method.Помощник.Name=mEsSaGe\n"),
+                ("Global", "Method.Помощник.Name=mEsSaGe\n"),
+            ],
+        );
+        let helper = "Procedure Помощник(Text) Export\nEndProcedure\n";
+        let caller_text = format!("Procedure Play()\n    {call}(\"Data\");\nEndProcedure\n");
+        let local_text = format!("{helper}{caller_text}");
+        let local = module("CommonModules/Caller/Module", "Caller", &local_text);
+        let error =
+            translate_bsl_model(&[local], std::slice::from_ref(&project), &options()).unwrap_err();
+        assert_eq!(error.line, 4);
+        assert!(error.message.contains("shadowed by local method"));
+
+        let mut global = module("CommonModules/Global/Module", "Global", helper);
+        global.common_module.as_mut().unwrap().global = true;
+        let caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+        let error = translate_bsl_model(&[global, caller], &[project], &options()).unwrap_err();
+        assert_eq!(error.resource, "CommonModules/Caller/Module");
+        assert_eq!(error.line, 2);
+        assert!(error.message.contains("shadowed by global method"));
+    }
+}
+
+#[test]
+fn platform_fallback_preserves_source_method_precedence_and_unknown_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[
+            (
+                "Local",
+                concat!(
+                    "Method.Сообщить.Name=LocalMessage\n",
+                    "Method.Helper.Name=Message\n",
+                ),
+            ),
+            (
+                "Vacates",
+                "Method.Message.Name=LocalMessage\nMethod.Helper.Name=UnknownBuiltin\n",
+            ),
+            ("Global", "Method.Сообщить.Name=GlobalMessage\n"),
+            ("Caller", "Method.Helper.Name=Message\n"),
+        ],
+    );
+    let declarations = "Procedure Helper()\nEndProcedure\n";
+    let aliased_call = "Procedure Play()\n    Сообщить(\"Data\");\nEndProcedure\n";
+    let local_text =
+        format!("Procedure Сообщить(Text)\nEndProcedure\n{declarations}{aliased_call}");
+    let local = module("CommonModules/Local/Module", "Local", &local_text);
+    let vacates = module(
+        "CommonModules/Vacates/Module",
+        "Vacates",
+        concat!(
+            "Procedure Message(Text)\nEndProcedure\n",
+            "Procedure Helper()\nEndProcedure\n",
+            "Procedure Play()\n    Сообщить(\"Data\");\n",
+            "    UnknownBuiltin();\n    Size = sTrLeN(\"Data\");\nEndProcedure\n",
+        ),
+    );
+    let project_ref = std::slice::from_ref(&project);
+    let result = translate_bsl_model(&[local, vacates], project_ref, &options()).unwrap();
+    assert!(result[0].text.contains("LocalMessage(\"Data\");"));
+    assert!(result[1].text.contains("Message(\"Data\");"));
+    assert!(result[1].text.contains("    UnknownBuiltin();"));
+    assert!(result[1].text.contains("    Size = sTrLeN(\"Data\");"));
+
+    let mut global = module(
+        "CommonModules/Global/Module",
+        "Global",
+        "Procedure Сообщить(Text) Export\nEndProcedure\n",
+    );
+    global.common_module.as_mut().unwrap().global = true;
+    let caller_text = format!("{declarations}{aliased_call}");
+    let caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+    let result = translate_bsl_model(&[global, caller], &[project], &options()).unwrap();
+    assert!(result[1].text.contains("GlobalMessage(\"Data\");"));
+}
+
+#[test]
+fn module_variable_references_keep_their_original_binding() {
+    let cases = [
+        ("Местная", "sHaReD", "Местная = Модульная;", None),
+        (
+            "Shared",
+            "Local",
+            "Shared = Модульная;",
+            Some("Local = Shared;"),
+        ),
+        ("Модульная", "Local", "Модульная = 1;", Some("Local = 1;")),
+        ("Местная", "sHaReD", "Местная = 1;", Some("sHaReD = 1;")),
+    ];
+    for (name, target, statement, expected) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let entries = format!("Var.Модульная.Name=Shared\nMethod.Play.Var.{name}.Name={target}\n");
+        let project = dictionary(&temp, &[("Caller", &entries)]);
+        let caller_text = format!(
+            "Var Модульная;\nProcedure Play()\n    Var {name};\n    {statement}\nEndProcedure\n",
+        );
+        let caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+        let result = translate_bsl_model(&[caller], &[project], &options());
+        if let Some(expected) = expected {
+            assert!(result.unwrap()[0].text.contains(expected));
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.resource, "CommonModules/Caller/Module");
+            assert_eq!(error.line, 4);
+            assert!(error.message.contains("would be shadowed by local name"));
+        }
+    }
+}
+
+#[test]
 fn applies_a_typed_metadata_reference_and_reports_a_dynamic_query() {
     let text = concat!(
         "Функция Заголовок(Текст) Экспорт\n",

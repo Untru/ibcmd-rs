@@ -181,7 +181,16 @@ pub fn translate_bsl_model(
             query::plan(&lookup, syntax, &mut edits, &mut diagnostics)?;
             for index in 0..syntax.tokens.len() {
                 if let Some(replacement) = rewrite_token(
-                    &lookup, syntax, plan, index, &common, modules, &parsed, &plans, renamed,
+                    &lookup,
+                    syntax,
+                    plan,
+                    index,
+                    &common,
+                    &common_targets,
+                    modules,
+                    &parsed,
+                    &plans,
+                    renamed,
                 )? {
                     edits.insert(index, replacement);
                 }
@@ -322,19 +331,6 @@ impl ModelLookup<'_, '_> {
         for method in &syntax.methods {
             let names =
                 self.scope_names(syntax, &method.scope, Some(method.name), &mut findings)?;
-            for (source, target) in &names {
-                if variables.iter().any(|(global, value)| {
-                    global != source
-                        && value.eq_ignore_ascii_case(target)
-                        && !method.scope.symbols.contains_key(global)
-                }) {
-                    return Err(error(
-                        self.module,
-                        syntax.line(method.at),
-                        format!("local name {target:?} shadows a translated module variable"),
-                    ));
-                }
-            }
             locals.push(names);
         }
         Ok(ModulePlan {
@@ -463,6 +459,7 @@ fn rewrite_token(
     plan: &ModulePlan,
     index: usize,
     common: &BTreeMap<(&str, String), usize>,
+    common_targets: &BTreeMap<(&str, String), usize>,
     modules: &[BslModelModule<'_>],
     parsed: &[Parsed<'_>],
     plans: &[ModulePlan],
@@ -516,35 +513,68 @@ fn rewrite_token(
             if let Some(value) = plan.methods.get(&folded) {
                 return Ok((word != value).then(|| value.clone()));
             }
-            for owner in lookup.module.owners {
-                let mut matches = modules
+            let global_exports = |owner| {
+                modules
                     .iter()
                     .enumerate()
-                    .filter(|(_, module)| {
+                    .filter(move |(_, module)| {
                         module.owners.first() == Some(owner)
                             && module
                                 .common_module
                                 .as_ref()
                                 .is_some_and(|common| common.global)
                     })
-                    .filter_map(|(i, _)| {
+                    .flat_map(move |(i, _)| {
                         parsed[i]
                             .methods
                             .iter()
-                            .find(|m| m.exported && m.name.to_lowercase() == folded)
-                            .map(|_| i)
-                    });
-                if let Some(i) = matches.next() {
+                            .filter(|method| method.exported)
+                            .map(move |method| (i, method))
+                    })
+            };
+            for owner in lookup.module.owners {
+                let mut matches = global_exports(owner)
+                    .filter(|(_, method)| method.name.to_lowercase() == folded);
+                if let Some((i, _)) = matches.next() {
                     if matches.next().is_some() {
                         return Err(failure(format!("ambiguous global method {word}")));
                     }
                     let value = &plans[i].methods[&folded];
+                    if has_target_name(&plan.methods, value) {
+                        return Err(failure(format!(
+                            "global method {word:?} would be shadowed by local method {value:?}"
+                        )));
+                    }
                     return Ok((word != value).then(|| value.clone()));
                 }
             }
-            return Ok(global_function(&folded).map(str::to_owned));
+            let Some(target) = global_function(&folded) else {
+                return Ok(None);
+            };
+            if has_target_name(&plan.methods, target) {
+                return Err(failure(format!(
+                    "platform function {word:?} would be shadowed by local method {target:?}"
+                )));
+            }
+            if lookup.module.owners.iter().any(|owner| {
+                global_exports(owner).any(|(i, method)| {
+                    plans[i].methods[&method.name.to_lowercase()].eq_ignore_ascii_case(target)
+                })
+            }) {
+                return Err(failure(format!(
+                    "platform function {word:?} would be shadowed by global method {target:?}"
+                )));
+            }
+            return Ok((!word.eq_ignore_ascii_case(target)).then(|| target.to_owned()));
         }
         if let Some(value) = local(&folded) {
+            if locals
+                .is_some_and(|names| !names.contains_key(&folded) && has_target_name(names, value))
+            {
+                return Err(failure(format!(
+                    "module variable {word:?} would be shadowed by local name {value:?}"
+                )));
+            }
             return Ok((word != value).then(|| value.clone()));
         }
         if syntax.is(index + 1, '.') {
@@ -553,14 +583,26 @@ fn rewrite_token(
                     .common_module
                     .as_ref()
                     .expect("common module index");
-                if let Some(target) = common.target_name {
-                    if local(&target.to_lowercase()).is_some() {
-                        return Err(failure(format!(
-                            "translated common module {target:?} is shadowed"
-                        )));
-                    }
-                    return Ok((word != target).then(|| target.to_owned()));
+                let target = common.target_name.unwrap_or(common.name);
+                if locals.is_some_and(|names| has_target_name(names, target))
+                    || has_target_name(&plan.variables, target)
+                {
+                    return Err(failure(format!(
+                        "common module {word:?} would be shadowed by variable {target:?}"
+                    )));
                 }
+                if let Some(other) = common_module(lookup, common_targets, &target.to_lowercase())
+                    && other != i
+                {
+                    return Err(failure(format!(
+                        "common module {word:?} would resolve to {} as {target:?}",
+                        modules[other].resource
+                    )));
+                }
+                return Ok(common
+                    .target_name
+                    .filter(|target| word != *target)
+                    .map(str::to_owned));
             }
             let alias = manager_alias(&folded).unwrap_or(word);
             return Ok((word != alias).then(|| alias.to_owned()));
@@ -623,6 +665,11 @@ fn rewrite_token(
     Ok(None)
 }
 
+fn has_target_name(names: &Names, name: &str) -> bool {
+    let folded = name.to_lowercase();
+    names.values().any(|target| target.to_lowercase() == folded)
+}
+
 fn common_module(
     lookup: &ModelLookup<'_, '_>,
     common: &BTreeMap<(&str, String), usize>,
@@ -646,15 +693,15 @@ fn valid_identifier(name: &str) -> bool {
 
 fn global_function(word: &str) -> Option<&'static str> {
     Some(match word {
-        "нстр" => "NStr",
-        "значениезаполнено" => "ValueIsFilled",
-        "сообщить" => "Message",
-        "стрдлина" => "StrLen",
-        "стрзаменить" => "StrReplace",
-        "сокрлп" => "TrimAll",
-        "тип" => "Type",
-        "типзнч" => "TypeOf",
-        "вычислить" => "Eval",
+        "нстр" | "nstr" => "NStr",
+        "значениезаполнено" | "valueisfilled" => "ValueIsFilled",
+        "сообщить" | "message" => "Message",
+        "стрдлина" | "strlen" => "StrLen",
+        "стрзаменить" | "strreplace" => "StrReplace",
+        "сокрлп" | "trimall" => "TrimAll",
+        "тип" | "type" => "Type",
+        "типзнч" | "typeof" => "TypeOf",
+        "вычислить" | "eval" => "Eval",
         _ => return None,
     })
 }

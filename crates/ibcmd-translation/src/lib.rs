@@ -195,6 +195,7 @@ impl DictionaryProject {
                 }
                 "lstr" | "trans" | "lsdict" | "dict" | "properties" => {
                     let text = text_at(&path)?;
+                    let text = properties::normalize(&text);
                     let format = FileFormat::detect(&path, extension, &text)?;
                     let relative = path.strip_prefix(src).expect("files collected below src");
                     let (language, resource) = file_identity(relative, format.storage, &languages)?;
@@ -317,13 +318,24 @@ struct FileFormat {
 
 impl FileFormat {
     fn detect(path: &Path, extension: &str, text: &str) -> Result<Self, DictionaryError> {
-        let header = text
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("#Translations for:"))
-            .map(str::trim);
-        let (domain, storage) = match (extension, header) {
+        let mut header = None;
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim_start_matches(properties::is_separator_space);
+            if let Some(value) = line.strip_prefix("#Translations for:") {
+                let value = value.trim();
+                if header.is_some_and(|(_, previous)| previous != value) {
+                    return Err(DictionaryError::at(
+                        path,
+                        index + 1,
+                        "conflicting storage headers",
+                    ));
+                }
+                header.get_or_insert((index + 1, value));
+            } else if !line.is_empty() && !line.starts_with(['#', '!']) {
+                break;
+            }
+        }
+        let (domain, storage) = match (extension, header.map(|(_, value)| value)) {
             ("lstr", None | Some("interface")) | ("properties", Some("interface")) => {
                 (Domain::Interface, Storage::Context)
             }
@@ -334,12 +346,21 @@ impl FileFormat {
             ("dict", None | Some("common")) => (Domain::Model, Storage::Common),
             ("dict", Some("common-camelcase")) => (Domain::Model, Storage::CamelCase),
             ("dict", Some("common-legacy")) => (Domain::Model, Storage::LegacyCommon),
-            _ => {
-                return Err(DictionaryError::file(
-                    path,
-                    "unrecognized storage header for dictionary format",
-                ));
-            }
+            _ => match header {
+                Some((line, _)) => {
+                    return Err(DictionaryError::at(
+                        path,
+                        line,
+                        "unrecognized storage header for dictionary format",
+                    ));
+                }
+                None => {
+                    return Err(DictionaryError::file(
+                        path,
+                        "unrecognized storage header for dictionary format",
+                    ));
+                }
+            },
         };
         Ok(Self { domain, storage })
     }

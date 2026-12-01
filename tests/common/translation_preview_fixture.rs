@@ -102,7 +102,7 @@ pub fn prepare_bound(root: &Path, settings: &Path) {
     fs::write(module.join("Module.bsl"), "Function Caption()\n    First = NStr(\"en='Local'\");\n    Return NStr(\"en='Inherited'\");\nEndFunction\n").unwrap();
     fs::write(
         local_dictionary.join("Module_ro.lstr"),
-        "Method.Caption.NStr.Local.Lines=Local override\n",
+        "\u{feff}\r# Dictionary preamble\r#Translations for: interface\rMethod.Caption.NStr.Local.Lines=Local override\r",
     )
     .unwrap();
     fs::write(base_dictionary.join("Module_ro.lstr"), "Method.Caption.NStr.Local.Lines=Base override\nMethod.Caption.NStr.Inherited.Lines=Base fallback\n").unwrap();

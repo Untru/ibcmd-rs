@@ -82,6 +82,10 @@ jobs:
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot .
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot . -SelfTest
 
+      - name: Test Windows temporary-volume selection
+        shell: pwsh
+        run: ./scripts/select-ci-temp.ps1 -SelfTest
+
       - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -177,22 +181,7 @@ jobs:
 
       - name: Select a physical temporary directory
         shell: pwsh
-        run: |
-          $tempRoot = $env:RUNNER_TEMP
-          if ($IsWindows) {
-            # Hosted runners can put RUNNER_TEMP on ReFS. Snapshot tests require NTFS.
-            $tempRoot = Join-Path $env:LOCALAPPDATA 'Temp'
-            $volume = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($tempRoot))
-            if ($volume.DriveType -ne [System.IO.DriveType]::Fixed -or $volume.DriveFormat -ne 'NTFS') {
-              throw 'Windows fixture temporary files require a fixed NTFS volume.'
-            }
-            "Windows fixture temporary volume: $($volume.Name) ($($volume.DriveFormat))"
-          }
-          $physicalTemp = Join-Path $tempRoot 'ibcmd-physical-tmp'
-          New-Item -ItemType Directory -Force -Path $physicalTemp | Out-Null
-          foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) {
-            "$name=$physicalTemp" >> $env:GITHUB_ENV
-          }
+        run: ./scripts/select-ci-temp.ps1
 
       - name: Install Python
         uses: actions/setup-python@v5

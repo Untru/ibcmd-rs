@@ -552,25 +552,7 @@ fn command_group(name: &str, context: &DescriptorContext) -> Result<Brace> {
 
 /// Standard pictures stored by code rather than by uuid.
 #[doc(hidden)]
-pub const STANDARD_PICTURE_CODES: &[(&str, i64)] = &[
-    ("CheckAll", -10),
-    ("Clear", -200),
-    ("InputFieldCalculator", -6),
-    ("InputFieldCalendar", -5),
-    ("InputFieldChooseType", -14),
-    ("InputFieldClear", -2),
-    ("InputFieldOpen", -7),
-    ("InputFieldSelect", -1),
-    ("MoveDown", -4),
-    ("MoveLeft", -8),
-    ("MoveRight", -9),
-    ("MoveUp", -3),
-    ("Print", -13),
-    ("Select", -100),
-    ("UncheckAll", -11),
-    ("ZoomIn", -16),
-    ("ZoomOut", -15),
-];
+pub const STANDARD_PICTURE_CODES: &[(&str, i64)] = ibcmd_1c_vocab::PICTURE_CODES;
 
 /// `{4,0,{0},"",-1,-1,1,0,""}` for no picture, `{4,1,{0,<uuid>},...}` for a
 /// common or uuid-stored standard picture, `{4,1,{<code>},...}` for a coded

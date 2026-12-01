@@ -500,6 +500,7 @@ fn apply_source_change_inner(
                     sql_user: args.sql_user.clone(),
                     sql_pwd: args.sql_pwd.clone(),
                     sql_pwd_env: args.sql_pwd_env.clone(),
+                    trust_server_certificate: true,
                     database: args.database.clone(),
                     source_root: proposed_root.clone(),
                     sqlcmd: args.sqlcmd.clone(),
