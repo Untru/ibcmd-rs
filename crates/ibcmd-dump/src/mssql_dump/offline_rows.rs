@@ -165,10 +165,12 @@ impl OfflineRows {
     /// The rows of a folder of `<FileName>__part<N>.bin` files.
     pub(super) fn load(dir: &Path) -> Result<Self> {
         let mut found = BTreeMap::<String, BTreeMap<i32, StoredPart>>::new();
+        let mut has_entries = false;
         let entries =
             fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?;
         for entry in entries {
             let entry = entry.with_context(|| format!("failed to read {}", dir.display()))?;
+            has_entries = true;
             if !entry.file_type()?.is_file() {
                 continue;
             }
@@ -185,7 +187,7 @@ impl OfflineRows {
                 },
             );
         }
-        if found.is_empty() {
+        if found.is_empty() && has_entries {
             bail!("{} holds no <FileName>__part<N>.bin rows", dir.display());
         }
         let mut rows = BTreeMap::new();

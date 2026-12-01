@@ -366,6 +366,56 @@ impl PgConnection {
         }
     }
 
+    /// Streams preformatted rows for a single COPY FROM STDIN statement.
+    pub fn copy_in(&mut self, sql: &str, rows: impl Iterator<Item = Vec<u8>>) -> Result<()> {
+        let mut command = Vec::new();
+        put_cstr(&mut command, sql);
+        self.send(b'Q', &command)?;
+        let mut rows = Some(rows);
+        let mut failure = None;
+        let mut sent = 0usize;
+        let mut completion = None;
+        loop {
+            let message = self.read_message()?;
+            match message.tag {
+                b'G' => {
+                    for row in rows.take().context("repeated PostgreSQL COPY response")? {
+                        for chunk in row.chunks(64 * 1024) {
+                            self.send(b'd', chunk)?;
+                        }
+                        sent += 1;
+                    }
+                    self.send(b'c', &[])?;
+                }
+                b'C' => completion = Some(message.body),
+                b'E' => {
+                    failure = Some(anyhow!(
+                        "PostgreSQL COPY failed: {}",
+                        error_text(&message.body)
+                    ))
+                }
+                b'Z' => {
+                    if let Some(error) = failure {
+                        return Err(error);
+                    }
+                    if rows.is_some() {
+                        bail!("PostgreSQL did not complete COPY FROM STDIN");
+                    }
+                    let count = completion
+                        .as_deref()
+                        .and_then(|body| body.strip_prefix(b"COPY ")?.strip_suffix(b"\0"))
+                        .and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<usize>().ok())
+                        .context("invalid PostgreSQL COPY completion count")?;
+                    if count != sent {
+                        bail!("PostgreSQL COPY acknowledged {count} of {sent} rows");
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Send a single binary COPY statement. On a producer error, abort COPY and
     /// consume ReadyForQuery before returning control to the transaction owner.
     /// This synchronous writer reads server notices at completion. Use it for

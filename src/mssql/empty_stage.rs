@@ -30,9 +30,9 @@ use super::{
     StorageTableManifest, build_bulk_stage_prepare_sql, bulk_stage_paths,
     bulk_stage_rows_file_needed, bulk_stage_table_name, command_interface_body_suffix,
     infer_common_module_text_path, mssql_compile_axes_from_metadata_xml, pack_module_body_source,
-    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation,
-    resolve_sqlcmd_password, run_bulk_stage, source_module_body_path,
-    source_xml_version_from_bytes, stage_sql, storage_table_stats, write_bulk_stage_rows,
+    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation, run_bulk_stage,
+    source_module_body_path, source_xml_version_from_bytes, storage_table_stats,
+    write_bulk_stage_rows,
 };
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
@@ -1721,19 +1721,7 @@ pub(super) fn stage_source_objects_base_free(
     let sql = if args.script_only {
         None
     } else {
-        let sql_password = resolve_sqlcmd_password(
-            args.sql_user.as_deref(),
-            args.sql_pwd.as_deref(),
-            &args.sql_pwd_env,
-        );
-        Some(stage_sql(
-            args.sqlcmd.as_deref(),
-            args.bcp_executable.as_deref(),
-            &args.server,
-            args.sql_user.as_deref(),
-            sql_password.as_deref(),
-            &args.sql_pwd_env,
-        )?)
+        Some(super::source_stage_sql(args)?)
     };
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
