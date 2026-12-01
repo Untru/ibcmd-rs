@@ -128,6 +128,9 @@ fn edt_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
     let (directory, file) = path.rsplit_once('/')?;
     let parts = directory.split('/').collect::<Vec<_>>();
     if let Some(name) = file.strip_suffix(".mdo") {
+        if parts.last() == Some(&name) && is_subsystem_chain(&parts) {
+            return Some((Metadata, format!("{directory}/{name}")));
+        }
         return match parts.as_slice() {
             [collection, directory] if *directory == name && metadata_collection(collection) => {
                 Some((Metadata, format!("{collection}/{name}/{name}")))
@@ -155,6 +158,13 @@ fn designer_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
         return Some((Metadata, "Configuration/Configuration".into()));
     }
     let parts = path.split('/').collect::<Vec<_>>();
+    if let [ancestors @ .., "Subsystems", file] = parts.as_slice()
+        && is_subsystem_chain(ancestors)
+        && let Some(name) = file.strip_suffix(".xml").filter(|name| !name.is_empty())
+        && let Some(stem) = path.strip_suffix(".xml")
+    {
+        return Some((Metadata, format!("{stem}/{name}")));
+    }
     if let [collection, file] = parts.as_slice()
         && let Some(name) = file.strip_suffix(".xml")
         && metadata_collection(collection)
@@ -193,6 +203,12 @@ fn metadata_collection(collection: &str) -> bool {
         && classify_source_path(&format!("{collection}/Witness.xml")) == SourceKind::MetadataXml
 }
 
+fn is_subsystem_chain(segments: &[&str]) -> bool {
+    segments
+        .chunks(2)
+        .all(|pair| matches!(pair, ["Subsystems", _]))
+}
+
 fn is_form_directory(segments: &[&str]) -> bool {
     match segments {
         ["CommonForms", _] => true,
@@ -218,7 +234,15 @@ fn is_module(directory: &[&str], slot: &str) -> bool {
                 | "SessionModule"
                 | "ExternalConnectionModule"
         ),
-        ["CommonModules", _] | ["CommonForms", _] => slot == "Module",
+        [
+            "CommonModules"
+            | "CommonForms"
+            | "HTTPServices"
+            | "WebServices"
+            | "IntegrationServices"
+            | "Bots",
+            _,
+        ] => slot == "Module",
         ["CommonCommands", _] => slot == "CommandModule",
         [collection, _, "Commands", _] => {
             slot == "CommandModule" && metadata_collection(collection)
