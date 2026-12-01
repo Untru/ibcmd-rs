@@ -182,17 +182,29 @@ fn translate_query(
     let mut aliases = BTreeMap::<String, String>::new();
     let mut effective_aliases = BTreeMap::new();
     let mut from = false;
+    let mut ordering = false;
+    let mut order_item = false;
     for (i, word) in words.iter().enumerate() {
         let previous = i.checked_sub(1).map(|i| &words[i]);
+        let previous_keyword = previous.and_then(|prev| query_keyword(prev.text));
+        let folded = word.text.to_lowercase();
+        let keyword = if folded == "по" && matches!(previous_keyword, Some("ORDER" | "GROUP")) {
+            Some("BY")
+        } else {
+            query_keyword(word.text)
+        };
+        let ends_order = matches!(
+            folded.as_str(),
+            "totals" | "итоги" | "autoorder" | "автоупорядочивание"
+        );
         let parameter = previous.is_some_and(|prev| prev.text == "&");
-        let alias = !from && previous.and_then(|prev| query_keyword(prev.text)) == Some("AS");
+        let alias = !from && previous_keyword == Some("AS");
         let replacement = if parameter || alias {
             let selected = if parameter {
                 &mut parameters
             } else {
                 &mut aliases
             };
-            let folded = word.text.to_lowercase();
             if let Some(existing) = selected.get(&folded) {
                 Some(existing.clone())
             } else {
@@ -233,14 +245,22 @@ fn translate_query(
             })
         } else if words.get(i + 1).is_some_and(|word| word.text == ".") {
             query_category(word.text).map(|category| category.trim_end_matches('s').to_owned())
+        } else if order_item && let Some(target) = aliases.get(&folded) {
+            Some(target.clone())
         } else {
-            let keyword = query_keyword(word.text);
             from |= matches!(keyword, Some("FROM" | "WHERE" | "ORDER" | "GROUP"));
             keyword.map(str::to_owned)
         };
         if let Some(replacement) = replacement.filter(|replacement| replacement != word.text) {
             edits.push((word.span.clone(), replacement));
         }
+        let starts_order = keyword == Some("BY") && previous_keyword == Some("ORDER");
+        if starts_order {
+            ordering = true;
+        } else if ends_order {
+            ordering = false;
+        }
+        order_item = starts_order || ordering && word.text == ",";
     }
     lookup.check_collision(&parameters, line, "query parameters")?;
     parameters.retain(|source, target| source != &target.to_lowercase());
@@ -282,7 +302,7 @@ fn query_words(raw: &str) -> Option<Vec<QueryWord<'_>>> {
                 text: &remaining[..length],
             });
             offset += length;
-        } else if matches!(first, '&' | '.') {
+        } else if matches!(first, '&' | '.' | ',') {
             words.push(QueryWord {
                 span: offset + 1..offset + 2,
                 text: &remaining[..1],

@@ -158,6 +158,44 @@ fn literal_query_parameters_and_setters_share_a_binding() {
 }
 
 #[test]
+fn literal_query_order_by_follows_renamed_projection_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Orders",
+            concat!(
+                "Method.Heading.Var.ТекстЗапроса.Lines.Expr.Значение.Alias=DisplayValue\n",
+                "Method.Heading.Var.ТекстЗапроса.Lines.Expr.Метка.Alias=Label\n",
+            ),
+        )],
+    );
+    let text = concat!(
+        "Function Heading()\n",
+        "    ТекстЗапроса = Новый Запрос;\n",
+        "    ТекстЗапроса.Текст = \"ВЫБРАТЬ 1 КАК Значение, 2 КАК Метка\n",
+        "    |ИЗ Справочник.Товары КАК Т\n",
+        "    |УПОРЯДОЧИТЬ ПО Значение УБЫВ, Т.Значение, Метка\";\n",
+        "EndFunction\n",
+    );
+    let output = translate_bsl_model(
+        &[module("CommonModules/Orders/Module", "Orders", text)],
+        &[project],
+        &options(),
+    )
+    .unwrap();
+    assert!(
+        output[0].text.contains(concat!(
+            "SELECT 1 AS DisplayValue, 2 AS Label\n",
+            "    |FROM Catalog.Товары AS Т\n",
+            "    |ORDER BY DisplayValue DESC, Т.Значение, Label",
+        )),
+        "{}",
+        output[0].text,
+    );
+}
+
+#[test]
 fn model_failures_never_return_a_partial_module_batch() {
     let temp = tempfile::tempdir().unwrap();
     let project = dictionary(
