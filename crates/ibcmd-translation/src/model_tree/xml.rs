@@ -381,20 +381,34 @@ pub(super) fn rewrite_file(
     let form_bindings = form
         .as_ref()
         .map_or_else(BTreeMap::new, |_| data_bindings(root));
-    let config = matches!(
-        file.path().as_str(),
-        "Configuration.xml" | "src/Configuration/Configuration.mdo"
-    );
+    // EDT also uses defaultLanguage for a Checked flag inside the extension block.
+    let configuration_properties = match (input.format, file.path().as_str()) {
+        (TranslationSourceFormat::Edt, "src/Configuration/Configuration.mdo") => Some((root, None)),
+        (TranslationSourceFormat::DesignerXml, "Configuration.xml") => child(root, "Configuration")
+            .and_then(|configuration| child(configuration, "Properties"))
+            .map(|properties| (properties, properties.name().prefix())),
+        _ => None,
+    };
+    let (script_variant, default_language) = match input.format {
+        TranslationSourceFormat::Edt => ("scriptVariant", "defaultLanguage"),
+        TranslationSourceFormat::DesignerXml => ("ScriptVariant", "DefaultLanguage"),
+    };
     let mut changed = false;
     let rewritten = rewrite(root, |original, parent, output| {
         let tag = original.name().local();
+        let configuration_property =
+            configuration_properties
+                .zip(parent)
+                .is_some_and(|((properties, prefix), parent)| {
+                    std::ptr::eq(properties, parent) && original.name().prefix() == prefix
+                });
         let value = if let Some(target) = declarations_by_node.get(&(original as *const XmlElement))
         {
             Some(target.clone())
         } else if let Some(text) = single_text(original) {
-            if config && matches!(tag, "ScriptVariant" | "scriptVariant") {
+            if configuration_property && tag == script_variant {
                 Some("English".to_owned())
-            } else if config && matches!(tag, "DefaultLanguage" | "defaultLanguage") {
+            } else if configuration_property && tag == default_language {
                 Some(format!("Language.{english}"))
             } else if matches!(
                 tag,
