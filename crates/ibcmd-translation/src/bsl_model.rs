@@ -277,19 +277,6 @@ impl ModelLookup<'_, '_> {
         for method in &syntax.methods {
             let names =
                 self.scope_names(syntax, &method.scope, Some(method.name), &mut diagnostics)?;
-            for (source, target) in &names {
-                if variables.iter().any(|(global, value)| {
-                    global != source
-                        && value.eq_ignore_ascii_case(target)
-                        && !method.scope.symbols.contains_key(global)
-                }) {
-                    return Err(error(
-                        self.module,
-                        syntax.line(method.at),
-                        format!("local name {target:?} shadows a translated module variable"),
-                    ));
-                }
-            }
             locals.push(names);
         }
         Ok(ModulePlan {
@@ -483,12 +470,24 @@ fn rewrite_token(
                         return Err(failure(format!("ambiguous global method {word}")));
                     }
                     let value = &plans[i].methods[&folded];
+                    if has_target_name(&plan.methods, value) {
+                        return Err(failure(format!(
+                            "global method {word:?} would be shadowed by local method {value:?}"
+                        )));
+                    }
                     return Ok((word != value).then(|| value.clone()));
                 }
             }
             return Ok(global_function(&folded).map(str::to_owned));
         }
         if let Some(value) = local(&folded) {
+            if locals
+                .is_some_and(|names| !names.contains_key(&folded) && has_target_name(names, value))
+            {
+                return Err(failure(format!(
+                    "module variable {word:?} would be shadowed by local name {value:?}"
+                )));
+            }
             return Ok((word != value).then(|| value.clone()));
         }
         if syntax.is(index + 1, '.') {
@@ -497,14 +496,18 @@ fn rewrite_token(
                     .common_module
                     .as_ref()
                     .expect("common module index");
-                if let Some(target) = common.target_name {
-                    if local(&target.to_lowercase()).is_some() {
-                        return Err(failure(format!(
-                            "translated common module {target:?} is shadowed"
-                        )));
-                    }
-                    return Ok((word != target).then(|| target.to_owned()));
+                let target = common.target_name.unwrap_or(common.name);
+                if locals.is_some_and(|names| has_target_name(names, target))
+                    || has_target_name(&plan.variables, target)
+                {
+                    return Err(failure(format!(
+                        "common module {word:?} would be shadowed by variable {target:?}"
+                    )));
                 }
+                return Ok(common
+                    .target_name
+                    .filter(|target| word != *target)
+                    .map(str::to_owned));
             }
             let alias = manager_alias(&folded).unwrap_or(word);
             return Ok((word != alias).then(|| alias.to_owned()));
@@ -565,6 +568,11 @@ fn rewrite_token(
         }
     }
     Ok(None)
+}
+
+fn has_target_name(names: &Names, name: &str) -> bool {
+    let folded = name.to_lowercase();
+    names.values().any(|target| target.to_lowercase() == folded)
 }
 
 fn common_module(
