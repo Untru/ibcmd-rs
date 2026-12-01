@@ -35,3 +35,20 @@ seven-field and native ten-field layouts. No production occurrence is added
 to existing files. The earlier stale `form_body.rs` XML-policy allowance
 `85ad75431dfc798a5bbe172fc71d11332adfb29fe923a584ab62c75c312e96ab`
 remains unchanged; it was already absent from the unchanged preceding source.
+
+The contained-root-asset increment adds an empty inventory for
+`bootstrap/root_assets.rs` and four inverse-codec wire-enumeration
+occurrences in `interface_assets/read.rs`:
+`75cd20053449c5961b4ca4bb9a6afb09126804a8fd53ca65695fd51948c4eb03`
+(count two), `4a23da324a92e0f53b878308952756db8a42ffc13ec0303c55a54b01bd2ebb0f`,
+`ad07210f358bacfedbd230d6084fde08f4f5460fd40cbf1fac6959d5c3729135`, and
+`97f65d37626fa844e0c6728a4bb364a99dad29eb22a5ac028e965447914cb07f`
+(count one each). They validate the existing paired writer's finite native
+panel-position and picture-location tokens, not application names.
+The command-interface reader adds
+`366d485b670f521a5bfd8524d489edd4129c12d4c3d0b99fb3d969f70b558d3b`
+(count one) for the native legacy three-empty-tail framing. The arbitrary
+100,000-item limit is removed; framing and actual input size bound counts.
+Existing inventory records are preserved. Both interface codecs and the
+root module-group ownership rule were reviewed against their paired writers
+and the retained complete native service-cache comparison.
