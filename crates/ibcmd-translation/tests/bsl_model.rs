@@ -158,6 +158,44 @@ fn literal_query_parameters_and_setters_share_a_binding() {
 }
 
 #[test]
+fn literal_query_order_by_follows_renamed_projection_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Orders",
+            concat!(
+                "Method.Heading.Var.ТекстЗапроса.Lines.Expr.Значение.Alias=DisplayValue\n",
+                "Method.Heading.Var.ТекстЗапроса.Lines.Expr.Метка.Alias=Label\n",
+            ),
+        )],
+    );
+    let text = concat!(
+        "Function Heading()\n",
+        "    ТекстЗапроса = Новый Запрос;\n",
+        "    ТекстЗапроса.Текст = \"ВЫБРАТЬ 1 КАК Значение, 2 КАК Метка\n",
+        "    |ИЗ Справочник.Товары КАК Т\n",
+        "    |УПОРЯДОЧИТЬ ПО Значение УБЫВ, Т.Значение, Метка\";\n",
+        "EndFunction\n",
+    );
+    let output = translate_bsl_model(
+        &[module("CommonModules/Orders/Module", "Orders", text)],
+        &[project],
+        &options(),
+    )
+    .unwrap();
+    assert!(
+        output[0].text.contains(concat!(
+            "SELECT 1 AS DisplayValue, 2 AS Label\n",
+            "    |FROM Catalog.Товары AS Т\n",
+            "    |ORDER BY DisplayValue DESC, Т.Значение, Label",
+        )),
+        "{}",
+        output[0].text,
+    );
+}
+
+#[test]
 fn model_failures_never_return_a_partial_module_batch() {
     let temp = tempfile::tempdir().unwrap();
     let project = dictionary(
@@ -182,6 +220,59 @@ fn model_failures_never_return_a_partial_module_batch() {
     let error = translate_bsl_model(&modules, &[project], &options()).unwrap_err();
     assert_eq!(error.resource, "CommonModules/Broken/Module");
     assert!(error.message.contains("collides"));
+}
+
+#[test]
+fn global_export_collisions_only_block_shared_visibility() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [
+        dictionary(
+            &temp,
+            &[
+                ("First", "Method.Alpha.Name=Shared\n"),
+                ("Second", "Method.Bravo.Name=shared\n"),
+            ],
+        ),
+        DictionaryProject::read(temp.path(), "Other").unwrap(),
+    ];
+    let modules = |second_owners: &'static [&'static str]| {
+        let mut first = module(
+            "CommonModules/First/Module",
+            "First",
+            "Procedure Alpha() Export\nEndProcedure\n",
+        );
+        first.common_module.as_mut().unwrap().global = true;
+        let mut second = module(
+            "CommonModules/Second/Module",
+            "Second",
+            "Procedure Bravo() Export\nEndProcedure\n",
+        );
+        second.common_module.as_mut().unwrap().global = true;
+        second.owners = second_owners;
+        let caller = module(
+            "CommonModules/Caller/Module",
+            "Caller",
+            "Procedure Alpha()\nEndProcedure\nProcedure Run()\n    Alpha();\nEndProcedure\n",
+        );
+        [first, second, caller]
+    };
+
+    for shared_scope in [&["Main"][..], &["Other", "Main"][..]] {
+        let error =
+            translate_bsl_model(&modules(shared_scope), &dictionaries, &options()).unwrap_err();
+        assert!(error.message.contains("global method name collision"));
+    }
+    let independent = modules(&["Other"]);
+    let result = translate_bsl_model(&independent, &dictionaries, &options()).unwrap();
+    assert!(result[0].text.contains("Procedure Shared()"));
+    assert!(result[1].text.contains("Procedure shared()"));
+    assert_eq!(result[2].text, independent[2].text);
+
+    let mut unchanged = modules(&["Main"]);
+    unchanged[1].text = unchanged[0].text;
+    let result = translate_bsl_model(&unchanged, &[], &options()).unwrap();
+    assert_eq!(result[0].text, unchanged[0].text);
+    assert_eq!(result[1].text, unchanged[1].text);
 }
 
 #[test]
