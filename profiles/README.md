@@ -135,7 +135,8 @@ perform no platform, JVM, process, network, capability-probing, or profile-
 selection operations.
 
 The bundled seeds for 8.3.24.1819, 8.3.25.1633 and 8.3.26.1656 record
-the native `xcf.version` fingerprints 2.17, 2.18 and 2.19, respectively.
-The fingerprints describe the BSP export observed on each exact build.
+the native XML versions 2.17, 2.18 and 2.19, respectively, in
+`platform.observed_xcf_version`. This constant records the BSP export
+observed on each build and is excluded from profile detection.
 The seeds omit `platform.xml_format`, which gates runtime support.
 See the [native SQL measurements](../docs/evidence/platform-8.3.24-26/windows-sql-bsp-2026-11-24.md).

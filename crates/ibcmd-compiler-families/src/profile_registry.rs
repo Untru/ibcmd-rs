@@ -486,7 +486,7 @@ mod tests {
             // The live MSSQL configuration-storage shape is identical on every
             // evidenced build, so 8.3.27 and 8.5.1 declare the same fingerprints.
             if version == "8.3.24.1819" {
-                assert_eq!(profile.fingerprints.len(), 1);
+                assert!(profile.fingerprints.is_empty());
             } else {
                 assert_eq!(profile.fingerprints["mssql.ibversion"].value, "7|80313");
                 assert_eq!(
@@ -617,7 +617,7 @@ mod tests {
         ] {
             let id = ProfileId::parse(&format!("platform-{build}")).unwrap();
             let profile = registry.get(&id).unwrap();
-            assert_eq!(profile.fingerprints["xcf.version"].value, dialect);
+            assert_eq!(profile.constants["platform.observed_xcf_version"].value, dialect);
             assert!(!profile.constants.contains_key("platform.xml_format"));
         }
         assert!(
@@ -641,6 +641,16 @@ mod tests {
     #[test]
     fn bundled_detection_keeps_xml_and_platform_axes_independent() {
         let registry = load_bundled_profile_registry().unwrap();
+        let legacy_xml_observations =
+            DetectionObservations::try_new(None, None, [("xcf.version", "2.17")]).unwrap();
+        let legacy_xml_result = detect_profiles(&registry, &legacy_xml_observations);
+        assert_eq!(require_exact_target(&legacy_xml_result).unwrap().id().as_str(), "xml-2.17");
+        for dialect in ["2.18", "2.19"] {
+            let observations =
+                DetectionObservations::try_new(None, None, [("xcf.version", dialect)]).unwrap();
+            let result = detect_profiles(&registry, &observations);
+            assert!(require_exact_target(&result).is_err(), "{dialect}");
+        }
         let xml_observations =
             DetectionObservations::try_new(None, None, [("xcf.version", "2.20")]).unwrap();
         let xml_result = detect_profiles(&registry, &xml_observations);
