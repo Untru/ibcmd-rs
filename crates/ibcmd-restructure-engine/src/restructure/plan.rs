@@ -888,6 +888,9 @@ fn select_expr(
 /// The type in a `CAST(... AS <type>)`.
 fn cast_type(sql_type: &SqlType) -> Result<String> {
     Ok(match sql_type {
+        SqlType::Boolean => "BINARY(1)".to_owned(),
+        SqlType::Reference => "BINARY(16)".to_owned(),
+        SqlType::TableKey => "BINARY(4)".to_owned(),
         SqlType::Binary(n) => format!("BINARY({n})"),
         SqlType::VarBinary(n) => format!("VARBINARY({n})"),
         SqlType::VarBinaryMax => "VARBINARY(MAX)".to_owned(),
@@ -918,6 +921,9 @@ fn default_expr(
         );
     }
     let value = match &column.sql_type {
+        SqlType::Boolean => "0x00".to_owned(),
+        SqlType::Reference => format!("0x{}", "00".repeat(16)),
+        SqlType::TableKey => format!("0x{}", "00".repeat(4)),
         SqlType::Binary(1) => "0x00".to_owned(),
         SqlType::Binary(n) => format!("0x{}", "00".repeat(*n as usize)),
         SqlType::VarBinaryMax => match entry {
