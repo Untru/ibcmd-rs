@@ -915,6 +915,7 @@ pub struct InfobaseConfigLoadArgs {
     pub db_pwd_env: String,
     /// `--sqlcmd`: sqlcmd.exe in place of the built-in SQL Server client.
     pub sqlcmd: Option<PathBuf>,
+    pub trust_server_certificate: bool,
     /// The `.cf` to stage.
     pub input: PathBuf,
 }
@@ -2961,6 +2962,9 @@ pub struct MssqlStageSourceObjectsArgs {
     /// Environment variable containing the SQL password.
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
+    /// Trust the SQL Server certificate without validating its chain.
+    #[arg(long)]
+    pub trust_server_certificate: bool,
     /// Target database name.
     #[arg(long)]
     pub database: String,

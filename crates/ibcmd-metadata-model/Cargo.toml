@@ -10,6 +10,7 @@ description = "The base-free metadata descriptor model: a metadata object's XML 
 anyhow = "1.0"
 # Line breaks of a stored string; base64 of a flowchart picture.
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
+# The platform colour, style-item and border tables the colours are read with.
 # Standard pictures, built-in type ids and command groups.
 ibcmd-1c-vocab = { path = "../ibcmd-1c-vocab" }
 # The ExternalDataSource descriptor layout check.
