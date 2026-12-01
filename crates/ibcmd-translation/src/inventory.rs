@@ -164,6 +164,11 @@ pub(crate) fn preview_selected(
         .collect::<BTreeMap<_, _>>();
     let mut entries = Vec::new();
     for file in tree.entries() {
+        if options.format == TranslationSourceFormat::Edt
+            && file.path().as_str().starts_with(".ibcmd-provenance/")
+        {
+            continue;
+        }
         let Some(resource) = physical.remove(file.path()) else {
             let raw = file.path().as_str();
             let scope_path = raw.strip_prefix("src/").unwrap_or(raw);
