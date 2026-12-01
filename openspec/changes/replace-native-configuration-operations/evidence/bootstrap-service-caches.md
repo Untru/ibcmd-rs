@@ -130,6 +130,34 @@ families and additional object assets remain explicit errors until their
 complete rules are implemented and verified; the planner does not report
 them as successful configuration promotion.
 
+## Service-row admission
+
+A failing-first regression reproduced that the public planner accepted a
+`ConfigSave.version` containing only byte `42`. Admission now checks a
+complete raw-DEFLATE stream for required service rows, each admitted
+metadata descriptor, DBNames and compressed module containers. Truncation
+and trailing compressed bytes fail before a plan is returned; decompression
+uses bounded streaming chunks without a document-size cap.
+
+Portable typed `version`/ordinary `versions` readers validate the entire
+structured record, known format identity, counts, UUID syntax, duplicate
+features and duplicate names. The metadata-model writer and reader share
+`version_storage_format`; admission also checks descriptor compatibility,
+selected profile and feature IDs against the existing platform registry.
+The complete ordinary initial versions inventory is checked explicitly,
+including root/version/versions, root descriptor and present assets.
+Absent optional module bodies stay optional when the map agrees.
+
+All twelve completed synthetic native references have an ordinary versions
+map whose declared count equals all pairs (including the generation pair),
+and whose named entries exactly cover their stored Config rows. This is
+evidence for the currently admitted first-configuration families, not a
+claim about virtual nested entries or dynamic-update maps. Such maps must
+be classified when those families are implemented. The parser itself does
+not discard or invent virtual entries. A validated empty `deleted` stage
+marker is consumed by the portable publication kernel, with the original
+snapshot still fingerprinted, before calling this initial planner.
+
 ## Acceptance still open
 
 This portable metadata/service generator is not an executor or proof of

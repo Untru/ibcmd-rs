@@ -142,10 +142,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let params = normalized("Params", &input.params)?;
     let files = normalized("Files", &input.files)?;
     let schema = DbSchema::parse(&input.schema)?;
-    let names = DbNames::parse_row(
-        params
-            .get(&protocol::DB_NAMES.to_ascii_lowercase())
-            .context("bootstrap requires Params.DBNames")?,
+    let names = DbNames::parse(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(
+            params
+                .get(&protocol::DB_NAMES.to_ascii_lowercase())
+                .context("bootstrap requires Params.DBNames")?,
+        )?,
     )?;
     ensure!(
         names.entries.iter().all(|entry| entry.uuid == NIL_UUID),
@@ -171,6 +173,19 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             "first application needs ConfigSave.{service}"
         );
     }
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    for (name, bytes) in &staged {
+        if Uuid::parse_str(name).is_ok()
+            || [
+                configuration_rows::ROOT,
+                configuration_rows::VERSION,
+                configuration_rows::VERSIONS,
+            ]
+            .contains(&name.as_str())
+        {
+            inflate_complete_row(bytes).with_context(|| format!("ConfigSave.{name}"))?;
+        }
+    }
     let uuid = configuration_uuid(staged[configuration_rows::ROOT])?;
     let descriptor = staged
         .get(&uuid)
@@ -182,6 +197,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         "root and configuration descriptor identities differ"
     );
     let context = options.profile.context(root_facts.compatibility)?;
+    let version =
+        inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
+    ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
+        &version,
+        root_facts.compatibility,
+        &context.version,
+    )?;
+    let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
+        .context("ConfigSave.versions")?;
+    parse_versions_plain(&versions)?.validate_exact_inventory(&staged.keys().cloned().collect())?;
     let mut records = vec![NewRecord {
         uuid: uuid.clone(),
         parent: NIL_UUID.to_owned(),
@@ -295,7 +320,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             );
             let blob = staged[name];
             if ibcmd_module_blob::unpack_plain_text_module_body(blob).is_none() {
-                let container = ibcmd_module_blob::inflate_raw(blob)
+                let container = inflate_complete_row(blob)
                     .with_context(|| format!("module {name} is not raw DEFLATE"))?;
                 // Validate framing while retaining the text element as bytes:
                 // a protected module may carry ciphertext rather than UTF-8.

@@ -32,6 +32,13 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an unimplemented family fails before any writes and remains incomplete acceptance work
 - **AND** the executor cannot substitute configuration-row promotion for those changes
 
+#### Scenario: Malformed configuration service row
+
+- **WHEN** version or versions is malformed, compressed framing is incomplete, counts or UUIDs are invalid, or the version conflicts with the descriptor or selected platform
+- **THEN** the initial plan fails before schema or service publication
+- **AND** unknown feature IDs and unclassified inventory entries cannot be published
+- **AND** absent optional module bodies remain admissible when their ordinary initial inventory is consistent
+
 ### Requirement: Preserve platform-owned housekeeping explicitly
 
 The portable plan SHALL distinguish generated configuration service state

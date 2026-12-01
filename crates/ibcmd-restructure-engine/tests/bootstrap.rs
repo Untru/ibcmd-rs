@@ -886,3 +886,98 @@ fn initial_allocation_refuses_an_exhausted_counter_before_output() {
             .contains("counter exhausted")
     );
 }
+
+#[test]
+fn malformed_configuration_service_rows_are_not_published() {
+    for row in ["version", "versions"] {
+        for bytes in [vec![42], deflate(b"*").unwrap()] {
+            let mut input = input();
+            input.staged_rows.insert(row.into(), bytes);
+            assert!(
+                plan(&input, &options()).is_err(),
+                "accepted malformed {row}"
+            );
+        }
+    }
+}
+
+fn regenerate_versions(input: &mut BootstrapInput) {
+    let names = input.staged_rows.keys().cloned().collect::<Vec<_>>();
+    input.staged_rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    );
+}
+
+#[test]
+fn configuration_service_inventory_is_complete_and_optional_bodies_stay_optional() {
+    let mut missing_version = input();
+    let names = missing_version
+        .staged_rows
+        .keys()
+        .filter(|name| !name.ends_with(".0"))
+        .cloned()
+        .collect::<Vec<_>>();
+    missing_version.staged_rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    );
+    assert!(plan(&missing_version, &options()).is_err());
+    missing_version
+        .staged_rows
+        .retain(|name, _| !name.ends_with(".0"));
+    regenerate_versions(&mut missing_version);
+    assert!(plan(&missing_version, &options()).is_ok());
+    let mut unbound = input();
+    let mut names = unbound.staged_rows.keys().cloned().collect::<Vec<_>>();
+    names.push("not-stored".into());
+    unbound.staged_rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    );
+    assert!(plan(&unbound, &options()).is_err());
+}
+
+#[test]
+fn every_stored_metadata_and_service_stream_must_end_exactly() {
+    let original = input();
+    for (name, bytes) in &original.staged_rows {
+        for truncate in [false, true] {
+            let mut input = original.clone();
+            let mut malformed = bytes.clone();
+            if truncate {
+                malformed.pop();
+            } else {
+                malformed.push(42);
+            }
+            input.staged_rows.insert(name.clone(), malformed);
+            assert!(
+                plan(&input, &options()).is_err(),
+                "accepted {name}, truncated={truncate}"
+            );
+        }
+    }
+}
+
+#[test]
+fn version_profile_must_match_the_configuration_descriptor() {
+    for body in [
+        "{{216,0,{80327,0}}}",
+        "{{216,0,{80501,0}}}",
+        "{{999,0,{80501,0}}}",
+        "{{217,0,{80501,1,{00000000-0000-0000-0000-000000000000}}}}",
+    ] {
+        let mut input = input();
+        input
+            .staged_rows
+            .insert("version".into(), deflate(body.as_bytes()).unwrap());
+        assert!(plan(&input, &options()).is_err(), "accepted {body}");
+    }
+}
+
+#[test]
+fn dbnames_compressed_stream_must_end_exactly() {
+    let mut input = input();
+    input.params.get_mut("DBNames").unwrap().push(42);
+    assert!(plan(&input, &options()).is_err());
+}

@@ -1,0 +1,289 @@
+//! Checked native configuration `version` and ordinary `versions` models.
+//!
+//! These are configuration-service protocols, not metadata-object slot offsets.
+//! The version formats come from the existing metadata-model service writer;
+//! readers and that writer share the format identity. A versions map may be
+//! checked against a complete initial physical inventory by its caller; this
+//! is not an assumption about incremental/dynamic or nested metadata maps.
+
+use crate::brace::{Brace, parse_row};
+use anyhow::{Context, Result, bail, ensure};
+use flate2::{Decompress, FlushDecompress, Status};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigurationVersionFormat {
+    V216,
+    V217,
+}
+impl ConfigurationVersionFormat {
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::V216 => 216,
+            Self::V217 => 217,
+        }
+    }
+    fn parse(value: u32) -> Result<Self> {
+        match value {
+            216 => Ok(Self::V216),
+            217 => Ok(Self::V217),
+            _ => bail!("unsupported configuration version format {value}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigurationVersion {
+    pub format: ConfigurationVersionFormat,
+    pub compatibility: u32,
+    pub features: Vec<String>,
+}
+
+fn number<T: std::str::FromStr>(node: &Brace, label: &str) -> Result<T> {
+    node.as_atom()
+        .and_then(|value| value.parse().ok())
+        .with_context(|| format!("{label} is not an unsigned integer"))
+}
+fn uuid(node: &Brace, label: &str) -> Result<String> {
+    let value = node
+        .as_atom()
+        .context("configuration service UUID is not an atom")?;
+    ensure!(
+        ibcmd_1c_text::is_uuid_like_ascii(value.as_bytes()),
+        "{label} is not a UUID"
+    );
+    Ok(value.to_ascii_lowercase())
+}
+
+pub fn parse_version_plain(bytes: &[u8]) -> Result<ConfigurationVersion> {
+    let tree = parse_row(bytes).context("configuration version")?;
+    let [record] = tree
+        .as_list()
+        .context("configuration version is not a list")?
+    else {
+        bail!("configuration version must contain exactly one record")
+    };
+    let [format, reserved, payload] = record
+        .as_list()
+        .context("configuration version record is not a list")?
+    else {
+        bail!("configuration version record has an unknown shape")
+    };
+    let format =
+        ConfigurationVersionFormat::parse(number::<u32>(format, "configuration version format")?)?;
+    ensure!(
+        number::<u32>(reserved, "configuration version reserved flag")? == 0,
+        "unsupported configuration version reserved flag"
+    );
+    let [compatibility, count, features @ ..] = payload
+        .as_list()
+        .context("configuration version payload is not a list")?
+    else {
+        bail!("configuration version payload has an unknown shape")
+    };
+    let compatibility = number::<u32>(compatibility, "configuration compatibility")?;
+    ensure!(compatibility > 0, "configuration compatibility is zero");
+    ensure!(
+        number::<usize>(count, "configuration feature count")? == features.len(),
+        "configuration version feature count differs from its payload"
+    );
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for feature in features {
+        let [id] = feature
+            .as_list()
+            .context("configuration feature is not a list")?
+        else {
+            bail!("configuration feature has an unknown shape")
+        };
+        let id = uuid(id, "configuration feature")?;
+        ensure!(seen.insert(id.clone()), "duplicate configuration feature");
+        result.push(id);
+    }
+    Ok(ConfigurationVersion {
+        format,
+        compatibility,
+        features: result,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigurationVersions {
+    pub generation: String,
+    pub entries: BTreeMap<String, String>,
+}
+impl ConfigurationVersions {
+    /// Exact coverage for a complete ordinary initial map. Callers handling
+    /// virtual nested entries or dynamic updates must classify those first.
+    pub fn validate_exact_inventory(&self, names: &BTreeSet<String>) -> Result<()> {
+        let listed = self.entries.keys().cloned().collect::<BTreeSet<_>>();
+        let physical = names
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            listed == physical,
+            "initial versions inventory differs: missing {:?}; unbound {:?}",
+            physical.difference(&listed).collect::<Vec<_>>(),
+            listed.difference(&physical).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+}
+
+pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
+    let tree = parse_row(bytes).context("configuration versions")?;
+    let [tag, count, header, generation, pairs @ ..] = tree
+        .as_list()
+        .context("configuration versions is not a list")?
+    else {
+        bail!("configuration versions has an unknown shape")
+    };
+    ensure!(
+        number::<u32>(tag, "versions format")? == 1,
+        "unsupported versions format"
+    );
+    ensure!(
+        header.as_str() == Some(""),
+        "configuration versions has no generation header"
+    );
+    ensure!(
+        pairs.len().is_multiple_of(2),
+        "configuration versions ends inside a pair"
+    );
+    ensure!(
+        number::<usize>(count, "versions pair count")? == pairs.len() / 2 + 1,
+        "configuration versions pair count differs from its payload"
+    );
+    let generation = uuid(generation, "configuration generation")?;
+    let mut entries = BTreeMap::new();
+    for pair in pairs.chunks_exact(2) {
+        let [name, value] = pair else {
+            unreachable!("exact pairs")
+        };
+        let name = name
+            .as_str()
+            .context("configuration versions name is not a string")?;
+        ensure!(
+            !name.is_empty(),
+            "configuration versions contains a second generation header"
+        );
+        let value = uuid(value, "file generation")?;
+        ensure!(
+            entries.insert(name.to_ascii_lowercase(), value).is_none(),
+            "configuration versions contains duplicate name {name}"
+        );
+    }
+    Ok(ConfigurationVersions {
+        generation,
+        entries,
+    })
+}
+
+/// Inflate exactly one complete raw-DEFLATE stream. Truncated streams and
+/// trailing bytes are refused; no arbitrary document-size limit is imposed.
+pub fn inflate_complete_row(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = Decompress::new(false);
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let before_in = decoder.total_in();
+        let before_out = decoder.total_out();
+        let consumed = usize::try_from(before_in).context("compressed row offset overflow")?;
+        let status = decoder
+            .decompress(&bytes[consumed..], &mut buffer, FlushDecompress::None)
+            .context("configuration service row is not raw DEFLATE")?;
+        let produced = usize::try_from(decoder.total_out() - before_out)
+            .context("decompressed row length overflow")?;
+        output.extend_from_slice(&buffer[..produced]);
+        if status == Status::StreamEnd {
+            ensure!(
+                decoder.total_in() == bytes.len() as u64,
+                "configuration service row has trailing compressed bytes"
+            );
+            return Ok(output);
+        }
+        ensure!(
+            decoder.total_in() > before_in || decoder.total_out() > before_out,
+            "configuration service row is a truncated DEFLATE stream"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::names::deflate;
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+    #[test]
+    fn strict_version_shape_and_features() {
+        assert_eq!(
+            parse_version_plain(b"{{216,0,{80327,0}}}").unwrap().format,
+            ConfigurationVersionFormat::V216
+        );
+        let valid = format!("{{{{217,0,{{80501,1,{{{ID}}}}}}}}}");
+        assert_eq!(
+            parse_version_plain(valid.as_bytes()).unwrap().features,
+            [ID]
+        );
+        for bad in [
+            "*",
+            "{216,0,{80327,0}}",
+            "{{999,0,{80327,0}}}",
+            "{{216,1,{80327,0}}}",
+            "{{216,0,{0,0}}}",
+            "{{216,0,{80327,1}}}",
+            "{{216,0,{80327,0,{bad}}}}",
+            "{{216,0,{80327,1,{bad}}}}",
+            "{{216,0,{80327,0}}}junk",
+        ] {
+            assert!(parse_version_plain(bad.as_bytes()).is_err(), "{bad}");
+        }
+        let duplicate = format!("{{{{217,0,{{80501,2,{{{ID}}},{{{ID}}}}}}}}}");
+        assert!(parse_version_plain(duplicate.as_bytes()).is_err());
+    }
+    #[test]
+    fn complete_version_inventory_rejects_count_duplicates_and_uuid_errors() {
+        let row = format!(r#"{{1,2,"",{ID},"root",{ID}}}"#);
+        let parsed = parse_versions_plain(row.as_bytes()).unwrap();
+        assert!(
+            parsed
+                .validate_exact_inventory(&BTreeSet::from(["ROOT".into()]))
+                .is_ok()
+        );
+        assert!(
+            parsed
+                .validate_exact_inventory(&BTreeSet::from(["version".into()]))
+                .is_err()
+        );
+        for bad in [
+            format!(r#"{{1,1,"",{ID},"root",{ID}}}"#),
+            format!(r#"{{1,3,"",{ID},"root",{ID}}}"#),
+            format!(r#"{{1,3,"",{ID},"root",{ID},"ROOT",{ID}}}"#),
+            format!(r#"{{1,2,"",{ID},"root",bad}}"#),
+            format!(r#"{{1,2,"",bad,"root",{ID}}}"#),
+            format!(r#"{{2,2,"",{ID},"root",{ID}}}"#),
+            format!(r#"{{1,2,"x",{ID},"root",{ID}}}"#),
+            format!(r#"{{1,3,"",{ID},"",{ID}}}"#),
+            format!(r#"{{1,2,"",{ID},"root"}}"#),
+        ] {
+            assert!(parse_versions_plain(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn complete_deflate_framing_and_large_payload() {
+        let plain = vec![42; 100_000];
+        let compressed = deflate(&plain).unwrap();
+        assert_eq!(inflate_complete_row(&compressed).unwrap(), plain);
+        for length in 0..compressed.len() {
+            assert!(
+                inflate_complete_row(&compressed[..length]).is_err(),
+                "accepted truncated {length}"
+            );
+        }
+        let mut trailing = compressed;
+        trailing.push(42);
+        assert!(inflate_complete_row(&trailing).is_err());
+        assert!(inflate_complete_row(&[42]).is_err());
+    }
+}
