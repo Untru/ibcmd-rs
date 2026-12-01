@@ -356,6 +356,147 @@ fn an_infobase_without_a_configuration_exports_the_default_one() {
 }
 
 #[test]
+fn empty_configuration_uses_the_selected_1c_language_context() {
+    let dir = scratch("export-empty-language-context");
+    let db = infobase(&dir, "empty");
+    let conf = dir.join("conf.cfg");
+    for platform in ["8.3.27", "8.5.1"] {
+        let (_ru, ru) = export_empty(platform, "ru");
+        let (_en, en) = export_empty(platform, "en");
+        for (case, settings, locale, explicit, expected) in [
+            (
+                "ru",
+                "\u{feff}OtherKey=x\r\nSystemLanguage=RU\r\n",
+                "en_US.UTF-8",
+                None,
+                &ru,
+            ),
+            ("en", " SystemLanguage = EN\n", "ru_RU.UTF-8", None, &en),
+            (
+                "override",
+                "SystemLanguage=RU\n",
+                "ru_RU.UTF-8",
+                Some("en"),
+                &en,
+            ),
+        ] {
+            fs::write(&conf, settings).unwrap();
+            let out = dir.join(format!("{platform}-{case}"));
+            let mut command = empty_export_with_context(&db, &out, platform, &conf, locale);
+            if let Some(value) = explicit {
+                command.env("IBCMD_RS_LANGUAGE", value);
+            }
+            ok(&command.output().unwrap());
+            assert_eq!(masked(expected), masked(&out), "{platform} {case}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    for (case, settings, locale, language) in [
+        ("system", "SystemLanguage=System\n", "ru_RU.UTF-8", "ru"),
+        ("absent", "OtherKey=x\n", "en_US.UTF-8", "en"),
+    ] {
+        fs::write(&conf, settings).unwrap();
+        let out = dir.join(case);
+        ok(
+            &empty_export_with_context(&db, &out, "8.5.1", &conf, locale)
+                .output()
+                .unwrap(),
+        );
+        let (_expected_dir, expected) = export_empty("8.5.1", language);
+        assert_eq!(masked(&expected), masked(&out), "{case}");
+    }
+}
+
+#[test]
+fn an_invalid_empty_configuration_language_context_fails_before_output() {
+    let dir = scratch("export-empty-bad-language-context");
+    let db = infobase(&dir, "empty");
+    let conf = dir.join("conf.cfg");
+    for (case, settings) in [
+        ("missing", None),
+        ("duplicate", Some("SystemLanguage=ru\nSystemLanguage=en\n")),
+        ("unsupported", Some("SystemLanguage=de\n")),
+    ] {
+        if let Some(settings) = settings {
+            fs::write(&conf, settings).unwrap();
+        }
+        let out = dir.join(case);
+        let result = empty_export_with_context(&db, &out, "8.5.1", &conf, "en_US.UTF-8")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{case}");
+        assert!(stderr.contains("conf.cfg"), "{case}: {stderr}");
+        assert!(files(&out).is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn an_invalid_empty_configuration_language_context_preserves_overwritten_files() {
+    let dir = scratch("export-empty-language-overwrite");
+    let conf = dir.join("absent.cfg");
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    let sentinel = out.join("existing.txt");
+    fs::write(&sentinel, b"existing output").unwrap();
+
+    for (fixture, succeeds) in [("empty", false), ("tiny", true)] {
+        let db = infobase(&dir, fixture);
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env_remove("IBCMD_RS_LANGUAGE")
+            .env("IBCMD_RS_1C_CONF", &conf)
+            .args([
+                "mssql-dump-config",
+                "--main-configuration",
+                "--source-version=2.21",
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--overwrite",
+                "--file-infobase",
+            ])
+            .arg(&db)
+            .arg("--output-dir")
+            .arg(&out)
+            .output()
+            .unwrap();
+        if succeeds {
+            ok(&result);
+            assert!(!sentinel.exists());
+            assert!(out.join("Configuration.xml").is_file());
+        } else {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("absent.cfg"));
+            assert_eq!(
+                files(&out),
+                BTreeMap::from([("existing.txt".to_owned(), b"existing output".to_vec())])
+            );
+        }
+    }
+}
+
+fn empty_export_with_context(
+    db: &Path,
+    output: &Path,
+    platform: &str,
+    config: &Path,
+    locale: &str,
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .env_remove("IBCMD_RS_LANGUAGE")
+        .env("IBCMD_RS_1C_CONF", config)
+        .env("LC_ALL", locale)
+        .env("LANG", locale)
+        .args(["infobase", "config", "export"])
+        .arg(db_path(db))
+        .arg(format!("--platform={platform}"))
+        .arg(output);
+    command
+}
+
+#[test]
 fn empty_configuration_supports_base_and_sync_exports() {
     let (_base_dir, base_out) = export_empty("8.5.1", "en");
     let base = base_out.join("ConfigDumpInfo.xml");

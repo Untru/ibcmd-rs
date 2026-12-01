@@ -12,9 +12,9 @@
 //! language: `--locale=en_US` and `--locale=de_DE` infobases exported from a
 //! Russian interface give `Русский` as well.
 
-use std::path::Path;
+use std::{env, fs, path::Path};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
 use super::output_writer::OutputWriter;
 use crate::legacy_version::InfobaseConfigSourceVersion;
@@ -38,7 +38,7 @@ const V2_21: Templates = Templates {
 };
 
 /// The default configuration's words in one interface language.
-struct Language {
+pub(super) struct Language {
     configuration_name: &'static str,
     script_variant: &'static str,
     name: &'static str,
@@ -64,12 +64,12 @@ pub(super) fn write(
     output: &OutputWriter,
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
+    language: &Language,
 ) -> Result<()> {
     let templates = match source_version {
         InfobaseConfigSourceVersion::V2_20 => &V2_20,
         InfobaseConfigSourceVersion::V2_21 => &V2_21,
     };
-    let language = interface_language();
     let mut configuration = templates
         .configuration
         .replace("@CONFIGURATION@", &fresh_uuid())
@@ -107,18 +107,58 @@ fn fresh_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Explicit `IBCMD_RS_LANGUAGE` (`ru`/`en`) selects the comparison's interface
-/// context. Otherwise use the user's UI language on Windows and
-/// `LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere. This OS fallback does not select an
-/// external 1C installation's conf.cfg or language resources (issue #777).
-fn interface_language() -> &'static Language {
-    let russian = match std::env::var("IBCMD_RS_LANGUAGE") {
-        Ok(value) if !value.trim().is_empty() => {
-            value.trim().to_ascii_lowercase().starts_with(RUSSIAN.code)
+/// Resolve the portable override, the selected 1C context, then the OS language.
+pub(super) fn interface_language() -> Result<&'static Language> {
+    if let Ok(value) = env::var("IBCMD_RS_LANGUAGE") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Ok(if value.to_ascii_lowercase().starts_with(RUSSIAN.code) {
+                &RUSSIAN
+            } else {
+                &ENGLISH
+            });
         }
-        _ => system_language_is_russian(),
-    };
-    if russian { &RUSSIAN } else { &ENGLISH }
+    }
+
+    if let Some(path) = env::var_os("IBCMD_RS_1C_CONF").filter(|path| !path.is_empty()) {
+        let path = Path::new(&path);
+        let settings = fs::read_to_string(path)
+            .with_context(|| format!("reading IBCMD_RS_1C_CONF ({})", path.display()))?;
+        if let Some(language) = configured_language(&settings)
+            .with_context(|| format!("invalid IBCMD_RS_1C_CONF ({})", path.display()))?
+        {
+            return Ok(language);
+        }
+    }
+
+    Ok(if system_language_is_russian() {
+        &RUSSIAN
+    } else {
+        &ENGLISH
+    })
+}
+
+fn configured_language(settings: &str) -> Result<Option<&'static Language>> {
+    let mut language = None;
+    for (key, value) in settings
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|line| line.split_once('='))
+    {
+        if key.trim().eq_ignore_ascii_case("SystemLanguage")
+            && language.replace(value.trim()).is_some()
+        {
+            bail!("duplicate SystemLanguage");
+        }
+    }
+
+    match language {
+        Some(value) if value.eq_ignore_ascii_case(RUSSIAN.code) => Ok(Some(&RUSSIAN)),
+        Some(value) if value.eq_ignore_ascii_case(ENGLISH.code) => Ok(Some(&ENGLISH)),
+        Some(value) if value.eq_ignore_ascii_case("System") => Ok(None),
+        None => Ok(None),
+        Some(_) => bail!("SystemLanguage must be RU, EN, or System"),
+    }
 }
 
 #[cfg(windows)]
