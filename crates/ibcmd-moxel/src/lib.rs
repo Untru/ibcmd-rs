@@ -6539,10 +6539,11 @@ fn parse_moxel_picture_with_standard_names(
             // vocabulary answers the name the XML spells for every measured
             // code, so a code the table does not know is not renamed.
             let first = picture_ref.first().map(|field| field.trim());
-            if let Some(code) = first.and_then(|field| field.parse::<i64>().ok()) {
-                if code < 0 {
-                    return ibcmd_1c_vocab::picture_name(code).map(|name| format!("v8ui:{name}"));
-                }
+            if let Some(code) = first
+                .and_then(|field| field.parse::<i64>().ok())
+                .filter(|code| *code < 0)
+            {
+                return ibcmd_1c_vocab::picture_name(code).map(|name| format!("v8ui:{name}"));
             }
             if first != Some("0") {
                 return None;
@@ -6676,9 +6677,9 @@ fn moxel_drawing_head(parts: &[&str]) -> bool {
     if !geometry {
         return false;
     }
-    if !parts
+    if parts
         .get(10)
-        .is_some_and(|value| value.trim().parse::<usize>().is_ok())
+        .is_none_or(|value| value.trim().parse::<usize>().is_err())
     {
         return false;
     }
