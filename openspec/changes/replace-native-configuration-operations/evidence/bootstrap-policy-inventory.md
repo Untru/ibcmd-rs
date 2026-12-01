@@ -26,3 +26,12 @@ changed, including stale entries retained from earlier extractions.
 All five new occurrences have count one. These are shared format/writer
 facts reviewed with their code and the bootstrap evidence, not exceptions
 for names of application objects. No global baseline refresh was used.
+
+The managed CommonForm increment adds empty inventories for
+`ibcmd-form-body/src/strict.rs` and
+`ibcmd-restructure-engine/src/restructure/bootstrap/forms.rs`.
+The envelope roles are schema-owned and cover the existing source-writer
+seven-field and native ten-field layouts. No production occurrence is added
+to existing files. The earlier stale `form_body.rs` XML-policy allowance
+`85ad75431dfc798a5bbe172fc71d11332adfb29fe923a584ab62c75c312e96ab`
+remains unchanged; it was already absent from the unchanged preceding source.
