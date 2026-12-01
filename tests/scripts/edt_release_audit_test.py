@@ -29,7 +29,7 @@ class ExtensionCommandBoundary(unittest.TestCase):
             calls.append(command)
             if command == ("--help",):
                 result = (0, "export import", "")
-            elif command[0] == "create":
+            elif command[0] == "dump":
                 result = (1, "", "не поддерживается в этой версии ibcmd-rs")
             elif command[:2] in [("config", "roundtrip"), ("config", "sweep")]:
                 result = (2, "Указана неполная команда", "")

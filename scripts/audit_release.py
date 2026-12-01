@@ -216,9 +216,10 @@ def audit_infobase_mode(binary: pathlib.Path, environment: dict) -> None:
             raise SystemExit(f"release `infobase config {command}` is not refused as unknown")
     # What only the platform does is refused by name with exit code 1.
     # `config apply` is served without the platform since 0.4, including
-    # explicit dynamic force since 0.5. Extension writes have a target guard.
+    # explicit dynamic force since 0.5; `infobase create` is served on File,
+    # MSSQLServer and PostgreSQL. Extension writes have a target guard.
     for args in (
-        ("create", "--dbms=MSSQLServer", "--db-name=audit"),
+        ("dump", "--dbms=MSSQLServer", "--db-name=audit"),
     ):
         refused = run(*args)
         if refused.returncode != 1 or "не поддерживается в этой версии ibcmd-rs" not in refused.stderr:
