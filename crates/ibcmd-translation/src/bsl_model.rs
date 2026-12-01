@@ -421,6 +421,10 @@ fn rewrite_token(
             .and_then(|locals| locals.get(folded))
             .or_else(|| plan.variables.get(folded))
     };
+    let target_variable = |name: &str| {
+        locals.is_some_and(|names| has_target_name(names, name))
+            || has_target_name(&plan.variables, name)
+    };
     let call = syntax.is(index + 1, '(');
     let failure = |message| error(lookup.module, syntax.line(index), message);
     if let Some(at) = syntax.directive_at(index) {
@@ -528,9 +532,7 @@ fn rewrite_token(
                     .as_ref()
                     .expect("common module index");
                 let target = common.target_name.unwrap_or(common.name);
-                if locals.is_some_and(|names| has_target_name(names, target))
-                    || has_target_name(&plan.variables, target)
-                {
+                if target_variable(target) {
                     return Err(failure(format!(
                         "common module {word:?} would be shadowed by variable {target:?}"
                     )));
@@ -548,14 +550,30 @@ fn rewrite_token(
                     .filter(|target| word != *target)
                     .map(str::to_owned));
             }
-            let alias = manager_alias(&folded).unwrap_or(word);
+            let Some(alias) = manager_alias(&folded) else {
+                return Ok(None);
+            };
+            if target_variable(alias) {
+                return Err(failure(format!(
+                    "metadata manager {word:?} would be shadowed by variable {alias:?}"
+                )));
+            }
+            if let Some(other) = common_module(lookup, common_targets, &alias.to_lowercase()) {
+                return Err(failure(format!(
+                    "metadata manager {word:?} would resolve to {} as {alias:?}",
+                    modules[other].resource
+                )));
+            }
             return Ok((word != alias).then(|| alias.to_owned()));
         }
     } else if let Some(receiver) = index.checked_sub(2).and_then(|i| syntax.word(i)) {
         let receiver_fold = receiver.to_lowercase();
         let receiver_at = index - 2;
         if !syntax.prefixed(receiver_at, '.') && local(&receiver_fold).is_none() {
-            if call && let Some(i) = common_module(lookup, common, &receiver_fold) {
+            if let Some(i) = common_module(lookup, common, &receiver_fold) {
+                if !call {
+                    return Ok(None);
+                }
                 if let Some(found) = parsed[i]
                     .methods
                     .iter()
@@ -582,10 +600,11 @@ fn rewrite_token(
         }
         if receiver_at >= 2 && syntax.is(receiver_at - 1, '.') {
             let root_at = receiver_at - 2;
-            if let Some(root) = syntax.word(root_at)
+            if let Some(root) = syntax.word(root_at).map(str::to_lowercase)
                 && !syntax.prefixed(root_at, '.')
-                && local(&root.to_lowercase()).is_none()
-                && manager_alias(&root.to_lowercase()).is_some()
+                && local(&root).is_none()
+                && common_module(lookup, common, &root).is_none()
+                && manager_alias(&root).is_some()
                 && call
                 && folded == "пустаяссылка"
             {

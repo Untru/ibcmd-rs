@@ -557,6 +557,114 @@ fn module_variable_references_keep_their_original_binding() {
 }
 
 #[test]
+fn metadata_manager_receivers_cannot_be_captured_by_target_symbols() {
+    for manager in ["Справочники", "Catalogs"] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = dictionary(
+            &temp,
+            &[
+                ("Local", "Method.Read.Var.Местная.Name=cAtAlOgS\n"),
+                ("Module", "Var.Модульная.Name=Catalogs\n"),
+            ],
+        );
+        let function = format!(
+            "Function Read()\n    Return {manager}.CorpusList.ПустаяСсылка();\nEndFunction\n",
+        );
+        let local_text = function.replace("Read()\n", "Read()\n    Var Местная;\n");
+        let module_text = format!("Var Модульная;\n{function}");
+        for (resource, name, text) in [
+            ("CommonModules/Local/Module", "Local", &local_text),
+            ("CommonModules/Module/Module", "Module", &module_text),
+        ] {
+            let caller = module(resource, name, text);
+            let error = translate_bsl_model(&[caller], std::slice::from_ref(&project), &options())
+                .unwrap_err();
+            assert_eq!(error.resource, resource);
+            assert_eq!(error.line, 3);
+            assert!(error.message.contains("would be shadowed by variable"));
+        }
+
+        let mut common = module(
+            "CommonModules/Receiver/Module",
+            "Receiver",
+            "Procedure Run() Export\nEndProcedure\n",
+        );
+        common.common_module.as_mut().unwrap().target_name = Some("cAtAlOgS");
+        let mut caller = module("CommonModules/Caller/Module", "Caller", &function);
+        caller.owners = &["Extension", "Main"];
+        let error = translate_bsl_model(&[common, caller], &[], &options()).unwrap_err();
+        assert_eq!(error.resource, "CommonModules/Caller/Module");
+        assert_eq!(error.line, 2);
+        assert!(
+            error
+                .message
+                .contains("would resolve to CommonModules/Receiver/Module")
+        );
+    }
+}
+
+#[test]
+fn metadata_manager_fallback_preserves_source_bindings_and_accepts_vacated_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[("Local", "Method.Read.Var.Catalogs.Name=LocalValue\n")],
+    );
+    let mut common = module(
+        "CommonModules/Catalogs/Module",
+        "Catalogs",
+        "Procedure Run() Export\nEndProcedure\n",
+    );
+    common.common_module.as_mut().unwrap().target_name = Some("GoodsApi");
+    let local = module(
+        "CommonModules/Local/Module",
+        "Local",
+        concat!(
+            "Function Read()\n    Var Catalogs;\n",
+            "    List = Справочники.CorpusList.ПустаяСсылка();\n",
+            "    Return Catalogs.CorpusList.ПустаяСсылка();\nEndFunction\n",
+        ),
+    );
+    let caller = module(
+        "CommonModules/Caller/Module",
+        "Caller",
+        concat!(
+            "Function Read()\n    Catalogs.Run();\n",
+            "    Return Catalogs.CorpusList.ПустаяСсылка();\nEndFunction\n",
+        ),
+    );
+    let references = [BslModelReference {
+        source: &["Catalogs", "CorpusList"],
+        target: &["Catalogs", "OrderLedger"],
+    }];
+    let result = translate_bsl_model(
+        &[common, local, caller],
+        &[project],
+        &BslModelOptions {
+            references: &references,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert!(
+        result[1]
+            .text
+            .contains("List = Catalogs.OrderLedger.EmptyRef();")
+    );
+    assert!(
+        result[1]
+            .text
+            .contains("Return LocalValue.CorpusList.ПустаяСсылка();")
+    );
+    assert!(result[2].text.contains("GoodsApi.Run();"));
+    assert!(
+        result[2]
+            .text
+            .contains("Return GoodsApi.CorpusList.ПустаяСсылка();")
+    );
+}
+
+#[test]
 fn applies_a_typed_metadata_reference_and_reports_a_dynamic_query() {
     let text = concat!(
         "Функция Заголовок(Текст) Экспорт\n",
