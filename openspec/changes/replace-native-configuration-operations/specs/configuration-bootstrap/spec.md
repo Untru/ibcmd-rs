@@ -20,6 +20,13 @@ platform executable. An empty stage SHALL return success without mutation.
 - **WHEN** the shared planner cannot generate all required schema and service state
 - **THEN** File apply refuses before publication and preserves the previous backup
 
+#### Scenario: First File publication has unresolved extension storage
+
+- **WHEN** an uninitialized main configuration coexists with CAS payloads, extension registry records or non-main schema state
+- **THEN** the locked File executor refuses publication even when called with an already constructed public plan
+- **AND** it reads actual records under validated native field descriptions
+- **AND** it preserves the complete file and the previous recovery copy
+
 ### Requirement: Generate first-configuration service state
 
 First application SHALL produce a backend-independent plan containing the

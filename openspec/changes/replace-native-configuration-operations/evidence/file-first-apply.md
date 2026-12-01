@@ -3,6 +3,29 @@
 This increment connects the real File CLI to the shared immutable
 `PublicationPlan`. It is not completion of the File apply acceptance in #817.
 
+## First-environment admission regression
+
+Independent review reproduced successful first-main publication with an orphan
+ConfigCASSave payload. Full-file identity binds those bytes but does not classify
+the pending extension state. Runtime regressions also showed that the public
+`apply_plan` path could bypass CLI-level checks and an empty forged registry
+description could be trusted as absence of extension records.
+
+The executor now checks first-application environment admission under its held
+descriptor. ConfigCAS and ConfigCASSave use the checked native CONFIG layout and
+full record reads. ExtensionsInfo, ExtensionsInfoNGS, ExtensionsRestruct and
+ExtensionsRestructNGS require the native fields derived from the independently
+retained core creation schema before their actual records are read. Non-main
+SchemaStorage state also needs an extension-aware first transition. None of
+these unresolved states is silently treated as an empty environment.
+
+Tests cover both CAS tables through the high-level and direct public executors,
+all four live registries, all four forged empty registry definitions and an
+idle non-main schema row. Every refusal preserves complete file and prior backup
+bytes. Positive first publication and the existing snapshot reader still pass;
+there is no blanket ban on reading an existing configuration with extensions.
+An extension-aware first publication remains open acceptance work under #817.
+
 ## Publication and recovery
 
 `ibcmd_config_apply::file_apply::apply` reads configuration and service state

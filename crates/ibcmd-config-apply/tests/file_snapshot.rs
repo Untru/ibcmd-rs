@@ -182,6 +182,183 @@ fn staged_tiny() -> Scratch {
 }
 
 #[test]
+fn first_file_apply_refuses_unresolved_cas_even_through_public_plan_executor() {
+    use ibcmd_config_apply::{portable::plan_first, restructure::bootstrap::BootstrapOptions};
+    for table in ["CONFIGCAS", "CONFIGCASSAVE"] {
+        for direct in [false, true] {
+            let scratch = staged_tiny();
+            let pending = vec![ConfigRow {
+                file_name: "orphan-extension-payload".into(),
+                part_no: 0,
+                creation: Timestamp([0; 7]),
+                modified: Timestamp([0; 7]),
+                attributes: 0,
+                data_size: 1,
+                binary: vec![42],
+            }];
+            open_for_write(&scratch.0)
+                .unwrap()
+                .replace(table, &pending)
+                .unwrap();
+            let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+            fs::write(ibcmd_filedb::backup_file(&scratch.0), b"prior backup").unwrap();
+            let result = if direct {
+                let mut session = open_for_write(&scratch.0).unwrap();
+                let source = file::read(&mut session).unwrap();
+                let plan = plan_first(
+                    &source.configuration,
+                    &BootstrapOptions::default(),
+                    &StoredTimestamp::File(Timestamp::now_utc().0),
+                )
+                .unwrap();
+                ibcmd_config_apply::file_apply::apply_plan(session, &source, &plan)
+            } else {
+                ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+            };
+            assert!(
+                result.is_err(),
+                "published {table} pending state via direct={direct}"
+            );
+            assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+                b"prior backup"
+            );
+        }
+    }
+}
+
+#[test]
+fn first_file_apply_rejects_an_untrusted_empty_extension_registry_definition() {
+    use ibcmd_filedb::{Field, FieldKind, Mutation, TableDefinition};
+    for table in [
+        "_EXTENSIONSINFO",
+        "_EXTENSIONSINFONGS",
+        "_EXTENSIONSRESTRUCT",
+        "_EXTENSIONSRESTRUCTNGS",
+    ] {
+        let scratch = staged_tiny();
+        let definition = TableDefinition {
+            name: table.into(),
+            fields: vec![Field {
+                name: "UNTRUSTED".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![],
+        };
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            }])
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        fs::write(ibcmd_filedb::backup_file(&scratch.0), b"prior backup").unwrap();
+        assert!(
+            ibcmd_config_apply::file_apply::apply(&scratch.0, None).is_err(),
+            "trusted empty forged registry {table}"
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            b"prior backup"
+        );
+    }
+}
+
+#[test]
+fn first_file_apply_refuses_live_extension_registries_and_nonmain_schema_state() {
+    use ibcmd_filedb::{Cell, FieldKind, Mutation};
+    for name in [
+        "_EXTENSIONSINFO",
+        "_EXTENSIONSINFONGS",
+        "_EXTENSIONSRESTRUCT",
+        "_EXTENSIONSRESTRUCTNGS",
+        "SCHEMASTORAGE",
+    ] {
+        let scratch = staged_tiny();
+        let mut session = open_for_write(&scratch.0).unwrap();
+        let table = session.table(name).unwrap().clone();
+        let mut rows = session.rows(name).unwrap();
+        if name == "SCHEMASTORAGE" {
+            let mut extra = rows.first().unwrap().clone();
+            let id = table
+                .fields
+                .iter()
+                .position(|field| field.name == "SCHEMAID")
+                .unwrap();
+            extra[id] = Cell::Number("1".into());
+            rows.push(extra);
+        } else {
+            rows.push(
+                table
+                    .fields
+                    .iter()
+                    .map(|field| match field.kind {
+                        FieldKind::Binary => Cell::Binary(vec![17; field.length as usize]),
+                        FieldKind::Bool => Cell::Bool(false),
+                        FieldKind::Numeric => Cell::Number("0".into()),
+                        FieldKind::FixedString | FieldKind::VarString | FieldKind::Text => {
+                            Cell::String(String::new())
+                        }
+                        FieldKind::Image => Cell::Binary(vec![42]),
+                        FieldKind::DateTime => Cell::DateTime(Timestamp([0; 7])),
+                        FieldKind::RowVersion => Cell::RowVersion([1; 16]),
+                    })
+                    .collect(),
+            );
+        }
+        session
+            .mutate(&[Mutation::Rows {
+                table: name,
+                rows: &rows,
+            }])
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        fs::write(ibcmd_filedb::backup_file(&scratch.0), b"prior backup").unwrap();
+        let error = ibcmd_config_apply::file_apply::apply(&scratch.0, None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unresolved"),
+            "{name}: {error:#}"
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            b"prior backup"
+        );
+    }
+}
+
+#[test]
+fn an_existing_configuration_snapshot_does_not_blanket_refuse_extension_storage() {
+    let scratch = fixture("tiny");
+    let pending = vec![ConfigRow {
+        file_name: "extension-state".into(),
+        part_no: 0,
+        creation: Timestamp([0; 7]),
+        modified: Timestamp([0; 7]),
+        attributes: 0,
+        data_size: 1,
+        binary: vec![42],
+    }];
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGCASSAVE", &pending)
+        .unwrap();
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let source = file::read(&mut session).unwrap();
+    assert!(matches!(
+        source.configuration.validate().unwrap().active,
+        ActiveConfiguration::Applied(_)
+    ));
+}
+
+#[test]
 fn first_file_publication_preserves_unrelated_records_and_repeat_is_read_only() {
     use ibcmd_filedb::{
         Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,

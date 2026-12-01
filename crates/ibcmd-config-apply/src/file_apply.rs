@@ -1,5 +1,6 @@
 //! Configuration publication in a closed File base, without platform executables.
 
+mod initial;
 mod tables;
 
 use std::path::{Path, PathBuf};
@@ -114,12 +115,15 @@ fn infer_profile(snapshot: &ConfigurationSnapshot) -> Result<BootstrapProfile> {
 /// The backend consumes a shared semantic plan; it does not manufacture schema
 /// or service changes by copying staging rows or interpreting SQL strings.
 pub fn apply_plan(
-    session: WriteSession,
+    mut session: WriteSession,
     source: &FileSnapshot,
     plan: &PublicationPlan,
 ) -> Result<FileApplyReport> {
     source.require_current(&session)?;
     plan.require_source(&source.configuration)?;
+    if source.configuration.validate()?.is_first_application() {
+        initial::require_environment(&mut session, &source.configuration)?;
+    }
     let output = plan.output();
     output.validate()?;
     ensure!(
