@@ -443,8 +443,15 @@ fn an_empty_row_folder_exports_the_same_native_default_as_an_empty_infobase() {
                 .unwrap()
         };
         ok(&run(&out));
-        assert_eq!(masked(&out), masked(&file_export), "{version}/{language}");
-        assert_eq!(files(&out).len(), 3);
+        let mut actual = masked(&out);
+        let manifest: serde_json::Value =
+            serde_json::from_str(&actual.remove("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["tables"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["tables"][0]["rows"], serde_json::json!([]));
+        assert_eq!(manifest["source_assets"]["status"], "complete");
+        assert_eq!(manifest["source_assets"]["expected"], 0);
+        assert_eq!(actual, masked(&file_export), "{version}/{language}");
+        assert_eq!(files(&out).len(), 4); // Three source files plus the dump's diagnostic manifest.
         // Unknown files do not turn a malformed snapshot into an empty Config.
         fs::write(rows.join("unrecognized.bin"), b"not a stored row").unwrap();
         let bad = dir.join("bad");
