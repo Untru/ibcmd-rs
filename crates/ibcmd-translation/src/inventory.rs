@@ -190,7 +190,7 @@ pub(crate) fn preview_selected(
     };
     let selected_files = tree.entries().iter().filter(|file: &&SourceEntry| {
         if file.kind() == SourceKind::Module {
-            !nstr_targets.is_empty()
+            !nstr_targets.is_empty() && include(TranslationResourceKind::Module)
         } else {
             !caption_targets.is_empty()
         }

@@ -578,12 +578,16 @@ export async function activate(context: vscode.ExtensionContext) {
           profile: profile.id,
           targetLanguage,
         });
-        const parts = result.inventory.interface_parts?.[
-          targetLanguage.toLowerCase()
-        ];
+        const parts =
+          result.inventory.interface_parts?.[targetLanguage.toLowerCase()];
+        const partsLabel = parts
+          ?.map((part) => (part === "captions" ? "Подписи" : "Строки НСтр"))
+          .join(" · ");
         if (!result.inventory.entries.length) {
           void vscode.window.showInformationMessage(
-            "Нет элементов перевода в настроенной области.",
+            partsLabel
+              ? `Нет элементов перевода в настроенной области (${partsLabel}).`
+              : "Нет элементов перевода в настроенной области.",
           );
           return;
         }
@@ -601,9 +605,7 @@ export async function activate(context: vscode.ExtensionContext) {
             entry,
           })),
           {
-            title: parts
-              ?.map((part) => (part === "captions" ? "Подписи" : "Строки НСтр"))
-              .join(" · "),
+            title: partsLabel,
             placeHolder: "Изменения, пропуски и конфликты перевода",
             matchOnDescription: true,
             matchOnDetail: true,

@@ -20,7 +20,7 @@ use ibcmd_translation::{
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
-    source_tree::{ReaderLimits, SourceEntry, SourceTree, SourceTreeWriter},
+    source_tree::{ReaderLimits, SourceEntry, SourceKind, SourceTree, SourceTreeWriter},
 };
 use serde::{Deserialize, Serialize};
 
@@ -722,6 +722,10 @@ fn translate_interface(
     }
     let mut entries = Vec::with_capacity(tree.entries().len());
     for entry in tree.entries() {
+        if entry.kind() != SourceKind::Module {
+            entries.push(entry.clone());
+            continue;
+        }
         let resource = translation_resource(options.format, options.owners[0], entry.path())?;
         let Some(resource) =
             resource.filter(|resource| resource.kind == TranslationResourceKind::Module)

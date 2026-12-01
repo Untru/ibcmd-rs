@@ -434,6 +434,36 @@ fn named_profiles_select_parts_on_edt_and_designer_and_keep_them_in_cf() {
 }
 
 #[test]
+fn nstr_only_write_ignores_unselected_caption_addresses() {
+    let scratch = crate::common::temp_dir("translation-profile-nstr-only");
+    let source = scratch.join("xml");
+    make_xml(&source);
+    make_dictionaries(&scratch);
+    let config = profiles(&scratch);
+    let inactive = "CommonModules/Outside .xml";
+    write(&source, inactive, "<Unselected/>");
+
+    let preview = report(
+        named(&config, "locale-xml").args(["--target-language", "ro", "--strict", "--dry-run"]),
+        true,
+    );
+    let output = scratch.join("translated");
+    let applied = report(
+        named(&config, "locale-xml")
+            .args(["--target-language", "ro", "--strict", "--output"])
+            .arg(&output),
+        true,
+    );
+    assert_eq!(applied["inventory"], preview["inventory"]);
+    assert_eq!(fs::read(output.join(inactive)).unwrap(), b"<Unselected/>");
+    assert!(
+        fs::read_to_string(output.join(Format::Xml.module("Portable")))
+            .unwrap()
+            .contains("Comandă %1")
+    );
+}
+
+#[test]
 fn inline_selection_matches_profile_and_legacy_selection_reports_caption_conflict() {
     let scratch = crate::common::temp_dir("translation-profile-inline");
     let source = scratch.join("xml");

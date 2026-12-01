@@ -37,7 +37,7 @@
 | `infobase` | `--pid`, `-p` · `--remote`, `-r` |
 | `infobase create` | `--restore`, `--apply` |
 | `infobase config export` | `--file`, `-f` · `--archive`, `-A` · `--base` или `--sync` вместе с `--extension` |
-| `infobase config export info`, `status`, `objects` | `--extension`, `-e` · `--archive`, `-A` для `objects` |
+| `infobase config export info`, `status`, `objects` | `--extension`, `-e` · `--archive`, `-A` и `--ignore-unresolved-refs` для `objects` |
 | `infobase config import` | `--out`, `-o` · `--threads`, `-T` |
 | `infobase config import files` | `--extension`, `-e` · `--archive` |
 | `infobase config save` | `--extension`, `-e` |
