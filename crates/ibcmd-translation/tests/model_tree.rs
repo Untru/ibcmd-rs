@@ -246,6 +246,86 @@ fn designer_default_language_requires_local_or_inherited_registration() {
 }
 
 #[test]
+fn model_translation_preserves_nested_templates_when_the_report_moves() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionary = temp.path().join("src/Reports/Report");
+    std::fs::create_dir_all(&dictionary).unwrap();
+    std::fs::write(
+        dictionary.join("Report_en.trans"),
+        "Name=LedgerReport\nTemplate.Schema.Name=UnexpectedRename\n",
+    )
+    .unwrap();
+    let projects = [DictionaryProject::read(temp.path(), "Base").unwrap()];
+    let designer_report = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Report><Properties><Name>Report</Name></Properties><ChildObjects><Template>Schema</Template></ChildObjects></Report></MetaDataObject>"#;
+    let designer_template = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <Template><Properties><Name>Schema</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Schema caption</v8:content></v8:item></Synonym><TemplateType>DataCompositionSchema</TemplateType></Properties></Template>
+</MetaDataObject>"#;
+    let edt_template = "<templates><name>Schema</name><synonym><key>en</key><value>Schema caption</value></synonym><templateType>DataCompositionSchema</templateType></templates>";
+    let edt_report = format!("<Report><name>Report</name>{edt_template}</Report>");
+    let schema = r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <parameter><name>Caption</name><title><v8:item><v8:lang>en</v8:lang><v8:content>Display caption</v8:content></v8:item></title></parameter>
+</DataCompositionSchema>"#;
+    let designer_config =
+        DESIGNER_CONFIGURATION.replace("<Catalog>CorpusList</Catalog>", "<Report>Report</Report>");
+    let edt_config = EDT_CONFIGURATION.replace(
+        "<catalogs>Catalog.CorpusList</catalogs>",
+        "<reports>Report.Report</reports>",
+    );
+    let designer = tree(&[
+        ("Configuration.xml", &designer_config),
+        ("Languages/English.xml", DESIGNER_LANGUAGE),
+        ("Reports/Report.xml", designer_report),
+        ("Reports/Report/Templates/Schema.xml", designer_template),
+        ("Reports/Report/Templates/Schema/Ext/Template.xml", schema),
+    ]);
+    let edt = tree(&[
+        ("src/Configuration/Configuration.mdo", &edt_config),
+        ("src/Reports/Report/Report.mdo", &edt_report),
+        ("src/Reports/Report/Templates/Schema/Template.dcs", schema),
+    ]);
+    let translate = |format, source| {
+        translate_model_trees(
+            &[ModelTreeInput {
+                owner: "Base",
+                base_owner: None,
+                format,
+                source,
+            }],
+            &projects,
+            &options(),
+        )
+        .unwrap()
+    };
+    let designer_result = translate(DesignerXml, &designer);
+    let designer = &designer_result.trees[0];
+    assert!(text(designer, "Reports/LedgerReport.xml").contains("<Name>LedgerReport</Name>"));
+    assert_eq!(
+        text(designer, "Reports/LedgerReport/Templates/Schema.xml"),
+        designer_template
+    );
+    assert_eq!(
+        text(
+            designer,
+            "Reports/LedgerReport/Templates/Schema/Ext/Template.xml"
+        ),
+        schema
+    );
+    let edt_result = translate(Edt, &edt);
+    let edt = &edt_result.trees[0];
+    assert_eq!(
+        text(edt, "src/Reports/LedgerReport/LedgerReport.mdo"),
+        edt_report.replace("<name>Report</name>", "<name>LedgerReport</name>")
+    );
+    assert_eq!(
+        text(
+            edt,
+            "src/Reports/LedgerReport/Templates/Schema/Template.dcs"
+        ),
+        schema
+    );
+}
+
+#[test]
 fn translates_both_formats_to_the_same_metadata_identity_references() {
     let temp = tempfile::tempdir().unwrap();
     let dictionaries = [dictionary(&temp)];
