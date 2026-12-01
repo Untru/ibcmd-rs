@@ -1,9 +1,11 @@
 # Tasks — #817
 
-- [ ] 1. Audit all declared command/backend routes and process call sites;
+- [x] 1. Audit all declared command/backend routes and process call sites;
   link existing open work without taking over another assignee.
-- [ ] 2. Implement atomic multi-table File publication with failing-first,
+- [x] 2. Implement atomic multi-table File publication with failing-first,
   invalid-later-target, late-refusal, growth and single-table compatibility tests.
+  Evidence: [verification](evidence/file-publication-verification.md), source
+  `3211a468`, 56 FileDB tests, full CI 37/37 and independent APPROVE.
 - [ ] 3. Define and extract the backend-independent apply snapshot and plan
   from the measured MSSQL semantics without weakening admission or recovery.
 - [ ] 4. Implement own File apply, including service state and restructuring;
