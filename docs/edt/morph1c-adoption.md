@@ -304,3 +304,34 @@ lossy CURRENT binary64 values with the full projected counterpart binding.
 Lexical layout does not substitute saved numeric values after an edit.
 These focused corrections do not establish complete installed-EDT, native import
 or large-corpus acceptance; the milestone gates remain separate.
+
+## Milestone 0.8 `1c-fixtures` parity and direct EDT import
+
+Full coverage testing against `tests/fixtures/1c-fixtures` (8.3.27.2214 XML 2.20
+and 8.5.1.1150 XML 2.21) and authentic EDT `2025.2.3+30` closed the remaining
+typed source parity gaps:
+
+- Orphan `Catalog.Characteristics` with omitted `characteristicTypes` or
+  `characteristicValues` in EDT.
+- `InformationRegister.Resource.BinaryDataStorageLocationUse` (8.3.26+) and
+  `BinaryData` primitive / `BinaryDataQualifiers` ↔ `binaryQualifiers`.
+- `Configuration.usedMobileApplicationFunctionalities/permissionMessage`
+  (omitting the `Biometrics` default in EDT while preserving localized
+  descriptions).
+- `ClientApplicationInterface.xml` panel `<height>` (omitting default `1` in EDT).
+- Legacy `Interfaces/<Name>.xml` ↔ `unknown/Interfaces/<Name>.xml` paired
+  1-to-1 with `Configuration` `ChildObjects` `<Interface>` / `<interfaces>`
+  and validated against descriptor `<Name>` and UUID.
+- Form controls: `PlannerField` (control + events), `ChartField`/`GanttChartField`
+  `maxWidth`/`maxHeight`, `HTMLDocumentField` `border`, `GraphicalSchemaField`
+  `borderColor`, and plain `Table` `hierarchyPanelLocation` / `allowRootChoice` /
+  `choiceFoldersAndItems`.
+- Empty `Role` (`Ext/Rights.xml` / `Rights.rights`) and `XDTOPackage`
+  (`Ext/Package.bin` / `Package.xdto`) optional sidecars, plus `BusinessProcess`
+  flowchart item pictures (`Ext/Flowchart/Items/<Item>/Picture.<ext>`).
+- Direct EDT import (`infobase config import --source-format edt --source-profile <profile>`
+  and `infobase create --import <dir> --source-format edt --source-profile <profile>`)
+  validates and converts the EDT project into an ephemeral private staging tree
+  before opening or creating any File (`.1CD`), MSSQLServer, or PostgreSQL
+  infobase, failing closed with the offending path on error and removing the
+  ephemeral stage automatically on completion.

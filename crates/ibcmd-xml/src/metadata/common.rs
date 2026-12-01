@@ -649,6 +649,7 @@ fn decode_configuration_envelope_with_policy(
             "ExternalDataSource",
             "IntegrationService",
             "PaletteColor",
+            "WebSocketClient",
         ],
         shape_policy,
     )

@@ -630,6 +630,7 @@ mod xml_copy_tests {
             script_output: None,
             stage_mode: InfobaseImportStageMode::Auto,
             verify: InfobaseImportVerify::Auto,
+            edt_source_profile: None,
             source_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/file-infobase/tiny-source"),
         }

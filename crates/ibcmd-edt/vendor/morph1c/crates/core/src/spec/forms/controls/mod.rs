@@ -263,6 +263,10 @@ static REGISTRY: &[FormControlRegistration] = &[
         ctor: form_field::pdf_document_field,
     },
     FormControlRegistration {
+        kind: "PlannerField",
+        ctor: form_field::planner_field,
+    },
+    FormControlRegistration {
         kind: "RadioButtonField",
         ctor: radio_button::radio_button_field,
     },

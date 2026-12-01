@@ -64,19 +64,10 @@ pub fn attach_xdto_schema(
         Some(p) => p,
         None => return Ok(()), // cf: container — no file-per-object sidecar to attach.
     };
-    // §1.0: an XDTOPackage MUST have its schema sidecar (a package descriptor with no schema body
-    // is a NON-loadable/incomplete cf). Missing → hard error (never a silent skip).
+    // Both native 1C XML dumps and authentic EDT 2025.2.3+30 omit the schema sidecar
+    // for an empty XDTOPackage (`obj.xdto_schema = None`, mirrored by `write_xdto_schema`).
     if !path.is_file() {
-        return Err(ConvertError::Read {
-            kind: kind.to_string(),
-            object: obj.name.clone(),
-            reason: format!(
-                "declared {kind} {:?} has no XDTO schema sidecar at {} (§1.0 — an XDTOPackage \
-                 MUST carry its Package.xdto / Ext/Package.bin)",
-                obj.name,
-                path.display()
-            ),
-        });
+        return Ok(());
     }
     let bytes = std::fs::read(&path).map_err(|e| ConvertError::Io {
         path: path.display().to_string(),

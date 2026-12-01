@@ -141,6 +141,12 @@ pub const F_COMPLEX_SETTINGS_VIEW_MODE: FieldId = FieldId(73);
 /// Форма «ТаблицаСопоставления»: EDT `title→titleTextColor→visible`, Designer
 /// `Title→TitleTextColor→CommandSet` (Style.ПоясняющийТекст ⟷ style:ПоясняющийТекст).
 pub const F_TITLE_TEXT_COLOR: FieldId = FieldId(212);
+/// `hierarchyPanelLocation` (8.5+, Designer `HierarchyPanelLocation`) — Symmetric Enum.
+pub const F_HIERARCHY_PANEL_LOCATION: FieldId = FieldId(213);
+/// `allowRootChoice` on plain (non-DynamicList) Table — Symmetric Bool.
+pub const F_TABLE_ALLOW_ROOT_CHOICE: FieldId = FieldId(214);
+/// `choiceFoldersAndItems` on plain (non-DynamicList) Table — Symmetric Enum.
+pub const F_TABLE_CHOICE_FOLDERS_AND_ITEMS: FieldId = FieldId(215);
 
 // -- поля DynamicListTableExtInfo (`form:DynamicListTableExtInfo`, LANE-F-10) --
 // Отдельное id-пространство (200+): эти поля живут в СОБСТВЕННОМ bag'е
@@ -363,6 +369,9 @@ fn build_body_fields() -> Vec<FieldSpec> {
         en(F_GROUP_HORIZONTAL_ALIGN, "groupHorizontalAlign"),
         en(F_GROUP_VERTICAL_ALIGN, "groupVerticalAlign"),
         en(F_CURRENT_ROW_USE, "currentRowUse"),
+        en(F_HIERARCHY_PANEL_LOCATION, "hierarchyPanelLocation"),
+        bl(F_TABLE_ALLOW_ROOT_CHOICE, "allowRootChoice"),
+        en(F_TABLE_CHOICE_FOLDERS_AND_ITEMS, "choiceFoldersAndItems"),
     ]
 }
 

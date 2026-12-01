@@ -859,7 +859,11 @@ pub struct InfobaseConfigImportArgs {
     pub stage_mode: InfobaseImportStageMode,
     /// Check the state the stage would leave against the tree first.
     pub verify: InfobaseImportVerify,
-    /// Root directory with hierarchical XML sources.
+    /// When set, `source_dir` is an EDT project converted in an ephemeral
+    /// private XML stage using this explicit EDT profile before touching the
+    /// target infobase (`--source-format edt --source-profile <profile>`).
+    pub edt_source_profile: Option<String>,
+    /// Root directory with hierarchical XML or EDT sources.
     pub source_dir: PathBuf,
 }
 

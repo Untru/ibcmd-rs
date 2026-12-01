@@ -765,13 +765,36 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
 }
 
 pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigImportReport> {
+    let original_source_dir = args.source_dir.clone();
+    let is_edt = args.edt_source_profile.is_some();
+    let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
+        let prepared = crate::conversion::prepare_edt_import_stage(&args.source_dir, profile)?;
+        let mut effective = args.clone();
+        effective.source_dir = prepared.stage_root().to_path_buf();
+        effective.source_version = effective.source_version.or(Some(prepared.source_version));
+        effective.edt_source_profile = None;
+        (Some(prepared), Some(effective))
+    } else {
+        (None, None)
+    };
+    let args = staged_args.as_ref().unwrap_or(args);
+
+    let finish_report = |mut report: InfobaseConfigImportReport| -> InfobaseConfigImportReport {
+        if is_edt {
+            report.format = "edt";
+            report.source_dir =
+                absolute_path(&original_source_dir).unwrap_or_else(|_| original_source_dir.clone());
+        }
+        report
+    };
+
     let config = resolve_connection(args.connection())?;
     if config.file_infobase.is_some() {
-        return crate::file_infobase::import(&config, args);
+        return crate::file_infobase::import(&config, args).map(finish_report);
     }
     if config.postgres()?.is_some() {
         refuse_postgres_files(args)?;
-        return crate::postgres_infobase::import(&config, args);
+        return crate::postgres_infobase::import(&config, args).map(finish_report);
     }
     ensure_mssql(&config.dbms)?;
 
@@ -826,7 +849,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     stage_args.verify = !matches!(args.verify, InfobaseImportVerify::Off);
     let report = crate::mssql::stage_source_objects(&stage_args)?;
 
-    Ok(InfobaseConfigImportReport {
+    Ok(finish_report(InfobaseConfigImportReport {
         operation: "infobase config import",
         backend: "mssql-configsave-stage",
         format: format_name(config.format),
@@ -850,7 +873,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         verification: report.verification,
         overrides: report.overrides,
         backup: None,
-    })
+    }))
 }
 
 /// The uuid of the configuration a tree describes (its `Configuration.xml`).
@@ -1744,6 +1767,7 @@ mod tests {
             script_output: Some(PathBuf::from(r"C:\temp\stage.sql")),
             stage_mode: InfobaseImportStageMode::Auto,
             verify: InfobaseImportVerify::Auto,
+            edt_source_profile: None,
             source_dir: PathBuf::from(r".\fixtures\source"),
         }
     }

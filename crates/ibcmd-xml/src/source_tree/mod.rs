@@ -303,15 +303,21 @@ impl SourceTree {
                 }
             }
         }
+        let mut provenance_uuids = BTreeMap::new();
         for e in &self.entries {
-            if let Some(u) = e.uuid
-                && let Some(old) = uuids.insert(u, e.path.clone())
-            {
-                return Err(SourceTreeError::UuidConflict {
-                    uuid: u,
-                    first: old,
-                    second: e.path.clone(),
-                });
+            if let Some(u) = e.uuid {
+                let scope = if e.path.as_str().starts_with(".ibcmd-provenance/") {
+                    &mut provenance_uuids
+                } else {
+                    &mut uuids
+                };
+                if let Some(old) = scope.insert(u, e.path.clone()) {
+                    return Err(SourceTreeError::UuidConflict {
+                        uuid: u,
+                        first: old,
+                        second: e.path.clone(),
+                    });
+                }
             }
         }
         Ok(())
