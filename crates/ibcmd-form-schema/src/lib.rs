@@ -8881,14 +8881,17 @@ pub fn form_table_counted_property_bag_bounds(fields: &[&str]) -> Option<(usize,
 pub struct FormTableSchema;
 
 impl FormTableSchema {
+    /// Standard command for clearing stored marks on a table.
+    pub const CLEAR_MARKS_COMMAND: &str = "ClearTableMarksAppearance";
+
     /// Profile omission applies to a table's command set, not other controls.
     pub fn writes_item_excluded_command(item_tag: &str, command: &str, xml_profile: &str) -> bool {
         item_tag != "Table" || Self::writes_excluded_command(command, xml_profile)
     }
 
-    /// XML 2.20 omits DeselectAll even when stored in the form.
+    /// XML 2.20 omits these table command exclusions even when stored.
     pub fn writes_excluded_command(command: &str, xml_profile: &str) -> bool {
-        xml_profile != "xml-2.20" || command != "DeselectAll"
+        xml_profile != "xml-2.20" || !matches!(command, "DeselectAll" | Self::CLEAR_MARKS_COMMAND)
     }
 
     const BASE_FIELD_COUNT: usize = 99;

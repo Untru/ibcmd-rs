@@ -17,41 +17,46 @@ use super::*;
 
 #[test]
 fn review_profile_omission_preserves_table_command_ownership() {
-    let mut item = opaque_radio_for_settings_test();
-    item.tag = "Table";
-    item.id = "17".to_owned();
-    item.name = "Rows".to_owned();
-    item.child_items.clear();
-    item.command_set_excluded_commands = vec!["DeselectAll"];
-    let mut items = vec![item];
-    retain_form_table_list_owned_commands(&mut items, &[], &BTreeMap::new(), None);
-    let mut ownership = BTreeMap::new();
-    collect_form_table_command_ownership(&items, &[], &BTreeMap::new(), &mut ownership);
-    assert!(!form_table_owns_button_standard_command(
-        "DeselectAll",
-        ibcmd_form_native::TABLE_DESELECT_ALL_UUID,
-        &ownership["17"]
-    ));
-    let mut button = items[0].clone();
-    button.tag = "Button";
-    button.command_record = Some(format!(
-        "{{17,{}}}",
-        ibcmd_form_native::TABLE_DESELECT_ALL_UUID
-    ));
-    button.command_name = Some("Form.Item.Rows.StandardCommand.DeselectAll".to_owned());
-    let mut buttons = vec![button];
-    withhold_form_button_commands_the_table_lacks(&mut buttons, &ownership);
-    assert_eq!(
-        buttons[0].command_name,
-        Some(format!("17:{}", ibcmd_form_native::TABLE_DESELECT_ALL_UUID))
-    );
-    let mut modern = items.clone();
-    retain_form_table_profile_commands(&mut buttons, "xml-2.20");
-    assert_eq!(buttons[0].command_set_excluded_commands, ["DeselectAll"]);
-    retain_form_table_profile_commands(&mut modern, "xml-2.21");
-    assert_eq!(modern[0].command_set_excluded_commands, ["DeselectAll"]);
-    retain_form_table_profile_commands(&mut items, "xml-2.20");
-    assert!(items[0].command_set_excluded_commands.is_empty());
+    let bindings = BTreeMap::new();
+    for (command, uuid) in [
+        ("DeselectAll", ibcmd_form_native::TABLE_DESELECT_ALL_UUID),
+        (
+            FormTableSchema::CLEAR_MARKS_COMMAND,
+            "daf40cdf-c477-48c5-9627-57d5450e1f3d",
+        ),
+    ] {
+        let mut item = opaque_radio_for_settings_test();
+        item.tag = "Table";
+        item.id = "17".to_owned();
+        item.name = "Rows".to_owned();
+        item.child_items.clear();
+        item.command_set_excluded_commands = vec![command];
+        let mut items = vec![item];
+        retain_form_table_list_owned_commands(&mut items, &[], &bindings, None);
+        let mut ownership = BTreeMap::new();
+        collect_form_table_command_ownership(&items, &[], &bindings, &mut ownership);
+        assert!(!form_table_owns_button_standard_command(
+            command,
+            uuid,
+            &ownership["17"]
+        ));
+
+        let mut button = items[0].clone();
+        button.tag = "Button";
+        button.command_record = Some(format!("{{17,{uuid}}}"));
+        button.command_name = Some(format!("Form.Item.Rows.StandardCommand.{command}"));
+        let mut buttons = vec![button];
+        withhold_form_button_commands_the_table_lacks(&mut buttons, &ownership);
+        assert_eq!(buttons[0].command_name, Some(format!("17:{uuid}")));
+
+        let mut modern = items.clone();
+        retain_form_table_profile_commands(&mut buttons, "xml-2.20", &[], &bindings);
+        assert_eq!(buttons[0].command_set_excluded_commands, [command]);
+        retain_form_table_profile_commands(&mut modern, "xml-2.21", &[], &bindings);
+        assert_eq!(modern[0].command_set_excluded_commands, [command]);
+        retain_form_table_profile_commands(&mut items, "xml-2.20", &[], &bindings);
+        assert!(items[0].command_set_excluded_commands.is_empty());
+    }
 }
 
 #[test]

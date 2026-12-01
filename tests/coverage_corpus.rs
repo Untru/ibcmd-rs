@@ -1910,6 +1910,74 @@ fn legacy_html_field_37_matches_native() {
 }
 
 #[test]
+fn raw_inapplicable_table_clear_marks_matches_complete_native_forms() {
+    let corpus = coverage_paths::root();
+    let witness = corpus.join("coverage-records/table-marks-appearance");
+    for (platform, version, corpus_name, storage_key, path) in [
+        (
+            "8.3.27.2214",
+            "2.20",
+            "corpus-erp-parity-regressions",
+            "cb4b3b5c-78a3-52c0-bb1c-431e1ff020f5.0",
+            "Catalogs/CovErpParityUseAlways/Forms/ListForm/Ext/Form.xml",
+        ),
+        (
+            "8.5.1.1529",
+            "2.21",
+            "corpus-navigation-commands",
+            "a09a3b31-b8f7-5291-8ac1-5ad446f44a59.0",
+            "CommonForms/CovTableOnlyDeselectAll/Ext/Form.xml",
+        ),
+    ] {
+        let scratch = TempDirectory::new();
+        let base = scratch.0.join("base.cf");
+        let patched = scratch.0.join("patched.cf");
+        let seed = corpus
+            .join("coverage")
+            .join(platform)
+            .join(corpus_name)
+            .join("configuration.cf.b64");
+        fs::write(&base, decode_base64(&fs::read(seed).unwrap())).unwrap();
+        let mut asset = std::ffi::OsString::from(format!("{storage_key}="));
+        asset.push(witness.join(format!("input-{version}.record")));
+        let overlay = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "overlay"])
+            .arg(base)
+            .arg(&patched)
+            .args(["--platform", platform, "--raw-asset"])
+            .arg(asset)
+            .output()
+            .unwrap();
+        assert!(overlay.status.success(), "{platform}: {overlay:?}");
+        let export = cf_export(&patched, &scratch.0.join("export"), version).unwrap();
+        let expected = fs::read(witness.join(format!("native-{version}.xml"))).unwrap();
+        assert!(
+            export.files.get(path) == Some(&expected),
+            "{platform}: {path}"
+        );
+    }
+}
+
+#[test]
+fn table_clear_marks_with_main_table_matches_native_class_and_combined() {
+    let root = coverage_paths::root().join("coverage/8.5.1.1529");
+    let path = "CommonForms/CovTableClearMarksWithMainTable/Ext/Form.xml";
+    for name in ["corpus-navigation-commands", "combined"] {
+        let set = root.join(name);
+        let scratch = TempDirectory::new();
+        let cf = scratch.0.join("native.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let export = cf_export(&cf, &scratch.0.join("export"), "2.21").unwrap();
+        let expected = fs::read(set.join("native").join(path)).unwrap();
+        assert!(export.files.get(path) == Some(&expected), "{name}: {path}");
+    }
+}
+
+#[test]
 fn variant_files_are_attributed_by_object() {
     // `Catalogs/CovX.xml` and `Catalogs/CovX/…` belong to CovX; everything
     // outside the collection belongs to the configuration itself.
