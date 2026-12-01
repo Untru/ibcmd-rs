@@ -1,8 +1,13 @@
 //! Storage formats and ordered lookup for 1C translation projects.
 
+mod inventory;
 mod properties;
 mod settings;
 
+pub use inventory::{
+    DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
+    TranslationLocation, preview,
+};
 pub use settings::StoragePreferences;
 
 use quick_xml::Reader;

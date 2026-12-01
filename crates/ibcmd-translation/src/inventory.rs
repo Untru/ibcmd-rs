@@ -1,0 +1,503 @@
+use crate::{
+    DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, TranslationEntry, resolve,
+};
+use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resources};
+use ibcmd_xml::source_tree::{SourceKind, SourcePath, SourceTree};
+use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+pub struct PreviewOptions<'a> {
+    pub format: TranslationSourceFormat,
+    /// The source owner, followed by any explicitly inherited owners.
+    pub owners: &'a [&'a str],
+    pub domain: Domain,
+    pub source_language: &'a str,
+    pub target_languages: &'a [&'a str],
+    pub storages: &'a [Storage],
+    pub key_case: KeyCase,
+    /// Logical path prefixes. An empty slice inventories the entire tree.
+    pub scopes: &'a [&'a str],
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewStatus {
+    Translated,
+    Unchanged,
+    Missing,
+    MissingSource,
+    Empty,
+    Conflict,
+    Unsupported,
+    ReadError,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct TranslationLocation {
+    pub owner: String,
+    pub resource: String,
+    pub key: Option<String>,
+    pub source_path: String,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct DictionaryLocation {
+    pub path: PathBuf,
+    pub line: usize,
+    pub key: String,
+}
+
+impl From<&TranslationEntry> for DictionaryLocation {
+    fn from(entry: &TranslationEntry) -> Self {
+        Self {
+            path: entry.file.clone(),
+            line: entry.line,
+            key: entry.key.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct PreviewEntry {
+    pub location: TranslationLocation,
+    pub target_language: Option<String>,
+    pub source: Option<String>,
+    pub previous: Option<String>,
+    pub value: Option<String>,
+    pub status: PreviewStatus,
+    pub dictionary: Vec<DictionaryLocation>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct Inventory {
+    pub entries: Vec<PreviewEntry>,
+}
+
+impl fmt::Display for Inventory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for entry in &self.entries {
+            write!(
+                f,
+                "{:?} {} {}",
+                entry.status, entry.location.owner, entry.location.resource
+            )?;
+            if let Some(key) = &entry.location.key {
+                write!(f, " {key}")?;
+            }
+            if let Some(lang) = &entry.target_language {
+                write!(f, " [{lang}]")?;
+            }
+            if let Some(value) = &entry.value {
+                write!(f, " -> {value:?}")?;
+            }
+            if let Some(detail) = &entry.detail {
+                write!(f, " ({detail})")?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+/// Read a previously validated source tree. Inventory never writes to that
+/// tree or to a project dictionary.
+pub fn preview(
+    tree: &SourceTree,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Result<Inventory, String> {
+    let owner = options.owners.first().ok_or("missing translation owner")?;
+    let source_language = options.source_language.to_ascii_lowercase();
+    if !crate::language_code(&source_language) || options.target_languages.is_empty() {
+        return Err("a valid source language and target languages are required".into());
+    }
+    let mut targets = options
+        .target_languages
+        .iter()
+        .map(|lang| lang.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    if targets
+        .iter()
+        .any(|lang| !crate::language_code(lang) || *lang == source_language)
+    {
+        return Err(
+            "target language codes must be valid and differ from the source language".into(),
+        );
+    }
+    targets.sort();
+    targets.dedup();
+    let resources = translation_resources(
+        options.format,
+        owner,
+        tree.entries().iter().map(|entry| entry.path()),
+    )
+    .map_err(|err| err.to_string())?;
+    let mut physical = resources
+        .iter()
+        .map(|(resource, path)| (path, resource))
+        .collect::<BTreeMap<_, _>>();
+    let mut entries = Vec::new();
+    for file in tree.entries() {
+        let Some(resource) = physical.remove(file.path()) else {
+            let raw = file.path().as_str();
+            let scope_path = raw.strip_prefix("src/").unwrap_or(raw);
+            if matches!(
+                file.kind(),
+                SourceKind::Module | SourceKind::Form | SourceKind::Template
+            ) && in_scope(scope_path, options.scopes)
+            {
+                entries.push(file_diagnostic(
+                    owner,
+                    file.path(),
+                    file.path().as_str(),
+                    PreviewStatus::Unsupported,
+                    "resource layout has no dictionary address",
+                ));
+            }
+            continue;
+        };
+        let context = resource.dictionary_path.as_str();
+        if !in_scope(context, options.scopes) {
+            continue;
+        }
+        if resource.kind == TranslationResourceKind::Module {
+            entries.push(file_diagnostic(
+                owner,
+                file.path(),
+                context,
+                PreviewStatus::Unsupported,
+                "BSL string and symbol extraction is unavailable",
+            ));
+            continue;
+        }
+        if resource.kind == TranslationResourceKind::Form && options.domain == Domain::Model {
+            entries.push(file_diagnostic(
+                owner,
+                file.path(),
+                context,
+                PreviewStatus::Unsupported,
+                "model form symbols have no verified extraction",
+            ));
+            continue;
+        }
+        match read_fields(file.bytes(), options, resource.kind) {
+            Ok(fields) => {
+                for (key, variants) in fields {
+                    for target in &targets {
+                        let mut entry = PreviewEntry {
+                            location: TranslationLocation {
+                                owner: (*owner).to_owned(),
+                                resource: context.to_owned(),
+                                key: Some(key.clone()),
+                                source_path: file.path().as_str().to_owned(),
+                            },
+                            target_language: Some(target.clone()),
+                            source: None,
+                            previous: variants.get(target).cloned(),
+                            value: None,
+                            status: PreviewStatus::MissingSource,
+                            dictionary: Vec::new(),
+                            detail: None,
+                        };
+                        if let Some(source) = variants.get(&source_language) {
+                            entry.source = Some(source.clone());
+                            let request = Lookup {
+                                domain: options.domain,
+                                language: target,
+                                owners: options.owners,
+                                storages: options.storages,
+                                key_case: options.key_case,
+                                context: Some((context, &key)),
+                                source,
+                            };
+                            apply_lookup(&mut entry, resolve(projects, &request));
+                        }
+                        entries.push(entry);
+                    }
+                }
+            }
+            Err(reason) => entries.push(file_diagnostic(
+                owner,
+                file.path(),
+                context,
+                PreviewStatus::ReadError,
+                &reason,
+            )),
+        }
+    }
+    entries.sort_by(|a, b| {
+        (
+            &a.location.resource,
+            &a.location.key,
+            &a.target_language,
+            &a.location.source_path,
+        )
+            .cmp(&(
+                &b.location.resource,
+                &b.location.key,
+                &b.target_language,
+                &b.location.source_path,
+            ))
+    });
+    Ok(Inventory { entries })
+}
+
+fn apply_lookup(entry: &mut PreviewEntry, outcome: Outcome<'_>) {
+    entry.status = match outcome {
+        Outcome::Missing => PreviewStatus::Missing,
+        Outcome::Empty(origins) => {
+            entry.dictionary = origins.into_iter().map(DictionaryLocation::from).collect();
+            PreviewStatus::Empty
+        }
+        Outcome::Translated(translation) => {
+            entry.value = Some(translation.value.clone());
+            entry.dictionary.push(translation.into());
+            if entry.value == entry.previous {
+                PreviewStatus::Unchanged
+            } else {
+                PreviewStatus::Translated
+            }
+        }
+        Outcome::Conflict(origins) => {
+            entry.dictionary = origins.into_iter().map(DictionaryLocation::from).collect();
+            PreviewStatus::Conflict
+        }
+    };
+}
+
+fn in_scope(context: &str, scopes: &[&str]) -> bool {
+    scopes.is_empty()
+        || scopes.iter().any(|scope| {
+            context == *scope
+                || context
+                    .strip_prefix(scope)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+fn file_diagnostic(
+    owner: &str,
+    path: &SourcePath,
+    resource: &str,
+    status: PreviewStatus,
+    detail: &str,
+) -> PreviewEntry {
+    PreviewEntry {
+        location: TranslationLocation {
+            owner: owner.to_owned(),
+            resource: resource.to_owned(),
+            key: None,
+            source_path: path.as_str().to_owned(),
+        },
+        target_language: None,
+        source: None,
+        previous: None,
+        value: None,
+        status,
+        dictionary: Vec::new(),
+        detail: Some(detail.to_owned()),
+    }
+}
+
+type Fields = BTreeMap<String, BTreeMap<String, String>>;
+
+fn read_fields(
+    bytes: &[u8],
+    options: &PreviewOptions<'_>,
+    kind: TranslationResourceKind,
+) -> Result<Fields, String> {
+    let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
+    let root = document.root();
+    let mut fields = Fields::new();
+    match (kind, options.domain) {
+        (TranslationResourceKind::Metadata, Domain::Interface) => {
+            add_fields(
+                &mut fields,
+                options.format,
+                metadata_properties(root, options.format)?,
+                None,
+            )?;
+        }
+        (TranslationResourceKind::Metadata, Domain::Model) => {
+            let properties = metadata_properties(root, options.format)?;
+            if let Some(name) =
+                children(properties).find(|item| item.name().local().eq_ignore_ascii_case("name"))
+            {
+                fields.insert(
+                    "Name".into(),
+                    BTreeMap::from([(
+                        options.source_language.to_ascii_lowercase(),
+                        leaf_text(name)?,
+                    )]),
+                );
+            }
+        }
+        (TranslationResourceKind::Form, Domain::Interface) => {
+            if root.name().local() != "Form" {
+                return Err("expected a Form document".into());
+            }
+            add_fields(&mut fields, options.format, root, None)?;
+            let mut pending = vec![root];
+            while let Some(parent) = pending.pop() {
+                for child in children(parent) {
+                    if let Some(prefix) = form_member(options.format, parent, child)? {
+                        add_fields(&mut fields, options.format, child, Some(&prefix))?;
+                    }
+                    pending.push(child);
+                }
+            }
+        }
+        _ => (),
+    }
+    Ok(fields)
+}
+
+fn metadata_properties(
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+) -> Result<&XmlElement, String> {
+    match format {
+        TranslationSourceFormat::Edt => Ok(root),
+        TranslationSourceFormat::DesignerXml => {
+            if root.name().local() != "MetaDataObject" {
+                return Err("expected a MetaDataObject descriptor".into());
+            }
+            children(root)
+                .next()
+                .and_then(|object| child(object, "Properties"))
+                .ok_or_else(|| "missing descriptor Properties".into())
+        }
+    }
+}
+
+fn form_member(
+    format: TranslationSourceFormat,
+    parent: &XmlElement,
+    element: &XmlElement,
+) -> Result<Option<String>, String> {
+    let class = match format {
+        TranslationSourceFormat::Edt => match element.name().local() {
+            "items" => "Item",
+            "attributes" => "Attribute",
+            "commands" => "Command",
+            _ => return Ok(None),
+        },
+        TranslationSourceFormat::DesignerXml => {
+            match (parent.name().local(), element.name().local()) {
+                ("ChildItems", _) => "Item",
+                ("Attributes", "Attribute") => "Attribute",
+                ("Commands", "Command") => "Command",
+                _ => return Ok(None),
+            }
+        }
+    };
+    if !children(element).any(|field| canonical_field(field.name().local()).is_some()) {
+        return Ok(None);
+    }
+    let name = match format {
+        TranslationSourceFormat::Edt => child(element, "name").map(leaf_text).transpose()?,
+        TranslationSourceFormat::DesignerXml => element.attributes().iter().find_map(|attr| {
+            matches!(attr.kind(), AttributeKind::Ordinary(name) if name.local() == "name")
+                .then(|| attr.value().to_owned())
+        }),
+    };
+    let name = name
+        .filter(|name| !name.is_empty())
+        .ok_or("localized form member has no name")?;
+    Ok(Some(format!("{class}.{name}")))
+}
+
+fn canonical_field(name: &str) -> Option<&'static str> {
+    match name {
+        "synonym" | "Synonym" => Some("Synonym"),
+        "title" | "Title" => Some("Title"),
+        "toolTip" | "ToolTip" => Some("ToolTip"),
+        "extendedPresentation" | "ExtendedPresentation" => Some("ExtendedPresentation"),
+        "explanation" | "Explanation" => Some("Explanation"),
+        _ => None,
+    }
+}
+
+fn add_fields(
+    fields: &mut Fields,
+    format: TranslationSourceFormat,
+    element: &XmlElement,
+    prefix: Option<&str>,
+) -> Result<(), String> {
+    for field in children(element) {
+        let Some(name) = canonical_field(field.name().local()) else {
+            continue;
+        };
+        let key = prefix.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}.{name}"));
+        let slots = fields.entry(key.clone()).or_default();
+        match format {
+            TranslationSourceFormat::Edt => save_pair(slots, field, "key", "value", &key)?,
+            TranslationSourceFormat::DesignerXml => {
+                for item in children(field) {
+                    if item.name().local() != "item" {
+                        return Err(format!("unexpected localized item in {key}"));
+                    }
+                    save_pair(slots, item, "lang", "content", &key)?;
+                }
+            }
+        }
+        if slots.is_empty() {
+            fields.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+fn save_pair(
+    slots: &mut BTreeMap<String, String>,
+    container: &XmlElement,
+    lang_tag: &str,
+    text_tag: &str,
+    key: &str,
+) -> Result<(), String> {
+    let lang = child(container, lang_tag).map(leaf_text).transpose()?;
+    let text = child(container, text_tag).map(leaf_text).transpose()?;
+    match (lang, text) {
+        (Some(lang), Some(text)) if !lang.trim().is_empty() => {
+            if slots
+                .insert(lang.trim().to_ascii_lowercase(), text)
+                .is_some()
+            {
+                return Err(format!("multiple localized values for {key} in {lang}"));
+            }
+        }
+        (None, None) if children(container).next().is_none() => (),
+        _ => return Err(format!("incomplete localized value for {key}")),
+    }
+    Ok(())
+}
+
+fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+    element.children().iter().filter_map(|node| match node {
+        XmlNode::Element(element) => Some(element),
+        _ => None,
+    })
+}
+
+fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+    children(element).find(|candidate| candidate.name().local() == name)
+}
+
+fn leaf_text(element: &XmlElement) -> Result<String, String> {
+    let mut text = String::new();
+    for node in element.children() {
+        match node {
+            XmlNode::Text(value) => text.push_str(value.value()),
+            XmlNode::CData(value) => text.push_str(value.value()),
+            XmlNode::Element(_) => {
+                return Err(format!("expected plain text in {}", element.name().local()));
+            }
+            _ => (),
+        }
+    }
+    Ok(text)
+}
