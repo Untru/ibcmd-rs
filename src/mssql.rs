@@ -3743,19 +3743,7 @@ pub fn import_target_state(
         config_rows: i64,
         configuration_rows: i64,
     }
-    let sql_password = resolve_sqlcmd_password(
-        args.sql_user.as_deref(),
-        args.sql_pwd.as_deref(),
-        &args.sql_pwd_env,
-    );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
-        args.bcp_executable.as_deref(),
-        &args.server,
-        args.sql_user.as_deref(),
-        sql_password.as_deref(),
-        &args.sql_pwd_env,
-    )?;
+    let sql = source_stage_sql(args)?;
     let query = format!(
         "SET NOCOUNT ON; USE {db}; SELECT COUNT_BIG(*) AS config_rows, COUNT_BIG(CASE WHEN FileName = N'{uuid}' THEN 1 END) AS configuration_rows FROM dbo.Config FOR JSON PATH;",
         db = quote_ident(&args.database),
@@ -3853,19 +3841,7 @@ fn refuse_existing_stage(
     let sql = match sql_override {
         Some(sql) => sql,
         None => {
-            let password = resolve_sqlcmd_password(
-                args.sql_user.as_deref(),
-                args.sql_pwd.as_deref(),
-                &args.sql_pwd_env,
-            );
-            owned = stage_sql(
-                args.sqlcmd.as_deref(),
-                args.bcp_executable.as_deref(),
-                &args.server,
-                args.sql_user.as_deref(),
-                password.as_deref(),
-                &args.sql_pwd_env,
-            )?;
+            owned = source_stage_sql(args)?;
             &owned
         }
     };
@@ -3936,11 +3912,6 @@ fn stage_source_objects_patch(
     let source = original
         .cloned()
         .unwrap_or_else(|| MetadataSourceContext::new(args.source_root.clone()));
-    let sql_password = resolve_sqlcmd_password(
-        args.sql_user.as_deref(),
-        args.sql_pwd.as_deref(),
-        &args.sql_pwd_env,
-    );
     // `--script-only` with the base rows in files reaches no database at all
     // (and needs no login).
     let offline = args.script_only && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_some();
@@ -3950,14 +3921,7 @@ fn stage_source_objects_patch(
     } else if let Some(sql) = sql_override {
         sql
     } else {
-        stage_sql(
-            args.sqlcmd.as_deref(),
-            args.bcp_executable.as_deref(),
-            &args.server,
-            args.sql_user.as_deref(),
-            sql_password.as_deref(),
-            &args.sql_pwd_env,
-        )?
+        source_stage_sql(args)?
     };
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
     // What the target's rows cannot carry is built from the tree: the
@@ -8734,9 +8698,26 @@ fn resolve_sqlcmd_password(
         .or_else(|| std::env::var(password_env).ok())
 }
 
-/// The SQL handle of a staging command: the built-in client, or sqlcmd (and
-/// bcp) when `--sqlcmd` names them. The certificate is trusted, as the
-/// `sqlcmd -C` of the 0.2 path did.
+/// Preserve the import certificate policy for target inspection and either
+/// staging mode, through both the built-in client and sqlcmd.
+pub(crate) fn source_stage_sql(args: &MssqlStageSourceObjectsArgs) -> Result<SqlExec> {
+    let password = resolve_sqlcmd_password(
+        args.sql_user.as_deref(),
+        args.sql_pwd.as_deref(),
+        &args.sql_pwd_env,
+    );
+    stage_sql_with_certificate_policy(
+        args.sqlcmd.as_deref(),
+        args.bcp_executable.as_deref(),
+        &args.server,
+        args.sql_user.as_deref(),
+        password.as_deref(),
+        &args.sql_pwd_env,
+        args.trust_server_certificate,
+    )
+}
+
+/// Diagnostic staging commands retain the explicit 0.2 `sqlcmd -C` policy.
 fn stage_sql(
     sqlcmd: Option<&Path>,
     bcp: Option<&Path>,

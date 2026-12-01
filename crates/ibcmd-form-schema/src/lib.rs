@@ -9079,6 +9079,14 @@ impl FormTableSchema {
         Self::DATA_PATH_SLOT
     }
 
+    /// A two-member metadata path ends in the tabular-section reference.
+    pub fn two_member_data_path_terminal<'a>(self, members: &[&'a str]) -> Option<&'a str> {
+        match members {
+            [count, _, terminal] if count.trim().parse::<usize>() == Ok(2) => Some(terminal),
+            _ => None,
+        }
+    }
+
     pub const fn row_picture_data_path_slot(self) -> usize {
         Self::ROW_PICTURE_DATA_PATH_SLOT
     }

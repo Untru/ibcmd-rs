@@ -2957,6 +2957,9 @@ pub struct MssqlStageSourceObjectsArgs {
     /// Environment variable containing the SQL password.
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
+    /// Trust the SQL Server certificate without validating its chain.
+    #[arg(long)]
+    pub trust_server_certificate: bool,
     /// Target database name.
     #[arg(long)]
     pub database: String,

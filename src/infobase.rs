@@ -864,6 +864,7 @@ fn build_import_stage_args(
         sql_user: config.db_user.clone(),
         sql_pwd: config.db_pwd.clone(),
         sql_pwd_env: args.db_pwd_env.clone(),
+        trust_server_certificate: args.trust_server_certificate,
         database: config.db_name.clone(),
         source_root: absolute_path(&args.source_dir)?,
         sqlcmd: args.sqlcmd.clone(),
@@ -2244,6 +2245,23 @@ mod tests {
             config.legacy_source_version().unwrap(),
             InfobaseConfigSourceVersion::V2_20
         );
+    }
+
+    #[test]
+    fn release_070_import_stage_keeps_the_certificate_policy() {
+        for trust in [false, true] {
+            let mut args = import_args();
+            args.trust_server_certificate = trust;
+            let config = resolve_connection(args.connection()).unwrap();
+            let stage = build_import_stage_args(&config, &args).unwrap();
+            assert_eq!(stage.trust_server_certificate, trust);
+            assert_eq!(
+                crate::mssql::source_stage_sql(&stage)
+                    .unwrap()
+                    .trust_server_certificate(),
+                trust
+            );
+        }
     }
 
     #[test]

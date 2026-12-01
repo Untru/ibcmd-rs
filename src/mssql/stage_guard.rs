@@ -799,56 +799,12 @@ fn normalize_native_import_tree_xml<'a>(
         changed = true;
     }
 
-    if text.contains("<StandardTabularSections>") && text.contains("<v8:lang/>") {
-        let src = if changed { out.as_str() } else { text };
-        let mut s = src.to_string();
-        let mut pos = 0usize;
-        while let Some(rel) = s[pos..].find("<xr:StandardTabularSection") {
-            let sec_start = pos + rel;
-            let Some(sec_end_rel) = s[sec_start..].find("</xr:StandardTabularSection>") else {
-                break;
-            };
-            let sec_end = sec_start + sec_end_rel;
-            let section = &s[sec_start..sec_end];
-            if let Some(syn_rel) = section.find("<xr:Synonym>")
-                && let Some(syn_end_rel) = section[syn_rel..].find("</xr:Synonym>")
-            {
-                let syn_start = sec_start + syn_rel;
-                let syn_end = syn_start + syn_end_rel + "</xr:Synonym>".len();
-                let syn_block = &s[syn_start..syn_end];
-                if syn_block.contains("<v8:lang/>") {
-                    let mut cleaned = syn_block.to_string();
-                    while let Some(item_start) = cleaned.find("<v8:item>") {
-                        let Some(item_end_rel) = cleaned[item_start..].find("</v8:item>") else {
-                            break;
-                        };
-                        let item_end = item_start + item_end_rel + "</v8:item>".len();
-                        if cleaned[item_start..item_end].contains("<v8:lang/>") {
-                            cleaned.replace_range(item_start..item_end, "");
-                        } else {
-                            break;
-                        }
-                    }
-                    let inner = cleaned
-                        .strip_prefix("<xr:Synonym>")
-                        .and_then(|v| v.strip_suffix("</xr:Synonym>"))
-                        .unwrap_or(&cleaned);
-                    let replacement = if inner.trim().is_empty() {
-                        "<xr:Synonym/>".to_string()
-                    } else {
-                        cleaned
-                    };
-                    s.replace_range(syn_start..syn_end, &replacement);
-                    changed = true;
-                    pos = syn_start + replacement.len();
-                    continue;
-                }
-            }
-            pos = sec_end + "</xr:StandardTabularSection>".len();
-        }
-        if changed {
-            out = s;
-        }
+    let src = if changed { out.as_bytes() } else { tree };
+    if let Some(normalized) =
+        ibcmd_xml::import_synonyms::without_empty_standard_tabular_synonyms(src)
+    {
+        out = String::from_utf8(normalized).expect("XML writer returns UTF-8");
+        changed = true;
     }
 
     if lower.ends_with("/ext/form.xml") || lower.ends_with("\\ext\\form.xml") {
@@ -2249,6 +2205,36 @@ mod tests {
     }
 
     #[test]
+    fn release_070_empty_synonym_languages_are_removed_in_every_position() {
+        let good = "<v8:item><v8:lang>ru</v8:lang><v8:content>Good</v8:content></v8:item>";
+        for empty_lang in ["<v8:lang/>", "<v8:lang></v8:lang>", "<v8:lang> </v8:lang>"] {
+            let empty = format!("<v8:item>{empty_lang}<v8:content>Drop</v8:content></v8:item>");
+            let wrap = |items: &str| {
+                format!(
+                    "<StandardTabularSections xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><xr:StandardTabularSection name=\"ExtDimensionTypes\"><xr:Synonym>{items}</xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"
+                )
+            };
+            for items in [
+                format!("{good}{empty}"),
+                format!("{empty}{good}"),
+                format!("{empty}{good}{empty}"),
+            ] {
+                let state = wrap(good);
+                let tree = wrap(&items);
+                assert_eq!(
+                    compare_content(
+                        "ChartsOfAccounts/Test.xml",
+                        state.as_bytes(),
+                        tree.as_bytes()
+                    ),
+                    None,
+                    "{items}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn normalizes_native_import_canonicalizations_for_strict_verify() {
         let cmi = br#"<CommandInterface><GroupsOrder><Group>00000000-0000-0000-0000-000000000000</Group><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>"#;
         let normalized_cmi = String::from_utf8(
@@ -2259,12 +2245,12 @@ mod tests {
         assert!(!normalized_cmi.contains("00000000-0000-0000-0000-000000000000"));
         assert!(normalized_cmi.contains("NavigationPanelOrdinary"));
 
-        let coa = br#"<StandardTabularSections><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym><v8:item><v8:lang/><v8:content>Title</v8:content></v8:item></xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"#;
+        let coa = br#"<StandardTabularSections xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym><v8:item><v8:lang/><v8:content>Title</v8:content></v8:item></xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"#;
         let normalized_coa = String::from_utf8(
             normalize_native_import_tree_xml("ChartsOfAccounts/Test.xml", coa).into_owned(),
         )
         .unwrap();
-        assert!(normalized_coa.contains("<xr:Synonym/>"));
+        assert!(!normalized_coa.contains("<v8:item>"));
         assert!(!normalized_coa.contains("<v8:lang/>"));
 
         let form = concat!(

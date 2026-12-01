@@ -14535,14 +14535,12 @@ fn parse_form_child_item_with_metadata_owners(
     });
     let table_bound_to_value_table = bound_attribute_id
         .is_some_and(|id| owner_scoped_bindings.value_table_attribute_ids.contains(id));
-    let table_bound_to_tabular_section = table_schema.is_some()
-        && fields.get(11).is_some_and(|slot| {
+    let table_bound_to_tabular_section = table_schema.is_some_and(|schema| {
+        fields.get(schema.data_path_slot()).is_some_and(|slot| {
             split_1c_braced_fields(slot.trim(), 0)
-                .and_then(|parts| match parts.as_slice() {
-                    [binding_code, _, terminal] if binding_code.trim().parse::<u8>() == Ok(2) => {
-                        split_1c_braced_fields(terminal.trim(), 0)
-                    }
-                    _ => None,
+                .and_then(|parts| {
+                    let terminal = schema.two_member_data_path_terminal(&parts)?;
+                    split_1c_braced_fields(terminal.trim(), 0)
                 })
                 .and_then(|terminal| match terminal.as_slice() {
                     [_, uuid] => parse_non_zero_uuid(uuid.trim()),
@@ -14552,7 +14550,8 @@ fn parse_form_child_item_with_metadata_owners(
                 .is_some_and(|reference| {
                     ibcmd_form_schema::is_tabular_section_object_ref(reference)
                 })
-        });
+        })
+    });
     let mut item = FormChildItem {
         tag,
         id: id.to_string(),
