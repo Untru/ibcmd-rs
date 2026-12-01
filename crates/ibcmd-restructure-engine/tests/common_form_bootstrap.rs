@@ -1,0 +1,280 @@
+//! Read-only reference from an already tracked native file fixture; no platform process.
+use flate2::read::GzDecoder;
+use ibcmd_filedb::{ConfigRow, FileDb};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row,
+    service_cache::{COMMON_FORM_KIND, rows},
+};
+use ibcmd_restructure_engine::restructure::{
+    bootstrap::{BootstrapInput, BootstrapOptions, plan},
+    names::deflate,
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+struct Scratch {
+    path: PathBuf,
+}
+impl Scratch {
+    fn new() -> Self {
+        let root = std::env::var_os("IBCMD_TEST_TEMP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(format!("ibcmd-rs-bootstrap-common-form-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self { path }
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::env::var("IBCMD_TEST_KEEP_FIXTURES").as_deref() != Ok("1") {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+fn logical(rows: Vec<ConfigRow>) -> BTreeMap<String, Vec<u8>> {
+    let mut parts = BTreeMap::<String, Vec<ConfigRow>>::new();
+    for row in rows {
+        parts
+            .entry(row.file_name.to_ascii_lowercase())
+            .or_default()
+            .push(row);
+    }
+    parts
+        .into_iter()
+        .map(|(name, mut parts)| {
+            parts.sort_by_key(|row| row.part_no);
+            let total = parts.first().unwrap().data_size;
+            let mut bytes = Vec::new();
+            for (part, row) in parts.into_iter().enumerate() {
+                assert_eq!(row.part_no as usize, part);
+                bytes.extend(row.binary);
+            }
+            assert_eq!(bytes.len() as u64, total);
+            (name, bytes)
+        })
+        .collect()
+}
+struct Reference {
+    _scratch: Scratch,
+    input: BootstrapInput,
+    native_params: BTreeMap<String, Vec<u8>>,
+    body: String,
+}
+fn reference() -> Reference {
+    let scratch = Scratch::new();
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let mut plain = Vec::new();
+    GzDecoder::new(std::fs::File::open(fixtures.join("default-button.1CD.gz")).unwrap())
+        .read_to_end(&mut plain)
+        .unwrap();
+    let data_file = scratch.path.join("1Cv8.1CD");
+    std::fs::File::create(&data_file)
+        .unwrap()
+        .write_all(&plain)
+        .unwrap();
+    let mut db = FileDb::open(&data_file).unwrap();
+    let staged_rows = logical(db.config_rows("CONFIG").unwrap());
+    let native_params = logical(db.config_rows("PARAMS").unwrap());
+    let mut params = BTreeMap::new();
+    params.insert("DBNames".into(), native_params["dbnames"].clone());
+    let identity =
+        ibcmd_restructure_engine::restructure::plan::configuration_uuid(&staged_rows["root"])
+            .unwrap();
+    let root = ibcmd_metadata_model::metadata_model::brace::parse_row(
+        &inflate_complete_row(&staged_rows[&identity]).unwrap(),
+    )
+    .unwrap();
+    let facts =
+        ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts(&root)
+            .unwrap();
+    let form = &facts
+        .children
+        .iter()
+        .find(|(kind, _)| kind == COMMON_FORM_KIND)
+        .unwrap()
+        .1[0];
+    let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+        .route(
+            COMMON_FORM_KIND,
+            ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::FormModule,
+        )
+        .unwrap();
+    let body = format!("{form}{}", route.suffix());
+    let input = BootstrapInput {
+        active_rows: BTreeMap::new(),
+        staged_rows,
+        params,
+        files: BTreeMap::new(),
+        schema: b"{0,{0}}".to_vec(),
+    };
+    Reference {
+        _scratch: scratch,
+        input,
+        native_params,
+        body,
+    }
+}
+#[test]
+fn native_common_form_service_caches_are_reproducible() {
+    let reference = reference();
+    let result = plan(&reference.input, &BootstrapOptions::default()).unwrap();
+    assert!(result.created_tables.is_empty());
+    let mut compared = 0;
+    for row in &result.params {
+        if row.name.ends_with(".si") {
+            assert_eq!(
+                inflate_complete_row(&row.bytes).unwrap(),
+                inflate_complete_row(&reference.native_params[&row.name]).unwrap(),
+                "{}",
+                row.name
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 16);
+    // Same-OS Windows File evidence: CommonForm adds no generated types.
+    let index = ibcmd_restructure_engine::restructure::caches::type_index::TypeIndex::parse(
+        &inflate_complete_row(&reference.native_params[rows::TYPE_INDEX]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        index
+            .sections
+            .iter()
+            .all(|section| section.entries.is_empty())
+    );
+    assert_eq!(
+        format!(
+            "{:x}",
+            Sha256::digest(
+                inflate_complete_row(&reference.native_params[rows::TYPE_SETS]).unwrap()
+            )
+        ),
+        "53868d60053416cd1d325fe324998e0a8212f85a7aacc54d41e0b6f3baa6a755"
+    );
+}
+#[test]
+fn a_common_form_needs_its_declared_bundle() {
+    let mut reference = reference();
+    reference.input.staged_rows.remove(&reference.body);
+    let names = reference
+        .input
+        .staged_rows
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    reference.input.staged_rows.insert(
+        "versions".into(),
+        deflate(&ibcmd_metadata_model::metadata_model::root::versions_row(
+            &names,
+            || Uuid::new_v4().to_string(),
+        ))
+        .unwrap(),
+    );
+    let error = plan(&reference.input, &BootstrapOptions::default()).unwrap_err();
+    assert!(
+        error.to_string().contains("no declared form bundle"),
+        "{error:#}"
+    );
+}
+#[test]
+fn malformed_managed_form_bundles_are_refused_before_output() {
+    let mut reference = reference();
+    for bytes in [
+        vec![42],
+        deflate(b"not a form").unwrap(),
+        deflate(br#"{999,{0},""}"#).unwrap(),
+        deflate(br#"{4,{999},""}"#).unwrap(),
+    ] {
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), bytes);
+        assert!(plan(&reference.input, &BootstrapOptions::default()).is_err());
+    }
+}
+
+#[test]
+fn the_source_writer_form_envelope_is_admitted_unchanged() {
+    let mut reference = reference();
+    let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/></Form>"#;
+    let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
+        xml,
+        Some(b"// own module"),
+        None,
+    )
+    .unwrap();
+    let plain = inflate_complete_row(&packed.blob).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    assert_eq!(
+        ibcmd_1c_text::split_1c_braced_fields(text, 0)
+            .unwrap()
+            .len(),
+        7
+    );
+    let stored = packed.blob.clone();
+    reference
+        .input
+        .staged_rows
+        .insert(reference.body.clone(), packed.blob);
+    let result = plan(&reference.input, &BootstrapOptions::default()).unwrap();
+    assert!(result.asset_rows.contains(&reference.body));
+    assert_eq!(reference.input.staged_rows[&reference.body], stored);
+}
+
+#[test]
+fn native_envelope_counts_and_footer_are_checked_before_output() {
+    use ibcmd_form_schema::{FormBodyEnvelopeSchema, FormBodyFieldRole};
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let fields = ibcmd_1c_text::split_1c_braced_fields(text, 0)
+        .unwrap()
+        .iter()
+        .map(|field| field.to_string())
+        .collect::<Vec<_>>();
+    let schema = FormBodyEnvelopeSchema::from_raw("4", fields.len()).unwrap();
+    for (role, value) in [
+        (FormBodyFieldRole::Parameters, "{0,1}"),
+        (FormBodyFieldRole::Commands, "{0,0,{0}}"),
+        (FormBodyFieldRole::Attributes, "{4,999}"),
+        (FormBodyFieldRole::AdoptionFlag, "99"),
+        (FormBodyFieldRole::BaseForm, "{99}"),
+    ] {
+        let mut broken = fields.clone();
+        let index = schema
+            .roles()
+            .iter()
+            .position(|candidate| *candidate == role)
+            .unwrap();
+        broken[index] = value.into();
+        reference.input.staged_rows.insert(
+            reference.body.clone(),
+            deflate(format!("{{{}}}", broken.join(",")).as_bytes()).unwrap(),
+        );
+        assert!(
+            plan(&reference.input, &BootstrapOptions::default()).is_err(),
+            "{role:?}"
+        );
+    }
+    for broken in [
+        format!("{text}{{0}}"),
+        format!("{{{},0}}", fields.join(",")),
+        format!("{{{}}}", fields[..fields.len() - 1].join(",")),
+    ] {
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        assert!(plan(&reference.input, &BootstrapOptions::default()).is_err());
+    }
+}

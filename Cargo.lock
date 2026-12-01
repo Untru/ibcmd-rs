@@ -1121,8 +1121,13 @@ name = "ibcmd-restructure-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "ibcmd-1c-text",
  "ibcmd-compiler-families",
+ "ibcmd-filedb",
+ "ibcmd-form-body",
+ "ibcmd-form-schema",
+ "ibcmd-form-writer",
  "ibcmd-metadata-model",
  "ibcmd-module-blob",
  "ibcmd-restructure",

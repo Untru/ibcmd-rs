@@ -123,6 +123,18 @@ impl HelpProps {
         serialize_row(&Brace::List(vec![Brace::atom("0"), Brace::List(body)]))
     }
 
+    /// Common form's native form-kind property. Its code is supplied by
+    /// the shared metadata model; retained File references prove its role.
+    pub fn common_form_entry(object: &str, form_type: i64) -> Entry {
+        Entry {
+            key: object.to_owned(),
+            props: vec![(
+                ibcmd_restructure::service_cache::COMMON_FORM_TYPE_PROPERTY.to_owned(),
+                Brace::List(vec![Brace::str("N"), Brace::num(form_type)]),
+            )],
+        }
+    }
+
     /// The entry of a catalog as the platform writes it, without property 24.
     pub fn catalog_entry(facts: &ObjectFacts, has_help: bool) -> Result<Entry> {
         let tagged = |tag: &str, value: i64| Brace::List(vec![Brace::str(tag), Brace::num(value)]);

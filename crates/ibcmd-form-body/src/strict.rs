@@ -1,0 +1,91 @@
+//! Admission for unchanged initial form bundles. This is separate from the
+//! tolerant exporter reader: every envelope role is accounted for, while the
+//! original body remains untouched. Typed root/section readers own the layout.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_1c_text::{scan_1c_braced_value, split_1c_braced_fields};
+use ibcmd_form_schema::{
+    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, form_body_initial_footer,
+    form_body_section_records,
+};
+
+use crate::{form_body, record_text::parse_1c_quoted_string};
+
+fn fields(text: &str) -> Result<Vec<&str>> {
+    let text = text.trim();
+    ensure!(
+        scan_1c_braced_value(text, 0) == Some(text.len()),
+        "form record framing is incomplete"
+    );
+    split_1c_braced_fields(text, 0).context("form record fields are malformed")
+}
+
+pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Result<()> {
+    let plain = plain.trim_start_matches('\u{feff}').trim();
+    let envelope = fields(plain)?;
+    let body = crate::parse_form_body_plain(plain)?;
+    let schema = FormBodyEnvelopeSchema::from_raw(body.revision.declared_marker(), envelope.len())
+        .context("unknown or incomplete managed-form envelope")?;
+    let root = fields(&body.layout)?;
+    let kind = schema
+        .root_kind(root.first().context("form has no root revision")?)
+        .context("unknown managed-form root revision")?;
+    let converted;
+    let layout = match kind {
+        FormBodyRootKind::Classic => body.layout.as_str(),
+        FormBodyRootKind::Modern => {
+            converted = crate::layout_8_5_1::down_convert_form_body_8_5_1(&body)?.0;
+            converted.layout.as_str()
+        }
+    };
+    ensure!(
+        form_body::form_root_trailer_start(&fields(layout)?).is_some(),
+        "managed-form root has an unknown child/trailer layout"
+    );
+    for (role, field) in schema.roles().iter().copied().zip(envelope) {
+        use FormBodyFieldRole::*;
+        match role {
+            Revision | Layout => {}
+            Module => {
+                parse_1c_quoted_string(field).context("form module is not a quoted string")?;
+            }
+            AdoptionFlag | BaseForm => ensure!(
+                form_body_initial_footer(role, field),
+                "initial managed-form footer is not supported"
+            ),
+            Attributes | Parameters | Commands | NavigationPanel | CommandBar => {
+                let entries = fields(field)?;
+                let span = form_body_section_records(role, &entries)
+                    .context("form section has an unknown header or count")?;
+                for record in &entries[span] {
+                    fields(record)?;
+                    let valid = match role {
+                        Attributes => {
+                            form_body::form_attribute_raw_view(record).is_some_and(|view| {
+                                view.pattern().is_some_and(|pattern| {
+                                    form_body::parse_form_type_pattern(pattern, type_refs, false)
+                                        .is_some()
+                                })
+                            })
+                        }
+                        Parameters => {
+                            form_body::parse_form_parameter(record, type_refs, false).is_some()
+                        }
+                        Commands => form_body::validate_form_command_record(record, type_refs),
+                        NavigationPanel | CommandBar => {
+                            form_body::form_command_interface_item_schema(record).is_some()
+                        }
+                        _ => unreachable!("section role"),
+                    };
+                    ensure!(valid, "form section carries an unknown record");
+                }
+                if role == Attributes {
+                    crate::scan_form_attributes_tail_layout(field)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -95,6 +95,16 @@ pub struct FormBodyContainer {
 }
 
 impl FormBodyContainer {
+    /// Strict admission for an unchanged, non-adopted initial configuration form.
+    /// The exporter reader `parse` retains its existing tolerant contract.
+    pub fn parse_complete(
+        plain: &str,
+        type_refs: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        crate::strict::validate(plain, type_refs)?;
+        Self::parse(plain)
+    }
+
     pub fn parse(plain: &str) -> Result<Self> {
         let body_start = plain
             .find('{')

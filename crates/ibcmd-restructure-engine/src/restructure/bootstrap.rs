@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod forms;
 mod physical;
 mod seeds;
 
@@ -20,8 +21,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
-    configuration_rows,
+    self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND,
+    LANGUAGE_KIND, configuration_rows,
 };
 use uuid::Uuid;
 
@@ -236,6 +237,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         flags: (u8::from(root_facts.include_help_in_contents), 0),
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
+    let mut common_forms = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(uuid.clone(), "Configuration".to_owned())]);
@@ -264,8 +266,22 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let blob = staged
                 .get(&object)
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
-            let header = match kind.as_str() {
-                LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
+            let (header, flags) = match kind.as_str() {
+                LANGUAGE_KIND | COMMON_MODULE_KIND => {
+                    (decoded_header(&kind, blob, &context)?, (0, 0))
+                }
+                COMMON_FORM_KIND => {
+                    let form = forms::decode(blob, &context)?;
+                    let result = (
+                        form.header.clone(),
+                        (
+                            u8::from(form.include_help_in_contents),
+                            u8::from(form.use_standard_commands),
+                        ),
+                    );
+                    common_forms.push(form);
+                    result
+                }
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row(&row_bytes(blob))?;
                     decode_object(&kind, &tree, &context)
@@ -296,7 +312,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 kind: index,
                 name: header.name,
                 synonyms: escaped_synonyms(header.synonym),
-                flags: (0, 0),
+                flags,
             });
         }
     }
@@ -331,6 +347,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if route.role() == SourceAssetRole::FormModule {
+                forms::validate_body(staged[name], &context)
+                    .with_context(|| format!("invalid form bundle {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             let admitted = matches!(
                 route.role(),
                 SourceAssetRole::Module
@@ -358,8 +380,20 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             asset_rows.push(name.clone());
         }
     }
+    let form_route = SourceAssetRegistry
+        .route(COMMON_FORM_KIND, SourceAssetRole::FormModule)
+        .context("CommonForm bundle route is absent")?;
+    for form in &common_forms {
+        let name = format!("{}{}", form.header.uuid, form_route.suffix()).to_ascii_lowercase();
+        ensure!(
+            staged.contains_key(&name),
+            "CommonForm {} has no declared form bundle",
+            form.header.uuid
+        );
+    }
     let mut service = seeds::cache_rows();
     service.insert(seeds::REGISTRY, registry_text(&classes, &records));
+    forms::add(&mut service, &common_forms)?;
     let physical = physical::build(
         &staged,
         &root,
@@ -368,6 +402,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         schema,
         &mut service,
     )?;
+    forms::order_properties(&mut service, &records)?;
     for (kind, facts, _) in &physical_objects {
         let object_kind = match kind.as_str() {
             CATALOG_KIND => crate::restructure::object::ObjectKind::Catalog,

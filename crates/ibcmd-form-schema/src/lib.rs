@@ -9,7 +9,12 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod body_envelope;
 pub mod embedded_spreadsheet;
+pub use body_envelope::{
+    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, form_body_initial_footer,
+    form_body_section_records,
+};
 
 /// Placeholder for a trailing member a short record or property-bag revision
 /// does not carry.  Deliberately unparseable as a 1C scalar, quoted string or

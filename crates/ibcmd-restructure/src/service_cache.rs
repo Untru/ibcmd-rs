@@ -10,7 +10,7 @@
 //! metadata-object slots or per-application identities.
 
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
+    CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
 };
 
 pub mod configuration_rows {
@@ -179,6 +179,11 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "7d1d8e6f-ac14-4591-9de5-ac13d7220fa9",
     "c18ca26c-c18e-4da0-af61-fe6160d9ad11",
 ];
+
+/// CommonForm native search-information property: form-kind code (managed=1).
+/// Existing Windows default-button File fixture and two independent retained
+/// managed-form references (standard commands false) establish this property.
+pub const COMMON_FORM_TYPE_PROPERTY: &str = "15";
 
 #[cfg(test)]
 mod tests {

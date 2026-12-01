@@ -1871,7 +1871,7 @@ impl FormRecord {
         Ok(Self {
             header: Header::of(object)?,
             include_help_in_contents: flag(p, "IncludeHelpInContents")?,
-            form_type: enum_prop(p, "FormType", FORM_TYPES)?,
+            form_type: form_type_code(p)?,
             use_purposes,
             interface_compatibility_mode,
         })
@@ -1990,6 +1990,37 @@ impl Form {
     }
 }
 
+/// Checked logical properties used by initial service generation. Numeric
+/// form codes come from the same schema-owned table the descriptor writer uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonFormServiceFacts {
+    pub header: Header,
+    pub include_help_in_contents: bool,
+    pub use_standard_commands: bool,
+    pub form_type: i64,
+    pub is_managed: bool,
+    pub extended_presentation: Localized,
+    pub explanation: Localized,
+}
+pub fn form_type_code(properties: &Element) -> Result<i64> {
+    enum_prop(properties, "FormType", FORM_TYPES)
+}
+pub fn common_form_service_facts(
+    uuid: &str,
+    properties: &Element,
+) -> Result<CommonFormServiceFacts> {
+    let form_type = form_type_code(properties)?;
+    Ok(CommonFormServiceFacts {
+        header: Header::from_properties(uuid, properties),
+        include_help_in_contents: flag(properties, "IncludeHelpInContents")?,
+        use_standard_commands: flag(properties, "UseStandardCommands")?,
+        form_type,
+        is_managed: form_type == code("Managed", FORM_TYPES, "FormType")?,
+        extended_presentation: localized_of(properties, "ExtendedPresentation"),
+        explanation: localized_of(properties, "Explanation"),
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommonForm {
     pub record: FormRecord,
@@ -2036,6 +2067,27 @@ mod tests {
     use crate::metadata_model::xml::parse_element_tree;
 
     const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+    #[test]
+    fn common_form_service_flags_use_checked_logical_properties() {
+        let properties = parse_element_tree(br#"<Properties><Name>Form</Name><FormType>Managed</FormType><IncludeHelpInContents>true</IncludeHelpInContents><UseStandardCommands>false</UseStandardCommands></Properties>"#).unwrap();
+        let facts = common_form_service_facts(NIL, &properties).unwrap();
+        assert!(facts.is_managed && facts.include_help_in_contents);
+        assert!(!facts.use_standard_commands);
+        assert_eq!(
+            facts.form_type,
+            code("Managed", FORM_TYPES, "FormType").unwrap()
+        );
+        for invalid in [
+            "<Properties><FormType>Unknown</FormType></Properties>",
+            "<Properties><FormType>Managed</FormType><UseStandardCommands>maybe</UseStandardCommands></Properties>",
+        ] {
+            assert!(
+                common_form_service_facts(NIL, &parse_element_tree(invalid.as_bytes()).unwrap())
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn a_2_21_form_without_its_opening_mode_or_group_needs_the_8_5_layout() {

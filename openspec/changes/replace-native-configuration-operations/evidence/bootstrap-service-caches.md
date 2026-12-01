@@ -191,6 +191,60 @@ module payload handling keeps its existing byte-preserving behavior. This
 step uses captured references and existing codecs; it creates no new native
 session or database.
 
+## Initial managed common forms
+
+The existing tracked `default-button.1CD.gz` fixture is a native Windows
+8.5.1.1529 reference (see its fixture README). Reading it through FileDb
+and planning its complete unchanged initial stage reproduces **all sixteen
+SI bodies byte for byte**, including the common-form registry flags and the
+form-type HelpProps entry. No native executable or new database is used by
+this regression. The source bytes remain in the already tracked fixture;
+no extracted native tree or blob is added to the repository.
+
+Form-type codes reuse the descriptor writer's schema-owned table. Registry
+flags come from checked logical IncludeHelpInContents and
+UseStandardCommands properties, rather than a default-only cache template.
+The managed form bundle is required and retained unchanged. An ordinary
+form, nonempty ExtendedPresentation/Explanation service state, and asset
+roles without implemented service semantics remain explicit errors.
+
+A failing-first case showed the tolerant reader accepted a known container
+revision with an unknown layout (`{4,{999},""}`). Initial publication now
+uses a separate complete-envelope admission entry point. Its schema
+accounts for both the actual source writer's seven fields and the native
+record's ten fields. The 22,646-form census documents revision-three/49
+and revision-four/49/50 native envelopes; the public Windows fixture adds
+revision-four/59. Existing root child/trailer readers and the 59 converter
+validate their framing; named section readers check counts, records and
+attribute-tail bounds. Unknown or incomplete envelopes, roots, sections,
+non-initial footer state and trailing bytes fail before a plan is returned.
+The exporter reader retains its previous tolerant contract. This envelope
+gate does not claim a new independent validator for every retained UI
+property payload.
+
+A positive regression compiles a clean minimal Form.xml through the actual
+source writer, verifies its seven-field record, and admits that record
+without rewriting it. Negative regressions cover the missing bundle,
+invalid compressed framing, incomplete known root, unknown root, section
+count under/overruns, unknown footer state and extra/trailing fields.
+
+The Windows reference's generated TypeIndex is empty, and its TypeSets
+body matches the existing Windows SQL 27/85 references exactly (SHA-256
+`53868d60053416cd1d325fe324998e0a8212f85a7aacc54d41e0b6f3baa6a755`).
+The tracked Linux tiny fixture contains the same twenty-six empty sets
+in a different order. That difference is retained and reported, not sorted
+away or hidden by a profile guess. The measurements establish same-OS
+Windows equality; platform/ABI initialization as the cause of Linux order
+is an inference, not a proven protocol rule.
+
+An additional retained two-form database provides a useful pending case:
+its valid configuration-contained asset uses the module-group identity
+rather than the configuration identity. Current owner admission refuses
+that root asset before publication. Only its form-type property projection
+was checked; this case is **not** included in the all-sixteen claim above.
+Root asset aliasing and its command-interface semantics need a later
+implementation increment.
+
 ## Acceptance still open
 
 This portable metadata/service generator is not an executor or proof of

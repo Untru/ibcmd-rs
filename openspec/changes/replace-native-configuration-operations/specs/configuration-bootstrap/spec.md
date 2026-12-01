@@ -66,6 +66,17 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** positional slot projections alone cannot authorize it
 - **AND** declared Catalog and Document object/manager modules use existing asset routes and preserve their payloads
 
+#### Scenario: Initial managed common form
+
+- **GIVEN** an admitted CommonForm descriptor and its declared complete managed-form bundle
+- **WHEN** initial service state is generated
+- **THEN** registry flags come from checked logical properties and the form-type property comes from the shared descriptor schema
+- **AND** the native Windows reference reproduces all sixteen SI bodies exactly
+- **AND** the bundle remains byte-preserved
+- **AND** both the source writer's seven-field envelope and the native ten-field envelope are admitted through named roles and existing typed root/section readers
+- **AND** a missing bundle, unknown or incomplete envelope/root, invalid section count, unsupported footer or trailing bytes is rejected before publication
+- **AND** ordinary forms and additional unimplemented service properties remain explicit incomplete work
+
 ### Requirement: Publish the first SQL Server configuration atomically
 
 The SQL Server executor SHALL apply the portable first-publication plan in

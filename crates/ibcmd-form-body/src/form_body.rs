@@ -10999,6 +10999,13 @@ pub(super) fn parse_form_command(
     parse_form_command_with_items(field, object_refs, &BTreeMap::new())
 }
 
+pub(super) fn validate_form_command_record(
+    field: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> bool {
+    parse_form_command_with_items(field, object_refs, &BTreeMap::new()).is_some()
+}
+
 fn parse_form_command_with_items(
     field: &str,
     object_refs: &BTreeMap<String, String>,
