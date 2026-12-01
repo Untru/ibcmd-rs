@@ -12,10 +12,26 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::mssql_main_activation::{MainActivationRecoverySnapshot, quote_string};
+use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 use crate::sql::{SqlBackend, SqlClient, SqlExec, SqlOptions};
 
 pub const LIVE_SQL_VERSION: &str = "17.0.1135.8";
+const CURRENT_LIVE_SQL_VERSION: &str = "17.0.1155.3";
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn checkpoint_profile(profile: &str, engine: &str) -> Result<MssqlNativePlatformProfile> {
+    match (profile, engine) {
+        ("platform-8.3.27.2214", LIVE_SQL_VERSION) => {
+            Ok(MssqlNativePlatformProfile::Platform8_3_27_2214)
+        }
+        ("platform-8.3.27.2342", CURRENT_LIVE_SQL_VERSION) => {
+            let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+            profile.require_live_checkpoint_supported()?;
+            Ok(profile)
+        }
+        _ => bail!("unsupported live checkpoint platform/SQL engine pair: {profile} / {engine}"),
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct LiveContinueArgs {
@@ -115,7 +131,11 @@ pub fn guard_pending_live(database: &str, body: &str) -> String {
     )
 }
 
-pub fn preflight_backend(sql: &SqlExec, database: &str) -> Result<()> {
+pub fn preflight_backend(
+    sql: &SqlExec,
+    database: &str,
+    profile: MssqlNativePlatformProfile,
+) -> Result<String> {
     let SqlBackend::Client(client) = sql.backend() else {
         bail!(
             "live phase splitting requires the built-in SQL client; --sqlcmd is refused before staging"
@@ -125,17 +145,18 @@ pub fn preflight_backend(sql: &SqlExec, database: &str) -> Result<()> {
         "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))",
         &[],
     )?;
-    ensure!(
-        version.as_ref().and_then(|v| v.as_str()) == Some(LIVE_SQL_VERSION),
-        "live checkpoint is measured on SQL Server 17.0.1135.8 only; nothing was staged or promoted"
-    );
+    let version = version
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .context("SQL Server ProductVersion is unavailable")?;
+    checkpoint_profile(profile.id(), version)?;
     ensure!(
         client
             .query_scalar(&pending_operation_query(database), &[])?
             .is_none(),
         "an earlier live cycle 1 is unfinished; use its saved mssql-live-continue artifact before another live activation"
     );
-    Ok(())
+    Ok(version.to_owned())
 }
 
 pub fn identity(client: &dyn SqlClient, database: &str) -> Result<DatabaseIdentity> {
@@ -165,14 +186,7 @@ pub fn identity(client: &dyn SqlClient, database: &str) -> Result<DatabaseIdenti
 impl LiveArtifact {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.format == 1, "unsupported live artifact format");
-        ensure!(
-            self.sql_engine_version == LIVE_SQL_VERSION,
-            "unsupported saved live SQL engine version"
-        );
-        ensure!(
-            self.verified_platform_profile == "platform-8.3.27.2214",
-            "unsupported saved live platform profile"
-        );
+        checkpoint_profile(&self.verified_platform_profile, &self.sql_engine_version)?;
         ensure!(
             self.storage_schema_sha256.len() == 64
                 && self
@@ -225,7 +239,7 @@ impl LiveArtifact {
     }
 }
 
-/// All 59 HEADERONLY columns measured on SQL Server 17.0.1135.8. Other builds refuse.
+/// All 59 HEADERONLY columns measured on the exact checkpoint SQL builds.
 /// Source: Microsoft RESTORE HEADERONLY result-set contract; see the evidence document.
 pub(crate) fn header_table() -> &'static str {
     "DROP TABLE IF EXISTS #LiveHeader; CREATE TABLE #LiveHeader (BackupName nvarchar(128), BackupDescription nvarchar(255), BackupType tinyint, ExpirationDate datetime, Compressed tinyint, Position smallint, DeviceType tinyint, UserName nvarchar(128), ServerName nvarchar(128), DatabaseName nvarchar(128), DatabaseVersion int, DatabaseCreationDate datetime, BackupSize bigint, FirstLSN numeric(25,0), LastLSN numeric(25,0), CheckpointLSN numeric(25,0), DatabaseBackupLSN numeric(25,0), BackupStartDate datetime, BackupFinishDate datetime, SortOrder smallint, CodePage smallint, UnicodeLocaleId int, UnicodeComparisonStyle int, CompatibilityLevel tinyint, SoftwareVendorId int, SoftwareVersionMajor int, SoftwareVersionMinor int, SoftwareVersionBuild int, MachineName nvarchar(128), Flags int, BindingID uniqueidentifier, RecoveryForkID uniqueidentifier, Collation nvarchar(128), FamilyGUID uniqueidentifier, HasBulkLoggedData bit, IsSnapshot bit, IsReadOnly bit, IsSingleUser bit, HasBackupChecksums bit, IsDamaged bit, BeginsLogChain bit, HasIncompleteMetaData bit, IsForceOffline bit, IsCopyOnly bit, FirstRecoveryForkID uniqueidentifier, ForkPointLSN numeric(25,0), RecoveryModel nvarchar(60), DifferentialBaseLSN numeric(25,0), DifferentialBaseGUID uniqueidentifier, BackupTypeDescription nvarchar(60), BackupSetGUID uniqueidentifier, CompressedBackupSize bigint, Containment tinyint, KeyAlgorithm nvarchar(32), EncryptorThumbprint varbinary(20), EncryptorType nvarchar(32), LastValidRestoreTime datetime, TimeZone smallint, CompressionAlgorithm nvarchar(32));\n"
@@ -261,8 +275,9 @@ fn render_continue_with_binding(
         "ibcmd-rs:live:{}",
         Uuid::parse_str(&artifact.identity.database_guid)?
     );
+    let engine = &artifact.sql_engine_version;
     let mut sql = format!(
-        "USE [master]; SET NOCOUNT ON; SET XACT_ABORT ON;\nDECLARE @LiveLock int; EXEC @LiveLock=sys.sp_getapplock @Resource=N'{resource}', @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0; IF @LiveLock<0 THROW 57260, 'live continuation is already running',1;\nDECLARE @LiveAccessChanged bit=0, @LiveExecuted bit=0;\nBEGIN TRY\nIF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'17.0.1135.8' THROW 57261,'live continuation HEADERONLY schema is measured on SQL Server 17.0.1135.8 only',1;\nIF NOT EXISTS (SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{name}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND d.recovery_model IN (1,2) AND r.last_log_backup_lsn IS NOT NULL AND CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))=N'{}' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live continuation database identity/state changed',1;\n",
+        "USE [master]; SET NOCOUNT ON; SET XACT_ABORT ON;\nDECLARE @LiveLock int; EXEC @LiveLock=sys.sp_getapplock @Resource=N'{resource}', @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0; IF @LiveLock<0 THROW 57260, 'live continuation is already running',1;\nDECLARE @LiveAccessChanged bit=0, @LiveExecuted bit=0;\nBEGIN TRY\nIF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'{engine}' THROW 57261,'live continuation SQL Server version changed',1;\nIF NOT EXISTS (SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{name}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND d.recovery_model IN (1,2) AND r.last_log_backup_lsn IS NOT NULL AND CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))=N'{}' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live continuation database identity/state changed',1;\n",
         quote_string(&artifact.identity.server),
         artifact.identity.database_guid,
         artifact.identity.family_guid,
@@ -344,7 +359,8 @@ pub fn require_idle_ras(
 
 fn require_saved_build(profile: &str, build: &str) -> Result<()> {
     ensure!(
-        profile == "platform-8.3.27.2214" && build == "8.3.27.2214",
+        matches!(build, "8.3.27.2214" | "8.3.27.2342")
+            && profile.strip_prefix("platform-") == Some(build),
         "live continuation platform changed or is unsupported; cycle 2 was not started"
     );
     Ok(())
@@ -439,8 +455,12 @@ fn finish_with_binding(
         interrupt,
         physical_database_binding_verified,
         || {
-            let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
-                crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2214,
+            let profile = checkpoint_profile(
+                &artifact.verified_platform_profile,
+                &artifact.sql_engine_version,
+            )?;
+            let storage = crate::mssql_platform_profile::observe_mssql_storage_profile(
+                profile,
                 client,
                 &artifact.identity.database,
             )?;
@@ -766,8 +786,10 @@ mod tests {
     #[test]
     fn delayed_runtime_upgrade_refuses_and_the_saved_build_is_mandatory() {
         assert!(require_saved_build("platform-8.3.27.2214", "8.3.27.2214").is_ok());
+        assert!(require_saved_build("platform-8.3.27.2342", "8.3.27.2342").is_ok());
         for (saved, actual) in [
             ("platform-8.3.27.2214", "8.5.1.1150"),
+            ("platform-8.3.27.2214", "8.3.27.2342"),
             ("platform-8.5.1.1150", "8.3.27.2214"),
             ("", "8.3.27.2214"),
         ] {
@@ -790,6 +812,22 @@ mod tests {
                 .to_string()
                 .contains("SQL engine")
         );
+    }
+
+    #[test]
+    fn the_checkpoint_sql_layout_is_bound_to_the_exact_saved_pair() {
+        let mut saved = fixture();
+        saved.verified_platform_profile = "platform-8.3.27.2342".into();
+        assert!(saved.validate().is_err());
+        saved.sql_engine_version = CURRENT_LIVE_SQL_VERSION.into();
+        assert!(saved.validate().is_ok());
+        assert!(
+            render_continue(&saved, false, false)
+                .unwrap()
+                .contains(CURRENT_LIVE_SQL_VERSION)
+        );
+        saved.verified_platform_profile = "platform-8.3.27.2214".into();
+        assert!(saved.validate().is_err());
     }
 
     #[test]

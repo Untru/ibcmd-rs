@@ -45,6 +45,8 @@ pub enum MssqlNativePlatformProfile {
     Platform8_3_27_1989,
     #[value(name = "platform-8.3.27.2214")]
     Platform8_3_27_2214,
+    #[value(name = "platform-8.3.27.2342")]
+    Platform8_3_27_2342,
     #[value(name = "platform-8.5.1.1150")]
     Platform8_5_1_1150,
 }
@@ -54,6 +56,7 @@ impl MssqlNativePlatformProfile {
         match self {
             Self::Platform8_3_27_1989 => "platform-8.3.27.1989",
             Self::Platform8_3_27_2214 => "platform-8.3.27.2214",
+            Self::Platform8_3_27_2342 => "platform-8.3.27.2342",
             Self::Platform8_5_1_1150 => "platform-8.5.1.1150",
         }
     }
@@ -92,6 +95,13 @@ impl MssqlNativePlatformProfile {
     /// Main writes require an evidenced activation protocol for the build.
     pub fn require_main_write_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_MAIN_WRITE)
+    }
+
+    pub fn require_live_checkpoint_supported(self) -> Result<()> {
+        match self {
+            Self::Platform8_3_27_2214 => self.require_main_write_supported(),
+            _ => self.require_capability("mssql.live.checkpoint"),
+        }
     }
 
     /// The own exclusive apply requires that its end state was compared with
@@ -165,7 +175,10 @@ impl MssqlNativePlatformProfile {
     pub fn require_extension_storage_format(self, format: u32) -> Result<()> {
         let admitted = match self {
             Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
-            _ => [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format),
+            Self::Platform8_3_27_2342 => false,
+            Self::Platform8_3_27_1989 | Self::Platform8_3_27_2214 => {
+                [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format)
+            }
         };
         if admitted {
             Ok(())
@@ -347,6 +360,18 @@ pub(crate) fn verify_mssql_native_profile_managed_observation(
 #[cfg(test)]
 mod managed_auth_tests {
     use super::*;
+
+    #[test]
+    fn identifying_2342_does_not_authorize_general_writes() -> Result<()> {
+        let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+        let declaration = profile.effective_profile()?;
+        require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|80313")?;
+        assert!(require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|0").is_err());
+        assert!(profile.require_main_write_supported().is_err());
+        assert!(profile.require_extension_write_supported().is_err());
+        assert!(profile.require_extension_storage_format(80_327).is_err());
+        Ok(())
+    }
 
     #[test]
     fn review_579_extension_formats_are_bound_to_the_exact_profile() {
@@ -1174,6 +1199,14 @@ pub fn verify_mssql_storage_profile(
     database: &str,
 ) -> Result<MssqlStorageVerification> {
     claimed.require_config_apply_supported()?;
+    observe_mssql_storage_profile(claimed, client, database)
+}
+
+pub(crate) fn observe_mssql_storage_profile(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
     let db = format!("[{}]", database.replace(']', "]]"));
     let sql_text = format!(
         "SET NOCOUNT ON;
