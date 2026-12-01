@@ -22,6 +22,8 @@ pub struct TranslationResource {
     pub owner: String,
     pub kind: TranslationResourceKind,
     pub dictionary_path: SourcePath,
+    /// Designer descriptors can contribute keys to their parent's dictionary.
+    pub key_prefix: Option<String>,
 }
 
 /// Map recorded configuration paths without loading or converting their bytes.
@@ -32,6 +34,16 @@ pub fn translation_resource(
 ) -> Result<Option<TranslationResource>, EdtError> {
     if owner.trim().is_empty() {
         return Err(EdtError::new("translation owner is empty"));
+    }
+    if format == TranslationSourceFormat::DesignerXml
+        && let Some((parent, form)) = designer_form_descriptor(source.as_str())
+    {
+        return Ok(Some(TranslationResource {
+            owner: owner.to_owned(),
+            kind: TranslationResourceKind::Metadata,
+            dictionary_path: SourcePath::new(parent).map_err(EdtError::source)?,
+            key_prefix: Some(nested_form_key_prefix(form)),
+        }));
     }
     let mapped = match format {
         TranslationSourceFormat::Edt => match source.as_str().strip_prefix("src/") {
@@ -47,7 +59,24 @@ pub fn translation_resource(
         owner: owner.to_owned(),
         kind,
         dictionary_path: SourcePath::new(path).map_err(EdtError::source)?,
+        key_prefix: None,
     }))
+}
+
+/// Logical prefix for a form declaration embedded in its owner's metadata.
+pub fn nested_form_key_prefix(form: &str) -> String {
+    format!("Form.{form}")
+}
+
+fn designer_form_descriptor(path: &str) -> Option<(String, &str)> {
+    let parts = path.split('/').collect::<Vec<_>>();
+    if let [collection, parent, "Forms", file] = parts.as_slice()
+        && metadata_collection(collection)
+        && let Some(form) = file.strip_suffix(".xml").filter(|name| !name.is_empty())
+    {
+        return Some((format!("{collection}/{parent}/{parent}"), form));
+    }
+    None
 }
 
 /// Retain the original physical paths and reject an ambiguous dictionary scope

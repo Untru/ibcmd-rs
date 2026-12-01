@@ -21,8 +21,8 @@ pub use directory::{
     read_directory_source,
 };
 pub use translation_context::{
-    TranslationResource, TranslationResourceKind, TranslationSourceFormat, translation_resource,
-    translation_resources,
+    TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
+    translation_resource, translation_resources,
 };
 
 #[derive(Clone, Debug)]
