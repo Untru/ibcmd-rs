@@ -335,3 +335,31 @@ typed source parity gaps:
   before opening or creating any File (`.1CD`), MSSQLServer, or PostgreSQL
   infobase, failing closed with the offending path on error and removing the
   ephemeral stage automatically on completion.
+
+## Bound EDT extension languages
+
+For a project whose `PROJECT.PMF` binds a base project, the adapter reads the
+measured EDT `LanguageExtension` form of an adopted language. It validates
+the namespace, the two `Checked` flags, the language identity and the UUID
+of the borrowed base language. The pinned codec reads the ordinary language
+fields on a private staging copy. The adapter restores `ObjectBelonging` and
+`ExtendedConfigurationObject` into the generated Designer language descriptor.
+Unknown adoption controls fail before publication. The pinned snapshot is
+unchanged.
+
+A synthetic extension from EDT 2026.1.2.2 with runtime `8.5.1` converted to
+seven Designer XML sources. Native 8.5.1.1529 imported, saved, re-exported
+and applied the CFE to its separate base. Both UUIDs, version `1.0.0.1`,
+the default language and the EN/RO variants of five translated properties
+survived. The independent offline compiler accepted the canonical source
+variant at profile `8.5.1.1150`, publishing eight entries with `PATH` and
+`JAVA_HOME` empty. It reported a source mismatch for a hand-edited MXL
+variant whose XML omitted explicit empty rows and used different formatting.
+
+The adapter binary for the native probe was built from `a920d47` with
+Rust 1.95.0. Its SHA-256 was
+`6ff0ca625c08f232967119e370111e8533f92ee92ddac8e99a504a9324e0db49`.
+The native CFE SHA-256 was
+`718b98294e4859cc375d783243f833a4eb8a84de76baa215421f852ced9a8e0c`.
+See [the translation context PR](https://github.com/Untru/ibcmd-rs/pull/800)
+and [the template translation checks](https://github.com/Untru/ibcmd-rs/pull/805).
