@@ -1472,14 +1472,19 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let picture_size = required_text(drawing, "pictureSize", "drawing")?;
         let head = format!("{{{mask},{format}{members}}}");
         let record = match kind {
-            "Line" | "Rectangle" | "Text" => {
+            "Line" | "Rectangle" | "Text" | "Ellipse" => {
                 if picture_size != "Stretch" || drawing.child("pictureIndex").is_some() {
                     bail!("a {kind} drawing spells a picture");
                 }
                 let code = match kind {
                     "Line" => 1,
                     "Rectangle" => 2,
-                    _ => 3,
+                    "Text" => 3,
+                    // Ellipse is kind 7 in the same tail-less record. Evidence:
+                    // platform 8.3.27.2214 `Макеты/Макет1` stores
+                    // `{0,21},7,2,8,60,42,3,14,84,3,3,0` for drawing id 3 and
+                    // exports `<drawingType>Ellipse</drawingType>`.
+                    _ => 7,
                 };
                 format!("{{{head},{code},{geometry},{id},{auto_size}}}")
             }
@@ -3243,6 +3248,45 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("web colour UnknownCoverageColor has no stored code")
+        );
+    }
+
+    /// An `Ellipse` drawing writes the tail-less record's kind 7 and the reader
+    /// names it back, so an exported template recompiles.
+    #[test]
+    fn an_ellipse_drawing_writes_kind_seven_and_reads_back() {
+        let native = String::from_utf8(sandy_brown_native_xml("8.3.27.2214")).unwrap();
+        let drawing = "\t<drawing>\n\
+\t\t<drawingType>Ellipse</drawingType>\n\
+\t\t<id>1</id>\n\
+\t\t<formatIndex>1</formatIndex>\n\
+\t\t<beginRow>0</beginRow>\n\
+\t\t<beginRowOffset>0</beginRowOffset>\n\
+\t\t<endRow>0</endRow>\n\
+\t\t<endRowOffset>100</endRowOffset>\n\
+\t\t<beginColumn>0</beginColumn>\n\
+\t\t<beginColumnOffset>0</beginColumnOffset>\n\
+\t\t<endColumn>0</endColumn>\n\
+\t\t<endColumnOffset>100</endColumnOffset>\n\
+\t\t<autoSize>false</autoSize>\n\
+\t\t<pictureSize>Stretch</pictureSize>\n\
+\t\t<zOrder>1</zOrder>\n\
+\t</drawing>\n";
+        let xml = native.replace("\t<font faceName=", &format!("{drawing}\t<font faceName="));
+        let body = write_native_moxel_body(xml.as_bytes(), None).expect("ellipse body");
+        assert!(body.replace(['\r', '\n'], "").contains(",7,"), "{body}");
+        let back = ibcmd_moxel::extract_moxel_body_xml(
+            &body,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .expect("ellipse xml");
+        assert!(
+            back.contains("<drawingType>Ellipse</drawingType>"),
+            "{back}"
         );
     }
 

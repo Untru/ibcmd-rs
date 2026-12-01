@@ -12432,6 +12432,12 @@ fn push_moxel_group_header_color_xml(xml: &mut String, tag: &str, color: &str) {
             "\t<{tag} xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui/colors/{namespace}\">d2p1:{}</{tag}>\r\n",
             XmlText(name)
         );
+    } else if let Some(name) = color.strip_prefix("pal:") {
+        _ = write!(
+            xml,
+            "\t<{tag} xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\">pal:{}</{tag}>\r\n",
+            XmlText(name)
+        );
     } else {
         _ = write!(xml, "\t<{tag}>{}</{tag}>\r\n", XmlText(color));
     }
@@ -14160,6 +14166,14 @@ pub fn push_moxel_format_color(xml: &mut String, tag: &str, value: Option<&str>)
             xml,
             "\t\t<{tag} xmlns:d3p1=\"http://v8.1c.ru/8.1/data/ui/colors/web\">{}</{tag}>\r\n",
             XmlElementText(value)
+        );
+    } else if let Some(name) = value.and_then(|value| value.strip_prefix("pal:")) {
+        // A revision-four palette slot now reads back as `pal:<name>`, and the
+        // compiler resolves it through the namespace declared here.
+        _ = write!(
+            xml,
+            "\t\t<{tag} xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\">pal:{}</{tag}>\r\n",
+            XmlElementText(name)
         );
     } else {
         push_moxel_format_text(xml, tag, value);
@@ -15971,6 +15985,11 @@ a8b97779-1a4b-4059-b09c-807f86d2a461,{0},0}";
                 ),
                 ("style:FieldBackColor", "", "style:FieldBackColor"),
                 ("#12AB34", "", "#12AB34"),
+                (
+                    "pal:Gray",
+                    " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                    "pal:Gray",
+                ),
                 ("style:A&<\"", "", "style:A&amp;&lt;&quot;"),
             ] {
                 let mut xml = String::new();
@@ -15983,6 +16002,14 @@ a8b97779-1a4b-4059-b09c-807f86d2a461,{0},0}";
         assert_eq!(
             format,
             "\t\t<backColor xmlns:d3p1=\"http://v8.1c.ru/8.1/data/ui/colors/web\">d3p1:White</backColor>\r\n"
+        );
+        // A revision-four palette colour carries its own namespace, or the
+        // recompiler cannot resolve the QName.
+        let mut palette = String::new();
+        push_moxel_format_color(&mut palette, "backColor", Some("pal:Gray"));
+        assert_eq!(
+            palette,
+            "\t\t<backColor xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\">pal:Gray</backColor>\r\n"
         );
     }
 
