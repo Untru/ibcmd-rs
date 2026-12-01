@@ -1860,9 +1860,14 @@ impl UpConversion<'_> {
             return self.convert_item(members, &id);
         }
         if let Some(id) = command_identity(members) {
-            if leaf(&members[0]) != Some("9") || members.len() != 19 {
+            let member_count = members
+                .get(ibcmd_form_schema::FormCommandSchema::ACTION_BINDING_COUNT_SLOT)
+                .and_then(leaf)
+                .and_then(|bindings| bindings.parse().ok())
+                .and_then(ibcmd_form_schema::FormCommandSchema::member_count_8_3_27);
+            if leaf(&members[0]) != Some("9") || member_count != Some(members.len()) {
                 bail!(
-                    "form command {id} is not the 8.3.27 `{{9,...}}` of 19 members ({} members)",
+                    "form command {id} has an invalid 8.3.27 layout ({} members)",
                     members.len()
                 );
             }
