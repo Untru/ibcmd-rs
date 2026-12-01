@@ -801,7 +801,10 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     {
         if !matches!(
             e.path().as_str(),
-            "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
+            "DT-INF/PROJECT.PMF"
+                | ".project"
+                | ".settings/org.eclipse.core.resources.prefs"
+                | crate::TRANSLATION_STORAGES_PATH
         ) && !e.path().as_str().starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(e.path().as_str())
         {

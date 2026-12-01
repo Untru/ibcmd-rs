@@ -295,18 +295,6 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     );
     let stage = TemporaryDirectory::new("translation")?;
     let staged_source = stage.path().join("source");
-    let translated = if args.source_format == SourceFormat::Edt {
-        SourceTree::new(
-            translated
-                .entries()
-                .iter()
-                .filter(|entry| entry.path().as_str() != ".settings/translation_storages.yml")
-                .cloned()
-                .collect(),
-        )?
-    } else {
-        translated
-    };
     SourceTreeWriter::publish_new(&translated, &staged_source)?;
     let edt = if args.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage(
