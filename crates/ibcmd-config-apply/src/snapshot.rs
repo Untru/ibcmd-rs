@@ -140,6 +140,16 @@ fn logical_row(groups: &RowGroups<'_>, name: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Assemble one stored logical row through the same complete-part checks as
+/// configuration validation. Backend fact readers retain its packed bytes.
+pub(crate) fn logical_stored_row(
+    table: &str,
+    rows: &[StoredRow],
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    Ok(logical_row(&group_rows(table, rows)?, &name.to_lowercase()))
+}
+
 fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
     let bytes = logical_row(groups, "versions")
         .with_context(|| format!("{table} holds no versions row"))?;

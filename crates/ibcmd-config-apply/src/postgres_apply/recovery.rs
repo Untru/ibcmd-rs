@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::context::PhysicalContext;
 use super::physical::TableState;
 use crate::{
     portable::PublicationPlan,
@@ -83,6 +84,10 @@ struct Manifest {
     schema_storage: Vec<Schema>,
     created: Vec<String>,
     preserved: Vec<TableState>,
+    #[serde(default)]
+    physical_context: Option<PhysicalContext>,
+    #[serde(default)]
+    physical_binding: Option<String>,
 }
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
@@ -114,9 +119,10 @@ pub(super) fn save(
     source: &ConfigurationSnapshot,
     plan: &PublicationPlan,
     preserved: &[TableState],
+    context: &PhysicalContext,
 ) -> Result<PathBuf> {
     fs::create_dir_all(root).context("create PostgreSQL recovery parent")?;
-    let dir = root.join(format!("postgres-first-{}", Uuid::new_v4().simple()));
+    let dir = root.join(format!("postgres-publication-{}", Uuid::new_v4().simple()));
     fs::create_dir(&dir)?;
     let mut pack = Pack {
         file: OpenOptions::new()
@@ -146,7 +152,7 @@ pub(super) fn save(
         .collect::<Result<_>>()?;
     pack.file.sync_all()?;
     let manifest = Manifest {
-        format: "ibcmd-postgres-first-recovery-v1".into(),
+        format: "ibcmd-postgres-publication-recovery-v2".into(),
         source_fingerprint: source.fingerprint()?,
         output_fingerprint: plan.output().fingerprint()?,
         active,
@@ -162,6 +168,8 @@ pub(super) fn save(
             .map(|t| t.name.to_ascii_lowercase())
             .collect(),
         preserved: preserved.to_vec(),
+        physical_context: Some(context.clone()),
+        physical_binding: Some(context.binding(source)?),
     };
     // A recovery directory is complete only when this file exists and all
     // referenced binary ranges validate. No existing artifact is overwritten.
@@ -181,6 +189,7 @@ pub(super) struct Recovery {
     pub created: Vec<String>,
     pub preserved: Vec<TableState>,
     pub created_states: Vec<TableState>,
+    pub physical_context: Option<PhysicalContext>,
 }
 
 pub(super) fn seal(dir: &Path, created: &[TableState]) -> Result<()> {
@@ -244,8 +253,9 @@ fn unpack_rows(file: &mut File, source: Vec<Row>) -> Result<Vec<StoredRow>> {
 
 pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
+    let legacy = manifest.format == "ibcmd-postgres-first-recovery-v1";
     ensure!(
-        manifest.format == "ibcmd-postgres-first-recovery-v1",
+        legacy || manifest.format == "ibcmd-postgres-publication-recovery-v2",
         "unsupported PostgreSQL recovery format"
     );
     let mut file = File::open(dir.join("rows.pack"))?;
@@ -275,6 +285,21 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         "recovery source fingerprint differs"
     );
     source.validate()?;
+    if legacy {
+        ensure!(
+            source.validate()?.is_first_application(),
+            "legacy recovery artifact cannot describe an existing publication"
+        );
+    } else {
+        let context = manifest
+            .physical_context
+            .as_ref()
+            .context("recovery artifact has no physical context")?;
+        ensure!(
+            manifest.physical_binding.as_deref() == Some(context.binding(&source)?.as_str()),
+            "recovery physical source binding differs"
+        );
+    }
     let output_schema = blob(&mut file, &manifest.output_schema)?;
     let table_names = |bytes: &[u8]| -> Result<std::collections::BTreeSet<String>> {
         use crate::restructure::schema::{DbSchema, physical_tables};
@@ -321,5 +346,6 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         created: manifest.created,
         preserved: manifest.preserved,
         created_states,
+        physical_context: manifest.physical_context,
     })
 }

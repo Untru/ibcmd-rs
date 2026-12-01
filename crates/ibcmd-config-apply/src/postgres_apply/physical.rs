@@ -96,6 +96,23 @@ pub(super) struct Definition {
     extra: serde_json::Value,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct CoreDefinition {
+    name: String,
+    definition: Definition,
+}
+
+pub(super) fn core_definitions(connection: &mut PgConnection) -> Result<Vec<CoreDefinition>> {
+    CORE.iter()
+        .map(|name| {
+            Ok(CoreDefinition {
+                name: (*name).into(),
+                definition: definition(connection, name)?,
+            })
+        })
+        .collect()
+}
+
 fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
     let relation = qualified(name)?;
     let mut values = Vec::new();

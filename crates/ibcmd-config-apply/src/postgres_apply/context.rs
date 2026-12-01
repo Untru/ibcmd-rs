@@ -1,0 +1,168 @@
+//! Physical PostgreSQL facts bound to the shared publication context.
+use std::collections::BTreeSet;
+
+use anyhow::{Context as _, Result, ensure};
+use ibcmd_restructure::{
+    names::DbNames,
+    service_cache::{DB_NAMES, DB_NAMES_EXTENSION_PREFIX},
+};
+use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::physical::{self, CoreDefinition, TableState};
+use crate::{
+    portable::ChangeContext,
+    snapshot::{ConfigurationSnapshot, logical_stored_row},
+    sql::postgres::{PgConnection, query_on},
+};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Database {
+    name: String,
+    oid: i64,
+    address: String,
+    port: i64,
+}
+
+fn database(connection: &mut PgConnection) -> Result<Database> {
+    let mut values = Vec::new();
+    query_on(
+        connection,
+        "SELECT current_database()::text, oid::bigint, coalesce(inet_server_addr()::text,''), coalesce(inet_server_port(),0) FROM pg_catalog.pg_database WHERE datname=current_database()",
+        &[],
+        &mut |mut row| {
+            values.push(Database {
+                name: row.take_text(0)?,
+                oid: row.i64(1)?,
+                address: row.take_text(2)?,
+                port: row.i64(3)?,
+            });
+            Ok(())
+        },
+    )?;
+    ensure!(
+        values.len() == 1,
+        "PostgreSQL database identity is unavailable"
+    );
+    Ok(values.remove(0))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+enum Profile {
+    Platform83,
+    Platform85,
+}
+impl From<BootstrapProfile> for Profile {
+    fn from(value: BootstrapProfile) -> Self {
+        match value {
+            BootstrapProfile::Platform83 => Self::Platform83,
+            BootstrapProfile::Platform85 => Self::Platform85,
+        }
+    }
+}
+impl From<Profile> for BootstrapProfile {
+    fn from(value: Profile) -> Self {
+        match value {
+            Profile::Platform83 => Self::Platform83,
+            Profile::Platform85 => Self::Platform85,
+        }
+    }
+}
+
+/// Persistable physical scope: root/source bytes are separately fingerprinted
+/// with it, while every layout and non-configuration record is retained here.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct PhysicalContext {
+    database: Database,
+    profile: Profile,
+    inventory: BTreeSet<String>,
+    core: Vec<CoreDefinition>,
+    preserved: Vec<TableState>,
+}
+
+impl PhysicalContext {
+    pub(super) fn read(
+        connection: &mut PgConnection,
+        profile: BootstrapProfile,
+        inventory: &BTreeSet<String>,
+        preserved: &[TableState],
+    ) -> Result<Self> {
+        Ok(Self {
+            database: database(connection)?,
+            profile: profile.into(),
+            inventory: inventory.clone(),
+            core: physical::core_definitions(connection)?,
+            preserved: preserved.to_vec(),
+        })
+    }
+
+    pub(super) fn binding(&self, source: &ConfigurationSnapshot) -> Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(source.fingerprint()?);
+        digest.update(serde_json::to_vec(self)?);
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    pub(super) fn verify(&self, connection: &mut PgConnection, created: &[String]) -> Result<()> {
+        crate::cancel::check()?;
+        ensure!(
+            database(connection)? == self.database,
+            "PostgreSQL publication belongs to a different database"
+        );
+        let mut expected = self.inventory.clone();
+        expected.extend(created.iter().cloned());
+        ensure!(
+            physical::relations(connection)? == expected,
+            "PostgreSQL publication relation inventory changed"
+        );
+        ensure!(
+            physical::core_definitions(connection)? == self.core,
+            "PostgreSQL core physical definitions changed"
+        );
+        physical::verify_preserved(connection, &self.preserved)
+    }
+
+    pub(super) fn change(
+        &self,
+        connection: &mut PgConnection,
+        source: &ConfigurationSnapshot,
+    ) -> Result<ChangeContext> {
+        self.verify(connection, &[])?;
+        let names = source
+            .params
+            .iter()
+            .filter(|row| {
+                row.part == 0
+                    && (row.name.eq_ignore_ascii_case(DB_NAMES)
+                        || row
+                            .name
+                            .to_ascii_lowercase()
+                            .starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase()))
+            })
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>();
+        ensure!(
+            names.iter().any(|name| name.eq_ignore_ascii_case(DB_NAMES)),
+            "existing PostgreSQL context has no main DBNames"
+        );
+        let mut work = false;
+        for name in names {
+            let bytes = logical_stored_row("Params", &source.params, &name)?
+                .context("context DBNames vanished")?;
+            work |= DbNames::parse_row(&bytes)?
+                .numbers_of("Node")
+                .next()
+                .is_some();
+        }
+        // These are logical native table roles, explicitly lowered at the
+        // backend boundary. Unrelated quoted case aliases remain distinct.
+        for role in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
+            let actual = role.to_ascii_lowercase();
+            if self.inventory.contains(&actual) {
+                work |= physical::row_count(connection, &actual)? != 0;
+            }
+        }
+        ChangeContext::verified(source, self.binding(source)?, self.profile.into(), work)
+    }
+}

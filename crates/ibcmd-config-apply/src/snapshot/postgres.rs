@@ -294,6 +294,10 @@ impl<'c> LockedSnapshot<'c> {
         self.rollback.connection
     }
 
+    pub(crate) fn snapshot_connection(&mut self) -> (&ConfigurationSnapshot, &mut PgConnection) {
+        (&self.snapshot, self.rollback.connection)
+    }
+
     pub fn locked_relations(&self) -> &BTreeSet<String> {
         &self.locked_relations
     }

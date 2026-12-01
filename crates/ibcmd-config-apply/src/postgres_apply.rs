@@ -1,6 +1,7 @@
 //! Own PostgreSQL first publication. Configuration semantics come only from
 //! `portable`; this adapter owns physical locks, writes and postconditions.
 
+mod context;
 mod physical;
 mod recovery;
 
@@ -17,6 +18,7 @@ use crate::snapshot::{
     postgres::{LockedSnapshot, read},
 };
 use crate::sql::postgres::{PgClient, PgConnection, query_on};
+use context::PhysicalContext;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -38,6 +40,7 @@ pub struct Report {
     pub files_rows: usize,
     pub created_tables: usize,
     pub recovery_dir: Option<PathBuf>,
+    pub warnings: Vec<String>,
 }
 
 pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
@@ -51,9 +54,13 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             physical::relations(transaction.connection())? == discovered,
             "PostgreSQL relation inventory changed before apply"
         );
-        transaction.snapshot().validate()?;
+        let first = transaction.snapshot().validate()?.is_first_application();
         let mut report = Report {
-            backend: "postgres-own-first-apply",
+            backend: if first {
+                "postgres-own-first-apply"
+            } else {
+                "postgres-own-change-apply"
+            },
             executed: false,
             rehearsal: options.rehearse,
             nothing_to_apply: transaction.snapshot().staged.is_empty(),
@@ -63,6 +70,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             files_rows: transaction.snapshot().files.len(),
             created_tables: 0,
             recovery_dir: None,
+            warnings: Vec::new(),
         };
         if report.nothing_to_apply {
             transaction.commit(|_, _| Ok(()))?;
@@ -71,9 +79,22 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         physical::require_initial_extensions(transaction.connection())?;
         physical::require_core_layout(transaction.connection())?;
         let preserved = physical::preserved(transaction.connection(), &discovered)?;
+        let context = PhysicalContext::read(
+            transaction.connection(),
+            options.bootstrap.profile,
+            &discovered,
+            &preserved,
+        )?;
         let clock = clock(transaction.connection())?;
-        let plan = portable::plan_first(transaction.snapshot(), &options.bootstrap, &clock)?;
+        let plan = if first {
+            portable::plan_first(transaction.snapshot(), &options.bootstrap, &clock)?
+        } else {
+            let (source, connection) = transaction.snapshot_connection();
+            let facts = context.change(connection, source)?;
+            portable::plan_change(source, &facts, &clock)?
+        };
         plan.require_source(transaction.snapshot())?;
+        plan.require_context_binding(&context.binding(transaction.snapshot())?)?;
         let bound = physical::identifier_bound(transaction.connection())?;
         let renderer = Renderer::new(bound)?;
         for table in plan.created_tables() {
@@ -84,12 +105,16 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             );
             renderer.create_table(table, "NG")?;
         }
+        let current = read(transaction.connection())?;
+        plan.require_source(&current)?;
+        context.verify(transaction.connection(), &[])?;
         // This complete artifact is durable before DDL or row publication.
         let recovery = recovery::save(
             &options.recovery_root,
             transaction.snapshot(),
             &plan,
             &preserved,
+            &context,
         )?;
         report.recovery_dir = Some(recovery.clone());
         report.generation = Some(plan.generation().to_string());
@@ -107,7 +132,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             }
         }
         physical::write(transaction.connection(), plan.output())?;
-        verify(transaction.connection(), &plan, &preserved, &renderer)?;
+        verify(transaction.connection(), &plan, &context, &renderer)?;
         let created = plan
             .created_tables()
             .iter()
@@ -117,10 +142,11 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         report.active_rows = plan.output().active.len();
         report.params_rows = plan.output().params.len();
         report.files_rows = plan.output().files.len();
+        report.warnings = plan.warnings().to_vec();
         if options.rehearse {
             drop(transaction);
         } else {
-            transaction.commit(|connection, _| verify(connection, &plan, &preserved, &renderer))?;
+            transaction.commit(|connection, _| verify(connection, &plan, &context, &renderer))?;
             report.executed = true;
         }
         Ok(report)
@@ -148,7 +174,7 @@ fn clock(connection: &mut PgConnection) -> Result<StoredTimestamp> {
 fn verify(
     connection: &mut PgConnection,
     plan: &portable::PublicationPlan,
-    preserved: &[physical::TableState],
+    context: &PhysicalContext,
     renderer: &Renderer,
 ) -> Result<()> {
     crate::cancel::check()?;
@@ -158,14 +184,19 @@ fn verify(
         actual.fingerprint()? == plan.output().fingerprint()?,
         "PostgreSQL publication differs from the complete planned postimage"
     );
-    physical::verify_preserved(connection, preserved)?;
+    let names = plan
+        .created_tables()
+        .iter()
+        .map(|table| table.name.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    context.verify(connection, &names)?;
     for table in plan.created_tables() {
         physical::verify_created(connection, table, renderer)?;
     }
     Ok(())
 }
 
-/// Undo only this first publication. Current postimages and new-table data
+/// Undo this publication. Current postimages and new-table data
 /// are checked under the complete lock set before any recovery write.
 pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
     let recovery = recovery::load(artifact)?;
@@ -180,6 +211,9 @@ pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
         physical::canonical_output(transaction.connection())?;
         recovery.require_postimage(transaction.snapshot())?;
         physical::require_core_layout(transaction.connection())?;
+        if let Some(context) = &recovery.physical_context {
+            context.verify(transaction.connection(), &recovery.created)?;
+        }
         physical::verify_preserved(transaction.connection(), &recovery.preserved)?;
         physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
         for table in &recovery.created {
@@ -201,7 +235,11 @@ pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
                 current.fingerprint()? == recovery.source.fingerprint()?,
                 "PostgreSQL recovery did not restore exact preimages"
             );
-            physical::verify_preserved(connection, &recovery.preserved)
+            physical::verify_preserved(connection, &recovery.preserved)?;
+            if let Some(context) = &recovery.physical_context {
+                context.verify(connection, &[])?;
+            }
+            Ok(())
         })
     })
 }

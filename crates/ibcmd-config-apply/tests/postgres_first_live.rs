@@ -1,6 +1,8 @@
 //! Explicit first-apply/repeat/rehearse/recover evidence on an own-created
 //! disposable database containing a complete, unapplied synthetic stage.
 use anyhow::{Result, ensure};
+#[path = "support/pg_recovery_fault.rs"]
+mod recovery_fault;
 use ibcmd_config_apply::{
     postgres_apply::{self, Options},
     snapshot::postgres::read,
@@ -30,7 +32,7 @@ fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
         Some(&std::env::var("IBCMD_RS_PG_TEST_USER")?),
         None,
     )?;
-    let client = PgClient::new(target);
+    let client = PgClient::new(target.clone());
     let source = client.with_session(read)?;
     ensure!(source.validate()?.is_first_application());
     let before = source.fingerprint()?;
@@ -178,8 +180,9 @@ fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
     std::fs::write(&pack, saved)?;
     ensure!(rejected.is_err(), "corrupt recovery pack was accepted");
     ensure!(client.with_session(read)?.fingerprint()? == after);
-    // Recovery has already dropped the new tables and rewritten Config
-    // when this real server constraint rejects the original stage COPY.
+    // Late physical changes are refused before writes, even when the row
+    // fingerprint is unchanged. The separate disconnect then tests rollback
+    // after real DROP TABLE / Config restoration work.
     client.with_session(|c| c.query("ALTER TABLE public.configsave ADD CONSTRAINT ibcmd817_recovery_failure CHECK(attributes=12345) NOT VALID", &mut |_| Ok(())))?;
     let failed_recovery = postgres_apply::recover(&client, applied.recovery_dir.as_ref().unwrap());
     client.with_session(|c| {
@@ -192,9 +195,11 @@ fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
         failed_recovery
             .as_ref()
             .err()
-            .is_some_and(|error| format!("{error:#}").contains("ibcmd817_recovery_failure")),
-        "expected the injected server constraint failure during recovery: {failed_recovery:?}"
+            .is_some_and(|error| format!("{error:#}").contains("core physical definitions changed")),
+        "expected physical drift refusal before recovery: {failed_recovery:?}"
     );
+    ensure!(client.with_session(read)?.fingerprint()? == after);
+    recovery_fault::interrupted_recovery(&target, applied.recovery_dir.as_ref().unwrap())?;
     ensure!(client.with_session(read)?.fingerprint()? == after);
     postgres_apply::recover(&client, applied.recovery_dir.as_ref().unwrap())?;
     ensure!(client.with_session(read)?.fingerprint()? == before);
