@@ -1,7 +1,10 @@
 use crate::{
     DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, TranslationEntry, resolve,
 };
-use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resources};
+use ibcmd_edt::{
+    TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
+    translation_resources,
+};
 use ibcmd_xml::source_tree::{SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 use serde::Serialize;
@@ -174,7 +177,9 @@ pub fn preview(
             ));
             continue;
         }
-        if resource.kind == TranslationResourceKind::Form && options.domain == Domain::Model {
+        if options.domain == Domain::Model
+            && (resource.kind == TranslationResourceKind::Form || resource.key_prefix.is_some())
+        {
             entries.push(file_diagnostic(
                 owner,
                 file.path(),
@@ -184,7 +189,7 @@ pub fn preview(
             ));
             continue;
         }
-        match read_fields(file.bytes(), options, resource.kind) {
+        match read_fields(file.bytes(), options, resource) {
             Ok(fields) => {
                 for (key, variants) in fields {
                     for target in &targets {
@@ -308,19 +313,27 @@ type Fields = BTreeMap<String, BTreeMap<String, String>>;
 fn read_fields(
     bytes: &[u8],
     options: &PreviewOptions<'_>,
-    kind: TranslationResourceKind,
+    resource: &TranslationResource,
 ) -> Result<Fields, String> {
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
     let mut fields = Fields::new();
-    match (kind, options.domain) {
+    match (resource.kind, options.domain) {
         (TranslationResourceKind::Metadata, Domain::Interface) => {
+            let properties = metadata_properties(root, options.format)?;
             add_fields(
                 &mut fields,
                 options.format,
-                metadata_properties(root, options.format)?,
-                None,
+                properties,
+                resource.key_prefix.as_deref(),
             )?;
+            if options.format == TranslationSourceFormat::Edt {
+                for member in children(properties) {
+                    if let Some(prefix) = nested_edt_form_prefix(member)? {
+                        add_fields(&mut fields, options.format, member, Some(&prefix))?;
+                    }
+                }
+            }
         }
         (TranslationResourceKind::Metadata, Domain::Model) => {
             let properties = metadata_properties(root, options.format)?;
@@ -354,6 +367,20 @@ fn read_fields(
         _ => (),
     }
     Ok(fields)
+}
+
+pub(crate) fn nested_edt_form_prefix(element: &XmlElement) -> Result<Option<String>, String> {
+    if element.name().local() != "forms"
+        || !children(element).any(|field| canonical_field(field.name().local()).is_some())
+    {
+        return Ok(None);
+    }
+    let name = child(element, "name")
+        .map(leaf_text)
+        .transpose()?
+        .filter(|name| !name.is_empty())
+        .ok_or("localized form descriptor has no name")?;
+    Ok(Some(nested_form_key_prefix(&name)))
 }
 
 fn metadata_properties(

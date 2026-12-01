@@ -113,6 +113,40 @@ fn duplicate_source_text_has_the_same_distinct_addresses_on_both_formats() {
 }
 
 #[test]
+fn nested_form_descriptor_uses_owner_dictionary_and_prefixed_key() {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        temp.path(),
+        "src/Catalogs/Orders/Orders_ro.lstr",
+        "Form.Details.Synonym=Detalii\n",
+    );
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    for (format, path, content) in [
+        (
+            TranslationSourceFormat::Edt,
+            "src/Catalogs/Orders/Orders.mdo",
+            "<Catalog><name>Orders</name><forms><name>Details</name><synonym><key>en</key><value>Details</value></synonym></forms></Catalog>",
+        ),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders/Forms/Details.xml",
+            r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><Form><Properties><Name>Details</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Details</v8:content></v8:item></Synonym></Properties></Form></MetaDataObject>"#,
+        ),
+    ] {
+        let source = SourceTree::new(vec![entry(path, content)]).unwrap();
+        let mut options = interface_options(format);
+        options.target_languages = &["ro"];
+        let report = preview(&source, &dictionaries, &options).unwrap();
+        assert_eq!(report.entries.len(), 1);
+        let entry = &report.entries[0];
+        assert_eq!(entry.location.resource, "Catalogs/Orders/Orders");
+        assert_eq!(entry.location.key.as_deref(), Some("Form.Details.Synonym"));
+        assert_eq!(entry.location.source_path, path);
+        assert_eq!(entry.value.as_deref(), Some("Detalii"));
+    }
+}
+
+#[test]
 fn form_attribute_and_item_use_independent_keys() {
     let native = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChildItems><HTMLDocumentField name="Memo"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Document</v8:content></v8:item></Title></HTMLDocumentField></ChildItems><Attributes><Attribute name="Memo"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Document</v8:content></v8:item></Title></Attribute></Attributes></Form>"#;
     let edt = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><items><name>Memo</name><title><key>en</key><value>Document</value></title></items><attributes><name>Memo</name><title><key>en</key><value>Document</value></title></attributes></form:Form>"#;
