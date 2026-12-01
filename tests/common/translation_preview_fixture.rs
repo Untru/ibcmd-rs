@@ -106,6 +106,11 @@ pub fn prepare_bound(root: &Path, settings: &Path) {
         "\u{feff}\r# Dictionary preamble\r#Translations for: interface\rMethod.Caption.NStr.Local.Lines=Local override\r",
     )
     .unwrap();
+    fs::write(
+        root.join("dictionary/src/Romanian.tlx"),
+        r#"<v8lang:V8TranslateLanguage xmlns:v8lang="http://1c.ru/langtool/v8/dt/lang/model"><languageCode>r&#111;</languageCode></v8lang:V8TranslateLanguage>"#,
+    )
+    .unwrap();
     fs::write(base_dictionary.join("Module_ro.lstr"), "Method.Caption.NStr.Local.Lines=Base override\nMethod.Caption.NStr.Inherited.Lines=Base fallback\n").unwrap();
     fs::write(
         root.join("dictionary-base/DT-INF/DEPENDENT.PMF"),
