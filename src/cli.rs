@@ -911,6 +911,7 @@ pub struct InfobaseConfigLoadArgs {
     pub db_pwd_env: String,
     /// `--sqlcmd`: sqlcmd.exe in place of the built-in SQL Server client.
     pub sqlcmd: Option<PathBuf>,
+    pub trust_server_certificate: bool,
     /// The `.cf` to stage.
     pub input: PathBuf,
 }

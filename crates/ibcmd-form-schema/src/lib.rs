@@ -2435,6 +2435,10 @@ pub struct FormExtendedTooltipSchema {
 }
 
 impl FormExtendedTooltipSchema {
+    pub fn border_discriminator<'a>(&self, fields: &'a [&str]) -> Option<&'a str> {
+        fields.get(2).map(|value| value.trim())
+    }
+
     pub const OPTIONS_SLOT: usize = 18;
     pub const TITLE_SLOT: usize = 22;
     pub const EVENT_OPTION_SLOT: usize = 5;

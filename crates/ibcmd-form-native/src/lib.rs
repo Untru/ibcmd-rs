@@ -4271,6 +4271,8 @@ const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
         "d96b0c03-b209-4d01-a3fc-17a14f873b64",
     ),
     ("Table", false, "DeselectAll", TABLE_DESELECT_ALL_UUID),
+    // Native 8.5 Coverage stores the same exclusion on a DynamicList table.
+    ("Table", true, "DeselectAll", TABLE_DESELECT_ALL_UUID),
     (
         "Table",
         false,
@@ -10375,6 +10377,10 @@ mod tests {
         assert_eq!(
             table_item_standard_command_uuid("Table", false, Some("Rows"), "DeselectAll"),
             Some("03022d03-1986-4dc4-93c2-03d995332357")
+        );
+        assert_eq!(
+            table_item_standard_command_uuid("Table", true, Some("Rows"), "DeselectAll"),
+            Some(TABLE_DESELECT_ALL_UUID)
         );
         assert_eq!(
             table_item_standard_command_uuid("Table", false, Some("Rows"), "AddAutoSelectedField"),

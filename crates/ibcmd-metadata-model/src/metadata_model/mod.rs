@@ -361,7 +361,20 @@ pub fn compile_descriptor(
         interface::validate_source(xml, &context.version)?;
     }
     let doc = MetadataXml::parse(xml)?;
-    let element = doc.object()?;
+    // StyleItem's xsi:type is a QName; declarations on MetaDataObject remain
+    // in scope even though the family compiler receives only the object.
+    let style_element = if kind == "StyleItem" {
+        let mut element = doc.object()?.clone();
+        for (prefix, uri) in &doc.root.namespaces {
+            if !element.namespaces.iter().any(|(p, _)| p == prefix) {
+                element.namespaces.push((prefix.clone(), uri.clone()));
+            }
+        }
+        Some(element)
+    } else {
+        None
+    };
+    let element = style_element.as_ref().unwrap_or(doc.object()?);
     if kind == "Configuration" {
         // The declaration is a separate coordinate from the storage context.
         if let Some(properties) = element.child("Properties") {

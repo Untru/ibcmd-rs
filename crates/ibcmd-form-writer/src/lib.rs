@@ -8853,6 +8853,16 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if local == "Action"
+                    && path_ends_with(&path, &["Form", "Commands", "Command"])
+                    && let Some(command) = current_command.as_mut()
+                {
+                    if command.action.is_some() {
+                        command.extra_actions.push(String::new());
+                    } else {
+                        command.action = Some(String::new());
+                    }
+                }
                 start_form_attribute_binary_qualifier(
                     &path,
                     &local,
@@ -24611,6 +24621,36 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_empty_command_actions_are_counted_in_both_xml_spellings() -> anyhow::Result<()> {
+        for actions in [
+            "<Action>First</Action><Action/>",
+            "<Action>First</Action><Action></Action>",
+            "<Action/><Action>Second</Action>",
+            "<Action></Action><Action>Second</Action>",
+        ] {
+            let xml = format!(
+                "<Form><Commands><Command name=\"Run\" id=\"1\">{actions}</Command></Commands></Form>"
+            );
+            let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let command = &properties.commands[0];
+            assert_eq!(command.extra_actions.len(), 1, "{actions}");
+            let mut record = r#"{9,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run"}"#.to_owned();
+            let before = record.clone();
+            assert!(super::patch_form_body_command_entry(&mut record, command, None).is_err());
+            assert_eq!(record, before);
+            assert!(
+                super::format_form_body_new_command(
+                    command,
+                    "409b9a53-7f7e-4178-86c1-33176c7c7a7a",
+                    None
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn template_commands_refuse_to_drop_supplementary_actions() -> anyhow::Result<()> {
         let properties = super::parse_form_xml_body_properties(

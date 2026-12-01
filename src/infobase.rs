@@ -707,6 +707,21 @@ impl InfobaseConfigLoadArgs {
     }
 }
 
+fn load_sql(
+    args: &InfobaseConfigLoadArgs,
+    config: &ConnectionConfig,
+) -> Result<crate::sql::SqlExec> {
+    crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
+        sqlcmd: args.sqlcmd.as_deref(),
+        bcp: None,
+        server: &config.db_server,
+        user: config.db_user.as_deref(),
+        password: config.db_pwd.as_deref(),
+        password_env: &args.db_pwd_env,
+        trust_server_certificate: args.trust_server_certificate,
+    })
+}
+
 /// `infobase config load <file.cf>` (#353): the file's elements staged in
 /// `ConfigSave` for `config apply`, in a file infobase or on PostgreSQL. On
 /// SQL Server `mssql-load-config --script-only` writes the stage's scripts.
@@ -720,15 +735,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         return crate::postgres_infobase::load_cf(&config, &input);
     }
     ensure_mssql(&config.dbms)?;
-    let sql = crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
-        sqlcmd: args.sqlcmd.as_deref(),
-        bcp: None,
-        server: &config.db_server,
-        user: config.db_user.as_deref(),
-        password: config.db_pwd.as_deref(),
-        password_env: &args.db_pwd_env,
-        trust_server_certificate: true,
-    })?;
+    let sql = load_sql(args, &config)?;
     let loaded = crate::mssql::cf_load_stage::load_into_database(&sql, &config.db_name, &input)?;
     Ok(InfobaseConfigImportReport {
         operation: "infobase config load",
@@ -2245,6 +2252,29 @@ mod tests {
             config.legacy_source_version().unwrap(),
             InfobaseConfigSourceVersion::V2_20
         );
+    }
+
+    #[test]
+    fn review_load_keeps_the_certificate_policy_in_the_actual_client() {
+        for trust in [false, true] {
+            let request = crate::dropin::LoadRequest {
+                common: crate::dropin::Common {
+                    dbms: Some("MSSQLServer".into()),
+                    db_server: Some("must-not-connect".into()),
+                    db_name: Some("scratch".into()),
+                    trust_server_certificate: trust,
+                    ..Default::default()
+                },
+                path: "source.cf".into(),
+            };
+            let args = crate::dropin::load_args(&request);
+            let config = resolve_connection(args.connection()).unwrap();
+            assert_eq!(args.trust_server_certificate, trust);
+            assert_eq!(
+                load_sql(&args, &config).unwrap().trust_server_certificate(),
+                trust
+            );
+        }
     }
 
     #[test]

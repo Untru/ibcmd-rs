@@ -35,6 +35,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// Native UUID-valued source text accepts the parser's standard spellings.
+pub fn source_uuid_is_nil(value: &str) -> bool {
+    Uuid::parse_str(value.trim()).is_ok_and(|uuid| uuid.is_nil())
+}
+
 /// Settings pictures in a 2.21 DCS template use one companion file per
 /// observed PNG. Multiple references to the same picture share that file.
 pub const DCS_PICTURE_PNG_FILE: &str = "value.png";

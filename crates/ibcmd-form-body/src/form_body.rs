@@ -772,7 +772,6 @@ fn extract_form_body_xml_from_body_detailed_single(
         &attributes,
         &child_item_indexes.bound_attribute_id_by_table_id,
         context.metadata_field_declarations,
-        context.dcs_target_profile.as_str(),
     );
     resolve_form_choice_form_references(
         &mut child_items,
@@ -828,6 +827,9 @@ fn extract_form_body_xml_from_body_detailed_single(
             withhold_form_button_commands_the_form_excludes(&mut command_bar.child_items, excluded);
         }
     }
+    // Ownership uses the stored exclusions; the target profile only controls
+    // which of those exclusions the final XML exposes.
+    retain_form_table_profile_commands(&mut child_items, context.dcs_target_profile.as_str());
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_child_items_cpu_ms +=
             child_item_indexes_cpu_ms + elapsed_ms(started);
@@ -23678,7 +23680,7 @@ pub(super) fn parse_form_child_item_extended_tooltip(
             nested,
             "ExtendedTooltip",
             0,
-            nested.get(2).map(|value| value.trim()),
+            schema.border_discriminator(nested),
         );
         tooltip.width = extract_form_dimension(nested, schema.width_slot());
         tooltip.auto_max_width = match nested
@@ -30496,7 +30498,6 @@ fn retain_form_table_list_owned_commands(
     attributes: &[FormAttribute],
     bound_attribute_id_by_table_id: &BTreeMap<String, String>,
     declarations: Option<&MetadataFieldDeclarationIndex>,
-    xml_profile: &str,
 ) {
     for item in items.iter_mut() {
         if item.tag == "Table" && !item.command_set_excluded_commands.is_empty() {
@@ -30504,7 +30505,6 @@ fn retain_form_table_list_owned_commands(
             let selection_mode = item.table_selection_mode;
             item.command_set_excluded_commands.retain(|command| {
                 form_table_declares_own_standard_command(command, choice_mode, selection_mode)
-                    && FormTableSchema::writes_excluded_command(command, xml_profile)
             });
             if let Some(attribute) =
                 bound_attribute_id_by_table_id
@@ -30542,8 +30542,17 @@ fn retain_form_table_list_owned_commands(
             attributes,
             bound_attribute_id_by_table_id,
             declarations,
-            xml_profile,
         );
+    }
+}
+
+fn retain_form_table_profile_commands(items: &mut [FormChildItem], xml_profile: &str) {
+    for item in items {
+        if item.tag == "Table" {
+            item.command_set_excluded_commands
+                .retain(|command| FormTableSchema::writes_excluded_command(command, xml_profile));
+        }
+        retain_form_table_profile_commands(&mut item.child_items, xml_profile);
     }
 }
 

@@ -3848,6 +3848,7 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
     }
 
     let mut files = Vec::new();
+    let mut renamed = Vec::new();
     if let Some(count) = fields
         .get(index)
         .and_then(|field| field.trim().parse::<usize>().ok())
@@ -3866,17 +3867,46 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
             index += 1;
             let sanitized = sanitize_source_path_segment(&file_name);
             let trimmed = sanitized.trim_end_matches(['.', ' ']);
+            let output_name = if trimmed.is_empty() {
+                "Unnamed"
+            } else {
+                trimmed
+            }
+            .to_owned();
+            if output_name != file_name {
+                renamed.push((file_name, output_name.clone()));
+            }
+            if files
+                .iter()
+                .any(|file: &HelpFile| file.file_name.eq_ignore_ascii_case(&output_name))
+            {
+                return None;
+            }
             files.push(HelpFile {
-                file_name: if trimmed.is_empty() {
-                    "Unnamed".to_string()
-                } else {
-                    trimmed.to_string()
-                },
+                file_name: output_name,
                 content: decode_base64_mime(payload)?,
             });
         }
     }
 
+    if !renamed.is_empty() {
+        for page in &mut pages {
+            if let Ok(html) = std::str::from_utf8(&page.content) {
+                let mut html = rewrite_help_attachment_folder_refs(html);
+                for (before, after) in &renamed {
+                    for quote in ['\"', '\'', '?', '#'] {
+                        html = html.replace(
+                            &format!("_files/{before}{quote}"),
+                            &format!("_files/{after}{quote}"),
+                        );
+                    }
+                }
+                page.content = html.into_bytes();
+            } else {
+                return None;
+            }
+        }
+    }
     Some(HelpContent { pages, files })
 }
 
@@ -6216,6 +6246,31 @@ mod help_attachment_tests {
     use super::*;
     use flate2::{Compression, write::DeflateEncoder};
     use std::io::Write;
+
+    #[test]
+    fn review_help_attachment_renames_keep_html_links_valid() {
+        use std::io::Write;
+        let html = r#"<img src="_files/Картинка1."><a href='_files/Картинка1.'>x</a><img src="_files/Картинка1.?v=1"><a href='_files/Картинка1.#anchor'>a</a><img src="_files/img.png">"#;
+        let raw = format!(
+            r#"{{5,1,"ru",{{#base64:{}}},2,"Картинка1.",0,{{#base64:iVBORw0K}},"img.png",0,{{#base64:iVBORw0K}}}}"#,
+            ibcmd_1c_text::encode_base64(html.as_bytes())
+        );
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let help = parse_help_blob(&encoder.finish().unwrap()).unwrap();
+        assert_eq!(
+            help.files
+                .iter()
+                .map(|f| f.file_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Картинка1", "img.png"]
+        );
+        assert_eq!(
+            String::from_utf8(help.pages[0].content.clone()).unwrap(),
+            html.replace("Картинка1.", "Картинка1")
+        );
+    }
 
     #[test]
     fn parse_help_blob_strips_trailing_dot_from_extensionless_attachment_names() {

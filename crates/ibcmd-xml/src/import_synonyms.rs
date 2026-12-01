@@ -34,7 +34,33 @@ fn named(element: &XmlElement, ns: &BTreeMap<String, String>, uri: &str, local: 
 
 fn empty_language(item: &XmlElement, inherited: &BTreeMap<String, String>) -> bool {
     let ns = namespaces(item, inherited);
-    if !named(item, &ns, V8, "item") {
+    if !named(item, &ns, V8, "item")
+        || item
+            .attributes()
+            .iter()
+            .any(|a| !matches!(a.kind(), AttributeKind::Namespace(_)))
+    {
+        return false;
+    }
+    let mut contents = 0;
+    if !item.children().iter().all(|node| match node {
+        XmlNode::Text(t) => t.value().trim().is_empty(),
+        XmlNode::Element(e) => {
+            let ns = namespaces(e, &ns);
+            if named(e, &ns, V8, "content") {
+                contents += 1;
+            }
+            (named(e, &ns, V8, "lang") || named(e, &ns, V8, "content"))
+                && e.attributes()
+                    .iter()
+                    .all(|a| matches!(a.kind(), AttributeKind::Namespace(_)))
+                && e.children()
+                    .iter()
+                    .all(|n| matches!(n, XmlNode::Text(_) | XmlNode::CData(_)))
+        }
+        _ => false,
+    }) || contents > 1
+    {
         return false;
     }
     let mut languages = item.children().iter().filter_map(|node| match node {
@@ -61,54 +87,68 @@ fn empty_language(item: &XmlElement, inherited: &BTreeMap<String, String>) -> bo
 fn rewrite(element: &XmlElement, changed: &mut bool) -> XmlElement {
     struct Frame<'a> {
         source: &'a XmlElement,
-        ns: BTreeMap<String, String>,
+        undo: crate::import_forms::Undo,
         state: u8,
         next: usize,
         children: Vec<XmlNode>,
     }
     fn frame<'a>(
         element: &'a XmlElement,
-        inherited: &BTreeMap<String, String>,
+        ns: &mut BTreeMap<String, String>,
         state: u8,
     ) -> Frame<'a> {
-        let ns = namespaces(element, inherited);
-        let state = if named(element, &ns, MD, "StandardTabularSections") {
+        let undo = crate::import_forms::enter(element, ns);
+        let state = if named(element, ns, MD, "StandardTabularSections") {
             1
-        } else if state == 1 && named(element, &ns, XR, "StandardTabularSection") {
+        } else if state == 1 && named(element, ns, XR, "StandardTabularSection") {
             2
-        } else if state == 2 && named(element, &ns, XR, "Synonym") {
+        } else if state == 2 && named(element, ns, XR, "Synonym") {
             3
         } else {
             0
         };
         Frame {
             source: element,
-            ns,
+            undo,
             state,
             next: 0,
             children: Vec::new(),
         }
     }
-    let mut stack = vec![frame(element, &BTreeMap::new(), 0)];
+    let mut ns = BTreeMap::new();
+    let mut stack = vec![frame(element, &mut ns, 0)];
     loop {
         let current = stack.last_mut().expect("root frame remains until return");
         if let Some(node) = current.source.children().get(current.next) {
             current.next += 1;
             match node {
-                XmlNode::Element(child)
-                    if current.state == 3 && empty_language(child, &current.ns) =>
-                {
+                XmlNode::Element(child) if current.state == 3 && empty_language(child, &ns) => {
                     *changed = true
                 }
                 XmlNode::Element(child) => {
-                    let next = frame(child, &current.ns, current.state);
+                    let next = frame(child, &mut ns, current.state);
                     stack.push(next);
                 }
                 other => current.children.push(other.clone()),
             }
         } else {
             let completed = stack.pop().expect("current frame exists");
-            let output = completed.source.with_children(completed.children);
+            let output = if completed.state == 3
+                && completed.source.children().len() != completed.children.len()
+                && completed
+                    .children
+                    .iter()
+                    .all(|n| matches!(n, XmlNode::Text(t) if t.value().trim().is_empty()))
+            {
+                XmlElement::with_parts(
+                    completed.source.name().clone(),
+                    completed.source.attributes().to_vec(),
+                    vec![],
+                )
+            } else {
+                completed.source.with_children(completed.children)
+            };
+            crate::import_forms::leave(completed.undo, &mut ns);
             if let Some(parent) = stack.last_mut() {
                 parent.children.push(XmlNode::Element(output));
             } else {

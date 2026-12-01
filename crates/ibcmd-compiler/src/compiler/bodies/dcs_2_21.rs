@@ -397,6 +397,7 @@ pub fn extract_absolute_png_values(xml: &str) -> Result<Option<(String, Vec<u8>)
     }
     let mut edits = XmlEdits::new(xml)?;
     let mut png = None;
+    let mut distinct = false;
     for element in 0..edits.elements.len() {
         let item = &edits.elements[element];
         if item.tag != VALUE_TAG || item.self_closing || !item.children.is_empty() {
@@ -429,15 +430,20 @@ pub fn extract_absolute_png_values(xml: &str) -> Result<Option<(String, Vec<u8>)
         } else {
             require_known_attributes(open, &[("xsi:type", "v8ui:Picture")])?;
         }
-        if png.as_ref().is_some_and(|known| known != &bytes) {
-            bail!("the DCS template contains different PNG values for one companion path");
+        distinct |= png.as_ref().is_some_and(|known| known != &bytes);
+        if png.is_none() {
+            png = Some(bytes);
         }
-        png = Some(bytes);
         let prefix = value_namespace_prefix(&edits, element);
         edits.replace(
             element,
             &dcs_absolute_picture_xml(VALUE_TAG, &prefix, READABLE_NS),
         );
+    }
+    // A single sidecar cannot name distinct pictures. Keep the validated
+    // inline representation intact rather than assigning both one payload.
+    if distinct {
+        return Ok(None);
     }
     png.map(|png| Ok((edits.finish()?, png))).transpose()
 }
@@ -445,6 +451,25 @@ pub fn extract_absolute_png_values(xml: &str) -> Result<Option<(String, Vec<u8>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_distinct_inline_png_values_stay_inline_without_loss() {
+        let png = ibcmd_1c_text::decode_base64_mime("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5tUAAAAASUVORK5CYII=").unwrap();
+        let mut other = png.clone();
+        other.push(0);
+        let xml = format!(
+            "<document xmlns:v8ui=\"{}\">\r\n{}{}</document>",
+            ibcmd_schema::DCS_INLINE_PICTURE_NS,
+            ibcmd_schema::dcs_inline_picture_xml(VALUE_TAG, &ibcmd_1c_text::encode_base64(&png)),
+            ibcmd_schema::dcs_inline_picture_xml(VALUE_TAG, &ibcmd_1c_text::encode_base64(&other))
+        );
+        assert_eq!(extract_absolute_png_values(&xml).unwrap(), None);
+        assert_eq!(
+            store_absolute_png_values(&xml, || panic!("inline values have no companion")).unwrap(),
+            None
+        );
+        assert_eq!(with_stored_picture_values(&xml).unwrap(), None);
+    }
 
     #[test]
     fn repeated_absolute_png_references_round_trip_in_one_companion() {

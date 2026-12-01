@@ -70,3 +70,40 @@ COPY и ноль отдельных INSERT в configsave.
 различались только четыре значения configVersion в этом файле.
 Хеш контрольной выгрузки master —
 `27d1d4942da910d927a2bb0e6f3a60e6cb71c69f1fdbd31922fe46e26d68c0fe`.
+
+
+## Воспроизведение и происхождение исторического бинарника
+
+Для файла с SHA-256 `2b0d9711…` не сохранена однозначная привязка к
+полному source commit. Ему нельзя приписывать SHA по дате документа.
+История реализации COPY: `28e63362` добавил маршрут, `6ba6f4c2` — проверку
+количества строк; `a05fdac8` и `42f31e46` добавляют протоколы. Последние
+два коммита не меняли production-код COPY. Таблицы выше сохраняют
+исторический результат, а не служат идентификацией сборки нового релиза.
+
+Повторять на отдельных disposable базах для каждой платформы. Имена
+`<...>` — параметры стенда; пароль передаётся переменной окружения.
+Сначала штатно создать пустую PostgreSQL-базу, затем:
+
+```text
+git rev-parse HEAD
+cargo build --locked --profile iter
+ibcmd-rs --version
+ibcmd-rs infobase config import --dbms=PostgreSQL --db-server=<host:port> --db-name=<scratch> --db-user=<user> --db-pwd-env=IBCMD_DB_PSW <source>
+ibcmd infobase config apply --dbms=PostgreSQL --db-server=<host:port> --db-name=<scratch> --db-user=<user> --force
+ibcmd infobase config export --dbms=PostgreSQL --db-server=<host:port> --db-name=<scratch> --db-user=<user> <native-output>
+```
+
+До импорта, после импорта и после apply выполнить на этой базе:
+
+```sql
+SELECT (SELECT count(*) FROM config), (SELECT count(*) FROM configsave);
+```
+
+Сохранить полный source SHA, SHA-256 собранного бинарника и native ibcmd,
+точные версии PostgreSQL/платформы, команды/коды завершения, серверный
+журнал COPY/INSERT и полные инвентари обеих выгрузок по алгоритму выше.
+Без этих receipts не переносить исторический hash на новую сборку.
+Текущий код дополнительно проверяют обязательные protocol-тесты
+`cargo test --locked -p ibcmd-rs --lib postgres_infobase:: --no-default-features`
+и `cargo test --locked -p ibcmd-postgres`; они не заменяют живую native-приёмку.

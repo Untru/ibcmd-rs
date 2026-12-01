@@ -804,6 +804,7 @@ pub fn load_args(request: &LoadRequest) -> InfobaseConfigLoadArgs {
             .unwrap_or_else(|| "IBCMD_DB_PSW".to_string()),
         // the built-in SQL Server client, unless `--sqlcmd` asks for sqlcmd.exe
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         input: PathBuf::from(&request.path),
     }
 }
