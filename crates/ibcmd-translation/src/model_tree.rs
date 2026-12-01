@@ -30,6 +30,7 @@ pub struct ModelTreeChange {
     pub owner: String,
     pub source: String,
     pub target: String,
+    pub line: Option<usize>,
     pub source_path: SourcePath,
     pub dictionary_key: String,
 }
@@ -286,6 +287,7 @@ pub fn translate_model_trees(
                     owner: inputs[module.owner].owner.to_owned(),
                     source: format!("{}.Method.{}", module.resource, binding.source),
                     target: format!("{}.Method.{}", module.resource, binding.target),
+                    line: Some(binding.line),
                     source_path: module.file.path().clone(),
                     dictionary_key: format!("Method.{}.Name", binding.source),
                 }),
@@ -384,6 +386,7 @@ pub fn translate_model_trees(
                 owner: inputs[module.owner].owner.to_owned(),
                 source: format!("{}.{source}", module.resource),
                 target: format!("{}.{target}", module.resource),
+                line: Some(rename.binding.line),
                 source_path: module.file.path().clone(),
                 dictionary_key: format!("{source}.Name"),
             }
@@ -537,6 +540,7 @@ fn plan_names(
                 owner: inputs[declaration.owner].owner.to_owned(),
                 source: declaration.source.clone(),
                 target,
+                line: None,
                 source_path: declaration.path.clone(),
                 dictionary_key: declaration.dictionary_key.clone(),
             });

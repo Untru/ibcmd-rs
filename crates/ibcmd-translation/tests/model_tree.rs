@@ -111,14 +111,19 @@ fn reports_scoped_bsl_renames_with_their_dictionary_keys_in_both_formats() {
         )
         .unwrap();
         let expected = [
-            ("Var.Итог", "Var.Total"),
-            ("Method.Caption.Param.Запись", "Method.Caption.Param.Record"),
-            ("Method.Caption.Var.Итог", "Method.Caption.Var.Subtotal"),
+            ("Var.Итог", "Var.Total", 1),
+            (
+                "Method.Caption.Param.Запись",
+                "Method.Caption.Param.Record",
+                2,
+            ),
+            ("Method.Caption.Var.Итог", "Method.Caption.Var.Subtotal", 3),
         ]
-        .map(|(source, target)| ModelTreeChange {
+        .map(|(source, target, line)| ModelTreeChange {
             owner: "Base".to_owned(),
             source: format!("CommonModules/Orders/Module.{source}"),
             target: format!("CommonModules/Orders/Module.{target}"),
+            line: Some(line),
             source_path: SourcePath::new(path).unwrap(),
             dictionary_key: format!("{source}.Name"),
         });

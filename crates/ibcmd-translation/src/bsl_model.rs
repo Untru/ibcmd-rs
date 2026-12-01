@@ -38,6 +38,7 @@ pub struct BslModelOptions<'a> {
 pub struct BslModelChange {
     pub source: String,
     pub target: String,
+    pub line: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -196,6 +197,7 @@ pub fn translate_bsl_model(
                     .map(|method| BslModelChange {
                         source: method.name.to_owned(),
                         target: plan.methods[&method.name.to_lowercase()].clone(),
+                        line: syntax.line(method.at),
                     })
                     .collect(),
                 variable_renames: plan.findings.variable_renames.clone(),
@@ -287,18 +289,15 @@ impl ModelLookup<'_, '_> {
                 |method| format!("Method.{method}.{class}"),
             );
             let key = format!("{prefix}.{}.Name", symbol.name);
-            let target = self.name(
-                &key,
-                symbol.name,
-                syntax.line(symbol.at),
-                &mut findings.diagnostics,
-            )?;
+            let line = syntax.line(symbol.at);
+            let target = self.name(&key, symbol.name, line, &mut findings.diagnostics)?;
             if target != symbol.name {
                 findings.variable_renames.push(BslModelVariableRename {
                     scope: prefix,
                     binding: BslModelChange {
                         source: symbol.name.to_owned(),
                         target: target.clone(),
+                        line,
                     },
                 });
             }
