@@ -100,6 +100,12 @@ literal. Treat the file extension and key shape as profile evidence.
 Search for `.nstr` in an additional profile or fixture before claiming
 compatibility with that representation.
 
+The installed code also declares a legacy storage called
+`context:interface-bsl-legacy` with the `.nstr` extension. Renaming one
+synthetic `Module_ro.lstr` to `Module_ro.nstr` in the otherwise unchanged
+EDT 2026.1.2.2 project resulted in no Romanian value for that module in the
+default export. The 2026.1.2.2 profile uses the observed `.lstr` route.
+
 The default Designer export from EDT 2026.1.2.2 restored all three language
 variants of each `NStr` call, with the expected distinct Romanian and Russian
 values and the same `%1` placeholder. For these two common-module synonyms,
@@ -109,6 +115,87 @@ compares module resource strings with the export and checks the synonym
 values in the external resources. A different field or reference workflow
 needs separate evidence before extending that comparison. The helper's
 `verify <edt> <dictionary> <export-dir>` command checks the observed output.
+
+## Common interface dictionary and lookup at export
+
+After externalization, run:
+
+```text
+lt:generate-strings --project-name InterfaceReference --languages [ro] --storage dictionary:common-interface --fillup FromSourceLanguage --collect-model false --collect-interface true --check-translations-in-any-available-storage false
+```
+
+The generated ordinary text resource is `src/common_ro.lsdict` in the
+external dictionary project. It has a `#Translations for: common-interface`
+header. One entry, `Order\ %1=Expediere %1`, covers the two identical source
+strings in the common dictionary. The contextual files keep distinct keys
+by module path.
+
+Set that common value to `Rezerva %1`. Empty the right-hand side of the
+Romanian `Module_ro.lstr` entry for `ShipmentLabels`, leaving
+`OrderLabels/Module_ro.lstr` as generated. Export the project again. On the
+tested profile, the latter module kept `Comanda %1` in Romanian. The former
+had no Romanian variant. The result was the same for common keys
+`Order\ %1` and `order\ %1`. This is an observation about default export
+from this configuration. It does not establish general dictionary case
+rules or the lookup chain of different translation commands. The helper's
+`verify-priority <export-dir>` checks this output.
+
+The reference bundle's ordinary dictionary index
+(`StringDictionaryData`) was also checked in isolation. For a key inserted
+as `"  Заказ  "`, a lookup of `Заказ` returned `Order` with either flag.
+A lookup of `заказ` returned no value with case matching enabled and
+`Order` with it disabled. An explicit empty record returned a zero-length
+value, while a missing key returned null. This checks the dictionary index
+and the configured setting independently of the Designer export route.
+
+## Model and extension smoke probes
+
+For model synchronization, use the same synthetic configuration with the
+Russian default language and script variant. Add a method `Заголовок` to
+each module and a call to `OrderLabels.Заголовок()` from `ShipmentLabels`.
+Externalize English and set the `.tlx` option to `MODEL_AND_INTERFACE`.
+The source project's `DT-INF/ModelEnglish.tpx` declares the translated
+project `ModelEnglish`, the default language `English`, interface
+language `Russian`, and the English script variant.
+
+Generate model entries with:
+
+```text
+lt:generate-strings --project-name ModelReference --languages [en] --storage context:model --fillup FromSourceLanguage --collect-model true --collect-interface false
+```
+
+The external project produced `src/CommonModules/<module>/<module>_en.trans`
+with a `Name` key and `src/CommonModules/<module>/Module_en.trans` with a
+`Method.Заголовок.Name` key. Both types start with `#Translations for: model`.
+Set the two module names to `OrderMessages` and `ShipmentMessages` and the
+methods to `OrderCaption` and `ShipmentCaption`. Run:
+
+```text
+lt:synchronize --project-name ModelReference --languages [en] --cache-keys true
+export --project-name ModelEnglish --configuration-files "<export-dir>"
+```
+
+The exported tree set `ScriptVariant=English` and
+`DefaultLanguage=Language.English`, kept both source module UUIDs, and
+rewrote the reference to `OrderMessages.OrderCaption()`. The two same-named
+source methods were renamed independently. For the collision probe, set both
+module names to `OrderMessages`. Language Tool exited successfully but the
+export contained two registrations of `OrderMessages` and one metadata
+file. The Rust contract requires rejecting that collision before publication.
+
+With the first module's contextual name and method values explicitly empty,
+the output kept their source names even with a hand-written
+`src/common_en.dict`. That result does not attest the common-model provider's
+configuration or file selection. Use the measured contextual path for
+model parity, with common lookup verified separately.
+
+The synthetic XML `TranslationProbe` extension (version `1.0.0.1`) was
+imported with `--base-project-name ExtensionBase --version 8.5.1`. Its EDT
+`PROJECT.PMF` retained `Base-Project: ExtensionBase`, its root kept the
+extension version, and the adopted Russian language kept the base-language
+UUID in `extendedConfigurationObject`. Language Tool listed the same
+five storage IDs for this extension. This probe exercised source admission
+and base binding, ahead of extension translation and rebuilt CFE checks.
 
 ## Paired measurement cases
 
@@ -123,8 +210,19 @@ each mode and retain only minimal synthetic evidence.
 | Empty and missing | An empty entry followed by a populated entry, a whitespace value, and a missing entry | Parsed form, fallback and final property or call behavior |
 | Case and escaping | Keys that differ only by case, literal Cyrillic and escaped values | Selected entry with the relevant project setting and decoded value |
 | Context | Two identical labels in different objects and same-named module resources under different owners | Source path, logical address and selected entry for each format |
-| Resource storage | Metadata and BSL entries in the observed `.lstr` format, plus a separate probe for `.nstr` | Resource key, source value, translated value and unaffected languages |
+| Resource storage | Metadata and BSL entries in the observed `.lstr` format and a default-route suffix probe for legacy `.nstr` | Resource key, source value, translated value and unaffected languages |
 | Model conversion | A reference that crosses into an extension and a same-scope rename collision | Target symbols, preserved identities and surfaced diagnostics |
+
+## Coverage of this reference
+
+| Surface | Measured on EDT 2026.1.2.2 |
+| --- | --- |
+| Designer import and EDT project | Imported a synthetic multilingual configuration and generated a separate external language project. Designer fixture generation and the comparison script are included. |
+| BSL interface resources | Export reconstructed contextual RU/RO `NStr` variants. The order and empty-entry experiment covered the default export path. |
+| Metadata UI | Common-module synonyms externalized to distinct keys. Default Designer export kept those synonyms' English variants. Other metadata and form properties need field-specific probes. |
+| Model names and BSL | `.trans` updated two module names, two method declarations and a bound call. A repeated-target experiment exposed a lossy oracle result, which ibcmd-rs must refuse. |
+| Extension identity | Imported with the base project, checked the adopted language UUID and version, and listed available storages. Translating a bound configuration/extension pair and loading the rebuilt CFE are part of #790 and #793. |
+| MXL, data composition and additional resources | Coverage awaits the resource-specific evidence in #787 and the round trips in #793. |
 
 [Language Tool scenarios](https://its.1c.ru/db/content/edtplugins/src/topics/t000004.html) ·
 [EDT CLI script and command reference](https://edt.1c.ru/dev/ru/docs/plugins/dev/cli-script/)

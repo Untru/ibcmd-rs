@@ -7,12 +7,18 @@
 - [x] Reproduce the external interface entries for matching source text in
   two contexts. Check the BSL projection and record the difference in common
   module synonym projection for the reference Designer export.
-- [ ] Prepare paired clean-room configuration and extension sources and one
+- [x] Generate an interface common dictionary and verify the context/common
+  conflict and empty-context result in default Designer export.
+- [x] Exercise the RU→EN script conversion and the EDT admission of the
+  synthetic Designer extension linked to its base.
+- [x] Prepare paired clean-room configuration and extension sources and one
   external translation project.
-- [ ] Record the Language Tool version and reproduce storage priority,
-  casing, empty entries, `.lstr`/`.nstr` bindings and name collisions.
-- [ ] Capture reference results for interface localization and RU→EN model
-  conversion. Use them to complete the initial format/resource matrix.
+- [x] Record the Language Tool build and measure case matching, empty and
+  missing entries, modern resource bindings, legacy admission and name
+  collisions under the measured routes.
+- [x] Capture reference results for interface localization and RU→EN model
+  conversion. Record the observed coverage and the resource and platform
+  probes required for release acceptance.
 
 ## 2. Inputs and preview
 

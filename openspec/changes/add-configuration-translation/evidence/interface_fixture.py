@@ -115,11 +115,27 @@ def verify(edt, dictionary, exported):
 
         exported_bsl = read(export_module / name / "Ext/Module.bsl")
         expected_bsl = {"en": "Order %1", "ro": f"{romanian} %1", "ru": f"{russian} %1"}
-        actual_bsl = dict(re.findall(r"([a-z]{2})\s*=\s*'([^']+)'", exported_bsl))
+        actual_bsl = nstr_variants(exported_bsl)
         if actual_bsl != expected_bsl:
             raise ValueError(f"{name} exported incorrect BSL translations")
 
     print("Verified two distinct EDT contexts, eight LSTR files and the Designer export")
+
+
+def nstr_variants(content):
+    return dict(re.findall(r"([a-z]{2})\s*=\s*'([^']+)'", content))
+
+
+def verify_priority(exported):
+    """Check the context/common conflict and empty-context export results."""
+    modules = exported / "CommonModules"
+    order = nstr_variants(read(modules / "OrderLabels/Ext/Module.bsl"))
+    shipment = nstr_variants(read(modules / "ShipmentLabels/Ext/Module.bsl"))
+    if order != {"en": "Order %1", "ro": "Comanda %1", "ru": "Заказ %1"}:
+        raise ValueError("OrderLabels did not keep the contextual value")
+    if shipment != {"en": "Order %1", "ru": "Отправление %1"}:
+        raise ValueError("ShipmentLabels differs from the measured empty-context export")
+    print("Verified contextual precedence and the absent Romanian fallback in Designer export")
 
 
 def main():
@@ -133,11 +149,15 @@ def main():
     verify_command.add_argument("edt", type=Path)
     verify_command.add_argument("dictionary", type=Path)
     verify_command.add_argument("exported", type=Path)
+    priority_command = actions.add_parser("verify-priority")
+    priority_command.add_argument("exported", type=Path)
     args = parser.parse_args()
     if args.action == "create":
         create(args.template, args.destination, args.english_source)
-    else:
+    elif args.action == "verify":
         verify(args.edt, args.dictionary, args.exported)
+    else:
+        verify_priority(args.exported)
 
 
 if __name__ == "__main__":
