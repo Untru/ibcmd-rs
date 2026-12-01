@@ -41,6 +41,83 @@ fn generated_project_uses_installed_edt_configuration_builders_and_natures() {
     assert!(text.contains("org.eclipse.xtext.ui.shared.xtextBuilder"));
     assert!(!text.contains("com.e1c.langtool"));
 }
+
+#[test]
+fn native_edt_default_script_and_extension_manifest_are_checked_in_both_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let generated = xml_to_edt(&source(), &options()).unwrap().tree;
+    let stripped = SourceTree::new(
+        generated
+            .entries()
+            .iter()
+            .filter(|entry| !entry.path().as_str().starts_with(".ibcmd-provenance/"))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let path = temp.path().join("edt");
+    publish_new_with_limits(&stripped, &path, ReaderLimits::default()).unwrap();
+    let descriptor = path.join("src/Configuration/Configuration.mdo");
+    let source_text = std::fs::read_to_string(&descriptor).unwrap();
+    let sparse_source = source_text
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_start().starts_with("<scriptVariant>"))
+        .collect::<String>();
+    std::fs::write(descriptor, &sparse_source).unwrap();
+    let read_memory =
+        || Project::from_tree(read_xml_source(&path, ReaderLimits::default()).unwrap()).unwrap();
+    let memory = edt_to_xml(&read_memory(), &options()).unwrap().tree;
+    let directory = read_directory_source(&path)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    let output = temp.path().join("out");
+    directory.publish_new(&output).unwrap();
+    assert_eq!(
+        memory,
+        read_xml_source(&output, ReaderLimits::default()).unwrap()
+    );
+    let config = memory
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Configuration.xml")
+        .unwrap();
+    assert!(
+        std::str::from_utf8(config.bytes())
+            .unwrap()
+            .contains("<ScriptVariant>English</ScriptVariant>")
+    );
+
+    let manifest = path.join("DT-INF/PROJECT.PMF");
+    let base = std::fs::read_to_string(&manifest).unwrap();
+    for (field, expected) in [
+        (
+            "Base-Project: Base\n",
+            "requires an extension configuration root",
+        ),
+        ("Base-Project: \n", "empty Base-Project"),
+        (
+            "Base-Project: Base\nBase-Project: Other\n",
+            "duplicate Base-Project",
+        ),
+    ] {
+        std::fs::write(&manifest, format!("{base}\n{field}")).unwrap();
+        let memory_error = edt_to_xml(&read_memory(), &options()).err().unwrap();
+        let directory_error = read_directory_source(&path)
+            .unwrap()
+            .edt_to_xml(&options())
+            .err()
+            .unwrap();
+        assert!(
+            memory_error.to_string().contains(expected),
+            "{memory_error}"
+        );
+        assert!(
+            directory_error.to_string().contains(expected),
+            "{directory_error}"
+        );
+    }
+}
 #[test]
 fn disk_and_memory_both_routes_have_identical_outputs_models_and_accounting() {
     let root = tempfile::tempdir().unwrap();
