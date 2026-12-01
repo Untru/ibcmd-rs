@@ -21,6 +21,7 @@ use crate::mssql_platform_profile::ManagedRacReadAuth;
 mod authentication;
 #[cfg(test)]
 mod census_observer_tests;
+mod inventory;
 use authentication::{
     Action as AdminAction, Credentials as AdminCredentials, Family as AdminFamily,
 };
@@ -458,6 +459,7 @@ pub fn create(options: CreatorOptions) -> Result<Creation> {
 }
 
 type WorkingProcess = (Uuid, ProcessIdentity);
+type RacWorker = (Uuid, u32);
 
 struct WorkerObservation {
     observation: Observation,
@@ -485,7 +487,11 @@ impl NativeRuntime {
         // Bracket the transition RAC list with the two owned process censuses.
         // A newly listed worker can then be bound to the second census.
         let transition_processes = if retiring.is_some() {
-            Some(blocks(&self.rac(args("process"), false, true)?)?)
+            Some(parse_rac_workers(&self.rac(
+                args("process"),
+                false,
+                true,
+            )?)?)
         } else {
             None
         };
@@ -569,30 +575,25 @@ impl NativeRuntime {
                 .map_err(Into::into)
         })
         .collect::<Result<BTreeSet<_>>>()?;
-        let mut loaded = self.admitted_load.clone();
-        for family in ["session", "connection"] {
-            for r in blocks(&self.rac(args(family), false, true)?)? {
-                loaded.insert(Uuid::parse_str(
-                    r.get("infobase").context("loaded inventory UUID missing")?,
-                )?);
-            }
-        }
-        let processes = match transition_processes {
+        let sessions = blocks(&self.rac(args("session"), false, true)?)?;
+        let connections = blocks(&self.rac(args("connection"), false, true)?)?;
+        let mut processes = match transition_processes {
             Some(processes) => processes,
-            None => blocks(&self.rac(args("process"), false, true)?)?,
+            None => parse_rac_workers(&self.rac(args("process"), false, true)?)?,
         };
+        if let Some(pid) = appeared {
+            let (id, original) = retiring.context("original managed worker missing")?;
+            processes = attribute_worker_appearance((*id, original.pid), pid, processes, || {
+                parse_rac_workers(&self.rac(args("process"), false, true)?)
+            })?;
+        }
         let max_workers = if retiring.is_some() { 2 } else { 1 };
         if processes.len() > max_workers {
             bail!("managed working process inventory is ambiguous");
         }
         let workers = processes
             .iter()
-            .map(|r| -> Result<_> {
-                let id = Uuid::parse_str(r.get("process").context("working UUID missing")?)?;
-                let pid: u32 = r.get("pid").context("working PID missing")?.parse()?;
-                if id.is_nil() || pid == 0 {
-                    bail!("managed working process UUID or PID missing");
-                }
+            .map(|&(id, pid)| -> Result<_> {
                 let census = owned.iter().find(|p| p.pid == pid);
                 if let Some((original_id, original)) = retiring {
                     if id == *original_id && pid == original.pid {
@@ -619,7 +620,9 @@ impl NativeRuntime {
                 if let Some(handle) = self.workers.get(&id) {
                     handle.require_current(p)?;
                 } else {
-                    self.workers.insert(id, KernelProcess::bind(p)?);
+                    let handle = KernelProcess::bind(p)?;
+                    handle.require_current(p)?;
+                    self.workers.insert(id, handle);
                 }
                 Ok((
                     id,
@@ -631,11 +634,10 @@ impl NativeRuntime {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        if let Some(pid) = appeared {
-            if !workers.iter().any(|(_, worker)| worker.pid == pid) {
-                bail!("new managed descendant is absent from the authenticated RAC inventory");
-            }
-        }
+        let mut loaded = self.admitted_load.clone();
+        inventory::record_loaded(&mut loaded, &sessions, &connections, |id| {
+            workers.iter().any(|(worker_id, _)| *worker_id == id)
+        })?;
         Ok(WorkerObservation {
             observation: Observation {
                 binding: self.binding.clone(),
@@ -1641,6 +1643,55 @@ fn require_shutdown_identity(row: &CensusIdentity, expected: &ProcessIdentity) -
     Ok(())
 }
 
+fn parse_rac_workers(text: &str) -> Result<Vec<RacWorker>> {
+    blocks(text)?
+        .iter()
+        .map(|row| {
+            let id = Uuid::parse_str(row.get("process").context("working UUID missing")?)?;
+            let pid = row.get("pid").context("working PID missing")?.parse()?;
+            if id.is_nil() || pid == 0 {
+                bail!("managed working process UUID or PID missing");
+            }
+            Ok((id, pid))
+        })
+        .collect()
+}
+
+fn attribute_worker_appearance(
+    original: RacWorker,
+    appeared_pid: u32,
+    workers: Vec<RacWorker>,
+    refresh: impl FnOnce() -> Result<Vec<RacWorker>>,
+) -> Result<Vec<RacWorker>> {
+    let has_appeared_worker = |rows: &[RacWorker]| -> Result<bool> {
+        let (mut original_seen, mut appeared_seen) = (false, false);
+        for &row in rows {
+            let seen = if row == original {
+                &mut original_seen
+            } else if row.0 != original.0 && row.1 == appeared_pid {
+                &mut appeared_seen
+            } else {
+                bail!("unattributed managed worker in authenticated RAC process inventory");
+            };
+            if *seen {
+                bail!("duplicate managed worker in authenticated RAC process inventory");
+            }
+            *seen = true;
+        }
+        Ok(appeared_seen)
+    };
+    if has_appeared_worker(&workers)? {
+        return Ok(workers);
+    }
+    // The pinned descendant can appear after the bracketing RAC read. Only an
+    // authenticated refresh attributing that one PID permits another census.
+    let refreshed = refresh()?;
+    if !has_appeared_worker(&refreshed)? {
+        bail!("new managed descendant is absent from the refreshed authenticated RAC inventory");
+    }
+    Ok(refreshed)
+}
+
 fn await_replacement(
     deadline: Instant,
     original: &WorkingProcess,
@@ -1901,6 +1952,40 @@ mod tests {
                 command_sha256: "a".repeat(64),
             },
         )
+    }
+
+    #[test]
+    fn new_worker_after_rac_snapshot_requires_exact_authenticated_refresh() {
+        let old = (Uuid::from_u128(2), 2);
+        let new = (Uuid::from_u128(3), 3);
+        let foreign = (Uuid::from_u128(4), 4);
+        let mut refreshes = 0;
+        let read = attribute_worker_appearance(old, new.1, vec![old], || {
+            refreshes += 1;
+            Ok(vec![old, new])
+        })
+        .unwrap();
+        assert_eq!(read, vec![old, new]);
+        assert_eq!(refreshes, 1);
+        let read = attribute_worker_appearance(old, new.1, vec![new], || {
+            panic!("previously attributed PID needs no refresh")
+        })
+        .unwrap();
+        assert_eq!(read, vec![new]);
+        assert!(
+            attribute_worker_appearance(old, new.1, vec![foreign], || {
+                panic!("foreign worker must not be hidden by refresh")
+            })
+            .is_err()
+        );
+        for invalid in [
+            vec![old],
+            vec![old, new, foreign],
+            vec![new, new],
+            vec![(old.0, new.1)],
+        ] {
+            assert!(attribute_worker_appearance(old, new.1, vec![old], || Ok(invalid)).is_err());
+        }
     }
 
     #[test]
