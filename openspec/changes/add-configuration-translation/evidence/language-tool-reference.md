@@ -52,6 +52,64 @@ IDs for the project. It does not measure lookup precedence or an applied
 translation. The paired translation and rebuild measurements remain open in
 `tasks.md`.
 
+## External interface storage on EDT 2026.1.2.2
+
+A separate synthetic configuration has an English default language and
+Romanian and Russian interface values. Its two common modules have the same
+English synonym, `Order`, and each exports a method named `Heading` with
+the source expression `NStr("en = 'Order %1'")` after externalization.
+Before externalizing, their synonyms and BSL strings carry different
+target values. Generate the source in a new directory with the included
+fixture helper. Its optional `--english-source` flag produces an equivalent
+Designer baseline with EN-only strings for Rust tests.
+
+```text
+python openspec/changes/add-configuration-translation/evidence/interface_fixture.py create tests/fixtures/file-infobase/tiny-xml <fixture>
+```
+
+In a disposable EDT workspace, run:
+
+```text
+import --configuration-files "<fixture>" --project-name InterfaceReference --version 8.3.27 --build true
+lt:convert-languages --project-name InterfaceReference --languages [Romanian Russian] --language-project "<empty-path>/TranslationDictionaries" --storage context:interface --save-interface-to-storage true
+export --project-name InterfaceReference --configuration-files "<export-dir>"
+```
+
+The external project binds to the source via `Parent-Project:
+InterfaceReference` in `DT-INF/DEPENDENT.PMF`. The `.tlx` descriptor under
+`src/Languages/<name>/` keeps the original language UUID, language code and
+`INTERFACE_ONLY` option. On the EDT source side the tested synonyms and BSL
+literal keep only English.
+
+The following rows are representative Romanian output. Russian uses
+analogous files with a `_ru` suffix. The path after `src/` carries object
+and resource context. This matters when method names and source strings
+coincide.
+
+| File relative to the external project | Entry |
+| --- | --- |
+| `src/CommonModules/OrderLabels/OrderLabels_ro.lstr` | `Synonym=Comanda` |
+| `src/CommonModules/ShipmentLabels/ShipmentLabels_ro.lstr` | `Synonym=Expediere` |
+| `src/CommonModules/OrderLabels/Module_ro.lstr` | `Method.Heading.NStr.Order\ %1.Lines=Comanda %1` |
+| `src/CommonModules/ShipmentLabels/Module_ro.lstr` | `Method.Heading.NStr.Order\ %1.Lines=Expediere %1` |
+
+In this profile Language Tool uses `.lstr` for both the metadata synonym and
+the BSL translation. The file starts with `#Translations for: interface`.
+The space inside the BSL key is escaped, while spaces in the values remain
+literal. Treat the file extension and key shape as profile evidence.
+Search for `.nstr` in an additional profile or fixture before claiming
+compatibility with that representation.
+
+The default Designer export from EDT 2026.1.2.2 restored all three language
+variants of each `NStr` call, with the expected distinct Romanian and Russian
+values and the same `%1` placeholder. For these two common-module synonyms,
+the exported XML kept the English value only, although the external files
+contained the Romanian and Russian values. The XML verification therefore
+compares module resource strings with the export and checks the synonym
+values in the external resources. A different field or reference workflow
+needs separate evidence before extending that comparison. The helper's
+`verify <edt> <dictionary> <export-dir>` command checks the observed output.
+
 ## Paired measurement cases
 
 Start with an EDT project and a Designer XML dump of the same configuration
@@ -65,7 +123,7 @@ each mode and retain only minimal synthetic evidence.
 | Empty and missing | An empty entry followed by a populated entry, a whitespace value, and a missing entry | Parsed form, fallback and final property or call behavior |
 | Case and escaping | Keys that differ only by case, literal Cyrillic and escaped values | Selected entry with the relevant project setting and decoded value |
 | Context | Two identical labels in different objects and same-named module resources under different owners | Source path, logical address and selected entry for each format |
-| Resource storage | One external `.lstr` entry and one external `.nstr` entry with a format placeholder | Resource key, source value, translated value and unaffected languages |
+| Resource storage | Metadata and BSL entries in the observed `.lstr` format, plus a separate probe for `.nstr` | Resource key, source value, translated value and unaffected languages |
 | Model conversion | A reference that crosses into an extension and a same-scope rename collision | Target symbols, preserved identities and surfaced diagnostics |
 
 [Language Tool scenarios](https://its.1c.ru/db/content/edtplugins/src/topics/t000004.html) ·

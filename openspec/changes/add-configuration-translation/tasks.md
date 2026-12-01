@@ -4,6 +4,9 @@
 
 - [x] Draft the proposal, design and requirements for the EDT and Designer
   XML routes.
+- [x] Reproduce the external interface entries for matching source text in
+  two contexts. Check the BSL projection and record the difference in common
+  module synonym projection for the reference Designer export.
 - [ ] Prepare paired clean-room configuration and extension sources and one
   external translation project.
 - [ ] Record the Language Tool version and reproduce storage priority,
