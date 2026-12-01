@@ -1469,6 +1469,8 @@ pub struct SourceAssetCompletenessReport {
     pub candidate_set_complete: bool,
     pub expected: usize,
     pub emitted: usize,
+    #[serde(skip)]
+    native_omitted: usize,
     pub opaque: usize,
     pub missing: usize,
     pub opaque_property_count: usize,
@@ -1487,6 +1489,7 @@ impl Default for SourceAssetCompletenessReport {
             candidate_set_complete: false,
             expected: 0,
             emitted: 0,
+            native_omitted: 0,
             opaque: 0,
             missing: 0,
             opaque_property_count: 0,
@@ -1523,6 +1526,7 @@ impl SourceAssetCompletenessReport {
         self.candidate_set_complete &= other.candidate_set_complete;
         self.expected += other.expected;
         self.emitted += other.emitted;
+        self.native_omitted += other.native_omitted;
         self.opaque += other.opaque;
         self.missing += other.missing;
         self.opaque_property_count += other.opaque_property_count;
@@ -1542,8 +1546,9 @@ impl SourceAssetCompletenessReport {
     ) {
         self.scope = scope;
         self.candidate_set_complete = candidate_set_complete;
-        self.expected = expected.max(self.emitted + self.opaque);
-        self.missing = self.expected.saturating_sub(self.emitted + self.opaque);
+        let accounted = self.emitted + self.opaque;
+        self.expected = expected.saturating_sub(self.native_omitted).max(accounted);
+        self.missing = self.expected - accounted;
         self.finish_counts();
     }
 
@@ -2024,6 +2029,8 @@ struct MssqlDumpRowManifest {
     source_asset_path: Option<String>,
     #[serde(skip)]
     emitted_help: bool,
+    #[serde(skip)]
+    native_source_asset_omitted: bool,
 }
 
 /// The export with no hooks. It has no reader of the stored objects, so it
@@ -3661,8 +3668,8 @@ fn export_direct_storage_rows_to_source(
             continue;
         }
 
-        let outputs = successful
-            .get(&record.logical_name)
+        let row = successful.get(&record.logical_name);
+        let outputs = row
             .into_iter()
             .flat_map(|manifest| {
                 [
@@ -3675,7 +3682,7 @@ fn export_direct_storage_rows_to_source(
             .cloned()
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
-        if outputs.is_empty() {
+        if outputs.is_empty() && !row.is_some_and(|row| row.native_source_asset_omitted) {
             entries.push(StorageExportEntryReport::opaque_packed(
                 record.logical_name.clone(),
                 record.logical_key.clone(),
@@ -7820,6 +7827,7 @@ fn dump_table_row_bytes(
                 )?;
                 let (emitted, primary_path, form_diagnostics, typed_rejection) = match written {
                     WrittenSourceAsset::NativeOmission => {
+                        source_assets.native_omitted += 1;
                         (None, asset.primary_path.clone(), Vec::new(), None)
                     }
                     WrittenSourceAsset::Emitted {
@@ -8017,6 +8025,7 @@ fn dump_table_row_bytes(
             metadata_xml_path: metadata_xml_relative,
             source_asset_path: source_asset_relative,
             emitted_help,
+            native_source_asset_omitted: source_assets.native_omitted != 0,
         },
         binary_bytes: bytes.len(),
         inflated_rows,

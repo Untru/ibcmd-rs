@@ -3819,7 +3819,8 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
 fn parse_help_blob_inner(bytes: &[u8], allow_empty_template: bool) -> Option<HelpContent> {
     let inflated = inflate_raw_deflate(bytes).ok()?;
     let text = String::from_utf8(inflated).ok()?;
-    let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
+    let text = text.trim_start_matches('\u{feff}');
+    let fields = split_1c_braced_fields(text, 0)?;
     if fields.first()?.trim() != "5" {
         return None;
     }
@@ -3828,7 +3829,8 @@ fn parse_help_blob_inner(bytes: &[u8], allow_empty_template: bool) -> Option<Hel
         // Native keeps the empty HTMLDocument body row in ConfigDumpInfo
         // but emits neither Template.xml nor page or attachment files.
         return (allow_empty_template
-            && matches!(fields.as_slice(), [_, _, count] if count.trim().parse::<usize>() == Ok(0)))
+            && matches!(fields.as_slice(), [_, _, count] if count.trim().parse::<usize>() == Ok(0))
+            && scan_1c_braced_value(text, 0).is_some_and(|end| text[end..].trim().is_empty()))
         .then(|| HelpContent {
             pages: Vec::new(),
             files: Vec::new(),

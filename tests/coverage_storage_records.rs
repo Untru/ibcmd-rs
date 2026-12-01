@@ -673,17 +673,39 @@ fn empty_html_template_has_no_source_body_and_preserves_its_native_descriptor() 
         .unwrap();
     let body = fs::read(coverage_paths::root().join("coverage-records/empty-html.txt")).unwrap();
     assert_eq!(body, b"\xef\xbb\xbf{5,0,0}");
+    let row_path = temp.join("rows").join(format!("{uuid}.0__part0.bin"));
     let encoded = encode_payload(
         PayloadEncoding::RawDeflate,
         &body,
         ResourceLimits::default(),
     )
     .unwrap();
-    fs::write(
-        temp.join("rows").join(format!("{uuid}.0__part0.bin")),
-        encoded,
-    )
-    .unwrap();
+    let export = |platform: &str, out: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["mssql-dump-config", "--rows-dir"])
+            .arg(temp.join("rows"))
+            .args([
+                "--extract-metadata-xml",
+                "--no-binary-rows",
+                "--platform",
+                platform,
+                "--output-dir",
+            ])
+            .arg(out)
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let control = temp.join("control");
+    let output = export("8.3.27.2214", &control);
+    assert!(output.status.success());
+    let source_assets = |root: &std::path::Path| -> Value {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        manifest["source_assets"].clone()
+    };
+    assert!(source_assets(&control).is_object());
+    fs::write(&row_path, encoded).unwrap();
     for (platform, native_sha256) in [
         (
             "8.3.27.2214",
@@ -695,20 +717,7 @@ fn empty_html_template_has_no_source_body_and_preserves_its_native_descriptor() 
         ),
     ] {
         let out = temp.join(platform);
-        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-            .args(["mssql-dump-config", "--rows-dir"])
-            .arg(temp.join("rows"))
-            .args([
-                "--extract-metadata-xml",
-                "--no-binary-rows",
-                "--platform",
-                platform,
-                "--output-dir",
-            ])
-            .arg(&out)
-            .env("PATH", "")
-            .output()
-            .unwrap();
+        let output = export(platform, &out);
         assert!(
             output.status.success(),
             "{platform}: {}",
@@ -727,7 +736,21 @@ fn empty_html_template_has_no_source_body_and_preserves_its_native_descriptor() 
             !path.exists(),
             "{platform}: native omits the body directory"
         );
+        if platform == "8.3.27.2214" {
+            assert_eq!(source_assets(&out), source_assets(&control));
+        }
     }
+    let with_trailing_payload = [body.as_slice(), b"unexpected trailing payload"].concat();
+    let encoded = encode_payload(
+        PayloadEncoding::RawDeflate,
+        &with_trailing_payload,
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    fs::write(row_path, encoded).unwrap();
+    let output = export("8.5.1.1529", &temp.join("unsupported"));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to extract help"));
 }
 
 #[test]
