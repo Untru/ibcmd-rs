@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_translation::{
     DictionaryProject, Inventory, KeyCase, PreviewOptions, StoragePreferences, preview,
+    validate_interface_languages,
 };
 use ibcmd_xml::source_tree::{SourcePath, SourceTree};
 use serde::{Deserialize, Serialize};
@@ -201,7 +202,10 @@ impl Profile {
         };
         match self.mode {
             TranslationMode::Interface => {
-                preview(tree, projects, &options).map_err(anyhow::Error::msg)
+                let inventory = preview(tree, projects, &options).map_err(anyhow::Error::msg)?;
+                validate_interface_languages(tree, base.map(|(_, tree)| tree), &options)
+                    .map_err(anyhow::Error::msg)?;
+                Ok(inventory)
             }
             TranslationMode::Model => {
                 plan_model(tree, base, projects, &options).map(|(inventory, _)| inventory)

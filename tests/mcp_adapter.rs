@@ -106,6 +106,15 @@ async fn translation_preview_uses_the_cli_plan_and_accepts_only_a_configured_lan
             Some(true)
         );
     }
+    translation_preview_fixture::set_designer_language_code(&root, "de");
+    let unregistered = call(
+        &client,
+        "translation_preview",
+        json!({"targetLanguage":"ro"}),
+    )
+    .await;
+    assert_eq!(unregistered.is_error, Some(true));
+    translation_preview_fixture::set_designer_language_code(&root, "ro");
     let dictionary = root.join("dictionary/src/CommonModules/Portable/Module_ro.lstr");
     let outside = root.join("outside.lstr");
     fs::rename(&dictionary, &outside).unwrap();

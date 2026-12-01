@@ -43,6 +43,14 @@ fn translation_preview_uses_the_same_fixture_decisions_as_the_cli() {
         json!({"profile":"test","targetLanguage":"ro","path":"outside"}),
     );
     assert_eq!(forbidden, ibcmd_rs::server::rpc::codes::INVALID_PARAMS);
+    translation_preview_fixture::set_designer_language_code(&corpus.root, "de");
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED,
+    );
     server.ok("shutdown", json!({}));
     assert_eq!(server.finish(true), 0);
 }
