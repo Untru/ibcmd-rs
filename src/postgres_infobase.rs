@@ -620,6 +620,7 @@ mod xml_copy_tests {
             password: None,
             password_env: "UNUSED_SYNTHETIC_IB_PASSWORD".into(),
             sqlcmd: None,
+            trust_server_certificate: false,
             replace_config_save: true,
             allow_non_lab: true,
             batch_size: None,

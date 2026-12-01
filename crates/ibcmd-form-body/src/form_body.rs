@@ -14535,6 +14535,24 @@ fn parse_form_child_item_with_metadata_owners(
     });
     let table_bound_to_value_table = bound_attribute_id
         .is_some_and(|id| owner_scoped_bindings.value_table_attribute_ids.contains(id));
+    let table_bound_to_tabular_section = table_schema.is_some()
+        && fields.get(11).is_some_and(|slot| {
+            split_1c_braced_fields(slot.trim(), 0)
+                .and_then(|parts| match parts.as_slice() {
+                    [binding_code, _, terminal] if binding_code.trim().parse::<u8>() == Ok(2) => {
+                        split_1c_braced_fields(terminal.trim(), 0)
+                    }
+                    _ => None,
+                })
+                .and_then(|terminal| match terminal.as_slice() {
+                    [_, uuid] => parse_non_zero_uuid(uuid.trim()),
+                    _ => None,
+                })
+                .and_then(|uuid| object_refs.get(&uuid))
+                .is_some_and(|reference| {
+                    ibcmd_form_schema::is_tabular_section_object_ref(reference)
+                })
+        });
     let mut item = FormChildItem {
         tag,
         id: id.to_string(),
@@ -14877,7 +14895,9 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        allow_root_choice: if table_schema.is_some() {
+        allow_root_choice: if table_schema.is_some() && table_bound_to_value_table {
+            None
+        } else if table_schema.is_some() {
             strict_table_root_properties.allow_root_choice
         } else if tag == "Table" && !ordinary_table_layout {
             fields
@@ -14886,7 +14906,9 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        choice_folders_and_items: if let Some(schema) = table_schema {
+        choice_folders_and_items: if table_schema.is_some() && table_bound_to_value_table {
+            None
+        } else if let Some(schema) = table_schema {
             parse_form_table_choice_folders_and_items(schema, fields)
         } else if tag == "InputField" {
             field_schema_and_options
@@ -14904,7 +14926,7 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        // A direct ValueTable binding publishes nil even when key 13 is absent.
+        // A direct ValueTable or TabularSection binding publishes nil even when key 13 is absent.
         // For an explicit marker, one read covers both layouts: the counted bag walk finds key 13 at
         // slot 55 on the ordinary tables -- the very slot the layout-specific
         // branch used to read directly -- and finds no key 13 on the dynamic
@@ -14915,7 +14937,7 @@ fn parse_form_child_item_with_metadata_owners(
             form_table_counted_bag_undefined(
                 fields,
                 TableBagKey::RowFilter,
-                table_bound_to_value_table,
+                table_bound_to_value_table || table_bound_to_tabular_section,
             )
         } else {
             None
@@ -17094,8 +17116,20 @@ fn apply_row_number_list_defaults(item: &mut FormChildItem, fields: &[&str]) {
             end_date: "0001-01-01T00:00:00".to_owned(),
         });
     }
+    if !keys.contains(TableBagKey::ChoiceFoldersAndItems.key()) {
+        item.choice_folders_and_items.get_or_insert("Items");
+    }
+    if !keys.contains(TableBagKey::RestoreCurrentRow.key()) {
+        item.restore_current_row.get_or_insert(false);
+    }
     if !keys.contains(TableBagKey::TopLevelParent.key()) {
         item.top_level_parent_nil.get_or_insert(true);
+    }
+    if !keys.contains(TableRootBagKey::ShowRoot.key().to_string().as_str()) {
+        item.show_root.get_or_insert(true);
+    }
+    if !keys.contains(TableRootBagKey::AllowRootChoice.key().to_string().as_str()) {
+        item.allow_root_choice.get_or_insert(false);
     }
     if !keys.contains(TableBagKey::UpdateOnDataChange.key()) {
         item.update_on_data_change.get_or_insert("Auto");

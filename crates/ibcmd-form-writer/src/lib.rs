@@ -1520,10 +1520,23 @@ fn native_dynamic_list_references(
         .find(|attribute| attribute.name == list)
         && let Some(fields) = attribute.use_always.as_deref()
     {
-        for field in fields {
-            if let Some(path) = parse_list_path(field, list, &[]) {
-                out.push((true, path));
+        let parsed = fields
+            .iter()
+            .filter_map(|field| parse_list_path(field, list, &[]))
+            .collect::<Vec<_>>();
+        let plain_names = parsed
+            .iter()
+            .filter(|path| !path.marker)
+            .map(|path| path.rest.to_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        for path in parsed {
+            // Native `ibcmd import` drops a shadowed `~List.Field~List.Twin`
+            // entry from `<UseAlways>` when the plain `List.Field` is also
+            // listed in the same `<UseAlways>` block.
+            if path.marker && plain_names.contains(&path.rest.to_lowercase()) {
+                continue;
             }
+            out.push((true, path));
         }
     }
     out
@@ -2413,7 +2426,16 @@ fn format_native_child_item(
         // emitted the constant either way because the call site never passed
         // one, though the resolver it needed was already here.
         let picture = native_item_picture(item, source, items_root)?;
-        let back_color = native_scalar_color(item, "BackColor", source)?;
+        let back_color = if ibcmd_form_schema::is_auto_color_spelling(
+            item.scalars.get("BackColor").map(String::as_str),
+        ) {
+            // Native `ibcmd import` normalizes `<Button><BackColor>auto</BackColor>`
+            // to the default unset colour `{3,4,{0}}`.
+            native_item_color(None, source)
+                .ok_or_else(|| anyhow!("button default BackColor is not measured"))?
+        } else {
+            native_scalar_color(item, "BackColor", source)?
+        };
         let text_color = native_scalar_color(item, "TextColor", source)?;
         let border_color = native_scalar_color(item, "BorderColor", source)?;
         let font = native_item_font(item, source)?;
@@ -2982,16 +3004,8 @@ fn format_native_table_record(
     if nested_in_gantt_chart {
         bag.retain(|(key, value)| !(*key == "19" && value == "{\"S\",\"\"}"));
     }
-    let events = item
-        .events
-        .iter()
-        .map(|event| native::NativeEvent {
-            name: &event.name,
-            handler: &event.handler,
-        })
-        .collect::<Vec<_>>();
-    let events = native::format_native_events(&item.tag, main_attribute_class, &events)
-        .ok_or_else(|| anyhow!("a table names an event the writer cannot place"))?;
+    let events = native_item_events(item, main_attribute_class)
+        .map_err(|_| anyhow!("a table names an event the writer cannot place"))?;
 
     // `{<count>,<uuid>…}` in uuid order, the shape the form root's set takes,
     // with each name resolved among the table's own standard commands.
@@ -3209,19 +3223,11 @@ fn native_root_property_bag(
                         .ok_or_else(|| anyhow!("<{name}>{value} is not measured"))?;
                     Ok(Some(format!("{{\"#\",{uuid},{code}}}")))
                 };
-            // A value typed `xs:decimal` instead of an attribute name is
-            // stored as the number itself (1 form: `3` and `0`).
-            let report_value = |property: &str, name: &str| -> Result<String> {
-                if !name.is_empty()
-                    && name.bytes().all(|byte| byte.is_ascii_digit())
-                    && !properties
-                        .root_scalars
-                        .contains_key(&format!("{property}#attribute-id"))
-                {
-                    return Ok(format!("{{\"N\",{name}}}"));
-                }
-                attribute_ref(name)
-            };
+            // Native `ibcmd import` stores numeric `ReportResult`/`DetailsData`
+            // values (even with `xsi:type="xs:decimal"`) as attribute-id
+            // references `{#,11cfd3e0-...,{1,{<id>},""}}`.
+            let report_value =
+                |_property: &str, name: &str| -> Result<String> { attribute_ref(name) };
             if let Some(name) = scalar("ReportResult") {
                 bag.push(("5", report_value("ReportResult", name)?));
             }
@@ -3491,9 +3497,13 @@ fn native_table_property_bag(
         .get(&item.name)
         .is_some_and(|target| target.dynamic_list)
         || item.auto_refresh_period.is_some()
-        || ["AutoRefresh", "UpdateOnDataChange", "AllowRootChoice"]
+        || ["AutoRefresh", "UpdateOnDataChange"]
             .iter()
             .any(|name| item.scalars.contains_key(*name));
+    let choice_folders_entry = |value: &str| -> Result<String> {
+        ibcmd_form_schema::table_choice_folders_and_items_bag_value(value)
+            .ok_or_else(|| anyhow!("a table ChoiceFoldersAndItems value {value} is not measured"))
+    };
     if dynamic_list {
         bag.push(("5", flag("AutoRefresh", false)));
         bag.push((
@@ -3522,19 +3532,9 @@ fn native_table_property_bag(
                 None => "{\"#\",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}".to_string(),
             },
         ));
-        let folders = match scalar("ChoiceFoldersAndItems") {
-            None | Some("Items") => "0",
-            Some("Folders") => "1",
-            Some("FoldersAndItems") => "2",
-            Some(other) => {
-                return Err(anyhow!(
-                    "a table's <ChoiceFoldersAndItems>{other} is not measured"
-                ));
-            }
-        };
         bag.push((
             "8",
-            format!("{{\"#\",59ef2b80-c86b-11d5-a3c1-0050bae0a776,{folders}}}"),
+            choice_folders_entry(scalar("ChoiceFoldersAndItems").unwrap_or("Items"))?,
         ));
         bag.push(("9", flag("RestoreCurrentRow", false)));
         bag.push(("10", "{\"U\"}".to_string()));
@@ -3592,6 +3592,12 @@ fn native_table_property_bag(
         }
         if scalar("SettingsNamedItemDetailedRepresentation").is_some() {
             bag.push(("4", flag("SettingsNamedItemDetailedRepresentation", false)));
+        }
+        if let Some(value) = scalar("ChoiceFoldersAndItems") {
+            bag.push(("8", choice_folders_entry(value)?));
+        }
+        if scalar("AllowRootChoice").is_some() {
+            bag.push(("12", flag("AllowRootChoice", false)));
         }
         if item.row_filter_present {
             bag.push(("13", "{\"U\"}".to_string()));
@@ -5939,16 +5945,20 @@ fn native_item_events_where(
     main_attribute_class: &str,
     keep: impl Fn(&str) -> bool,
 ) -> Result<String> {
-    let events = item
-        .events
-        .iter()
-        .filter(|event| keep(event.name.as_str()))
-        .map(|event| ibcmd_form_native::NativeEvent {
-            name: &event.name,
-            handler: &event.handler,
-        })
-        .collect::<Vec<_>>();
-    ibcmd_form_native::format_native_events(&item.tag, main_attribute_class, &events)
+    // Native `ibcmd import` keeps only the last handler when a single form item
+    // declares duplicate `<Event name="...">` entries.
+    let mut deduped: Vec<ibcmd_form_native::NativeEvent<'_>> = Vec::new();
+    for event in item.events.iter().filter(|event| keep(event.name.as_str())) {
+        if let Some(existing) = deduped.iter_mut().find(|seen| seen.name == event.name) {
+            existing.handler = &event.handler;
+        } else {
+            deduped.push(ibcmd_form_native::NativeEvent {
+                name: &event.name,
+                handler: &event.handler,
+            });
+        }
+    }
+    ibcmd_form_native::format_native_events(&item.tag, main_attribute_class, &deduped)
         .ok_or_else(|| anyhow!("<{}> names an event the writer cannot place", item.tag))
 }
 
@@ -6925,14 +6935,17 @@ fn format_native_form_body(
     })
     .ok_or_else(|| anyhow!("the form's head names something the writer cannot place"))?;
 
-    let events = properties
-        .events
-        .iter()
-        .map(|event| ibcmd_form_native::NativeEvent {
-            name: &event.name,
-            handler: &event.handler,
-        })
-        .collect::<Vec<_>>();
+    let mut events: Vec<ibcmd_form_native::NativeEvent<'_>> = Vec::new();
+    for event in &properties.events {
+        if let Some(existing) = events.iter_mut().find(|seen| seen.name == event.name) {
+            existing.handler = &event.handler;
+        } else {
+            events.push(ibcmd_form_native::NativeEvent {
+                name: &event.name,
+                handler: &event.handler,
+            });
+        }
+    }
     // `BeforeWrite` and `BeforeWriteAtServer` are the two events whose uuid the
     // form's main attribute decides, so the root call site has to pass the class
     // the item and table sites already pass. With a literal empty class here the
@@ -25432,5 +25445,110 @@ mod tests {
             super::common_command_group_uuid("FormNavigationPanelSeeAlso").as_deref(),
             Some("8ab1540c-0bfa-4fa6-a1e1-5d5069efc7d8")
         );
+    }
+
+    #[test]
+    fn compiles_erp_parity_form_edge_cases() -> anyhow::Result<()> {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+	<ReportResult>ReportResult</ReportResult>
+	<DetailsData>DetailsData</DetailsData>
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<InputField name="ProbeInput" id="1">
+			<DataPath>ProbeText</DataPath>
+			<ContextMenu name="ProbeInputCM" id="4"/>
+			<ExtendedTooltip name="ProbeInputET" id="5"/>
+			<Events>
+				<Event name="OnChange">FirstHandler</Event>
+				<Event name="OnChange">SecondHandler</Event>
+			</Events>
+		</InputField>
+		<Button name="ProbeButton" id="2">
+			<Type>UsualButton</Type>
+			<CommandName>Form.Command.RunProbe</CommandName>
+			<BackColor>auto</BackColor>
+			<ExtendedTooltip name="ProbeButtonET" id="6"/>
+		</Button>
+	</ChildItems>
+	<Attributes>
+		<Attribute name="ProbeText" id="1">
+			<Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>20</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>
+		</Attribute>
+		<Attribute name="ReportResult" id="2">
+			<Type><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>10</v8:Digits><v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers></Type>
+		</Attribute>
+		<Attribute name="DetailsData" id="3">
+			<Type><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>10</v8:Digits><v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers></Type>
+		</Attribute>
+	</Attributes>
+	<Commands>
+		<Command name="RunProbe" id="1">
+			<Action>RunProbe</Action>
+		</Command>
+	</Commands>
+</Form>"#;
+        let body = super::compile_native_form_body_through(xml, None, None, None)?;
+        assert!(
+            !body.contains("FirstHandler"),
+            "first duplicate event should be dropped"
+        );
+        assert!(
+            body.contains("SecondHandler"),
+            "last duplicate event should be kept"
+        );
+        assert!(
+            body.contains("{3,4,{0}}"),
+            "auto button BackColor should encode as {{3,4,{{0}}}}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compiles_unbound_table_allow_root_choice_and_choice_folders_and_items() -> anyhow::Result<()>
+    {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Table name="Probe" id="1">
+			<ChoiceFoldersAndItems>Folders</ChoiceFoldersAndItems>
+			<AllowRootChoice>true</AllowRootChoice>
+			<ContextMenu name="ProbeCM" id="2"/>
+			<AutoCommandBar name="ProbeCB" id="3"/>
+			<ExtendedTooltip name="ProbeET" id="4"/>
+			<SearchStringAddition name="ProbeSS" id="5">
+				<AdditionSource><Item>Probe</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+				<ContextMenu name="ProbeSSCM" id="6"/>
+				<ExtendedTooltip name="ProbeSSET" id="7"/>
+			</SearchStringAddition>
+			<ViewStatusAddition name="ProbeVS" id="8">
+				<AdditionSource><Item>Probe</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+				<ContextMenu name="ProbeVSCM" id="9"/>
+				<ExtendedTooltip name="ProbeVSET" id="10"/>
+			</ViewStatusAddition>
+			<SearchControlAddition name="ProbeSC" id="11">
+				<AdditionSource><Item>Probe</Item><Type>SearchControl</Type></AdditionSource>
+				<ContextMenu name="ProbeSCCM" id="12"/>
+				<ExtendedTooltip name="ProbeSCET" id="13"/>
+			</SearchControlAddition>
+		</Table>
+	</ChildItems>
+	<Attributes/>
+</Form>"#;
+        let body = super::compile_native_form_body_through(xml, None, None, None)?;
+        let expected_choice = format!(
+            ",8,{},",
+            ibcmd_form_schema::table_choice_folders_and_items_bag_value("Folders").unwrap()
+        );
+        assert!(
+            body.contains(&expected_choice),
+            "expected ChoiceFoldersAndItems=Folders ({expected_choice}) in {body}"
+        );
+        assert!(
+            body.contains(r#",12,{"B",1},"#),
+            "expected AllowRootChoice=true (key 12 = true) in {body}"
+        );
+        Ok(())
     }
 }

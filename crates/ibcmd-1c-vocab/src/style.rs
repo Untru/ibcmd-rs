@@ -273,3 +273,43 @@ pub fn style_win_color_name(code: i32) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_style_items_match_native_1c_export_order() {
+        let codes = [-1, -3, -7, -21, -10, -11, -14, -15, -13, -23];
+        let orders: Vec<(usize, &str)> = codes
+            .into_iter()
+            .map(|code| standard_style_item_for_code(code).expect("known standard style code"))
+            .collect();
+        let names: Vec<&str> = orders.iter().map(|(_, name)| *name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "FormBackColor",
+                "FormTextColor",
+                "ButtonBackColor",
+                "ButtonTextColor",
+                "FieldBackColor",
+                "FieldTextColor",
+                "FieldSelectionBackColor",
+                "FieldSelectedTextColor",
+                "FieldAlternativeBackColor",
+                "ToolTipBackColor",
+            ]
+        );
+        for window in orders.windows(2) {
+            assert!(
+                window[0].0 < window[1].0,
+                "expected {} ({}) before {} ({})",
+                window[0].1,
+                window[0].0,
+                window[1].1,
+                window[1].0
+            );
+        }
+    }
+}

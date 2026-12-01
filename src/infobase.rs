@@ -127,6 +127,7 @@ pub(crate) enum PlatformNeed<'a> {
     /// when given, and only when nothing above decides).
     Export {
         sqlcmd: Option<&'a Path>,
+        trust_server_certificate: bool,
         output_dir: &'a Path,
         overwrite: bool,
         /// `--base`/`--sync`: the directory may hold an earlier export.
@@ -221,6 +222,7 @@ impl InfobaseConfigExportArgs {
             db_pwd_env: &self.db_pwd_env,
             need: PlatformNeed::Export {
                 sqlcmd: self.sqlcmd.as_deref(),
+                trust_server_certificate: self.trust_server_certificate,
                 output_dir: &self.output_dir,
                 overwrite: self.overwrite,
                 incremental: self.base.is_some() || self.sync,
@@ -311,7 +313,7 @@ pub fn save_config(args: &InfobaseConfigSaveArgs) -> Result<InfobaseConfigSaveRe
             user: config.db_user.as_deref(),
             password: config.db_pwd.as_deref(),
             password_env: &args.db_pwd_env,
-            trust_server_certificate: false,
+            trust_server_certificate: args.trust_server_certificate,
         })?
     };
     let save = save_config(&ConfigSaveRequest {
@@ -380,6 +382,7 @@ fn export_config_policy(
         return export_extension_report(
             &config,
             args.sqlcmd.as_deref(),
+            args.trust_server_certificate,
             &args.db_pwd_env,
             extension,
             &args.output_dir,
@@ -388,6 +391,7 @@ fn export_config_policy(
     export_config_report_policy(
         &config,
         args.sqlcmd.as_deref(),
+        args.trust_server_certificate,
         &args.db_pwd_env,
         &args.output_dir,
         args.overwrite,
@@ -418,6 +422,7 @@ pub(crate) fn export_config_report(
     export_config_report_policy(
         config,
         sqlcmd,
+        false,
         db_pwd_env,
         output_dir_arg,
         overwrite,
@@ -434,6 +439,7 @@ pub(crate) fn export_config_report(
 fn export_config_report_policy(
     config: &ConnectionConfig,
     sqlcmd: Option<&Path>,
+    trust_server_certificate: bool,
     db_pwd_env: &str,
     output_dir_arg: &Path,
     overwrite: bool,
@@ -463,6 +469,7 @@ fn export_config_report_policy(
         config,
         postgres_snapshot,
         sqlcmd,
+        trust_server_certificate,
         db_pwd_env,
         output_dir.clone(),
         file_names,
@@ -522,6 +529,7 @@ fn export_config_report_policy(
 pub(crate) fn export_extension_report(
     config: &ConnectionConfig,
     sqlcmd: Option<&Path>,
+    trust_server_certificate: bool,
     db_pwd_env: &str,
     extension: &str,
     output_dir_arg: &Path,
@@ -547,6 +555,7 @@ pub(crate) fn export_extension_report(
         let dump_args = extension_dump_args(
             config,
             sqlcmd,
+            trust_server_certificate,
             db_pwd_env,
             extension,
             output_dir.clone(),
@@ -598,6 +607,7 @@ pub(crate) fn export_extension_report(
 fn extension_dump_args(
     config: &ConnectionConfig,
     sqlcmd: Option<&Path>,
+    trust_server_certificate: bool,
     db_pwd_env: &str,
     extension: &str,
     output_dir: PathBuf,
@@ -611,7 +621,7 @@ fn extension_dump_args(
         sql_user: config.db_user.clone(),
         sql_pwd: config.db_pwd.clone(),
         sql_pwd_env: db_pwd_env.to_string(),
-        sqlcmd_trust_cert: false,
+        sqlcmd_trust_cert: trust_server_certificate,
         database: config.db_name.clone(),
         extension: Some(extension.to_string()),
         all_extensions: false,
@@ -624,10 +634,12 @@ fn extension_dump_args(
 }
 
 /// The export of the connection's database into `output_dir`.
+#[allow(clippy::too_many_arguments)]
 fn dump_args(
     config: &ConnectionConfig,
     postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
     sqlcmd: Option<&Path>,
+    trust_server_certificate: bool,
     db_pwd_env: &str,
     output_dir: PathBuf,
     file_names: Vec<String>,
@@ -649,6 +661,7 @@ fn dump_args(
         sql_user: config.db_user.clone(),
         sql_pwd: config.db_pwd.clone(),
         sql_pwd_env: db_pwd_env.to_string(),
+        trust_server_certificate,
         database: config.db_name.clone(),
         output_dir,
         overwrite: false,
@@ -1162,6 +1175,7 @@ fn settle_platform(
         PlatformNeed::Given => Ok(()),
         PlatformNeed::Export {
             sqlcmd,
+            trust_server_certificate,
             output_dir,
             overwrite,
             incremental,
@@ -1202,6 +1216,7 @@ fn settle_platform(
                                 known,
                                 None,
                                 sqlcmd,
+                                trust_server_certificate,
                                 request.db_pwd_env,
                                 PathBuf::new(),
                                 Vec::new(),
@@ -1711,6 +1726,7 @@ mod tests {
             password: None,
             password_env: "IBCMD_USER_PSW".to_string(),
             sqlcmd: None,
+            trust_server_certificate: false,
             replace_config_save: true,
             allow_non_lab: true,
             batch_size: Some(250),
@@ -1806,6 +1822,7 @@ mod tests {
             password_env: "IBCMD_USER_PSW".to_string(),
             // never run: every case here settles before a probe
             sqlcmd: None,
+            trust_server_certificate: false,
             extension: None,
             overwrite: false,
             count_files: false,
@@ -2348,6 +2365,7 @@ mod tests {
         let args = extension_dump_args(
             &config,
             None,
+            false,
             "IBCMD_RS_TEST_NO_SUCH_PSW",
             "Расширение",
             PathBuf::from("out"),
@@ -2379,6 +2397,7 @@ mod tests {
         let error = export_extension_report(
             &config,
             None,
+            false,
             "IBCMD_RS_TEST_NO_SUCH_PSW",
             "Расширение",
             &out,

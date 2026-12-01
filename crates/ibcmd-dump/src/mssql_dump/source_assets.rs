@@ -3864,8 +3864,14 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
             }
             let payload = extract_base64_payload(fields.get(index)?.trim())?;
             index += 1;
+            let sanitized = sanitize_source_path_segment(&file_name);
+            let trimmed = sanitized.trim_end_matches(['.', ' ']);
             files.push(HelpFile {
-                file_name: sanitize_source_path_segment(&file_name),
+                file_name: if trimmed.is_empty() {
+                    "Unnamed".to_string()
+                } else {
+                    trimmed.to_string()
+                },
                 content: decode_base64_mime(payload)?,
             });
         }
@@ -6202,5 +6208,25 @@ pub(super) fn push_job_schedule_list_xml(
             "{indent}<ent:{name}>{}</ent:{name}>\r\n",
             values.join(" ")
         ));
+    }
+}
+
+#[cfg(test)]
+mod help_attachment_tests {
+    use super::*;
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+
+    #[test]
+    fn parse_help_blob_strips_trailing_dot_from_extensionless_attachment_names() {
+        let raw = r#"{5,1,"ru",{#base64:PGh0bWw+PC9odG1sPg==},2,"Картинка1.",0,{#base64:iVBORw0K},"img.png",0,{#base64:iVBORw0K}}"#;
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let help = parse_help_blob(&compressed).expect("help blob parses");
+        assert_eq!(help.files.len(), 2);
+        assert_eq!(help.files[0].file_name, "Картинка1");
+        assert_eq!(help.files[1].file_name, "img.png");
     }
 }

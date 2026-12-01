@@ -82,6 +82,7 @@ pub enum Opt {
     Report,
     Platform,
     Sqlcmd,
+    TrustServerCertificate,
     Settings,
     SourceVersion,
     ChartSeriesNames,
@@ -165,6 +166,11 @@ pub const MODE_OPTIONS: &[OptSpec] = &[
     valued(Opt::WebsocketData, &["websocket-data"], None),
     valued(Opt::Report, &["report"], None),
     valued(Opt::Sqlcmd, &["sqlcmd"], None),
+    flag(
+        Opt::TrustServerCertificate,
+        &["trust-server-certificate"],
+        None,
+    ),
     valued(Opt::Settings, &["settings"], None),
     valued(Opt::Platform, &["platform"], None),
     valued(Opt::SourceVersion, &["source-version"], None),
@@ -516,6 +522,7 @@ pub struct Common {
     pub password: Option<String>,
     pub report: Option<PathBuf>,
     pub sqlcmd: Option<PathBuf>,
+    pub trust_server_certificate: bool,
     pub settings: Option<PathBuf>,
     /// `--platform` (ibcmd-rs's own): the platform whose XML format is read
     /// or written, a release (`8.3.27`) or an exact build of the registry.
@@ -1444,6 +1451,7 @@ fn common(scan: &Scan) -> Result<Common, Refusal> {
         password: text(Opt::Password),
         report: path(Opt::Report),
         sqlcmd: path(Opt::Sqlcmd),
+        trust_server_certificate: scan.has(Opt::TrustServerCertificate),
         settings: path(Opt::Settings),
         platform,
         source_version,
@@ -2622,5 +2630,47 @@ mod tests {
             parse(&["config", "save", "--remote=http://host:1545", "a.cf"]),
             Err(Refusal::UnsupportedServer(_))
         ));
+    }
+
+    #[test]
+    fn trust_server_certificate_flag_is_parsed_for_mssql_commands() {
+        match parse(&[
+            "config",
+            "export",
+            "--dbms=MSSQLServer",
+            "--db-server=localhost",
+            "--db-name=demo",
+            "--trust-server-certificate",
+            "out",
+        ]) {
+            Ok(Invocation::Export(request)) => {
+                assert!(request.common.trust_server_certificate);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&[
+            "config",
+            "import",
+            "--dbms=MSSQLServer",
+            "--db-server=localhost",
+            "--db-name=demo",
+            "src",
+        ]) {
+            Ok(Invocation::Import(request)) => {
+                assert!(!request.common.trust_server_certificate);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse(&[
+                "config",
+                "export",
+                "--dbms=MSSQLServer",
+                "--db-name=demo",
+                "--trust-server-certificate=true",
+                "out",
+            ]),
+            Err(Refusal::Parse("trust-server-certificate".to_string()))
+        );
     }
 }

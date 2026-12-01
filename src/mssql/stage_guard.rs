@@ -726,13 +726,307 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
         return None;
     }
     match content_kind(relative) {
-        ContentKind::Xml => compare_xml(state, tree),
+        ContentKind::Xml => {
+            let normalized = normalize_native_import_tree_xml(relative, tree);
+            if state == normalized.as_ref() {
+                return None;
+            }
+            compare_xml(state, normalized.as_ref())
+        }
         ContentKind::Text => compare_text(state, tree),
         ContentKind::Binary => Some(vec![format!(
             "содержимое отличается (в дереве {} байт, в собранной конфигурации {})",
             tree.len(),
             state.len()
         )]),
+    }
+}
+
+/// Applies the exact canonicalizations that native `ibcmd config import`
+/// performs when importing legacy XML exported from a `.cf` database:
+/// 1. Dropping nil UUID `<Group>00000000-0000-0000-0000-000000000000</Group>`
+///    from `<GroupsOrder>` in `CommandInterface.xml`.
+/// 2. Dropping `<v8:item>` entries with empty `<v8:lang/>` inside
+///    `<xr:StandardTabularSection>` `<xr:Synonym>`.
+/// 3. Deduplicating duplicate `<Event name="...">` on a single form item
+///    (keeping the last handler).
+/// 4. Dropping shadowed `~List.Field~...` `<Field>` entries in `<UseAlways>`
+///    when plain `List.Field` is also present in the same `<UseAlways>`.
+/// 5. Resolving `<ReportResult xsi:type="xs:decimal">N</ReportResult>` and
+///    `<DetailsData xsi:type="xs:decimal">N</DetailsData>` to the referenced
+///    attribute name (or bare numeric id) and omitting `<BackColor>auto</BackColor>`
+///    on `<Button>`.
+fn normalize_native_import_tree_xml<'a>(
+    relative: &str,
+    tree: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    let Ok(text) = std::str::from_utf8(tree) else {
+        return std::borrow::Cow::Borrowed(tree);
+    };
+    let lower = relative.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut changed = false;
+
+    if lower.ends_with("commandinterface.xml")
+        && text.contains("<Group>00000000-0000-0000-0000-000000000000</Group>")
+    {
+        let mut s = text
+            .replace(
+                "\t\t<Group>00000000-0000-0000-0000-000000000000</Group>\r\n",
+                "",
+            )
+            .replace(
+                "\t\t<Group>00000000-0000-0000-0000-000000000000</Group>\n",
+                "",
+            )
+            .replace("<Group>00000000-0000-0000-0000-000000000000</Group>", "");
+        // Remove empty <GroupsOrder> wrapper if all groups were nil.
+        while let Some(start) = s.find("<GroupsOrder>") {
+            let Some(rel_end) = s[start..].find("</GroupsOrder>") else {
+                break;
+            };
+            let end = start + rel_end + "</GroupsOrder>".len();
+            if s[start + "<GroupsOrder>".len()..start + rel_end]
+                .trim()
+                .is_empty()
+            {
+                s.replace_range(start..end, "");
+            } else {
+                break;
+            }
+        }
+        out = s;
+        changed = true;
+    }
+
+    if text.contains("<StandardTabularSections>") && text.contains("<v8:lang/>") {
+        let src = if changed { out.as_str() } else { text };
+        let mut s = src.to_string();
+        let mut pos = 0usize;
+        while let Some(rel) = s[pos..].find("<xr:StandardTabularSection") {
+            let sec_start = pos + rel;
+            let Some(sec_end_rel) = s[sec_start..].find("</xr:StandardTabularSection>") else {
+                break;
+            };
+            let sec_end = sec_start + sec_end_rel;
+            let section = &s[sec_start..sec_end];
+            if let Some(syn_rel) = section.find("<xr:Synonym>")
+                && let Some(syn_end_rel) = section[syn_rel..].find("</xr:Synonym>")
+            {
+                let syn_start = sec_start + syn_rel;
+                let syn_end = syn_start + syn_end_rel + "</xr:Synonym>".len();
+                let syn_block = &s[syn_start..syn_end];
+                if syn_block.contains("<v8:lang/>") {
+                    let mut cleaned = syn_block.to_string();
+                    while let Some(item_start) = cleaned.find("<v8:item>") {
+                        let Some(item_end_rel) = cleaned[item_start..].find("</v8:item>") else {
+                            break;
+                        };
+                        let item_end = item_start + item_end_rel + "</v8:item>".len();
+                        if cleaned[item_start..item_end].contains("<v8:lang/>") {
+                            cleaned.replace_range(item_start..item_end, "");
+                        } else {
+                            break;
+                        }
+                    }
+                    let inner = cleaned
+                        .strip_prefix("<xr:Synonym>")
+                        .and_then(|v| v.strip_suffix("</xr:Synonym>"))
+                        .unwrap_or(&cleaned);
+                    let replacement = if inner.trim().is_empty() {
+                        "<xr:Synonym/>".to_string()
+                    } else {
+                        cleaned
+                    };
+                    s.replace_range(syn_start..syn_end, &replacement);
+                    changed = true;
+                    pos = syn_start + replacement.len();
+                    continue;
+                }
+            }
+            pos = sec_end + "</xr:StandardTabularSection>".len();
+        }
+        if changed {
+            out = s;
+        }
+    }
+
+    if lower.ends_with("/ext/form.xml") || lower.ends_with("\\ext\\form.xml") {
+        let src = if changed { out.as_str() } else { text };
+        let mut s = src.to_string();
+        let mut form_changed = false;
+
+        // 1. Deduplicate shadowed `~List.Field~...` in `<UseAlways>` when plain `List.Field` exists.
+        if s.contains("<UseAlways>") && s.contains("<Field>~") {
+            let mut pos = 0usize;
+            while let Some(rel) = s[pos..].find("<UseAlways>") {
+                let start = pos + rel;
+                let Some(end_rel) = s[start..].find("</UseAlways>") else {
+                    break;
+                };
+                let end = start + end_rel + "</UseAlways>".len();
+                let block = &s[start..end];
+                if block.contains("<Field>~") {
+                    let mut plain = BTreeSet::<String>::new();
+                    let mut scan = block;
+                    while let Some(fs) = scan.find("<Field>") {
+                        let after = &scan[fs + "<Field>".len()..];
+                        let Some(fe) = after.find("</Field>") else {
+                            break;
+                        };
+                        let val = after[..fe].trim();
+                        if !val.starts_with('~') {
+                            plain.insert(val.to_lowercase());
+                        }
+                        scan = &after[fe + "</Field>".len()..];
+                    }
+                    let mut rebuilt = String::with_capacity(block.len());
+                    let mut removed_any = false;
+                    for line in block.split_inclusive('\n') {
+                        let trimmed = line.trim();
+                        if let Some(inner) = trimmed
+                            .strip_prefix("<Field>~")
+                            .and_then(|v| v.strip_suffix("</Field>"))
+                        {
+                            let base = inner.split('~').next().unwrap_or(inner).trim();
+                            if plain.contains(&base.to_lowercase()) {
+                                removed_any = true;
+                                continue;
+                            }
+                        }
+                        rebuilt.push_str(line);
+                    }
+                    if removed_any {
+                        s.replace_range(start..end, &rebuilt);
+                        form_changed = true;
+                        pos = start + rebuilt.len();
+                        continue;
+                    }
+                }
+                pos = end;
+            }
+        }
+
+        // 2. Deduplicate `<Event name="...">` inside `<Events>` keeping last handler.
+        if s.contains("<Events>") {
+            let mut pos = 0usize;
+            while let Some(rel) = s[pos..].find("<Events>") {
+                let start = pos + rel;
+                let Some(end_rel) = s[start..].find("</Events>") else {
+                    break;
+                };
+                let end = start + end_rel + "</Events>".len();
+                let block = &s[start..end];
+                let lines = block.split_inclusive('\n').collect::<Vec<_>>();
+                let mut event_names = Vec::<Option<&str>>::with_capacity(lines.len());
+                let mut last_idx = std::collections::HashMap::<&str, usize>::new();
+                let mut has_dup = false;
+                for (idx, line) in lines.iter().enumerate() {
+                    let name = line
+                        .trim()
+                        .strip_prefix("<Event name=\"")
+                        .and_then(|v| v.split_once('"'))
+                        .map(|(n, _)| n);
+                    if let Some(n) = name
+                        && last_idx.insert(n, idx).is_some()
+                    {
+                        has_dup = true;
+                    }
+                    event_names.push(name);
+                }
+                if has_dup {
+                    let mut rebuilt = String::with_capacity(block.len());
+                    for (idx, line) in lines.iter().enumerate() {
+                        if let Some(n) = event_names[idx]
+                            && last_idx.get(n) != Some(&idx)
+                        {
+                            continue;
+                        }
+                        rebuilt.push_str(line);
+                    }
+                    s.replace_range(start..end, &rebuilt);
+                    form_changed = true;
+                    pos = start + rebuilt.len();
+                    continue;
+                }
+                pos = end;
+            }
+        }
+
+        // 3. Resolve `<ReportResult xsi:type="xs:decimal">N</ReportResult>` and `<DetailsData ...>`.
+        for tag in ["ReportResult", "DetailsData"] {
+            let open = format!("<{tag} xsi:type=\"xs:decimal\">");
+            let close = format!("</{tag}>");
+            if let Some(start) = s.find(&open)
+                && let Some(end_rel) = s[start + open.len()..].find(&close)
+            {
+                let id_str = s[start + open.len()..start + open.len() + end_rel]
+                    .trim()
+                    .to_string();
+                let end = start + open.len() + end_rel + close.len();
+                let attr_needle = format!("\" id=\"{id_str}\">");
+                let attrs_section = s
+                    .find("<Attributes>")
+                    .map(|attrs_pos| &s[attrs_pos..])
+                    .unwrap_or(&s);
+                let mut resolved = id_str;
+                let mut scan_pos = 0usize;
+                while let Some(rel) = attrs_section[scan_pos..].find("<Attribute name=\"") {
+                    let name_start = scan_pos + rel + "<Attribute name=\"".len();
+                    let Some(name_end_rel) = attrs_section[name_start..].find('"') else {
+                        break;
+                    };
+                    let name = &attrs_section[name_start..name_start + name_end_rel];
+                    let after_name = &attrs_section[name_start + name_end_rel..];
+                    if after_name.starts_with(&attr_needle) {
+                        resolved = name.to_string();
+                        break;
+                    }
+                    scan_pos = name_start + name_end_rel;
+                }
+                let replacement = format!("<{tag}>{resolved}</{tag}>");
+                s.replace_range(start..end, &replacement);
+                form_changed = true;
+            }
+        }
+
+        // 4. Drop `<BackColor>auto</BackColor>` directly inside `<Button ...>...</Button>`.
+        if s.contains("<BackColor>auto</BackColor>") && s.contains("<Button ") {
+            let mut pos = 0usize;
+            while let Some(rel) = s[pos..].find("<Button ") {
+                let start = pos + rel;
+                let Some(end_rel) = s[start..].find("</Button>") else {
+                    break;
+                };
+                let end = start + end_rel + "</Button>".len();
+                let block = &s[start..end];
+                if block.contains("<BackColor>auto</BackColor>") {
+                    let mut rebuilt = String::with_capacity(block.len());
+                    for line in block.split_inclusive('\n') {
+                        if line.trim() == "<BackColor>auto</BackColor>" {
+                            continue;
+                        }
+                        rebuilt.push_str(line);
+                    }
+                    s.replace_range(start..end, &rebuilt);
+                    form_changed = true;
+                    pos = start + rebuilt.len();
+                    continue;
+                }
+                pos = end;
+            }
+        }
+
+        if form_changed {
+            out = s;
+            changed = true;
+        }
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out.into_bytes())
+    } else {
+        std::borrow::Cow::Borrowed(tree)
     }
 }
 
@@ -1952,5 +2246,51 @@ mod tests {
         assert!(wanted_with(Some("on"), false));
         assert!(wanted_with(Some("perhaps"), true));
         assert!(!wanted_with(Some("perhaps"), false));
+    }
+
+    #[test]
+    fn normalizes_native_import_canonicalizations_for_strict_verify() {
+        let cmi = br#"<CommandInterface><GroupsOrder><Group>00000000-0000-0000-0000-000000000000</Group><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>"#;
+        let normalized_cmi = String::from_utf8(
+            normalize_native_import_tree_xml("Subsystems/Test/Ext/CommandInterface.xml", cmi)
+                .into_owned(),
+        )
+        .unwrap();
+        assert!(!normalized_cmi.contains("00000000-0000-0000-0000-000000000000"));
+        assert!(normalized_cmi.contains("NavigationPanelOrdinary"));
+
+        let coa = br#"<StandardTabularSections><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym><v8:item><v8:lang/><v8:content>Title</v8:content></v8:item></xr:Synonym></xr:StandardTabularSection></StandardTabularSections>"#;
+        let normalized_coa = String::from_utf8(
+            normalize_native_import_tree_xml("ChartsOfAccounts/Test.xml", coa).into_owned(),
+        )
+        .unwrap();
+        assert!(normalized_coa.contains("<xr:Synonym/>"));
+        assert!(!normalized_coa.contains("<v8:lang/>"));
+
+        let form = concat!(
+            "<Form>\r\n<ChildItems>\r\n",
+            "<InputField name=\"A\" id=\"1\">\r\n\t<Events>\r\n",
+            "\t\t<Event name=\"OnChange\">First</Event>\r\n",
+            "\t\t<Event name=\"OnChange\">Second</Event>\r\n",
+            "\t</Events>\r\n</InputField>\r\n",
+            "<Button name=\"B\" id=\"2\">\r\n\t<BackColor>auto</BackColor>\r\n</Button>\r\n",
+            "</ChildItems>\r\n<Attributes>\r\n<Attribute name=\"List\" id=\"1\">\r\n\t<UseAlways>\r\n",
+            "\t\t<Field>~List.DeletionMark~List.Mark</Field>\r\n",
+            "\t\t<Field>List.DeletionMark</Field>\r\n",
+            "\t\t<Field>~List.Owner~List.OwnerRu</Field>\r\n",
+            "\t</UseAlways>\r\n</Attribute>\r\n</Attributes>\r\n</Form>"
+        )
+        .as_bytes();
+        let normalized_form = String::from_utf8(
+            normalize_native_import_tree_xml("Reports/Test/Forms/Main/Ext/Form.xml", form)
+                .into_owned(),
+        )
+        .unwrap();
+        assert!(!normalized_form.contains(">First<"));
+        assert!(normalized_form.contains(">Second<"));
+        assert!(!normalized_form.contains("<BackColor>auto</BackColor>"));
+        assert!(!normalized_form.contains("~List.DeletionMark~List.Mark"));
+        assert!(normalized_form.contains("<Field>List.DeletionMark</Field>"));
+        assert!(normalized_form.contains("<Field>~List.Owner~List.OwnerRu</Field>"));
     }
 }
