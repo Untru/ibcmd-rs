@@ -69,14 +69,12 @@ fn ordinary_edt_root_refuses_extension_nature_without_a_base_project() {
 
 fn assert_eclipse_nature_mismatch(path: &std::path::Path) {
     let tree = read_xml_source(path, ReaderLimits::default()).unwrap();
-    let memory = edt_to_xml(&Project::from_tree(tree).unwrap(), &options())
-        .err()
-        .expect("in-memory conversion accepted a mismatched Eclipse nature");
-    let directory = read_directory_source(path)
-        .unwrap()
-        .edt_to_xml(&options())
-        .err()
-        .expect("directory conversion accepted a mismatched Eclipse nature");
+    let Err(memory) = edt_to_xml(&Project::from_tree(tree).unwrap(), &options()) else {
+        panic!("in-memory conversion accepted a mismatched Eclipse nature");
+    };
+    let Err(directory) = read_directory_source(path).unwrap().edt_to_xml(&options()) else {
+        panic!("directory conversion accepted a mismatched Eclipse nature");
+    };
     for error in [memory, directory] {
         assert!(
             error.to_string().contains("Eclipse project nature"),
