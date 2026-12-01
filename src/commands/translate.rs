@@ -10,8 +10,10 @@ use clap::{ArgGroup, Args, ValueEnum};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
 use ibcmd_translation::{
-    DictionaryProject, Domain, Inventory, KeyCase, NstrOptions, PreviewOptions, PreviewStatus,
-    Storage, StoragePreferences, apply_xml_translations, preview, translate_nstr,
+    DictionaryLocation, DictionaryProject, Domain, Inventory, KeyCase, Lookup, ModelTreeInput,
+    ModelTreeOptions, NstrOptions, Outcome, PreviewEntry, PreviewOptions, PreviewStatus, Storage,
+    StoragePreferences, TranslationLocation, apply_xml_translations, preview, resolve,
+    translate_model_trees, translate_nstr,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
@@ -180,6 +182,13 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         args.mode != TranslationMode::Model || args.target_languages.len() == 1,
         "model mode requires exactly one target language"
     );
+    if args.mode == TranslationMode::Model {
+        ensure!(
+            args.source_language.eq_ignore_ascii_case("ru")
+                && args.target_languages[0].eq_ignore_ascii_case("en"),
+            "model mode supports Russian to English (ru to en)"
+        );
+    }
     for scope in &args.scopes {
         ibcmd_xml::source_tree::SourcePath::new(scope)?;
     }
@@ -238,45 +247,28 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         },
         scopes: &scopes,
     };
-    let inventory = preview(&tree, &projects, &options).map_err(anyhow::Error::msg)?;
-    let blocked = inventory
-        .entries
-        .iter()
-        .filter(|entry| {
-            if args.strict
-                && matches!(
-                    entry.status,
-                    PreviewStatus::Missing
-                        | PreviewStatus::MissingSource
-                        | PreviewStatus::Empty
-                        | PreviewStatus::Unsupported
-                )
-            {
-                return true;
-            }
-            (!args.dry_run || args.strict)
-                && matches!(
-                    entry.status,
-                    PreviewStatus::Conflict
-                        | PreviewStatus::ReadError
-                        | PreviewStatus::InvalidTranslation
-                )
-        })
-        .count();
-    report.inventory = Some(inventory);
-    ensure!(
-        blocked == 0,
-        "translation blocked by {blocked} report entries"
-    );
-    if args.dry_run {
-        return Ok(None);
-    }
     let translated = match args.mode {
         TranslationMode::Interface => {
+            let inventory = preview(&tree, &projects, &options).map_err(anyhow::Error::msg)?;
+            check_inventory(args, report, inventory, None)?;
+            if args.dry_run {
+                return Ok(None);
+            }
             translate_interface(&tree, base.as_ref(), &projects, &options)?
         }
         TranslationMode::Model => {
-            bail!("model publication requires the semantic model translation adapter")
+            let translated = translate_model(
+                args,
+                report,
+                &tree,
+                base_owner.as_deref().zip(base.as_ref()),
+                &projects,
+                &options,
+            )?;
+            if args.dry_run {
+                return Ok(None);
+            }
+            translated
         }
     };
     if let Some(output) = &args.output {
@@ -334,6 +326,219 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     Ok(Some(output.clone()))
 }
 
+fn check_inventory(
+    args: &TranslateArgs,
+    report: &mut TranslationReport,
+    inventory: Inventory,
+    writable_owner: Option<&str>,
+) -> Result<()> {
+    let blocked = inventory
+        .entries
+        .iter()
+        .filter(|entry| {
+            if writable_owner.is_some_and(|owner| owner != entry.location.owner) {
+                return false;
+            }
+            args.strict
+                && matches!(
+                    entry.status,
+                    PreviewStatus::Missing
+                        | PreviewStatus::MissingSource
+                        | PreviewStatus::Empty
+                        | PreviewStatus::Unsupported
+                )
+                || (!args.dry_run || args.strict)
+                    && matches!(
+                        entry.status,
+                        PreviewStatus::Conflict
+                            | PreviewStatus::ReadError
+                            | PreviewStatus::InvalidTranslation,
+                    )
+        })
+        .count();
+    report.inventory = Some(inventory);
+    ensure!(
+        blocked == 0,
+        "translation blocked by {blocked} report entries"
+    );
+    Ok(())
+}
+
+fn translate_model(
+    args: &TranslateArgs,
+    report: &mut TranslationReport,
+    tree: &SourceTree,
+    base: Option<(&str, &SourceTree)>,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Result<SourceTree> {
+    let owner = options.owners[0];
+    let mut inputs = vec![ModelTreeInput {
+        owner,
+        base_owner: base.map(|(owner, _)| owner),
+        format: options.format,
+        source: tree,
+    }];
+    if let Some((owner, tree)) = base {
+        inputs.push(ModelTreeInput {
+            owner,
+            base_owner: None,
+            format: options.format,
+            source: tree,
+        });
+    }
+    let result = translate_model_trees(
+        &inputs,
+        projects,
+        &ModelTreeOptions {
+            storages: options.storages,
+            key_case: options.key_case,
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut inventory = Inventory {
+        entries: Vec::new(),
+    };
+    for change in result.changes {
+        let resource = model_resource(options.format, &change.owner, &change.source_path)?;
+        if !in_scope(&resource, options.scopes) {
+            continue;
+        }
+        let base = [change.owner.as_str()];
+        let owners = if change.owner == owner {
+            options.owners
+        } else {
+            &base
+        };
+        let source_name = change.source.rsplit('.').next().unwrap_or(&change.source);
+        let selected = resolve(
+            projects,
+            &Lookup {
+                domain: Domain::Model,
+                language: "en",
+                owners,
+                storages: options.storages,
+                key_case: options.key_case,
+                context: Some((&resource, &change.dictionary_key)),
+                source: source_name,
+            },
+        );
+        let dictionary = match selected {
+            Outcome::Translated(entry) => vec![DictionaryLocation::from(entry)],
+            _ => Vec::new(),
+        };
+        inventory.entries.push(PreviewEntry {
+            location: TranslationLocation {
+                owner: change.owner,
+                resource,
+                key: Some(change.dictionary_key),
+                source_path: change.source_path.to_string(),
+                line: None,
+            },
+            target_language: Some("en".to_owned()),
+            source: Some(change.source),
+            previous: None,
+            value: Some(change.target),
+            status: PreviewStatus::Translated,
+            dictionary,
+            detail: None,
+        });
+    }
+    for diagnostic in result.diagnostics {
+        let resource = model_resource(options.format, &diagnostic.owner, &diagnostic.source_path)?;
+        if !in_scope(&resource, options.scopes) {
+            continue;
+        }
+        inventory.entries.push(PreviewEntry {
+            location: TranslationLocation {
+                owner: diagnostic.owner,
+                resource,
+                key: diagnostic.dictionary_key,
+                source_path: diagnostic.source_path.to_string(),
+                line: diagnostic.line,
+            },
+            target_language: Some("en".to_owned()),
+            source: None,
+            previous: None,
+            value: None,
+            status: match diagnostic.message.as_str() {
+                "model dictionary entry missing" => PreviewStatus::Missing,
+                "empty model dictionary entry" => PreviewStatus::Empty,
+                _ => PreviewStatus::Unsupported,
+            },
+            dictionary: Vec::new(),
+            detail: Some(diagnostic.message),
+        });
+    }
+    inventory.entries.sort_by(|a, b| {
+        let a = &a.location;
+        let b = &b.location;
+        (&a.owner, &a.resource, &a.source_path, a.line, &a.key).cmp(&(
+            &b.owner,
+            &b.resource,
+            &b.source_path,
+            b.line,
+            &b.key,
+        ))
+    });
+    check_inventory(args, report, inventory, Some(owner))?;
+    let mut outputs = result.trees.into_iter();
+    let translated = outputs
+        .next()
+        .context("model translation produced no source tree")?;
+    if !args.dry_run {
+        if let Some((_, base)) = base {
+            ensure!(
+                outputs.next().as_ref() == Some(base),
+                "model translation needs to modify --base, which is read-only"
+            );
+        }
+        if !options.scopes.is_empty() {
+            for entry in tree.entries() {
+                if entry.path().as_str() == args.source_format.root_descriptor() {
+                    continue;
+                }
+                let unchanged = translated
+                    .entries()
+                    .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
+                    .ok()
+                    .is_some_and(|i| translated.entries()[i] == *entry);
+                ensure!(
+                    unchanged
+                        || in_scope(
+                            &model_resource(options.format, owner, entry.path())?,
+                            options.scopes
+                        ),
+                    "model translation needs to modify {} outside --scope",
+                    entry.path(),
+                );
+            }
+        }
+    }
+    Ok(translated)
+}
+
+fn model_resource(
+    format: TranslationSourceFormat,
+    owner: &str,
+    path: &ibcmd_xml::source_tree::SourcePath,
+) -> Result<String> {
+    Ok(translation_resource(format, owner, path)?.map_or_else(
+        || path.to_string(),
+        |resource| resource.dictionary_path.to_string(),
+    ))
+}
+
+fn in_scope(resource: &str, scopes: &[&str]) -> bool {
+    scopes.is_empty()
+        || scopes.iter().any(|scope| {
+            resource == *scope
+                || resource
+                    .strip_prefix(scope)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+}
+
 fn translate_interface(
     tree: &SourceTree,
     base: Option<&SourceTree>,
@@ -351,14 +556,7 @@ fn translate_interface(
             continue;
         };
         let path = resource.dictionary_path.as_str();
-        if !options.scopes.is_empty()
-            && !options.scopes.iter().any(|scope| {
-                path == *scope
-                    || path
-                        .strip_prefix(scope)
-                        .is_some_and(|suffix| suffix.starts_with('/'))
-            })
-        {
+        if !in_scope(path, options.scopes) {
             entries.push(entry.clone());
             continue;
         }
