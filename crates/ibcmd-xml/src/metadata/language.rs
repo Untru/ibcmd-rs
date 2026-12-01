@@ -905,6 +905,28 @@ mod tests {
     }
 
     #[test]
+    fn registry_rejects_an_unwritable_canonical_property() {
+        let envelope = decode(&fixture("2.20", ""), "2.20");
+        let mut parts = copy_object_parts(envelope.root());
+        parts
+            .properties
+            .push(CanonicalField::named("Future", CanonicalValue::boolean(true)).unwrap());
+        let desired = CanonicalObject::new(parts).unwrap();
+        let envelope = envelope.with_model(desired, Vec::new()).unwrap();
+
+        let mut registry = MetadataRegistry::default();
+        register_language_codec(&mut registry).unwrap();
+        let error = registry.encode(&envelope, &profile("2.21")).unwrap_err();
+        assert!(matches!(
+            error,
+            MetadataEncodeError::InvalidModel {
+                object_path,
+                field: "property schema",
+            } if &object_path == envelope.root().identity().path()
+        ));
+    }
+
+    #[test]
     fn unknown_semantic_property_fails_closed() {
         let document = XmlReader::from_slice(&fixture("2.20", "<Future>1</Future>")).unwrap();
         let mut registry = MetadataRegistry::default();
