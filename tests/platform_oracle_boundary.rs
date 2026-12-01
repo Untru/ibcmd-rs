@@ -94,12 +94,13 @@ fn released_infobase_mode_refuses_rather_than_runs_the_platform() {
         assert!(stdout.contains("Указана неполная команда"), "{stdout}");
     }
     // What only the platform does is refused by name, with no PATH to find
-    // it on and nothing launched. `config apply` itself is served by
-    // ibcmd-rs (without the platform) since 0.4, and its dynamic update since 0.5 (#347); its
-    // extension writes require an explicit verified target.
+    // it on and nothing launched. `infobase create` and `config apply` are
+    // served by ibcmd-rs without the platform; `config apply`'s dynamic update
+    // is served since 0.5 (#347), and its extension writes require an explicit
+    // verified target.
     for args in [&[
         "infobase",
-        "create",
+        "dump",
         "--dbms=MSSQLServer",
         "--db-server=localhost",
         "--db-name=ibcmd_rs_boundary",

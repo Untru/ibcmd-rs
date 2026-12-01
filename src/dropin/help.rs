@@ -95,6 +95,24 @@ pub fn infobase_help(program: &str) -> String {
 
 Команды:
 
+    create
+        Создание информационной базы (File .1CD, MSSQLServer, PostgreSQL)
+
+        --locale=<name> | -l <name>
+            Имя локейла информационной базы (ru_RU по умолчанию, либо en_US)
+
+        --date-offset=<years>
+            Смещение дат для Microsoft SQL Server (по умолчанию 2000)
+
+        --create-database
+            Создать базу данных в случае отсутствия
+
+        --import=<directory>
+            После создания загрузить конфигурацию из каталога XML в ConfigSave
+
+        --load=<file>
+            После создания загрузить конфигурацию из файла .cf в ConfigSave
+
     config
         Управление конфигурацией информационной базы
 
@@ -424,13 +442,24 @@ mod tests {
     fn the_help_names_every_refused_command_and_no_platform_path() {
         let help = infobase_help("ibcmd");
         for command in [
-            "ibcmd infobase create",
+            "ibcmd infobase dump",
             "ibcmd infobase config check",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension",
         ] {
             assert!(help.contains(command), "{command}");
+        }
+        // create is served: described with its options, not listed as refused
+        assert!(!help.contains("ibcmd infobase create"));
+        for word in [
+            "--locale=<name>",
+            "--date-offset=<years>",
+            "--create-database",
+            "--import=<directory>",
+            "--load=<file>",
+        ] {
+            assert!(help.contains(word), "{word}");
         }
         assert!(help.contains("info [--out=<directory>]"));
         assert!(help.contains("status --base=<ConfigDumpInfo.xml>"));
