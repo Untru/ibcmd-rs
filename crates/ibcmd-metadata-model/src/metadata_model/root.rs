@@ -201,8 +201,16 @@ pub fn validate_service_version_plain(
         version.compatibility == compatibility,
         "configuration version compatibility differs from its descriptor"
     );
+    let written_format = version_storage_format(compatibility)?;
+    // The native Linux 8.5.1.1150 tiny.1CD fixture writes 216/80501 with
+    // no features. The writer's 217 choice is not an exclusive reader rule.
+    let native_legacy_85 = written_format
+        == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V217
+        && version.format
+            == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V216
+        && version.features.is_empty();
     anyhow::ensure!(
-        version.format == version_storage_format(compatibility)?,
+        version.format == written_format || native_legacy_85,
         "configuration version format differs from its compatibility"
     );
     let format = match xml_version {
@@ -1544,6 +1552,18 @@ mod service_version_tests {
             .unwrap()
             .replace(palette, super::super::brace::NIL_UUID);
         assert!(validate_service_version_plain(wrong_feature.as_bytes(), 80501, "2.21").is_err());
-        assert!(validate_service_version_plain(b"{{216,0,{80501,0}}}", 80501, "2.21").is_err());
+        assert!(validate_service_version_plain(b"{{216,0,{80501,0}}}", 80501, "2.21").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod native_legacy_version_tests {
+    /// Native Linux 8.5.1.1150, tracked file-infobase/tiny.1CD.gz. Its
+    /// descriptor compatibility is 80501 but its no-feature version is 216.
+    #[test]
+    fn native_linux_tiny_85_accepts_216_at_80501_without_features() {
+        assert!(
+            super::validate_service_version_plain(b"{{216,0,{80501,0}}}", 80501, "2.21").is_ok()
+        );
     }
 }

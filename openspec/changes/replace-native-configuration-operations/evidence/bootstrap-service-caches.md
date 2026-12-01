@@ -148,6 +148,15 @@ The complete ordinary initial versions inventory is checked explicitly,
 including root/version/versions, root descriptor and present assets.
 Absent optional module bodies stay optional when the map agrees.
 
+The tracked native Linux 8.5.1.1150 `tiny.1CD.gz` fixture provides a
+reader counterexample to the writer's format choice: its compatibility is
+80501, format is 216 and feature list is empty. Admission accepts that
+proven legacy representation on the 8.5 profile without rewriting it; the
+writer continues to choose its existing format. The writer's selected
+format is not an exclusive reader rule. Both a direct service-reader test
+and the public bootstrap-planner test cover this native representation,
+while the 8.3 profile still rejects its newer compatibility.
+
 All twelve completed synthetic native references have an ordinary versions
 map whose declared count equals all pairs (including the generation pair),
 and whose named entries exactly cover their stored Config rows. This is

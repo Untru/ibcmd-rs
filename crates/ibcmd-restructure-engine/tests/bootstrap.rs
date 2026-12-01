@@ -963,7 +963,6 @@ fn every_stored_metadata_and_service_stream_must_end_exactly() {
 fn version_profile_must_match_the_configuration_descriptor() {
     for body in [
         "{{216,0,{80327,0}}}",
-        "{{216,0,{80501,0}}}",
         "{{999,0,{80501,0}}}",
         "{{217,0,{80501,1,{00000000-0000-0000-0000-000000000000}}}}",
     ] {
@@ -980,4 +979,16 @@ fn dbnames_compressed_stream_must_end_exactly() {
     let mut input = input();
     input.params.get_mut("DBNames").unwrap().push(42);
     assert!(plan(&input, &options()).is_err());
+}
+
+#[test]
+fn native_linux_85_legacy_version_is_admitted_without_rewriting_it() {
+    let mut input = input();
+    let legacy = deflate(b"{{216,0,{80501,0}}}").unwrap();
+    input.staged_rows.insert("version".into(), legacy.clone());
+    assert!(plan(&input, &options()).is_ok());
+    assert_eq!(input.staged_rows["version"], legacy);
+    let mut old_profile = options();
+    old_profile.profile = BootstrapProfile::Platform83;
+    assert!(plan(&input, &old_profile).is_err());
 }
