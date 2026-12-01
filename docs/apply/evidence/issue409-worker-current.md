@@ -347,9 +347,73 @@ worker was live. Expanding it let the new worker listen concurrently
 and removed roughly one minute from its observed startup after
 turn-off. The narrow dynamic control reproduced the original loss
 of polls and secondary window, while the wide dynamic control
-preserved polling with the old marker. The internal platform reason
-for the initial fatal dialog remains unproved. Ordinary promotion
+preserved polling with the old marker. The later technical log below identifies the metadata-generation
+mismatch during the failed reconnect. Ordinary promotion
 delivered the new marker even on the narrow range. These are native
 lab controls with an isolated cluster and a lab SQL transaction for
 ordinary promotion. The public Rust CLI remained outside these
 handoff trials.
+
+## Technical log of the narrow native dynamic handoff
+
+The 8.3.27.2342 rerun used the same private SQL fixture, four worker ports
+18460–18463, built-in observer and 30 s watchdog on an isolated Windows
+desktop. The private platform copy contained 2,025 files and 1,017,079,567
+bytes. Each file matched its installed source by SHA-256 before adding
+`bin/conf/logcfg.xml` to the copy. The log selected EXCP and CONN, plus
+the EXCPCNTX companion emitted by the platform. Dumps and screenshots
+were disabled. No SQL or authentication fields were configured or found
+in the receipt.
+
+The first instrumented attempt ended early because the old listener
+vanished between two OS snapshots and the lab runner aborted its RAC
+connection read. It did not capture the client failure. The runner was
+updated to bound read-only retries to the verified original process
+handle's exit, and a fresh registry ran one new attempt. Only one
+turn-off command was sent in that attempt. Native import staged 10 rows
+instead of eight in the earlier uninstrumented control. The two
+additional rows were an unchanged `root` and an empty `deleted` list.
+The marker-only fixture still reported sentinel 1 before handoff.
+Dynamic apply returned 0 and left 18 active rows, eight dynamic aliases
+and zero staged rows.
+
+On 2026-12-01 the original thin client PID 11520 owned RAC session
+`930449d1-d266-42c1-8fa8-5793c7428e0f`. The retiring worker was PID
+35604, UUID `a996273f-bf28-4070-b7d7-bb49a41e0d70`. Its replacement
+was PID 5480, UUID `b2a6c33d-fd9e-43e5-ac12-cebee5417628`.
+
+| UTC | Observation |
+| --- | --- |
+| 22:07:30.376 | Authenticated RAC turn-off returned 0. |
+| 22:08:14.289 | An early worker in the same private binary copy, PID 9428, reported a socket address already in use at `RHostImpl.cpp:862`. |
+| 22:08:31 | The original client logged its last successful poll, sentinel 1. |
+| 22:08:32.105–22:08:32.903 | The old listener on 18460 disappeared, and replacement PID 5480 began listening on the same port. |
+| 22:08:32.538 | The client logged `NetDataExchangeException` with Winsock 10054 on the old connection to 18460. |
+| 22:08:34.763–22:08:34.788 | The replacement (`CheckContext.h:111`) and client (`VResourceConnectionImpl.cpp:2578`) logged EXCP `05a83ab3-14ea-4d74-aef1-3128b035c350` for a metadata-version mismatch. |
+| 22:08:35.576–22:08:35.616 | The replacement logged EXCP `580392e6-ba49-4280-ac67-fcd6f2180121` for session number 1. The client logged the same exception as unrecoverable for `POST /e1cib/logForm`; `ExceptionWriterUIImpl.cpp:714` recorded that it was shown to the user. The hidden secondary 1C window was sampled at 22:08:35.736. |
+| 22:08:49.064 | Authenticated RAC plus the OS listener bound the same session UUID to the replacement. No subsequent application poll succeeded. |
+| 22:09:02.081 | The watchdog expired and terminated the original client handle, exit 1. |
+| 22:09:18.647 | The sole registration was removed and read back empty. Zero owned processes and listeners remained. |
+
+The platform reported session generation
+`42b8c08985d95147b62d5b800a75a59e00000000` and current/latest configuration
+generation `c9610fbd32e667409ede39bafe0f096300000000`. The two strings
+independently match native stdout from the offline baseline apply
+and the dynamic apply respectively. Interpreting the leading 16 bytes
+as little-endian GUIDs gives `89c0b842-d985-4751-b62d-5b800a75a59e` and
+`bd0f61c9-e632-4067-9ede-39bafe0f0963`. SQL readback found both GUIDs
+in that order in `Params.DynamicallyUpdated`, and the second GUID in
+`Config.DynamicallyUpdated` and all eight dynamic aliases.
+
+This trace establishes the narrow dynamic failure sequence for this
+fixture. The transport reset was followed by a metadata-generation
+mismatch on reconnect and then the terminal client error. It does not
+establish that every port-constrained handoff has this outcome. The
+ordinary four-port control delivered sentinel 2. This was a native
+lab trial, outside the public Rust CLI.
+
+Local receipts are `techlog-2342-r2/1cv8c_11520/26120201.log`,
+`techlog-2342-r2/rphost_5480/26120201.log`,
+`techlog-2342-r2/rphost_9428/26120201.log`, the runtime and transition
+journals with suffix `ctl-dynamic-narrow-tech-r2`, and the native apply
+and reset logs for that run.
