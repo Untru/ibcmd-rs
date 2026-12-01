@@ -237,6 +237,51 @@ away or hidden by a profile guess. The measurements establish same-OS
 Windows equality; platform/ABI initialization as the cause of Linux order
 is an inference, not a proven protocol rule.
 
+## Required managed-form root prefix
+
+A fresh review found a framing defect in initial form admission: the source
+writer's minimal root 50 contains 48 members, yet replacing it with its
+marker, a zero and its last 24 or 25 members passed both `parse_complete`
+and the bootstrap planner. The exporter-oriented suffix locator found a
+plausible child count without requiring the header preceding it. The red
+regression reproduces the accepted truncated record through both APIs.
+
+Initial admission now uses a schema-owned prefix model. The required fixed
+header has nineteen typed members, including the settings-storage UUID and
+localized title record. Its declared property-pair count determines the
+Events/CommandSet record positions; the root AutoCommandBar presence flag
+then determines the child-count position. Every declared child pair must
+fit and contain a nonzero class UUID and a complete record. Only the footer
+starting at that exact derived boundary is checked through the existing
+49/50 footer schema. The 59 reader still validates/down-converts only a
+temporary representation; stored bytes remain unchanged. The exporter's
+tolerant suffix locator retains its existing contract.
+
+These positions come from `format_form_base_free_template`, the existing
+property-bag/settings-storage/trailer schemas and retained native layouts.
+The title slot is shared with the existing exporter consumer. There is no
+minimum-length heuristic or fixed child-count ceiling: schema tests cover
+both root markers, zero/one/twenty-one property pairs, either command-bar
+presence and 201 child pairs. Truncated required members, incompatible
+member types, impossible counts, nil child-class identities and extra or
+missing framing are rejected. The source writer's actual seven-field
+containers, with and without a root command bar, and the tracked native
+Windows ten-field 59 container remain positive regressions.
+
+A read-only framing audit used all 86 tracked CF/CFE inputs, the user's two
+combined Coverage CFs and form bundles selected from the retained File
+database by the existing typed metadata name readers. It checked **759**
+recognized roots: **755** root 50 and **4** root 59, with property-pair counts
+0/1/3/4/5/21. All passed the required prefix and exact footer boundary. No
+49 record was found in these retained inputs; the 49 prefix is covered by
+the shared documented schema and clean-room model tests, rather than a
+claimed new native 49 measurement. The permanent public-CF regression
+retains the 222 recognized roots from the tracked inputs. Typical
+configuration paths, names, source text and raw layout records are not
+part of the repository evidence. This validates required root framing. At this increment, nested control
+payloads are checked as balanced records; their complete typed grammar and
+remaining UI-property semantics are separate admission work.
+
 ## Contained root-asset ownership and typed interface admission
 
 The additional retained two-form case originally failed because a valid

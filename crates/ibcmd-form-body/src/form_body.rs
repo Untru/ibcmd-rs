@@ -2797,7 +2797,7 @@ pub(super) fn extract_form_body_properties(
     let report_form_type = extract_form_report_form_type(fields);
     FormBodyProperties {
         title: fields
-            .get(10)
+            .get(ibcmd_form_schema::FormRootPrefixSchema::TITLE_SLOT)
             .map(|field| parse_form_localized_strings(field))
             .unwrap_or_default(),
         width: extract_form_dimension(fields, 3),

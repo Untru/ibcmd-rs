@@ -11,10 +11,12 @@
 
 mod body_envelope;
 pub mod embedded_spreadsheet;
+mod root_prefix;
 pub use body_envelope::{
     FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, form_body_initial_footer,
     form_body_section_records,
 };
+pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 
 /// Placeholder for a trailing member a short record or property-bag revision
 /// does not carry.  Deliberately unparseable as a 1C scalar, quoted string or

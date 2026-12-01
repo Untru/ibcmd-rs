@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use ibcmd_1c_text::{scan_1c_braced_value, split_1c_braced_fields};
 use ibcmd_form_schema::{
-    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, form_body_initial_footer,
-    form_body_section_records,
+    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, FormRootMemberKind,
+    FormRootPrefixSchema, form_body_initial_footer, form_body_section_records,
+    form_root_trailer_optional_blocks,
 };
 
 use crate::{form_body, record_text::parse_1c_quoted_string};
@@ -40,10 +41,7 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
             converted.layout.as_str()
         }
     };
-    ensure!(
-        form_body::form_root_trailer_start(&fields(layout)?).is_some(),
-        "managed-form root has an unknown child/trailer layout"
-    );
+    validate_root_framing(layout)?;
     for (role, field) in schema.roles().iter().copied().zip(envelope) {
         use FormBodyFieldRole::*;
         match role {
@@ -88,4 +86,37 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
         }
     }
     Ok(())
+}
+
+/// Complete root framing, separate from the exporter's tolerant suffix search.
+pub(crate) fn validate_root_framing(layout: &str) -> Result<()> {
+    let root = fields(layout)?;
+    let prefix = FormRootPrefixSchema::from_raw_layout(&root, |slot| {
+        let Some(value) = root.get(slot).map(|value| value.trim()) else {
+            return FormRootMemberKind::Other;
+        };
+        if value.starts_with('{') && fields(value).is_ok() {
+            FormRootMemberKind::Record
+        } else if uuid::Uuid::parse_str(value).is_ok() {
+            FormRootMemberKind::Uuid
+        } else if is_integer(value) {
+            FormRootMemberKind::Integer
+        } else {
+            FormRootMemberKind::Other
+        }
+    })
+    .context("managed-form root has an incomplete or unknown required prefix/child list")?;
+    let trailer = root
+        .get(prefix.trailer_start()..)
+        .context("managed-form root has no complete trailer")?;
+    ensure!(
+        form_root_trailer_optional_blocks(root.first().copied(), trailer).is_some(),
+        "managed-form root has an unknown child/trailer layout"
+    );
+    Ok(())
+}
+
+fn is_integer(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }

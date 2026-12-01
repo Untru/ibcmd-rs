@@ -84,6 +84,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** a missing bundle, unknown or incomplete envelope/root, invalid section count, unsupported footer or trailing bytes is rejected before publication
 - **AND** ordinary forms and additional unimplemented service properties remain explicit incomplete work
 
+#### Scenario: A valid root footer follows a missing required prefix
+
+- **WHEN** a managed-form body retains a valid root footer but omits or corrupts required header members or counted-prefix sections
+- **THEN** complete form admission and the bootstrap planner reject it before publication
+- **AND** the child-count position is derived from the shared typed header, property-pair count and command-bar presence
+- **AND** a suffix match cannot authorize a shortened root
+- **AND** valid source seven-field and native ten-field bodies remain byte-preserved
+- **AND** required framing imposes no fixed child-count ceiling
+
 #### Scenario: Configuration assets use their declared contained owner
 
 - **GIVEN** a Configuration descriptor whose properties/module-group UUID differs from its Configuration UUID

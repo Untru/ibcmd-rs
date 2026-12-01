@@ -278,3 +278,172 @@ fn native_envelope_counts_and_footer_are_checked_before_output() {
         assert!(plan(&reference.input, &BootstrapOptions::default()).is_err());
     }
 }
+
+#[test]
+fn a_valid_root_trailer_cannot_replace_the_required_form_prefix() {
+    let mut reference = reference();
+    let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/></Form>"#, None, None).unwrap();
+    let plain = inflate_complete_row(&packed.blob).unwrap();
+    let plain = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let fields = ibcmd_1c_text::split_1c_braced_fields(plain, 0).unwrap();
+    let root = ibcmd_1c_text::split_1c_braced_fields(fields[1], 0).unwrap();
+    assert_eq!(root.len(), 48);
+    for tail in [23, 24, 25] {
+        let mut broken = fields
+            .iter()
+            .map(|field| field.to_string())
+            .collect::<Vec<_>>();
+        broken[1] = format!("{{{},0,{}}}", root[0], root[root.len() - tail..].join(","));
+        let broken = format!("{{{}}}", broken.join(","));
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        let body_admitted =
+            ibcmd_form_body::FormBodyContainer::parse_complete(&broken, &BTreeMap::new()).is_ok();
+        let plan_admitted = plan(&reference.input, &BootstrapOptions::default()).is_ok();
+        assert!(
+            !body_admitted && !plan_admitted,
+            "tail={tail}; truncated root admitted by reader={body_admitted}, planner={plan_admitted}"
+        );
+    }
+}
+
+#[test]
+fn required_prefix_counts_and_member_types_cannot_be_replaced_by_footer_values() {
+    let mut reference = reference();
+    let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/><ChildItems><UsualGroup name="Group" id="1"/></ChildItems></Form>"#;
+    let packed =
+        ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(xml, None, None)
+            .unwrap();
+    let plain = inflate_complete_row(&packed.blob).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let env = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let original = ibcmd_1c_text::split_1c_braced_fields(env[1], 0).unwrap();
+    let schema = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&original, |slot| {
+        let value = original[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    assert_eq!(schema.child_pairs().len(), 2);
+    assert!(ibcmd_form_body::FormBodyContainer::parse_complete(text, &BTreeMap::new()).is_ok());
+    let replacements = [
+        (0, "999"),
+        (8, "invalid-storage-UUID"),
+        (10, "0"),
+        (
+            ibcmd_form_schema::FormRootPropertyBagSchema::COUNT_SLOT,
+            "18446744073709551615",
+        ),
+        (schema.events_slot(), "0"),
+        (schema.command_set_slot(), "0"),
+        (schema.command_bars().start, "0"),
+        (schema.child_count_slot(), "18446744073709551615"),
+        (
+            schema.child_pairs().start,
+            "00000000-0000-0000-0000-000000000000",
+        ),
+        (schema.child_pairs().start + 1, "0"),
+    ];
+    for (slot, value) in replacements {
+        let mut root = original
+            .iter()
+            .map(|field| field.to_string())
+            .collect::<Vec<_>>();
+        root[slot] = value.to_owned();
+        let mut broken = env
+            .iter()
+            .map(|field| field.to_string())
+            .collect::<Vec<_>>();
+        broken[1] = format!("{{{}}}", root.join(","));
+        let broken = format!("{{{}}}", broken.join(","));
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        let body_admitted =
+            ibcmd_form_body::FormBodyContainer::parse_complete(&broken, &BTreeMap::new()).is_ok();
+        let plan_admitted = plan(&reference.input, &BootstrapOptions::default()).is_ok();
+        assert!(
+            !body_admitted && !plan_admitted,
+            "slot={slot}; reader={body_admitted}, planner={plan_admitted}"
+        );
+    }
+}
+
+#[test]
+fn the_source_writer_root_without_an_auto_command_bar_remains_admissible() {
+    let mut reference = reference();
+    let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"/>"#;
+    let packed =
+        ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(xml, None, None)
+            .unwrap();
+    let plain = inflate_complete_row(&packed.blob).unwrap();
+    assert!(
+        ibcmd_form_body::FormBodyContainer::parse_complete(
+            std::str::from_utf8(&plain).unwrap(),
+            &BTreeMap::new()
+        )
+        .is_ok()
+    );
+    reference
+        .input
+        .staged_rows
+        .insert(reference.body.clone(), packed.blob);
+    assert!(plan(&reference.input, &BootstrapOptions::default()).is_ok());
+}
+
+#[test]
+fn a_native_59_root_footer_cannot_replace_its_required_prefix() {
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let native = ibcmd_1c_text::split_1c_braced_fields(envelope[1], 0).unwrap();
+    assert_eq!(native[0], "59");
+    let body = ibcmd_form_body::parse_form_body_plain(text).unwrap();
+    let classic = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&body)
+        .unwrap()
+        .0;
+    let fields = ibcmd_1c_text::split_1c_braced_fields(&classic.layout, 0).unwrap();
+    let prefix = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&fields, |slot| {
+        let value = fields[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    let native_footer = native.len() - prefix.trailer_start();
+    for width in [native_footer, native_footer + 1] {
+        let mut broken = envelope
+            .iter()
+            .map(|field| field.to_string())
+            .collect::<Vec<_>>();
+        broken[1] = format!("{{59,0,{}}}", native[native.len() - width..].join(","));
+        let broken = format!("{{{}}}", broken.join(","));
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        assert!(
+            ibcmd_form_body::FormBodyContainer::parse_complete(&broken, &BTreeMap::new()).is_err()
+        );
+        assert!(plan(&reference.input, &BootstrapOptions::default()).is_err());
+    }
+}
