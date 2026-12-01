@@ -1553,7 +1553,7 @@ fn artifact_path_conflict(args: &ConvertArgs) -> bool {
         ) && input.starts_with(&output))
 }
 
-pub(crate) fn normalized_absolute(path: &Path) -> PathBuf {
+fn normalized_absolute(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let absolute = lexical_normalize(&absolute);
     let mut existing = absolute.clone();

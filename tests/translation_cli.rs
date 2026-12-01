@@ -57,6 +57,17 @@ fn dictionary(root: &Path, contents: &str) {
 }
 
 fn run(input: &Path, dict: &Path, format: &str, flags: &[&str], output: Option<&Path>) -> Output {
+    let mut command = interface_command(input, dict, format);
+    command
+        .args(["--scope", "CommonModules/Portable"])
+        .args(flags);
+    if let Some(path) = output {
+        command.arg(path);
+    }
+    command.output().unwrap()
+}
+
+fn interface_command(input: &Path, dict: &Path, format: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
     command
         .arg("translate")
@@ -79,13 +90,9 @@ fn run(input: &Path, dict: &Path, format: &str, flags: &[&str], output: Option<&
             "--dictionary-project",
         ])
         .arg(dict)
-        .args(["--scope", "CommonModules/Portable", "--json"])
-        .args(flags)
+        .arg("--json")
         .env("PATH", "");
-    if let Some(path) = output {
-        command.arg(path);
-    }
-    command.output().unwrap()
+    command
 }
 
 fn report(output: Output, expected_success: bool) -> Value {
@@ -184,6 +191,130 @@ fn strict_and_conflicting_plans_leave_no_partial_tree_or_archive() {
         fs::read_to_string(existing.join("guard")).unwrap(),
         "old output"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_resolves_parent_traversal_after_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = crate::common::temp_dir("translation-cli-resolved-destination");
+    let dict = scratch.join("dictionary");
+    let input = scratch.join("input");
+    let outside = scratch.join("outside");
+    let module = source(&input, "xml");
+    dictionary(&dict, DICTIONARY);
+    fs::create_dir(&outside).unwrap();
+    symlink(input.join("Languages"), outside.join("link")).unwrap();
+    for (flags, basename) in [
+        (&["--output"][..], "translated"),
+        (
+            &["--platform", "8.3.27.1989", "--build"][..],
+            "translated.cf",
+        ),
+    ] {
+        let path = outside.join("link").join("..").join(basename);
+        let failure = report(run(&input, &dict, "xml", flags, Some(&path)), false);
+        assert!(
+            failure["errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("destination must be separate")
+        );
+        assert!(failure["published"].is_null());
+        assert!(!input.join(basename).exists());
+        assert!(!outside.join(basename).exists());
+    }
+    assert_eq!(fs::read_to_string(input.join(&module)).unwrap(), BSL);
+
+    fs::create_dir(outside.join("child")).unwrap();
+    symlink(outside.join("child"), scratch.join("outside-link")).unwrap();
+    let path = scratch.join("outside-link/../translated");
+    let success = report(run(&input, &dict, "xml", &["--output"], Some(&path)), true);
+    assert_eq!(success["published"], serde_json::to_value(path).unwrap());
+    assert!(outside.join("translated").join(module).is_file());
+}
+
+#[test]
+fn strict_interface_translation_skips_archived_designer_sources() {
+    let scratch = crate::common::temp_dir("translation-cli-interface-provenance");
+    let dict = scratch.join("dictionary");
+    let input = scratch.join("edt");
+    let module = source(&input, "edt");
+    let archived = ".ibcmd-provenance/xml/CommonModules/Portable/Ext/Module.bsl";
+    write(&input, archived, BSL);
+    dictionary(&dict, DICTIONARY);
+
+    let preview = report(
+        interface_command(&input, &dict, "edt")
+            .args(["--strict", "--dry-run"])
+            .output()
+            .unwrap(),
+        true,
+    );
+    let output = scratch.join("translated");
+    let applied = report(
+        interface_command(&input, &dict, "edt")
+            .args(["--strict", "--output"])
+            .arg(&output)
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(preview["inventory"], applied["inventory"]);
+    let entries = applied["inventory"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["status"], "translated");
+    assert!(
+        fs::read_to_string(output.join(&module))
+            .unwrap()
+            .contains("Comandă %1")
+    );
+    assert!(!output.join(archived).exists());
+    assert_eq!(fs::read_to_string(input.join(archived)).unwrap(), BSL);
+    assert_eq!(fs::read_to_string(input.join(module)).unwrap(), BSL);
+}
+
+#[test]
+fn preview_requires_the_same_registered_target_language_as_apply() {
+    let scratch = crate::common::temp_dir("translation-cli-unregistered-language");
+    let dict = scratch.join("dictionary");
+    let input = scratch.join("xml");
+    source(&input, "xml");
+    dictionary(&dict, DICTIONARY);
+    let config = fs::read_to_string(input.join("Configuration.xml")).unwrap();
+    write(
+        &input,
+        "Configuration.xml",
+        &config.replace("<Language>Romanian</Language>", ""),
+    );
+    fs::remove_file(input.join("Languages/Romanian.xml")).unwrap();
+
+    let preview = report(
+        run(&input, &dict, "xml", &["--strict", "--dry-run"], None),
+        false,
+    );
+    let output = scratch.join("translated");
+    let applied = report(
+        run(
+            &input,
+            &dict,
+            "xml",
+            &["--strict", "--output"],
+            Some(&output),
+        ),
+        false,
+    );
+    assert_eq!(preview["inventory"], applied["inventory"]);
+    assert_eq!(preview["inventory"]["entries"][0]["status"], "translated");
+    assert_eq!(preview["errors"], applied["errors"]);
+    assert!(
+        preview["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("no registered Language object")
+    );
+    assert!(!output.exists());
 }
 
 #[test]
