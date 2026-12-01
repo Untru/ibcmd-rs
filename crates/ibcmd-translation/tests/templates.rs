@@ -174,6 +174,57 @@ fn sparse_mxl_and_dcs_use_the_same_dictionary_in_both_formats() {
 }
 
 #[test]
+fn nested_template_scope_includes_its_descriptor_and_body_in_both_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    for format in [Edt, DesignerXml] {
+        let mut options = options(format);
+        options.scopes = &["Reports/Report/Templates/Schema"];
+        let original = source(format, CELL);
+        let translated = apply_xml_translations(&original, None, &dictionaries, &options).unwrap();
+        let values = translated
+            .inventory
+            .entries
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry.status, PreviewStatus::Translated);
+                (
+                    entry.location.key.as_deref().unwrap(),
+                    entry.value.as_deref().unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            values,
+            BTreeMap::from([
+                ("DataSet.Rows.Field.Name.Title.Content", "Nume"),
+                ("Parameter.Caption.Title.Content", "Legendă"),
+                ("Template.Schema.Synonym", "Schemă"),
+                ("Variant.Main.Presentation.Content", "Principal"),
+            ])
+        );
+        let paths = translated
+            .changed
+            .iter()
+            .map(SourcePath::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            match format {
+                Edt => [
+                    "src/Reports/Report/Report.mdo",
+                    "src/Reports/Report/Templates/Schema/Template.dcs",
+                ],
+                DesignerXml => [
+                    "Reports/Report/Templates/Schema.xml",
+                    "Reports/Report/Templates/Schema/Ext/Template.xml",
+                ],
+            },
+        );
+    }
+}
+
+#[test]
 fn repeated_spreadsheet_rows_are_reported_without_partial_edits() {
     let temp = tempfile::tempdir().unwrap();
     let dictionaries = [dictionary(temp.path())];
