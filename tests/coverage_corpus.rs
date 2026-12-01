@@ -7,6 +7,8 @@
 //! listed in the converter-owned `baseline.json` must stay equal; any other variant that
 //! becomes equal is reported so it can join the baseline.
 
+#[path = "common/coverage_compare.rs"]
+mod coverage_compare;
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
 
@@ -21,10 +23,10 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::coverage_compare::{
+use coverage_compare::{
     Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
 };
-pub(crate) use crate::coverage_compare::{TempDirectory, cf_export, read_tree};
+pub(crate) use coverage_compare::{TempDirectory, cf_export, read_tree};
 
 #[test]
 fn release_070_writer_witnesses_match_complete_native_files() {
