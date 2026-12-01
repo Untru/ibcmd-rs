@@ -161,11 +161,7 @@ pub fn translate_bsl_model(
                     .is_some_and(|target| target != common.name)
             })
         })
-        || plans.iter().any(|plan| {
-            plan.methods
-                .iter()
-                .any(|(source, target)| source != &target.to_lowercase())
-        });
+        || plans.iter().any(|plan| renames_identifiers(&plan.methods));
     modules
         .iter()
         .zip(&parsed)
@@ -176,6 +172,7 @@ pub fn translate_bsl_model(
                 projects,
                 options,
             };
+            let renamed = renamed || renames_identifiers(&plan.variables);
             let mut edits = BTreeMap::new();
             let mut diagnostics = plan.findings.diagnostics.clone();
             query::plan(&lookup, syntax, &mut edits, &mut diagnostics)?;
@@ -477,8 +474,15 @@ fn rewrite_token(
             .and_then(|locals| locals.get(folded))
             .or_else(|| plan.variables.get(folded))
     };
+    let target_variable = |name: &str| {
+        locals.is_some_and(|names| has_target_name(names, name))
+            || has_target_name(&plan.variables, name)
+    };
     let call = syntax.is(index + 1, '(');
     let failure = |message| error(lookup.module, syntax.line(index), message);
+    let changes_dynamic_bindings = || renamed || locals.is_some_and(renames_identifiers);
+    let dynamic_failure =
+        || failure("dynamic BSL reference cannot be verified under this rename plan".to_owned());
     if let Some(at) = syntax.directive_at(index) {
         let region = syntax.word(at + 1).is_some_and(|directive| {
             matches!(directive.to_lowercase().as_str(), "область" | "region")
@@ -493,13 +497,8 @@ fn rewrite_token(
         return Ok(None);
     }
     if !syntax.prefixed(index, '.') {
-        if renamed
-            && (syntax.keyword(index) == Some("Execute")
-                || matches!(folded.as_str(), "вычислить" | "eval") && call)
-        {
-            return Err(failure(
-                "dynamic BSL reference cannot be verified under this rename plan".to_owned(),
-            ));
+        if syntax.keyword(index) == Some("Execute") && changes_dynamic_bindings() {
+            return Err(dynamic_failure());
         }
         if let Some(alias) = keyword(word) {
             return Ok((word != alias).then(|| alias.to_owned()));
@@ -535,7 +534,7 @@ fn rewrite_token(
             for owner in lookup.module.owners {
                 let mut matches = global_exports(owner)
                     .filter(|(_, method)| method.name.to_lowercase() == folded);
-                if let Some((i, _)) = matches.next() {
+                if let Some((i, method)) = matches.next() {
                     if matches.next().is_some() {
                         return Err(failure(format!("ambiguous global method {word}")));
                     }
@@ -545,12 +544,37 @@ fn rewrite_token(
                             "global method {word:?} would be shadowed by local method {value:?}"
                         )));
                     }
+                    let target_key = value.to_lowercase();
+                    let target_binding = lookup.module.owners.iter().find_map(|owner| {
+                        let mut candidates = global_exports(owner).filter(|(module, method)| {
+                            plans[*module].methods[&method.name.to_lowercase()].to_lowercase()
+                                == target_key
+                        });
+                        let (module, method) = candidates.next()?;
+                        Some((module, method.at, candidates.next().is_some()))
+                    });
+                    if let Some((module, at, ambiguous)) = target_binding {
+                        if ambiguous {
+                            return Err(failure(format!(
+                                "global method {word:?} would be ambiguous as {value:?}"
+                            )));
+                        }
+                        if module != i || at != method.at {
+                            return Err(failure(format!(
+                                "global method {word:?} would resolve to {} as {value:?}",
+                                modules[module].resource
+                            )));
+                        }
+                    }
                     return Ok((word != value).then(|| value.clone()));
                 }
             }
             let Some(target) = global_function(&folded) else {
                 return Ok(None);
             };
+            if target == "Eval" && changes_dynamic_bindings() {
+                return Err(dynamic_failure());
+            }
             if has_target_name(&plan.methods, target) {
                 return Err(failure(format!(
                     "platform function {word:?} would be shadowed by local method {target:?}"
@@ -584,9 +608,7 @@ fn rewrite_token(
                     .as_ref()
                     .expect("common module index");
                 let target = common.target_name.unwrap_or(common.name);
-                if locals.is_some_and(|names| has_target_name(names, target))
-                    || has_target_name(&plan.variables, target)
-                {
+                if target_variable(target) {
                     return Err(failure(format!(
                         "common module {word:?} would be shadowed by variable {target:?}"
                     )));
@@ -604,14 +626,30 @@ fn rewrite_token(
                     .filter(|target| word != *target)
                     .map(str::to_owned));
             }
-            let alias = manager_alias(&folded).unwrap_or(word);
+            let Some(alias) = manager_alias(&folded) else {
+                return Ok(None);
+            };
+            if target_variable(alias) {
+                return Err(failure(format!(
+                    "metadata manager {word:?} would be shadowed by variable {alias:?}"
+                )));
+            }
+            if let Some(other) = common_module(lookup, common_targets, &alias.to_lowercase()) {
+                return Err(failure(format!(
+                    "metadata manager {word:?} would resolve to {} as {alias:?}",
+                    modules[other].resource
+                )));
+            }
             return Ok((word != alias).then(|| alias.to_owned()));
         }
     } else if let Some(receiver) = index.checked_sub(2).and_then(|i| syntax.word(i)) {
         let receiver_fold = receiver.to_lowercase();
         let receiver_at = index - 2;
         if !syntax.prefixed(receiver_at, '.') && local(&receiver_fold).is_none() {
-            if call && let Some(i) = common_module(lookup, common, &receiver_fold) {
+            if let Some(i) = common_module(lookup, common, &receiver_fold) {
+                if !call {
+                    return Ok(None);
+                }
                 if let Some(found) = parsed[i]
                     .methods
                     .iter()
@@ -638,10 +676,11 @@ fn rewrite_token(
         }
         if receiver_at >= 2 && syntax.is(receiver_at - 1, '.') {
             let root_at = receiver_at - 2;
-            if let Some(root) = syntax.word(root_at)
+            if let Some(root) = syntax.word(root_at).map(str::to_lowercase)
                 && !syntax.prefixed(root_at, '.')
-                && local(&root.to_lowercase()).is_none()
-                && manager_alias(&root.to_lowercase()).is_some()
+                && local(&root).is_none()
+                && common_module(lookup, common, &root).is_none()
+                && manager_alias(&root).is_some()
                 && call
                 && folded == "пустаяссылка"
             {
@@ -668,6 +707,12 @@ fn rewrite_token(
 fn has_target_name(names: &Names, name: &str) -> bool {
     let folded = name.to_lowercase();
     names.values().any(|target| target.to_lowercase() == folded)
+}
+
+fn renames_identifiers(names: &Names) -> bool {
+    names
+        .iter()
+        .any(|(source, target)| source != &target.to_lowercase())
 }
 
 fn common_module(
