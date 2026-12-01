@@ -152,6 +152,44 @@ async fn translation_model_preview_matches_the_edt_cli() {
     assert_eq!(value(&reply)["inventory"], expected);
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn translation_preview_pins_the_configured_edt_base() {
+    let (root, settings, policy) = corpus();
+    translation_preview_fixture::prepare_bound(&root, &settings);
+    let original = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!("{original}translation-profile = \"test\"\n"),
+    )
+    .unwrap();
+    let expected = translation_preview_fixture::expected_bound(&root.canonicalize().unwrap());
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .arg("mcp")
+        .arg("--settings")
+        .arg(&settings)
+        .arg(&policy)
+        .stderr(Stdio::piped());
+    let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
+    let args = json!({"targetLanguage":"ro"});
+    let reply = call(&client, "translation_preview", args.clone()).await;
+    assert_eq!(value(&reply)["inventory"], expected);
+    let rejected = call(
+        &client,
+        "translation_preview",
+        json!({"targetLanguage":"ro","baseRoot":"outside"}),
+    )
+    .await;
+    assert_eq!(rejected.is_error, Some(true));
+    let base = root.join("base");
+    let moved = root.join("moved-base");
+    fs::rename(&base, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &base).unwrap();
+    let rejected = call(&client, "translation_preview", args).await;
+    assert_eq!(rejected.is_error, Some(true));
+    client.cancel().await.unwrap();
+}
 #[tokio::test]
 async fn real_mcp_client_reads_fixed_fixture_and_enforces_policy() {
     let (root, settings, policy) = corpus();

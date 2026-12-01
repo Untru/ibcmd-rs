@@ -4,6 +4,7 @@ use serde_json::Value;
 
 pub const INTERFACE: [&str; 5] = ["xml", "xml-2.20", "interface", "en", "ro"];
 pub const MODEL: [&str; 5] = ["edt", "edt-2025.2.3-xml-2.20", "model", "ru", "en"];
+const BOUND: [&str; 5] = ["edt", "edt-2025.2.3-xml-2.20", "interface", "en", "ro"];
 
 pub fn prepare(root: &Path, settings: &Path) {
     let source = root.join("source");
@@ -50,6 +51,69 @@ pub fn prepare_model(root: &Path, settings: &Path) {
     profile(root, settings, MODEL);
 }
 
+pub fn prepare_bound(root: &Path, settings: &Path) {
+    let source_config = root.join("source/src/Configuration");
+    let base_config = root.join("base/src/Configuration");
+    let source_controls = root.join("source/DT-INF");
+    let base_controls = root.join("base/DT-INF");
+    let module = root.join("source/src/CommonModules/Portable");
+    let local_dictionary = root.join("dictionary/src/CommonModules/Portable");
+    let base_dictionary = root.join("dictionary-base/src/CommonModules/Portable");
+    for directory in [
+        &source_config,
+        &base_config,
+        &source_controls,
+        &base_controls,
+        &module,
+        &local_dictionary,
+        &base_dictionary,
+        &root.join("dictionary-base/DT-INF"),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(
+        root.join("base/.project"),
+        "<projectDescription><name>PortableBase</name></projectDescription>",
+    )
+    .unwrap();
+    fs::write(
+        source_controls.join("PROJECT.PMF"),
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\nBase-Project: PortableBase\n",
+    )
+    .unwrap();
+    fs::write(
+        base_controls.join("PROJECT.PMF"),
+        "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
+    )
+    .unwrap();
+    fs::write(source_config.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000001"><name>PortableExtension</name><configurationExtensionPurpose>Customization</configurationExtensionPurpose></mdclass:Configuration>"#).unwrap();
+    fs::write(base_config.join("Configuration.mdo"), r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000002"><name>PortableBase</name></mdclass:Configuration>"#).unwrap();
+    fs::write(module.join("Module.bsl"), "Function Caption()\n    First = NStr(\"en='Local'\");\n    Return NStr(\"en='Inherited'\");\nEndFunction\n").unwrap();
+    fs::write(
+        local_dictionary.join("Module_ro.lstr"),
+        "Method.Caption.NStr.Local.Lines=Local override\n",
+    )
+    .unwrap();
+    fs::write(base_dictionary.join("Module_ro.lstr"), "Method.Caption.NStr.Local.Lines=Base override\nMethod.Caption.NStr.Inherited.Lines=Base fallback\n").unwrap();
+    fs::write(
+        root.join("dictionary-base/DT-INF/DEPENDENT.PMF"),
+        "Parent-Project: BaseOwner\n",
+    )
+    .unwrap();
+    profile(root, settings, BOUND);
+    let current = fs::read_to_string(settings).unwrap().replace(
+        "dictionary-projects = [\"dictionary\"]",
+        "dictionary-projects = [\"dictionary\", \"dictionary-base\"]",
+    );
+    fs::write(
+        settings,
+        format!(
+            "{current}base-root = \"base\"\nbase-owner = \"BaseOwner\"\nowner = \"LocalOwner\"\n"
+        ),
+    )
+    .unwrap();
+}
+
 fn profile(
     root: &Path,
     settings: &Path,
@@ -83,8 +147,24 @@ scopes = ["CommonModules/Portable"]
     .unwrap();
 }
 
-pub fn expected(root: &Path, [format, profile, mode, source, target]: [&str; 5]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+pub fn expected_bound(root: &Path) -> Value {
+    let inventory = run_cli(root, BOUND, true);
+    let entries = inventory["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for (source, translated) in [("Local", "Local override"), ("Inherited", "Base fallback")] {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["source"] == source && entry["value"] == translated),
+            "{entries:?}"
+        );
+    }
+    inventory
+}
+
+fn run_cli(root: &Path, [format, profile, mode, source, target]: [&str; 5], bound: bool) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
         .arg("translate")
         .arg(root.join("source"))
         .args([
@@ -100,7 +180,16 @@ pub fn expected(root: &Path, [format, profile, mode, source, target]: [&str; 5])
             target,
             "--dictionary-project",
         ])
-        .arg(root.join("dictionary"))
+        .arg(root.join("dictionary"));
+    if bound {
+        command
+            .arg("--dictionary-project")
+            .arg(root.join("dictionary-base"))
+            .arg("--base")
+            .arg(root.join("base"))
+            .args(["--owner", "LocalOwner", "--base-owner", "BaseOwner"]);
+    }
+    let output = command
         .args(["--scope", "CommonModules/Portable", "--dry-run", "--json"])
         .env("PATH", "")
         .output()
@@ -111,7 +200,13 @@ pub fn expected(root: &Path, [format, profile, mode, source, target]: [&str; 5])
         String::from_utf8_lossy(&output.stdout)
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let entries = result["inventory"]["entries"].as_array().unwrap();
+    result["inventory"].clone()
+}
+
+pub fn expected(root: &Path, case: [&str; 5]) -> Value {
+    let inventory = run_cli(root, case, false);
+    let entries = inventory["entries"].as_array().unwrap();
+    let mode = case[2];
     if mode == "interface" {
         assert_eq!(entries.len(), 3);
         for status in ["translated", "conflict", "missing"] {
@@ -132,5 +227,5 @@ pub fn expected(root: &Path, [format, profile, mode, source, target]: [&str; 5])
                 && entry["location"]["line"] == 2
         }));
     }
-    result["inventory"].clone()
+    inventory
 }

@@ -32,6 +32,8 @@ pub(crate) struct Profile {
     target_languages: Vec<String>,
     pub dictionary_projects: Vec<PathBuf>,
     owner: Option<String>,
+    pub base_root: Option<PathBuf>,
+    base_owner: Option<String>,
     #[serde(default)]
     folded_keys: bool,
     #[serde(default)]
@@ -83,10 +85,16 @@ pub(crate) fn profiles(text: &str, settings: &Path) -> Result<BTreeMap<String, P
             );
         }
         SourceProfile::read(profile.source_format, &profile.source_profile)?;
+        ensure!(
+            profile.base_owner.is_none() || profile.base_root.is_some(),
+            "translation profile {} requires base-root with base-owner",
+            profile.id
+        );
         for scope in &profile.scopes {
             SourcePath::new(scope)?;
         }
         profile.source_root = parent.join(profile.source_root);
+        profile.base_root = profile.base_root.map(|root| parent.join(root));
         for project in &mut profile.dictionary_projects {
             *project = parent.join(&project);
         }
@@ -131,29 +139,45 @@ impl Profile {
             .context("target language is not configured for this translation profile")
     }
 
-    pub(crate) fn owner(&self, tree: &SourceTree) -> Result<String> {
-        SourceProfile::read(self.source_format, &self.source_profile)?
-            .validate(self.source_format, tree)?;
-        if self.source_format == SourceFormat::Edt {
-            validate_edt_base(tree, None, false)?;
+    pub(crate) fn owners(
+        &self,
+        tree: &SourceTree,
+        base: Option<&SourceTree>,
+    ) -> Result<(String, Option<String>)> {
+        let profile = SourceProfile::read(self.source_format, &self.source_profile)?;
+        profile.validate(self.source_format, tree)?;
+        if let Some(base) = base {
+            profile.validate(self.source_format, base)?;
         }
-        owner_name(self.source_format, tree, self.owner.as_deref())
+        if self.source_format == SourceFormat::Edt {
+            validate_edt_base(tree, base, false)?;
+        }
+        let owner = owner_name(self.source_format, tree, self.owner.as_deref())?;
+        let base_owner = base
+            .map(|tree| owner_name(self.source_format, tree, self.base_owner.as_deref()))
+            .transpose()?;
+        Ok((owner, base_owner))
     }
 
     pub(crate) fn preview_tree(
         &self,
         tree: &SourceTree,
         owner: &str,
+        base: Option<(&str, &SourceTree)>,
         projects: &[DictionaryProject],
         target: &str,
         preferences: Option<&StoragePreferences>,
     ) -> Result<Inventory> {
         let target = self.target(target)?;
         let domain = self.mode.domain();
+        let owners = [Some(owner), base.map(|(owner, _)| owner)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         let scopes = self.scopes.iter().map(String::as_str).collect::<Vec<_>>();
         let options = PreviewOptions {
             format: self.source_format.engine(),
-            owners: &[owner],
+            owners: &owners,
             domain,
             source_language: &self.source_language,
             target_languages: &[target],
@@ -173,7 +197,7 @@ impl Profile {
                 preview(tree, projects, &options).map_err(anyhow::Error::msg)
             }
             TranslationMode::Model => {
-                plan_model(tree, None, projects, &options).map(|(inventory, _)| inventory)
+                plan_model(tree, base, projects, &options).map(|(inventory, _)| inventory)
             }
         }
     }
@@ -181,13 +205,25 @@ impl Profile {
     pub(crate) fn preview_directory(&self, target: &str) -> Result<Inventory> {
         self.target(target)?;
         let tree = read_tree(self.source_format, &self.source_root)?;
-        let owner = self.owner(&tree)?;
+        let base = self
+            .base_root
+            .as_ref()
+            .map(|root| read_tree(self.source_format, root))
+            .transpose()?;
+        let (owner, base_owner) = self.owners(&tree, base.as_ref())?;
         let dictionaries = self
             .dictionary_projects
             .iter()
             .map(|path| DictionaryProject::read(path, &owner))
             .collect::<Result<Vec<_>, _>>()?;
         let preferences = StoragePreferences::read(&self.source_root)?;
-        self.preview_tree(&tree, &owner, &dictionaries, target, preferences.as_ref())
+        self.preview_tree(
+            &tree,
+            &owner,
+            base_owner.as_deref().zip(base.as_ref()),
+            &dictionaries,
+            target,
+            preferences.as_ref(),
+        )
     }
 }

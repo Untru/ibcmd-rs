@@ -98,7 +98,62 @@ struct Bound {
 #[cfg(unix)]
 struct BoundTranslation {
     profile: crate::translation_preview::Profile,
-    dictionaries: Vec<(PathBuf, fs::File)>,
+    base: Option<PinnedTranslationInput>,
+    dictionaries: Vec<PinnedTranslationInput>,
+}
+
+#[cfg(unix)]
+struct PinnedTranslationInput {
+    path: PathBuf,
+    handle: fs::File,
+}
+
+#[cfg(unix)]
+struct TranslationSnapshot<'a> {
+    input: &'a PinnedTranslationInput,
+    stamp: FileStamp,
+    snapshot: SourceSnapshot,
+}
+
+#[cfg(unix)]
+impl PinnedTranslationInput {
+    fn open(path: &Path) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+        let path = fs::canonicalize(path)?;
+        let handle = fs::File::from(open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        Ok(Self { path, handle })
+    }
+
+    fn check_identity(&self, stamp: &FileStamp) -> Result<()> {
+        ensure!(
+            fs::canonicalize(&self.path)? == self.path
+                && FileStamp::of(&fs::symlink_metadata(&self.path)?) == *stamp,
+            "MCP translation input changed, restart or retry"
+        );
+        Ok(())
+    }
+
+    fn capture(&self, scope: SnapshotScope) -> Result<TranslationSnapshot<'_>> {
+        let stamp = FileStamp::of(&self.handle.metadata()?);
+        self.check_identity(&stamp)?;
+        Ok(TranslationSnapshot {
+            input: self,
+            stamp,
+            snapshot: SourceSnapshot::capture_scoped(&self.handle, scope)?,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl TranslationSnapshot<'_> {
+    fn validate(&self) -> Result<()> {
+        self.snapshot.validate(&self.input.handle)?;
+        self.input.check_identity(&self.stamp)
+    }
 }
 
 #[cfg(unix)]
@@ -112,58 +167,57 @@ impl BoundTranslation {
             fs::canonicalize(&profile.source_root)? == source_root,
             "MCP translation profile must use the fixed source root"
         );
+        let base = profile
+            .base_root
+            .as_deref()
+            .map(PinnedTranslationInput::open)
+            .transpose()?;
         let dictionaries = profile
             .dictionary_projects
             .iter()
-            .map(|path| {
-                let path = fs::canonicalize(path)?;
-                let handle = fs::File::open(&path)?;
-                ensure!(
-                    handle.metadata()?.is_dir(),
-                    "MCP dictionary must be a directory"
-                );
-                Ok((path, handle))
-            })
+            .map(|path| PinnedTranslationInput::open(path))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             profile,
+            base,
             dictionaries,
         })
     }
 
     fn preview(&self, source: &fs::File, language: &str) -> Result<Value> {
         use ibcmd_translation::{DictionaryProject, StoragePreferences};
-        use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 
         self.profile.target(language)?;
         let mut snapshot = SourceSnapshot::capture_scoped(source, SnapshotScope::Translation)?;
         let key = crate::translation_preview::STORAGE_SETTINGS;
+        ensure!(
+            !snapshot.files.contains_key(".settings") && !snapshot.listings.contains_key(key),
+            "invalid translation settings path"
+        );
         let preferences = snapshot
             .files
             .get(key)
             .map(|bytes| StoragePreferences::from_bytes(&self.profile.source_root.join(key), bytes))
             .transpose()?
             .flatten();
-        let tree = SourceTree::new(
-            std::mem::take(&mut snapshot.files)
-                .into_iter()
-                .map(|(path, bytes)| SourceEntry::from_bytes(SourcePath::new(path)?, bytes))
-                .collect::<Result<Vec<_>, _>>()?,
-        )?;
-        let owner = self.profile.owner(&tree)?;
+        let tree = snapshot.take_tree()?;
+        let mut base_snapshot = self
+            .base
+            .as_ref()
+            .map(|input| input.capture(SnapshotScope::Translation))
+            .transpose()?;
+        let base = base_snapshot
+            .as_mut()
+            .map(|evidence| evidence.snapshot.take_tree())
+            .transpose()?;
+        let (owner, base_owner) = self.profile.owners(&tree, base.as_ref())?;
         let mut evidence = Vec::with_capacity(self.dictionaries.len());
         let dictionaries = self
             .dictionaries
             .iter()
-            .map(|(root, handle)| {
-                let pinned = FileStamp::of(&handle.metadata()?);
-                ensure!(
-                    fs::canonicalize(root)? == *root
-                        && FileStamp::of(&fs::symlink_metadata(root)?) == pinned,
-                    "MCP dictionary identity changed; restart required"
-                );
-                let mut snapshot =
-                    SourceSnapshot::capture_scoped(handle, SnapshotScope::Dictionary)?;
+            .map(|input| {
+                let mut captured = input.capture(SnapshotScope::Dictionary)?;
+                let snapshot = &mut captured.snapshot;
                 ensure!(
                     snapshot.listings.contains_key("src"),
                     "dictionary src directory required"
@@ -173,27 +227,24 @@ impl BoundTranslation {
                         && !snapshot.listings.contains_key("DT-INF/DEPENDENT.PMF"),
                     "invalid dictionary manifest path"
                 );
-                let dictionary = DictionaryProject::read_snapshot(root, &snapshot.files, &owner)?;
+                let dictionary =
+                    DictionaryProject::read_snapshot(&input.path, &snapshot.files, &owner)?;
                 snapshot.files.clear();
-                evidence.push((root, handle, pinned, snapshot));
+                evidence.push(captured);
                 Ok(dictionary)
             })
             .collect::<Result<Vec<_>>>()?;
         let inventory = self.profile.preview_tree(
             &tree,
             &owner,
+            base_owner.as_deref().zip(base.as_ref()),
             &dictionaries,
             language,
             preferences.as_ref(),
         )?;
         snapshot.validate(source)?;
-        for (root, handle, pinned, snapshot) in evidence {
-            snapshot.validate(handle)?;
-            ensure!(
-                fs::canonicalize(root)? == *root
-                    && FileStamp::of(&fs::symlink_metadata(root)?) == pinned,
-                "MCP dictionary changed during preview; retry required"
-            );
+        for evidence in base_snapshot.into_iter().chain(evidence) {
+            evidence.validate()?;
         }
         Ok(json!({"inventory": inventory}))
     }
@@ -811,11 +862,13 @@ impl SnapshotScope {
                 );
                 Ok(true)
             }
-            Self::Translation => Ok(if prefix == ".settings" {
-                path == crate::translation_preview::STORAGE_SETTINGS
-            } else {
-                !name.starts_with('.') || matches!(path, ".project" | ".settings")
-            }),
+            Self::Translation => Ok(
+                if prefix == ".settings" || prefix.starts_with(".settings/") {
+                    path == crate::translation_preview::STORAGE_SETTINGS
+                } else {
+                    !name.starts_with('.') || matches!(path, ".project" | ".settings")
+                },
+            ),
             Self::Dictionary => Ok(match prefix {
                 "" => matches!(name, "src" | "DT-INF"),
                 "DT-INF" => name == "DEPENDENT.PMF",
@@ -827,6 +880,17 @@ impl SnapshotScope {
 
 #[cfg(unix)]
 impl SourceSnapshot {
+    fn take_tree(&mut self) -> Result<ibcmd_xml::source_tree::SourceTree> {
+        use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
+
+        Ok(SourceTree::new(
+            std::mem::take(&mut self.files)
+                .into_iter()
+                .map(|(path, bytes)| SourceEntry::from_bytes(SourcePath::new(path)?, bytes))
+                .collect::<Result<Vec<_>, _>>()?,
+        )?)
+    }
+
     fn capture(root: &fs::File) -> Result<Self> {
         Self::capture_scoped(root, SnapshotScope::Designer)
     }

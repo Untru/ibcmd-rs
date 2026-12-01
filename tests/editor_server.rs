@@ -66,6 +66,34 @@ fn translation_model_preview_matches_the_edt_cli() {
     assert_eq!(server.finish(true), 0);
 }
 
+#[test]
+fn translation_preview_uses_the_configured_edt_base() {
+    let corpus = Corpus::new("translation-preview-bound");
+    translation_preview_fixture::prepare_bound(&corpus.root, &corpus.settings);
+    let expected = translation_preview_fixture::expected_bound(&corpus.root);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"ro"}),
+    );
+    assert_eq!(report["inventory"], expected);
+    fs::write(
+        corpus.root.join("base/.project"),
+        "<projectDescription><name>WrongBase</name></projectDescription>",
+    )
+    .unwrap();
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
 /// (infobase id, fixture): a configuration with `Ext` bodies of its own,
 /// a language and two common forms; constants, defined types, an exchange
 /// plan and session parameters; a document and an information register.
