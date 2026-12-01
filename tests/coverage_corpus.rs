@@ -16,7 +16,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde_json::Value;
@@ -24,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) use crate::coverage_compare::{TempDirectory, cf_export, read_tree};
 use crate::coverage_compare::{
-    Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
+    Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
 };
 
 #[test]

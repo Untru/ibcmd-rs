@@ -134,10 +134,8 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
-      - name: Checkout candidate and pinned coverage
+      - name: Checkout candidate
         uses: actions/checkout@v4
-        with:
-          submodules: true
       - name: Select a physical temporary directory
         shell: pwsh
         run: ./scripts/select-ci-temp.ps1
@@ -152,20 +150,41 @@ jobs:
           # Reuse the ABI-specific cache previously written by offline-matrix.
           shared-key: abi-v1-${{ matrix.os }}-${{ matrix.target }}-offline-matrix
           save-if: false
-      - name: Fetch locked dependencies
-        run: cargo fetch --locked
-      - name: Build just the round-trip target
+      - name: Build just the round-trip target and prepare pinned coverage
         shell: pwsh
         env:
-          CARGO_NET_OFFLINE: "true"
           CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: |
           New-Item -ItemType Directory -Force -Path target/pr-round-trip | Out-Null
-          $watch = [Diagnostics.Stopwatch]::StartNew()
-          cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
-            Tee-Object -FilePath target/pr-round-trip/build.log
-          $code = $LASTEXITCODE
-          "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')" >> $env:GITHUB_STEP_SUMMARY
+          $fixtures = Start-Job -ArgumentList (Get-Location).Path -ScriptBlock {
+            param($workspace)
+            $ErrorActionPreference = 'Stop'
+            Set-Location -LiteralPath $workspace
+            $env:GIT_TERMINAL_PROMPT = '0'
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            git submodule update --init --checkout --depth 1 -- tests/fixtures/1c-fixtures 2>&1 |
+              Tee-Object -FilePath target/pr-round-trip/fixtures.log
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned coverage checkout failed' }
+            Write-Host "Fixture checkout: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          }
+          try {
+            $fetch = [Diagnostics.Stopwatch]::StartNew()
+            cargo fetch --locked --target '${{ matrix.target }}'
+            $code = $LASTEXITCODE
+            "Dependency fetch: $([math]::Round($fetch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
+            if ($code -eq 0) {
+              $env:CARGO_NET_OFFLINE = 'true'
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
+                Tee-Object -FilePath target/pr-round-trip/build.log
+              $code = $LASTEXITCODE
+              "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')" >> $env:GITHUB_STEP_SUMMARY
+            }
+          } finally {
+            Wait-Job -Job $fixtures | Out-Null
+            Receive-Job -Job $fixtures
+          }
+          if ($fixtures.State -ne 'Completed') { throw 'Pinned coverage was not prepared' }
           exit $code
       - name: Measure combined round trips and collect discrepancies
         shell: pwsh
