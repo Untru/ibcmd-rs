@@ -6,6 +6,7 @@ mod inventory;
 mod model_tree;
 mod properties;
 mod settings;
+mod template;
 mod xml_apply;
 
 pub use bsl::{

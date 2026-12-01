@@ -1,6 +1,7 @@
 use crate::{
-    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project, bounded,
-    interfaces, provenance,
+    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project,
+    borrowed_languages::{self, BorrowedLanguages},
+    bounded, interfaces, provenance,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
@@ -9,7 +10,7 @@ use ibcmd_core::model::{CanonicalConfiguration, CanonicalObject, CanonicalObject
 use ibcmd_xml::source_tree::{
     ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, publish_new_with_limits,
 };
-use morph1c_core::ir::Configuration;
+use morph1c_core::ir::{Configuration, PropertyValue, Token};
 use morph1c_core::version::FormatVersion;
 use morph1c_pipeline::{ConvertOptions, Format};
 use sha2::{Digest, Sha256};
@@ -59,7 +60,7 @@ fn project_version(
     tree: &SourceTree,
     o: &ConversionOptions,
     v: FormatVersion,
-) -> Result<(), EdtError> {
+) -> Result<bool, EdtError> {
     let entry = tree
         .entries()
         .iter()
@@ -71,12 +72,23 @@ pub(crate) fn project_version_bytes(
     bytes: &[u8],
     o: &ConversionOptions,
     v: FormatVersion,
-) -> Result<(), EdtError> {
+) -> Result<bool, EdtError> {
     let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
     let mut manifest_seen = false;
+    let mut base_seen = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         if line == "Manifest-Version: 1.0" && !manifest_seen {
             manifest_seen = true;
+        } else if let Some(base_project) = line.strip_prefix("Base-Project:") {
+            if base_seen {
+                return Err(EdtError::new("PROJECT.PMF has duplicate Base-Project"));
+            }
+            let base_project = base_project.trim();
+            if base_project.is_empty() {
+                return Err(EdtError::new("PROJECT.PMF has empty Base-Project"));
+            }
+            bounded::component(base_project)?;
+            base_seen = true;
         } else if !line.starts_with("Runtime-Version:") {
             return Err(EdtError::new(
                 "unknown PROJECT.PMF field; cannot map project controls to XML",
@@ -108,7 +120,46 @@ pub(crate) fn project_version_bytes(
             "PROJECT.PMF Runtime-Version disagrees with explicit runtime profile",
         ));
     }
+    Ok(base_seen)
+}
+
+pub(crate) fn validate_base_project(
+    has_base: bool,
+    config: &Configuration,
+) -> Result<(), EdtError> {
+    if has_base
+        && !morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties)
+    {
+        return Err(EdtError::new(
+            "PROJECT.PMF Base-Project requires an extension configuration root",
+        ));
+    }
     Ok(())
+}
+
+pub(crate) fn project_designer_script_default(config: &mut Configuration) {
+    use morph1c_core::spec::metadata::configuration::F_SCRIPT_VARIANT;
+    // EDT omits the English default. Designer requires an explicit enum.
+    let Some(root) = config
+        .objects
+        .iter_mut()
+        .find(|object| object.kind.as_str() == "Configuration")
+    else {
+        return;
+    };
+    match root
+        .properties
+        .iter_mut()
+        .find(|(id, _)| *id == F_SCRIPT_VARIANT)
+    {
+        Some((_, PropertyValue::Enum(value))) if value.as_str().is_empty() => {
+            *value = Token::new("English");
+        }
+        None => root
+            .properties
+            .push((F_SCRIPT_VARIANT, PropertyValue::Enum(Token::new("English")))),
+        _ => (),
+    }
 }
 
 fn validate_controls(tree: &SourceTree) -> Result<(), EdtError> {
@@ -276,21 +327,13 @@ pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError>
                                 return Err(EdtError::new("duplicate Eclipse nature"));
                             }
                         }
-                        if natures
-                            != [
-                                "org.eclipse.xtext.ui.shared.xtextNature".to_string(),
-                                "com._1c.g5.v8.dt.core.V8ConfigurationNature".to_string(),
-                            ]
-                            .into_iter()
-                            .collect()
-                            && natures
-                                != [
-                                    "org.eclipse.xtext.ui.shared.xtextNature".to_string(),
-                                    "com._1c.g5.v8.dt.core.V8ConfigurationNature".to_string(),
-                                    "com.e1c.langtool.TranslatingNature".to_string(),
-                                ]
-                                .into_iter()
-                                .collect()
+                        let configuration =
+                            natures.remove("com._1c.g5.v8.dt.core.V8ConfigurationNature");
+                        let extension = natures.remove("com._1c.g5.v8.dt.core.V8ExtensionNature");
+                        natures.remove("com.e1c.langtool.TranslatingNature");
+                        if !natures.remove("org.eclipse.xtext.ui.shared.xtextNature")
+                            || configuration == extension
+                            || !natures.is_empty()
                         {
                             return Err(EdtError::new("unsupported Eclipse project natures"));
                         }
@@ -694,7 +737,7 @@ pub(crate) fn xml_to_edt(
 
 pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Conversion, EdtError> {
     let v = options(o)?;
-    project_version(project.tree(), o, v)?;
+    let has_base = project_version(project.tree(), o, v)?;
     bounded::validate_tree(project.tree())?;
     validate_controls(project.tree())?;
     let stage = tempfile::Builder::new()
@@ -703,7 +746,20 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         .map_err(EdtError::source)?;
     let src = stage.path().join("project");
     publish_new_with_limits(project.tree(), &src, large_limits()).map_err(EdtError::source)?;
-    let config = read_codec(Format::Edt, &src.join("src"), v)?;
+    let edt_root = src.join("src");
+    let borrowed = if has_base {
+        let bytes = std::fs::read(edt_root.join(borrowed_languages::CONFIGURATION))
+            .map_err(EdtError::source)?;
+        BorrowedLanguages::read(&bytes)?
+    } else {
+        BorrowedLanguages::default()
+    };
+    if let Some(bytes) = &borrowed.codec_input {
+        std::fs::write(edt_root.join(borrowed_languages::CONFIGURATION), bytes)
+            .map_err(EdtError::source)?;
+    }
+    let mut config = read_codec(Format::Edt, &edt_root, v)?;
+    validate_base_project(has_base, &config)?;
     let iface_files =
         interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
@@ -719,8 +775,14 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .iter()
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
             .map(|(p, e)| {
-                e.with_path(SourcePath::new(p).map_err(EdtError::source)?)
-                    .map_err(EdtError::source)
+                let path = SourcePath::new(p).map_err(EdtError::source)?;
+                if p == borrowed_languages::CONFIGURATION
+                    && let Some(bytes) = &borrowed.codec_input
+                {
+                    SourceEntry::from_bytes(path, bytes.clone()).map_err(EdtError::source)
+                } else {
+                    e.with_path(path).map_err(EdtError::source)
+                }
             })
             .collect::<Result<Vec<_>, _>>()?,
     )
@@ -753,13 +815,6 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             disposition: Disposition::Converted,
         });
     }
-    let rendered = render_with_interfaces(
-        Format::Designer,
-        &config,
-        &stage.path().join("xml"),
-        v,
-        &iface_files,
-    )?;
     let tree = match provenance::restore(project.tree(), o, &config)? {
         Some(original) => {
             // Payload and manifest are untrusted. Hashes alone cannot establish
@@ -804,7 +859,18 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             }
             original
         }
-        None => rendered,
+        None => {
+            project_designer_script_default(&mut config);
+            let destination = stage.path().join("xml");
+            let rendered =
+                render_with_interfaces(Format::Designer, &config, &destination, v, &iface_files)?;
+            if has_base {
+                borrowed.write_designer(&destination)?;
+                bounded::read_tree(&destination, large_limits())?
+            } else {
+                rendered
+            }
+        }
     };
     let canonical = canonical(&tree, o)?;
     Ok(Conversion {

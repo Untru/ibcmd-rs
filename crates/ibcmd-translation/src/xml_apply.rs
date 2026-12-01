@@ -1,7 +1,8 @@
 use crate::inventory::{
     canonical_field, child, children, field_key, form_member, leaf_text, metadata_properties,
-    nested_edt_form_prefix, preview_selected,
+    nested_edt_metadata_prefix, preview_selected,
 };
+use crate::template;
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
 use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
@@ -17,7 +18,7 @@ pub struct XmlTranslation {
 
 type FieldEdits<'a> = BTreeMap<&'a str, Vec<(&'a str, &'a str)>>;
 
-/// Plans and validates metadata and form edits before returning a complete
+/// Plans and validates supported XML property edits before returning a complete
 /// translated tree. An extension can supply its owning base configuration in
 /// the same source format to resolve inherited languages.
 pub fn apply_xml_translations(
@@ -34,10 +35,12 @@ pub fn apply_xml_translations(
     })?;
     let mut languages = registered_languages(tree, options.format)?;
     if let Some(base) = base {
-        languages.extend(registered_languages(base, options.format)?);
+        for (code, name) in registered_languages(base, options.format)? {
+            languages.entry(code).or_insert(name);
+        }
     }
     for target in options.target_languages {
-        if !languages.contains(&target.to_ascii_lowercase()) {
+        if !languages.contains_key(&target.to_ascii_lowercase()) {
             return Err(format!(
                 "target language {target:?} has no registered Language object in the configuration or its supplied base"
             ));
@@ -84,7 +87,7 @@ pub fn apply_xml_translations(
             entries.push(file.clone());
             continue;
         };
-        let replacement = apply_file(file, fields, options)
+        let replacement = apply_file(file, fields, options, &languages)
             .map_err(|error| format!("{}: {error}", file.path().as_str()))?;
         changed.push(file.path().clone());
         entries.push(replacement);
@@ -102,7 +105,7 @@ pub fn apply_xml_translations(
 fn registered_languages(
     tree: &SourceTree,
     format: TranslationSourceFormat,
-) -> Result<BTreeSet<String>, String> {
+) -> Result<BTreeMap<String, String>, String> {
     let config_path = match format {
         TranslationSourceFormat::Edt => "src/Configuration/Configuration.mdo",
         TranslationSourceFormat::DesignerXml => "Configuration.xml",
@@ -117,7 +120,7 @@ fn registered_languages(
         XmlReader::from_slice(file.bytes()).map_err(|error| format!("{path}: {error}"))
     };
     let config = read(config_path)?;
-    let mut codes = BTreeSet::new();
+    let mut codes = BTreeMap::new();
     match format {
         TranslationSourceFormat::Edt => {
             if config.root().name().local() != "Configuration" {
@@ -127,7 +130,12 @@ fn registered_languages(
                 children(config.root()).filter(|item| item.name().local() == "languages")
             {
                 if let Some(code) = child(language, "languageCode") {
-                    codes.insert(leaf_text(code)?.trim().to_ascii_lowercase());
+                    let code = leaf_text(code)?.trim().to_ascii_lowercase();
+                    let name = child(language, "name")
+                        .map(leaf_text)
+                        .transpose()?
+                        .unwrap_or_else(|| code.clone());
+                    codes.insert(code, name);
                 }
             }
         }
@@ -146,7 +154,7 @@ fn registered_languages(
                     if let Some(code) = child(description, "Properties")
                         .and_then(|properties| child(properties, "LanguageCode"))
                     {
-                        codes.insert(leaf_text(code)?.trim().to_ascii_lowercase());
+                        codes.insert(leaf_text(code)?.trim().to_ascii_lowercase(), name);
                     }
                 }
             }
@@ -159,16 +167,21 @@ fn apply_file(
     file: &SourceEntry,
     mut fields: FieldEdits<'_>,
     options: &PreviewOptions<'_>,
+    languages: &BTreeMap<String, String>,
 ) -> Result<SourceEntry, String> {
     let resource = translation_resource(options.format, options.owners[0], file.path())
         .map_err(|error| error.to_string())?
         .ok_or("missing XML dictionary address")?;
     let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
     let root = document.root();
+    if resource.kind == TranslationResourceKind::Template {
+        let translated = apply_template(root, &mut fields, options, languages)?;
+        return write_file(file, &document, translated, &fields);
+    }
     let properties = match resource.kind {
         TranslationResourceKind::Metadata => Some(metadata_properties(root, options.format)?),
         TranslationResourceKind::Form => None,
-        TranslationResourceKind::Module => return Err("expected XML translation resource".into()),
+        _ => return Err("expected XML translation resource".into()),
     };
     let translated = rewrite(root, |node, parent, output| {
         let prefix = if let Some(properties) = properties {
@@ -177,7 +190,7 @@ fn apply_file(
             } else if options.format == TranslationSourceFormat::Edt
                 && parent.is_some_and(|parent| std::ptr::eq(parent, properties))
             {
-                let Some(prefix) = nested_edt_form_prefix(node)? else {
+                let Some(prefix) = nested_edt_metadata_prefix(node)? else {
                     return Ok(());
                 };
                 Some(prefix)
@@ -200,6 +213,15 @@ fn apply_file(
         }
         Ok(())
     })?;
+    write_file(file, &document, translated, &fields)
+}
+
+fn write_file(
+    file: &SourceEntry,
+    document: &ibcmd_xml::XmlDocument,
+    translated: XmlElement,
+    fields: &FieldEdits<'_>,
+) -> Result<SourceEntry, String> {
     if let Some((key, _)) = fields.first_key_value() {
         return Err(format!("localized property disappeared: {key}"));
     }
@@ -210,6 +232,80 @@ fn apply_file(
     )
     .map_err(|error| error.to_string())?;
     SourceEntry::from_bytes(file.path().clone(), bytes).map_err(|error| error.to_string())
+}
+
+fn apply_template(
+    root: &XmlElement,
+    edits: &mut FieldEdits<'_>,
+    options: &PreviewOptions<'_>,
+    languages: &BTreeMap<String, String>,
+) -> Result<XmlElement, String> {
+    let template = template::fields(root).map_err(|error| error.to_string())?;
+    let fields = template
+        .fields
+        .into_iter()
+        .map(|(key, node)| (std::ptr::from_ref(node), key))
+        .collect::<BTreeMap<_, _>>();
+    let missing_languages = if template.spreadsheet {
+        let settings = child(root, "languageSettings")
+            .ok_or("localized spreadsheet is missing language settings")?;
+        let registered = children(settings)
+            .filter(|item| item.name().local() == "languageInfo")
+            .filter_map(|item| child(item, "id"))
+            .map(|id| leaf_text(id).map(|value| value.to_ascii_lowercase()))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        edits
+            .values()
+            .flatten()
+            .map(|(language, _)| *language)
+            .filter(|language| !registered.contains(*language))
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    rewrite(root, |node, parent, output| {
+        if let Some(key) = fields.get(&std::ptr::from_ref(node))
+            && let Some(targets) = edits.remove(key.as_str())
+        {
+            update_pairs(
+                output,
+                |item| item.name().local() == "item",
+                ("lang", "content"),
+                options.source_language,
+                &targets,
+            )?;
+        }
+        if !missing_languages.is_empty()
+            && node.name().local() == "languageSettings"
+            && parent.is_some_and(|parent| std::ptr::eq(parent, root))
+        {
+            let mut inserts = children(node).filter(|item| item.name().local() == "languageInfo");
+            let prototype = inserts
+                .next()
+                .ok_or("spreadsheet language settings have no language descriptor")?;
+            let mut position = output
+                .iter()
+                .rposition(|node| matches!(node, XmlNode::Element(element) if element.name().local() == "languageInfo"))
+                .ok_or("spreadsheet language settings have no language descriptor")?;
+            for &code in &missing_languages {
+                let name = languages
+                    .get(code)
+                    .ok_or("spreadsheet language is not registered")?;
+                let mut properties = prototype.children().to_vec();
+                for property in properties.iter_mut().filter_map(as_element_mut) {
+                    let value = match property.name().local() {
+                        "id" => code,
+                        "code" | "description" => name.as_str(),
+                        _ => continue,
+                    };
+                    *property = with_text(property, value);
+                }
+                let language = prototype.with_children(properties);
+                position = insert_after(output, position, language);
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn rewrite(
@@ -313,10 +409,6 @@ fn update_pairs(
     let Some(mut last) = last else {
         return Err("missing localized language entries".into());
     };
-    let indent = last.checked_sub(1).and_then(|index| match &nodes[index] {
-        XmlNode::Text(text) if text.value().trim().is_empty() => Some(nodes[index].clone()),
-        _ => None,
-    });
     let prototype = positions
         .get(&source.to_ascii_lowercase())
         .ok_or("missing original language entry")?;
@@ -339,14 +431,21 @@ fn update_pairs(
         }
     }
     for pair in additions {
-        if let Some(indent) = &indent {
-            last += 1;
-            nodes.insert(last, indent.clone());
-        }
-        last += 1;
-        nodes.insert(last, XmlNode::Element(pair));
+        last = insert_after(nodes, last, pair);
     }
     Ok(())
+}
+
+fn insert_after(nodes: &mut Vec<XmlNode>, mut position: usize, element: XmlElement) -> usize {
+    if let Some(previous) = position.checked_sub(1)
+        && matches!(&nodes[previous], XmlNode::Text(text) if text.value().trim().is_empty())
+    {
+        position += 1;
+        nodes.insert(position, nodes[previous].clone());
+    }
+    position += 1;
+    nodes.insert(position, XmlNode::Element(element));
+    position
 }
 
 fn replace_pair_text(
@@ -364,17 +463,21 @@ fn replace_pair_text(
             _ => None,
         };
         if let Some(text) = replacement {
-            let mut children = node.children().to_vec();
-            let first = children
-                .iter()
-                .position(|node| matches!(node, XmlNode::Text(_) | XmlNode::CData(_)))
-                .unwrap_or(0);
-            children.retain(|node| !matches!(node, XmlNode::Text(_) | XmlNode::CData(_)));
-            children.insert(first, XmlNode::Text(XmlText::new(text)));
-            *node = node.with_children(children);
+            *node = with_text(node, text);
         }
     }
     pair.with_children(nodes)
+}
+
+fn with_text(node: &XmlElement, text: &str) -> XmlElement {
+    let mut children = node.children().to_vec();
+    let first = children
+        .iter()
+        .position(|node| matches!(node, XmlNode::Text(_) | XmlNode::CData(_)))
+        .unwrap_or(0);
+    children.retain(|node| !matches!(node, XmlNode::Text(_) | XmlNode::CData(_)));
+    children.insert(first, XmlNode::Text(XmlText::new(text)));
+    node.with_children(children)
 }
 
 fn as_element_mut(node: &mut XmlNode) -> Option<&mut XmlElement> {
