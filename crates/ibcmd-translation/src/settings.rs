@@ -1,4 +1,4 @@
-use crate::{DictionaryError, Domain, Storage, read_text};
+use crate::{DictionaryError, Domain, Storage, dictionary_text, read_text};
 use serde::Deserialize;
 use std::fs;
 use std::io;
@@ -32,9 +32,16 @@ impl StoragePreferences {
             }
             Ok(_) => (),
         }
-        let text = read_text(&settings)?;
-        let config: Option<SettingsFile> = yaml_serde::from_str(&text)
-            .map_err(|err| DictionaryError::file(&settings, err.to_string()))?;
+        Self::parse(&settings, &read_text(&settings)?)
+    }
+
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Option<Self>, DictionaryError> {
+        Self::parse(path, &dictionary_text(path, bytes)?)
+    }
+
+    fn parse(settings: &Path, text: &str) -> Result<Option<Self>, DictionaryError> {
+        let config: Option<SettingsFile> = yaml_serde::from_str(text)
+            .map_err(|err| DictionaryError::file(settings, err.to_string()))?;
         let Some(read) = config.and_then(|config| config.read) else {
             return Ok(None);
         };
@@ -52,14 +59,14 @@ impl StoragePreferences {
                 "dictionary:common-legacy" => (Storage::LegacyCommon, &mut preferences.model),
                 _ => {
                     return Err(DictionaryError::file(
-                        &settings,
+                        settings,
                         format!("unsupported storage id {id}"),
                     ));
                 }
             };
             if order.contains(&storage) {
                 return Err(DictionaryError::file(
-                    &settings,
+                    settings,
                     format!("duplicate storage id {id}"),
                 ));
             }

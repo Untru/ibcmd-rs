@@ -29,6 +29,33 @@ explicitly and never inherits a global SQL login/password for that connection.
 An actual SQL query must succeed before the status shows a connected database.
 No live SQL or Windows login was used to validate this initial client.
 
+## Предпросмотр перевода
+
+Добавьте профиль в `ibcmd-rs.toml` рабочего проекта. Пути отсчитываются от
+этого файла, словари перечисляются в порядке приоритета.
+
+```toml
+[[translation]]
+id = "sales"
+source-root = "designer-xml"
+source-format = "xml"
+source-profile = "xml-2.21"
+source-language = "en"
+target-languages = ["ro", "ru"]
+dictionary-projects = ["sales-dictionary", "common-dictionary"]
+# scopes = ["CommonModules/Sales"]
+```
+
+Для проекта EDT задайте `source-format = "edt"` и профиль
+`edt-2025.2.3-xml-2.21` или `edt-2025.2.3-xml-2.20` в соответствии с его
+версией платформы. Дополнительно можно задать `owner` и `folded-keys`.
+
+Запустите **ibcmd-rs: Предпросмотр перевода**, выберите рабочий проект, профиль
+и язык. Список показывает те же изменения, конфликты и пропуски, что и
+`translate --mode interface --dry-run` с такими же настройками. Выбор строки
+открывает файл объекта или соответствующую строку BSL. Предпросмотр работает
+без подключения к базе и сохраняет исходники без изменений.
+
 ## Shared configuration and secrets
 
 Database `server`, `name`, `platform` (and existing `rows-dir`) remain in the normal

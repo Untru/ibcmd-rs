@@ -1,0 +1,165 @@
+//! Read-only translation profiles shared by the editor and MCP hosts.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_translation::{
+    DictionaryProject, Domain, Inventory, KeyCase, PreviewOptions, StoragePreferences, preview,
+};
+use ibcmd_xml::source_tree::{SourcePath, SourceTree};
+use serde::{Deserialize, Serialize};
+
+use crate::commands::translate::{
+    SourceFormat, SourceProfile, default_storages, owner_name, read_tree,
+};
+
+#[cfg(unix)]
+pub(crate) const STORAGE_SETTINGS: &str = ".settings/translation_storages.yml";
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub(crate) struct Profile {
+    pub id: String,
+    pub source_root: PathBuf,
+    source_format: SourceFormat,
+    source_profile: String,
+    source_language: String,
+    target_languages: Vec<String>,
+    pub dictionary_projects: Vec<PathBuf>,
+    owner: Option<String>,
+    #[serde(default)]
+    folded_keys: bool,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Choice<'a> {
+    id: &'a str,
+    source_root: &'a Path,
+    target_languages: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct Configured {
+    #[serde(default)]
+    translation: Vec<Profile>,
+}
+
+pub(crate) fn profiles(text: &str, settings: &Path) -> Result<BTreeMap<String, Profile>> {
+    let document: Configured = toml::from_str(text.trim_start_matches('\u{feff}'))?;
+    let parent = settings.parent().context("settings path needs a parent")?;
+    let mut result = BTreeMap::new();
+    for mut profile in document.translation {
+        ensure!(
+            !profile.id.trim().is_empty(),
+            "translation profile has an empty id"
+        );
+        ensure!(
+            !profile.dictionary_projects.is_empty() && !profile.target_languages.is_empty(),
+            "translation profile {} needs a dictionary and target language",
+            profile.id
+        );
+        SourceProfile::read(profile.source_format, &profile.source_profile)?;
+        for scope in &profile.scopes {
+            SourcePath::new(scope)?;
+        }
+        profile.source_root = parent.join(profile.source_root);
+        for project in &mut profile.dictionary_projects {
+            *project = parent.join(&project);
+        }
+        let id = profile.id.clone();
+        ensure!(
+            result.insert(id.clone(), profile).is_none(),
+            "duplicate translation profile {id}"
+        );
+    }
+    Ok(result)
+}
+
+pub(crate) fn load_profiles(
+    settings: &crate::settings::Settings,
+) -> Result<BTreeMap<String, Profile>> {
+    let mut result = BTreeMap::new();
+    for file in settings.files() {
+        let path = &file.path;
+        result.extend(
+            profiles(&fs::read_to_string(path)?, path)
+                .with_context(|| format!("translation profiles in {}", path.display()))?,
+        );
+    }
+    Ok(result)
+}
+
+impl Profile {
+    pub(crate) fn choice(&self) -> Choice<'_> {
+        Choice {
+            id: &self.id,
+            source_root: &self.source_root,
+            target_languages: &self.target_languages,
+        }
+    }
+
+    pub(crate) fn target(&self, requested: &str) -> Result<&str> {
+        self.target_languages
+            .iter()
+            .find(|language| language.eq_ignore_ascii_case(requested))
+            .map(String::as_str)
+            .context("target language is not configured for this translation profile")
+    }
+
+    pub(crate) fn owner(&self, tree: &SourceTree) -> Result<String> {
+        SourceProfile::read(self.source_format, &self.source_profile)?
+            .validate(self.source_format, tree)?;
+        owner_name(self.source_format, tree, self.owner.as_deref())
+    }
+
+    pub(crate) fn preview_tree(
+        &self,
+        tree: &SourceTree,
+        owner: &str,
+        projects: &[DictionaryProject],
+        target: &str,
+        preferences: Option<&StoragePreferences>,
+    ) -> Result<Inventory> {
+        let target = self.target(target)?;
+        let domain = Domain::Interface;
+        let scopes = self.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+        let options = PreviewOptions {
+            format: self.source_format.engine(),
+            owners: &[owner],
+            domain,
+            source_language: &self.source_language,
+            target_languages: &[target],
+            storages: preferences.map_or_else(
+                || default_storages(domain),
+                |value| value.for_domain(domain),
+            ),
+            key_case: if self.folded_keys {
+                KeyCase::Folded
+            } else {
+                KeyCase::Exact
+            },
+            scopes: &scopes,
+        };
+        preview(tree, projects, &options).map_err(anyhow::Error::msg)
+    }
+
+    pub(crate) fn preview_directory(&self, target: &str) -> Result<Inventory> {
+        self.target(target)?;
+        let tree = read_tree(self.source_format, &self.source_root)?;
+        let owner = self.owner(&tree)?;
+        let dictionaries = self
+            .dictionary_projects
+            .iter()
+            .map(|path| DictionaryProject::read(path, &owner))
+            .collect::<Result<Vec<_>, _>>()?;
+        let preferences = StoragePreferences::read(&self.source_root)?;
+        self.preview_tree(&tree, &owner, &dictionaries, target, preferences.as_ref())
+    }
+}
