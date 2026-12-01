@@ -1,5 +1,6 @@
 use crate::inventory::{
     canonical_field, child, children, field_key, form_member, leaf_text, metadata_properties,
+    nested_edt_form_prefix,
 };
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus, preview};
 use ibcmd_core::source_policy::SourceOperationPolicy;
@@ -169,10 +170,18 @@ fn apply_file(
     };
     let translated = rewrite(root, |node, parent, output| {
         let prefix = if let Some(properties) = properties {
-            if !std::ptr::eq(node, properties) {
+            if std::ptr::eq(node, properties) {
+                resource.key_prefix.clone()
+            } else if options.format == TranslationSourceFormat::Edt
+                && parent.is_some_and(|parent| std::ptr::eq(parent, properties))
+            {
+                let Some(prefix) = nested_edt_form_prefix(node)? else {
+                    return Ok(());
+                };
+                Some(prefix)
+            } else {
                 return Ok(());
             }
-            None
         } else if let Some(parent) = parent {
             let Some(prefix) = form_member(options.format, parent, node)? else {
                 return Ok(());

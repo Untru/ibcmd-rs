@@ -39,6 +39,7 @@ fn source(format: TranslationSourceFormat, romanian: bool) -> SourceTree {
                 // The existence of a descriptor alone cannot register an orphan.
                 entry("Languages/Romanian.xml", r#"<MetaDataObject><Language uuid="db9c2c0d-ce81-407b-93e4-4465d144e9fd"><Properties><Name>Romanian</Name><LanguageCode>ro</LanguageCode></Properties></Language></MetaDataObject>"#),
                 entry("CommonForms/Details/Ext/Form.xml", FORM_NATIVE),
+                entry("Catalogs/Orders/Forms/Details.xml", r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><Form><Properties><Name>Details</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Details</v8:content></v8:item></Synonym></Properties></Form></MetaDataObject>"#),
                 entry("CommonModules/Orders.xml", MODULE_NATIVE),
                 entry("CommonModules/Orders/Ext/Module.bsl", "// unchanged\r\n"),
             ])
@@ -52,6 +53,7 @@ fn source(format: TranslationSourceFormat, romanian: bool) -> SourceTree {
             SourceTree::new(vec![
                 entry("src/Configuration/Configuration.mdo", &config),
                 entry("src/CommonForms/Details/Form.form", FORM_EDT),
+                entry("src/Catalogs/Orders/Orders.mdo", "<Catalog><name>Orders</name><forms><name>Details</name><synonym><key>en</key><value>Details</value></synonym></forms></Catalog>"),
                 entry("src/CommonModules/Orders/Orders.mdo", MODULE_EDT),
                 entry("src/CommonModules/Orders/Module.bsl", "// unchanged\r\n"),
             ])
@@ -63,6 +65,7 @@ fn source(format: TranslationSourceFormat, romanian: bool) -> SourceTree {
 fn dictionary(root: &Path, name: &str, synonym: &str) -> DictionaryProject {
     let root = root.join(name);
     for (path, value) in [
+        ("src/Catalogs/Orders/Orders_ro.lstr", "Form.Details.Synonym=Detalii\n".to_owned()),
         ("src/CommonModules/Orders/Orders_ro.lstr", format!("Synonym={synonym}\n")),
         ("src/CommonForms/Details/Form_ro.lstr", "Item.Memo.Title=Câmp\nItem.Memo.ToolTip=Indiciu\nCommand.Show.Title=Deschide\nItem.Automatic.Title=Do not materialize\n".to_owned()),
     ] {
@@ -94,7 +97,7 @@ fn writes_equivalent_values_and_keeps_unrelated_source_bytes() {
         let original = source(format, true);
         let result =
             apply_xml_translations(&original, None, &dictionaries, &options(format)).unwrap();
-        assert_eq!(result.changed.len(), 2);
+        assert_eq!(result.changed.len(), 3);
         for (before, after) in original.entries().iter().zip(result.tree.entries()) {
             assert_eq!(before.path(), after.path());
             assert_eq!(before.uuid(), after.uuid());
@@ -111,13 +114,15 @@ fn writes_equivalent_values_and_keeps_unrelated_source_bytes() {
                     assert!(text.starts_with("\u{feff}<?xml"));
                     assert!(text.contains("<!-- preserve -->\r\n"));
                 }
-            } else {
+            } else if before.path().as_str().contains("CommonForms") {
                 assert!(text.contains("Document.Automatic"));
                 assert!(
                     text.contains("AutoTitle>true</AutoTitle>")
                         || text.contains("autoTitle>true</autoTitle>")
                 );
                 assert!(!text.contains("Do not materialize"));
+            } else {
+                assert!(text.contains("Detalii"));
             }
         }
         let report = preview(&result.tree, &dictionaries, &options(format)).unwrap();
@@ -136,6 +141,7 @@ fn writes_equivalent_values_and_keeps_unrelated_source_bytes() {
             translated,
             std::collections::BTreeMap::from([
                 ("Command.Show.Title", "Deschide"),
+                ("Form.Details.Synonym", "Detalii"),
                 ("Item.Memo.Title", "Câmp"),
                 ("Item.Memo.ToolTip", "Indiciu"),
                 ("Synonym", "Comandă & livrare"),
@@ -166,7 +172,7 @@ fn requires_registration_and_blocks_conflicts_before_returning_any_edits() {
         let inherited =
             apply_xml_translations(&extension, Some(&base), &dictionaries, &options(format))
                 .unwrap();
-        assert_eq!(inherited.changed.len(), 2);
+        assert_eq!(inherited.changed.len(), 3);
         let conflicting = apply_xml_translations(&base, None, &conflicts, &options(format));
         assert!(conflicting.err().unwrap().contains("Conflict"));
     }

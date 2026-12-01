@@ -103,6 +103,27 @@ fn equal_form_names_are_scoped_by_object_and_project() {
 }
 
 #[test]
+fn nested_designer_descriptor_contributes_to_its_parent_dictionary() {
+    let format = TranslationSourceFormat::DesignerXml;
+    let parent = SourcePath::new("Catalogs/Orders.xml").unwrap();
+    let form = SourcePath::new("Catalogs/Orders/Forms/Details.xml").unwrap();
+    let body = SourcePath::new("Catalogs/Orders/Forms/Details/Ext/Form.xml").unwrap();
+    let all = translation_resources(format, "Main", [&parent, &form, &body]).unwrap();
+    assert_eq!(all.len(), 3);
+    let descriptor = translation_resource(format, "Main", &form)
+        .unwrap()
+        .unwrap();
+    let edt = SourcePath::new("src/Catalogs/Orders/Orders.mdo").unwrap();
+    let edt = translation_resource(TranslationSourceFormat::Edt, "Main", &edt)
+        .unwrap()
+        .unwrap();
+    assert_eq!(descriptor.dictionary_path, edt.dictionary_path);
+    assert_eq!(descriptor.key_prefix.as_deref(), Some("Form.Details"));
+    assert_eq!(all[&descriptor], form);
+    assert_eq!(edt.key_prefix, None);
+}
+
+#[test]
 fn designer_root_modules_require_the_root_ext_directory() {
     let first = SourcePath::new("Ext/ManagedApplicationModule.bsl").unwrap();
     let alias = SourcePath::new("Configuration/Ext/ManagedApplicationModule.bsl").unwrap();
@@ -128,10 +149,6 @@ fn unrelated_source_files_and_unsupported_layouts_are_not_dictionary_contexts() 
         (
             TranslationSourceFormat::DesignerXml,
             "Catalogs/Orders/Ext/UnknownModule.bsl",
-        ),
-        (
-            TranslationSourceFormat::DesignerXml,
-            "Catalogs/Orders/Forms/Details.xml",
         ),
     ];
     for (format, path) in paths {
