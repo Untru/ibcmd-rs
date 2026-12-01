@@ -72,7 +72,8 @@ pub struct StyleItem {
 }
 
 /// The platform's standard style items in their canonical reader order.
-#[
+#[rustfmt::skip]
+pub const STYLE_ITEMS: &[StyleItem] = &[
     StyleItem { code: -1, order: 0, name: "FormBackColor", kind: Kind::Color },
     StyleItem { code: -3, order: 1, name: "FormTextColor", kind: Kind::Color },
     StyleItem { code: -7, order: 2, name: "ButtonBackColor", kind: Kind::Color },
@@ -188,7 +189,6 @@ pub fn font_by_name(name: &str) -> Option<StyleItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     /// The canonical reader order the export writes: the ten codes the
     /// native 1C export spells first keep that order (`-1`, `-3`, `-7`,
