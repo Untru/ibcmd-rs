@@ -116,6 +116,27 @@ values in the external resources. A different field or reference workflow
 needs separate evidence before extending that comparison. The helper's
 `verify <edt> <dictionary> <export-dir>` command checks the observed output.
 
+## Managed form context
+
+A separate native smoke run added the repository's synthetic common form to
+the multilingual fixture and gave its two titles a Romanian value. For one
+control and one attribute with the identical name `ПолеHTMLДокумента`, the
+external project produced separate keys in
+`src/CommonForms/ДополнительноеОписание/Form_ro.lstr`:
+
+```text
+Attribute.ПолеHTMLДокумента.Title=Detalii
+Item.ПолеHTMLДокумента.Title=Detalii
+```
+
+The form descriptor had a separate `ДополнительноеОписание_ro.lstr` with
+`Synonym=Detalii`. The Designer form body lives at
+`CommonForms/ДополнительноеОписание/Ext/Form.xml`, and the EDT form body
+lives at `src/CommonForms/ДополнительноеОписание/Form.form`. The measured
+dictionary identity for both is `CommonForms/ДополнительноеОписание/Form`.
+The default Designer export kept the English title values. The external
+entries provide the values the Rust writer must apply for these properties.
+
 ## Common interface dictionary and lookup at export
 
 After externalization, run:
@@ -219,7 +240,7 @@ each mode and retain only minimal synthetic evidence.
 | --- | --- |
 | Designer import and EDT project | Imported a synthetic multilingual configuration and generated a separate external language project. Designer fixture generation and the comparison script are included. |
 | BSL interface resources | Export reconstructed contextual RU/RO `NStr` variants. The order and empty-entry experiment covered the default export path. |
-| Metadata UI | Common-module synonyms externalized to distinct keys. Default Designer export kept those synonyms' English variants. Other metadata and form properties need field-specific probes. |
+| Metadata UI | Common-module and common-form synonyms externalized, as did separate item and attribute titles on the common form. Default Designer export kept English for these properties. Further element types need field-specific probes. |
 | Model names and BSL | `.trans` updated two module names, two method declarations and a bound call. A repeated-target experiment exposed a lossy oracle result, which ibcmd-rs must refuse. |
 | Extension identity | Imported with the base project, checked the adopted language UUID and version, and listed available storages. Translating a bound configuration/extension pair and loading the rebuilt CFE are part of #790 and #793. |
 | MXL, data composition and additional resources | Coverage awaits the resource-specific evidence in #787 and the round trips in #793. |
