@@ -1,3 +1,37 @@
+# Strict physical file witness
+
+`snapshot.ps1 -StrictPhysical` is opt-in so existing logical readers keep their
+15-column file rows. A second `physical/<table>.tsv` records each of the seven
+SQL file-layout columns, exact UTF-16 filename identity, header CLR types, NULL
+payload state, stored length, full SHA-256, content-addressed blob reference and
+a hash binding all headers to that payload. `DataSize` and every later part's
+headers are retained as returned; no total-size or first-part rule is inferred.
+
+The SQL reader uses SequentialAccess and GetBytes chunks of at most64KiB.
+Each part is spooled on task storage, streamed into the blob pack and hashed.
+The compatible joined view has an incremental full hash and at most32MiB of
+spool/decode memory; larger logical files never become payload-sized arrays.
+All physical parts still retain their full bytes. Duplicate/reversed/gapped
+parts, non-binary filename ordering, unexpected file-layout columns, incomplete
+reads and explicit row/part/blob budget exhaustion refuse completeness.
+
+Generic service-row reads also check LOB lengths before allocating their
+bounded logical values. Their existing logical hash/summary format is retained;
+the new physical sidecar format specifically covers file-layout service tables.
+It does not redefine SQL value semantics for other service layouts.
+
+Required reused blobs are rehashed, new blobs are checked against the raw-byte
+budget before writing, and the index is flushed before meta.json is published.
+An incomplete marker survives any failed strict snapshot. A bounded read-only
+verifier reconciles complete column/table/row inventories, header hashes and
+each referenced full payload. The physical diff reports later-part changes
+independently of joined rows. Artifact gating and blob verification remain
+prerequisites; neither establishes native provenance or completes #336.
+
+The source change has offline synthetic proof only. The preserved historical
+native trace remains bound to its earlier source bytes. Actual SQL reader and
+ERP native acceptance on this new source must be measured separately.
+
 # Scoped native capture
 
 Capture SQL connections use the existing System.Data.SqlClient dependency with

@@ -60,6 +60,10 @@ param(
     [int]$ChecksumMaxMB = 4096,
     # service tables with more rows than this are not dumped row by row
     [int]$RowDumpMaxRows = 300000,
+    # Full per-part witness; budgets refuse instead of skipping required content.
+    [switch]$StrictPhysical,
+    [ValidateRange(0, 2147483647)][int]$PhysicalPartMaxMB = 4096,
+    [ValidateRange(0, 32)][int]$GenericRowMaxMB = 32,
     [string]$Reference = '',
     [string]$Label = ''
 )
@@ -68,14 +72,27 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
+if ($StrictPhysical) {
+    if ($ContentMaxKB -lt 0 -or $ContentBudgetMB -lt 0 -or $DecodeMaxMB -lt 0 -or $DecodeMaxMB -gt 32 -or $RowDumpMaxRows -lt 0) {
+        throw 'strict snapshot budgets must be nonnegative and decode must be at most 32 MiB'
+    }
+    if ((Test-Path -LiteralPath $Out) -and (-not (Test-Path -LiteralPath $Out -PathType Container) -or (Get-ChildItem -LiteralPath $Out -Force | Select-Object -First 1))) {
+        throw 'strict snapshot requires a new or empty output directory'
+    }
+}
 New-Item -ItemType Directory -Force -Path $Out, (Join-Path $Out 'rows') | Out-Null
 $Out = (Resolve-Path -LiteralPath $Out).Path
+if ($StrictPhysical) {
+    [void][IO.Directory]::CreateDirectory((Join-Path $Out 'physical'))
+    [IO.File]::WriteAllText((Join-Path $Out 'incomplete.json'), '{"status":"incomplete"}', $script:Utf8NoBom)
+}
 if (-not $BlobStore) { $BlobStore = Join-Path (Split-Path -Parent $Out) 'blobs' }
 New-Item -ItemType Directory -Force -Path $BlobStore | Out-Null
 $BlobStore = (Resolve-Path -LiteralPath $BlobStore).Path
-$conn = Open-Sql -Server $Server -Database $Database -App 'ibcmd-rs apply-trace snapshot' -SqlUser $SqlUser -SqlPasswordEnv $SqlPasswordEnv -TrustServerCertificate:$TrustServerCertificate
-$pack = New-Object ApplyTraceKit.BlobPack($BlobStore)
+$conn = $null; $pack = $null; $packClosed = $false
 try {
+    $conn = Open-Sql -Server $Server -Database $Database -App 'ibcmd-rs apply-trace snapshot' -SqlUser $SqlUser -SqlPasswordEnv $SqlPasswordEnv -TrustServerCertificate:$TrustServerCertificate
+    $pack = New-Object ApplyTraceKit.BlobPack($BlobStore)
     Invoke-SqlNonQuery $conn 'SET LOCK_TIMEOUT 120000'
     $dbInfo = Invoke-SqlRows $conn 'SELECT DB_ID() AS id, DB_NAME() AS name, @@VERSION AS ver, CAST(SERVERPROPERTY(''Collation'') AS nvarchar(128)) AS srv_collation'
     if ($dbInfo[0]['name'] -ne $Database) { throw "connected to '$($dbInfo[0]['name'])', expected '$Database'" }
@@ -88,14 +105,15 @@ try {
         $cmd = $conn.CreateCommand()
         $cmd.CommandText = $Sql
         $cmd.CommandTimeout = 0
-        $reader = $cmd.ExecuteReader()
+        $reader = if ($StrictPhysical) { $cmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess) } else { $cmd.ExecuteReader() }
         $w = New-Utf8Writer $Path
         $n = 0
         try {
             Write-TsvLine $w $Columns
             $vals = New-Object object[] $reader.FieldCount
             while ($reader.Read()) {
-                [void]$reader.GetValues($vals)
+                if ($StrictPhysical) { $vals = [ApplyTraceKit.BoundedValues]::Read($reader, ([int64]$GenericRowMaxMB * 1MB)) }
+                else { [void]$reader.GetValues($vals) }
                 $f = New-Object object[] $vals.Length
                 for ($i = 0; $i -lt $vals.Length; $i++) {
                     $v = $vals[$i]
@@ -136,6 +154,14 @@ WHERE EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = t.object_id AND c.
   AND EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = t.object_id AND c.name = N'BinaryData')
 '@
     $fileTables = @(); foreach ($r in $fileTableRows) { $fileTables += $r['tbl'] }
+    if ($StrictPhysical) {
+        foreach ($group in @($inventory | Group-Object { $_['tbl'] })) {
+            if ($group.Count -ne 1) { throw 'strict snapshot refuses ambiguous table names across schemas' }
+        }
+        foreach ($table in $fileTables) {
+            if ($table.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $table -in @('.', '..')) { throw 'unsupported physical table file name' }
+        }
+    }
     $fileSet = @{}; foreach ($t in $fileTables) { $fileSet[$t] = $true }
 
     function Get-TableClass([string]$tbl) {
@@ -295,6 +321,7 @@ ORDER BY 1, 2, 3
     $decodeMax = [int64]$DecodeMaxMB * 1MB
     $saveNames = @{}   # table -> names present in the staging table of the same snapshot
     $stats = [ordered]@{}
+    $physicalStats = [ordered]@{}
     $guidStart = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 
     function Test-KeepContent {
@@ -346,6 +373,19 @@ ORDER BY 1, 2, 3
         $sch = ($inventory | Where-Object { $_['tbl'] -eq $t } | Select-Object -First 1)['sch']
         $count = if ($rowsByTable.ContainsKey($t)) { $rowsByTable[$t] } else { 0 }
         $path = Join-Path $Out "rows\$t.tsv"
+        if ($StrictPhysical) {
+            $columns = @(Invoke-SqlRows $conn 'SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(@o) ORDER BY column_id' @{ '@o' = "[$sch].[$t]" } | ForEach-Object { $_['name'] })
+            $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 0
+            $cmd.CommandText = Get-PhysicalFileQuery -Schema $sch -Table $t -ColumnNames $columns
+            $reader = $null
+            try {
+                $reader = $cmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess)
+                $result = Write-PhysicalFileRows -Reader $reader -Pack $pack -PhysicalPath (Join-Path $Out "physical\$t.tsv") -LogicalPath $path -Scratch $Out -RowLimit $RowDumpMaxRows -PartLimit ([int64]$PhysicalPartMaxMB * 1MB) -BlobBudget $script:budget -LogicalLimit ([Math]::Min($contentMax, 32MB)) -DecodeLimit $decodeMax
+                $physicalStats[$t] = $result; $stats[$t] = $result.files
+            } finally { if ($reader) { $reader.Close() }; $cmd.Dispose() }
+            Write-Log ("{0}: {1} physical parts, {2} logical files" -f $t, $result.rows, $result.files)
+            continue
+        }
         $w = New-Utf8Writer $path
         $names = @{}
         $nFiles = 0
@@ -401,6 +441,7 @@ ORDER BY 1, 2, 3
         $count = [int64]$rowsByTable[$t]
         $path = Join-Path $Out "rows\$t.tsv"
         if ($count -gt $RowDumpMaxRows) {
+            if ($StrictPhysical) { throw 'strict service row budget exhausted' }
             $stats[$t] = "skipped ($count rows)"
             Write-Log "$t : $count rows, row dump skipped (-RowDumpMaxRows)"
             continue
@@ -419,13 +460,16 @@ WHERE i.object_id = OBJECT_ID(@o) AND i.is_primary_key = 1 ORDER BY ic.key_ordin
             $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 0
             $orderBy = if ($pk.Count -gt 0) { ' ORDER BY ' + (($pk | ForEach-Object { "[$_]" }) -join ', ') } else { '' }
             $cmd.CommandText = "SELECT * FROM [$sch].[$t]$orderBy"
-            $reader = $cmd.ExecuteReader()
+            $reader = if ($StrictPhysical) { $cmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess) } else { $cmd.ExecuteReader() }
             try {
                 $names = @(0..($reader.FieldCount - 1) | ForEach-Object { $reader.GetName($_) })
                 $vals = New-Object object[] $reader.FieldCount
                 $shaAlg = [System.Security.Cryptography.SHA256]::Create()
                 while ($reader.Read()) {
-                    [void]$reader.GetValues($vals)
+                    if ($StrictPhysical) {
+                        if ($n -ge $RowDumpMaxRows) { throw 'strict service row budget exhausted' }
+                        $vals = [ApplyTraceKit.BoundedValues]::Read($reader, ([int64]$GenericRowMaxMB * 1MB))
+                    } else { [void]$reader.GetValues($vals) }
                     $canon = New-Object System.Text.StringBuilder
                     $summary = New-Object System.Text.StringBuilder
                     $keyParts = @()
@@ -437,7 +481,8 @@ WHERE i.object_id = OBJECT_ID(@o) AND i.is_primary_key = 1 ORDER BY ic.key_ordin
                             [void]$canon.Append("$cn=bin:$($v.Length):$bsha|")
                             if ($v.Length -le 32) { $shown = Get-HexString $v; $isKey = $true } else { $shown = "len:$($v.Length) sha:$($bsha.Substring(0, 12))"; $isKey = $false }
                             if ($v.Length -gt 32 -and $v.Length -le $lobMax) {
-                                [void]$pack.Add($bsha, $v)
+                                if ($StrictPhysical) { [void]$pack.AddBounded($bsha, $v, $script:budget) }
+                                else { [void]$pack.Add($bsha, $v) }
                                 $shown += ' blob'
                             }
                             [void]$summary.Append("$cn=$shown; ")
@@ -450,7 +495,8 @@ WHERE i.object_id = OBJECT_ID(@o) AND i.is_primary_key = 1 ORDER BY ic.key_ordin
                                 $ssha = Get-Sha256Hex $sb
                                 $short = "len:$($s.Length) sha:$($ssha.Substring(0, 12))"
                                 if ($sb.Length -le $lobMax) {
-                                    [void]$pack.Add($ssha, $sb)
+                                    if ($StrictPhysical) { [void]$pack.AddBounded($ssha, $sb, $script:budget) }
+                                    else { [void]$pack.Add($ssha, $sb) }
                                     $short += ' blob'
                                 }
                                 [void]$summary.Append("$cn=$short; ")
@@ -471,6 +517,9 @@ WHERE i.object_id = OBJECT_ID(@o) AND i.is_primary_key = 1 ORDER BY ic.key_ordin
     }
 
     # ------------------------------------------------------------ 7. meta
+    $addedCount = $pack.AddedCount; $addedBytes = $pack.AddedBytes
+    # Publish completeness only after the content-addressed index was flushed.
+    if ($StrictPhysical) { $pack.Dispose(); $packClosed = $true }
     $meta = [ordered]@{
         kit_version   = $script:KitVersion
         label         = $Label
@@ -481,7 +530,10 @@ WHERE i.object_id = OBJECT_ID(@o) AND i.is_primary_key = 1 ORDER BY ic.key_ordin
         taken_utc     = [DateTime]::UtcNow.ToString('o')
         taken_local   = (Get-Date).ToString('o')
         year_offset   = $yearOffset
-        options       = [ordered]@{ content_max_kb = $ContentMaxKB; content_budget_mb = $ContentBudgetMB; decode_max_mb = $DecodeMaxMB; data_checksum = $DataChecksum; checksum_max_mb = $ChecksumMaxMB; row_dump_max_rows = $RowDumpMaxRows; reference = $Reference }
+        options       = [ordered]@{ content_max_kb = $ContentMaxKB; content_budget_mb = $ContentBudgetMB; decode_max_mb = $DecodeMaxMB; data_checksum = $DataChecksum; checksum_max_mb = $ChecksumMaxMB; row_dump_max_rows = $RowDumpMaxRows; reference = $Reference; strict_physical = [bool]$StrictPhysical; physical_part_max_mb = $PhysicalPartMaxMB; generic_row_max_mb = $GenericRowMaxMB }
+        strict_physical = [bool]$StrictPhysical
+        physical_format = if ($StrictPhysical) { 'file-parts-v1' } else { $null }
+        physical_tables = $physicalStats
         blob_store    = $BlobStore
         tables        = $inventory.Count
         columns       = $nCols
@@ -490,13 +542,14 @@ WHERE i.object_id = OBJECT_ID(@o) AND i.is_primary_key = 1 ORDER BY ic.key_ordin
         other_objects = $nObj
         service_tables = @($stats.Keys)
         service_rows  = $stats
-        blobs_written = $pack.AddedCount
-        blob_bytes_written = $pack.AddedBytes
+        blobs_written = $addedCount
+        blob_bytes_written = $addedBytes
         seconds       = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
     }
     [System.IO.File]::WriteAllText((Join-Path $Out 'meta.json'), ($meta | ConvertTo-Json -Depth 6), $script:Utf8NoBom)
-    Write-Log ("snapshot done in {0:N1} s: {1} tables, {2} service tables, {3} new blobs ({4:N1} MB)" -f $sw.Elapsed.TotalSeconds, $inventory.Count, $stats.Count, $pack.AddedCount, ($pack.AddedBytes / 1MB))
+    if ($StrictPhysical) { [IO.File]::Delete((Join-Path $Out 'incomplete.json')) }
+    Write-Log ("snapshot done in {0:N1} s: {1} tables, {2} service tables, {3} new blobs ({4:N1} MB)" -f $sw.Elapsed.TotalSeconds, $inventory.Count, $stats.Count, $addedCount, ($addedBytes / 1MB))
 } finally {
-    $pack.Dispose()
-    $conn.Close()
+    if ($pack -and -not $packClosed) { $pack.Dispose() }
+    if ($conn) { $conn.Close() }
 }

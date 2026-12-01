@@ -14,6 +14,7 @@ Only the Python standard library is used.
 
 import argparse
 import collections
+import csv
 import difflib
 import json
 import os
@@ -25,6 +26,7 @@ from apply_trace_common import (  # noqa: E402
     FILE_TABLES, decode_payload, load_blob, name_shape, one_line, parse_v8_container, parse_versions,
     read_tsv, sha256_hex, v8_lines, v8_tokens,
 )
+from verify_physical import HEADER as PHYSICAL_HEADER, bounded_lines  # noqa: E402
 
 IGNORED_SETTINGS = {"option:name", "file:"}
 # database-level values that change with any run
@@ -63,6 +65,43 @@ def load_rows(snap, table):
         key = r.get("FileName", r.get("key"))
         rows[key] = r
     return rows
+
+
+def physical_rows_diff(a, b, table):
+    """Compare physical witnesses independently of the compatible joined view."""
+    def load(snap):
+        expected = snap['meta'].get('physical_tables', {}).get(table)
+        if expected is None:
+            return {}
+        path = os.path.join(snap['path'], 'physical', table + '.tsv')
+        rows = {}
+        with open(path, encoding='utf-8-sig', newline='') as stream:
+            reader = csv.DictReader(bounded_lines(stream), delimiter='\t')
+            if reader.fieldnames != PHYSICAL_HEADER:
+                raise ValueError('unexpected physical column inventory')
+            for row in reader:
+                key = (row['FileName_utf16'], row['PartNo'])
+                if key in rows:
+                    raise ValueError('duplicate physical row identity')
+                rows[key] = row
+                if len(rows) > expected['rows']:
+                    raise ValueError('physical row count exceeds inventory')
+        if len(rows) != expected['rows']:
+            raise ValueError('incomplete physical row inventory')
+        return rows
+
+    before, after = load(a), load(b)
+    updated = []
+    for key in sorted(before.keys() & after.keys()):
+        left, right = before[key], after[key]
+        fields = {name: [left[name], right[name]] for name in left
+                  if name != 'row_sha256' and left[name] != right[name]}
+        if fields or left['row_sha256'] != right['row_sha256']:
+            updated.append(dict(FileName_utf16=key[0], PartNo=key[1], fields=fields))
+    identity = lambda key: dict(FileName_utf16=key[0], PartNo=key[1])
+    return dict(inserted=[identity(k) for k in sorted(after.keys()-before.keys())],
+                deleted=[identity(k) for k in sorted(before.keys()-after.keys())],
+                updated=updated, unchanged=len(before.keys() & after.keys())-len(updated))
 
 
 COLUMN_FIELDS = ("ord", "column", "type", "nullable", "identity", "computed", "computed_def", "default_def", "collation")
@@ -420,6 +459,18 @@ def main(argv=None):
     add("")
 
     # ---- service tables
+    if a['meta'].get('strict_physical') or b['meta'].get('strict_physical'):
+        if not (a['meta'].get('strict_physical') and b['meta'].get('strict_physical')):
+            raise ValueError('physical comparison requires two strict snapshots')
+        js['physical'] = {}
+        add('## Physical file parts')
+        add('')
+        names = set(a['meta']['physical_tables']) | set(b['meta']['physical_tables'])
+        for table in sorted(names):
+            parts = physical_rows_diff(a, b, table)
+            js['physical'][table] = parts
+            add(f"- {table}: +{len(parts['inserted'])} -{len(parts['deleted'])} changed {len(parts['updated'])}, unchanged {parts['unchanged']}")
+        add('')
     add("## Service tables")
     add("")
     js["service"] = {}

@@ -48,6 +48,9 @@ param(
     [int]$MaxStatementKB = 1024,
     [int]$ContentMaxKB = 512,
     [int]$ContentBudgetMB = 1024,
+    [switch]$StrictPhysical,
+    [ValidateRange(0, 2147483647)][int]$PhysicalPartMaxMB = 4096,
+    [ValidateRange(0, 32)][int]$GenericRowMaxMB = 32,
     [ValidateSet('full', 'counts', 'none')][string]$DataChecksum = 'full',
     # use an earlier snapshot as "before" instead of taking one now
     [string]$BeforeSnapshot = '',
@@ -70,6 +73,19 @@ $snapArgs = @{ Database = $Database; Server = $Server; BlobStore = $BlobStore; C
 $snapArgs['SqlUser'] = $SqlUser
 $snapArgs['SqlPasswordEnv'] = $SqlPasswordEnv
 $snapArgs['TrustServerCertificate'] = [bool]$TrustServerCertificate
+$snapArgs['StrictPhysical'] = [bool]$StrictPhysical
+$snapArgs['PhysicalPartMaxMB'] = $PhysicalPartMaxMB
+$snapArgs['GenericRowMaxMB'] = $GenericRowMaxMB
+if ($StrictPhysical -and $BeforeSnapshot) {
+    $previous = Get-Content -LiteralPath (Join-Path $BeforeSnapshot 'meta.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($previous.strict_physical -ne $true -or (Test-Path -LiteralPath (Join-Path $BeforeSnapshot 'incomplete.json'))) {
+        throw 'strict capture refuses an incomplete or legacy before snapshot'
+    }
+    if ($previous.database -ne $Database -or $previous.server -ne $Server) { throw 'before snapshot identity differs from the capture' }
+    $python = Get-Command python -ErrorAction Stop
+    & $python.Source (Join-Path $PSScriptRoot 'verify_physical.py') $BeforeSnapshot
+    if ($LASTEXITCODE -ne 0) { throw 'existing physical before snapshot verification failed' }
+}
 
 # 1. before
 if ($BeforeSnapshot) {

@@ -45,6 +45,35 @@ class CaptureGateTest(unittest.TestCase):
     def test_complete_is_only_artifact_gate(self):
         self.assertEqual(CHECK.check_capture(self.root), [])
 
+    def test_strict_capture_refuses_legacy_and_incomplete_snapshots(self):
+        self.assertTrue(any('strict physical' in e for e in CHECK.check_capture(self.root, require_physical=True)))
+        for phase in ('before', 'after'):
+            self.mutate(phase+'/meta.json', 'strict_physical', True)
+            self.mutate(phase+'/meta.json', 'physical_format', 'file-parts-v1')
+            self.mutate(phase+'/meta.json', 'physical_tables', {'Config': {'rows': 0, 'files': 0, 'payload_bytes': 0}})
+            self.write(phase+'/physical/Config.tsv', 'header\n')
+        self.assertEqual(CHECK.check_capture(self.root, require_physical=True), [])
+        self.write('before/incomplete.json', {})
+        self.assertTrue(any('incomplete' in e for e in CHECK.check_capture(self.root, require_physical=True)))
+
+    def test_strict_physical_counters_require_measured_integers(self):
+        self.mutate('before/meta.json', 'strict_physical', True)
+        self.mutate('before/meta.json', 'physical_format', 'file-parts-v1')
+        self.mutate('before/meta.json', 'physical_tables', {'Config': {'rows': False, 'files': 0, 'payload_bytes': 0}})
+        self.write('before/physical/Config.tsv', 'header\n')
+        self.assertTrue(any('physical counters' in e for e in CHECK.check_capture(self.root)))
+
+    def test_strict_empty_new_database_before_snapshot(self):
+        self.mutate('before/meta.json', 'strict_physical', True)
+        self.mutate('before/meta.json', 'physical_format', 'file-parts-v1')
+        self.mutate('before/meta.json', 'physical_tables', {})
+        self.mutate('before/meta.json', 'service_rows', {})
+        self.mutate('before/meta.json', 'service_tables', [])
+        self.mutate('before/meta.json', 'tables', 0)
+        self.assertEqual(CHECK.check_capture(self.root), [])
+        self.mutate('before/meta.json', 'tables', False)
+        self.assertTrue(any('service_rows' in e for e in CHECK.check_capture(self.root)))
+
     def test_loss_and_unknown_are_not_zero(self):
         for value in (None, False, '0', 1):
             self.mutate('trace/trace-meta.json', 'dropped_events', value)

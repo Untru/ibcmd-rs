@@ -167,6 +167,7 @@ namespace ApplyTraceKit
         private readonly string packName;
         private readonly FileStream pack;
         private readonly System.Collections.Generic.HashSet<string> known = new System.Collections.Generic.HashSet<string>();
+        private readonly System.Collections.Generic.Dictionary<string, string[]> entries = new System.Collections.Generic.Dictionary<string, string[]>();
         private readonly StringBuilder pending = new StringBuilder();
         public long AddedBytes;
         public int AddedCount;
@@ -185,11 +186,15 @@ namespace ApplyTraceKit
                     while ((line = sr.ReadLine()) != null)
                     {
                         int tab = line.IndexOf('\t');
-                        if (tab == 64) known.Add(line.Substring(0, 64));
+                        if (tab == 64) {
+                            string hash = line.Substring(0, 64);
+                            known.Add(hash);
+                            entries[hash] = line.Split('\t');
+                        }
                     }
                 }
             }
-            packName = "pack-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".bin";
+            packName = "pack-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "-" + System.Diagnostics.Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N") + ".bin";
             pack = new FileStream(Path.Combine(dir, packName), FileMode.CreateNew, FileAccess.Write, FileShare.Read);
         }
 
@@ -207,10 +212,102 @@ namespace ApplyTraceKit
             long len = pack.Position - off;
             pending.Append(sha).Append('\t').Append(packName).Append('\t').Append(off).Append('\t').Append(len).Append('\t').Append(data.Length).Append('\n');
             known.Add(sha);
+            entries[sha] = new string[] { sha, packName, off.ToString(), len.ToString(), data.Length.ToString() };
             AddedBytes += data.Length;
             AddedCount++;
             if (pending.Length > 65536) FlushIndex();
             return true;
+        }
+
+        // Strict callers stream a bounded spool, verifying both new and reused
+        // entries. No payload-sized array or unverified index hit is accepted.
+        public bool AddFile(string sha, string path, long budget)
+        {
+            long size = new FileInfo(path).Length;
+            if (known.Contains(sha)) { Verify(sha, size); return false; }
+            if (budget < 0 || size > budget - AddedBytes) throw new InvalidDataException("blob budget exhausted");
+            long off = pack.Position;
+            byte[] buffer = new byte[65536];
+            using (SHA256 hash = SHA256.Create())
+            using (FileStream input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (System.IO.Compression.GZipStream gz = new System.IO.Compression.GZipStream(pack, System.IO.Compression.CompressionLevel.Fastest, true))
+            {
+                int count; long total = 0;
+                while ((count = input.Read(buffer, 0, buffer.Length)) != 0) {
+                    if (count > size - total) throw new InvalidDataException("spooled blob grew beyond its bound");
+                    total += count;
+                    hash.TransformBlock(buffer, 0, count, buffer, 0);
+                    gz.Write(buffer, 0, count);
+                }
+                hash.TransformFinalBlock(new byte[0], 0, 0);
+                if (Codec.HexLower(hash.Hash) != sha || input.Length != size)
+                    throw new InvalidDataException("spooled blob bytes changed");
+            }
+            long length = pack.Position - off;
+            pack.Flush();
+            pending.Append(sha).Append('\t').Append(packName).Append('\t').Append(off).Append('\t').Append(length).Append('\t').Append(size).Append('\n');
+            entries[sha] = new string[] { sha, packName, off.ToString(), length.ToString(), size.ToString() };
+            known.Add(sha); AddedBytes += size; AddedCount++;
+            if (pending.Length > 65536) FlushIndex();
+            return true;
+        }
+
+        public bool AddBounded(string sha, byte[] data, long budget)
+        {
+            if (Codec.Sha256(data) != sha) throw new InvalidDataException("blob digest mismatch");
+            if (known.Contains(sha)) { Verify(sha, data.LongLength); return false; }
+            if (budget < 0 || data.LongLength > budget - AddedBytes) throw new InvalidDataException("blob budget exhausted");
+            return Add(sha, data);
+        }
+
+        public void Verify(string sha, long expectedSize)
+        {
+            string[] entry;
+            long offset, length, raw;
+            if (!entries.TryGetValue(sha, out entry) || entry.Length != 5 ||
+                Path.GetFileName(entry[1]) != entry[1] || entry[1] == "." || entry[1] == ".." ||
+                !long.TryParse(entry[2], out offset) || offset < 0 ||
+                !long.TryParse(entry[3], out length) || length <= 0 ||
+                !long.TryParse(entry[4], out raw) || raw != expectedSize)
+                throw new InvalidDataException("invalid required blob index entry");
+            pack.Flush();
+            using (FileStream input = new FileStream(Path.Combine(dir, entry[1]), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (offset > input.Length || length > input.Length - offset)
+                    throw new InvalidDataException("required blob range is incomplete");
+                input.Position = offset;
+                using (LimitedRead range = new LimitedRead(input, length))
+                using (System.IO.Compression.GZipStream gz = new System.IO.Compression.GZipStream(range, System.IO.Compression.CompressionMode.Decompress))
+                using (SHA256 hash = SHA256.Create()) {
+                    byte[] buffer = new byte[65536]; long total = 0; int count;
+                    while ((count = gz.Read(buffer, 0, buffer.Length)) != 0) {
+                        total += count;
+                        if (total > raw) throw new InvalidDataException("required blob exceeds recorded size");
+                        hash.TransformBlock(buffer, 0, count, buffer, 0);
+                    }
+                    hash.TransformFinalBlock(new byte[0], 0, 0);
+                    if (total != raw || Codec.HexLower(hash.Hash) != sha)
+                        throw new InvalidDataException("required blob digest or size mismatch");
+                }
+            }
+        }
+
+        private sealed class LimitedRead : Stream {
+            readonly Stream source; long remaining;
+            public LimitedRead(Stream source, long length) { this.source = source; remaining = length; }
+            public override int Read(byte[] buffer, int offset, int count) {
+                int n = source.Read(buffer, offset, (int)Math.Min(count, remaining));
+                remaining -= n; return n;
+            }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { }
+            public override long Seek(long value, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
         }
 
         // Appends the pending index lines.  A FileStream does not append atomically on Windows, so two
@@ -228,6 +325,7 @@ namespace ApplyTraceKit
             {
                 bool owned = false;
                 try { owned = m.WaitOne(60000); } catch (System.Threading.AbandonedMutexException) { owned = true; }
+                if (!owned) throw new IOException("blob index mutex timeout");
                 try
                 {
                     using (FileStream fs = new FileStream(indexPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
@@ -246,6 +344,176 @@ namespace ApplyTraceKit
         {
             FlushIndex();
             pack.Dispose();
+        }
+    }
+
+    // Physical file-table records and a compatible, bounded logical view.
+    // SQL readers use SequentialAccess; reflection avoids a provider-specific
+    // assembly reference and lets offline readers enforce GetBytes-only access.
+    public sealed class PhysicalFiles : IDisposable
+    {
+        readonly BlobPack pack; readonly TextWriter physical, logical;
+        readonly long rowLimit, partLimit, budget, logicalLimit, decodeLimit;
+        readonly string partPath, joinedPath; readonly FileStream partSpool, joinedSpool;
+        readonly byte[] buffer = new byte[65536];
+        SHA256 joinedHash; string current, previousKey; int expectedPart, parts;
+        long stored; object firstCreation, firstModified, firstAttr, firstSize;
+        public long Rows, Files, PayloadBytes;
+
+        public PhysicalFiles(BlobPack pack, TextWriter physical, TextWriter logical, string scratch,
+            long rowLimit, long partLimit, long budget, long logicalLimit, long decodeLimit)
+        {
+            if (rowLimit < 0 || partLimit < 0 || budget < 0 || logicalLimit < 0 || decodeLimit < 0 ||
+                logicalLimit > 33554432 || decodeLimit > 33554432) throw new ArgumentOutOfRangeException("bounded physical snapshot limits");
+            this.pack=pack;this.physical=physical;this.logical=logical;this.rowLimit=rowLimit;
+            this.partLimit=partLimit;this.budget=budget;this.logicalLimit=logicalLimit;this.decodeLimit=decodeLimit;
+            partPath=Path.Combine(scratch,"part-spool-"+Guid.NewGuid().ToString("N")+".bin");
+            joinedPath=Path.Combine(scratch,"logical-spool-"+Guid.NewGuid().ToString("N")+".bin");
+            partSpool=new FileStream(partPath,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.ReadWrite);
+            joinedSpool=new FileStream(joinedPath,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.ReadWrite);
+            physical.WriteLine("FileName\tFileName_utf16\tPartNo\tCreation\tModified\tAttributes\tDataSize\tBinaryData_is_null\tstored\tsha256\tblob\theader_types\trow_sha256");
+            logical.WriteLine("FileName\tparts\tsize\tstored\tsha256\tattributes\tcreation\tmodified\tenc\tdecoded_size\tdecoded_sha256\tkind\tblob\tpreview\tgaps");
+        }
+
+        static string Field(string value) { return value.Replace("\\","\\\\").Replace("\t","\\t").Replace("\r","\\r").Replace("\n","\\n"); }
+        static string Cell(object value) {
+            if (value==null || value is DBNull) return "\\N";
+            if (value is DateTime) return ((DateTime)value).ToString("yyyy-MM-ddTHH:mm:ss.fffffff",System.Globalization.CultureInfo.InvariantCulture);
+            if (value is byte || value is sbyte || value is short || value is ushort || value is int || value is uint || value is long || value is ulong)
+                return ((IFormattable)value).ToString(null,System.Globalization.CultureInfo.InvariantCulture);
+            throw new InvalidDataException("unsupported physical header type: "+value.GetType().FullName);
+        }
+        static string TypeName(object value) { return value==null?"null":value.GetType().FullName; }
+        static string Typed(object value) { string text=Cell(value); return TypeName(value)+":"+text.Length+":"+text; }
+        static string Utf16(string value) {
+            byte[] bytes=new byte[value.Length*2];
+            for(int i=0;i<value.Length;i++){bytes[2*i]=(byte)value[i];bytes[2*i+1]=(byte)(value[i]>>8);}
+            return Codec.HexLower(bytes);
+        }
+        static void Line(TextWriter output, params string[] fields) {
+            for(int i=0;i<fields.Length;i++){if(i!=0)output.Write('\t');output.Write(Field(fields[i]));}output.WriteLine();
+        }
+
+        public void Append(string name,int part,object creation,object modified,object attr,object dataSize,object reader)
+        {
+            if (Rows>=rowLimit) throw new InvalidDataException("physical rows budget exhausted");
+            if (name==null) throw new InvalidDataException("NULL physical file identity");
+            if (!String.Equals(current,name,StringComparison.Ordinal)) {
+                string key=Utf16(name);
+                if(previousKey!=null && String.CompareOrdinal(previousKey,key)>=0)
+                    throw new InvalidDataException("duplicate or unordered physical file identity");
+                previousKey=key;
+                EndFile(); current=name;expectedPart=0;parts=0;stored=0;
+                firstCreation=creation;firstModified=modified;firstAttr=attr;firstSize=dataSize;
+                joinedHash=SHA256.Create();joinedSpool.SetLength(0);joinedSpool.Position=0;
+            }
+            if (part!=expectedPart) throw new InvalidDataException(part<expectedPart?"duplicate or reversed physical part":"physical part gap");
+            expectedPart++;parts++;
+            Type type=reader.GetType();
+            var get=type.GetMethod("GetBytes",new Type[]{typeof(int),typeof(long),typeof(byte[]),typeof(int),typeof(int)});
+            var isNull=type.GetMethod("IsDBNull",new Type[]{typeof(int)});
+            if(get==null || isNull==null) throw new InvalidDataException("reader lacks bounded binary access");
+            bool nullPayload=(bool)isNull.Invoke(reader,new object[]{6});
+            long length=nullPayload?0:(long)get.Invoke(reader,new object[]{6,0L,null,0,0});
+            if(length<0 || length>partLimit) throw new InvalidDataException("physical part payload limit exceeded");
+            partSpool.SetLength(0);partSpool.Position=0;
+            string hash="";
+            using(SHA256 partHash=SHA256.Create()) {
+                long offset=0;
+                while(offset<length){
+                    int request=(int)Math.Min(buffer.Length,length-offset);
+                    long read=(long)get.Invoke(reader,new object[]{6,offset,buffer,0,request});
+                    if(read<=0 || read>request)throw new InvalidDataException("incomplete physical payload read");
+                    int count=(int)read;
+                    partHash.TransformBlock(buffer,0,count,buffer,0);joinedHash.TransformBlock(buffer,0,count,buffer,0);
+                    partSpool.Write(buffer,0,count);
+                    if(stored+offset+count<=logicalLimit)joinedSpool.Write(buffer,0,count);
+                    offset+=count;
+                }
+                partHash.TransformFinalBlock(new byte[0],0,0);
+                if(!nullPayload)hash=Codec.HexLower(partHash.Hash);
+            }
+            partSpool.Flush();
+            if(!nullPayload)pack.AddFile(hash,partPath,budget);
+            string nameBytes=Utf16(name);
+            string canonical="file:"+nameBytes+"|part:"+part+"|"+Typed(creation)+"|"+Typed(modified)+"|"+Typed(attr)+"|"+Typed(dataSize)+"|null:"+nullPayload+"|length:"+length+"|sha:"+hash;
+            string rowHash=Codec.Sha256(Encoding.UTF8.GetBytes(canonical));
+            string types=String.Join(",",new string[]{TypeName(creation),TypeName(modified),TypeName(attr),TypeName(dataSize)});
+            Line(physical,name,nameBytes,part.ToString(),Cell(creation),Cell(modified),Cell(attr),Cell(dataSize),nullPayload?"1":"0",length.ToString(),hash,nullPayload?"N":"Y",types,rowHash);
+            Rows++;PayloadBytes+=length;stored+=length;
+        }
+
+        void EndFile() {
+            if(current==null)return;
+            joinedHash.TransformFinalBlock(new byte[0],0,0);string hash=Codec.HexLower(joinedHash.Hash);
+            joinedHash.Dispose();joinedHash=null;joinedSpool.Flush();
+            string blob="N",enc="raw",kind="",preview="",decodedHash=hash;long decodedSize=stored;
+            if(stored<=logicalLimit){
+                pack.AddFile(hash,joinedPath,budget);blob="Y";
+                if(stored<=decodeLimit){
+                    byte[] bytes=new byte[(int)stored];joinedSpool.Position=0;int position=0;
+                    while(position<bytes.Length){int read=joinedSpool.Read(bytes,position,bytes.Length-position);if(read==0)throw new InvalidDataException("incomplete bounded logical spool");position+=read;}
+                    byte[] decoded=Codec.Inflate(bytes,decodeLimit);
+                    if(decoded!=null && decoded.Length>0){enc="deflate";decodedSize=decoded.Length;decodedHash=Codec.Sha256(decoded);bytes=decoded;}
+                    kind=Codec.Kind(bytes);if((kind=="text" || kind=="v8text") && bytes.Length<=8192)preview=Codec.Preview(bytes,160);
+                }
+            }
+            Line(logical,current,parts.ToString(),Cell(firstSize),stored.ToString(),hash,Cell(firstAttr),Cell(firstCreation),Cell(firstModified),enc,decodedSize.ToString(),decodedHash,kind,blob,preview,"");
+            Files++;current=null;
+        }
+        public void Finish(){EndFile();physical.Flush();logical.Flush();}
+        public void Dispose(){
+            if(joinedHash!=null)joinedHash.Dispose();
+            partSpool.Dispose();joinedSpool.Dispose();
+            File.Delete(partPath);File.Delete(joinedPath);
+        }
+    }
+
+    // Bound generic service rows before GetValue can materialize a SQL LOB.
+    // File-table payloads use PhysicalFiles instead and never enter this array.
+    public static class BoundedValues
+    {
+        public static object[] Read(object reader, long limit)
+        {
+            if (limit < 0 || limit > 33554432) throw new ArgumentOutOfRangeException("generic row bound");
+            Type type = reader.GetType();
+            int fields = (int)type.GetProperty("FieldCount").GetValue(reader, null);
+            if (fields < 0 || fields > 4096) throw new InvalidDataException("generic column budget exhausted");
+            var isNull = type.GetMethod("IsDBNull", new Type[] { typeof(int) });
+            var fieldType = type.GetMethod("GetFieldType", new Type[] { typeof(int) });
+            var value = type.GetMethod("GetValue", new Type[] { typeof(int) });
+            var getBytes = type.GetMethod("GetBytes", new Type[] { typeof(int), typeof(long), typeof(byte[]), typeof(int), typeof(int) });
+            var getChars = type.GetMethod("GetChars", new Type[] { typeof(int), typeof(long), typeof(char[]), typeof(int), typeof(int) });
+            object[] result = new object[fields]; long total = 0;
+            for (int i = 0; i < fields; i++) {
+                if ((bool)isNull.Invoke(reader, new object[] { i })) { result[i] = DBNull.Value; continue; }
+                Type kind = (Type)fieldType.Invoke(reader, new object[] { i });
+                if (kind == typeof(byte[]) || kind == typeof(string)) {
+                    var get = kind == typeof(byte[]) ? getBytes : getChars;
+                    if (get == null) throw new InvalidDataException("generic reader lacks bounded LOB access");
+                    long length = (long)get.Invoke(reader, new object[] { i, 0L, null, 0, 0 });
+                    int unit = kind == typeof(byte[]) ? 1 : 2;
+                    if (length < 0 || length > (limit - total) / unit) throw new InvalidDataException("generic row payload budget exhausted");
+                    total += length * unit;
+                    Array buffer = kind == typeof(byte[]) ? (Array)new byte[(int)length] : new char[(int)length];
+                    long position = 0;
+                    while (position < length) {
+                        int count = (int)Math.Min(65536, length - position);
+                        long read = (long)get.Invoke(reader, new object[] { i, position, buffer, (int)position, count });
+                        if (read <= 0 || read > count) throw new InvalidDataException("incomplete generic payload read");
+                        position += read;
+                    }
+                    result[i] = kind == typeof(byte[]) ? (object)buffer : new string((char[])buffer);
+                } else {
+                    if (kind != typeof(bool) && kind != typeof(byte) && kind != typeof(short) && kind != typeof(int) && kind != typeof(long) &&
+                        kind != typeof(decimal) && kind != typeof(float) && kind != typeof(double) && kind != typeof(DateTime) &&
+                        kind != typeof(Guid) && kind != typeof(DateTimeOffset) && kind != typeof(TimeSpan))
+                        throw new InvalidDataException("unsupported bounded generic field type: " + kind.FullName);
+                    if (limit - total < 32) throw new InvalidDataException("generic row payload budget exhausted");
+                    total += 32; result[i] = value.Invoke(reader, new object[] { i });
+                }
+            }
+            return result;
         }
     }
 
@@ -517,6 +785,51 @@ namespace ApplyTraceKit
 }
 
 # Upper-case hex (SQL Server style) of a byte array.
+function Get-PhysicalFileQuery {
+    param([string]$Schema, [string]$Table, [string[]]$ColumnNames)
+    $required = @('FileName', 'PartNo', 'Creation', 'Modified', 'Attributes', 'DataSize', 'BinaryData')
+    if ($ColumnNames.Count -ne 7 -or @($required | Where-Object { $ColumnNames -cnotcontains $_ }).Count) {
+        throw 'strict physical snapshot requires exactly the seven known file columns'
+    }
+    $schemaId = $Schema.Replace(']', ']]'); $tableId = $Table.Replace(']', ']]')
+    return "SELECT [FileName],[PartNo],[Creation],[Modified],[Attributes],[DataSize],[BinaryData] FROM [$schemaId].[$tableId] ORDER BY CONVERT(varbinary(max),[FileName]),DATALENGTH([FileName]),[PartNo]"
+}
+
+function Write-PhysicalFileRows {
+    param($Reader, $Pack, [string]$PhysicalPath, [string]$LogicalPath, [string]$Scratch,
+          [long]$RowLimit, [long]$PartLimit, [long]$BlobBudget, [long]$LogicalLimit, [long]$DecodeLimit)
+    $columns = @('FileName', 'PartNo', 'Creation', 'Modified', 'Attributes', 'DataSize', 'BinaryData')
+    if ($Reader.FieldCount -ne 7) { throw 'strict physical reader must expose seven columns' }
+    for ($i = 0; $i -lt 7; $i++) {
+        if ($Reader.GetName($i) -cne $columns[$i]) { throw 'unexpected strict physical column order' }
+    }
+    foreach ($path in @($PhysicalPath, $LogicalPath, ($PhysicalPath + '.pending'), ($LogicalPath + '.pending'))) {
+        if (Test-Path -LiteralPath $path) { throw 'physical snapshot output already exists' }
+    }
+    $physical = $null; $logical = $null; $writer = $null
+    try {
+        $physical = New-Utf8Writer ($PhysicalPath + '.pending')
+        $logical = New-Utf8Writer ($LogicalPath + '.pending')
+        $writer = [ApplyTraceKit.PhysicalFiles]::new($Pack, $physical, $logical, $Scratch, $RowLimit, $PartLimit, $BlobBudget, $LogicalLimit, $DecodeLimit)
+        while ($Reader.Read()) {
+            # SequentialAccess: all headers are read before the binary column.
+            $name = $Reader.GetString(0); $part = $Reader.GetInt32(1)
+            $creation = $Reader.GetValue(2); $modified = $Reader.GetValue(3)
+            $attributes = $Reader.GetValue(4); $size = $Reader.GetValue(5)
+            $writer.Append($name, $part, $creation, $modified, $attributes, $size, $Reader)
+        }
+        $writer.Finish()
+        $result = @{ rows = $writer.Rows; files = $writer.Files; payload_bytes = $writer.PayloadBytes }
+    } finally {
+        if ($writer) { $writer.Dispose() }
+        if ($physical) { $physical.Dispose() }
+        if ($logical) { $logical.Dispose() }
+    }
+    [IO.File]::Move(($PhysicalPath + '.pending'), $PhysicalPath)
+    [IO.File]::Move(($LogicalPath + '.pending'), $LogicalPath)
+    return $result
+}
+
 function Get-HexString {
     param([byte[]]$Bytes)
     if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return '' }
