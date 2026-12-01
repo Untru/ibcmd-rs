@@ -99,7 +99,12 @@ the VS Code tests read by name: `ibcmd-external-editor-server-protocol`
 the parent that the engine's own scratch folders share.
 
 The offline matrix runs its tests with `TEMP`, `TMP` and `TMPDIR` set to an
-empty directory and fails when anything else is left there. `cargo xtask ci`
+empty directory and fails when anything else is left there. On Windows the
+offline and release workflows verify that the temporary directory is on a
+local fixed NTFS volume. If `RUNNER_TEMP` is on ReFS, the selector uses a
+verified Windows temporary directory instead. The test inputs move, not the
+build target directory, and the file-infobase snapshot checks remain enabled.
+`cargo xtask ci`
 does the same: its cargo test steps get a directory of their own,
 `ibcmd-ci-<hash of the worktree path>` in the system temporary directory
 (a Unix socket path the tests bind must stay short), which it checks
