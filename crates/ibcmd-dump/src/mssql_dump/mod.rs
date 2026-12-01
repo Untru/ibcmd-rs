@@ -2809,8 +2809,8 @@ fn dump_config_inner(
         if !hooks.native_versions {
             incremental::prepare_output_dir(&args.output_dir)?;
         }
-    } else if to_disk {
-        prepare_output_dir(&args.output_dir, args.overwrite)?;
+    } else if to_disk && !args.overwrite {
+        prepare_output_dir(&args.output_dir, false)?;
     }
     // Each run resolves the dynamic generation of the database it was given and
     // its view ends with it: the reads that follow in this process (the
@@ -2880,6 +2880,7 @@ fn dump_config_inner(
             &selected_file_names,
             inventory_plan,
             &args.output_dir,
+            to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
             args.inflate,
             args.extract_module_text,
@@ -2890,6 +2891,7 @@ fn dump_config_inner(
             model_export::requested(args.model_export, args.legacy_export),
             hooks.sink.clone(),
             args.main_configuration && !args.include_config_save,
+            args.rows_dir.is_some() && role == MssqlConfigurationTableRole::Current,
             incremental
                 .as_ref()
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
@@ -3139,6 +3141,7 @@ pub fn export_staged_state(
             output_root,
             false,
             false,
+            false,
             true,
             true,
             source_version,
@@ -3147,6 +3150,7 @@ pub fn export_staged_state(
             model_export::requested(false, false),
             Some(sink),
             // The state is the rows of the memory, not a database's tables.
+            false,
             false,
             None,
             false,
@@ -4972,6 +4976,7 @@ fn dump_table_rows_streamed(
     selected_file_names: &BTreeSet<String>,
     inventory_plan: MssqlExportInventoryPlan,
     output_dir: &Path,
+    replace_output: bool,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
@@ -4982,6 +4987,7 @@ fn dump_table_rows_streamed(
     model_export: bool,
     sink: Option<Arc<dyn FileSink>>,
     main_configuration: bool,
+    empty_configuration_from_rows: bool,
     incremental: Option<&incremental::IncrementalExport>,
     selected_object_export: bool,
     editor_writer_scope: Option<bool>,
@@ -4997,25 +5003,6 @@ fn dump_table_rows_streamed(
         );
     }
     let (inventory_scope, source_asset_scope) = inventory_scopes(inventory_plan);
-    let table_dir = output_dir.join(table);
-    if write_binary_rows {
-        fs::create_dir_all(&table_dir)
-            .with_context(|| format!("failed to create {}", table_dir.display()))?;
-    }
-    let inflated_dir = output_dir.join(format!("{table}_inflated"));
-    if inflate {
-        fs::create_dir_all(&inflated_dir)
-            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
-    }
-    let module_text_dir = output_dir.join(format!("{table}_module_text"));
-    // See the identical comment in `dump_table_rows_with_options_mode`: only
-    // the legacy raw/debug fallback ever writes here, and strict source
-    // exports never take it.
-    if extract_module_text && write_binary_rows {
-        fs::create_dir_all(&module_text_dir)
-            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
-    }
-
     let headers_started = Instant::now();
     let headers = fetch_row_headers(sql, database, table, selected_file_names)?;
     // Everything below reads the configuration an active dynamic generation
@@ -5041,12 +5028,38 @@ fn dump_table_rows_streamed(
     };
     // An infobase right after `infobase create`: no row at all (#469). The
     // platform exports the default configuration it makes up for it.
-    if headers.is_empty()
-        && main_configuration
+    let default_language = (headers.is_empty()
+        && (main_configuration || empty_configuration_from_rows)
         && generate_config_dump_info
         && extract_metadata_xml
-        && selected_file_names.is_empty()
-    {
+        && selected_file_names.is_empty())
+    .then(empty_configuration::interface_language)
+    .transpose()?;
+    // Validate the default language before removing an existing export.
+    if replace_output {
+        prepare_output_dir(output_dir, true)?;
+    }
+
+    let table_dir = output_dir.join(table);
+    if write_binary_rows {
+        fs::create_dir_all(&table_dir)
+            .with_context(|| format!("failed to create {}", table_dir.display()))?;
+    }
+    let inflated_dir = output_dir.join(format!("{table}_inflated"));
+    if inflate {
+        fs::create_dir_all(&inflated_dir)
+            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
+    }
+    let module_text_dir = output_dir.join(format!("{table}_module_text"));
+    // See the identical comment in `dump_table_rows_with_options_mode`: only
+    // the legacy raw/debug fallback ever writes here, and strict source
+    // exports never take it.
+    if extract_module_text && write_binary_rows {
+        fs::create_dir_all(&module_text_dir)
+            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
+    }
+
+    if let Some(language) = default_language {
         // Empty storage still owns native full-export validation. A reference
         // containing removed rows must refuse before publishing defaults.
         let selection = incremental
@@ -5070,7 +5083,7 @@ fn dump_table_rows_streamed(
         } else {
             output
         };
-        empty_configuration::write(&output, output_dir, source_version)?;
+        empty_configuration::write(&output, output_dir, source_version, language)?;
         let (written, written_paths) = output.finish_with_written()?;
         timings.add_output_write(&written);
         let incremental = incremental
