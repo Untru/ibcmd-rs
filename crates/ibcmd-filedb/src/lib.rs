@@ -679,6 +679,9 @@ impl WriteSession {
         let mut names = BTreeSet::new();
         for mutation in mutations {
             let table = mutation.name();
+            let config_family = CONFIG_TABLES
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(table));
             if !names.insert(table.to_uppercase()) {
                 return Err(Error::Refused(format!(
                     "Таблица {table} указана для замены повторно"
@@ -693,19 +696,26 @@ impl WriteSession {
                     }
                     config_table(&self.tables, table)?;
                 }
-                Mutation::Define { .. } | Mutation::Drop { .. }
-                    if CONFIG_TABLES.contains(&table) =>
-                {
+                Mutation::Define { .. } | Mutation::Drop { .. } if config_family => {
                     return Err(Error::Refused(format!(
                         "CONFIG-family table {table} must retain its physical definition"
                     )));
                 }
-                Mutation::Rows { .. } if CONFIG_TABLES.contains(&table) => {
+                Mutation::Rows { .. } if config_family => {
                     return Err(Error::Refused(format!(
                         "use Config mutation for CONFIG-family table {table}"
                     )));
                 }
-                Mutation::Define { definition, .. } => general::validate(definition)?,
+                Mutation::Define { definition, .. } => {
+                    if self.tables.keys().any(|existing| {
+                        existing != table && existing.to_uppercase() == table.to_uppercase()
+                    }) {
+                        return Err(Error::Refused(format!(
+                            "table {table} aliases an existing native table name"
+                        )));
+                    }
+                    general::validate(definition)?;
+                }
                 Mutation::Rows { .. } | Mutation::Drop { .. }
                     if !self.tables.contains_key(table) =>
                 {

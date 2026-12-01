@@ -117,6 +117,54 @@ fn sample_table() -> TableDefinition {
 }
 
 #[test]
+fn reserved_names_and_existing_name_aliases_cannot_be_redefined() {
+    for name in ["config", "Params", "configsave", "dbschema"] {
+        let scratch = fixture();
+        let original = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        fs::write(backup_file(&scratch.0), b"prior backup").unwrap();
+        let mut definition = sample_table();
+        definition.name = name.into();
+        let result = open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            }]);
+        assert!(result.is_err(), "accepted native name alias {name}");
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), original);
+        assert_eq!(fs::read(backup_file(&scratch.0)).unwrap(), b"prior backup");
+    }
+}
+
+#[test]
+fn unsupported_index_prefix_lengths_do_not_publish_a_different_key() {
+    for string in [false, true] {
+        let scratch = fixture();
+        let original = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let mut definition = sample_table();
+        definition.fields[0].kind = if string {
+            FieldKind::VarString
+        } else {
+            FieldKind::Binary
+        };
+        definition.fields[0].length = 2;
+        definition.fields[0].case_insensitive = string;
+        definition.indexes[0].fields[0].length = if string { 3 } else { 1 };
+        let result = open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            }]);
+        assert!(
+            result.is_err(),
+            "accepted unsupported prefix (string={string})"
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), original);
+    }
+}
+
+#[test]
 fn create_grow_change_and_drop_tables_preserve_other_records() {
     let scratch = fixture();
     let definition = sample_table();

@@ -85,13 +85,33 @@ pub(crate) fn validate(definition: &TableDefinition) -> Result<()> {
             return Err(refused("invalid or duplicate index definition"));
         }
         for column in &index.fields {
-            if !definition.fields.iter().any(|f| f.name == column.name) {
-                return Err(refused(format!(
-                    "{}: unknown index field {}",
-                    index.name, column.name
-                )));
-            }
+            let field = definition
+                .fields
+                .iter()
+                .find(|f| f.name == column.name)
+                .ok_or_else(|| {
+                    refused(format!(
+                        "{}: unknown index field {}",
+                        index.name, column.name
+                    ))
+                })?;
+            validate_index_length(field, column)?;
         }
+    }
+    Ok(())
+}
+
+fn validate_index_length(field: &Field, component: &crate::IndexField) -> Result<()> {
+    let supported = match field.kind {
+        FieldKind::FixedString | FieldKind::VarString => component.length <= field.length,
+        FieldKind::Binary => component.length == 0 || component.length == field.length,
+        _ => component.length == 0,
+    };
+    if !supported {
+        return Err(refused(format!(
+            "{}: unsupported index component length {}",
+            field.name, component.length
+        )));
     }
     Ok(())
 }
@@ -594,6 +614,7 @@ fn index_width(table: &Table, index: &IndexDefinition) -> Result<usize> {
             .iter()
             .find(|field| field.name == component.name)
             .ok_or_else(|| corrupt("unknown index field"))?;
+        validate_index_length(field, component)?;
         let size = match field.kind {
             FieldKind::Binary | FieldKind::Numeric | FieldKind::Bool | FieldKind::DateTime => {
                 field.size() - usize::from(field.nullable)
@@ -630,6 +651,8 @@ pub(crate) fn verify(pager: &mut Pager<'_>, table: &Table, collation: Collation)
     let object = Object::open(pager, table.index_page)?.read_all(pager)?;
     let mut count = 0;
     for (n, definition) in table.indexes.iter().enumerate() {
+        // Validate the description even when no live record produces a key.
+        index_width(table, definition)?;
         let mut expected = rows
             .iter()
             .map(|(n, row)| Ok((*n, key(table, definition, row, collation)?)))

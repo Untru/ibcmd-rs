@@ -62,3 +62,22 @@ the old objects unreferenced rather than reclaiming them through an unmeasured
 free-page allocator. Neither a real platform reopen of the new general tables
 nor Linux execution was run in this increment. The full apply, allocator and
 backend acceptance work remains open.
+
+## Independent component review corrections
+
+The fresh reviewer reproduced a reserved-name alias (`config` beside `CONFIG`)
+and an unsupported binary index prefix whose full-width key was silently
+published. Two regression tests failed for those exact reasons before the
+fix. Reserved CONFIG-family names are now compared without case, aliases of
+existing native tables are refused, and index prefix lengths are validated
+before mutation and during verification, including empty indexes.
+
+After the corrections, `cargo test --locked -p ibcmd-filedb` passed all
+66 tests: 34 unit, nine general-table, 16 native-fixture and seven Windows
+tests. All-target crate clippy with warnings denied passed.
+
+The physical-adapter policy guard initially rejected the two new snapshot
+modules as unregistered. Both were independently scanned with zero policy
+occurrences. Only their empty file entries were added; every existing
+baseline file and occurrence record was preserved exactly. The mandatory
+guard then passed. The complete apply and final integrated CI remain open.
