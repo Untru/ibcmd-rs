@@ -321,6 +321,7 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             db_pwd: args.db_pwd.clone(),
             db_pwd_env: args.db_pwd_env.clone(),
             sqlcmd: args.sqlcmd.clone(),
+            trust_server_certificate: args.trust_server_certificate,
             input: load_cf.clone(),
         };
         report.import = Some(crate::infobase::load_config(&load_args)?);
