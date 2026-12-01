@@ -1,5 +1,5 @@
 use crate::DictionaryError;
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 pub(crate) struct Property {
     pub(crate) line: usize,
@@ -7,12 +7,17 @@ pub(crate) struct Property {
     pub(crate) value: String,
 }
 
+pub(crate) fn normalize(text: &str) -> Cow<'_, str> {
+    let text = text.trim_start_matches('\u{feff}');
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, DictionaryError> {
     let mut properties = Vec::new();
-    let text = text
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
     let mut lines = text.lines().enumerate();
     while let Some((number, raw)) = lines.next() {
         let line = raw.trim_start_matches(is_separator_space);
@@ -47,7 +52,7 @@ pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, Dictionary
     Ok(properties)
 }
 
-fn is_separator_space(c: char) -> bool {
+pub(crate) fn is_separator_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\u{c}')
 }
 
