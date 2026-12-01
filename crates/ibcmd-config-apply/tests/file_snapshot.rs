@@ -159,6 +159,202 @@ fn a_saved_snapshot_rejects_a_header_edit_and_a_distinct_file_identity() {
 }
 
 #[test]
+fn changing_the_public_semantic_snapshot_cannot_reuse_its_physical_binding() {
+    let scratch = fixture("tiny");
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let mut snapshot = file::read(&mut session).unwrap();
+    snapshot.configuration.files.first_mut().unwrap().attributes += 1;
+    assert!(snapshot.require_current(&session).is_err());
+}
+
+fn staged_tiny() -> Scratch {
+    let tiny = fixture("tiny");
+    let rows = FileDb::open(&tiny.0)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap();
+    let empty = fixture("empty");
+    open_for_write(&empty.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &rows)
+        .unwrap();
+    empty
+}
+
+#[test]
+fn first_file_publication_preserves_unrelated_records_and_repeat_is_read_only() {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    let scratch = staged_tiny();
+    let definition = TableDefinition {
+        name: "APPLICATIONCONTROL".into(),
+        fields: vec![
+            Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            },
+            Field {
+                name: "PAYLOAD".into(),
+                kind: FieldKind::Image,
+                nullable: false,
+                length: 0,
+                precision: 0,
+                case_insensitive: false,
+            },
+        ],
+        indexes: vec![IndexDefinition {
+            name: "CONTROLKEY".into(),
+            unique: true,
+            fields: vec![IndexField {
+                name: "ID".into(),
+                length: 16,
+            }],
+        }],
+    };
+    let rows = vec![vec![
+        Cell::Binary(vec![17; 16]),
+        Cell::Binary(vec![23; 40_000]),
+    ]];
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &definition,
+            rows: &rows,
+        }])
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let report = ibcmd_config_apply::file_apply::apply(
+        &scratch.0,
+        Some(ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform85),
+    )
+    .unwrap();
+    assert!(!report.nothing_to_apply);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        before
+    );
+    let mut actual = FileDb::open(&scratch.0).unwrap();
+    assert_eq!(actual.rows("APPLICATIONCONTROL").unwrap(), rows);
+    assert_eq!(
+        actual.verify_table_indexes("APPLICATIONCONTROL").unwrap(),
+        1
+    );
+    assert!(actual.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert!(
+        actual
+            .config_rows("PARAMS")
+            .unwrap()
+            .iter()
+            .any(|row| row.file_name == "siVersions")
+    );
+    drop(actual);
+    let active = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let repeat = ibcmd_config_apply::file_apply::apply(&scratch.0, None).unwrap();
+    assert!(repeat.nothing_to_apply);
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), active);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn malformed_first_stage_preserves_file_and_prior_backup() {
+    let scratch = staged_tiny();
+    let mut rows = FileDb::open(&scratch.0)
+        .unwrap()
+        .config_rows("CONFIGSAVE")
+        .unwrap();
+    let version = rows
+        .iter_mut()
+        .find(|row| row.file_name == "version")
+        .unwrap();
+    version.binary = vec![42];
+    version.data_size = 1;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &rows)
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    fs::write(
+        ibcmd_filedb::backup_file(&scratch.0),
+        b"prior recovery snapshot",
+    )
+    .unwrap();
+    assert!(ibcmd_config_apply::file_apply::apply(&scratch.0, None).is_err());
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"prior recovery snapshot"
+    );
+}
+
+#[test]
+fn publication_plan_cannot_cross_physical_file_identities() {
+    use ibcmd_config_apply::{portable::plan_first, restructure::bootstrap::BootstrapOptions};
+    let first = staged_tiny();
+    let other = staged_tiny();
+    let mut session = open_for_write(&first.0).unwrap();
+    let source = file::read(&mut session).unwrap();
+    let plan = plan_first(
+        &source.configuration,
+        &BootstrapOptions::default(),
+        &StoredTimestamp::File(Timestamp::now_utc().0),
+    )
+    .unwrap();
+    drop(session);
+    let before = fs::read(other.0.join("1Cv8.1CD")).unwrap();
+    fs::write(
+        ibcmd_filedb::backup_file(&other.0),
+        b"unrelated prior backup",
+    )
+    .unwrap();
+    let error = ibcmd_config_apply::file_apply::apply_plan(
+        open_for_write(&other.0).unwrap(),
+        &source,
+        &plan,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("source snapshot"), "{error:#}");
+    assert_eq!(fs::read(other.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&other.0)).unwrap(),
+        b"unrelated prior backup"
+    );
+}
+
+#[test]
+fn interrupted_recovery_artifact_is_not_overwritten_by_file_apply() {
+    let scratch = staged_tiny();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let backup = ibcmd_filedb::backup_file(&scratch.0);
+    fs::write(&backup, b"prior backup").unwrap();
+    let mut pending = backup.as_os_str().to_owned();
+    pending.push(".new");
+    fs::write(&pending, b"interrupted recovery generation").unwrap();
+    let error = ibcmd_config_apply::file_apply::apply(
+        &scratch.0,
+        Some(ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform85),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("pre-existing backup work file"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(backup).unwrap(), b"prior backup");
+    assert_eq!(
+        fs::read(pending).unwrap(),
+        b"interrupted recovery generation"
+    );
+}
+
+#[test]
 fn snapshot_bound_mutation_checks_the_source_before_work_and_publication() {
     use ibcmd_filedb::{Mutation, backup_file};
     let scratch = fixture("tiny");

@@ -1,0 +1,324 @@
+//! File descriptions rendered from typed columns and the lossless schema model.
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_filedb::{Field, FieldKind, IndexDefinition, IndexField, TableDefinition};
+
+use crate::restructure::schema::{
+    Column, DbSchema, FieldEntry, PhysicalTable, SqlType, TableView, field_columns,
+};
+
+pub(super) fn definitions(schema: &[u8], tables: &[PhysicalTable]) -> Result<Vec<TableDefinition>> {
+    let schema = DbSchema::parse(schema)?;
+    tables
+        .iter()
+        .map(|table| definition(&schema, table))
+        .collect()
+}
+
+fn source_fields(schema: &DbSchema, table: &str) -> Result<Vec<FieldEntry>> {
+    for entry in schema.tables() {
+        let owner = TableView::new(entry)?;
+        if table == format!("_{}", owner.name()) {
+            return owner.fields();
+        }
+        for sub in owner.subtables()? {
+            if table == format!("_{}_{}", owner.name(), sub.name()) {
+                let mut fields = sub.fields()?;
+                fields.extend(owner.fields()?);
+                return Ok(fields);
+            }
+        }
+    }
+    anyhow::bail!("created table {table} has no lossless DBSchema entry")
+}
+
+fn integer_width(column: &Column, source: &[FieldEntry]) -> Result<(u32, u32)> {
+    for field in source {
+        if field_columns(field)?
+            .iter()
+            .any(|candidate| candidate.name == column.name)
+        {
+            let mut numbers = Vec::new();
+            for entry in &field.types {
+                let component = FieldEntry::new(&field.name, field.nullable, vec![entry.clone()]);
+                if field_columns(&component)?
+                    .iter()
+                    .any(|column| matches!(column.sql_type, SqlType::Int | SqlType::BigInt))
+                {
+                    numbers.push(entry);
+                }
+            }
+            let mut numbers = numbers.into_iter();
+            let number = numbers
+                .next()
+                .context("integer column has no original numeric type")?;
+            ensure!(
+                numbers.next().is_none(),
+                "integer column has ambiguous numeric type entries"
+            );
+            ensure!(number.b == 0, "integer column has a fractional source type");
+            return Ok((u32::try_from(number.a)?, u32::try_from(number.b)?));
+        }
+    }
+    anyhow::bail!(
+        "integer column {} lost its native numeric precision",
+        column.name
+    )
+}
+
+fn field(column: &Column, source: &[FieldEntry]) -> Result<Field> {
+    let (kind, length, precision, case_insensitive) = match column.sql_type {
+        SqlType::Boolean => (FieldKind::Bool, 0, 0, false),
+        SqlType::Reference => (FieldKind::Binary, 16, 0, false),
+        SqlType::TableKey => (FieldKind::Binary, 4, 0, false),
+        SqlType::Binary(length) => (FieldKind::Binary, length, 0, false),
+        SqlType::Numeric(length, precision) => (FieldKind::Numeric, length, precision, false),
+        SqlType::Int | SqlType::BigInt => {
+            let (length, precision) = integer_width(column, source)?;
+            (FieldKind::Numeric, length, precision, false)
+        }
+        SqlType::DateTime2 => (FieldKind::DateTime, 0, 0, false),
+        SqlType::NChar(length) => (FieldKind::FixedString, length, 0, true),
+        SqlType::NVarChar(length) => (FieldKind::VarString, length, 0, true),
+        SqlType::NVarCharMax => (FieldKind::Text, 0, 0, true),
+        SqlType::VarBinaryMax => (FieldKind::Image, 0, 0, false),
+        SqlType::Timestamp => (FieldKind::RowVersion, 0, 0, false),
+        SqlType::VarBinary(_) => {
+            anyhow::bail!("bounded File variable-binary fields require their native VB codec")
+        }
+    };
+    Ok(Field {
+        name: column.name.to_uppercase(),
+        kind,
+        nullable: column.nullable,
+        length,
+        precision,
+        case_insensitive,
+    })
+}
+
+fn index_fields(fields: &[Field], columns: &[String]) -> Result<Vec<IndexField>> {
+    columns
+        .iter()
+        .map(|name| {
+            let name = name.to_uppercase();
+            let field = fields
+                .iter()
+                .find(|field| field.name == name)
+                .context("index names no physical field")?;
+            let length = match field.kind {
+                FieldKind::Binary | FieldKind::FixedString | FieldKind::VarString => field.length,
+                _ => 0,
+            };
+            Ok(IndexField { name, length })
+        })
+        .collect()
+}
+
+fn definition(schema: &DbSchema, table: &PhysicalTable) -> Result<TableDefinition> {
+    let source = source_fields(schema, &table.name)?;
+    let fields = table
+        .columns
+        .iter()
+        .map(|column| field(column, &source))
+        .collect::<Result<Vec<_>>>()?;
+    let mut indexes = Vec::new();
+    if let Some(primary) = &table.inline_pk {
+        indexes.push(IndexDefinition {
+            name: format!("{}IDX", primary.to_uppercase()),
+            unique: true,
+            fields: index_fields(&fields, std::slice::from_ref(primary))?,
+        });
+    }
+    for index in &table.indexes {
+        ensure!(
+            !index.name.is_empty(),
+            "a created File index has no native name"
+        );
+        indexes.push(IndexDefinition {
+            name: index.name.to_uppercase(),
+            unique: index.unique,
+            fields: index_fields(&fields, &index.columns)?,
+        });
+    }
+    Ok(TableDefinition {
+        name: table.name.clone(),
+        fields,
+        indexes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restructure::schema::TypeEntry;
+
+    #[test]
+    fn integer_and_logical_roles_keep_native_file_widths() {
+        let source = vec![FieldEntry {
+            name: "Counter".into(),
+            nullable: false,
+            types: vec![TypeEntry {
+                tag: "N".into(),
+                a: 18,
+                b: 0,
+                reference: String::new(),
+                k: 0,
+                six: Some(1),
+            }],
+        }];
+        let column = |name: &str, sql_type| Column {
+            name: name.into(),
+            sql_type,
+            nullable: false,
+            identity: false,
+        };
+        assert_eq!(
+            field(&column("_Counter", SqlType::BigInt), &source)
+                .unwrap()
+                .length,
+            18
+        );
+        assert!(field(&column("_Missing", SqlType::Int), &source).is_err());
+        assert_eq!(
+            field(&column("_Ref", SqlType::Reference), &[])
+                .unwrap()
+                .kind,
+            FieldKind::Binary
+        );
+        assert_eq!(
+            field(&column("_Ref", SqlType::Reference), &[])
+                .unwrap()
+                .length,
+            16
+        );
+        assert_eq!(
+            field(&column("_Key", SqlType::TableKey), &[])
+                .unwrap()
+                .length,
+            4
+        );
+        assert_eq!(
+            field(&column("_Bool", SqlType::Boolean), &[]).unwrap().kind,
+            FieldKind::Bool
+        );
+        assert_eq!(
+            field(&column("_Version", SqlType::Timestamp), &[])
+                .unwrap()
+                .kind,
+            FieldKind::RowVersion
+        );
+    }
+
+    #[test]
+    fn native_catalog_names_roles_and_primary_index_order_are_retained() {
+        use crate::restructure::schema::{IndexEntry, physical_tables};
+        use ibcmd_metadata_model::metadata_model::brace::Brace;
+        let fields = [
+            FieldEntry::new(
+                "ID",
+                false,
+                vec![TypeEntry::new("R", 0, 0, "Reference53", 2)],
+            ),
+            FieldEntry::new("Version", false, vec![TypeEntry::new("V", 0, 0, "", 0)]),
+            FieldEntry::new("Marked", false, vec![TypeEntry::new("L", 0, 0, "", 0)]),
+            FieldEntry::new(
+                "PredefinedID",
+                false,
+                vec![TypeEntry::new("B", 16, 0, "", 0)],
+            ),
+            FieldEntry::new(
+                "Code",
+                false,
+                vec![TypeEntry::new("S", 0x8000_0009, 0, "", 0)],
+            ),
+            FieldEntry::new(
+                "Description",
+                false,
+                vec![TypeEntry::new("S", 0x8000_0019, 0, "", 0)],
+            ),
+        ];
+        let index = |name: &str, unique, columns: &[&str]| IndexEntry {
+            name: name.into(),
+            unique,
+            fields: columns.iter().map(|s| s.to_string()).collect(),
+            clustered: false,
+        };
+        let indexes = [
+            index("ByPredefinedID", false, &["PredefinedID"]),
+            index("ByCode", true, &["Code", "ID"]),
+            index("ByDescription", true, &["Description", "ID"]),
+        ];
+        let mut field_nodes = vec![Brace::atom(fields.len())];
+        field_nodes.extend(fields.iter().map(FieldEntry::to_brace));
+        let mut index_nodes = vec![Brace::atom(indexes.len())];
+        index_nodes.extend(indexes.iter().map(IndexEntry::to_brace));
+        let node = crate::brace_list![
+            Brace::str("Reference53"),
+            Brace::str("N"),
+            Brace::num(53),
+            Brace::str(""),
+            Brace::List(field_nodes),
+            crate::brace_list![Brace::num(0)],
+            Brace::List(index_nodes),
+            Brace::num(1),
+            Brace::str("R"),
+            crate::brace_list![Brace::num(0)],
+            crate::brace_list![Brace::num(0)],
+            Brace::str(""),
+            Brace::num(0),
+            Brace::num(0)
+        ];
+        let schema = DbSchema::from_tables(vec![node]);
+        let tables = physical_tables(&schema.view(0).unwrap()).unwrap();
+        let definition = definition(&schema, tables.first().unwrap()).unwrap();
+        assert_eq!(definition.name, "_Reference53");
+        assert_eq!(
+            definition
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "_IDRREF",
+                "_VERSION",
+                "_MARKED",
+                "_PREDEFINEDID",
+                "_CODE",
+                "_DESCRIPTION"
+            ]
+        );
+        assert_eq!(
+            definition.fields.iter().map(|f| f.kind).collect::<Vec<_>>(),
+            [
+                FieldKind::Binary,
+                FieldKind::RowVersion,
+                FieldKind::Bool,
+                FieldKind::Binary,
+                FieldKind::VarString,
+                FieldKind::VarString
+            ]
+        );
+        assert_eq!(
+            definition
+                .indexes
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "_IDRREFIDX",
+                "_REFERENCE53_1",
+                "_REFERENCE53_2",
+                "_REFERENCE53_3"
+            ]
+        );
+        assert_eq!(
+            definition
+                .indexes
+                .iter()
+                .map(|i| i.unique)
+                .collect::<Vec<_>>(),
+            [true, false, true, true]
+        );
+    }
+}

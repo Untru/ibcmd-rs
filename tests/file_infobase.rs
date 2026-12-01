@@ -143,6 +143,173 @@ fn assert_same_tree(expected: &Path, actual: &Path, ignored: &[&str]) {
     );
 }
 
+fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command.args(args).env("PATH", "");
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("IBCMD_")
+            || name.starts_with("V8")
+            || name.starts_with("ONEC")
+            || name.starts_with("JAVA_")
+            || name.starts_with("JDK_")
+            || name.starts_with("EDT_")
+        {
+            command.env_remove(key);
+        }
+    }
+    command.output().expect("run platform-free ibcmd-rs")
+}
+
+#[test]
+fn own_file_first_apply_publishes_service_state_and_repeat_is_read_only() {
+    let dir = scratch("own-apply");
+    let db = dir.join("own-base");
+    let platform = std::ffi::OsString::from("--platform=8.5.1.1150");
+    let dbarg = db_path(&db);
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "create".into(),
+        dbarg.clone(),
+        platform.clone(),
+        "--locale=en_US".into(),
+        "--create-database".into(),
+    ]));
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "import".into(),
+        dbarg.clone(),
+        platform.clone(),
+        fixtures().join("tiny-source").into_os_string(),
+    ]));
+    let report = dir.join("apply.json");
+    let mut reportarg = std::ffi::OsString::from("--report=");
+    reportarg.push(&report);
+    let args = vec![
+        "infobase".into(),
+        "config".into(),
+        "apply".into(),
+        dbarg.clone(),
+        platform.clone(),
+        "--dynamic=disable".into(),
+        reportarg,
+    ];
+    ok(&run_without_platform(&args));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(report["ok"], true);
+    let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+    assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert!(!stored.config_rows("CONFIG").unwrap().is_empty());
+    let params = stored.config_rows("PARAMS").unwrap();
+    assert_eq!(
+        params
+            .iter()
+            .filter(|row| row.file_name.ends_with(".si"))
+            .count(),
+        16
+    );
+    assert!(params.iter().any(|row| row.file_name == "siVersions"));
+    drop(stored);
+    let reference_dir = dir.join("reference");
+    fs::create_dir(&reference_dir).unwrap();
+    let reference = infobase(&reference_dir, "tiny");
+    let expected = ibcmd_filedb::FileDb::open(&reference)
+        .unwrap()
+        .config_rows("PARAMS")
+        .unwrap();
+    let windows_reference = infobase(&reference_dir, "default-button");
+    let windows_params = ibcmd_filedb::FileDb::open(&windows_reference)
+        .unwrap()
+        .config_rows("PARAMS")
+        .unwrap();
+    let inflate = |bytes: &[u8]| {
+        let mut plain = Vec::new();
+        flate2::read::DeflateDecoder::new(bytes)
+            .read_to_end(&mut plain)
+            .unwrap();
+        plain
+    };
+    let type_sets = "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si";
+    let generated_types = "2203278d-ef4f-4f68-98f1-feb257d53ecc.si";
+    // The retained Linux tiny and Windows default-button references use
+    // different outer TypeSets orders. Both have the same empty generated
+    // type graph: CommonModule and CommonForm add no generated types.
+    // Compare the Windows byte order explicitly; retain the independent
+    // Linux membership comparison without claiming its byte parity.
+    for rows in [&params, &expected, &windows_params] {
+        let row = rows
+            .iter()
+            .find(|row| row.file_name == generated_types)
+            .unwrap();
+        let index = ibcmd_config_apply::restructure::caches::type_index::TypeIndex::parse(
+            &inflate(&row.binary),
+        )
+        .unwrap();
+        assert!(
+            index
+                .sections
+                .iter()
+                .all(|section| section.entries.is_empty())
+        );
+    }
+    for actual in params.iter().filter(|row| row.file_name.ends_with(".si")) {
+        let linux = expected
+            .iter()
+            .find(|row| row.file_name == actual.file_name)
+            .unwrap();
+        let expected = if actual.file_name == type_sets {
+            let windows = windows_params
+                .iter()
+                .find(|row| row.file_name == type_sets)
+                .unwrap();
+            let mut linux_sets =
+                ibcmd_config_apply::restructure::caches::type_sets::TypeSets::parse(&inflate(
+                    &linux.binary,
+                ))
+                .unwrap()
+                .sets;
+            let mut windows_sets =
+                ibcmd_config_apply::restructure::caches::type_sets::TypeSets::parse(&inflate(
+                    &windows.binary,
+                ))
+                .unwrap()
+                .sets;
+            assert_ne!(inflate(&linux.binary), inflate(&windows.binary));
+            linux_sets.sort_by(|left, right| left.0.cmp(&right.0));
+            windows_sets.sort_by(|left, right| left.0.cmp(&right.0));
+            assert_eq!(
+                linux_sets, windows_sets,
+                "Linux/Windows TypeSets membership"
+            );
+            windows
+        } else {
+            linux
+        };
+        assert_eq!(
+            inflate(&actual.binary),
+            inflate(&expected.binary),
+            "{} service payload",
+            actual.file_name
+        );
+    }
+    let out = dir.join("own-export");
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "export".into(),
+        dbarg,
+        platform,
+        out.clone().into_os_string(),
+    ]));
+    assert_same_tree(&fixtures().join("tiny-xml"), &out, &["ConfigDumpInfo.xml"]);
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+    ok(&run_without_platform(&args));
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+}
+
 #[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");

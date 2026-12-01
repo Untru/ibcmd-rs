@@ -346,11 +346,12 @@ fn unsupported_options_and_malformed_lines_are_refused() {
         FAILED,
         "передайте --db-path",
     );
-    // a file infobase is exported, imported and saved; the other commands
-    // refuse it
-    assert_refused(
-        &["infobase", "config", "apply", "--db-path=C:\\ib"],
-        "выполняет только config export, config import и config save",
+    // File apply reaches its own backend and requires an existing data file.
+    let missing_file_base = format!("--db-path={}", out.path().join("missing-base").display());
+    assert_exit(
+        &["infobase", "config", "apply", &missing_file_base],
+        FAILED,
+        "Файловая информационная база не найдена",
     );
     assert_malformed(
         &[

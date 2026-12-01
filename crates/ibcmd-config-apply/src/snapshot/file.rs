@@ -14,6 +14,7 @@ use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
 pub struct FileSnapshot {
     pub configuration: ConfigurationSnapshot,
     source_identity: String,
+    configuration_fingerprint: [u8; 32],
 }
 
 impl FileSnapshot {
@@ -22,6 +23,10 @@ impl FileSnapshot {
     }
 
     pub fn require_current(&self, session: &WriteSession) -> Result<()> {
+        ensure!(
+            self.configuration.fingerprint()? == self.configuration_fingerprint,
+            "File semantic snapshot changed after it was read"
+        );
         ensure!(
             session.snapshot()? == self.source_identity,
             "File source snapshot changed"
@@ -191,9 +196,11 @@ pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
         schema_storage,
     };
     configuration.validate()?;
+    let configuration_fingerprint = configuration.fingerprint()?;
     let result = FileSnapshot {
         configuration,
         source_identity,
+        configuration_fingerprint,
     };
     result.require_current(session)?;
     Ok(result)

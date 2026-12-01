@@ -1,5 +1,25 @@
 ## ADDED Requirements
 
+### Requirement: File first apply publishes through the own CLI
+
+The File `infobase config apply` route SHALL read its source under the File
+writer lock, consume the shared typed first-application plan and publish the
+configuration, empty stage, service rows, schema state and created table
+definitions in one snapshot-bound generation. It SHALL use no installed
+platform executable. An empty stage SHALL return success without mutation.
+
+#### Scenario: Create, import, apply, export and repeat without the platform
+
+- **GIVEN** an own-created File base and a supported clean-room configuration
+- **WHEN** the CLI imports and applies it with native discovery unavailable
+- **THEN** the active configuration and generated service state verify
+- **AND** export reproduces the configuration and a repeat apply changes no bytes
+
+#### Scenario: Planning cannot account for a staged family
+
+- **WHEN** the shared planner cannot generate all required schema and service state
+- **THEN** File apply refuses before publication and preserves the previous backup
+
 ### Requirement: Generate first-configuration service state
 
 First application SHALL produce a backend-independent plan containing the

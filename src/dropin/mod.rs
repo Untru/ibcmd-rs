@@ -33,6 +33,7 @@
 pub mod apply;
 mod export_queries;
 mod extension;
+mod file_apply;
 pub mod help;
 pub mod parse;
 
@@ -128,13 +129,12 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
-        // A file infobase is exported, imported and saved; the rest stays
-        // the platform's for now.
+        // Whole-file apply uses its own descriptor-bound publication executor.
         Ok(Invocation::ImportFiles(request)) if request.common.db_path.is_some() => {
             refuse_file_infobase()
         }
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
-            refuse_file_infobase()
+            file_apply::run(request)
         }
         Ok(Invocation::ImportFiles(request)) => run_import_files(request),
         Ok(Invocation::Apply(request)) => apply::run(request),
