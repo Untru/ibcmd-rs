@@ -1264,15 +1264,21 @@ fn settle_platform(
             Ok(())
         }
         PlatformNeed::Import { source_dir } => {
+            // A prior operation's exact build must not leak into an import
+            // selected only by its XML dialect or by default settings.
+            crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                return crate::settings::commands::check_tree(
-                    platform,
-                    &source_root,
-                    &config.db_name,
-                );
+                crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                crate::platform::note_export_platform(platform);
+                return Ok(());
             }
             if config.xml_version_given {
+                if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
+                    crate::platform::note_export_platform(crate::platform::parse(
+                        &build.to_string(),
+                    )?);
+                }
                 return Ok(());
             }
             let source_root = absolute_path(source_dir)?;
@@ -1293,6 +1299,9 @@ fn settle_platform(
                     &source_root,
                     &config.db_name,
                 )?;
+                if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                    crate::platform::note_export_platform(resolved.value);
+                }
                 config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
                 config.xml_version_given = true;
             }

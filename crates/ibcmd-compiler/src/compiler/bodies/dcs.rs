@@ -174,6 +174,24 @@ pub(crate) fn compile_evidenced_dcs_with_resolvers(
     types: &dyn DcsStorageTypeResolver,
     picture_object_refs: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, DcsCodecError> {
+    compile_evidenced_dcs_with_picture_policy(
+        kind,
+        xml,
+        style_reference_types,
+        types,
+        picture_object_refs,
+        ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Readable,
+    )
+}
+
+pub(crate) fn compile_evidenced_dcs_with_picture_policy(
+    kind: DcsTemplateKind,
+    xml: &[u8],
+    style_reference_types: &BTreeMap<String, String>,
+    types: &dyn DcsStorageTypeResolver,
+    picture_object_refs: Option<&BTreeMap<String, String>>,
+    empty_spelling: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
+) -> Result<Vec<u8>, DcsCodecError> {
     match kind {
         DcsTemplateKind::Appearance => {
             validate_xml_document(xml, "AppearanceTemplate", Some(APPEARANCE_NS))?;
@@ -200,8 +218,12 @@ pub(crate) fn compile_evidenced_dcs_with_resolvers(
                         "2.21 picture references require configuration picture context".to_owned(),
                     )
                 })?;
-                let restored = super::dcs_2_21::with_8_5_picture_values(stored, refs)
-                    .map_err(|error| DcsCodecError::RoundTrip(format!("{error:#}")))?;
+                let restored = super::dcs_2_21::with_8_5_picture_values_for_policy(
+                    stored,
+                    refs,
+                    empty_spelling,
+                )
+                .map_err(|error| DcsCodecError::RoundTrip(format!("{error:#}")))?;
                 if document_without_shell(restored.as_bytes()) != document_without_shell(xml) {
                     return Err(DcsCodecError::RoundTrip(
                         "2.21 picture normalization does not reproduce the original source with its configuration picture kinds".to_owned(),

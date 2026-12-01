@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "common/coverage_paths.rs"]
+mod coverage_paths;
+
 fn ibcmd_rs_bin() -> &'static str {
     env!("CARGO_BIN_EXE_ibcmd-rs")
 }
@@ -36,6 +39,145 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically() {
+    let temp = TempDir::new("edt-1150-picture-profile");
+    let source = coverage_paths::root()
+        .join("coverage/8.5.1.1150/corpus-nested-composition-contexts/native");
+    let project = temp.path().join("project");
+    let converted = Command::new(ibcmd_rs_bin())
+        .arg("convert")
+        .arg(source)
+        .arg(&project)
+        .args([
+            "--source-format=xml",
+            "--target-format=edt",
+            "--source-profile=xml-2.21",
+            "--target-profile=edt-2025.2.3-xml-2.21",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        converted.status.success(),
+        "EDT conversion: {}",
+        String::from_utf8_lossy(&converted.stderr)
+    );
+    let provenance = project.join(".ibcmd-provenance");
+    if provenance.exists() {
+        assert!(
+            provenance
+                .canonicalize()
+                .unwrap()
+                .starts_with(temp.path().canonicalize().unwrap())
+        );
+        fs::remove_dir_all(provenance).unwrap();
+    }
+
+    let database = temp.path().join("database");
+    let created = Command::new(ibcmd_rs_bin())
+        .args([
+            "infobase",
+            "create",
+            "--create-database",
+            "--platform=8.5.1.1150",
+        ])
+        .arg(format!("--db-path={}", database.display()))
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "create: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = temp.path().join("verified.json");
+    let imported = Command::new(ibcmd_rs_bin())
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+            "--platform=8.5.1.1150",
+            "--verify",
+        ])
+        .arg(format!("--db-path={}", database.display()))
+        .arg(format!("--report={}", report.display()))
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "verified1150 import: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    let verified = &value["verification"];
+    assert!(verified["checked_files"].as_u64().unwrap() > 0);
+    assert_eq!(verified["checked_files"], verified["identical_files"]);
+    assert!(!project.join("Configuration.xml").exists());
+
+    // A build supplied through connection settings has the same authority
+    // as --platform; the EDT profile itself only declares an XML dialect.
+    let settings = temp.path().join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"ibcmd-rs":{"platform-version":"8.5.1.1150"}}"#,
+    )
+    .unwrap();
+    let settings_database = temp.path().join("settings-database");
+    let created = Command::new(ibcmd_rs_bin())
+        .args(["infobase", "create", "--create-database"])
+        .arg(format!("--db-path={}", settings_database.display()))
+        .output()
+        .unwrap();
+    assert!(created.status.success());
+    let imported = Command::new(ibcmd_rs_bin())
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+            "--verify",
+        ])
+        .arg(format!("--settings={}", settings.display()))
+        .arg(format!("--db-path={}", settings_database.display()))
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "settings1150 import: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    let data = database.join("1Cv8.1CD");
+    let before = fs::read(&data).unwrap();
+    let incompatible = Command::new(ibcmd_rs_bin())
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+            "--platform=8.5.1.1529",
+            "--verify",
+        ])
+        .arg(format!("--db-path={}", database.display()))
+        .arg(project)
+        .output()
+        .unwrap();
+    assert!(
+        !incompatible.status.success(),
+        "1529 must refuse classic1150 empty pictures"
+    );
+    assert_eq!(
+        fs::read(data).unwrap(),
+        before,
+        "incompatible verified import must be atomic"
+    );
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {

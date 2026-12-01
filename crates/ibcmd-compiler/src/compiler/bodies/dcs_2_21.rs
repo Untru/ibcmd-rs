@@ -29,8 +29,8 @@ use quick_xml::{Reader, events::Event};
 use ibcmd_form_writer::form::xml_2_21_writer::XmlEdits;
 
 use ibcmd_schema::dcs_picture_values::{
-    PICTURE_TYPE, READABLE_NAMESPACE as READABLE_NS, VALUE_TAG, empty_readable_value,
-    empty_stored_value,
+    EmptyPictureSpelling, PICTURE_TYPE, READABLE_NAMESPACE as READABLE_NS, VALUE_TAG,
+    empty_readable_value, empty_stored_value,
 };
 const REF_ATTRIBUTE: &str = " ref=\"v8ui:";
 const COMMON_PICTURE: &str = "CommonPicture.";
@@ -94,6 +94,16 @@ pub fn with_8_5_picture_values(
     xml: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Result<String> {
+    with_8_5_picture_values_for_policy(xml, object_refs, EmptyPictureSpelling::Readable)
+}
+
+/// Writes named pictures identically on both measured builds, and empty
+/// values according to the explicitly selected platform's policy.
+pub fn with_8_5_picture_values_for_policy(
+    xml: &str,
+    object_refs: &BTreeMap<String, String>,
+    empty_spelling: EmptyPictureSpelling,
+) -> Result<String> {
     if !xml.contains(PICTURE_TYPE) {
         return Ok(xml.to_owned());
     }
@@ -118,6 +128,9 @@ pub fn with_8_5_picture_values(
         let Some(at) = open.find(REF_ATTRIBUTE) else {
             require_known_attributes(open, &[("xsi:type", "v8ui:Picture")])?;
             require_picture_lines(xml, item.open_start, item.line_end, item.self_closing)?;
+            if empty_spelling == EmptyPictureSpelling::Stored {
+                continue;
+            }
             edits.replace(element, &empty_readable_value(depth));
             changed = true;
             continue;
@@ -398,6 +411,40 @@ mod tests {
             with_stored_picture_values(&written).unwrap().as_deref(),
             Some(xml)
         );
+    }
+
+    #[test]
+    fn legacy_empty_picture_policy_keeps_empty_and_converts_named_values() {
+        let stored = "<a>\r\n\t<dcscor:value xsi:type=\"v8ui:Picture\"/>\r\n\t<dcscor:value xsi:type=\"v8ui:Picture\" ref=\"v8ui:Information\"/>\r\n</a>";
+        let written = with_8_5_picture_values_for_policy(
+            stored,
+            &BTreeMap::new(),
+            EmptyPictureSpelling::Stored,
+        )
+        .unwrap();
+        assert!(written.contains("\t<dcscor:value xsi:type=\"v8ui:Picture\"/>\r\n"));
+        assert!(written.contains("<d2p1:Ref>StdPicture.Information</d2p1:Ref>"));
+        assert_eq!(
+            with_stored_picture_values(&written).unwrap().as_deref(),
+            Some(stored)
+        );
+    }
+
+    #[test]
+    fn legacy_empty_picture_policy_still_rejects_unmodeled_data() {
+        for xml in [
+            "<a>\r\n\t<dcscor:value xsi:type=\"v8ui:Picture\" extra=\"keep\"/>\r\n</a>",
+            "<a><dcscor:value xsi:type=\"v8ui:Picture\"/></a>",
+        ] {
+            assert!(
+                with_8_5_picture_values_for_policy(
+                    xml,
+                    &BTreeMap::new(),
+                    EmptyPictureSpelling::Stored
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

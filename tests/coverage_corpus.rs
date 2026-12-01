@@ -2392,6 +2392,51 @@ fn english_composition_parameter_names_match_native() {
 }
 
 #[test]
+fn empty_composition_picture_values_follow_the_explicit_build() {
+    let temp = TempDirectory::new();
+    let relative = "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml";
+    for (platform, set_name) in [
+        ("8.5.1.1150", "corpus-nested-composition-contexts"),
+        ("8.5.1.1529", "combined"),
+    ] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join(set_name);
+        let cf = temp.0.join(format!("{platform}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let out = temp.0.join(platform);
+        let export = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(&cf)
+            .arg(&out)
+            .args(["--platform", platform])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let actual = export_result(
+            export.status.success(),
+            &export.stdout,
+            &export.stderr,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(
+            actual
+                .files
+                .get(relative)
+                .expect("complete DCS template exported"),
+            &fs::read(set.join("native").join(relative)).unwrap(),
+            "{platform}: explicit build must reproduce the complete native DCS template"
+        );
+    }
+}
+
+#[test]
 fn empty_composition_picture_values_survive_the_8_5_writer() {
     let temp = TempDirectory::new();
     let path = "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml";

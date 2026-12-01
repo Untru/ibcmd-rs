@@ -50,7 +50,7 @@ use crate::cli::{
 };
 use crate::compiler::bodies::template::{
     TemplateKind, TemplateSource, compile_evidenced_template,
-    compile_evidenced_template_with_resolvers,
+    compile_evidenced_template_with_picture_policy,
 };
 use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use crate::compiler::{
@@ -2379,12 +2379,19 @@ pub(crate) fn compile_dcs_template_body(
                         "failed to read configuration picture context: {error:#}"
                     ))
                 })?;
-            compile_evidenced_template_with_resolvers(
+            let empty_spelling =
+                if ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture() {
+                    ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Readable
+                } else {
+                    ibcmd_schema::dcs_picture_values::EmptyPictureSpelling::Stored
+                };
+            compile_evidenced_template_with_picture_policy(
                 TemplateKind::DataCompositionSchema,
                 TemplateSource::Bytes(bytes),
                 source.dcs_style_items(),
                 &resolver,
                 picture_refs.as_ref(),
+                empty_spelling,
             )
         }
         None => compile_evidenced_template(

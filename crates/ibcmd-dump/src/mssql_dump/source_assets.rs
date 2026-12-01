@@ -2870,14 +2870,18 @@ fn write_source_asset_inner(
                         asset.primary_path.display()
                     )
                 })?;
-                super::dcs_2_21::with_8_5_picture_values(&text, context.object_refs)
-                    .with_context(|| {
-                        format!(
-                            "failed to write the 8.5 picture values of source asset {}",
-                            asset.primary_path.display()
-                        )
-                    })?
-                    .into_bytes()
+                super::dcs_2_21::with_8_5_picture_values_for_policy(
+                    &text,
+                    context.object_refs,
+                    context.empty_dcs_picture,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to write the 8.5 picture values of source asset {}",
+                        asset.primary_path.display()
+                    )
+                })?
+                .into_bytes()
             };
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
