@@ -17,7 +17,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use ibcmd_1c_text::{extract_base64_payload, parse_non_zero_uuid, parse_uuid_field, xml_bool};
+use ibcmd_1c_text::{
+    PALETTE_COLORS_NS, extract_base64_payload, parse_non_zero_uuid, parse_uuid_field, xml_bool,
+};
 use serde::Serialize;
 
 mod mxl_ir;
@@ -1495,7 +1497,7 @@ pub struct MoxelDrawingMembers {
 // would change the payload type of public variants, which is not a lint fix.
 #[allow(clippy::large_enum_variant)]
 pub enum MoxelDrawingKind {
-    /// `Line`, `Rectangle` and `Text`: the tail-less record, which publishes no
+    /// The tail-less shape record, which publishes no
     /// element after `zOrder` and always publishes `pictureSize` `Stretch`.
     Shape(&'static str),
     Picture {
@@ -1504,6 +1506,29 @@ pub enum MoxelDrawingKind {
     },
     Chart(MoxelChart),
     GanttChart(MoxelGanttChart),
+}
+
+/// Stored kind and XML name of shapes with the same tail-less drawing layout.
+/// Platform 8.3.27.2214 stores `{0,21},7,2,8,60,42,3,14,84,3,3,0` for
+/// drawing 3 of `Макеты/Макет1`, published as `Ellipse`.
+const MOXEL_SHAPES: &[(&str, &str)] = &[
+    ("1", "Line"),
+    ("2", "Rectangle"),
+    ("3", "Text"),
+    ("7", "Ellipse"),
+];
+
+/// Stored kind of a tail-less MOXCEL shape with this XML drawing type.
+pub fn moxel_shape_code(xml_type: &str) -> Option<&'static str> {
+    MOXEL_SHAPES
+        .iter()
+        .find_map(|&(code, name)| (name == xml_type).then_some(code))
+}
+
+fn moxel_shape_name(stored_code: &str) -> Option<&'static str> {
+    MOXEL_SHAPES
+        .iter()
+        .find_map(|&(code, name)| (code == stored_code).then_some(name))
 }
 
 /// `GanttChart`'s own wrapper: `{19, field[1..33)}` -- `field[1]` is the same
@@ -2197,7 +2222,7 @@ fn parse_moxel_spreadsheet_text_with_line_trace(
     if !moxel_palette_overrides_are_supported(&fields, object_refs) {
         return Err(MxlDiagnostic::decoder(
             "mxl.decoder.canonical-ir",
-            "native MOXCEL palette override contains an unsupported web colour",
+            "native MOXCEL palette override contains an unsupported colour reference",
         ));
     }
     // A drawing the reader cannot decode is a lost shape, not an absent one:
@@ -5236,58 +5261,40 @@ mod native_font_tests {
 /// row names stays the code itself -- what 8.3.27.2214 writes for every one
 /// of them -- rather than dropping the font and shifting every later index.
 fn moxel_predefined_font_style_ref(index: &str) -> Option<String> {
-    moxel_named_predefined_font_style_ref(index)
-        .map(str::to_owned)
-        .or_else(|| {
-            index
-                .parse::<i32>()
-                .ok()
-                .filter(|code| *code < 0)
-                .map(|code| code.to_string())
-        })
+    moxel_named_predefined_font_style_ref(index).or_else(|| {
+        index
+            .parse::<i32>()
+            .ok()
+            .filter(|code| *code < 0)
+            .map(|code| code.to_string())
+    })
 }
 
-fn moxel_named_predefined_font_style_ref(index: &str) -> Option<&'static str> {
-    match index {
-        "-20" => Some("style:TextFont"),
-        "-30" => Some("style:SmallTextFont"),
-        "-31" => Some("style:NormalTextFont"),
-        "-32" => Some("style:LargeTextFont"),
-        "-33" => Some("style:ExtraLargeTextFont"),
-        // Platform 8.5 standard style fonts (see `ibcmd_1c_vocab::style_item`).
-        "-50" => Some("style:TitleLevel3"),
-        // 8.5.1.1529 ИТК `Reports/ИТК_СравнениеОбъектов/Templates/Макет`
-        // against the 8.3.27.2214 dump of the same template (`-51`).
-        "-51" => Some("style:TitleLevel4"),
-        "-52" => Some("style:TitleLevel5"),
-        "-53" => Some("style:TextLevel1"),
-        "-54" => Some("style:TextLevel2"),
-        "-55" => Some("style:TextLevel3"),
-        "-56" => Some("style:SubtitleLevel1"),
-        "-59" => Some("style:TitleLevel2"),
-        _ => None,
+fn moxel_named_predefined_font_style_ref(index: &str) -> Option<String> {
+    if !matches!(index, "-20" | "-30" | "-31" | "-32" | "-33")
+        && !V85_STYLE_FONT_CODES.contains(&index)
+    {
+        return None;
     }
+    let item = ibcmd_1c_vocab::style_item::font_by_code(index.parse().ok()?)?;
+    Some(format!("style:{}", item.name))
 }
 
 /// Standard style fonts 8.5 names and 8.3.27.2214 writes by code: the
 /// 8.3.27.2214 native trees spell none of them by name (ИТК: -50, -51, -54,
 /// -55, -59), the 8.5.1.1529 ones every one.
-const V85_STYLE_FONT_CODES: [(&str, &str); 8] = [
-    ("TitleLevel2", "-59"),
-    ("TitleLevel3", "-50"),
-    ("TitleLevel4", "-51"),
-    ("TitleLevel5", "-52"),
-    ("TextLevel1", "-53"),
-    ("TextLevel2", "-54"),
-    ("TextLevel3", "-55"),
-    ("SubtitleLevel1", "-56"),
-];
+const V85_STYLE_FONT_CODES: &[&str] = &["-59", "-50", "-51", "-52", "-53", "-54", "-55", "-56"];
+
+fn v85_style_fonts() -> impl Iterator<Item = (&'static str, &'static str)> {
+    V85_STYLE_FONT_CODES.iter().filter_map(|&code| {
+        let item = ibcmd_1c_vocab::style_item::font_by_code(code.parse().ok()?)?;
+        Some((item.name, code))
+    })
+}
 
 /// The codes the 8.5 style-font vocabulary assigns to built-in names.
 pub fn moxel_builtin_style_font_code(name: &str) -> Option<&'static str> {
-    V85_STYLE_FONT_CODES
-        .iter()
-        .find_map(|&(style, code)| (name == style).then_some(code))
+    v85_style_fonts().find_map(|(style, code)| (name == style).then_some(code))
 }
 
 /// A spreadsheet's XML with the 8.5 standard style fonts written by code, as
@@ -5297,7 +5304,7 @@ pub fn with_v85_style_fonts_by_code(
     mut xml: String,
     object_refs: &BTreeMap<String, String>,
 ) -> String {
-    for (name, code) in V85_STYLE_FONT_CODES {
+    for (name, code) in v85_style_fonts() {
         let spelled = format!("<font ref=\"style:{name}\"");
         if !xml.contains(&spelled) {
             continue;
@@ -6806,18 +6813,7 @@ pub fn parse_moxel_drawing(
     let id = fields.get(10)?.trim().parse::<usize>().ok()?;
     let kind_code = fields.get(1)?.trim();
     let (kind, auto_size) = if fields.len() == 12 {
-        let shape = match kind_code {
-            "1" => "Line",
-            "2" => "Rectangle",
-            "3" => "Text",
-            // Kind 7 is an ellipse. Evidence: platform 8.3.27.2214's own
-            // `Макеты/Макет1` stores `{0,21},7,2,8,60,42,3,14,84,3,3,0` as
-            // drawing id 3 and exports it `<drawingType>Ellipse</drawingType>`;
-            // that template carries one drawing of every kind and is the only
-            // measured record with kind 7.
-            "7" => "Ellipse",
-            _ => return None,
-        };
+        let shape = moxel_shape_name(kind_code)?;
         // The tail-less record keeps its own `autoSize` in the slot the picture
         // record spends on `pictureIndex`; all 104 observed records store 0.
         (
@@ -10867,6 +10863,26 @@ pub fn parse_moxel_style_refs(
         return Vec::new();
     };
 
+    // Zeroed Windows slots in the report's base palette are placeholders.
+    // Recover them before applying indexed overrides, whose zero code can
+    // explicitly name ScrollBar.
+    if style_refs.len() >= 5
+        && style_refs.get(2).and_then(|slot| slot.as_deref()) == Some("style:ReportLineColor")
+        && style_refs.get(4).and_then(|slot| slot.as_deref()) == Some("auto")
+    {
+        for index in [0, 1, 3] {
+            let slot = &mut style_refs[index];
+            if slot.as_deref() == Some("windows:ScrollBar") {
+                *slot = None;
+            }
+        }
+        if style_refs.first().is_some_and(Option::is_none)
+            && style_refs.get(1).is_some_and(Option::is_none)
+        {
+            style_refs[1] = Some("style:FormTextColor".to_string());
+        }
+    }
+
     // Overrides are deliberately limited to explicit root containers and are
     // applied only after the bounded base table was located.
     let shapes = root_shapes(fields);
@@ -10885,23 +10901,6 @@ pub fn parse_moxel_style_refs(
                 }
                 style_refs[slot_index] = style_ref;
             }
-        }
-    }
-    // In the report palette the zeroed Windows slots are placeholders, not
-    // `ScrollBar`: the platform publishes `FormTextColor` for slot 1 there.
-    if style_refs.len() >= 5
-        && style_refs.get(2).and_then(|slot| slot.as_deref()) == Some("style:ReportLineColor")
-        && style_refs.get(4).and_then(|slot| slot.as_deref()) == Some("auto")
-    {
-        for slot in &mut style_refs {
-            if slot.as_deref() == Some("windows:ScrollBar") {
-                *slot = None;
-            }
-        }
-        if style_refs.first().is_some_and(Option::is_none)
-            && style_refs.get(1).is_some_and(Option::is_none)
-        {
-            style_refs[1] = Some("style:FormTextColor".to_string());
         }
     }
     style_refs
@@ -11197,18 +11196,24 @@ pub fn parse_moxel_empty_header_footer(text: &str) -> bool {
 }
 
 /// Measured palette-namespace colours retain their revision-four record.
-pub fn moxel_palette_color_record(name: &str) -> Option<String> {
-    let index = ibcmd_1c_vocab::palette::index_of(name)?;
-    Some(format!("{{4,4,{{{index}}},5}}"))
-}
+pub use ibcmd_1c_vocab::palette::encode_native_record as moxel_palette_color_record;
 
 /// The 2.20 spreadsheet export writes the revision-four Gray background as
 /// automatic. The 2.21 export preserves the palette name.
 pub fn with_moxel_2_20_color_defaults(xml: String) -> String {
-    xml.replace(
-        "<backColor>pal:Gray</backColor>",
-        "<backColor>auto</backColor>",
-    )
+    let qualified = format!("<backColor xmlns:pal=\"{PALETTE_COLORS_NS}\">pal:Gray</backColor>");
+    const UNQUALIFIED: &str = "<backColor>pal:Gray</backColor>";
+    const AUTO: &str = "<backColor>auto</backColor>";
+    let xml = if xml.contains(&qualified) {
+        xml.replace(&qualified, AUTO)
+    } else {
+        xml
+    };
+    if xml.contains(UNQUALIFIED) {
+        xml.replace(UNQUALIFIED, AUTO)
+    } else {
+        xml
+    }
 }
 
 pub fn parse_moxel_style_ref_slot(
@@ -12435,7 +12440,7 @@ fn push_moxel_group_header_color_xml(xml: &mut String, tag: &str, color: &str) {
     } else if let Some(name) = color.strip_prefix("pal:") {
         _ = write!(
             xml,
-            "\t<{tag} xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\">pal:{}</{tag}>\r\n",
+            "\t<{tag} xmlns:pal=\"{PALETTE_COLORS_NS}\">pal:{}</{tag}>\r\n",
             XmlText(name)
         );
     } else {
@@ -14172,7 +14177,7 @@ pub fn push_moxel_format_color(xml: &mut String, tag: &str, value: Option<&str>)
         // compiler resolves it through the namespace declared here.
         _ = write!(
             xml,
-            "\t\t<{tag} xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\">pal:{}</{tag}>\r\n",
+            "\t\t<{tag} xmlns:pal=\"{PALETTE_COLORS_NS}\">pal:{}</{tag}>\r\n",
             XmlElementText(name)
         );
     } else {
@@ -15943,6 +15948,62 @@ mod moxel_exact_parity_tests {
                 None,
                 Some("auto".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn report_palette_recovery_preserves_an_explicit_scrollbar_override() {
+        let refs = BTreeMap::new();
+        let fields = [
+            "6",
+            "{3,1,{0}}",
+            "{3,1,{0}}",
+            "{3,3,{-28}}",
+            "{3,1,{0}}",
+            "{3,4,{0}}",
+            "{3,1,{0}}",
+            "{1,3,{3,1,{0}}}",
+        ];
+        let palette = parse_moxel_style_refs(&fields, &refs);
+        assert_eq!(
+            palette,
+            vec![
+                None,
+                Some("style:FormTextColor".to_string()),
+                Some("style:ReportLineColor".to_string()),
+                Some("windows:ScrollBar".to_string()),
+                Some("auto".to_string()),
+                Some("windows:ScrollBar".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn revision_four_background_keeps_its_dialect_spelling() {
+        let refs = BTreeMap::new();
+        let gray = parse_moxel_style_ref_slot("{4,4,{15},5}", &refs).unwrap();
+        let red = parse_moxel_style_ref_slot("{4,4,{2},5}", &refs).unwrap();
+        let mut modern = String::new();
+        push_moxel_format_color(&mut modern, "backColor", gray.as_deref());
+        push_moxel_format_color(&mut modern, "backColor", red.as_deref());
+        push_moxel_format_color(&mut modern, "textColor", gray.as_deref());
+        let namespace = "http://v8.1c.ru/8.1/data/ui/colors/palette";
+        let red_line = format!("\t\t<backColor xmlns:pal=\"{namespace}\">pal:Red</backColor>\r\n");
+        let gray_text =
+            format!("\t\t<textColor xmlns:pal=\"{namespace}\">pal:Gray</textColor>\r\n");
+        assert_eq!(
+            modern,
+            format!(
+                "\t\t<backColor xmlns:pal=\"{namespace}\">pal:Gray</backColor>\r\n{red_line}{gray_text}"
+            )
+        );
+        assert_eq!(
+            with_moxel_2_20_color_defaults(modern),
+            format!("\t\t<backColor>auto</backColor>\r\n{red_line}{gray_text}")
+        );
+        assert_eq!(
+            with_moxel_2_20_color_defaults("<backColor>pal:Gray</backColor>".into()),
+            "<backColor>auto</backColor>"
         );
     }
 

@@ -1472,22 +1472,6 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let picture_size = required_text(drawing, "pictureSize", "drawing")?;
         let head = format!("{{{mask},{format}{members}}}");
         let record = match kind {
-            "Line" | "Rectangle" | "Text" | "Ellipse" => {
-                if picture_size != "Stretch" || drawing.child("pictureIndex").is_some() {
-                    bail!("a {kind} drawing spells a picture");
-                }
-                let code = match kind {
-                    "Line" => 1,
-                    "Rectangle" => 2,
-                    "Text" => 3,
-                    // Ellipse is kind 7 in the same tail-less record. Evidence:
-                    // platform 8.3.27.2214 `Макеты/Макет1` stores
-                    // `{0,21},7,2,8,60,42,3,14,84,3,3,0` for drawing id 3 and
-                    // exports `<drawingType>Ellipse</drawingType>`.
-                    _ => 7,
-                };
-                format!("{{{head},{code},{geometry},{id},{auto_size}}}")
-            }
             "Picture" => {
                 let picture = required_usize(drawing, "pictureIndex", "drawing")?;
                 let picture = if picture == 0 {
@@ -1519,7 +1503,15 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 let (type_uuid, chart) = self.chart(object, kind == "GanttChart")?;
                 format!("{{{head},10,{geometry},{id},{type_uuid},{chart},0}}")
             }
-            other => bail!("a {other} drawing has no writer"),
+            other => {
+                let Some(code) = ibcmd_moxel::moxel_shape_code(other) else {
+                    bail!("a {other} drawing has no writer");
+                };
+                if picture_size != "Stretch" || drawing.child("pictureIndex").is_some() {
+                    bail!("a {kind} drawing spells a picture");
+                }
+                format!("{{{head},{code},{geometry},{id},{auto_size}}}")
+            }
         };
         if kind != "Chart" && kind != "GanttChart" && drawing.child("object").is_some() {
             bail!("a {kind} drawing carries an <object>");

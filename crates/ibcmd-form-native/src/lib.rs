@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ibcmd_1c_text::{encode_base64, format_1c_string as quoted};
-use ibcmd_1c_vocab::{style_item, web_color, windows_color};
+use ibcmd_1c_vocab::{palette, style_item, web_color, windows_color};
 
 /// The namespace every form *item* id lives in.
 ///
@@ -96,7 +96,7 @@ pub fn format_native_color(
     // `pal:<name>`, a platform 8.5 palette colour: space 4 with kind 5, the
     // index the 2.21 spelling names (`ibcmd_1c_vocab::spellings::palette`).
     if let Some(name) = value.strip_prefix("pal:") {
-        return ibcmd_1c_text::encode_palette_color_8_5_1(name);
+        return palette::encode_native_record(name);
     }
     if let Some(name) = value.strip_prefix("win:") {
         let code = windows_color::by_name(name)?;
@@ -108,8 +108,6 @@ pub fn format_native_color(
     }
     style_item_uuid(name).map(|uuid| format!("{{3,3,{{0,{uuid}}}}}"))
 }
-
-pub use ibcmd_1c_text::PALETTE_COLORS_8_5_1;
 
 /// A `<Shortcut>` as a body stores it: `{0,<virtual-key code>,<modifiers>}`,
 /// Shift 4, Ctrl 8 and Alt 16 summed. The inverse of the reader's table,

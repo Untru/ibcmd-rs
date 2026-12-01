@@ -36956,7 +36956,7 @@ fn parse_style_item_properties_from_text(text: &str, uuid: &str) -> Option<Style
             {
                 return Some(StyleItemProperties {
                     item_type,
-                    value_xml: parse_style_font_value_xml(value),
+                    value_xml: parse_style_font_value_xml(value)?,
                 });
             }
             Some(candidate)
@@ -36980,7 +36980,7 @@ fn parse_style_item_properties_from_text(text: &str, uuid: &str) -> Option<Style
         }),
         1 => Some(StyleItemProperties {
             item_type: "Font",
-            value_xml: parse_style_font_value_xml(value),
+            value_xml: parse_style_font_value_xml(value)?,
         }),
         2 => Some(StyleItemProperties {
             item_type: "Border",
@@ -37557,7 +37557,7 @@ fn style_font_member<'a>(
     value
 }
 
-fn parse_style_font_value_xml(value: &str) -> String {
+fn parse_style_font_value_xml(value: &str) -> Option<String> {
     let fields = split_1c_braced_fields(value, 0).unwrap_or_default();
     let font_fields = fields
         .get(3)
@@ -37614,15 +37614,10 @@ fn parse_style_font_value_xml(value: &str) -> String {
             kind_xml = "AutoFont";
         } else {
             kind_xml = "StyleItem";
-            let raw = font_fields.get(3).copied().unwrap_or("{0}");
-            let raw_fields = split_1c_braced_fields(raw, 0).unwrap_or_default();
-            if let Some(code) = raw_fields
-                .first()
-                .and_then(|field| field.trim().parse::<i32>().ok())
-                && let Some(item) = style_item::font_by_code(code)
-            {
-                attrs.push(("ref", format!("style:{}", item.name)));
-            }
+            let raw_fields = split_1c_braced_fields(font_fields.get(3)?, 0)?;
+            let code = raw_fields.first()?.trim().parse::<i32>().ok()?;
+            let item = style_item::font_by_code(code)?;
+            attrs.push(("ref", format!("style:{}", item.name)));
         }
         let mask = font_fields
             .get(2)
@@ -37671,7 +37666,7 @@ fn parse_style_font_value_xml(value: &str) -> String {
         xml.push_str(&format!(" {name}=\"{}\"", escape_xml_text(&value)));
     }
     xml.push_str("/>");
-    xml
+    Some(xml)
 }
 
 fn font_height_xml(raw: Option<&str>) -> Option<String> {
