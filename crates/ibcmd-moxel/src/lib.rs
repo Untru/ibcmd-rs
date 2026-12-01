@@ -11074,6 +11074,15 @@ pub fn moxel_palette_color_record(name: &str) -> Option<String> {
     Some(format!("{{4,4,{{{index}}},5}}"))
 }
 
+/// The 2.20 spreadsheet export writes the revision-four Gray background as
+/// automatic. The 2.21 export preserves the palette name.
+pub fn with_moxel_2_20_color_defaults(xml: String) -> String {
+    xml.replace(
+        "<backColor>pal:Gray</backColor>",
+        "<backColor>auto</backColor>",
+    )
+}
+
 pub fn parse_moxel_style_ref_slot(
     text: &str,
     object_refs: &BTreeMap<String, String>,

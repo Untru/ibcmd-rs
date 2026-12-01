@@ -5,17 +5,7 @@
 //! `{4,4,{<index>},5}` for a `pal:` spelling.
 
 /// The platform 8.5 palette, by the index a colour tuple stores.
-pub const PALETTE_COLORS: &[(&str, u8)] = &[
-    ("FirstBrand", 0),
-    ("SecondBrand", 1),
-    ("Red", 2),
-    ("Orange", 3),
-    ("Yellow", 4),
-    ("Green", 5),
-    ("LightBlue", 6),
-    ("Blue", 7),
-    ("Gray", 15),
-];
+pub use ibcmd_1c_text::PALETTE_COLORS_8_5_1 as PALETTE_COLORS;
 
 /// The palette name a stored index names.
 pub fn by_index(index: u8) -> Option<&'static str> {

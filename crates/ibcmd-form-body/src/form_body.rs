@@ -827,6 +827,9 @@ fn extract_form_body_xml_from_body_detailed_single(
             withhold_form_button_commands_the_form_excludes(&mut command_bar.child_items, excluded);
         }
     }
+    // Ownership uses the stored exclusions; the target profile only controls
+    // which of those exclusions the final XML exposes.
+    retain_form_table_profile_commands(&mut child_items, context.dcs_target_profile.as_str());
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_child_items_cpu_ms +=
             child_item_indexes_cpu_ms + elapsed_ms(started);
@@ -930,7 +933,11 @@ fn extract_form_body_xml_from_body_detailed_single(
         && let Some((kind, _)) = owner_reference.split_once('.')
         && let Some(pairs) = form_dynamic_list_std_attribute_pairs(kind)
     {
-        translate_form_standard_attribute_data_paths(&mut child_items, pairs);
+        translate_form_standard_attribute_data_paths(
+            &mut child_items,
+            pairs,
+            ibcmd_schema::collapse_form_standard_attribute_list_twins(kind),
+        );
     }
     let started = Instant::now();
     let xml = match format_form_body_open_xml_with_dcs_profiles(
@@ -1827,6 +1834,7 @@ pub struct FormCommand {
     pub(super) shortcut: Option<String>,
     pub(super) use_rights: Option<FormRightsSetting>,
     pub(super) action: String,
+    pub(super) extra_actions: Vec<String>,
     pub(super) representation: Option<&'static str>,
     pub(super) functional_options: Vec<String>,
     pub(super) modifies_saved_data: Option<bool>,
@@ -1873,6 +1881,7 @@ pub(super) struct FormExtendedTooltipTitle {
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub(super) struct FormExtendedTooltip {
+    pub(super) border: Option<FormControlBorder>,
     pub(super) id: String,
     pub(super) name: String,
     pub(super) display_importance: Option<&'static str>,
@@ -1924,6 +1933,7 @@ impl FormExtendedTooltip {
             || self.text_color.is_some()
             || self.back_color.is_some()
             || self.border_color.is_some()
+            || self.border.is_some()
             || self.font_xml.is_some()
             || self.title.is_some()
             || self.title_height.is_some()
@@ -8653,13 +8663,28 @@ pub fn form_dynamic_list_std_attribute_pairs(
 }
 
 /// The platform writes a standard attribute of the form's owner by its
-/// canonical (English) name; a stored item name is localized.
+/// canonical (English) name; a stored item name is localized. A dynamic-list
+/// twin may use the primary name alone. Native catalog forms retain both
+/// names for unresolved columns with a stored localized twin.
 fn translate_form_standard_attribute_data_paths(
     items: &mut [FormChildItem],
     pairs: &[(&str, &str)],
+    collapse_list_twins: bool,
 ) {
     for item in items {
         let translated = item.data_path.as_deref().and_then(|path| {
+            if collapse_list_twins
+                && let Some(body) = path.strip_prefix('~')
+                && let Some((primary, secondary)) = body.split_once('~')
+                && primary.rsplit_once('.').map(|(prefix, _)| prefix)
+                    == secondary.rsplit_once('.').map(|(prefix, _)| prefix)
+                && primary
+                    .rsplit_once('.')
+                    .map(|(_, terminal)| terminal)
+                    .is_some_and(|terminal| pairs.iter().any(|(_, english)| *english == terminal))
+            {
+                return Some(primary.to_string());
+            }
             let rest = path.strip_prefix("Объект.")?;
             if rest.contains('.') {
                 return None;
@@ -8672,7 +8697,11 @@ fn translate_form_standard_attribute_data_paths(
         if let Some(translated) = translated {
             item.data_path = Some(translated);
         }
-        translate_form_standard_attribute_data_paths(&mut item.child_items, pairs);
+        translate_form_standard_attribute_data_paths(
+            &mut item.child_items,
+            pairs,
+            collapse_list_twins,
+        );
     }
 }
 
@@ -8823,7 +8852,8 @@ pub fn form_dynamic_list_main_table_auto_fields(
     } else {
         "Ссылка"
     };
-    if let Some(alias) = &main_table_alias
+    if ibcmd_form_schema::form_dynamic_list_aliased_reference_suppresses_auto_fields(kind)
+        && let Some(alias) = &main_table_alias
         && form_dynamic_list_reference_alias_loses_key(selection, alias, reference_name)
     {
         return Some(BTreeSet::new());
@@ -10984,24 +11014,20 @@ fn parse_form_command_with_items(
         .get(1)
         .and_then(|value| parse_non_zero_uuid(value.trim()))?;
     let name = parse_1c_quoted_string_with_len(fields.get(2)?.trim())?.0;
-    let mut action = parse_1c_quoted_string_with_len(fields.get(8)?.trim())?.0;
-    // A command whose own action slot is empty is bound only by its later
-    // bindings, and the platform writes the first of those as the `<Action>`.
-    if action.is_empty() {
-        let (start, count) = schema.extra_action_slots();
-        for index in 0..count {
-            let Some(extra) = fields
-                .get(start + index * 2)
-                .and_then(|field| parse_1c_quoted_string_with_len(field.trim()))
-                .map(|(handler, _)| handler)
-                .filter(|handler| !handler.is_empty())
-            else {
-                continue;
-            };
-            action = extra;
-            break;
-        }
-    }
+    let action = parse_1c_quoted_string_with_len(fields.get(8)?.trim())?.0;
+    let (start, count) = schema.extra_action_slots();
+    let mut extra_actions = (0..count)
+        .filter_map(|index| fields.get(start + index * 2))
+        .filter_map(|field| parse_1c_quoted_string_with_len(field.trim()))
+        .map(|(handler, _)| handler)
+        .filter(|handler| !handler.is_empty())
+        .collect::<Vec<_>>();
+    // The platform publishes the first extra binding when the primary slot is empty.
+    let action = if action.is_empty() && !extra_actions.is_empty() {
+        extra_actions.remove(0)
+    } else {
+        action
+    };
     if id.is_empty() || name.is_empty() {
         return None;
     }
@@ -11061,6 +11087,7 @@ fn parse_form_command_with_items(
             .and_then(|field| parse_form_rights_setting(field, object_refs))
             .flatten(),
         action,
+        extra_actions,
         call_type: None,
         representation: parse_form_command_representation(fields.get(9).copied()),
         functional_options: fields
@@ -14510,14 +14537,12 @@ fn parse_form_child_item_with_metadata_owners(
     });
     let table_bound_to_value_table = bound_attribute_id
         .is_some_and(|id| owner_scoped_bindings.value_table_attribute_ids.contains(id));
-    let table_bound_to_tabular_section = table_schema.is_some()
-        && fields.get(11).is_some_and(|slot| {
+    let table_bound_to_tabular_section = table_schema.is_some_and(|schema| {
+        fields.get(schema.data_path_slot()).is_some_and(|slot| {
             split_1c_braced_fields(slot.trim(), 0)
-                .and_then(|parts| match parts.as_slice() {
-                    [binding_code, _, terminal] if binding_code.trim().parse::<u8>() == Ok(2) => {
-                        split_1c_braced_fields(terminal.trim(), 0)
-                    }
-                    _ => None,
+                .and_then(|parts| {
+                    let terminal = schema.two_member_data_path_terminal(&parts)?;
+                    split_1c_braced_fields(terminal.trim(), 0)
                 })
                 .and_then(|terminal| match terminal.as_slice() {
                     [_, uuid] => parse_non_zero_uuid(uuid.trim()),
@@ -14527,7 +14552,8 @@ fn parse_form_child_item_with_metadata_owners(
                 .is_some_and(|reference| {
                     ibcmd_form_schema::is_tabular_section_object_ref(reference)
                 })
-        });
+        })
+    });
     let mut item = FormChildItem {
         tag,
         id: id.to_string(),
@@ -16674,19 +16700,21 @@ fn parse_form_child_item_with_metadata_owners(
         },
         addition_source_item: if tag.ends_with("Addition") {
             fields.get(19).and_then(|field| {
-                parse_form_search_addition_source_item(field, table_name_by_id).or_else(|| {
-                    // A view-status addition owned by a PDF viewer field names
-                    // that field, not a table, so the table-only index cannot
-                    // answer it. Slot 19 holds `{<owner id>,1}` on all five such
-                    // additions of UT 11.5.27.75 and the id is the owning
-                    // `PDFDocumentField`'s own, which is what the platform
-                    // writes in `<AdditionSource><Item>`. The wider item index is
-                    // consulted only under that owner, so no addition that the
-                    // table index already answers changes hands.
-                    (parent_tag == Some("PDFDocumentField"))
-                        .then(|| parse_form_search_addition_source_item(field, item_name_by_id))
-                        .flatten()
-                })
+                parse_form_search_addition_source_item(field, table_name_by_id)
+                    .or_else(|| {
+                        // A view-status addition owned by a PDF viewer field names
+                        // that field, not a table, so the table-only index cannot
+                        // answer it. Slot 19 holds `{<owner id>,1}` on all five such
+                        // additions of UT 11.5.27.75 and the id is the owning
+                        // `PDFDocumentField`'s own, which is what the platform
+                        // writes in `<AdditionSource><Item>`. The wider item index is
+                        // consulted only under that owner, so no addition that the
+                        // table index already answers changes hands.
+                        (parent_tag == Some("PDFDocumentField"))
+                            .then(|| parse_form_search_addition_source_item(field, item_name_by_id))
+                            .flatten()
+                    })
+                    .or_else(|| parse_form_search_string_non_table_source(field, item_name_by_id))
             })
         } else {
             None
@@ -21572,6 +21600,23 @@ pub(super) fn parse_form_search_addition_source_item(
     table_name_by_id.get(table_id).cloned()
 }
 
+// The native search-string source can name a non-table item, including another
+// search string's context menu. The stored pair identifies its item and source type.
+fn parse_form_search_string_non_table_source(
+    field: &str,
+    item_name_by_id: &BTreeMap<String, String>,
+) -> Option<String> {
+    let fields = split_1c_braced_fields(field.trim(), 0)?;
+    let [id, source_type] = fields.as_slice() else {
+        return None;
+    };
+    let id = id.trim();
+    if source_type.trim().parse::<u32>().ok()? != 0 || id.parse::<u64>().ok()? == 0 {
+        return None;
+    }
+    item_name_by_id.get(id).cloned()
+}
+
 /// FORM-TABLE-REPRESENTATION-01 (probe FE1, ninth lab session, two
 /// deterministic rounds, wrapper-55 `Table` items): raw `"1"` is the
 /// platform's own "Representation not set" sentinel -- native XML omits
@@ -23477,6 +23522,13 @@ pub(super) fn parse_form_child_item_extended_tooltip(
         tooltip.border_color = options
             .get(FormExtendedTooltipSchema::BORDER_COLOR_OPTION_SLOT)
             .and_then(|field| parse_form_control_color(field.trim(), object_refs));
+        tooltip.border = parse_form_control_border(
+            nested.first()?.trim(),
+            nested,
+            "ExtendedTooltip",
+            0,
+            schema.border_discriminator(nested),
+        );
         tooltip.width = extract_form_dimension(nested, schema.width_slot());
         tooltip.auto_max_width = match nested
             .get(schema.auto_max_width_slot())
@@ -30341,6 +30393,15 @@ fn retain_form_table_list_owned_commands(
     }
 }
 
+fn retain_form_table_profile_commands(items: &mut [FormChildItem], xml_profile: &str) {
+    for item in items {
+        item.command_set_excluded_commands.retain(|command| {
+            FormTableSchema::writes_item_excluded_command(item.tag, command, xml_profile)
+        });
+        retain_form_table_profile_commands(&mut item.child_items, xml_profile);
+    }
+}
+
 /// What one `<Table>` of the built item tree answers about the standard
 /// commands it owns.
 ///
@@ -32764,11 +32825,18 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 xml.push_str("\t\t\t</Picture>\r\n");
             }
             if !command.action.is_empty() {
-                xml.push_str(&format!(
-                    "\t\t\t<Action{}>{}</Action>\r\n",
-                    format_form_call_type_attribute(command.call_type),
-                    escape_xml_text(&command.action)
-                ));
+                ibcmd_form_schema::append_form_command_action_xml(
+                    &mut xml,
+                    &format_form_call_type_attribute(command.call_type),
+                    &escape_xml_text(&command.action),
+                );
+            }
+            for action in &command.extra_actions {
+                ibcmd_form_schema::append_form_command_action_xml(
+                    &mut xml,
+                    "",
+                    &escape_xml_text(action),
+                );
             }
             if !command.functional_options.is_empty() {
                 xml.push_str("\t\t\t<FunctionalOptions>\r\n");
@@ -33771,7 +33839,11 @@ fn format_form_control_colors_xml(item: &FormChildItem, indent: usize) -> String
 }
 
 fn format_form_control_border_xml(item: &FormChildItem, indent: usize) -> String {
-    let Some(border) = item.control_border else {
+    format_form_control_border(item.control_border, indent)
+}
+
+fn format_form_control_border(border: Option<FormControlBorder>, indent: usize) -> String {
+    let Some(border) = border else {
         return String::new();
     };
     let tab = "\t".repeat(indent);
@@ -37800,6 +37872,9 @@ fn format_form_extended_tooltip_property_xml(
             .as_ref()
             .map(|value| format!("{tab}<BackColor>{}</BackColor>\r\n", escape_xml_text(value)))
             .unwrap_or_default(),
+        FormExtendedTooltipXmlProperty::Border => {
+            format_form_control_border(tooltip.border, indent)
+        }
         FormExtendedTooltipXmlProperty::BorderColor => tooltip
             .border_color
             .as_ref()
