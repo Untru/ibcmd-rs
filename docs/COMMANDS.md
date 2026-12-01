@@ -531,13 +531,19 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 
 ### Что пока не поддерживается
 
+Полный реестр команд по File / PostgreSQL / MSSQL, внешних зависимостей
+и оставшейся работы: [аудит независимости #817](apply/native-dependency-audit.md).
+Загрузка в `ConfigSave` не означает применения схемы; собственный полный
+цикл без платформы остаётся открытой приёмкой этой задачи.
+
 Остальные команды и режимы штатного `ibcmd` разбираются и отвечают
 сообщением «… не поддерживается в этой версии ibcmd-rs (планируется в
 следующих)» с кодом 1; штатный `ibcmd` вместо них не запускается:
 
 - режимы `server`, `eventlog`, `config`, `extension`, `mobile-app`,
   `mobile-client`, `session`, `lock`, `binary-data-storage`;
-- команды `infobase create`, `dump`, `restore`, `clear`, `replicate`;
+- команды `infobase dump`, `restore`, `clear`, `replicate`; опция `--apply`
+  команды `infobase create`;
 - `infobase config check`, `reset`, `repair`,
   `support`, `data-separation`, `extension`, `generation-id`, `sign`;
 - `infobase config export all-extensions` и

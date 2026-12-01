@@ -4,8 +4,8 @@
 //! configuration tables (`CONFIG`, `CONFIGSAVE`, `PARAMS`, …).
 //!
 //! Writing: [`open_for_write`] locks a closed infobase and holds the lock
-//! until [`WriteSession::replace`] has replaced every row of one configuration
-//! table (`CONFIGSAVE` for an import). The change is made in a copy, read back
+//! until [`WriteSession::replace_tables`] has replaced the requested configuration
+//! tables (`CONFIGSAVE` for an import). The change is made in one copy, read back
 //! and checked, the original is kept as `<data file>.ibcmd-rs.bak` and the copy
 //! takes its place by a rename.
 //!
@@ -570,16 +570,49 @@ impl WriteSession {
         self,
         table: &str,
         rows: &[ConfigRow],
-        mut check: impl FnMut(&fs::Metadata) -> Result<()>,
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
     ) -> Result<ReplaceReport> {
+        self.replace_tables_guarded(&[(table, rows)], check)
+            .map(|mut reports| reports.remove(0))
+    }
+
+    /// Replaces several CONFIG-family tables in one verified file generation.
+    /// Reports retain request order and share one pre-batch backup and the
+    /// initial/final page counts. A failure in any target publishes none of them.
+    pub fn replace_tables(
+        self,
+        replacements: &[(&str, &[ConfigRow])],
+    ) -> Result<Vec<ReplaceReport>> {
+        self.replace_tables_guarded(replacements, |_| Ok(()))
+    }
+
+    /// Checks the actual locked descriptor before work and once again before
+    /// publishing the complete batch. Both gates cover all requested tables.
+    pub fn replace_tables_guarded(
+        self,
+        replacements: &[(&str, &[ConfigRow])],
+        mut check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
         check(&self.file.metadata()?)?;
         self.check_binding()?;
-        if !CONFIG_TABLES.contains(&table) {
-            return Err(Error::Refused(format!(
-                "Запись таблицы {table} не поддерживается"
-            )));
+        if replacements.is_empty() {
+            return Err(Error::Refused("Набор заменяемых таблиц пуст".into()));
         }
-        let target = config_table(&self.tables, table)?;
+        let mut names = BTreeSet::new();
+        let mut targets = Vec::with_capacity(replacements.len());
+        for (table, rows) in replacements {
+            if !CONFIG_TABLES.contains(table) {
+                return Err(Error::Refused(format!(
+                    "Запись таблицы {table} не поддерживается"
+                )));
+            }
+            if !names.insert(*table) {
+                return Err(Error::Refused(format!(
+                    "Таблица {table} указана для замены повторно"
+                )));
+            }
+            targets.push((config_table(&self.tables, table)?, *rows));
+        }
         let work = sibling(&self.path, WORK_SUFFIX);
         let backup = sibling(&self.path, BACKUP_SUFFIX);
         let mut copy = match self.paths.create_new(&work, true) {
@@ -593,7 +626,7 @@ impl WriteSession {
             }
             Err(err) => return Err(Error::Io(err)),
         };
-        let result = self.write_copy(&target, rows, &mut copy, &backup);
+        let result = self.write_copy(&targets, &mut copy, &backup);
         let report = match result {
             Ok(report) => report,
             Err(err) => {
@@ -666,18 +699,18 @@ impl WriteSession {
 
     fn write_copy(
         &self,
-        target: &Table,
-        rows: &[ConfigRow],
+        targets: &[(Table, &[ConfigRow])],
         copy: &mut File,
         backup: &Path,
-    ) -> Result<ReplaceReport> {
+    ) -> Result<Vec<ReplaceReport>> {
         let mut original = &self.file;
         original.seek(SeekFrom::Start(0))?;
         keep_owner_and_mode(&self.file, copy, &self.path)?;
         self.copy_checked(&mut original, copy)?;
 
-        // The table's pages are its own: nothing else would change with them.
-        let (pages_before, rows_before, others) = {
+        // Original page owners protect unrequested tables and also keep two
+        // requested tables from writing into each other's existing objects.
+        let (pages_before, rows_before, mut owners, target_owners) = {
             let mut pager = self.pager(&self.file)?;
             // Owner of every page, as an index into `names`: a few bytes a page
             // whatever the size of the infobase.
@@ -699,36 +732,43 @@ impl WriteSession {
             for page in object::Object::open(&mut pager, 2)?.owned_pages() {
                 claim(page, 1, &names)?;
             }
-            let mut target_owner = u32::MAX;
+            let mut target_owners = BTreeMap::new();
             for t in self.tables.values() {
                 let owner = names.len() as u32;
                 names.push(format!("таблице {}", t.name));
-                if t.name == target.name {
-                    target_owner = owner;
+                if targets.iter().any(|(target, _)| target.name == t.name) {
+                    target_owners.insert(t.name.clone(), owner);
                 }
                 for page in config::table_pages(&mut pager, t)? {
                     claim(page, owner, &names)?;
                 }
             }
-            let rows_before = config::read_records(&mut pager, target, false)?.len();
-            let others: BTreeSet<u32> = owners
+            let rows_before = targets
                 .iter()
-                .filter(|(_, owner)| **owner != target_owner)
-                .map(|(page, _)| *page)
-                .collect();
-            (pager.page_count(), rows_before, others)
+                .map(|(target, _)| Ok(config::read_records(&mut pager, target, false)?.len()))
+                .collect::<Result<Vec<_>>>()?;
+            (pager.page_count(), rows_before, owners, target_owners)
         };
 
         let mut pager = self.pager(&*copy)?;
-        let written_pages = config::replace(&mut pager, target, rows, self.collation)?;
+        let mut written_pages = BTreeSet::new();
+        for (target, rows) in targets {
+            let owner = target_owners[&target.name];
+            let pages = config::replace(&mut pager, target, rows, self.collation)?;
+            for page in pages {
+                if owners.get(&page).is_some_and(|previous| *previous != owner) {
+                    return Err(Error::Corrupt(format!(
+                        "Проверка записи: таблица {} заняла чужую страницу {page}",
+                        target.name
+                    )));
+                }
+                // Include appended pages so subsequent targets cannot claim them.
+                owners.insert(page, owner);
+                written_pages.insert(page);
+            }
+        }
         pager.sync()?;
         let pages_after = pager.page_count();
-        if let Some(page) = written_pages.iter().find(|page| others.contains(page)) {
-            return Err(Error::Corrupt(format!(
-                "Проверка записи: таблица {} заняла чужую страницу {page}",
-                target.name
-            )));
-        }
 
         // Every page the write did not own is the original's, byte for byte.
         let mut before = self.pager(&self.file)?;
@@ -742,33 +782,34 @@ impl WriteSession {
             pager.read_page_into(page, &mut b)?;
             if a != b {
                 return Err(Error::Corrupt(format!(
-                    "Проверка записи: изменилась страница {page}, не принадлежащая таблице {}",
-                    target.name
+                    "Проверка записи: изменилась страница {page}, не принадлежащая заменяемым таблицам"
                 )));
             }
         }
 
-        // The table and its index read back as written, through the copy.
+        // Verify every target after the LAST write, including earlier targets.
         let (_, tables) = descr::read_tables(&mut pager)?;
-        let written = read_rows(&mut pager, &tables, &target.name, true)?;
-        if written.len() != rows.len() || written.iter().zip(rows).any(|(a, b)| a != b) {
-            return Err(Error::Corrupt(format!(
-                "Проверка записи: таблица {} прочиталась не так, как записана",
-                target.name
-            )));
+        let mut reports = Vec::with_capacity(targets.len());
+        for ((target, rows), rows_before) in targets.iter().zip(rows_before) {
+            let written = read_rows(&mut pager, &tables, &target.name, true)?;
+            if written.len() != rows.len() || written.iter().zip(*rows).any(|(a, b)| a != b) {
+                return Err(Error::Corrupt(format!(
+                    "Проверка записи: таблица {} прочиталась не так, как записана",
+                    target.name
+                )));
+            }
+            verify_index(&mut pager, &tables, &target.name, self.collation)?;
+            reports.push(ReplaceReport {
+                table: target.name.clone(),
+                rows_before,
+                rows_after: rows.len(),
+                bytes_after: rows.iter().map(|r| r.binary.len() as u64).sum(),
+                pages_before,
+                pages_after,
+                backup: backup.to_path_buf(),
+            });
         }
-        verify_index(&mut pager, &tables, &target.name, self.collation)?;
-        drop(pager);
-
-        Ok(ReplaceReport {
-            table: target.name.clone(),
-            rows_before,
-            rows_after: rows.len(),
-            bytes_after: rows.iter().map(|r| r.binary.len() as u64).sum(),
-            pages_before,
-            pages_after,
-            backup: backup.to_path_buf(),
-        })
+        Ok(reports)
     }
 }
 
