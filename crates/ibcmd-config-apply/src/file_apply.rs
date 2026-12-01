@@ -1,6 +1,14 @@
 //! Configuration publication in a closed File base, without platform executables.
 
 mod initial;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "typed structural publisher integration is a separate increment"
+    )
+)]
+mod migration;
 mod tables;
 
 use std::path::{Path, PathBuf};

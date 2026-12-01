@@ -548,6 +548,15 @@ impl WriteSession {
         general::read(&mut self.pager(&self.file)?, table)
     }
 
+    /// Validate existing general indexes through the descriptor holding the lock.
+    pub fn verify_table_indexes(&mut self, table: &str) -> Result<usize> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
+        general::verify(&mut self.pager(&self.file)?, table, self.collation)
+    }
+
     /// Row headers of a configuration table, without the binary data.
     pub fn config_headers(&mut self, table: &str) -> Result<Vec<ConfigRow>> {
         let mut pager = self.pager(&self.file)?;

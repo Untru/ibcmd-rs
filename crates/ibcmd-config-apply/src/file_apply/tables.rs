@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Field, FieldKind, IndexDefinition, IndexField, TableDefinition};
 
 use crate::restructure::schema::{
-    Column, DbSchema, FieldEntry, PhysicalTable, SqlType, TableView, field_columns,
+    Column, DbSchema, FieldEntry, IndexDef, PhysicalTable, SqlType, TableView,
+    declared_indexes_lossless, field_columns, implicit_indexes,
 };
 
 pub(super) fn definitions(schema: &[u8], tables: &[PhysicalTable]) -> Result<Vec<TableDefinition>> {
@@ -115,7 +116,26 @@ fn index_fields(fields: &[Field], columns: &[String]) -> Result<Vec<IndexField>>
         .collect()
 }
 
-fn definition(schema: &DbSchema, table: &PhysicalTable) -> Result<TableDefinition> {
+fn native_indexes(schema: &DbSchema, name: &str) -> Result<Vec<IndexDef>> {
+    for entry in schema.tables() {
+        let owner = TableView::new(entry)?;
+        if name == format!("_{}", owner.name()) {
+            let mut indexes = declared_indexes_lossless(&owner, None)?;
+            indexes.extend(implicit_indexes(&owner, None)?);
+            return Ok(indexes);
+        }
+        for sub in owner.subtables()? {
+            if name == format!("_{}_{}", owner.name(), sub.name()) {
+                let mut indexes = implicit_indexes(&sub, Some(&owner))?;
+                indexes.extend(declared_indexes_lossless(&sub, Some(&owner))?);
+                return Ok(indexes);
+            }
+        }
+    }
+    anyhow::bail!("File table {name} has no lossless index source")
+}
+
+pub(super) fn definition(schema: &DbSchema, table: &PhysicalTable) -> Result<TableDefinition> {
     let source = source_fields(schema, &table.name)?;
     let fields = table
         .columns
@@ -130,7 +150,10 @@ fn definition(schema: &DbSchema, table: &PhysicalTable) -> Result<TableDefinitio
             fields: index_fields(&fields, std::slice::from_ref(primary))?,
         });
     }
-    for index in &table.indexes {
+    for index in native_indexes(schema, &table.name)?
+        .iter()
+        .filter(|index| !index.name.is_empty())
+    {
         ensure!(
             !index.name.is_empty(),
             "a created File index has no native name"
