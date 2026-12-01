@@ -46,24 +46,15 @@ def bounded_lines(stream):
         yield line
 
 
-def verify_snapshot(root):
-    root = Path(root).resolve()
-    if (root / 'incomplete.json').exists():
-        raise ValueError('snapshot is incomplete')
-    with (root / 'meta.json').open('rb') as stream:
-        raw = stream.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
-        raise ValueError('metadata exceeds 1 MiB')
-    meta = json.loads(raw)
-    if not isinstance(meta, dict):
-        raise ValueError('snapshot metadata must be an object')
-    if meta.get('strict_physical') is not True or meta.get('physical_format') != 'file-parts-v1':
+def file_table_inventory(meta, columns_path):
+    """Validate the complete strict file-layout inventory without reading blobs."""
+    if not isinstance(meta, dict) or meta.get('strict_physical') is not True or meta.get('physical_format') != 'file-parts-v1':
         raise ValueError('complete strict physical snapshot required')
     tables = meta.get('physical_tables')
     if not isinstance(tables, dict) or len(tables) > 10000:
         raise ValueError('bounded physical table inventory required')
     columns = {}
-    with (root/'columns.tsv').open(encoding='utf-8-sig', newline='') as stream:
+    with Path(columns_path).open(encoding='utf-8-sig', newline='') as stream:
         for row in csv.DictReader(bounded_lines(stream), delimiter='\t'):
             if row['column'] not in ('FileName', 'PartNo', 'BinaryData'):
                 continue
@@ -76,7 +67,7 @@ def verify_snapshot(root):
     # and duplicate names, without accumulating generic-table column metadata.
     known = {'FileName', 'PartNo', 'Creation', 'Modified', 'Attributes', 'DataSize', 'BinaryData'}
     complete_columns = {key: [] for key in file_keys}
-    with (root/'columns.tsv').open(encoding='utf-8-sig', newline='') as stream:
+    with Path(columns_path).open(encoding='utf-8-sig', newline='') as stream:
         for row in csv.DictReader(bounded_lines(stream), delimiter='\t'):
             key = (row['schema'], row['table'])
             if key in complete_columns:
@@ -91,6 +82,31 @@ def verify_snapshot(root):
     file_tables = [name for _, name in file_keys]
     if len(file_tables) != len(set(file_tables)) or set(file_tables) != set(tables):
         raise ValueError('physical table inventory disagrees with complete columns')
+    for name, counters in tables.items():
+        if not isinstance(name, str) or '/' in name or '\\' in name or name in ('.', '..'):
+            raise ValueError('invalid physical table path')
+        if not isinstance(counters, dict):
+            raise ValueError('physical counters must be an object')
+        if any(type(counters.get(key)) is not int or counters[key] < 0
+               for key in ('rows', 'files', 'payload_bytes')):
+            raise ValueError('invalid physical counters')
+    return tables
+
+
+def verify_snapshot(root):
+    root = Path(root).resolve()
+    if (root / 'incomplete.json').exists():
+        raise ValueError('snapshot is incomplete')
+    with (root / 'meta.json').open('rb') as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError('metadata exceeds 1 MiB')
+    meta = json.loads(raw)
+    if not isinstance(meta, dict):
+        raise ValueError('snapshot metadata must be an object')
+    if meta.get('strict_physical') is not True or meta.get('physical_format') != 'file-parts-v1':
+        raise ValueError('complete strict physical snapshot required')
+    tables = file_table_inventory(meta, root/'columns.tsv')
     required, total_rows, total_bytes = {}, 0, 0
     for name, expected in tables.items():
         path = root / 'physical' / (name + '.tsv')
