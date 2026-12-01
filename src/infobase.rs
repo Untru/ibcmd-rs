@@ -462,8 +462,8 @@ fn export_config_report_policy(
         if !native_versions {
             crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
         }
-    } else {
-        prepare_output_dir(&output_dir, overwrite)?;
+    } else if !overwrite {
+        prepare_output_dir(&output_dir, false)?;
     }
     let mut dump_args = dump_args(
         config,
@@ -477,6 +477,7 @@ fn export_config_report_policy(
     );
     dump_args.base = base.map(Path::to_path_buf);
     dump_args.sync = sync;
+    dump_args.overwrite = overwrite;
     dump_args.chart_series_names = chart_series_names;
     let dump = crate::mssql_dump::dump_config_with(
         &dump_args,
