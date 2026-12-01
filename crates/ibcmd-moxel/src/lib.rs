@@ -11223,11 +11223,28 @@ pub fn with_moxel_2_20_color_defaults(xml: String) -> String {
     } else {
         xml
     };
-    if xml.contains(">pal:") {
+    if moxel_has_palette_colour(&xml) {
         xml
     } else {
         xml.replacen(&binding, "", 1)
     }
+}
+
+fn moxel_has_palette_colour(xml: &str) -> bool {
+    xml.match_indices(">pal:").any(|(end, _)| {
+        let Some(start) = xml[..end].rfind('<') else {
+            return false;
+        };
+        let Some(tag) = xml[start + 1..end].split_ascii_whitespace().next() else {
+            return false;
+        };
+        matches!(
+            tag,
+            "borderColor" | "textColor" | "backColor" | "patternColor"
+        ) || MOXEL_GROUP_HEADER_COLOR_ROLES
+            .iter()
+            .any(|&(colour_tag, _)| colour_tag == tag)
+    })
 }
 
 pub fn parse_moxel_style_ref_slot(
@@ -16070,11 +16087,11 @@ mod moxel_exact_parity_tests {
         assert!(legacy.contains("<backColor>auto</backColor>"));
         assert!(legacy.contains("<backColor>pal:Red</backColor>"));
         let gray_only = format!(
-            "<document xmlns:pal=\"{namespace}\"><backColor>pal:Gray</backColor></document>"
+            "<document xmlns:pal=\"{namespace}\"><backColor>pal:Gray</backColor><v8:content>pal:cell text</v8:content></document>"
         );
         assert_eq!(
             with_moxel_2_20_color_defaults(gray_only),
-            "<document><backColor>auto</backColor></document>"
+            "<document><backColor>auto</backColor><v8:content>pal:cell text</v8:content></document>"
         );
         assert_eq!(
             with_moxel_2_20_color_defaults("<backColor>pal:Gray</backColor>".into()),
