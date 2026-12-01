@@ -2868,8 +2868,12 @@ fn write_source_asset_inner(
             // of one 8.3.27 corpus, `ExchangePlans/ОбменССайтом/Templates/
             // СхемаВыгрузкиЗаказов` among them). Dropped only while nothing
             // in the document uses the `pal:` prefix.
-            let content = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
-                ibcmd_xml::palette::strip_unused_palette_namespace(content)
+            let (content, picture) = if context.source_version == InfobaseConfigSourceVersion::V2_20
+            {
+                (
+                    ibcmd_xml::palette::strip_unused_palette_namespace(content),
+                    None,
+                )
             } else {
                 // 8.5 names the kind of a settings picture
                 // (`dcs_2_21::with_8_5_picture_values`).
@@ -2879,14 +2883,17 @@ fn write_source_asset_inner(
                         asset.primary_path.display()
                     )
                 })?;
-                super::dcs_2_21::with_8_5_picture_values(&text, context.object_refs)
+                let text = super::dcs_2_21::with_8_5_picture_values(&text, context.object_refs)
                     .with_context(|| {
                         format!(
                             "failed to write the 8.5 picture values of source asset {}",
                             asset.primary_path.display()
                         )
-                    })?
-                    .into_bytes()
+                    })?;
+                match super::dcs_2_21::extract_absolute_png_values(&text)? {
+                    Some((xml, png)) => (xml.into_bytes(), Some(png)),
+                    None => (text.into_bytes(), None),
+                }
             };
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
@@ -2898,6 +2905,13 @@ fn write_source_asset_inner(
             context
                 .output
                 .write_xml(&path, content, context.source_version)?;
+            if let Some(png) = picture {
+                let directory = path.with_extension("");
+                context.output.create_dir_all(&directory)?;
+                context
+                    .output
+                    .write(directory.join(ibcmd_schema::DCS_PICTURE_PNG_FILE), png)?;
+            }
         }
         SourceAssetKind::WsDefinition => {
             let inflated = inflate_raw_deflate(bytes).with_context(|| {
@@ -3418,7 +3432,9 @@ fn write_source_asset_inner(
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
-                super::moxel_entry::with_v85_style_fonts_by_code(xml, context.object_refs)
+                super::moxel_entry::with_moxel_2_20_color_defaults(
+                    super::moxel_entry::with_v85_style_fonts_by_code(xml, context.object_refs),
+                )
             } else {
                 xml
             };
@@ -3871,17 +3887,27 @@ fn parse_help_blob_inner(bytes: &[u8], allow_empty_template: bool) -> Option<Hel
             index += 1;
             let sanitized = sanitize_source_path_segment(&file_name);
             let trimmed = sanitized.trim_end_matches(['.', ' ']);
+            let output_name = if trimmed.is_empty() {
+                "Unnamed"
+            } else {
+                trimmed
+            }
+            .to_owned();
+            if files
+                .iter()
+                .any(|file: &HelpFile| file.file_name.eq_ignore_ascii_case(&output_name))
+            {
+                return None;
+            }
             files.push(HelpFile {
-                file_name: if trimmed.is_empty() {
-                    "Unnamed".to_string()
-                } else {
-                    trimmed.to_string()
-                },
+                file_name: output_name,
                 content: decode_base64_mime(payload)?,
             });
         }
     }
 
+    // Native normalizes attachment filenames while retaining the HTML's own
+    // URL spelling, including trailing dots. Do not rewrite the stored pages.
     Some(HelpContent { pages, files })
 }
 
@@ -6221,6 +6247,52 @@ mod help_attachment_tests {
     use super::*;
     use flate2::{Compression, write::DeflateEncoder};
     use std::io::Write;
+
+    #[test]
+    fn review_help_attachment_filename_sanitization_preserves_stored_html() {
+        use std::io::Write;
+        let html = r#"<img src="_files/Картинка1."><a href='_files/Картинка1.'>x</a><img src="_files/Картинка1.?v=1"><a href='_files/Картинка1.#anchor'>a</a><img src="_files/img.png">"#;
+        let raw = format!(
+            r#"{{5,1,"ru",{{#base64:{}}},2,"Картинка1.",0,{{#base64:iVBORw0K}},"img.png",0,{{#base64:iVBORw0K}}}}"#,
+            ibcmd_1c_text::encode_base64(html.as_bytes())
+        );
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let help = parse_help_blob(&encoder.finish().unwrap()).unwrap();
+        assert_eq!(
+            help.files
+                .iter()
+                .map(|f| f.file_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Картинка1", "img.png"]
+        );
+        assert_eq!(
+            String::from_utf8(help.pages[0].content.clone()).unwrap(),
+            html
+        );
+    }
+
+    #[test]
+    fn review_help_attachment_names_preserve_native_urls_and_unrelated_text() {
+        let html = concat!(
+            "<img src=\"_files/Pic1.\"><a href='_files/Pic1.?v=1#part'>local</a>",
+            "<a href=\"https://example.test/_files/Pic1.\">external</a>",
+            "<img src=\"other_files/Pic1.\"><img src=\"notauuid_files/Pic1.\">",
+            "<p>_files/Pic1. src=\"_files/Pic1.\"</p>",
+            "<!-- <img src=\"_files/Pic1.\"> -->",
+            "<script>const text='<img src=\"_files/Pic1.\">';</script>",
+        );
+        let raw = format!(
+            r#"{{5,1,"ru",{{#base64:{}}},1,"Pic1.",0,{{#base64:iVBORw0K}}}}"#,
+            ibcmd_1c_text::encode_base64(html.as_bytes())
+        );
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let help = parse_help_blob(&encoder.finish().unwrap()).unwrap();
+        assert_eq!(help.files[0].file_name, "Pic1");
+        assert_eq!(help.pages[0].content, html.as_bytes());
+    }
 
     #[test]
     fn parse_help_blob_strips_trailing_dot_from_extensionless_attachment_names() {

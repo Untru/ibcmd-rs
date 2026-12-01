@@ -721,6 +721,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "ibcmd-1c-text",
+ "ibcmd-1c-vocab",
  "ibcmd-cf",
  "ibcmd-compiler-families",
  "ibcmd-compiler-readiness",
@@ -1130,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "ibcmd-rs"
-version = "0.4.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",

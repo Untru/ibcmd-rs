@@ -6403,12 +6403,14 @@ pub fn reconcile_form_list_settings_data_parameters(
     server_state_xml: Option<&str>,
 ) -> Option<String> {
     let xml = server_state_xml.unwrap_or_default();
-    let restricted_names =
-        form_server_state_nil_parameter_names(xml, FormSchemaParameterFlag::UseRestriction);
-    let fragment = reconcile_nil_data_parameter_items(fragment, &restricted_names, true);
+    // A list-valued override has no value element when empty, even when
+    // that parameter is restricted. Resolve it before omitting unused nils.
     let parameter_names =
         form_server_state_nil_parameter_names(xml, FormSchemaParameterFlag::ValueListAllowed);
-    let mut fragment = reconcile_nil_data_parameter_items(&fragment, &parameter_names, false);
+    let fragment = reconcile_nil_data_parameter_items(fragment, &parameter_names, false);
+    let restricted_names =
+        form_server_state_nil_parameter_names(xml, FormSchemaParameterFlag::UseRestriction);
+    let mut fragment = reconcile_nil_data_parameter_items(&fragment, &restricted_names, true);
     if fragment
         .replace("<dcsset:dataParameters>", "")
         .replace("</dcsset:dataParameters>", "")
@@ -6730,6 +6732,15 @@ mod form_data_parameters_reconciliation_tests {
         assert_eq!(
             allowed,
             fragment.replace("\t\t\t<dcscor:value xsi:nil=\"true\"/>\r\n", "")
+        );
+        let restricted_list = schema("useRestriction").replace(
+            "</Parameter>",
+            "<valueListAllowed>true</valueListAllowed></Parameter>",
+        );
+        assert_eq!(
+            reconcile_form_list_settings_data_parameters(fragment, Some(&restricted_list))
+                .as_deref(),
+            Some(allowed.as_str())
         );
         let valued = fragment.replace(
             "<dcscor:value xsi:nil=\"true\"/>",
