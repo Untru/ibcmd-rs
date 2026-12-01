@@ -152,7 +152,16 @@ pub(crate) fn read_entries_checked(
     page_size: usize,
     check: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<(u32, Vec<u8>)>> {
-    let (root, key_len) = descriptor(object, page_size)?;
+    read_index_checked(object, page_size, 0, check)
+}
+
+pub(crate) fn read_index_checked(
+    object: &[u8],
+    page_size: usize,
+    index: usize,
+    check: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    let (root, key_len) = descriptor_at(object, page_size, index)?;
     let pages = object.len() / page_size;
     let mut out = Vec::new();
     let mut stack = vec![(root, 0usize)];
@@ -185,20 +194,98 @@ pub(crate) fn read_entries_checked(
 }
 
 fn descriptor(object: &[u8], page_size: usize) -> Result<(u32, usize)> {
+    descriptor_at(object, page_size, 0)
+}
+
+fn descriptor_at(object: &[u8], page_size: usize, index: usize) -> Result<(u32, usize)> {
     if object.len() < 2 * page_size || !object.len().is_multiple_of(page_size) {
         return Err(corrupt("Индекс: объект короче заголовка"));
     }
-    let desc_page = u32::from_le_bytes(object[4..8].try_into().unwrap()) as usize;
+    let slot = index
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|slot| slot + 4 <= page_size)
+        .ok_or_else(|| corrupt("index descriptor slot exceeds header page"))?;
+    let desc_page = u32::from_le_bytes(object[slot..slot + 4].try_into().unwrap()) as usize;
     if desc_page == 0 || desc_page >= object.len() / page_size {
         return Err(corrupt("Индекс: нет страницы описания"));
     }
     let at = desc_page * page_size;
     let root = u32::from_le_bytes(object[at..at + 4].try_into().unwrap());
+    if root == 0 || root as usize == desc_page || root as usize >= object.len() / page_size {
+        return Err(corrupt("index root does not name a tree page"));
+    }
     let key_len = u16::from_le_bytes([object[at + 4], object[at + 5]]) as usize;
-    if key_len == 0 || key_len > page_size / 4 {
+    if key_len == 0 || key_len > (page_size - LEAF_HEADER) / 2 - ENTRY_BYTES as usize {
         return Err(corrupt(format!("Индекс: длина ключа {key_len}")));
     }
     Ok((root, key_len))
+}
+
+pub(crate) struct Tree {
+    pub key_len: usize,
+    pub unique: bool,
+    pub entries: Vec<(u32, Vec<u8>)>,
+}
+
+/// Builds every tree of an index object; each descriptor and tree has disjoint pages.
+pub(crate) fn build_trees(old_len: usize, page_size: usize, trees: Vec<Tree>) -> Result<Vec<u8>> {
+    if trees.is_empty() || trees.len() >= page_size / 4 {
+        return Err(Error::Refused(
+            "index descriptor list does not fit its header".into(),
+        ));
+    }
+    let mut out = vec![0; page_size];
+    for (slot, tree) in trees.into_iter().enumerate() {
+        let key_len = u16::try_from(tree.key_len)
+            .map_err(|_| Error::Refused("index key exceeds native width".into()))?;
+        let mut seed = vec![0; 3 * page_size];
+        seed[4..8].copy_from_slice(&1u32.to_le_bytes());
+        seed[page_size..page_size + 4].copy_from_slice(&2u32.to_le_bytes());
+        seed[page_size + 4..page_size + 6].copy_from_slice(&key_len.to_le_bytes());
+        seed[page_size + 6..page_size + 8].copy_from_slice(&0x80u16.to_le_bytes());
+        let mut built = rebuild_one(&seed, page_size, tree.entries, tree.unique)?;
+        let offset = u32::try_from(out.len() / page_size - 1)
+            .map_err(|_| Error::Refused("index object page count exceeds native width".into()))?;
+        let descriptor_page = 1 + offset;
+        out[(slot + 1) * 4..(slot + 2) * 4].copy_from_slice(&descriptor_page.to_le_bytes());
+        let root = u32::from_le_bytes(built[page_size..page_size + 4].try_into().unwrap());
+        built[page_size..page_size + 4].copy_from_slice(&(root + offset).to_le_bytes());
+        for page in built[2 * page_size..].chunks_exact_mut(page_size) {
+            for at in [4, 8] {
+                let sibling = u32::from_le_bytes(page[at..at + 4].try_into().unwrap());
+                if sibling != NONE {
+                    page[at..at + 4].copy_from_slice(&(sibling + offset).to_le_bytes());
+                }
+            }
+            let flags = u16::from_le_bytes(page[..2].try_into().unwrap());
+            if flags & FLAG_LEAF == 0 {
+                let count = u16::from_le_bytes(page[2..4].try_into().unwrap()) as usize;
+                for n in 0..count {
+                    let at =
+                        BRANCH_HEADER + n * (usize::from(key_len) + 8) + usize::from(key_len) + 4;
+                    let child = u32::from_be_bytes(page[at..at + 4].try_into().unwrap());
+                    page[at..at + 4].copy_from_slice(&(child + offset).to_be_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(&built[page_size..]);
+    }
+    let used_pages = out.len() / page_size;
+    let total_pages = used_pages.max(old_len.div_ceil(page_size));
+    out.resize(total_pages * page_size, 0);
+    if used_pages < total_pages {
+        out[..4].copy_from_slice(&(used_pages as u32).to_le_bytes());
+        for page in used_pages..total_pages {
+            let next = if page + 1 < total_pages {
+                page as u32 + 1
+            } else {
+                0
+            };
+            out[page * page_size..page * page_size + 4].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+    Ok(out)
 }
 
 fn read_leaf(
@@ -263,7 +350,7 @@ fn read_leaf(
 pub(crate) fn rebuild(
     old: &[u8],
     page_size: usize,
-    mut entries: Vec<(u32, Vec<u8>)>,
+    entries: Vec<(u32, Vec<u8>)>,
 ) -> Result<Vec<u8>> {
     let (_, key_len) = descriptor(old, page_size)?;
     if key_len != CONFIG_KEY_LEN {
@@ -276,9 +363,24 @@ pub(crate) fn rebuild(
             "Индексный объект с несколькими индексами: запись поддержана только для таблиц семейства CONFIG".into(),
         ));
     }
+    rebuild_one(old, page_size, entries, true)
+}
+
+fn rebuild_one(
+    old: &[u8],
+    page_size: usize,
+    mut entries: Vec<(u32, Vec<u8>)>,
+    unique: bool,
+) -> Result<Vec<u8>> {
+    let (_, key_len) = descriptor(old, page_size)?;
+    if entries.iter().any(|(_, key)| key.len() != key_len) {
+        return Err(Error::Refused(
+            "index key width differs from its descriptor".into(),
+        ));
+    }
     let desc_page = u32::from_le_bytes(old[4..8].try_into().unwrap()) as usize;
-    entries.sort_by(|a, b| a.1.cmp(&b.1));
-    if entries.windows(2).any(|w| w[0].1 == w[1].1) {
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    if unique && entries.windows(2).any(|w| w[0].1 == w[1].1) {
         return Err(Error::Refused(
             "Индекс: повторяющийся ключ (имя и номер части)".into(),
         ));

@@ -1,0 +1,64 @@
+# General File storage substrate — #817
+
+This increment supplies physical operations for the shared apply executor;
+it does not enable File apply or close its acceptance criteria.
+
+## API
+
+`FileDb::rows` and `WriteSession::rows` return `Row = Vec<Cell>` in schema
+field order. `Cell` represents NULL, binary, boolean, exact decimal text,
+UTF-16 strings, packed timestamps and the complete 16-byte row version.
+Physical RV fields precede the remaining schema fields. Decimal values are
+canonicalized without floating point and fixed strings lose padding.
+
+`Mutation::{Config, Rows, Define, Drop}` is submitted to
+`WriteSession::{mutate, mutate_guarded}`. `Define` replaces a table definition
+and requires the caller to supply all migrated records explicitly. The
+configuration wrappers use that same publication path. CONFIG-family
+definitions remain fixed and their rows use `Config`, preserving the
+existing complete header, index-key and logical uniqueness checks.
+
+The writer builds one private generation, including root table descriptions,
+all records, blobs and index trees. It checks disjoint page ownership,
+unmodified original pages, every requested definition/record/index after the
+last write, and the existing descriptor, path and permission conditions.
+The backup is the complete pre-batch file. Failure before publication retains
+both the original and a previous backup.
+
+## Checks
+
+- Failing first: `cargo test --locked -p ibcmd-filedb --test general_tables`
+  failed with E0432/E0599 for the absent generic API.
+- `cargo test --locked -p ibcmd-filedb`: 34 unit, 7 general-table, 16 native
+  fixture and 7 Windows publication tests passed; 0 failed or ignored.
+- `cargo clippy --locked -p ibcmd-filedb --all-targets -- -D warnings`: passed.
+- `cargo fmt -p ibcmd-filedb`: completed; the integrated branch must still
+  run its normal affected checks and full merge gate.
+
+The seven general-table tests read and verify every table of the repository's
+native synthetic tiny fixture; publish CONFIGSAVE, DBSCHEMA and SCHEMASTORAGE
+together; create a 1,200-row table with two indexes and duplicate nonunique
+keys; redefine and drop it; preserve NULL, signed 30-digit decimals, Unicode,
+timestamps and row versions; and reject a later invalid field, unique-key
+collision, duplicate target and final publication guard.
+
+## Evidence and remaining work
+
+DBSCHEMA's image field and SCHEMASTORAGE's two N(10) fields, three images and
+six-byte numeric index are read from the existing synthetic native fixture.
+The established CONFIG key encoder remains authoritative for measured CI
+strings. The nullable-field marker (zero means NULL), raw fixed-binary/date
+sort values and decimal signed-magnitude/ten's-complement distinction were
+cross-checked against the primary format reader
+[`Field.cpp`](https://github.com/e8tools/tool1cd/blob/f4f4206ac423dd260f083c2c9725ae3cb188dc93/src/tool1cd/Field.cpp)
+and [`FieldType.cpp`](https://github.com/e8tools/tool1cd/blob/f4f4206ac423dd260f083c2c9725ae3cb188dc93/src/tool1cd/FieldType.cpp).
+No third-party code or dependency was incorporated.
+
+Nonempty nullable indexes, case-sensitive string indexes and strings outside
+the existing measured collation repertoire still require format evidence and
+implementation; they are refused before publication. Table definition changes
+allocate new objects conservatively; dropping/replacing a definition leaves
+the old objects unreferenced rather than reclaiming them through an unmeasured
+free-page allocator. Neither a real platform reopen of the new general tables
+nor Linux execution was run in this increment. The full apply, allocator and
+backend acceptance work remains open.
