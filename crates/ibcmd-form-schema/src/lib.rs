@@ -10674,14 +10674,41 @@ mod form_layout_policy_tests {
     }
 }
 
-/// Recognize the two normalized language settings records used by embedded spreadsheets.
-/// True denotes the standard Russian language, false denotes explicitly empty settings.
-pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<bool> {
+/// Language settings measured on embedded spreadsheets without cells.
+pub enum EmbeddedSpreadsheetLanguage {
+    Empty,
+    English,
+    Russian,
+    PlatformDefault,
+}
+
+impl EmbeddedSpreadsheetLanguage {
+    /// Encode the language member of a stored cell-free MOXCEL document.
+    pub fn stored_record(self, has_layout: bool) -> String {
+        let layout_flag = u8::from(has_layout);
+        match self {
+            Self::Empty => "{\"\",\"\",0,0,0}".into(),
+            // Both native platforms store zero flags for English with or without a layout.
+            Self::English => "{\"en\",\"en\",0,1,\"en\",\"English\",\"English\",0}".into(),
+            Self::Russian => {
+                format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{layout_flag}}}")
+            }
+            Self::PlatformDefault => format!(
+                "{{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{layout_flag}}}"
+            ),
+        }
+    }
+}
+
+/// Recognize a normalized language settings record used by a cell-free spreadsheet.
+pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<EmbeddedSpreadsheetLanguage> {
     const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
+    const EN: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description>English</description></languageInfo>";
     const EMPTY_LANGUAGES: &str = "<currentLanguage/><defaultLanguage/>";
     match body {
-        RU => Some(true),
-        EMPTY_LANGUAGES => Some(false),
+        RU => Some(EmbeddedSpreadsheetLanguage::Russian),
+        EN => Some(EmbeddedSpreadsheetLanguage::English),
+        EMPTY_LANGUAGES => Some(EmbeddedSpreadsheetLanguage::Empty),
         _ => None,
     }
 }

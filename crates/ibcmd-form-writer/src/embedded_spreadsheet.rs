@@ -97,12 +97,32 @@ impl Node {
         };
         for attribute in element.attributes() {
             if let AttributeKind::Ordinary(key) = attribute.kind() {
+                let (name, value) = match key.prefix() {
+                    None => (key.raw().to_string(), attribute.value().to_string()),
+                    Some(prefix) => {
+                        ensure!(
+                            node.name == stored::NAMED_ITEM
+                                && key.local() == stored::TYPE
+                                && scope.get(prefix).map(String::as_str) == Some(XSI_NS)
+                                && attribute.value().split_once(':').is_some_and(
+                                    |(prefix, name)| {
+                                        name == stored::NAMED_ITEM_CELLS
+                                            && scope.get(prefix).map(String::as_str)
+                                                == Some(SHEET_NS)
+                                    }
+                                ),
+                            "embedded spreadsheet has an unsupported qualified attribute"
+                        );
+                        (
+                            format!("xsi:{}", stored::TYPE),
+                            format!("mxl:{}", stored::NAMED_ITEM_CELLS),
+                        )
+                    }
+                };
                 ensure!(
-                    key.prefix().is_none(),
-                    "embedded spreadsheet has an unsupported qualified attribute"
+                    node.attributes.insert(name, value).is_none(),
+                    "embedded spreadsheet repeats an attribute"
                 );
-                node.attributes
-                    .insert(key.raw().to_string(), attribute.value().to_string());
             }
         }
         for child in element.children() {
@@ -162,7 +182,7 @@ impl Node {
     }
 }
 
-pub(super) fn with_text_cells(form: &str, attribute_name: &str) -> Result<Option<String>> {
+fn read_settings(form: &str, attribute_name: &str, require_cells: bool) -> Result<Option<Node>> {
     let document = XmlReader::from_slice(form.as_bytes())?;
     let root = document.root();
     let scope = namespaces(root, &Namespaces::new());
@@ -221,7 +241,7 @@ pub(super) fn with_text_cells(form: &str, attribute_name: &str) -> Result<Option
                     }
                     false
                 }
-                if !has_cells(settings, &scope) {
+                if require_cells && !has_cells(settings, &scope) {
                     continue;
                 }
                 let valid_type = settings.attributes().iter().any(|a| match a.kind() {
@@ -266,27 +286,30 @@ pub(super) fn with_text_cells(form: &str, attribute_name: &str) -> Result<Option
             }
         }
     }
-    let Some(settings) = selected else {
+    Ok(selected)
+}
+
+pub(super) fn with_text_cells(form: &str, attribute_name: &str) -> Result<Option<String>> {
+    let Some(settings) = read_settings(form, attribute_name, true)? else {
         return Ok(None);
     };
-    let has_cells = settings
-        .children
-        .iter()
-        .filter(|node| node.name == stored::ROW_ITEM)
-        .any(|node| {
-            node.children.iter().any(|row| {
-                row.name == stored::ROW && row.children.iter().any(|cell| cell.name == stored::CELL)
-            })
-        });
-    if !has_cells {
-        return Ok(None);
-    }
     let record = encode(&settings)?;
+    validate_record(&settings, &record)?;
+    Ok(Some(record))
+}
+
+pub(super) fn validate_cell_free_record(form: &str, attribute: &str, record: &str) -> Result<()> {
+    let settings = read_settings(form, attribute, false)?
+        .ok_or_else(|| anyhow!("could not locate the embedded spreadsheet Settings"))?;
+    validate_record(&settings, record)
+}
+
+fn validate_record(settings: &Node, record: &str) -> Result<()> {
     let types = [ibcmd_1c_vocab::ConstantValueType::Reference {
         reference: format!("mxl:{}", stored::DOCUMENT_TYPE),
     }];
     let fragment = match ibcmd_form_body::form_body::parse_form_spreadsheet_document_settings(
-        &record,
+        record,
         &types,
         &BTreeMap::new(),
     ) {
@@ -303,7 +326,7 @@ pub(super) fn with_text_cells(form: &str, attribute_name: &str) -> Result<Option
         decoded.children == settings.children,
         "compiled embedded spreadsheet would change its complete Settings document"
     );
-    Ok(Some(record))
+    Ok(())
 }
 
 fn encode(settings: &Node) -> Result<String> {

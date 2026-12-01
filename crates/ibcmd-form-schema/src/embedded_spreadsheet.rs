@@ -7,12 +7,17 @@ pub const SETTINGS: &str = "Settings";
 pub const CELL: &str = "c";
 pub const TYPE: &str = "type";
 pub const DOCUMENT_TYPE: &str = "SpreadsheetDocument";
+pub const VALUE_TYPE_UUID: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
+pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 pub const ROW_ITEM: &str = "rowsItem";
 pub const ROW: &str = "row";
+pub const LANGUAGE_SETTINGS: &str = "languageSettings";
 pub const LANGUAGE_INFO: &str = "languageInfo";
 pub const FONT: &str = "font";
 pub const FORMAT: &str = "format";
 pub const MERGE: &str = "merge";
+pub const NAMED_ITEM: &str = "namedItem";
+pub const NAMED_ITEM_CELLS: &str = "NamedItemCells";
 pub const TEXT_FILL: &str = "Text";
 pub const ABSOLUTE_FONT: &str = "Absolute";
 
@@ -107,7 +112,7 @@ impl Document<'_> {
             .map(|value| format!(",{value}"))
             .collect::<String>();
         format!(
-            "{{0,1,\"Moxel\",{{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,{{8,1,12,{},{},{{0}},0,\
+            "{{0,1,\"Moxel\",{{\"#\",{VALUE_TYPE_UUID},{{8,1,12,{},{},{{0}},0,\
              {{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{},2,{}{},\
              {{{},0,00000000-0000-0000-0000-000000000000,0}},{},0,0,0,0,0,0,0,0,{},{{0}},{{0}},{{0}},\"\",\
              {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\
