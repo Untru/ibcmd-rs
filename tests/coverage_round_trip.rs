@@ -29,7 +29,7 @@
 //! reported, not failed, so that it can leave the list.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -105,6 +105,100 @@ fn is_combined(set: &Path, manifest: &Value) -> bool {
         Some("extension" | "external") => name.starts_with("combined"),
         _ => false,
     }
+}
+
+/// Some whole container families have no entries in the known-gap baseline.
+/// A valid corpus without one of them would otherwise silently skip that route.
+fn missing_combined_families<'a>(
+    measured: impl IntoIterator<Item = (Route, &'a Value)>,
+) -> Vec<&'static str> {
+    const REQUIRED: [&str; 5] = ["CF", "file infobase", "CFE", "EPF", "ERF"];
+    let mut covered = BTreeSet::new();
+    for (route, manifest) in measured {
+        for variant in manifest["variants"].as_array().into_iter().flatten() {
+            if variant["status"] != "platform_proven"
+                || !variant["files"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+            {
+                continue;
+            }
+            let extension = variant["file"]["path"]
+                .as_str()
+                .and_then(|name| Path::new(name.trim_end_matches(".b64")).extension())
+                .and_then(|extension| extension.to_str());
+            let family = match (route, manifest["kind"].as_str(), extension) {
+                (Route::CfBootstrap, Some("combined"), _) => "CF",
+                (Route::FileInfobase, Some("combined"), _) => "file infobase",
+                (Route::CfBootstrap, Some("extension"), Some("cfe")) => "CFE",
+                (Route::CfBootstrap, Some("external"), Some("epf")) => "EPF",
+                (Route::CfBootstrap, Some("external"), Some("erf")) => "ERF",
+                _ => continue,
+            };
+            covered.insert(family);
+        }
+    }
+    REQUIRED
+        .into_iter()
+        .filter(|family| !covered.contains(family))
+        .collect()
+}
+
+#[test]
+fn round_trip_requires_a_proven_case_in_each_requested_family() {
+    let job = |route, kind, file, status| {
+        (
+            route,
+            PathBuf::new(),
+            serde_json::json!({
+                "kind": kind,
+                "variants": [{
+                    "status": status,
+                    "file": {"path": file},
+                    "files": [{"path": "Test.xml"}]
+                }]
+            }),
+        )
+    };
+    let mut jobs = vec![
+        job(
+            Route::CfBootstrap,
+            "combined",
+            "combined.cf.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::FileInfobase,
+            "combined",
+            "combined.cf.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::CfBootstrap,
+            "extension",
+            "combined.cfe.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::CfBootstrap,
+            "external",
+            "combined.epf.b64",
+            "platform_proven",
+        ),
+        job(
+            Route::CfBootstrap,
+            "external",
+            "combined.erf.b64",
+            "platform_proven",
+        ),
+    ];
+    let missing = |jobs: &[(Route, PathBuf, Value)]| {
+        missing_combined_families(jobs.iter().map(|(route, _, manifest)| (*route, manifest)))
+    };
+    assert!(missing(&jobs).is_empty());
+    jobs[3].2["variants"][0]["status"] = serde_json::json!("platform_refused");
+    jobs.remove(1);
+    assert_eq!(missing(&jobs), ["file infobase", "EPF"]);
 }
 
 fn ibcmd_rs(args: &[&std::ffi::OsStr]) -> Output {
@@ -731,13 +825,19 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
         .flat_map(|set| Route::ALL.map(|route| job(route, set.clone())))
         .filter(|(_, set, manifest)| is_combined(set, manifest))
         .collect();
-    assert!(
-        !jobs.is_empty(),
-        "no combined coverage set in the pinned corpus"
-    );
     let mut measured = measure_all(&jobs);
     measured.extend(measure_all(&fallback_jobs(&measured, &jobs)));
-    let report = check(&measured, &expectations());
+    let mut report = check(&measured, &expectations());
+    let measured_combined = jobs.iter().filter_map(|(route, set, manifest)| {
+        measured
+            .contains_key(&(*route, set_key(set)))
+            .then_some((*route, manifest))
+    });
+    for family in missing_combined_families(measured_combined) {
+        report.regressions.push(format!(
+            "no platform-proven combined {family} case with native files in the pinned corpus"
+        ));
+    }
     if let Some(path) = std::env::var_os("IBCMD_ROUND_TRIP_REPORT") {
         let bytes = serde_json::to_vec_pretty(&report.json()).expect("encode round-trip report");
         fs::write(PathBuf::from(path), bytes).expect("write round-trip report");

@@ -56,3 +56,13 @@ was used for the verification.
   administrator enforcement and all other protection settings. Linux
   remains in the full matrix and release verification. The 2–3 minute
   Windows budget remains an optimization target, not a claimed result.
+
+Independent review found that removing all combined EPF cases could leave
+no missing entry in the gap baseline. The new
+`round_trip_requires_a_proven_case_in_each_requested_family` test failed
+before the inventory check (missing list empty instead of file infobase
+and EPF) and passed after it. The check now requires an actual measured
+combined case with platform-proven native files for each requested family;
+even entirely platform-refused fixtures do not satisfy the requirement.
+Absent coverage appears in the regression report without suppressing
+the other measured outcomes.
