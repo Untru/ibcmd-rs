@@ -1,0 +1,193 @@
+use crate::inventory::{NamespaceScope, children, leaf_text};
+use ibcmd_xml::XmlElement;
+
+pub(crate) const MXL_NAMESPACE: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
+const DCS_NAMESPACE: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
+const DCS_SETTINGS_NAMESPACE: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
+
+#[derive(Debug)]
+pub(crate) enum TemplateProblem {
+    Read(String),
+    Unsupported(&'static str),
+}
+
+impl From<String> for TemplateProblem {
+    fn from(message: String) -> Self {
+        Self::Read(message)
+    }
+}
+
+impl std::fmt::Display for TemplateProblem {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(message) => output.write_str(message),
+            Self::Unsupported(message) => output.write_str(message),
+        }
+    }
+}
+
+pub(crate) struct TemplateFields<'a> {
+    pub spreadsheet: Option<TemplateElement<'a>>,
+    pub fields: Vec<(String, TemplateElement<'a>)>,
+}
+
+pub(crate) struct TemplateElement<'a> {
+    pub element: &'a XmlElement,
+    pub scope: NamespaceScope<'a>,
+}
+
+impl<'a> TemplateElement<'a> {
+    pub(crate) fn children(&self, namespace: &'static str) -> impl Iterator<Item = Self> + '_ {
+        children(self.element)
+            .filter(move |element| self.scope.matches(element, Some(namespace)))
+            .map(|element| Self {
+                element,
+                scope: self.scope.with_element(element),
+            })
+    }
+
+    pub(crate) fn child(&self, namespace: &'static str, name: &str) -> Option<Self> {
+        self.children(namespace)
+            .find(|child| child.element.name().local() == name)
+    }
+}
+
+pub(crate) fn fields(root: &XmlElement) -> Result<TemplateFields<'_>, TemplateProblem> {
+    let scope = NamespaceScope::default();
+    let parsed = TemplateElement {
+        element: root,
+        scope: scope.with_element(root),
+    };
+    let (spreadsheet, fields) = match root.name().local() {
+        "document" if scope.matches(root, Some(MXL_NAMESPACE)) => {
+            let fields = spreadsheet_fields(&parsed)?;
+            (Some(parsed), fields)
+        }
+        "DataCompositionSchema" if scope.matches(root, Some(DCS_NAMESPACE)) => {
+            (None, composition_fields(&parsed)?)
+        }
+        _ => {
+            return Err(TemplateProblem::Unsupported(
+                "template is not a supported XML spreadsheet or data composition schema",
+            ));
+        }
+    };
+    Ok(TemplateFields {
+        spreadsheet,
+        fields,
+    })
+}
+
+fn spreadsheet_fields<'a>(
+    root: &TemplateElement<'a>,
+) -> Result<Vec<(String, TemplateElement<'a>)>, TemplateProblem> {
+    let mut fields = Vec::new();
+    for entry in root
+        .children(MXL_NAMESPACE)
+        .filter(|item| item.element.name().local() == "rowsItem")
+    {
+        let row = entry
+            .child(MXL_NAMESPACE, "row")
+            .ok_or_else(|| "spreadsheet row is missing".to_owned())?;
+        let row_index =
+            index(&entry, "index")?.ok_or_else(|| "spreadsheet row has no index".to_owned())?;
+        let last = index(&entry, "indexTo")?.unwrap_or(row_index);
+        let mut column = 0usize;
+        for outer in row
+            .children(MXL_NAMESPACE)
+            .filter(|item| item.element.name().local() == "c")
+        {
+            column = index(&outer, "i")?.unwrap_or(column);
+            let cell = outer
+                .child(MXL_NAMESPACE, "c")
+                .ok_or_else(|| "spreadsheet cell is missing".to_owned())?;
+            if let Some(text) = cell.child(MXL_NAMESPACE, "tl") {
+                if last != row_index {
+                    return Err(TemplateProblem::Unsupported(
+                        "repeated spreadsheet rows with translatable text require individual row addresses",
+                    ));
+                }
+                fields.push((format!("Row.{row_index}.Cell.{column}.Content"), text));
+            }
+            column = column
+                .checked_add(1)
+                .ok_or_else(|| "spreadsheet column index overflow".to_owned())?;
+        }
+    }
+    Ok(fields)
+}
+
+fn index(element: &TemplateElement<'_>, tag: &str) -> Result<Option<usize>, String> {
+    element
+        .child(MXL_NAMESPACE, tag)
+        .map(|value| {
+            leaf_text(value.element)?
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid spreadsheet index {tag}"))
+        })
+        .transpose()
+}
+
+fn composition_fields<'a>(
+    root: &TemplateElement<'a>,
+) -> Result<Vec<(String, TemplateElement<'a>)>, String> {
+    let mut fields = Vec::new();
+    for element in root.children(DCS_NAMESPACE) {
+        match element.element.name().local() {
+            "dataSet" => {
+                let Some(name) = element.child(DCS_NAMESPACE, "name") else {
+                    continue;
+                };
+                let dataset = leaf_text(name.element)?;
+                for field in element
+                    .children(DCS_NAMESPACE)
+                    .filter(|item| item.element.name().local() == "field")
+                {
+                    if let Some((name, title)) =
+                        named_property(&field, DCS_NAMESPACE, "field", "title")?
+                    {
+                        fields.push((
+                            format!("DataSet.{dataset}.Field.{name}.Title.Content"),
+                            title,
+                        ));
+                    }
+                }
+            }
+            "parameter" => {
+                if let Some((name, title)) =
+                    named_property(&element, DCS_NAMESPACE, "name", "title")?
+                {
+                    fields.push((format!("Parameter.{name}.Title.Content"), title));
+                }
+            }
+            "settingsVariant" => {
+                if let Some((name, title)) =
+                    named_property(&element, DCS_SETTINGS_NAMESPACE, "name", "presentation")?
+                {
+                    fields.push((format!("Variant.{name}.Presentation.Content"), title));
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(fields)
+}
+
+fn named_property<'a>(
+    node: &TemplateElement<'a>,
+    namespace: &'static str,
+    name_tag: &str,
+    value_tag: &str,
+) -> Result<Option<(String, TemplateElement<'a>)>, String> {
+    let Some(value) = node.child(namespace, value_tag) else {
+        return Ok(None);
+    };
+    if !children(value.element).any(|item| item.name().local() == "item") {
+        return Ok(None);
+    }
+    let name = node
+        .child(namespace, name_tag)
+        .ok_or_else(|| format!("localized property has no {name_tag}"))?;
+    Ok(Some((leaf_text(name.element)?, value)))
+}
