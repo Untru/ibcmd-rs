@@ -1,5 +1,5 @@
 use ibcmd_translation::{
-    DictionaryProject, KeyCase, NstrOptions, NstrStatus, Storage, translate_nstr,
+    DictionaryProject, KeyCase, NstrOptions, NstrStatus, Storage, preview_nstr, translate_nstr,
 };
 use std::fs;
 
@@ -139,6 +139,28 @@ fn changed_placeholder_refuses_a_module_plan() {
         .unwrap();
     assert_eq!(error.line, 2);
     assert!(error.message.contains("changed placeholders"));
+    let report = preview_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(report[0].status, NstrStatus::InvalidTranslation);
+    assert_eq!(report[0].source.as_deref(), Some("%%3 %1 %2"));
+    assert_eq!(report[0].value.as_deref(), Some("%%3 %2"));
+    assert_eq!(report[0].origins[0].line, 1);
+}
+
+#[test]
+fn preview_keeps_a_conflict_alongside_an_unrelated_call() {
+    let source = "Procedure Heading()\nMessage(NStr(\"en='Order'\"));\nMessage(NStr(\"en='Ship'; ro='Vechi'\"));\nEndProcedure\n";
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.Order.Lines=A\nMethod.Heading.NStr.Order.Lines=B\nMethod.Heading.NStr.Ship.Lines=Expediere\n",
+    )];
+    let report = preview_nstr(source, &dictionaries, &options()).unwrap();
+    assert_eq!(report[0].status, NstrStatus::Conflict);
+    assert_eq!(report[0].origins.len(), 2);
+    assert_eq!(report[1].status, NstrStatus::Translated);
+    assert_eq!(report[1].previous.as_deref(), Some("Vechi"));
+    assert_eq!(report[1].value.as_deref(), Some("Expediere"));
+    assert!(translate_nstr(source, &dictionaries, &options()).is_err());
 }
 
 #[test]

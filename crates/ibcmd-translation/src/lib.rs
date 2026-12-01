@@ -4,7 +4,10 @@ mod bsl;
 mod properties;
 mod settings;
 
-pub use bsl::{NstrError, NstrFinding, NstrOptions, NstrStatus, NstrTranslation, translate_nstr};
+pub use bsl::{
+    NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrStatus, NstrTranslation, preview_nstr,
+    translate_nstr,
+};
 pub use settings::StoragePreferences;
 
 use quick_xml::Reader;

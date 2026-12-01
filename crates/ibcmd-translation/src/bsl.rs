@@ -1,4 +1,7 @@
-use crate::{DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, language_code, resolve};
+use crate::{
+    DictionaryProject, Domain, KeyCase, Lookup, Outcome, Storage, TranslationEntry, language_code,
+    resolve,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::iter::Peekable;
@@ -23,6 +26,25 @@ pub enum NstrStatus {
     MissingSource,
     Empty,
     Unsupported,
+    Conflict,
+    InvalidTranslation,
+}
+
+#[derive(Debug)]
+pub struct NstrOrigin {
+    pub path: PathBuf,
+    pub line: usize,
+    pub key: String,
+}
+
+impl From<&TranslationEntry> for NstrOrigin {
+    fn from(entry: &TranslationEntry) -> Self {
+        Self {
+            path: entry.file.clone(),
+            line: entry.line,
+            key: entry.key.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -31,7 +53,10 @@ pub struct NstrFinding {
     pub status: NstrStatus,
     pub key: Option<String>,
     pub target_language: Option<String>,
-    pub origin: Option<(PathBuf, usize)>,
+    pub source: Option<String>,
+    pub previous: Option<String>,
+    pub value: Option<String>,
+    pub origins: Vec<NstrOrigin>,
     pub description: Option<String>,
 }
 
@@ -62,6 +87,35 @@ pub fn translate_nstr(
     projects: &[DictionaryProject],
     options: &NstrOptions<'_>,
 ) -> Result<NstrTranslation, NstrError> {
+    let NstrPlan { edits, findings } = plan_nstr(module, projects, options, true)?;
+    let mut text = module.to_owned();
+    for (span, replacement) in edits.into_iter().rev() {
+        text.replace_range(span, &replacement);
+    }
+    Ok(NstrTranslation { text, findings })
+}
+
+/// Report decisions without producing replacement text. Conflicts and unsafe
+/// placeholder changes remain visible alongside decisions for other calls.
+pub fn preview_nstr(
+    module: &str,
+    projects: &[DictionaryProject],
+    options: &NstrOptions<'_>,
+) -> Result<Vec<NstrFinding>, NstrError> {
+    Ok(plan_nstr(module, projects, options, false)?.findings)
+}
+
+struct NstrPlan {
+    edits: Vec<(Range<usize>, String)>,
+    findings: Vec<NstrFinding>,
+}
+
+fn plan_nstr(
+    module: &str,
+    projects: &[DictionaryProject],
+    options: &NstrOptions<'_>,
+    apply: bool,
+) -> Result<NstrPlan, NstrError> {
     let source_language = options.source_language.to_ascii_lowercase();
     let mut targets = options
         .target_languages
@@ -160,14 +214,9 @@ pub fn translate_nstr(
                     .iter()
                     .find_map(|(lang, text)| (*lang == source_language).then(|| text.clone()))
                 else {
-                    findings.push(NstrFinding {
-                        line,
-                        status: NstrStatus::MissingSource,
-                        key: None,
-                        target_language: None,
-                        origin: None,
-                        description: Some(format!("no {source_language} variant")),
-                    });
+                    let mut finding = unsupported(line, &format!("no {source_language} variant"));
+                    finding.status = NstrStatus::MissingSource;
+                    findings.push(finding);
                     continue;
                 };
                 let key = format!("Method.{method}.NStr.{source}.Lines");
@@ -183,21 +232,23 @@ pub fn translate_nstr(
                         context: Some((options.resource, &key)),
                         source: &source,
                     };
+                    let mut previous = variants.iter_mut().find(|(lang, _)| lang == target);
                     let mut finding = NstrFinding {
                         line,
                         status: NstrStatus::Missing,
                         key: Some(key.clone()),
                         target_language: Some(target.clone()),
-                        origin: None,
+                        source: Some(source.clone()),
+                        previous: previous.as_ref().map(|(_, text)| text.clone()),
+                        value: None,
+                        origins: Vec::new(),
                         description: None,
                     };
                     match resolve(projects, &request) {
                         Outcome::Missing => (),
                         Outcome::Empty(entries) => {
                             finding.status = NstrStatus::Empty;
-                            if let Some(entry) = entries.first() {
-                                finding.origin = Some((entry.file.clone(), entry.line));
-                            }
+                            finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
                         }
                         Outcome::Conflict(entries) => {
                             let origins = entries
@@ -205,36 +256,43 @@ pub fn translate_nstr(
                                 .map(|entry| format!("{}:{}", entry.file.display(), entry.line))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            return Err(at(
-                                line,
-                                format!("conflicting {target} translations in {origins}"),
-                            ));
+                            let message = format!("conflicting {target} translations in {origins}");
+                            if apply {
+                                return Err(at(line, message));
+                            }
+                            finding.description = Some(message);
+                            finding.status = NstrStatus::Conflict;
+                            finding.origins = entries.into_iter().map(NstrOrigin::from).collect();
                         }
                         Outcome::Translated(entry) => {
+                            finding.origins.push(entry.into());
+                            finding.value = Some(entry.value.clone());
                             if placeholders(&entry.value) != expected {
-                                return Err(at(
-                                    line,
-                                    format!(
-                                        "changed placeholders in {target} translation from {}:{}",
-                                        entry.file.display(),
-                                        entry.line
-                                    ),
-                                ));
+                                let message = format!(
+                                    "changed placeholders in {target} translation from {}:{}",
+                                    entry.file.display(),
+                                    entry.line
+                                );
+                                if apply {
+                                    return Err(at(line, message));
+                                }
+                                finding.description = Some(message);
+                                finding.status = NstrStatus::InvalidTranslation;
+                                findings.push(finding);
+                                continue;
                             }
-                            finding.origin = Some((entry.file.clone(), entry.line));
-                            let previous = variants.iter_mut().find(|(lang, _)| lang == target);
-                            if let Some((_, previous)) = previous {
-                                if *previous == entry.value {
-                                    finding.status = NstrStatus::Unchanged;
-                                } else {
-                                    *previous = entry.value.clone();
-                                    finding.status = NstrStatus::Translated;
+                            if finding.previous.as_deref() == Some(entry.value.as_str()) {
+                                finding.status = NstrStatus::Unchanged;
+                            } else {
+                                finding.status = NstrStatus::Translated;
+                                if apply {
+                                    if let Some((_, previous)) = previous.take() {
+                                        *previous = entry.value.clone();
+                                    } else {
+                                        variants.push((target.clone(), entry.value.clone()));
+                                    }
                                     changed = true;
                                 }
-                            } else {
-                                variants.push((target.clone(), entry.value.clone()));
-                                finding.status = NstrStatus::Translated;
-                                changed = true;
                             }
                         }
                     }
@@ -248,11 +306,7 @@ pub fn translate_nstr(
             _ => (),
         }
     }
-    let mut text = module.to_owned();
-    for (span, replacement) in edits.into_iter().rev() {
-        text.replace_range(span, &replacement);
-    }
-    Ok(NstrTranslation { text, findings })
+    Ok(NstrPlan { edits, findings })
 }
 
 fn unsupported(line: usize, reason: &str) -> NstrFinding {
@@ -261,7 +315,10 @@ fn unsupported(line: usize, reason: &str) -> NstrFinding {
         status: NstrStatus::Unsupported,
         key: None,
         target_language: None,
-        origin: None,
+        source: None,
+        previous: None,
+        value: None,
+        origins: Vec::new(),
         description: Some(reason.to_owned()),
     }
 }
