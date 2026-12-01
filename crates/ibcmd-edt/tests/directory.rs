@@ -118,6 +118,45 @@ fn native_edt_default_script_and_extension_manifest_are_checked_in_both_routes()
         );
     }
 }
+
+#[test]
+fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("edt");
+    let source = project.join("src/Configuration");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir(project.join("DT-INF")).unwrap();
+    std::fs::write(
+        source.join("Configuration.mdo"),
+        include_bytes!("fixtures/bound-language/Configuration.mdo"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("DT-INF/PROJECT.PMF"),
+        b"Base-Project: ExtensionBase\nRuntime-Version: 8.5.1\nManifest-Version: 1.0\n",
+    )
+    .unwrap();
+
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    let memory = edt_to_xml(&input, &options()).unwrap().tree;
+    let directory = read_directory_source(&project)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    assert_eq!(
+        memory,
+        read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap()
+    );
+    let language = memory
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Languages/Русский.xml")
+        .unwrap();
+    let language = std::str::from_utf8(language.bytes()).unwrap();
+    assert!(language.contains(r#"<Language uuid="a64183e6-bc97-40b6-adb7-d34642ec4698">"#));
+    assert!(language.contains("<ExtendedConfigurationObject>5e1de031-9c61-47ac-b146-9c87c0df392f</ExtendedConfigurationObject>"));
+}
 #[test]
 fn disk_and_memory_both_routes_have_identical_outputs_models_and_accounting() {
     let root = tempfile::tempdir().unwrap();

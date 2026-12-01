@@ -103,6 +103,10 @@ fn translates_both_formats_to_the_same_metadata_identity_references() {
             "src/Catalogs/CorpusList/Forms/ListForm/Module.bsl",
             FORM_BSL,
         ),
+        (
+            ".ibcmd-provenance/xml/Catalogs/CorpusList/Forms/ListForm/Ext/Form/Module.bsl",
+            FORM_BSL,
+        ),
     ]);
     let designer_result = translate_model_trees(
         &[ModelTreeInput {
@@ -162,6 +166,13 @@ fn translates_both_formats_to_the_same_metadata_identity_references() {
     assert_eq!(
         bsl,
         text(edt, "src/Catalogs/OrderLedger/Forms/OrderList/Module.bsl")
+    );
+    assert_eq!(
+        text(
+            edt,
+            ".ibcmd-provenance/xml/Catalogs/CorpusList/Forms/ListForm/Ext/Form/Module.bsl"
+        ),
+        FORM_BSL
     );
     let edt_form = text(edt, "src/Catalogs/OrderLedger/Forms/OrderList/Form.form");
     assert!(edt_form.contains("<dataPath>Список.RankKey</dataPath>"));

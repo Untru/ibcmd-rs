@@ -93,6 +93,9 @@ pub fn translate_model_trees(
     for (owner, input) in inputs.iter().enumerate() {
         for file in input.source.entries() {
             let path = file.path();
+            if path.as_str().starts_with(".ibcmd-provenance/") {
+                continue;
+            }
             let resource = translation_resource(input.format, input.owner, path)
                 .map_err(|error| error.to_string())?;
             let Some(resource) = resource else {

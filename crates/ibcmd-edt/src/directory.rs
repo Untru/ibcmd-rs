@@ -400,7 +400,15 @@ fn edt_to_xml(
         BorrowedLanguages::default()
     };
     let typed_source = if let Some(bytes) = &borrowed.codec_input {
-        let destination = owner.path().join("typed-extension");
+        let project = owner.path().join("typed-extension");
+        let control = project.join("DT-INF");
+        fs::create_dir_all(&control).map_err(EdtError::source)?;
+        fs::write(
+            control.join("PROJECT.PMF"),
+            source.inventory.read_entry(manifest)?,
+        )
+        .map_err(EdtError::source)?;
+        let destination = project.join("src");
         typed_source.copy_to(&destination)?;
         fs::write(destination.join(borrowed_languages::CONFIGURATION), bytes)
             .map_err(EdtError::source)?;
