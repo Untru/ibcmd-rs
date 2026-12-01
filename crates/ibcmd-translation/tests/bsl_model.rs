@@ -329,6 +329,77 @@ fn common_module_receivers_cannot_be_captured_by_translated_variables() {
 }
 
 #[test]
+fn common_module_receivers_keep_their_visible_owner_after_renaming() {
+    let cases = [
+        (
+            ("Source", Some("Shared")),
+            ("Shared", None),
+            "Source.BaseRun()",
+            None,
+        ),
+        (
+            ("Shared", None),
+            ("Closer", Some("shared")),
+            "Shared.BaseRun()",
+            None,
+        ),
+        (
+            ("Source", Some("Shared")),
+            ("Shared", Some("Closer")),
+            "Source.BaseRun() + Shared.ExtensionRun()",
+            Some("Shared.BaseRun() + Closer.ExtensionRun()"),
+        ),
+        (
+            ("Shared", None),
+            ("Shared", None),
+            "Shared.ExtensionRun()",
+            Some("Shared.ExtensionRun()"),
+        ),
+        (
+            ("Source", Some("Shared")),
+            ("Closer", Some("Shared")),
+            "Closer.ExtensionRun()",
+            Some("Shared.ExtensionRun()"),
+        ),
+    ];
+    for ((base_source, base_target), (near_source, near_target), call, expected) in cases {
+        let mut base = module(
+            "CommonModules/Base/Module",
+            base_source,
+            "Function BaseRun() Export\n    Return 1;\nEndFunction\n",
+        );
+        base.common_module.as_mut().unwrap().target_name = base_target;
+        let mut nearer = module(
+            "CommonModules/Nearer/Module",
+            near_source,
+            "Function ExtensionRun() Export\n    Return 2;\nEndFunction\n",
+        );
+        nearer.common_module.as_mut().unwrap().target_name = near_target;
+        nearer.owners = &["Extension", "Main"];
+        let caller_text = format!("Function Probe()\n    Return {call};\nEndFunction\n");
+        let mut caller = module("CommonModules/Caller/Module", "Caller", &caller_text);
+        caller.owners = nearer.owners;
+        let result = translate_bsl_model(&[base, nearer, caller], &[], &options());
+        if let Some(expected) = expected {
+            assert!(
+                result.unwrap()[2]
+                    .text
+                    .contains(&format!("Return {expected};"))
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.resource, "CommonModules/Caller/Module");
+            assert_eq!(error.line, 2);
+            assert!(
+                error
+                    .message
+                    .contains("would resolve to CommonModules/Nearer/Module")
+            );
+        }
+    }
+}
+
+#[test]
 fn global_export_calls_cannot_be_captured_by_translated_local_methods() {
     let cases = [
         ("Пуск", "Shared", "Local", "sHaReD", None),

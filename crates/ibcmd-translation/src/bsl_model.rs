@@ -163,7 +163,16 @@ pub fn translate_bsl_model(
             query::plan(&lookup, syntax, &mut edits, &mut diagnostics)?;
             for index in 0..syntax.tokens.len() {
                 if let Some(replacement) = rewrite_token(
-                    &lookup, syntax, plan, index, &common, modules, &parsed, &plans, renamed,
+                    &lookup,
+                    syntax,
+                    plan,
+                    index,
+                    &common,
+                    &common_targets,
+                    modules,
+                    &parsed,
+                    &plans,
+                    renamed,
                 )? {
                     edits.insert(index, replacement);
                 }
@@ -394,6 +403,7 @@ fn rewrite_token(
     plan: &ModulePlan,
     index: usize,
     common: &BTreeMap<(&str, String), usize>,
+    common_targets: &BTreeMap<(&str, String), usize>,
     modules: &[BslModelModule<'_>],
     parsed: &[Parsed<'_>],
     plans: &[ModulePlan],
@@ -523,6 +533,14 @@ fn rewrite_token(
                 {
                     return Err(failure(format!(
                         "common module {word:?} would be shadowed by variable {target:?}"
+                    )));
+                }
+                if let Some(other) = common_module(lookup, common_targets, &target.to_lowercase())
+                    && other != i
+                {
+                    return Err(failure(format!(
+                        "common module {word:?} would resolve to {} as {target:?}",
+                        modules[other].resource
                     )));
                 }
                 return Ok(common
