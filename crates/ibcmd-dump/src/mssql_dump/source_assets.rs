@@ -1,4 +1,5 @@
 pub(crate) use super::additional_indexes::AdditionalIndexesOwner;
+mod help_html;
 use super::{
     BTreeMap, BTreeSet, BusinessProcessFlowchart, ConfigRow, ConstantValueType, DeclaredFormType,
     DetailedFormBodyExtraction, DumpRowContext, FamilyId, FormParseContext,
@@ -2776,7 +2777,7 @@ fn write_source_asset_inner(
                     .output
                     .write(
                         &page_path,
-                        rewrite_help_links(&page.content, context.help_refs),
+                        render_help_page(&page.content, context.help_refs, &help.files),
                     )
                     .with_context(|| format!("failed to write {}", page_path.display()))?;
             }
@@ -3530,6 +3531,7 @@ pub(super) struct HelpPage {
 }
 
 pub(super) struct HelpFile {
+    stored_name: String,
     pub(super) file_name: String,
     pub(super) content: Vec<u8>,
 }
@@ -3851,6 +3853,7 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
             let sanitized = sanitize_source_path_segment(&file_name);
             let trimmed = sanitized.trim_end_matches(['.', ' ']);
             files.push(HelpFile {
+                stored_name: file_name,
                 file_name: if trimmed.is_empty() {
                     "Unnamed".to_string()
                 } else {
@@ -3868,7 +3871,15 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
 /// the template names it after the template's uuid.
 const HTML_TEMPLATE_DOCUMENT_UUID: &str = "8eb4fad1-1fa6-403e-970f-2c12dbb43e23";
 
-/// The file the exporter writes for a stored help or HTML template page.
+pub(super) fn render_help_page(
+    content: &[u8],
+    refs: &BTreeMap<String, String>,
+    files: &[HelpFile],
+) -> Vec<u8> {
+    help_html::canonicalize(rewrite_help_links(content, refs), files)
+}
+
+/// Requalifies references in stored help and HTML template pages.
 ///
 /// The loader's `html_page_storage_bytes` is its inverse and checks every page
 /// it stores by running it back through here.

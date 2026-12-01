@@ -3,6 +3,7 @@
 //! other half of the help writer's round trip.
 
 use super::interface_audit::read_offline_metadata_rows;
+use super::source_assets::render_help_page;
 use super::*;
 
 /// The index the exporter names a stored help link or picture with, built by
@@ -59,7 +60,7 @@ impl OfflineHelpContext {
                 .map(|page| {
                     (
                         page.file_name.clone(),
-                        rewrite_help_links(&page.content, &self.help_refs),
+                        render_help_page(&page.content, &self.help_refs, &help.files),
                     )
                 })
                 .collect(),

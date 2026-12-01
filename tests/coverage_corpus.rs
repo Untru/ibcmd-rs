@@ -1750,6 +1750,53 @@ fn legacy_html_field_37_matches_native() {
 }
 
 #[test]
+fn raw_help_html_document_matches_both_native_writers() {
+    let corpus = coverage_paths::root();
+    let seed =
+        corpus.join("coverage/8.3.27.2214/corpus-erp-parity-regressions/configuration.cf.b64");
+    let oracle = corpus.join("coverage-records/help-html-raw");
+    let scratch = TempDirectory::new();
+    let base = scratch.0.join("base.cf");
+    let patched = scratch.0.join("patched.cf");
+    fs::write(&base, decode_base64(&fs::read(seed).unwrap())).unwrap();
+    let mut asset = std::ffi::OsString::from("e5acf715-95b5-5c00-9278-a4a1aeab3a58.1=");
+    asset.push(oracle.join("input.record"));
+    let overlay = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "overlay"])
+        .arg(base)
+        .arg(&patched)
+        .args(["--platform", "8.3.27", "--raw-asset"])
+        .arg(asset)
+        .output()
+        .unwrap();
+    assert!(overlay.status.success(), "{:?}", overlay);
+
+    let ext = "Catalogs/CovErpParityHelpNoExt/Ext/";
+    for version in ["2.20", "2.21"] {
+        let export = cf_export(&patched, &scratch.0.join(version), version).unwrap();
+        assert!(export.refusal.is_none(), "{version}: {:?}", export.refusal);
+        let actual: BTreeMap<_, _> = export
+            .files
+            .into_iter()
+            .filter_map(|(path, bytes)| {
+                let relative = path.strip_prefix(ext)?;
+                (relative == "Help.xml" || relative.starts_with("Help/"))
+                    .then(|| (relative.to_owned(), bytes))
+            })
+            .collect();
+        let expected = [
+            ("Help.xml", oracle.join(format!("help-{version}.xml"))),
+            ("Help/ru.html", oracle.join("native-ru.html")),
+            ("Help/_files/Pic1", oracle.join("native-Pic1")),
+        ]
+        .into_iter()
+        .map(|(path, expected)| (path.to_owned(), fs::read(expected).unwrap()))
+        .collect();
+        assert_eq!(actual, expected, "{version}");
+    }
+}
+
+#[test]
 fn variant_files_are_attributed_by_object() {
     // `Catalogs/CovX.xml` and `Catalogs/CovX/…` belong to CovX; everything
     // outside the collection belongs to the configuration itself.
