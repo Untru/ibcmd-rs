@@ -12,7 +12,9 @@ class PhysicalPartsTest(unittest.TestCase):
     def test_complete_headers_streaming_identity_and_refusals(self):
         shell = shutil.which('pwsh') or shutil.which('powershell.exe')
         self.assertIsNotNone(shell)
-        root = Path(tempfile.mkdtemp(prefix='issue336-parts-', dir=os.environ.get('TMPDIR') or tempfile.gettempdir()))
+        scratch = tempfile.TemporaryDirectory(prefix='issue336-parts-', dir=os.environ.get('TMPDIR') or tempfile.gettempdir())
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
         env = dict(os.environ, IBCMD_TEST_PARTS=str(root),
                    IBCMD_TEST_COMMON=str(Path(__file__).resolve().parents[1] / 'lib/common.ps1'))
         script = r'''

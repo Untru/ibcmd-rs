@@ -309,6 +309,7 @@ fn ci_steps(root: &Path) -> Vec<Step> {
             ],
         )
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        .temp(&test_temp(root))
         .needs_program(),
     );
     let provenance_fixtures = root.join("target/xtask-fixtures/observer-provenance");
@@ -1319,6 +1320,14 @@ targeted = { path = "crates/targeted" }
                         .any(|pair| pair == ["-p", "ibcmd-dump"])
                 );
             }
+        }
+        #[cfg(windows)]
+        {
+            let trace = steps
+                .iter()
+                .find(|step| step.name == "strict SQL trace portable tests")
+                .unwrap();
+            assert_eq!(trace.temp.as_ref(), Some(&test_temp(&root)));
         }
         assert_eq!(steps.last().unwrap().name, "temporary directory left empty");
     }

@@ -1,4 +1,4 @@
-"""Synthetic only. Fixtures are retained under TMPDIR for Trash-only cleanup."""
+"""Synthetic only. Fixtures and escape controls are scoped to one scratch directory."""
 import gzip
 import importlib.util
 import json
@@ -16,7 +16,10 @@ SPEC.loader.exec_module(CHECK)
 
 class CaptureGateTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='issue336-capture-', dir=os.environ.get('TMPDIR') or tempfile.gettempdir()))
+        scratch = tempfile.TemporaryDirectory(prefix='issue336-capture-', dir=os.environ.get('TMPDIR') or tempfile.gettempdir())
+        self.addCleanup(scratch.cleanup)
+        # Escape controls are siblings of the capture, but still owned by scratch.
+        self.root = Path(scratch.name) / 'capture'
         trace = dict(database='disposable', database_id=5, server='lab', events=10,
                      dropped_events=0, dropped_buffers=0, largest_dropped=0,
                      timed_out=False, exit_code=0, include_statements=True)
@@ -93,7 +96,7 @@ class CaptureGateTest(unittest.TestCase):
         self.assertTrue(any('identity' in e for e in CHECK.check_capture(self.root)))
 
     def test_missing_raw_and_rows(self):
-        # Rename preserves artifacts; no teardown removes files.
+        # Rename models a missing required artifact without leaving the scratch directory.
         (self.root / 'trace/events.xml.gz').rename(self.root / 'trace/retained.xml.gz')
         (self.root / 'before/rows/Config.tsv').rename(self.root / 'before/rows/retained.tsv')
         self.assertGreaterEqual(len(CHECK.check_capture(self.root)), 2)
