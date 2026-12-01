@@ -30548,10 +30548,9 @@ fn retain_form_table_list_owned_commands(
 
 fn retain_form_table_profile_commands(items: &mut [FormChildItem], xml_profile: &str) {
     for item in items {
-        if item.tag == "Table" {
-            item.command_set_excluded_commands
-                .retain(|command| FormTableSchema::writes_excluded_command(command, xml_profile));
-        }
+        item.command_set_excluded_commands.retain(|command| {
+            FormTableSchema::writes_item_excluded_command(item.tag, command, xml_profile)
+        });
         retain_form_table_profile_commands(&mut item.child_items, xml_profile);
     }
 }

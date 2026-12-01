@@ -8853,7 +8853,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
-                if local == "Action"
+                if local == ibcmd_form_schema::FormCommandSchema::ACTION_XML_NAME
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
                     && let Some(command) = current_command.as_mut()
                 {

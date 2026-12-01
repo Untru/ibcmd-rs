@@ -360,21 +360,18 @@ pub fn compile_descriptor(
     if kind == "Interface" {
         interface::validate_source(xml, &context.version)?;
     }
-    let doc = MetadataXml::parse(xml)?;
-    // StyleItem's xsi:type is a QName; declarations on MetaDataObject remain
-    // in scope even though the family compiler receives only the object.
-    let style_element = if kind == "StyleItem" {
-        let mut element = doc.object()?.clone();
-        for (prefix, uri) in &doc.root.namespaces {
-            if !element.namespaces.iter().any(|(p, _)| p == prefix) {
-                element.namespaces.push((prefix.clone(), uri.clone()));
+    let mut doc = MetadataXml::parse(xml)?;
+    // Family compilers receive the object, so retain namespace declarations
+    // inherited from MetaDataObject for QName-valued properties.
+    let inherited = doc.root.namespaces.clone();
+    if let Some(element) = doc.root.children.first_mut() {
+        for (prefix, uri) in inherited {
+            if !element.namespaces.iter().any(|(p, _)| p == &prefix) {
+                element.namespaces.push((prefix, uri));
             }
         }
-        Some(element)
-    } else {
-        None
-    };
-    let element = style_element.as_ref().unwrap_or(doc.object()?);
+    }
+    let element = doc.object()?;
     if kind == "Configuration" {
         // The declaration is a separate coordinate from the storage context.
         if let Some(properties) = element.child("Properties") {

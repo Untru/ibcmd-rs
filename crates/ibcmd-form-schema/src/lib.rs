@@ -1984,6 +1984,7 @@ pub struct FormCommandSchema<'a> {
 }
 
 impl<'a> FormCommandSchema<'a> {
+    pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
@@ -8880,6 +8881,11 @@ pub fn form_table_counted_property_bag_bounds(fields: &[&str]) -> Option<(usize,
 pub struct FormTableSchema;
 
 impl FormTableSchema {
+    /// Profile omission applies to a table's command set, not other controls.
+    pub fn writes_item_excluded_command(item_tag: &str, command: &str, xml_profile: &str) -> bool {
+        item_tag != "Table" || Self::writes_excluded_command(command, xml_profile)
+    }
+
     /// XML 2.20 omits DeselectAll even when stored in the form.
     pub fn writes_excluded_command(command: &str, xml_profile: &str) -> bool {
         xml_profile != "xml-2.20" || command != "DeselectAll"

@@ -46,6 +46,8 @@ fn review_profile_omission_preserves_table_command_ownership() {
         Some(format!("17:{}", ibcmd_form_native::TABLE_DESELECT_ALL_UUID))
     );
     let mut modern = items.clone();
+    retain_form_table_profile_commands(&mut buttons, "xml-2.20");
+    assert_eq!(buttons[0].command_set_excluded_commands, ["DeselectAll"]);
     retain_form_table_profile_commands(&mut modern, "xml-2.21");
     assert_eq!(modern[0].command_set_excluded_commands, ["DeselectAll"]);
     retain_form_table_profile_commands(&mut items, "xml-2.20");
