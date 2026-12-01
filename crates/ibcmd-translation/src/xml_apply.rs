@@ -1,0 +1,374 @@
+use crate::inventory::{
+    canonical_field, child, children, field_key, form_member, leaf_text, metadata_properties,
+};
+use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus, preview};
+use ibcmd_core::source_policy::SourceOperationPolicy;
+use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
+use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
+use ibcmd_xml::{LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct XmlTranslation {
+    pub tree: SourceTree,
+    pub changed: Vec<SourcePath>,
+    pub inventory: Inventory,
+}
+
+type FieldEdits<'a> = BTreeMap<&'a str, Vec<(&'a str, &'a str)>>;
+
+/// Plans and validates metadata and form edits before returning a complete
+/// translated tree. An extension can supply its owning base configuration in
+/// the same source format to resolve inherited languages.
+pub fn apply_xml_translations(
+    tree: &SourceTree,
+    base: Option<&SourceTree>,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Result<XmlTranslation, String> {
+    if options.domain != Domain::Interface {
+        return Err("XML interface translation requires the interface domain".into());
+    }
+    let inventory = preview(tree, projects, options)?;
+    let mut languages = registered_languages(tree, options.format)?;
+    if let Some(base) = base {
+        languages.extend(registered_languages(base, options.format)?);
+    }
+    for target in options.target_languages {
+        if !languages.contains(&target.to_ascii_lowercase()) {
+            return Err(format!(
+                "target language {target:?} has no registered Language object in the configuration or its supplied base"
+            ));
+        }
+    }
+
+    let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
+    for edit in &inventory.entries {
+        match edit.status {
+            PreviewStatus::Translated => {
+                let (Some(key), Some(lang), Some(value)) = (
+                    edit.location.key.as_deref(),
+                    edit.target_language.as_deref(),
+                    edit.value.as_deref(),
+                ) else {
+                    return Err("incomplete translation plan".into());
+                };
+                plans
+                    .entry(&edit.location.source_path)
+                    .or_default()
+                    .entry(key)
+                    .or_default()
+                    .push((lang, value));
+            }
+            PreviewStatus::Conflict | PreviewStatus::ReadError => {
+                return Err(format!(
+                    "cannot translate {} ({:?}, {:?}): {}",
+                    edit.location.source_path,
+                    edit.status,
+                    edit.location.key,
+                    edit.detail
+                        .as_deref()
+                        .unwrap_or("dictionary entries disagree")
+                ));
+            }
+            _ => (),
+        }
+    }
+
+    let mut entries = Vec::with_capacity(tree.entries().len());
+    let mut changed = Vec::new();
+    for file in tree.entries() {
+        let Some(fields) = plans.remove(file.path().as_str()) else {
+            entries.push(file.clone());
+            continue;
+        };
+        let replacement = apply_file(file, fields, options)
+            .map_err(|error| format!("{}: {error}", file.path().as_str()))?;
+        changed.push(file.path().clone());
+        entries.push(replacement);
+    }
+    if !plans.is_empty() {
+        return Err("translation plan refers to missing files".into());
+    }
+    Ok(XmlTranslation {
+        tree: SourceTree::new(entries).map_err(|error| error.to_string())?,
+        changed,
+        inventory,
+    })
+}
+
+fn registered_languages(
+    tree: &SourceTree,
+    format: TranslationSourceFormat,
+) -> Result<BTreeSet<String>, String> {
+    let config_path = match format {
+        TranslationSourceFormat::Edt => "src/Configuration/Configuration.mdo",
+        TranslationSourceFormat::DesignerXml => "Configuration.xml",
+    };
+    let read = |path: &str| {
+        let file = tree
+            .entries()
+            .binary_search_by(|file| file.path().as_str().cmp(path))
+            .ok()
+            .map(|index| &tree.entries()[index])
+            .ok_or_else(|| format!("missing language registration source {path}"))?;
+        XmlReader::from_slice(file.bytes()).map_err(|error| format!("{path}: {error}"))
+    };
+    let config = read(config_path)?;
+    let mut codes = BTreeSet::new();
+    match format {
+        TranslationSourceFormat::Edt => {
+            if config.root().name().local() != "Configuration" {
+                return Err(format!("{config_path}: expected Configuration"));
+            }
+            for language in
+                children(config.root()).filter(|item| item.name().local() == "languages")
+            {
+                if let Some(code) = child(language, "languageCode") {
+                    codes.insert(leaf_text(code)?.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        TranslationSourceFormat::DesignerXml => {
+            let configuration = child(config.root(), "Configuration")
+                .ok_or_else(|| format!("{config_path}: expected Configuration"))?;
+            if let Some(objects) = child(configuration, "ChildObjects") {
+                for language in children(objects).filter(|item| item.name().local() == "Language") {
+                    let name = leaf_text(language)?;
+                    let path = SourcePath::new(format!("Languages/{name}.xml"))
+                        .map_err(|error| error.to_string())?;
+                    let document = read(path.as_str())?;
+                    let description = child(document.root(), "Language").ok_or_else(|| {
+                        format!("{}: expected Language descriptor", path.as_str())
+                    })?;
+                    if let Some(code) = child(description, "Properties")
+                        .and_then(|properties| child(properties, "LanguageCode"))
+                    {
+                        codes.insert(leaf_text(code)?.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    Ok(codes)
+}
+
+fn apply_file(
+    file: &SourceEntry,
+    mut fields: FieldEdits<'_>,
+    options: &PreviewOptions<'_>,
+) -> Result<SourceEntry, String> {
+    let resource = translation_resource(options.format, options.owners[0], file.path())
+        .map_err(|error| error.to_string())?
+        .ok_or("missing XML dictionary address")?;
+    let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
+    let root = document.root();
+    let properties = match resource.kind {
+        TranslationResourceKind::Metadata => Some(metadata_properties(root, options.format)?),
+        TranslationResourceKind::Form => None,
+        TranslationResourceKind::Module => return Err("expected XML translation resource".into()),
+    };
+    let translated = rewrite(root, |node, parent, output| {
+        let prefix = if let Some(properties) = properties {
+            if !std::ptr::eq(node, properties) {
+                return Ok(());
+            }
+            None
+        } else if let Some(parent) = parent {
+            let Some(prefix) = form_member(options.format, parent, node)? else {
+                return Ok(());
+            };
+            Some(prefix)
+        } else {
+            None
+        };
+        for field in children(node).filter_map(|field| canonical_field(field.name().local())) {
+            let Some(edits) = fields.remove(field_key(field, prefix.as_deref()).as_str()) else {
+                continue;
+            };
+            update_field(output, field, options, &edits)?;
+        }
+        Ok(())
+    })?;
+    if let Some((key, _)) = fields.first_key_value() {
+        return Err(format!("localized property disappeared: {key}"));
+    }
+    let bytes = XmlWriter::to_vec_with_policy(
+        &document.with_root(translated),
+        LexicalPolicy::Preserve,
+        SourceOperationPolicy::Source,
+    )
+    .map_err(|error| error.to_string())?;
+    SourceEntry::from_bytes(file.path().clone(), bytes).map_err(|error| error.to_string())
+}
+
+fn rewrite(
+    root: &XmlElement,
+    mut transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
+) -> Result<XmlElement, String> {
+    struct Frame<'a> {
+        element: &'a XmlElement,
+        remaining: std::slice::Iter<'a, XmlNode>,
+        output: Vec<XmlNode>,
+    }
+    impl<'a> Frame<'a> {
+        fn new(element: &'a XmlElement) -> Self {
+            Self {
+                element,
+                remaining: element.children().iter(),
+                output: Vec::with_capacity(element.children().len()),
+            }
+        }
+    }
+    let mut stack = vec![Frame::new(root)];
+    loop {
+        match stack.last_mut().expect("root frame").remaining.next() {
+            Some(XmlNode::Element(child)) => stack.push(Frame::new(child)),
+            Some(node) => stack
+                .last_mut()
+                .expect("parent frame")
+                .output
+                .push(node.clone()),
+            None => {
+                let mut frame = stack.pop().expect("completed frame");
+                transform(
+                    frame.element,
+                    stack.last().map(|parent| parent.element),
+                    &mut frame.output,
+                )?;
+                let translated = frame.element.with_children(frame.output);
+                let Some(parent) = stack.last_mut() else {
+                    return Ok(translated);
+                };
+                parent.output.push(XmlNode::Element(translated));
+            }
+        }
+    }
+}
+
+fn update_field(
+    nodes: &mut Vec<XmlNode>,
+    name: &str,
+    options: &PreviewOptions<'_>,
+    edits: &[(&str, &str)],
+) -> Result<(), String> {
+    let matches = |element: &XmlElement| canonical_field(element.name().local()) == Some(name);
+    match options.format {
+        TranslationSourceFormat::Edt => update_pairs(
+            nodes,
+            matches,
+            ("key", "value"),
+            options.source_language,
+            edits,
+        ),
+        TranslationSourceFormat::DesignerXml => {
+            let field = nodes
+                .iter_mut()
+                .filter_map(as_element_mut)
+                .find(|field| matches(field))
+                .ok_or("missing localized property")?;
+            let mut items = field.children().to_vec();
+            update_pairs(
+                &mut items,
+                |item| item.name().local() == "item",
+                ("lang", "content"),
+                options.source_language,
+                edits,
+            )?;
+            *field = field.with_children(items);
+            Ok(())
+        }
+    }
+}
+
+fn update_pairs(
+    nodes: &mut Vec<XmlNode>,
+    is_pair: impl Fn(&XmlElement) -> bool,
+    (lang_tag, text_tag): (&str, &str),
+    source: &str,
+    edits: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut positions = BTreeMap::new();
+    let mut last = None;
+    for (index, node) in nodes.iter().enumerate() {
+        if let XmlNode::Element(pair) = node
+            && is_pair(pair)
+        {
+            last = Some(index);
+            if let Some(language) = child(pair, lang_tag) {
+                positions.insert(leaf_text(language)?.trim().to_ascii_lowercase(), index);
+            }
+        }
+    }
+    let Some(mut last) = last else {
+        return Err("missing localized language entries".into());
+    };
+    let indent = last.checked_sub(1).and_then(|index| match &nodes[index] {
+        XmlNode::Text(text) if text.value().trim().is_empty() => Some(nodes[index].clone()),
+        _ => None,
+    });
+    let prototype = positions
+        .get(&source.to_ascii_lowercase())
+        .ok_or("missing original language entry")?;
+    let prototype = as_element_mut(&mut nodes[*prototype])
+        .expect("language entry index points to an element")
+        .clone();
+    let mut additions = Vec::new();
+    for &(lang, value) in edits {
+        if let Some(index) = positions.get(lang) {
+            let pair = as_element_mut(&mut nodes[*index]).expect("language entry index");
+            *pair = replace_pair_text(pair, None, lang_tag, text_tag, value);
+        } else {
+            additions.push(replace_pair_text(
+                &prototype,
+                Some(lang),
+                lang_tag,
+                text_tag,
+                value,
+            ));
+        }
+    }
+    for pair in additions {
+        if let Some(indent) = &indent {
+            last += 1;
+            nodes.insert(last, indent.clone());
+        }
+        last += 1;
+        nodes.insert(last, XmlNode::Element(pair));
+    }
+    Ok(())
+}
+
+fn replace_pair_text(
+    pair: &XmlElement,
+    language: Option<&str>,
+    lang_tag: &str,
+    text_tag: &str,
+    value: &str,
+) -> XmlElement {
+    let mut nodes = pair.children().to_vec();
+    for node in nodes.iter_mut().filter_map(as_element_mut) {
+        let replacement = match node.name().local() {
+            tag if tag == text_tag => Some(value),
+            tag if tag == lang_tag => language,
+            _ => None,
+        };
+        if let Some(text) = replacement {
+            let mut children = node.children().to_vec();
+            let first = children
+                .iter()
+                .position(|node| matches!(node, XmlNode::Text(_) | XmlNode::CData(_)))
+                .unwrap_or(0);
+            children.retain(|node| !matches!(node, XmlNode::Text(_) | XmlNode::CData(_)));
+            children.insert(first, XmlNode::Text(XmlText::new(text)));
+            *node = node.with_children(children);
+        }
+    }
+    pair.with_children(nodes)
+}
+
+fn as_element_mut(node: &mut XmlNode) -> Option<&mut XmlElement> {
+    match node {
+        XmlNode::Element(element) => Some(element),
+        _ => None,
+    }
+}

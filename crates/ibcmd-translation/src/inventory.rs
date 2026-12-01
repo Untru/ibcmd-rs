@@ -356,7 +356,7 @@ fn read_fields(
     Ok(fields)
 }
 
-fn metadata_properties(
+pub(crate) fn metadata_properties(
     root: &XmlElement,
     format: TranslationSourceFormat,
 ) -> Result<&XmlElement, String> {
@@ -374,7 +374,7 @@ fn metadata_properties(
     }
 }
 
-fn form_member(
+pub(crate) fn form_member(
     format: TranslationSourceFormat,
     parent: &XmlElement,
     element: &XmlElement,
@@ -411,7 +411,7 @@ fn form_member(
     Ok(Some(format!("{class}.{name}")))
 }
 
-fn canonical_field(name: &str) -> Option<&'static str> {
+pub(crate) fn canonical_field(name: &str) -> Option<&'static str> {
     match name {
         "synonym" | "Synonym" => Some("Synonym"),
         "title" | "Title" => Some("Title"),
@@ -422,21 +422,30 @@ fn canonical_field(name: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn field_key(name: &str, prefix: Option<&str>) -> String {
+    prefix.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}.{name}"))
+}
+
 fn add_fields(
     fields: &mut Fields,
     format: TranslationSourceFormat,
     element: &XmlElement,
     prefix: Option<&str>,
 ) -> Result<(), String> {
+    let mut localized: Fields = BTreeMap::new();
     for field in children(element) {
         let Some(name) = canonical_field(field.name().local()) else {
             continue;
         };
-        let key = prefix.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}.{name}"));
-        let slots = fields.entry(key.clone()).or_default();
+        let key = field_key(name, prefix);
+        let existing = localized.contains_key(&key);
+        let slots = localized.entry(key.clone()).or_default();
         match format {
             TranslationSourceFormat::Edt => save_pair(slots, field, "key", "value", &key)?,
             TranslationSourceFormat::DesignerXml => {
+                if existing {
+                    return Err(format!("multiple localized properties for {key}"));
+                }
                 for item in children(field) {
                     if item.name().local() != "item" {
                         return Err(format!("unexpected localized item in {key}"));
@@ -445,8 +454,10 @@ fn add_fields(
                 }
             }
         }
-        if slots.is_empty() {
-            fields.remove(&key);
+    }
+    for (key, slots) in localized {
+        if !slots.is_empty() && fields.insert(key.clone(), slots).is_some() {
+            return Err(format!("multiple localized form members for {key}"));
         }
     }
     Ok(())
@@ -476,18 +487,18 @@ fn save_pair(
     Ok(())
 }
 
-fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+pub(crate) fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     element.children().iter().filter_map(|node| match node {
         XmlNode::Element(element) => Some(element),
         _ => None,
     })
 }
 
-fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+pub(crate) fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
     children(element).find(|candidate| candidate.name().local() == name)
 }
 
-fn leaf_text(element: &XmlElement) -> Result<String, String> {
+pub(crate) fn leaf_text(element: &XmlElement) -> Result<String, String> {
     let mut text = String::new();
     for node in element.children() {
         match node {

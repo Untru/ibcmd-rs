@@ -3,12 +3,14 @@
 mod inventory;
 mod properties;
 mod settings;
+mod xml_apply;
 
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
     TranslationLocation, preview,
 };
 pub use settings::StoragePreferences;
+pub use xml_apply::{XmlTranslation, apply_xml_translations};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;

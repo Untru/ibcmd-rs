@@ -1,0 +1,173 @@
+use ibcmd_edt::TranslationSourceFormat::{self, DesignerXml, Edt};
+use ibcmd_translation::{
+    DictionaryProject, Domain, KeyCase, PreviewOptions, PreviewStatus, Storage,
+    apply_xml_translations, preview,
+};
+use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
+use std::{fs, path::Path};
+
+const CONFIG_NATIVE: &str = r#"<MetaDataObject><Configuration uuid="afb733a6-eae8-418b-b73c-fb9eb581e093"><Properties><DefaultLanguage>Language.English</DefaultLanguage></Properties><ChildObjects><Language>English</Language><Language>Romanian</Language></ChildObjects></Configuration></MetaDataObject>"#;
+const CONFIG_EDT: &str = r#"<Configuration><defaultLanguage>Language.English</defaultLanguage><languages><name>English</name><languageCode>en</languageCode></languages><languages><name>Romanian</name><languageCode>ro</languageCode></languages></Configuration>"#;
+const MODULE_NATIVE: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<MetaDataObject xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><CommonModule uuid=\"70254fa6-f489-4be2-b536-5635fbfc7c50\"><Properties>\r\n\
+  <Name>Orders</Name><Server>true</Server><!-- preserve -->\r\n\
+  <Synonym>\r\n\
+    <v8:item><v8:lang>en</v8:lang><v8:content>Order &#38; delivery</v8:content></v8:item>\r\n\
+    <v8:item><v8:lang>ru</v8:lang><v8:content>Заказ</v8:content></v8:item>\r\n\
+    <v8:item><v8:lang>ro</v8:lang><v8:content/></v8:item>\r\n\
+  </Synonym>\r\n\
+</Properties></CommonModule></MetaDataObject>\r\n";
+const MODULE_EDT: &str = r#"<CommonModule uuid="70254fa6-f489-4be2-b536-5635fbfc7c50"><name>Orders</name><server>true</server><synonym><key>en</key><value>Order &#38; delivery</value></synonym><synonym><key>ru</key><value>Заказ</value></synonym><synonym><key>ro</key><value/></synonym></CommonModule>"#;
+const FORM_NATIVE: &str = r#"<Form xmlns:v8="http://v8.1c.ru/8.1/data/core"><AutoTitle>true</AutoTitle><Title/><ChildItems><InputField name="Memo" id="17"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Open</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>en</v8:lang><v8:content>Hint</v8:content></v8:item></ToolTip></InputField><InputField name="Automatic" id="19"><DataPath>Document.Automatic</DataPath></InputField></ChildItems><Commands><Command name="Show" id="21"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Open</v8:content></v8:item></Title><Action>Show</Action></Command></Commands></Form>"#;
+const FORM_EDT: &str = r#"<Form><autoTitle>true</autoTitle><items><name>Memo</name><id>17</id><title><key>en</key><value>Open</value></title><toolTip><key>en</key><value>Hint</value></toolTip></items><items><name>Automatic</name><id>19</id><dataPath>Document.Automatic</dataPath></items><commands><name>Show</name><id>21</id><title><key>en</key><value>Open</value></title><action>Show</action></commands></Form>"#;
+
+fn entry(path: &str, text: &str) -> SourceEntry {
+    SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec()).unwrap()
+}
+
+fn source(format: TranslationSourceFormat, romanian: bool) -> SourceTree {
+    match format {
+        DesignerXml => {
+            let config = if romanian {
+                CONFIG_NATIVE.to_owned()
+            } else {
+                CONFIG_NATIVE.replace("<Language>Romanian</Language>", "")
+            };
+            SourceTree::new(vec![
+                entry("Configuration.xml", &config),
+                entry("Languages/English.xml", r#"<MetaDataObject><Language uuid="d0594aa5-25ee-4ce5-bf8e-5c050a284e1d"><Properties><Name>English</Name><LanguageCode>en</LanguageCode></Properties></Language></MetaDataObject>"#),
+                // The existence of a descriptor alone cannot register an orphan.
+                entry("Languages/Romanian.xml", r#"<MetaDataObject><Language uuid="db9c2c0d-ce81-407b-93e4-4465d144e9fd"><Properties><Name>Romanian</Name><LanguageCode>ro</LanguageCode></Properties></Language></MetaDataObject>"#),
+                entry("CommonForms/Details/Ext/Form.xml", FORM_NATIVE),
+                entry("CommonModules/Orders.xml", MODULE_NATIVE),
+                entry("CommonModules/Orders/Ext/Module.bsl", "// unchanged\r\n"),
+            ])
+        }
+        Edt => {
+            let config = if romanian {
+                CONFIG_EDT.to_owned()
+            } else {
+                CONFIG_EDT.replace("<languages><name>Romanian</name><languageCode>ro</languageCode></languages>", "")
+            };
+            SourceTree::new(vec![
+                entry("src/Configuration/Configuration.mdo", &config),
+                entry("src/CommonForms/Details/Form.form", FORM_EDT),
+                entry("src/CommonModules/Orders/Orders.mdo", MODULE_EDT),
+                entry("src/CommonModules/Orders/Module.bsl", "// unchanged\r\n"),
+            ])
+        }
+    }
+    .unwrap()
+}
+
+fn dictionary(root: &Path, name: &str, synonym: &str) -> DictionaryProject {
+    let root = root.join(name);
+    for (path, value) in [
+        ("src/CommonModules/Orders/Orders_ro.lstr", format!("Synonym={synonym}\n")),
+        ("src/CommonForms/Details/Form_ro.lstr", "Item.Memo.Title=Câmp\nItem.Memo.ToolTip=Indiciu\nCommand.Show.Title=Deschide\nItem.Automatic.Title=Do not materialize\n".to_owned()),
+    ] {
+        let target = root.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, value).unwrap();
+    }
+    DictionaryProject::read(&root, "Main").unwrap()
+}
+
+fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
+    PreviewOptions {
+        format,
+        owners: &["Main"],
+        domain: Domain::Interface,
+        source_language: "EN",
+        target_languages: &["RO"],
+        storages: &[Storage::Context],
+        key_case: KeyCase::Exact,
+        scopes: &[],
+    }
+}
+
+#[test]
+fn writes_equivalent_values_and_keeps_unrelated_source_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path(), "a", "Comandă & livrare")];
+    for format in [Edt, DesignerXml] {
+        let original = source(format, true);
+        let result =
+            apply_xml_translations(&original, None, &dictionaries, &options(format)).unwrap();
+        assert_eq!(result.changed.len(), 2);
+        for (before, after) in original.entries().iter().zip(result.tree.entries()) {
+            assert_eq!(before.path(), after.path());
+            assert_eq!(before.uuid(), after.uuid());
+            if !result.changed.contains(before.path()) {
+                assert_eq!(before, after);
+                continue;
+            }
+            let text = std::str::from_utf8(after.bytes()).unwrap();
+            if before.path().as_str().contains("CommonModules") {
+                assert!(text.contains("Comandă &amp; livrare"), "{text}");
+                assert!(text.contains("Order &#38; delivery"), "{text}");
+                assert!(text.contains("Заказ"), "{text}");
+                if format == DesignerXml {
+                    assert!(text.starts_with("\u{feff}<?xml"));
+                    assert!(text.contains("<!-- preserve -->\r\n"));
+                }
+            } else {
+                assert!(text.contains("Document.Automatic"));
+                assert!(
+                    text.contains("AutoTitle>true</AutoTitle>")
+                        || text.contains("autoTitle>true</autoTitle>")
+                );
+                assert!(!text.contains("Do not materialize"));
+            }
+        }
+        let report = preview(&result.tree, &dictionaries, &options(format)).unwrap();
+        let translated = report
+            .entries
+            .iter()
+            .filter(|entry| entry.status == PreviewStatus::Unchanged)
+            .map(|entry| {
+                (
+                    entry.location.key.as_deref().unwrap(),
+                    entry.previous.as_deref().unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            translated,
+            std::collections::BTreeMap::from([
+                ("Command.Show.Title", "Deschide"),
+                ("Item.Memo.Title", "Câmp"),
+                ("Item.Memo.ToolTip", "Indiciu"),
+                ("Synonym", "Comandă & livrare"),
+            ])
+        );
+        let again =
+            apply_xml_translations(&result.tree, None, &dictionaries, &options(format)).unwrap();
+        assert!(again.changed.is_empty());
+        assert_eq!(again.tree, result.tree);
+    }
+}
+
+#[test]
+fn requires_registration_and_blocks_conflicts_before_returning_any_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path(), "a", "Comandă")];
+    let conflicts = [dictionary(temp.path(), "conflict", "Comandă\nSynonym=Alt")];
+    for format in [Edt, DesignerXml] {
+        let extension = source(format, false);
+        let missing = apply_xml_translations(&extension, None, &dictionaries, &options(format));
+        assert!(
+            missing
+                .err()
+                .unwrap()
+                .contains("no registered Language object")
+        );
+        let base = source(format, true);
+        let inherited =
+            apply_xml_translations(&extension, Some(&base), &dictionaries, &options(format))
+                .unwrap();
+        assert_eq!(inherited.changed.len(), 2);
+        let conflicting = apply_xml_translations(&base, None, &conflicts, &options(format));
+        assert!(conflicting.err().unwrap().contains("Conflict"));
+    }
+}
