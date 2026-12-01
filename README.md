@@ -472,6 +472,34 @@ ibcmd-rs cf load F:\src\MyExtension-edit F:\cf\MyExtension-new.cfe --base F:\cf\
 сохранённых строк таблицы Config. В `diff.json` будут итоги (`unchanged`,
 `different`, `left_only`, `right_only`) и список расхождений по файлам.
 
+## Автономный перевод конфигураций
+
+`translate` применяет внешние словари к проекту EDT или XML-выгрузке
+Конфигуратора. В режиме `interface` он добавляет выбранные варианты строк,
+подписей и поддерживаемых ресурсов. В режиме `model` он переводит модель
+RU→EN и обновляет связанные имена. Для обеих операций достаточно `ibcmd-rs`
+и словарей. Для `--build` передайте профиль целевой платформы.
+
+```sh
+ibcmd-rs translate designer --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project dictionaries --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project dictionaries --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate designer --source-format xml --source-profile xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-dictionary --output english-xml
+ibcmd-rs translate project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-dictionary --output english-edt
+```
+
+| Исходники | Профили `--source-profile` |
+| --- | --- |
+| XML Конфигуратора | `xml-2.20`, `xml-2.21` |
+| Проект EDT | `edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21` |
+
+`--dry-run --json` возвращает предпросмотр с адресом строки и записью
+словаря. `--strict` останавливает публикацию при пропусках и явно
+неподдерживаемых ресурсах. Для связанного расширения передайте `--base` с
+проектом базы в том же формате и укажите `.cfe` в `--build`.
+Параметры, словари и команды сборки описаны в [справочнике](docs/COMMANDS.md#перевод-исходников-и-сборка).
+В [отчёте о проверке](docs/evidence/translation-acceptance-20261201.md)
+зафиксированы команды и результаты повторной выгрузки.
+
 ## Ограничения
 
 - Из СУБД — только Microsoft SQL Server. Файловые базы — только выгрузка и
