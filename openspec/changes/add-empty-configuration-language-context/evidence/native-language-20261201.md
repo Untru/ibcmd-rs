@@ -36,8 +36,7 @@ including the BOM, line endings, static class IDs, and ConfigDumpInfo.xml.
 | Configuration.xml | `54ee9d624e24e19341f5a54b6436779063ccb6eb10289e1ea48b96a6635f0c99` | `ab07d5635aae2f6cbb49cc91b00da9a0c64c70dd6f5b03df18b0eefa6405194a` |
 | Languages/Русский.xml | `7fc6b84bc011bf4aa78fab6222a9985f3d98bdc5d33edcbad72e268db57fbaa0` | `32b1deb5ed42f2693e4138fb83a3c0365255834623f63057944672dd4ea042ca` |
 
-The portable controls also compare the full English tree under a conflicting
-RU environment, the explicit override, and the OS fallback. A separate
-native installation with SystemLanguage=EN or System is still required to
-verify those paths independently on both platform families. The existing
+The independent Windows matrix covers EN, System, and both override
+directions on the same platform families. See
+[Windows language evidence](windows-language-20261201.md). The existing
 8.5.1.1150 Linux English template remains covered by the original test.
