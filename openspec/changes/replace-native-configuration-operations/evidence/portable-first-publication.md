@@ -31,8 +31,9 @@ Three first-publication cases and the multipart service-row test passed.
 The empty-deleted-marker case was observed failing at runtime before its
 fix. The tests also cover source drift, existing/reused generations,
 backend clock mismatch and preservation of unrelated service preimages.
-The new portable planner policy entry has no production occurrences;
-all earlier baseline entries are preserved exactly.
+Its one policy occurrence validates the protocol's exact empty removal
+marker `0`; it is not an object-name special case. The production inventory
+is recorded explicitly, and all earlier baseline occurrences are preserved.
 
 This is a planner increment, not proof of a complete backend apply cycle.
 Metadata families beyond the bootstrap engine's implemented rules and
