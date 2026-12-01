@@ -432,6 +432,50 @@ fn an_invalid_empty_configuration_language_context_fails_before_output() {
     }
 }
 
+#[test]
+fn an_invalid_empty_configuration_language_context_preserves_overwritten_files() {
+    let dir = scratch("export-empty-language-overwrite");
+    let conf = dir.join("absent.cfg");
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    let sentinel = out.join("existing.txt");
+    fs::write(&sentinel, b"existing output").unwrap();
+
+    for (fixture, succeeds) in [("empty", false), ("tiny", true)] {
+        let db = infobase(&dir, fixture);
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env_remove("IBCMD_RS_LANGUAGE")
+            .env("IBCMD_RS_1C_CONF", &conf)
+            .args([
+                "mssql-dump-config",
+                "--main-configuration",
+                "--source-version=2.21",
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--overwrite",
+                "--file-infobase",
+            ])
+            .arg(&db)
+            .arg("--output-dir")
+            .arg(&out)
+            .output()
+            .unwrap();
+        if succeeds {
+            ok(&result);
+            assert!(!sentinel.exists());
+            assert!(out.join("Configuration.xml").is_file());
+        } else {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("absent.cfg"));
+            assert_eq!(
+                files(&out),
+                BTreeMap::from([("existing.txt".to_owned(), b"existing output".to_vec())])
+            );
+        }
+    }
+}
+
 fn empty_export_with_context(
     db: &Path,
     output: &Path,
