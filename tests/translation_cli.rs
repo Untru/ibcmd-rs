@@ -185,3 +185,48 @@ fn strict_and_conflicting_plans_leave_no_partial_tree_or_archive() {
         "old output"
     );
 }
+
+#[test]
+fn rejects_the_wrong_edt_base_before_applying_inherited_translations() {
+    let scratch = crate::common::temp_dir("translation-cli-wrong-base");
+    let dict = scratch.join("dictionary");
+    dictionary(&dict, DICTIONARY);
+    let input = scratch.join("extension");
+    source(&input, "edt");
+    let descriptor = "src/Configuration/Configuration.mdo";
+    let extension = fs::read_to_string(input.join(descriptor)).unwrap().replace(
+        "</mdclass:Configuration>",
+        "<configurationExtensionPurpose>Customization</configurationExtensionPurpose></mdclass:Configuration>",
+    );
+    write(&input, descriptor, &extension);
+    write(
+        &input,
+        "DT-INF/PROJECT.PMF",
+        "Base-Project: ExpectedBase\nManifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
+    );
+    let base = scratch.join("base");
+    source(&base, "edt");
+    write(
+        &base,
+        ".project",
+        "<projectDescription><name>AnotherBase</name></projectDescription>",
+    );
+    let destination = scratch.join("translated");
+    let result = report(
+        run(
+            &input,
+            &dict,
+            "edt",
+            &["--base", base.to_str().unwrap(), "--output"],
+            Some(&destination),
+        ),
+        false,
+    );
+    assert!(
+        result["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("does not match EDT Base-Project")
+    );
+    assert!(!destination.exists());
+}

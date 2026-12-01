@@ -196,6 +196,9 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             Ok::<_, anyhow::Error>(tree)
         })
         .transpose()?;
+    if args.source_format == SourceFormat::Edt {
+        validate_edt_base(&tree, base.as_ref(), args.build.is_some())?;
+    }
     let base_owner = base
         .as_ref()
         .map(|tree| owner_name(args.source_format, tree, args.base_owner.as_deref()))
@@ -290,7 +293,14 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     let stage = TemporaryDirectory::new("translation")?;
     let staged_source = stage.path().join("source");
     let translated = if args.source_format == SourceFormat::Edt {
-        edt_build_source(&translated, base.as_ref())?
+        SourceTree::new(
+            translated
+                .entries()
+                .iter()
+                .filter(|entry| entry.path().as_str() != ".settings/translation_storages.yml")
+                .cloned()
+                .collect(),
+        )?
     } else {
         translated
     };
@@ -473,9 +483,9 @@ fn eclipse_project_name(tree: &SourceTree) -> Result<Option<String>> {
     Ok(Some(name))
 }
 
-// Bind the extension to the operator's explicit base before the EDT codec
-// consumes the original Eclipse controls in the compiler's private input.
-fn edt_build_source(tree: &SourceTree, base: Option<&SourceTree>) -> Result<SourceTree> {
+// Bind the extension to the operator's explicit base before using inherited
+// dictionary values or letting the codec consume the original Eclipse controls.
+fn validate_edt_base(tree: &SourceTree, base: Option<&SourceTree>, building: bool) -> Result<()> {
     const MANIFEST: &str = "DT-INF/PROJECT.PMF";
     const PREFIX: &str = "Base-Project:";
     let manifest = std::str::from_utf8(entry(tree, MANIFEST)?.bytes())?;
@@ -495,20 +505,19 @@ fn edt_build_source(tree: &SourceTree, base: Option<&SourceTree>) -> Result<Sour
             child(descriptor.root(), "configurationExtensionPurpose").is_some(),
             "EDT base project binding belongs to a configuration extension"
         );
-        let base =
-            base.context("EDT archive build requires --base for the declared Base-Project")?;
-        ensure!(
-            eclipse_project_name(base)?.as_deref() == Some(binding),
-            "--base does not match EDT Base-Project `{binding}`"
-        );
+        if let Some(base) = base {
+            ensure!(
+                eclipse_project_name(base)?.as_deref() == Some(binding),
+                "--base does not match EDT Base-Project `{binding}`"
+            );
+        } else {
+            ensure!(
+                !building,
+                "EDT archive build requires --base for the declared Base-Project"
+            );
+        }
     }
-    Ok(SourceTree::new(
-        tree.entries()
-            .iter()
-            .filter(|entry| entry.path().as_str() != ".settings/translation_storages.yml")
-            .cloned()
-            .collect(),
-    )?)
+    Ok(())
 }
 
 pub(crate) struct SourceProfile {
