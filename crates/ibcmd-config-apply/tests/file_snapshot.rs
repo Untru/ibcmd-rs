@@ -867,3 +867,119 @@ fn stage_module_change(scratch: &Scratch) -> (Vec<ConfigRow>, Vec<ConfigRow>, Ve
         .unwrap();
     (stage, params_before, mobile_before)
 }
+
+fn stage_form_body(scratch: &Scratch, bytes: Vec<u8>) {
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut rows = db.config_rows("CONFIG").unwrap();
+    drop(db);
+    let name = "00dcfeab-7ba1-4a50-996e-4fd693dd0514.0";
+    let body = rows.iter_mut().find(|row| row.file_name == name).unwrap();
+    body.binary = bytes;
+    body.data_size = body.binary.len() as u64;
+    let versions = rows
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    versions.binary =
+        ibcmd_module_blob::patch_versions_blob_bytes(&versions.binary, &[name.to_owned()], false)
+            .unwrap()
+            .blob;
+    versions.data_size = versions.binary.len() as u64;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &rows)
+        .unwrap();
+}
+
+#[test]
+fn existing_form_publication_refuses_invalid_payload_without_changing_source_or_backup() {
+    use ibcmd_config_apply::restructure::{bootstrap::BootstrapProfile, names::deflate};
+    for payload in [
+        vec![42],
+        deflate(&[255]).unwrap(),
+        deflate(b"{4,{50},\"\",{0},{0,0},{0,0},{0}}").unwrap(),
+    ] {
+        let scratch = fixture("default-button");
+        stage_form_body(&scratch, payload);
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&scratch.0);
+        fs::write(&backup, b"earlier valid backup").unwrap();
+        let result =
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85));
+        assert!(result.is_err(), "invalid form was published: {result:?}");
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(backup).unwrap(), b"earlier valid backup");
+    }
+}
+
+#[test]
+fn existing_form_module_change_retains_the_complete_bundle() {
+    use ibcmd_config_apply::restructure::{bootstrap::BootstrapProfile, names::deflate};
+    let scratch = fixture("default-button");
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let row = db
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == "00dcfeab-7ba1-4a50-996e-4fd693dd0514.0")
+        .unwrap();
+    drop(db);
+    let plain =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary).unwrap();
+    let mut text = String::from_utf8(plain).unwrap();
+    let container = ibcmd_form_body::FormBodyContainer::parse(&text).unwrap();
+    text.replace_range(container.module_range, "\"// Changed form module\"\n");
+    let changed = deflate(text.as_bytes()).unwrap();
+    stage_form_body(&scratch, changed.clone());
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let published = db
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == "00dcfeab-7ba1-4a50-996e-4fd693dd0514.0")
+        .unwrap();
+    assert_eq!(published.binary, changed);
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+}
+
+#[test]
+fn existing_plain_module_requires_a_complete_deflate_stream() {
+    use ibcmd_config_apply::restructure::bootstrap::{BootstrapProfile, validate_module_payload};
+    let text = b"\xEF\xBB\xBFProcedure P()\r\nEndProcedure";
+    let length = u16::try_from(text.len()).unwrap();
+    let mut complete = vec![1]; // A final, uncompressed DEFLATE block.
+    complete.extend_from_slice(&length.to_le_bytes());
+    complete.extend_from_slice(&(!length).to_le_bytes());
+    complete.extend_from_slice(text);
+    validate_module_payload(&complete).unwrap();
+    let mut incomplete = complete.clone();
+    incomplete[0] = 0; // The promised next/final block is absent.
+    let mut trailing = complete;
+    trailing.extend_from_slice(b"trailing junk");
+    for payload in [incomplete, trailing] {
+        let scratch = fixture("tiny");
+        let (mut stage, _, _) = stage_module_change(&scratch);
+        let module = stage
+            .iter_mut()
+            .find(|row| row.file_name == "6d1c2a0e-1cd0-4f00-9a00-000000000001.0")
+            .unwrap();
+        module.binary = payload;
+        module.data_size = module.binary.len() as u64;
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIGSAVE", &stage)
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&scratch.0);
+        fs::write(&backup, b"earlier valid backup").unwrap();
+        let result =
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85));
+        assert!(
+            result.is_err(),
+            "incomplete module was published: {result:?}"
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(backup).unwrap(), b"earlier valid backup");
+    }
+}

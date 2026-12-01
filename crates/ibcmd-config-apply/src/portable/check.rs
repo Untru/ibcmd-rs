@@ -72,18 +72,52 @@ impl RowProvider for Provider<'_> {
     }
 
     fn validate_copy_body(&self, name: &str, owner_kind: &str, suffix: &str) -> Result<()> {
-        use ibcmd_compiler_families::compiler::families::assets::{
-            SourceAssetCodec, SourceAssetRegistry,
+        use ibcmd_compiler_families::compiler::bodies::{
+            command_interface::parse_command_interface_plaintext,
+            interface_assets::{
+                parse_client_application_interface_plaintext, parse_home_page_work_area_plaintext,
+            },
         };
-        if SourceAssetRegistry
+        use ibcmd_compiler_families::compiler::families::assets::{
+            SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, decode_source_asset_payload,
+        };
+        let route = SourceAssetRegistry
             .route_by_suffix(owner_kind, suffix)
-            .is_some_and(|route| route.codec() == SourceAssetCodec::Module)
-        {
-            let blob = self
-                .staged
-                .stored(name)
-                .context("classified module body vanished")?;
+            .context("copy body has no typed source-asset route")?;
+        let blob = self
+            .staged
+            .stored(name)
+            .context("classified body vanished")?;
+        if route.codec() == SourceAssetCodec::Module {
             ibcmd_restructure_engine::restructure::bootstrap::validate_module_payload(&blob)?;
+            return Ok(());
+        }
+        // Every non-module route must consume its complete compressed frame
+        // before the role-specific reader can admit publication.
+        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(&blob)?;
+        match route.codec() {
+            SourceAssetCodec::ManagedForm => {
+                let text = std::str::from_utf8(&plain).context("form bundle is not UTF-8")?;
+                ibcmd_form_body::FormBodyContainer::parse_complete(text, &BTreeMap::new())?;
+            }
+            SourceAssetCodec::CommandInterface => {
+                parse_command_interface_plaintext(&plain)?;
+            }
+            SourceAssetCodec::RawBinary | SourceAssetCodec::Picture | SourceAssetCodec::Help => {
+                decode_source_asset_payload(&blob, route.codec())?;
+            }
+            _ => match route.role() {
+                SourceAssetRole::HomePageWorkArea => {
+                    parse_home_page_work_area_plaintext(&plain)?;
+                }
+                SourceAssetRole::ClientApplicationInterface => {
+                    parse_client_application_interface_plaintext(&plain)?;
+                }
+                _ => anyhow::bail!(
+                    "copy body {:?} requires its typed payload admission",
+                    route.role()
+                ),
+            },
         }
         Ok(())
     }

@@ -144,3 +144,23 @@ or permission gates.
 - **WHEN** the held source descriptor no longer hashes to that identity
 - **THEN** publication is refused and the previous backup remains untouched
 - **AND** no partial private generation is published
+
+### Requirement: Validate stored body framing before publication
+
+An existing-configuration body transition SHALL validate each changed body's
+complete compressed framing and its classified payload format. A metadata
+classification that a body does not restructure tables SHALL NOT substitute
+for this validation. Unsupported payload admission SHALL remain an explicit
+unfinished transition rather than publishing unchecked bytes.
+
+#### Scenario: A managed-form body is corrupt
+
+- **WHEN** a staged form body has malformed compression, invalid text or an incomplete form envelope
+- **THEN** apply refuses it before changing the database or its earlier backup
+- **AND** a valid complete bundle with an edited module remains publishable byte for byte
+
+#### Scenario: Plain module text has an incomplete compression stream
+
+- **WHEN** a readable BOM-prefixed module lacks its final DEFLATE block or has trailing compressed bytes
+- **THEN** both first and subsequent publication reject the body
+- **AND** readable text from a tolerant exporter decoder does not bypass this check

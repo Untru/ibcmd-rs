@@ -490,9 +490,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
 /// The same copy-ready framing for initial and subsequent module publication.
 /// Protected text remains bytes; this does not require readable UTF-8 BSL.
 pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
+    let container = ibcmd_restructure::configuration_service::inflate_complete_row(blob)
+        .context("module is not complete raw DEFLATE")?;
     if ibcmd_module_blob::unpack_plain_text_module_body(blob).is_none() {
-        let container = ibcmd_restructure::configuration_service::inflate_complete_row(blob)
-            .context("module is not raw DEFLATE")?;
         ibcmd_module_blob::unpack_module_container_text(&container)
             .context("module has invalid container framing")?;
     }

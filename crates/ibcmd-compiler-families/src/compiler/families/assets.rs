@@ -1198,7 +1198,16 @@ pub fn decode_source_asset(
             profile: profile.codec,
         });
     }
-    match route.codec {
+    decode_source_asset_payload(blob, route.codec)
+}
+
+/// Decode an already classified stored payload without selecting writer
+/// coordinates. Publication callers still own profile and owner admission.
+pub fn decode_source_asset_payload(
+    blob: &[u8],
+    codec: SourceAssetCodec,
+) -> Result<DecodedSourceAsset, AssetCodecError> {
+    match codec {
         SourceAssetCodec::Module => decode_module(blob).map(DecodedSourceAsset::Module),
         SourceAssetCodec::RawBinary => inflate(blob)
             .map(DecodedSourceAsset::Binary)
