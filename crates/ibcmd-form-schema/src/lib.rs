@@ -8876,9 +8876,9 @@ pub fn form_table_counted_property_bag_bounds(fields: &[&str]) -> Option<(usize,
 pub struct FormTableSchema;
 
 impl FormTableSchema {
-    /// XML 2.20 omits these excluded commands even when stored in the form.
+    /// XML 2.20 omits DeselectAll even when stored in the form.
     pub fn writes_excluded_command(command: &str, xml_profile: &str) -> bool {
-        xml_profile != "xml-2.20" || !matches!(command, "DeselectAll" | "ClearTableMarksAppearance")
+        xml_profile != "xml-2.20" || command != "DeselectAll"
     }
 
     const BASE_FIELD_COUNT: usize = 99;
