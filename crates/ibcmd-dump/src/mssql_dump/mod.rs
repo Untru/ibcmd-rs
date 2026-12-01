@@ -5058,6 +5058,7 @@ fn dump_table_rows_streamed(
                 )
             })
             .transpose()?;
+        let language = empty_configuration::interface_language()?;
         if incremental.is_some_and(|plan| plan.is_native()) {
             incremental::prepare_output_dir(output_dir)?;
         }
@@ -5070,7 +5071,7 @@ fn dump_table_rows_streamed(
         } else {
             output
         };
-        empty_configuration::write(&output, output_dir, source_version)?;
+        empty_configuration::write(&output, output_dir, source_version, language)?;
         let (written, written_paths) = output.finish_with_written()?;
         timings.add_output_write(&written);
         let incremental = incremental
