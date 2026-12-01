@@ -101,6 +101,7 @@ pub(crate) use ibcmd_form_writer::{
 
 mod help_pages;
 
+pub(crate) use help_pages::html_page_storage_bytes_with_attachments;
 pub use help_pages::{HtmlPageOwner, html_page_storage_bytes};
 
 // The base-free writers of the command-interface family are

@@ -15,11 +15,23 @@ passes (55 tests), including the existing combined-tree baseline.
 
 Additional native 8.3.27.2214 controls confirmed that the short HTML doctype
 is preserved with canonical casing, img and meta are written with closing
-tags, and br is left as a void element. A known attachment can be addressed
+tags, and br is left as a void element. A BOM and a supported doctype can
+still precede an unnormalized body. The attribute probes distinguish a bare
+boolean attribute from an explicit empty value and retain apostrophes inside
+double-quoted values. The native writer decodes the measured numeric, NBSP
+and alpha references while escaping reserved characters. A known attachment can be addressed
 through a local folder alias, while external links, unrelated folders,
 plain text, comments and script content survive. Native Windows and macOS
 emitted identical HTML bytes for the main raw case. The filesystem treatment
 of the final dot in the attachment filename differs by host.
+
+When importing a supported Help page, the loader checks the stored page
+against the same HTML renderer and compares the canonical export bytes.
+HTML templates retain their existing reader and writer.
+
+The physical-adapter baseline adds only the new HTML module. Its fingerprints
+cover HTML syntax, element and attribute names. There are no configuration
+object names or stored UUIDs in that addition.
 
 The implementation covers complete documents with explicit html/body and
 supported layout. HTML recovery semantics for fragments, other doctypes and

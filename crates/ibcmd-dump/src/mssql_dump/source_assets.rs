@@ -3876,13 +3876,18 @@ pub(super) fn render_help_page(
     refs: &BTreeMap<String, String>,
     files: &[HelpFile],
 ) -> Vec<u8> {
-    help_html::canonicalize(rewrite_help_links(content, refs), files)
+    normalize_help_html(rewrite_help_links(content, refs), |name| {
+        files.iter().any(|entry| entry.stored_name == name)
+    })
+}
+
+/// Normalizes supported complete Help pages after requalifying references.
+#[doc(hidden)]
+pub fn normalize_help_html(content: Vec<u8>, has_attachment: impl Fn(&str) -> bool) -> Vec<u8> {
+    help_html::canonicalize(content, has_attachment)
 }
 
 /// Requalifies references in stored help and HTML template pages.
-///
-/// The loader's `html_page_storage_bytes` is its inverse and checks every page
-/// it stores by running it back through here.
 #[doc(hidden)]
 pub fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(content) else {
