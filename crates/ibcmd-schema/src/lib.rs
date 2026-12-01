@@ -114,6 +114,11 @@ pub struct FormGeneratedActionPanel {
     suffix: &'static str,
 }
 
+/// Native catalog lists publish both names of an unresolved column.
+pub fn collapse_form_standard_attribute_list_twins(owner_kind: &str) -> bool {
+    owner_kind != "Catalog"
+}
+
 const FORM_GENERATED_ACTION_PANELS: [FormGeneratedActionPanel; 3] = [
     FormGeneratedActionPanel {
         owner_revision: "48",

@@ -5203,6 +5203,11 @@ impl FormButtonCommonSchema {
 }
 
 impl FormButtonColorSchema {
+    /// XML 2.21 omits the automatic background on this stored button layout.
+    pub fn omits_automatic_background_in_2_21(item_tag: &str, revision: &str) -> bool {
+        (item_tag, revision) == ("Button", "34")
+    }
+
     /// The three colour members of a `Button`, in both of its record shapes.
     ///
     /// The 53-member record is the 52-member one with the
@@ -8848,6 +8853,11 @@ pub fn form_table_counted_property_bag_bounds(fields: &[&str]) -> Option<(usize,
 pub struct FormTableSchema;
 
 impl FormTableSchema {
+    /// XML 2.20 omits these excluded commands even when stored in the form.
+    pub fn writes_excluded_command(command: &str, xml_profile: &str) -> bool {
+        xml_profile != "xml-2.20" || !matches!(command, "DeselectAll" | "ClearTableMarksAppearance")
+    }
+
     const BASE_FIELD_COUNT: usize = 99;
     const COUNTED_PROPERTY_BAG_PAIR_COUNT_SLOT: usize = 54;
     const DATA_PATH_SLOT: usize = 11;

@@ -27101,3 +27101,25 @@ fn quoted_hidden_group_does_not_hide_real_form_items() {
         Some(expected)
     );
 }
+#[test]
+fn catalog_data_paths_keep_unresolved_twins_and_translate_object_attributes() {
+    let pairs = form_dynamic_list_std_attribute_pairs("Catalog").unwrap();
+    let mut items = [
+        FormChildItem {
+            data_path: Some("~Список.Code~Список.Код".to_owned()),
+            ..Default::default()
+        },
+        FormChildItem {
+            data_path: Some("Объект.Наименование".to_owned()),
+            ..Default::default()
+        },
+    ];
+    translate_form_standard_attribute_data_paths(&mut items, pairs, false);
+    assert_eq!(
+        items[0].data_path.as_deref(),
+        Some("~Список.Code~Список.Код")
+    );
+    assert_eq!(items[1].data_path.as_deref(), Some("Объект.Description"));
+    translate_form_standard_attribute_data_paths(&mut items, pairs, true);
+    assert_eq!(items[0].data_path.as_deref(), Some("Список.Code"));
+}
