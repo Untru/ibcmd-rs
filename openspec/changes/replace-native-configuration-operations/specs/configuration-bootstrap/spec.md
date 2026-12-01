@@ -1,0 +1,43 @@
+## ADDED Requirements
+
+### Requirement: Generate first-configuration service state
+
+First application SHALL produce a backend-independent plan containing the
+configuration's schema and required service information. It SHALL represent
+an empty active configuration explicitly, without an invented previous
+generation. The executor SHALL publish configuration, schema and service
+changes as one verified operation without invoking native ibcmd.
+
+#### Scenario: Initial language and common module
+
+- **GIVEN** an empty active configuration and a complete admitted stage with a language and a common module
+- **WHEN** the first-configuration plan is built
+- **THEN** it creates the sixteen native service-information rows and a version entry for each
+- **AND** it initializes MobileVersions.dat with the planned generation
+- **AND** both platform profiles reproduce the independently measured cache semantics
+
+#### Scenario: Physical metadata needs additional generation
+
+- **WHEN** a staged family needs physical tables or nonempty service-cache structures
+- **THEN** its schema and service changes must be generated before publication
+- **AND** an unimplemented family fails before any writes and remains incomplete acceptance work
+- **AND** the executor cannot substitute configuration-row promotion for those changes
+
+### Requirement: Preserve platform-owned housekeeping explicitly
+
+The portable plan SHALL distinguish generated configuration service state
+from preserved platform licensing and instance housekeeping. It SHALL NOT
+copy or fabricate signed licensing records or machine identities from an
+oracle. Declared module payloads that do not affect these caches SHALL be
+preserved without re-encoding, including protected modules.
+
+#### Scenario: Licensing bytes appear only in the reference
+
+- **WHEN** a native reference creates opaque licensing or host-identity state
+- **THEN** the portable plan explicitly reports that state as preserved
+- **AND** application usability is verified separately from licensing-byte equality
+
+#### Scenario: An unclassified staged row appears
+
+- **WHEN** a row is neither an admitted descriptor, a required service row nor a declared asset of an admitted owner
+- **THEN** bootstrap fails before publication instead of silently promoting that row

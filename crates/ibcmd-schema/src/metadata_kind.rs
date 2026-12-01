@@ -6,6 +6,8 @@
 
 /// The configuration's own common-template family (`CommonTemplates/`).
 pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
+pub const LANGUAGE_KIND: &str = "Language";
+pub const COMMON_MODULE_KIND: &str = "CommonModule";
 
 /// Whether a row's kind is the configuration's own common-template family.
 #[must_use]

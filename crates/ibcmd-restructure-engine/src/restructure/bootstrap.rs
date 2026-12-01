@@ -1,0 +1,376 @@
+//! First-configuration service state, independently of a storage backend.
+//!
+//! The input is an explicitly empty active configuration, not an invented
+//! previous generation. The executor must publish these rows, the schema and
+//! configuration promotion together under its own snapshot/transaction guard.
+
+mod seeds;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use ibcmd_metadata_model::metadata_model::{
+    brace::NIL_UUID,
+    common::Header,
+    export::{ExportContext, NameIndex, decode_object, write_document},
+    objects::parts::Compat,
+    root::export::configuration_service_facts,
+    xml::MetadataXml,
+};
+use ibcmd_restructure::service_cache::{
+    self as protocol, COMMON_MODULE_KIND, LANGUAGE_KIND, configuration_rows,
+};
+use uuid::Uuid;
+
+use crate::metadata_model::brace::parse_row;
+use crate::restructure::caches::{
+    facts::localized_pairs,
+    root::{collections, kind_of_class},
+};
+use crate::restructure::names::{DbNames, deflate};
+use crate::restructure::plan::{configuration_uuid, row_bytes};
+use crate::restructure::schema::{DbSchema, PhysicalTable};
+use crate::si::NewRecord;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapProfile {
+    Platform83,
+    Platform85,
+}
+
+impl BootstrapProfile {
+    fn context(self, compatibility: u32) -> Result<ExportContext> {
+        let (version, newest) = match self {
+            Self::Platform83 => ("2.20", 80327),
+            Self::Platform85 => ("2.21", 80501),
+        };
+        ensure!(
+            compatibility <= newest,
+            "configuration compatibility {compatibility} is newer than selected platform {newest}"
+        );
+        let compat = Compat(
+            compatibility / 10000,
+            (compatibility / 100) % 100,
+            compatibility % 100,
+        );
+        Ok(ExportContext {
+            names: NameIndex::default(),
+            version: version.into(),
+            compat,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BootstrapInput {
+    pub active_rows: BTreeMap<String, Vec<u8>>,
+    pub staged_rows: BTreeMap<String, Vec<u8>>,
+    pub params: BTreeMap<String, Vec<u8>>,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub schema: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BootstrapOptions {
+    pub profile: BootstrapProfile,
+    pub mobile_generation: Uuid,
+    /// Explicit IDs make a plan reproducible. Missing entries receive fresh
+    /// IDs once during planning, never while executing a published plan.
+    pub cache_generations: BTreeMap<String, Uuid>,
+}
+
+impl Default for BootstrapOptions {
+    fn default() -> Self {
+        Self {
+            profile: BootstrapProfile::Platform85,
+            mobile_generation: Uuid::new_v4(),
+            cache_generations: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceRow {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BootstrapPlan {
+    pub schema: DbSchema,
+    pub names: DbNames,
+    pub params: Vec<ServiceRow>,
+    pub files: Vec<ServiceRow>,
+    pub created_tables: Vec<PhysicalTable>,
+    /// Declared module assets whose bytes the apply moves unchanged. They
+    /// do not contribute schema or service-cache entries. This includes
+    /// protected modules; this planner does not rewrite their payloads.
+    pub asset_rows: Vec<String>,
+    /// Platform-specific identity/licensing housekeeping is preserved. It
+    /// is not configuration metadata and must never be copied from an oracle.
+    pub preserved_platform_state: Vec<&'static str>,
+}
+
+fn normalized<'a>(
+    table: &str,
+    rows: &'a BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, &'a Vec<u8>>> {
+    let mut normalized = BTreeMap::new();
+    for (name, bytes) in rows {
+        ensure!(
+            normalized
+                .insert(name.to_ascii_lowercase(), bytes)
+                .is_none(),
+            "{table} contains a duplicate case-insensitive name {name}"
+        );
+    }
+    Ok(normalized)
+}
+
+/// Generate a first apply's schema and derived service data. A family whose
+/// physical schema or caches are not implemented is refused before a plan is
+/// returned; callers must not substitute promotion-only success for that error.
+pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<BootstrapPlan> {
+    ensure!(
+        input.active_rows.is_empty(),
+        "bootstrap requires an empty Config"
+    );
+    let staged = normalized("ConfigSave", &input.staged_rows)?;
+    let params = normalized("Params", &input.params)?;
+    let files = normalized("Files", &input.files)?;
+    let schema = DbSchema::parse(&input.schema)?;
+    let names = DbNames::parse_row(
+        params
+            .get(&protocol::DB_NAMES.to_ascii_lowercase())
+            .context("bootstrap requires Params.DBNames")?,
+    )?;
+    ensure!(
+        names.entries.iter().all(|entry| entry.uuid == NIL_UUID),
+        "bootstrap found names of an existing application configuration"
+    );
+    ensure!(
+        !params.keys().any(|name| name.ends_with(protocol::SI_SUFFIX)
+            || name.eq_ignore_ascii_case(protocol::SI_VERSIONS)
+            || name.starts_with(&protocol::DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase())),
+        "bootstrap found existing service information or extensions"
+    );
+    ensure!(
+        !files.contains_key(&protocol::MOBILE_VERSIONS.to_ascii_lowercase()),
+        "bootstrap found an existing mobile generation"
+    );
+    for service in [
+        configuration_rows::ROOT,
+        configuration_rows::VERSION,
+        configuration_rows::VERSIONS,
+    ] {
+        ensure!(
+            staged.contains_key(service),
+            "first application needs ConfigSave.{service}"
+        );
+    }
+    let uuid = configuration_uuid(staged[configuration_rows::ROOT])?;
+    let descriptor = staged
+        .get(&uuid)
+        .context("first application needs the root configuration descriptor")?;
+    let root = parse_row(&row_bytes(descriptor))?;
+    let root_facts = configuration_service_facts(&root)?;
+    ensure!(
+        uuid == root_facts.uuid,
+        "root and configuration descriptor identities differ"
+    );
+    let context = options.profile.context(root_facts.compatibility)?;
+    let mut records = vec![NewRecord {
+        uuid: uuid.clone(),
+        parent: NIL_UUID.to_owned(),
+        kind: 0,
+        name: root_facts.name,
+        synonyms: escaped_synonyms(localized_pairs(&root_facts.synonym)?),
+        flags: (u8::from(root_facts.include_help_in_contents), 0),
+    }];
+    let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
+    let mut descriptors = BTreeSet::from([uuid.clone()]);
+    let mut kinds = BTreeMap::from([(uuid.clone(), "Configuration".to_owned())]);
+    let class_by_kind = collections(&root)
+        .into_iter()
+        .map(|collection| {
+            let kind = kind_of_class(&collection.class)
+                .with_context(|| format!("bootstrap has no metadata class {}", collection.class))?;
+            Ok((kind, collection.class))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    for (kind, objects) in root_facts.children {
+        let index = classes.len();
+        classes.push(
+            class_by_kind
+                .get(kind.as_str())
+                .with_context(|| format!("root has no class for {kind}"))?
+                .clone(),
+        );
+        for object in objects {
+            ensure!(
+                descriptors.insert(object.clone()),
+                "configuration lists descriptor {object} more than once"
+            );
+            kinds.insert(object.clone(), kind.clone());
+            let blob = staged
+                .get(&object)
+                .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
+            let header = match kind.as_str() {
+                LANGUAGE_KIND | COMMON_MODULE_KIND => decoded_header(&kind, blob, &context)?,
+                other => bail!(
+                    "first-application schema/service generation for {other} is not implemented"
+                ),
+            };
+            ensure!(
+                header.uuid == object,
+                "{kind} descriptor identity {} differs from staged row {object}",
+                header.uuid
+            );
+            records.push(NewRecord {
+                uuid: object,
+                parent: uuid.clone(),
+                kind: index,
+                name: header.name,
+                synonyms: escaped_synonyms(header.synonym),
+                flags: (0, 0),
+            });
+        }
+    }
+    let mut asset_rows = Vec::new();
+    for name in staged.keys() {
+        if Uuid::parse_str(name).is_ok() {
+            ensure!(
+                descriptors.contains(name),
+                "ConfigSave holds unlisted descriptor {name}"
+            );
+        } else if ![
+            configuration_rows::ROOT,
+            configuration_rows::VERSION,
+            configuration_rows::VERSIONS,
+        ]
+        .contains(&name.as_str())
+        {
+            let (owner, suffix) = name
+                .rsplit_once('.')
+                .with_context(|| format!("unclassified staged row {name}"))?;
+            let kind = kinds
+                .get(owner)
+                .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            let route = SourceAssetRegistry
+                .route_by_suffix(kind, suffix)
+                .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            let admitted = matches!(
+                route.role(),
+                SourceAssetRole::Module
+                    | SourceAssetRole::OrdinaryApplicationModule
+                    | SourceAssetRole::ExternalConnectionModule
+                    | SourceAssetRole::ManagedApplicationModule
+                    | SourceAssetRole::SessionModule
+            );
+            ensure!(
+                admitted,
+                "first-application service generation for asset {name} ({:?}) is not implemented",
+                route.role()
+            );
+            let blob = staged[name];
+            if ibcmd_module_blob::unpack_plain_text_module_body(blob).is_none() {
+                let container = ibcmd_module_blob::inflate_raw(blob)
+                    .with_context(|| format!("module {name} is not raw DEFLATE"))?;
+                // Validate framing while retaining the text element as bytes:
+                // a protected module may carry ciphertext rather than UTF-8.
+                ibcmd_module_blob::unpack_module_container_text(&container)
+                    .with_context(|| format!("module {name} has invalid container framing"))?;
+            }
+            asset_rows.push(name.clone());
+        }
+    }
+    let mut service = seeds::cache_rows();
+    service.insert(seeds::REGISTRY, registry_text(&classes, &records));
+    let mut params = Vec::new();
+    let mut versions = format!("\u{feff}{{0,{}", seeds::CACHE_ORDER.len());
+    for &name in seeds::CACHE_ORDER {
+        let text = service
+            .remove(name)
+            .with_context(|| format!("bootstrap cache {name} was not generated"))?;
+        params.push(ServiceRow {
+            name: name.to_owned(),
+            bytes: deflate(&text)?,
+        });
+        let version = options
+            .cache_generations
+            .get(name)
+            .copied()
+            .unwrap_or_else(Uuid::new_v4);
+        versions.push_str(&format!(",\"{name}\",{version}"));
+    }
+    ensure!(
+        service.is_empty(),
+        "bootstrap generated an unversioned cache row"
+    );
+    ensure!(
+        options
+            .cache_generations
+            .keys()
+            .all(|name| seeds::CACHE_ORDER.contains(&name.as_str())),
+        "explicit cache generation names an unknown cache"
+    );
+    versions.push('}');
+    params.push(ServiceRow {
+        name: protocol::SI_VERSIONS.into(),
+        bytes: versions.into_bytes(),
+    });
+    let files = vec![ServiceRow {
+        name: protocol::MOBILE_VERSIONS.into(),
+        bytes: format!("\u{feff}{{1,{}}}", options.mobile_generation).into_bytes(),
+    }];
+    Ok(BootstrapPlan {
+        schema,
+        names,
+        params,
+        files,
+        created_tables: Vec::new(),
+        asset_rows,
+        preserved_platform_state: vec![
+            "Params .ui licensing records",
+            "Params.ibparams.inf and locale.inf instance identities",
+            "_DbCopiesInfoBaseUse platform host descriptions",
+        ],
+    })
+}
+
+fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<Header> {
+    let tree = parse_row(&row_bytes(blob))?;
+    let object = decode_object(kind, &tree, context)?;
+    // The export DOM stores escaped XML text. Parse the shared writer's
+    // document to recover literal names/synonyms, including ampersands and
+    // quotes, rather than copying escaped entities into a native cache.
+    let document = write_document(&object, &context.version);
+    let document = MetadataXml::parse(document.as_bytes())?;
+    let object = document.object()?;
+    let properties = object
+        .child("Properties")
+        .context("decoded object has no properties")?;
+    Ok(Header::from_properties(
+        object.attr("uuid").context("decoded object has no UUID")?,
+        properties,
+    ))
+}
+
+fn escaped_synonyms(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    pairs
+        .into_iter()
+        .map(|(language, text)| (language, text.replace('"', "\"\"")))
+        .collect()
+}
+
+fn registry_text(classes: &[String], records: &[NewRecord]) -> Vec<u8> {
+    let mut text = format!("\u{feff}{{4,\r\n{{{},{}", classes.len(), classes.join(","));
+    text.push_str(&format!("}},\r\n{{{}", records.len()));
+    for record in records {
+        text.push(',');
+        text.push_str(&record.render("\r\n"));
+    }
+    text.push_str("}\r\n}");
+    text.into_bytes()
+}
