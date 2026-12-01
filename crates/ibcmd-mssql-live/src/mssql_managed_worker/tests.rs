@@ -373,6 +373,31 @@ fn uncertain_sql_and_failed_handoff_are_distinct_from_rollback() {
 }
 
 #[test]
+fn losing_the_target_after_commit_cannot_authorize_or_confirm_a_handoff() {
+    for (after_signal, lost_registration) in [(false, true), (true, true), (true, false)] {
+        let (path, mut session, effects) = setup(|b| {
+            let original = || observation(b, true, true, Some(43));
+            let mut rows = vec![original(), original()];
+            if after_signal {
+                rows.push(original());
+            }
+            rows.push(observation(
+                b,
+                !lost_registration,
+                lost_registration,
+                Some(if after_signal { 44 } else { 43 }),
+            ));
+            rows
+        });
+        let outcome = session.publish_and_handoff(|| Ok(()), || Ok(())).unwrap();
+        assert_eq!(outcome.publication, PublicationState::Committed);
+        assert!(!outcome.handoff_proved);
+        assert_eq!(effects.borrow().contains(&"turn_off"), after_signal);
+        dispose(session, &path);
+    }
+}
+
+#[test]
 fn successful_turn_off_without_replacement_is_not_handoff_success() {
     let (path, mut session, _) = setup(|b| {
         (0..4)

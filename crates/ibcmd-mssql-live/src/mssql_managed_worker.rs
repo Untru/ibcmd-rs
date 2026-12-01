@@ -359,17 +359,24 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
         Ok(())
     }
 
+    // A worker can outlive a removed registration. Its presence alone cannot
+    // authorize a switch or establish which infobase a replacement serves.
+    fn checked_target_observation(&mut self) -> Result<Observation> {
+        let observation = self.checked_observation()?;
+        let target = BTreeSet::from([self.binding.infobase]);
+        if !self.registered
+            || self.ever_loaded != target
+            || observation.registrations != target
+            || observation.loaded != target
+        {
+            bail!("sole managed target registration and retained load intent required");
+        }
+        Ok(observation)
+    }
+
     #[doc(hidden)]
     pub fn prepare(&mut self) -> Result<ProcessIdentity> {
-        let o = self.checked_observation()?;
-        if !self.registered
-            || self.ever_loaded != BTreeSet::from([self.binding.infobase])
-            || o.registrations != BTreeSet::from([self.binding.infobase])
-        {
-            bail!(
-                "sole managed target registration and retained load intent required before stage"
-            );
-        }
+        let o = self.checked_target_observation()?;
         let current = o
             .worker
             .context("sole owned working process required before stage")?;
@@ -460,7 +467,7 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
             commit()?;
             state = PublicationState::Committed;
             self.journal.append("commit_confirmed", &original)?;
-            let o = self.checked_observation()?;
+            let o = self.checked_target_observation()?;
             let (worker_id, current) = o.worker.context("working process missing after commit")?;
             if current != original || worker_id != original_id {
                 bail!("worker changed after commit; handoff unproved");
@@ -471,7 +478,7 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
             self.journal
                 .append("handoff_command_confirmed", &original)?;
             // Successful RAC exit is not proof of a replacement process.
-            let replacement = self.checked_observation()?;
+            let replacement = self.checked_target_observation()?;
             let (replacement_id, replacement_worker) =
                 replacement.worker.context("replacement process missing")?;
             if replacement_worker == original || replacement_id == worker_id {

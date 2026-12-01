@@ -18,19 +18,28 @@ use crate::sql::{SqlBackend, SqlClient, SqlExec, SqlOptions};
 pub const LIVE_SQL_VERSION: &str = "17.0.1135.8";
 const CURRENT_LIVE_SQL_VERSION: &str = "17.0.1155.3";
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const CHECKPOINT_PROFILES: [(MssqlNativePlatformProfile, &str); 2] = [
+    (
+        MssqlNativePlatformProfile::Platform8_3_27_2214,
+        LIVE_SQL_VERSION,
+    ),
+    (
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        CURRENT_LIVE_SQL_VERSION,
+    ),
+];
 
 fn checkpoint_profile(profile: &str, engine: &str) -> Result<MssqlNativePlatformProfile> {
-    match (profile, engine) {
-        ("platform-8.3.27.2214", LIVE_SQL_VERSION) => {
-            Ok(MssqlNativePlatformProfile::Platform8_3_27_2214)
-        }
-        ("platform-8.3.27.2342", CURRENT_LIVE_SQL_VERSION) => {
-            let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
-            profile.require_live_checkpoint_supported()?;
-            Ok(profile)
-        }
-        _ => bail!("unsupported live checkpoint platform/SQL engine pair: {profile} / {engine}"),
+    let Some((selected, _)) = CHECKPOINT_PROFILES
+        .into_iter()
+        .find(|(candidate, version)| candidate.id() == profile && *version == engine)
+    else {
+        bail!("unsupported live checkpoint platform/SQL engine pair: {profile} / {engine}");
+    };
+    if selected == MssqlNativePlatformProfile::Platform8_3_27_2342 {
+        selected.require_live_checkpoint_supported()?;
     }
+    Ok(selected)
 }
 
 #[derive(Debug, Args)]
@@ -359,7 +368,9 @@ pub fn require_idle_ras(
 
 fn require_saved_build(profile: &str, build: &str) -> Result<()> {
     ensure!(
-        matches!(build, "8.3.27.2214" | "8.3.27.2342")
+        CHECKPOINT_PROFILES
+            .iter()
+            .any(|(candidate, _)| candidate.id() == profile)
             && profile.strip_prefix("platform-") == Some(build),
         "live continuation platform changed or is unsupported; cycle 2 was not started"
     );

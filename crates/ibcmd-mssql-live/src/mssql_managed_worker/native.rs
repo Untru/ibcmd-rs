@@ -639,6 +639,7 @@ impl OwnedRuntime for NativeRuntime {
 
     fn turn_off(&mut self, worker_id: Uuid, identity: &ProcessIdentity) -> Result<()> {
         let current = self.observe()?;
+        require_sole_target_inventory(&current, &self.binding, &self.admitted_load)?;
         if current.worker != Some((worker_id, identity.clone())) {
             bail!("managed handoff identity drift");
         }
@@ -671,7 +672,7 @@ impl OwnedRuntime for NativeRuntime {
         // A complete authenticated barrier and both endpoint censuses precede
         // acquisition of any PROCESS_TERMINATE right.
         let observation = self.observe()?;
-        require_shutdown_inventory(&observation, &self.binding, &self.admitted_load)?;
+        require_sole_target_inventory(&observation, &self.binding, &self.admitted_load)?;
         self.require_private_endpoint()?;
         let first = self.shutdown_census()?;
         let second = self.shutdown_census()?;
@@ -1511,7 +1512,7 @@ fn require_shutdown_identity(row: &CensusIdentity, expected: &ProcessIdentity) -
     Ok(())
 }
 
-fn require_shutdown_inventory(
+fn require_sole_target_inventory(
     observation: &Observation,
     binding: &LifetimeBinding,
     retained: &BTreeSet<Uuid>,
@@ -1527,7 +1528,7 @@ fn require_shutdown_inventory(
         || !observation.lease_original_handle_exact
         || observation.unknown_administration
     {
-        bail!("fresh sole target/history/administration changed before owned shutdown; no signal");
+        bail!("fresh sole target/history/administration changed; no signal");
     }
     Ok(())
 }
@@ -1820,7 +1821,7 @@ mod tests {
             unknown_administration: false,
         };
         let retained = BTreeSet::from([binding.infobase]);
-        assert!(require_shutdown_inventory(&make_observation(), &binding, &retained).is_ok());
+        assert!(require_sole_target_inventory(&make_observation(), &binding, &retained).is_ok());
         for drift in [
             "second_registration",
             "second_load",
@@ -1843,12 +1844,12 @@ mod tests {
                 _ => o.binding.infobase = Uuid::new_v4(),
             }
             assert!(
-                require_shutdown_inventory(&o, &binding, &retained).is_err(),
+                require_sole_target_inventory(&o, &binding, &retained).is_err(),
                 "{drift}"
             );
         }
         assert!(
-            require_shutdown_inventory(
+            require_sole_target_inventory(
                 &make_observation(),
                 &binding,
                 &BTreeSet::from([binding.infobase, Uuid::new_v4()])
