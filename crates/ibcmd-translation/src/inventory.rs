@@ -1,10 +1,11 @@
+use crate::template::{self, TemplateProblem};
 use crate::{
     DictionaryProject, Domain, KeyCase, Lookup, NstrOptions, NstrStatus, Outcome, Storage,
     TranslationEntry, preview_nstr, resolve,
 };
 use ibcmd_edt::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
-    translation_resources,
+    nested_template_key_prefix, translation_resources,
 };
 use ibcmd_xml::source_tree::{SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
@@ -164,10 +165,15 @@ pub(crate) fn preview_selected(
         let Some(resource) = physical.remove(file.path()) else {
             let raw = file.path().as_str();
             let scope_path = raw.strip_prefix("src/").unwrap_or(raw);
-            if matches!(
-                file.kind(),
-                SourceKind::Module | SourceKind::Form | SourceKind::Template
-            ) && in_scope(scope_path, options.scopes)
+            let unsupported_asset = scope_path.rsplit('/').next().is_some_and(|name| {
+                name.starts_with("Template.") || name == "Help.xml" || name == "Help.help"
+            }) || scope_path.split('/').any(|part| part == "Help");
+            if (unsupported_asset
+                || matches!(
+                    file.kind(),
+                    SourceKind::Module | SourceKind::Form | SourceKind::Template
+                ))
+                && in_scope(scope_path, options.scopes)
             {
                 entries.push(file_diagnostic(
                     owner,
@@ -195,7 +201,7 @@ pub(crate) fn preview_selected(
                 file.path(),
                 context,
                 PreviewStatus::Unsupported,
-                "model form symbols have no verified extraction",
+                "nested metadata and form symbols have no verified model extraction",
             ));
             continue;
         }
@@ -236,13 +242,13 @@ pub(crate) fn preview_selected(
                     }
                 }
             }
-            Err(reason) => entries.push(file_diagnostic(
-                owner,
-                file.path(),
-                context,
-                PreviewStatus::ReadError,
-                &reason,
-            )),
+            Err(problem) => {
+                let (status, reason) = match &problem {
+                    TemplateProblem::Read(message) => (PreviewStatus::ReadError, message.as_str()),
+                    TemplateProblem::Unsupported(message) => (PreviewStatus::Unsupported, *message),
+                };
+                entries.push(file_diagnostic(owner, file.path(), context, status, reason));
+            }
         }
     }
     entries.sort_by(|a, b| {
@@ -400,7 +406,7 @@ fn read_fields(
     bytes: &[u8],
     options: &PreviewOptions<'_>,
     resource: &TranslationResource,
-) -> Result<Fields, String> {
+) -> Result<Fields, TemplateProblem> {
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
     let mut fields = Fields::new();
@@ -415,7 +421,7 @@ fn read_fields(
             )?;
             if options.format == TranslationSourceFormat::Edt {
                 for member in children(properties) {
-                    if let Some(prefix) = nested_edt_form_prefix(member)? {
+                    if let Some(prefix) = nested_edt_metadata_prefix(member)? {
                         add_fields(&mut fields, options.format, member, Some(&prefix))?;
                     }
                 }
@@ -437,7 +443,7 @@ fn read_fields(
         }
         (TranslationResourceKind::Form, Domain::Interface) => {
             if root.name().local() != "Form" {
-                return Err("expected a Form document".into());
+                return Err("expected a Form document".to_owned().into());
             }
             add_fields(&mut fields, options.format, root, None)?;
             let mut pending = vec![root];
@@ -450,23 +456,40 @@ fn read_fields(
                 }
             }
         }
+        (TranslationResourceKind::Template, Domain::Interface) => {
+            for (key, property) in template::fields(root)?.fields {
+                let mut variants = BTreeMap::new();
+                read_wrapped_variants(&mut variants, property, &key)?;
+                if !variants.is_empty() && fields.insert(key.clone(), variants).is_some() {
+                    return Err(format!("multiple localized template properties for {key}").into());
+                }
+            }
+        }
+        (TranslationResourceKind::Template, Domain::Model) => {
+            return Err(TemplateProblem::Unsupported(
+                "template model symbols have no verified extraction",
+            ));
+        }
         _ => (),
     }
     Ok(fields)
 }
 
-pub(crate) fn nested_edt_form_prefix(element: &XmlElement) -> Result<Option<String>, String> {
-    if element.name().local() != "forms"
-        || !children(element).any(|field| canonical_field(field.name().local()).is_some())
-    {
+pub(crate) fn nested_edt_metadata_prefix(element: &XmlElement) -> Result<Option<String>, String> {
+    let prefix: fn(&str) -> String = match element.name().local() {
+        "forms" => nested_form_key_prefix,
+        "templates" => nested_template_key_prefix,
+        _ => return Ok(None),
+    };
+    if !children(element).any(|field| canonical_field(field.name().local()).is_some()) {
         return Ok(None);
     }
     let name = child(element, "name")
         .map(leaf_text)
         .transpose()?
         .filter(|name| !name.is_empty())
-        .ok_or("localized form descriptor has no name")?;
-    Ok(Some(nested_form_key_prefix(&name)))
+        .ok_or("localized nested descriptor has no name")?;
+    Ok(Some(prefix(&name)))
 }
 
 pub(crate) fn metadata_properties(
@@ -559,12 +582,7 @@ fn add_fields(
                 if existing {
                     return Err(format!("multiple localized properties for {key}"));
                 }
-                for item in children(field) {
-                    if item.name().local() != "item" {
-                        return Err(format!("unexpected localized item in {key}"));
-                    }
-                    save_pair(slots, item, "lang", "content", &key)?;
-                }
+                read_wrapped_variants(slots, field, &key)?;
             }
         }
     }
@@ -572,6 +590,20 @@ fn add_fields(
         if !slots.is_empty() && fields.insert(key.clone(), slots).is_some() {
             return Err(format!("multiple localized form members for {key}"));
         }
+    }
+    Ok(())
+}
+
+fn read_wrapped_variants(
+    slots: &mut BTreeMap<String, String>,
+    field: &XmlElement,
+    key: &str,
+) -> Result<(), String> {
+    for item in children(field) {
+        if item.name().local() != "item" {
+            return Err(format!("unexpected localized item in {key}"));
+        }
+        save_pair(slots, item, "lang", "content", key)?;
     }
     Ok(())
 }
