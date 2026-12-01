@@ -1,8 +1,8 @@
 use crate::inventory::{
-    canonical_field, child, children, field_key, form_member, leaf_text, metadata_properties,
-    nested_edt_metadata_prefix, preview_selected,
+    DESIGNER_DATA_CORE, canonical_field, child, children, field_key, form_member, leaf_text,
+    metadata_properties, nested_edt_metadata_prefix, preview_selected,
 };
-use crate::template;
+use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
 use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
@@ -244,15 +244,23 @@ fn apply_template(
     let fields = template
         .fields
         .into_iter()
-        .map(|(key, node)| (std::ptr::from_ref(node), key))
+        .map(|(key, property)| (std::ptr::from_ref(property.element), (key, property.scope)))
         .collect::<BTreeMap<_, _>>();
-    let missing_languages = if template.spreadsheet {
-        let settings = child(root, "languageSettings")
-            .ok_or("localized spreadsheet is missing language settings")?;
-        let registered = children(settings)
-            .filter(|item| item.name().local() == "languageInfo")
-            .filter_map(|item| child(item, "id"))
-            .map(|id| leaf_text(id).map(|value| value.to_ascii_lowercase()))
+    let settings = template
+        .spreadsheet
+        .as_ref()
+        .map(|sheet| {
+            sheet
+                .child(MXL_NAMESPACE, "languageSettings")
+                .ok_or("localized spreadsheet is missing language settings")
+        })
+        .transpose()?;
+    let missing_languages = if let Some(settings) = &settings {
+        let registered = settings
+            .children(MXL_NAMESPACE)
+            .filter(|item| item.element.name().local() == "languageInfo")
+            .filter_map(|item| item.child(MXL_NAMESPACE, "id"))
+            .map(|id| leaf_text(id.element).map(|value| value.to_ascii_lowercase()))
             .collect::<Result<BTreeSet<_>, _>>()?;
         edits
             .values()
@@ -263,36 +271,47 @@ fn apply_template(
     } else {
         BTreeSet::new()
     };
-    rewrite(root, |node, parent, output| {
-        if let Some(key) = fields.get(&std::ptr::from_ref(node))
+    rewrite(root, |node, _, output| {
+        if let Some((key, scope)) = fields.get(&std::ptr::from_ref(node))
             && let Some(targets) = edits.remove(key.as_str())
         {
             update_pairs(
                 output,
-                |item| item.name().local() == "item",
+                |item| {
+                    item.name().local() == "item" && scope.matches(item, Some(DESIGNER_DATA_CORE))
+                },
                 ("lang", "content"),
                 options.source_language,
                 &targets,
             )?;
         }
         if !missing_languages.is_empty()
-            && node.name().local() == "languageSettings"
-            && parent.is_some_and(|parent| std::ptr::eq(parent, root))
+            && let Some(settings) = &settings
+            && std::ptr::eq(node, settings.element)
         {
-            let mut inserts = children(node).filter(|item| item.name().local() == "languageInfo");
-            let prototype = inserts
-                .next()
+            let prototype = settings
+                .child(MXL_NAMESPACE, "languageInfo")
                 .ok_or("spreadsheet language settings have no language descriptor")?;
             let mut position = output
                 .iter()
-                .rposition(|node| matches!(node, XmlNode::Element(element) if element.name().local() == "languageInfo"))
+                .rposition(|node| {
+                    matches!(
+                        node,
+                        XmlNode::Element(element)
+                            if element.name().local() == "languageInfo"
+                                && settings.scope.matches(element, Some(MXL_NAMESPACE))
+                    )
+                })
                 .ok_or("spreadsheet language settings have no language descriptor")?;
             for &code in &missing_languages {
                 let name = languages
                     .get(code)
                     .ok_or("spreadsheet language is not registered")?;
-                let mut properties = prototype.children().to_vec();
+                let mut properties = prototype.element.children().to_vec();
                 for property in properties.iter_mut().filter_map(as_element_mut) {
+                    if !prototype.scope.matches(property, Some(MXL_NAMESPACE)) {
+                        continue;
+                    }
                     let value = match property.name().local() {
                         "id" => code,
                         "code" | "description" => name.as_str(),
@@ -300,7 +319,7 @@ fn apply_template(
                     };
                     *property = with_text(property, value);
                 }
-                let language = prototype.with_children(properties);
+                let language = prototype.element.with_children(properties);
                 position = insert_after(output, position, language);
             }
         }
