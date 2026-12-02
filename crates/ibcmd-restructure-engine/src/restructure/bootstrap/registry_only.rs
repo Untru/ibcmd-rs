@@ -1,5 +1,5 @@
-//! Root families whose complete first-publication consequence is a registry
-//! record in the measured descriptor-only envelope.
+//! Closed descriptor-only root verification. Some families only contribute
+//! a registry record; others provide individually verified typed caches.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -18,7 +18,9 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::configuration_service::inflate_complete_row;
-use ibcmd_restructure::service_cache::WebSocketClientLayout;
+use ibcmd_restructure::service_cache::{
+    WebSocketClientLayout, command_service_cache::COMMAND_GROUP_KIND,
+};
 
 use super::generated_types;
 
@@ -51,10 +53,11 @@ struct Candidate {
 pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<generated_types::Generated>,
+    pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
 }
 
 pub(super) fn verified_kind(kind: &str) -> bool {
-    admitted(kind) || generated_types::Family::of_kind(kind).is_some()
+    admitted(kind) || generated_types::Family::of_kind(kind).is_some() || kind == COMMAND_GROUP_KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -197,13 +200,23 @@ pub(super) fn verify(
             candidate.kind
         );
         let identity = header.uuid.clone();
+        let command_group = if candidate.kind == COMMAND_GROUP_KIND {
+            Some(super::command_groups::decode(
+                &candidate.xml,
+                &candidate.path,
+                &compiler,
+            )?)
+        } else {
+            None
+        };
         ensure!(
             headers
                 .insert(
                     identity,
                     VerifiedDescriptor {
                         header,
-                        generated: candidate.generated
+                        generated: candidate.generated,
+                        command_group,
                     }
                 )
                 .is_none(),

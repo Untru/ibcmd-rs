@@ -103,3 +103,20 @@ publication.
 - **WHEN** the planner publishes its generated caches
 - **THEN** the native singleton constants name SHALL be reserved once in DBNames without introducing a physical table
 - **AND** a WSReference-only configuration SHALL retain the original DBNames allocation counter.
+
+### Requirement: Bind initial command and filter caches to verified metadata
+
+For each admitted initial CommandGroup, CommonCommand, FilterCriterion or
+ExternalDataSource descriptor envelope, the planner SHALL derive cache
+entries from its verified complete descriptor and closed configuration
+ownership graph. It SHALL retain the exact measured cache ordering,
+identities and service/physical consequences, with no application-name
+special case. An unrepresented child, auxiliary row or unresolved dependency
+SHALL refuse before publishing any operation.
+
+#### Scenario: Independent groups, commands, filters and external-source cases
+
+- **GIVEN** separately measured first-apply inputs of these families and fixed auxiliary control on each supported platform profile
+- **WHEN** an envelope has a complete implemented typed planner
+- **THEN** all sixteen SI rows, native names and physical schema consequences SHALL match that case's independent native reference
+- **AND** the same typed output SHALL be consumed by each supported backend without invoking a native process.

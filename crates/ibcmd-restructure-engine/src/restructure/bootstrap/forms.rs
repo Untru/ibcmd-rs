@@ -72,6 +72,7 @@ pub fn order_properties(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     records: &[NewRecord],
     physical_owners: &std::collections::BTreeSet<&str>,
+    command_groups: &std::collections::BTreeSet<&str>,
     deferred_owned: &std::collections::BTreeSet<&str>,
 ) -> Result<()> {
     let help = HelpProps::parse(&service[rows::HELP_PROPS])?;
@@ -84,16 +85,22 @@ pub fn order_properties(
     }
     let mut insertion = Vec::new();
     // Native first application visits physical owners, then common forms,
-    // then the owned forms, and finally the global entry. Six independent
-    // mixed/profile/colliding-key controls establish this insertion lifecycle;
-    // the existing platform hash-container model determines the stored order.
+    // command groups, owned forms, and finally the global entry. The mixed
+    // colliding-key controls on both profiles independently establish the
+    // command-group phase after common forms, rather than registry order.
     let traversal = records
         .iter()
         .filter(|record| physical_owners.contains(record.uuid.as_str()))
         .chain(records.iter().filter(|record| {
             !physical_owners.contains(record.uuid.as_str())
+                && !command_groups.contains(record.uuid.as_str())
                 && !deferred_owned.contains(record.uuid.as_str())
         }))
+        .chain(
+            records
+                .iter()
+                .filter(|record| command_groups.contains(record.uuid.as_str())),
+        )
         .chain(
             records
                 .iter()

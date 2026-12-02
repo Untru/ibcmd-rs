@@ -10,6 +10,8 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/command_groups.rs"]
+mod command_groups;
 #[path = "bootstrap/common_resources.rs"]
 mod common_resources;
 #[path = "bootstrap/enumerations.rs"]
@@ -305,6 +307,10 @@ fn member_source_input(
             &mut files,
             family,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(properties) = members.command_group_cohort {
+        command_groups::extend_source(profile, &source, &mut configuration, &mut files, properties);
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1701,6 +1707,7 @@ struct MemberSource {
     registry_cohort: Option<bool>,
     generated_type_cohort: Option<bool>,
     generated_type_standalone: Option<&'static str>,
+    command_group_cohort: Option<bool>,
 }
 
 #[test]

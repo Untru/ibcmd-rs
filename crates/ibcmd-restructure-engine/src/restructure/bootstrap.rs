@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod command_groups;
 mod enumerations;
 mod forms;
 mod generated_types;
@@ -288,6 +289,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut generated_owners = Vec::new();
+    let mut command_group_owners = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -327,6 +329,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     if let Some(generated) = verified.generated {
                         generated_owners.try_reserve(1)?;
                         generated_owners.push(generated);
+                    }
+                    if let Some(group) = verified.command_group {
+                        command_group_owners.try_reserve(1)?;
+                        command_group_owners.push(group);
                     }
                     (verified.header, (0, 0))
                 }
@@ -571,6 +577,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
     forms::add(&mut service, &common_forms)?;
+    command_groups::add(&mut service, &command_group_owners)?;
     owned.add_service(
         &mut service,
         physical_objects.iter().map(|(_, facts, _)| facts),
@@ -596,6 +603,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             .iter()
             .map(|(_, facts, _)| facts.uuid.as_str())
             .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+            .collect(),
+        &command_group_owners
+            .iter()
+            .map(|group| group.header.uuid.as_str())
             .collect(),
         &owned
             .forms
