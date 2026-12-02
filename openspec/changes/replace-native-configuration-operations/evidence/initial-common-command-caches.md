@@ -69,3 +69,31 @@ reference spelling are taken from schema-owned constants.
 
 Command help and interface assets, filters and external data sources remain
 open. This is not full first-apply or #817 acceptance.
+
+## Explicit command parameter TypeId
+
+A review raised the distinction between unresolved named dependencies and
+opaque UUIDs. Separate native create/import/apply controls on both profiles
+proved that `v8:TypeId` with a valid, explicitly unrepresented UUID is a
+supported input. Both native command-property caches preserve the UUID in
+property 5's typed Pattern; the other fifteen SI rows remain unchanged.
+Native manifests: 27
+`9f8162d15f6862ffe616d10feae5bf6ae0a3f12664e5f871e12d303285a3faa5`, 85
+`d05f47087156d9bc5dc817b04ad3d2b8828bf609a2fb0fd4a2cbdfdc6e9d608e`.
+The actual complete replay receipts are
+`9bfb06eca29fd0d2d8ed8458345888a63dafd5bb5be57c765149672511ee9673` and
+`85646bc5f5d289f4b02bc08feee05bde42aca78030953126027c1df522087257`.
+
+The permanent native cache hash test also exposed admission of malformed
+type identity text (RED SHA-256
+`ec157f08e4bc18212d911dc23215de173a68ce3711c7c2e1d77f39bbe5226720`).
+Explicit TypeId now requires valid UUID spelling and syntax, not resolution
+to a current owner. The named-type resolver is unchanged. Final bootstrap
+73 PASS (`d9a888829dd122810d62eed03d5bd29ace70fab7a1920bf20af9f2f10722f3cf`),
+all-target engine Clippy passes
+(`7c9c437b1a4b8d9b05cbdf869d7e81d5484978cef332fc8af0b3f555749d3f87`),
+format and the policy guard pass with no added fingerprint. Recompiled
+frozen read-only replay SHA-256
+`2523d39a43275027ca0b3c12d7933cd079e33ce03451f191dd3a726c7fdce4a5`
+reproduced all sixteen report sets, 28 valid cases and 448 exact SI rows;
+the original malformed native count remains refused.

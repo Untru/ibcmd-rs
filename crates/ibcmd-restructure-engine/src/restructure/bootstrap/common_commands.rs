@@ -31,6 +31,19 @@ pub(super) fn decode(
             .starts_with(layout::EXPLICIT_UUID_REFERENCE_PREFIX)),
         "common command group is not a declared owner or native group"
     );
+    // Unlike a named, missing dependency, native accepts an explicitly
+    // opaque UUID in CommandParameterType and retains it in its cache. That
+    // measured wire value still has to have a valid UUID spelling.
+    if let Some(parameter) = props.child("CommandParameterType") {
+        for child in parameter.children_named("TypeId") {
+            let identity = child.text.trim();
+            ensure!(
+                crate::text::is_uuid_text(identity),
+                "invalid command parameter type identity spelling"
+            );
+            uuid::Uuid::parse_str(identity).context("invalid command parameter type UUID")?;
+        }
+    }
     let command = CommonCommand::from_xml(
         &ObjectXml {
             element,

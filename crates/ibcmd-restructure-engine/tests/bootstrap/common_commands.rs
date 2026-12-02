@@ -295,3 +295,68 @@ fn declared_common_command_module_does_not_change_service_caches() {
         assert!(plan(&invalid, &options).is_err());
     }
 }
+
+#[test]
+fn explicitly_opaque_command_parameter_uuid_is_preserved_as_native() {
+    const OPAQUE: &str = "00000000-0000-0000-0000-000000abc987";
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = cohort(profile, Some(false));
+        let before = plan(&input, &options).unwrap();
+        let cache = before
+            .params
+            .iter()
+            .find(|row| row.name == rows::REGISTRY)
+            .unwrap();
+        let registry =
+            ibcmd_restructure_engine::si::parse(&inflate(&cache.bytes).unwrap()).unwrap();
+        let command = registry
+            .records
+            .iter()
+            .find(|r| {
+                r.name == "CovTemplate"
+                    && kind_of_class(&registry.classes[r.kind]) == Some("CommonCommand")
+            })
+            .unwrap();
+        let body = String::from_utf8(inflate(&input.staged_rows[&command.uuid]).unwrap()).unwrap();
+        let marker = r#"{"Pattern"}"#;
+        assert_eq!(body.matches(marker).count(), 1, "{body}");
+        let changed = body.replace(marker, &format!(r##"{{"Pattern",{{"#",{OPAQUE}}}}}"##));
+        input
+            .staged_rows
+            .insert(command.uuid.clone(), deflate(changed.as_bytes()).unwrap());
+        let after = plan(&input, &options).unwrap();
+        assert_eq!(after.names, before.names);
+        assert_eq!(after.schema.to_text(), before.schema.to_text());
+        let mut differences = Vec::new();
+        for old in &before.params {
+            if !old.name.ends_with(".si") {
+                continue;
+            }
+            let new = after
+                .params
+                .iter()
+                .find(|row| row.name == old.name)
+                .unwrap();
+            if inflate(&new.bytes).unwrap() != inflate(&old.bytes).unwrap() {
+                differences.push(old.name.as_str());
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(inflate(&new.bytes).unwrap())),
+                    "0a6f27833aa321f98725adcef44c700aef9ed254b229c83701b991d4f3135df4"
+                );
+            }
+        }
+        assert_eq!(differences, [CACHE_E05C0074]);
+        let malformed = changed.replace(OPAQUE, "not-a-uuid");
+        input
+            .staged_rows
+            .insert(command.uuid.clone(), deflate(malformed.as_bytes()).unwrap());
+        assert!(
+            plan(&input, &options).is_err(),
+            "a malformed wire type identity is not an opaque UUID"
+        );
+    }
+}
