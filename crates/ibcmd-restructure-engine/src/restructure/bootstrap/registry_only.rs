@@ -83,8 +83,17 @@ pub(super) fn verify(
     staged: &BTreeMap<String, &Vec<u8>>,
     context: &ExportContext,
     subsystems: &[super::subsystems::Node],
+    owned: &[super::owned_descriptors::OwnedDescriptor],
 ) -> Result<HashMap<String, VerifiedDescriptor>> {
-    let mut total = subsystems.len();
+    let mut total = subsystems
+        .len()
+        .checked_add(
+            owned
+                .iter()
+                .filter(|node| node.kind != SUBSYSTEM_KIND)
+                .count(),
+        )
+        .context("owned descriptor inventory count overflow")?;
     let mut candidate_count = subsystems.len();
     for (kind, objects) in children {
         if kind == SUBSYSTEM_KIND {
@@ -129,7 +138,14 @@ pub(super) fn verify(
     let subsystem_descriptors = subsystems
         .iter()
         .map(|node| (SUBSYSTEM_KIND, &node.id, Some(&node.path)));
-    for (kind, object, relative) in root_descriptors.chain(subsystem_descriptors) {
+    let other_owned = owned
+        .iter()
+        .filter(|node| node.kind != SUBSYSTEM_KIND)
+        .map(|node| (node.kind, &node.id, Some(&node.path)));
+    for (kind, object, relative) in root_descriptors
+        .chain(subsystem_descriptors)
+        .chain(other_owned)
+    {
         let folder = ROOT_COLLECTIONS
             .iter()
             .chain(NESTED_COLLECTIONS)

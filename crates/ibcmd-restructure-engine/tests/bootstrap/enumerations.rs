@@ -647,6 +647,27 @@ fn initial_enum_refuses_unrepresented_owned_form_references() {
             },
         )
         .unwrap_err();
+        assert!(format!("{error:#}").contains("lists missing Form descriptor"));
+        // A real named descriptor passes the universal ownership graph but
+        // does not silently make this enum's unimplemented form service legal.
+        let form = Uuid::from_u128(900000).to_string();
+        let child = Uuid::from_u128(0xd000).to_string();
+        let fixture = generated(profile, true);
+        let plain = String::from_utf8(inflate(&fixture.staged_rows[&form]).unwrap()).unwrap();
+        assert!(plain.contains(&form));
+        input.staged_rows.insert(
+            child.clone(),
+            deflate(plain.replace(&form, &child).as_bytes()).unwrap(),
+        );
+        regenerate_versions(&mut input);
+        let error = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("enumeration owned children"));
     }
 }
