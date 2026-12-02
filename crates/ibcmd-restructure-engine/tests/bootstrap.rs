@@ -312,7 +312,15 @@ fn member_source_input(
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(all) = members.exchange_plans {
-        exchange_plans::extend_source(profile, &source, &mut configuration, &mut files, all);
+        exchange_plans::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            all,
+            members.exchange_owned_fields,
+            members.exchange_edge_fields,
+        );
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mixed) = members.registry_cohort {
@@ -1789,6 +1797,8 @@ struct MemberSource {
     styles: bool,
     roles: bool,
     exchange_plans: Option<bool>,
+    exchange_owned_fields: bool,
+    exchange_edge_fields: bool,
 }
 
 #[test]

@@ -75,7 +75,7 @@ pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApply
         profile,
         ..BootstrapOptions::default()
     };
-    let now = StoredTimestamp::File(Timestamp::now_utc().0);
+    let now = StoredTimestamp::File(Timestamp::now_local()?.0);
     let plan = if state.is_first_application() {
         plan_first(&source.configuration, &options, &now)?
     } else {

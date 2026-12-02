@@ -1,5 +1,6 @@
 //! Initial tables and caches, built from the complete staged metadata traversal.
 
+use super::exchange_plans::{DISTRIBUTED_REGISTER_KIND, ExchangePlan, NODE_KIND};
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{
     facts::tabular_class,
@@ -17,8 +18,8 @@ use crate::restructure::caches::{
     type_sets::TypeSets,
     xdto_types::{
         Family, InitialEnumeration, InitialObject, RefNames, XdtoModel, attribute_property,
-        document_standard_properties, section_property_line, section_row_block,
-        standard_properties,
+        document_standard_properties, exchange_plan_standard_properties, section_property_line,
+        section_row_block, standard_properties,
     },
 };
 use crate::restructure::{
@@ -30,7 +31,9 @@ use crate::restructure::{
     schema::{DbSchema, PhysicalTable},
 };
 use anyhow::{Context as _, Result, ensure};
-use ibcmd_restructure::service_cache::filter_service_cache::BY_FIELD_KIND;
+use ibcmd_restructure::{
+    initial::InitialDateTime, service_cache::filter_service_cache::BY_FIELD_KIND,
+};
 use std::collections::BTreeMap;
 
 pub(super) struct PhysicalBootstrap {
@@ -45,6 +48,9 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
+    pub exchange_plans: &'a [ExchangePlan],
+    pub node_clock: Option<InitialDateTime>,
+    pub publication_identity: uuid::Uuid,
     pub generated_owners: Vec<super::generated_types::Generated>,
     pub filter_owners: &'a [super::filter_criteria::Filter],
 }
@@ -61,6 +67,9 @@ pub(super) fn build(
         root,
         root_row,
         enumerations,
+        exchange_plans,
+        node_clock,
+        publication_identity,
         generated_owners,
         filter_owners,
     } = input;
@@ -94,11 +103,12 @@ pub(super) fn build(
                 && attribute
                     .content
                     .keys()
-                    .all(|id| created.iter().any(|owner| owner.uuid == *id)),
+                    .all(|id| created.iter().any(|owner| owner.uuid == *id)
+                        || exchange_plans.iter().any(|owner| owner.facts.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
-    if created.is_empty() && enumerations.is_empty() {
+    if created.is_empty() && enumerations.is_empty() && exchange_plans.is_empty() {
         let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
         if !generated_owners.is_empty() || !filter_owners.is_empty() {
             if !filter_owners.is_empty()
@@ -166,6 +176,16 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
+    let registration_owners = exchange_plans
+        .iter()
+        .flat_map(|plan| plan.content.iter().map(|(id, _)| id.as_str()))
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(
+        registration_owners
+            .iter()
+            .all(|id| created.iter().any(|owner| owner.uuid == *id)),
+        "initial exchange plan content includes a family without measured change-registration schema"
+    );
     let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
     let additional_document_indexes = |item: &create::Created| {
         item.members
@@ -184,16 +204,33 @@ pub(super) fn build(
         .try_fold(0usize, |count, attribute| {
             let field = created
                 .iter()
-                .any(|owner| attribute.applies_to(&owner.uuid));
+                .any(|owner| attribute.applies_to(&owner.uuid))
+                || exchange_plans
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid));
             let index = attribute.indexing != 0
-                && created.iter().any(|owner| {
+                && (created.iter().any(|owner| {
                     owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
-                });
+                }) || exchange_plans
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid)));
             count
                 .checked_add(usize::from(field))?
                 .checked_add(usize::from(index))
         })
         .context("initial common attribute allocation overflow")?;
+    let exchange_member_allocations = exchange_plans
+        .iter()
+        .try_fold(0usize, |count, item| {
+            let count = count.checked_add(item.members.attributes.len())?;
+            item.members
+                .sections
+                .iter()
+                .try_fold(count, |count, section| {
+                    count.checked_add(2)?.checked_add(section.attributes.len())
+                })
+        })
+        .context("initial exchange plan member allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -213,6 +250,14 @@ pub(super) fn build(
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
         .and_then(|count| count.checked_add(enumerations.len()))
+        .and_then(|count| count.checked_add(exchange_plans.len()))
+        .and_then(|count| count.checked_add(exchange_member_allocations))
+        .and_then(|count| count.checked_add(registration_owners.len()))
+        .and_then(|count| {
+            count.checked_add(usize::from(
+                exchange_plans.iter().any(|item| item.distributed),
+            ))
+        })
         .and_then(|count| count.checked_add(common_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
@@ -229,6 +274,9 @@ pub(super) fn build(
     // First application allocates all main tables, then completes each
     // owner's attributes and sections before entering the next owner. The
     // incremental creation allocator has a separate, retained contract.
+    for exchange in exchange_plans {
+        running.allocate(&exchange.facts.uuid, NODE_KIND)?;
+    }
     for item in &created {
         running.allocate(&item.uuid, item.kind.table_kind())?;
     }
@@ -277,7 +325,46 @@ pub(super) fn build(
                 }
             }
         }
+        if registration_owners.contains(item.uuid.as_str()) {
+            running.allocate(&item.uuid, &format!("{}ChngR", item.kind.table_kind()))?;
+        }
     }
+    for exchange in exchange_plans {
+        for attribute in &exchange.members.attributes {
+            running.allocate(&attribute.uuid, "Fld")?;
+        }
+        for attribute in common.applying(&exchange.facts.uuid) {
+            if running
+                .names_after
+                .number_of(&attribute.uuid, "Fld")
+                .is_none()
+            {
+                running.allocate(&attribute.uuid, "Fld")?;
+            }
+        }
+        for section in &exchange.members.sections {
+            running.allocate(&section.uuid, "VT")?;
+            running.allocate(&section.uuid, "LineNo")?;
+            for attribute in &section.attributes {
+                running.allocate(&attribute.uuid, "Fld")?;
+            }
+        }
+        for attribute in common.applying(&exchange.facts.uuid) {
+            if attribute.indexing != 0
+                && running
+                    .names_after
+                    .number_of(&attribute.uuid, BY_FIELD_KIND)
+                    .is_none()
+            {
+                running.allocate(&attribute.uuid, BY_FIELD_KIND)?;
+            }
+        }
+    }
+    let distributed_register = exchange_plans
+        .iter()
+        .any(|item| item.distributed)
+        .then(|| running.allocate(NIL_UUID, DISTRIBUTED_REGISTER_KIND))
+        .transpose()?;
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -323,6 +410,40 @@ pub(super) fn build(
             .entry()?,
         );
     }
+    for exchange in exchange_plans {
+        let facts = &exchange.facts;
+        table_names.entries.push(
+            NewTable {
+                kind: &facts.kind,
+                name: &facts.name,
+                object: &facts.uuid,
+                table_number: running
+                    .names_after
+                    .number_of(&facts.uuid, NODE_KIND)
+                    .context("initial exchange plan has no Node number")?,
+                ref_type_id: &facts.generated_type("Ref")?.type_id,
+                predecessor: None,
+                successor: None,
+            }
+            .entry()?,
+        );
+    }
+    let change_names = created
+        .iter()
+        .filter(|item| registration_owners.contains(item.uuid.as_str()))
+        .map(|item| {
+            Ok((
+                item.facts.kind.as_str(),
+                item.facts.name.as_str(),
+                item.uuid.as_str(),
+                running
+                    .names_after
+                    .number_of(&item.uuid, &format!("{}ChngR", item.kind.table_kind()))
+                    .context("change-registration table has no number")?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    table_names.add_initial_changes(&change_names)?;
     service.insert(rows::NAMES_TABLES, table_names.render());
     let inputs = Inputs {
         root_row: root_row.to_vec(),
@@ -342,6 +463,26 @@ pub(super) fn build(
         )?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
+        if registration_owners.contains(item.uuid.as_str()) {
+            let main_kind = item.kind.table_kind();
+            let main_number = running
+                .names_after
+                .number_of(&item.uuid, main_kind)
+                .context("change-registration owner table missing")?;
+            let number = running
+                .names_after
+                .number_of(&item.uuid, &format!("{main_kind}ChngR"))
+                .context("change-registration number missing")?;
+            let entry = ibcmd_restructure::schema::reference_change_entry(
+                number,
+                &format!("{main_kind}{main_number}"),
+                main_kind,
+            )?;
+            tables.extend(ibcmd_restructure::schema::physical_tables(
+                &ibcmd_restructure::schema::TableView::new(&entry)?,
+            )?);
+            schema.insert_rebuilt(entry);
+        }
     }
     let mut initial_rows = Vec::new();
     for enumeration in enumerations {
@@ -359,6 +500,32 @@ pub(super) fn build(
         tables.push(generated.records.definition().clone());
         initial_rows.push(generated.records);
     }
+    for exchange in exchange_plans {
+        let number = running
+            .names_after
+            .number_of(&exchange.facts.uuid, NODE_KIND)
+            .context("initial Node number is missing")?;
+        let generated = exchange.node(
+            number,
+            publication_identity,
+            node_clock
+                .context("exchange plan first publication needs the backend's record clock")?,
+            &running.names_after,
+            &context,
+        )?;
+        tables.extend(ibcmd_restructure::schema::physical_tables(
+            &ibcmd_restructure::schema::TableView::new(&generated.schema_entry)?,
+        )?);
+        schema.insert_rebuilt(generated.schema_entry);
+        initial_rows.push(generated.records);
+    }
+    if let Some(number) = distributed_register {
+        let entry = ibcmd_restructure::schema::configuration_change_entry(number)?;
+        tables.extend(ibcmd_restructure::schema::physical_tables(
+            &ibcmd_restructure::schema::TableView::new(&entry)?,
+        )?);
+        schema.insert_rebuilt(entry);
+    }
     let mut sections = Vec::new();
     let mut owner_entries = Vec::new();
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
@@ -367,6 +534,112 @@ pub(super) fn build(
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
     let refs = RefNames::build(&table_names);
+    let exchange_section = if !exchange_plans.is_empty() {
+        service.insert(
+            ibcmd_restructure::service_cache::CACHE_C77BC206,
+            super::exchange_plans::content_cache(exchange_plans)?,
+        );
+        let order = iteration_order(exchange_plans.iter().map(|item| item.facts.uuid.as_str()))?;
+        Some(Section {
+            class: class_of_kind(super::exchange_plans::KIND)
+                .context("exchange plan class")?
+                .to_owned(),
+            entries: order
+                .into_iter()
+                .map(|id| {
+                    let facts = &exchange_plans
+                        .iter()
+                        .find(|item| item.facts.uuid == id)
+                        .context("exchange plan type-index owner missing")?
+                        .facts;
+                    Ok(Entry {
+                        object: facts.uuid.clone(),
+                        types: reference_type_slots(facts)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        })
+    } else {
+        None
+    };
+    for exchange in exchange_plans {
+        let facts = &exchange.facts;
+        sets.add_object(
+            &facts.kind,
+            &reference_type_slots(facts)?
+                .into_iter()
+                .map(|slot| (slot.index, slot.type_id))
+                .collect::<Vec<_>>(),
+        )?;
+        help.entries.push(HelpProps::exchange_plan_entry(facts)?);
+        for property in [
+            "ListPresentation",
+            "ExtendedListPresentation",
+            "ObjectPresentation",
+            "ExtendedObjectPresentation",
+            "Explanation",
+        ] {
+            let pairs = facts.localized(property)?;
+            if !pairs.is_empty() {
+                synonyms.add_initial_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
+            }
+        }
+        let mut attribute_lines = Vec::new();
+        for attribute in &exchange.members.attributes {
+            attribute_lines.push(attribute_property(
+                &attribute.name,
+                &attribute.pattern,
+                false,
+                &refs,
+            )?);
+        }
+        for attribute in common.applying(&facts.uuid) {
+            attribute_lines.push(attribute_property(
+                &attribute.name,
+                &attribute.pattern,
+                false,
+                &refs,
+            )?);
+        }
+        ensure!(
+            facts.sections.len() == exchange.members.sections.len()
+                && facts
+                    .sections
+                    .iter()
+                    .zip(&exchange.members.sections)
+                    .all(|(facts, members)| facts.uuid == members.uuid),
+            "exchange plan section facts and members disagree"
+        );
+        let mut section_blocks = Vec::new();
+        for section in &exchange.members.sections {
+            attribute_lines.push(section_property_line(
+                Family::ExchangePlan,
+                &facts.name,
+                &section.name,
+                section.line_number_length,
+            ));
+            let lines = section
+                .attributes
+                .iter()
+                .map(|attribute| {
+                    attribute_property(&attribute.name, &attribute.pattern, false, &refs)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            section_blocks.push(section_row_block(
+                Family::ExchangePlan,
+                &facts.name,
+                &section.name,
+                &lines,
+            ));
+        }
+        xdto.push(InitialObject {
+            family: Family::ExchangePlan,
+            name: &facts.name,
+            standard_lines: exchange_plan_standard_properties(&facts.name),
+            attribute_lines,
+            section_blocks,
+        });
+    }
     for object_kind in [ObjectKind::Catalog, ObjectKind::Document] {
         let kind = object_kind.metadata_kind();
         let items = created
@@ -529,6 +802,34 @@ pub(super) fn build(
                 section_blocks,
             });
         }
+    }
+    sections.extend(exchange_section);
+    let exchange_sections = exchange_plans
+        .iter()
+        .flat_map(|item| item.facts.sections.iter())
+        .collect::<Vec<_>>();
+    if !exchange_sections.is_empty() {
+        let order = iteration_order(
+            exchange_sections
+                .iter()
+                .map(|section| section.uuid.as_str()),
+        )?;
+        sections.push(Section {
+            class: tabular_class(super::exchange_plans::KIND)
+                .context("exchange plan tabular class missing")?
+                .to_owned(),
+            entries: order
+                .into_iter()
+                .map(|uuid| {
+                    section_entry(
+                        exchange_sections
+                            .iter()
+                            .find(|section| section.uuid == uuid)
+                            .expect("input exchange section"),
+                    )
+                })
+                .collect(),
+        });
     }
     if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;

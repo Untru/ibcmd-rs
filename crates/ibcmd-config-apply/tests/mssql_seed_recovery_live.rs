@@ -58,6 +58,136 @@ fn all_database_rows(
 }
 
 #[test]
+#[ignore = "requires an explicitly selected disposable own-created MSSQL first ExchangePlan stage"]
+fn exchange_node_first_apply_repeat_exact_recovery_and_rowversion_drift_refusal() -> Result<()> {
+    use anyhow::{Context, ensure};
+    let database = std::env::var("IBCMD_TEST_SQL_SEED_DATABASE")?;
+    let suffix = database
+        .strip_prefix("ibcmd_rs_autonomy_817_")
+        .context("owned lab database required")?;
+    ensure!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    let dir = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_SQL_SEED_DIRECTORY")
+            .context("explicit disposable lab directory")?,
+    );
+    ensure!(dir.file_name().and_then(|name| name.to_str()) == Some(suffix));
+    let profile = std::env::var("IBCMD_TEST_SQL_SEED_PROFILE")?;
+    let (native, logical) = match profile.as_str() {
+        "27" => (
+            MssqlNativePlatformProfile::Platform8_3_27_2214,
+            BootstrapProfile::Platform83,
+        ),
+        "85" => (
+            MssqlNativePlatformProfile::Platform8_5_1_1150,
+            BootstrapProfile::Platform85,
+        ),
+        _ => anyhow::bail!("unknown measured profile"),
+    };
+    let sql = SqlExec::from_options(SqlOptions {
+        trust_server_certificate: true,
+        ..SqlOptions::integrated("localhost", None)
+    })?;
+    let client = sql.client().context("SQL Server client unavailable")?;
+    let before = snapshot::mssql::read(client, &database)?;
+    ensure!(before.validate()?.is_first_application());
+    let plan = portable::plan_first(
+        &before,
+        &BootstrapOptions {
+            profile: logical,
+            ..Default::default()
+        },
+        &snapshot::StoredTimestamp::SqlServer("4026-12-02T10:00:00".into()),
+    )?;
+    let group = plan
+        .initial_rows()
+        .iter()
+        .find(|group| {
+            group
+                .columns()
+                .iter()
+                .any(|column| column.sql_type == ibcmd_restructure::schema::SqlType::Timestamp)
+        })
+        .context("ExchangePlan node seed required")?;
+    let table = group.table();
+    ensure!(table.starts_with("_Node") && table[5..].bytes().all(|b| b.is_ascii_digit()));
+    let prefix = format!("USE [{database}];");
+    let current = || -> Result<Vec<u8>> {
+        let rows = client.query_rows(
+            &format!("{prefix}SELECT CONVERT(binary(8),_Version) FROM dbo.[{table}]"),
+            &[],
+        )?;
+        ensure!(rows.len() == 1);
+        Ok(rows[0].binary(0)?.to_vec())
+    };
+    let mut options = ConfigApplyOptions::new(
+        &database,
+        native,
+        |_, _| anyhow::bail!("first publication has no extension adoption"),
+        &UnusedActivation,
+    );
+    options.rehearse = true;
+    options.recovery_dir = Some(dir.join("node-rehearsal"));
+    mssql_config_apply::apply_staged_configuration(&sql, &options)?;
+    ensure!(
+        snapshot::mssql::read(client, &database)?.fingerprint()? == before.fingerprint()?
+            && !dir.join("node-rehearsal/restore.sql").exists()
+    );
+    options.rehearse = false;
+    options.recovery_dir = Some(dir.join("node-recovery"));
+    let report = mssql_config_apply::apply_staged_configuration(&sql, &options)?;
+    ensure!(report.executed);
+    let artifact = report
+        .recovery_dir
+        .context("missing sealed Node recovery")?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(artifact.join("manifest.json"))?)?;
+    let first = current()?;
+    ensure!(manifest["generated_rowversions"][table] == serde_json::json!(first));
+    let after = snapshot::mssql::read(client, &database)?.fingerprint()?;
+    ensure!(
+        mssql_config_apply::apply_staged_configuration(&sql, &options)?.nothing_to_apply
+            && current()? == first
+            && snapshot::mssql::read(client, &database)?.fingerprint()? == after
+    );
+    let restore = fs::read_to_string(artifact.join("restore.sql"))?;
+    client.run_script(&restore, ScriptVariables::Refuse)?;
+    ensure!(snapshot::mssql::read(client, &database)?.fingerprint()? == before.fingerprint()?);
+    // A second genuine publication must capture a fresh server token. A
+    // no-op update changes that token even when every visible field matches.
+    options.recovery_dir = Some(dir.join("node-drift-recovery"));
+    let report = mssql_config_apply::apply_staged_configuration(&sql, &options)?;
+    ensure!(report.executed);
+    let artifact = report
+        .recovery_dir
+        .context("missing second sealed Node recovery")?;
+    let version = current()?;
+    ensure!(version != first);
+    let restore = fs::read_to_string(artifact.join("restore.sql"))?;
+    client.execute(
+        &format!("{prefix}UPDATE dbo.[{table}] SET _Code=_Code;"),
+        &[],
+    )?;
+    let drift = current()?;
+    ensure!(drift != version);
+    let changed = all_database_rows(client, &database);
+    let error = client
+        .run_script(&restore, ScriptVariables::Refuse)
+        .unwrap_err();
+    ensure!(
+        format!("{error:#}").contains("recovery would discard changed application records"),
+        "{error:#}"
+    );
+    ensure!(current()? == drift && all_database_rows(client, &database) == changed);
+    fs::write(
+        dir.join("node-api-contract-passed.json"),
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"profile":profile,"exact_recovery":true,"no_op_update_refused":true,"repeat_unchanged":true,"server_rowversion_capture":true,"rehearsal":true}),
+        )?,
+    )?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires externally prepared own disposable enum stage and exact F lab environment"]
 fn genuine_seed_first_rehearsal_apply_repeat_metadata_refusal_and_exact_recovery() {
     let database =

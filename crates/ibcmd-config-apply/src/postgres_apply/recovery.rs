@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_restructure::initial::{InitialTableRows, validate_initial_tables};
+use ibcmd_restructure::initial::{InitialDateTime, InitialTableRows, validate_initial_tables};
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -101,12 +101,78 @@ struct Manifest {
     /// stage and typed schema must reproduce this complete vector on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initial_rows: Option<Vec<InitialTableRows>>,
+    /// Clock and generation needed to replan the generated Node identities.
+    /// Both are bound to the exact live configuration postimage at recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_seed_parameters: Option<NodeSeedParameters>,
 }
 
 const LEGACY_FIRST_FORMAT: &str = "ibcmd-postgres-first-recovery-v1";
 const PUBLICATION_FORMAT: &str = "ibcmd-postgres-publication-recovery-v2";
 const RESIDENT_FORMAT: &str = "ibcmd-postgres-retained-recovery-v3";
 const SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v1";
+const NODE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v2";
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NodeSeedParameters {
+    generation: [u8; 16],
+    clock: InitialDateTime,
+}
+
+impl NodeSeedParameters {
+    fn from_snapshot(snapshot: &ConfigurationSnapshot) -> Result<Self> {
+        let bytes = logical_stored_row(
+            "Files",
+            &snapshot.files,
+            ibcmd_restructure::service_cache::MOBILE_VERSIONS,
+        )?
+        .context("generated node publication has no mobile generation")?;
+        let root = ibcmd_restructure::brace::parse_row_strict(&bytes)?;
+        let Some([marker, id]) = root.as_list() else {
+            anyhow::bail!("invalid generated node publication identity");
+        };
+        ensure!(
+            marker.as_atom() == Some("1"),
+            "invalid mobile generation marker"
+        );
+        let generation = Uuid::parse_str(id.as_atom().context("mobile generation has no UUID")?)?;
+        ensure!(
+            !generation.is_nil(),
+            "nil generated node publication identity"
+        );
+        let row = snapshot
+            .active
+            .first()
+            .context("generated node publication has no active rows")?;
+        let StoredTimestamp::PostgreSql(text) = &row.creation else {
+            anyhow::bail!("generated node publication requires PostgreSQL clock");
+        };
+        let clock = InitialDateTime::from_sql_clock(text)?;
+        // First publication stamps every active row with one exact clock.
+        ensure!(
+            snapshot
+                .active
+                .iter()
+                .all(|candidate| candidate.creation == row.creation
+                    && candidate.modified == row.creation),
+            "first publication clocks differ"
+        );
+        Ok(Self {
+            generation: *generation.as_bytes(),
+            clock,
+        })
+    }
+}
+
+fn needs_node_parameters(groups: &[InitialTableRows]) -> bool {
+    groups.iter().any(|group| {
+        group
+            .columns()
+            .iter()
+            .any(|column| column.sql_type == ibcmd_restructure::schema::SqlType::Timestamp)
+    })
+}
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
     let StoredTimestamp::PostgreSql(text) = value else {
@@ -172,6 +238,9 @@ pub(super) fn save(
         .collect::<Result<_>>()?;
     pack.file.sync_all()?;
     let seeded = !plan.initial_rows().is_empty();
+    let node_seed_parameters = needs_node_parameters(plan.initial_rows())
+        .then(|| NodeSeedParameters::from_snapshot(plan.output()))
+        .transpose()?;
     ensure!(
         !seeded
             || (source.validate()?.is_first_application()
@@ -186,6 +255,8 @@ pub(super) fn save(
     let manifest = Manifest {
         format: if populated.is_some() {
             RESIDENT_FORMAT
+        } else if node_seed_parameters.is_some() {
+            NODE_SEEDED_FIRST_FORMAT
         } else if seeded {
             SEEDED_FIRST_FORMAT
         } else {
@@ -216,6 +287,7 @@ pub(super) fn save(
         structural: structural.map(|plan| plan.recovery.clone()),
         populated: populated.map(|plan| plan.recovery.clone()),
         initial_rows: seeded.then(|| plan.initial_rows().to_vec()),
+        node_seed_parameters,
     };
     // A recovery directory is complete only when this file exists and all
     // referenced binary ranges validate. No existing artifact is overwritten.
@@ -240,6 +312,7 @@ pub(super) struct Recovery {
     pub structural: Option<empty::Recovery>,
     pub populated: Option<populated::Recovery>,
     pub initial_rows: Vec<InitialTableRows>,
+    node_seed_parameters: Option<NodeSeedParameters>,
 }
 
 pub(super) fn seal(dir: &Path, created: &[TableState]) -> Result<()> {
@@ -260,6 +333,12 @@ impl Recovery {
             current.fingerprint()? == self.output_fingerprint,
             "PostgreSQL postimage changed since first apply; recovery would overwrite later work"
         );
+        if let Some(parameters) = &self.node_seed_parameters {
+            ensure!(
+                &NodeSeedParameters::from_snapshot(current)? == parameters,
+                "generated Node seed parameters differ from the live configuration postimage"
+            );
+        }
         Ok(())
     }
 }
@@ -305,7 +384,8 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     let legacy = manifest.format == LEGACY_FIRST_FORMAT;
     let resident = manifest.format == RESIDENT_FORMAT;
-    let seeded = manifest.format == SEEDED_FIRST_FORMAT;
+    let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT;
+    let seeded = manifest.format == SEEDED_FIRST_FORMAT || node_seeded;
     ensure!(
         legacy || resident || seeded || manifest.format == PUBLICATION_FORMAT,
         "unsupported PostgreSQL recovery format"
@@ -313,6 +393,10 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     ensure!(
         manifest.initial_rows.is_some() == seeded,
         "initial record proof does not match PostgreSQL recovery format"
+    );
+    ensure!(
+        manifest.node_seed_parameters.is_some() == node_seeded,
+        "Node seed parameters do not match PostgreSQL recovery format"
     );
     let mut file = File::open(dir.join("rows.pack"))?;
     let schema_storage = manifest
@@ -376,6 +460,10 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         )?;
     }
     let initial_rows = manifest.initial_rows.unwrap_or_default();
+    ensure!(
+        needs_node_parameters(&initial_rows) == node_seeded,
+        "Node seed rows differ from recovery version"
+    );
     if source.validate()?.is_first_application() {
         validate_first_record_proof(
             &source,
@@ -383,6 +471,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
             manifest.physical_context.as_ref(),
             &initial_rows,
             seeded,
+            manifest.node_seed_parameters.as_ref(),
         )?;
     } else {
         ensure!(
@@ -468,6 +557,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         structural: manifest.structural,
         populated: manifest.populated,
         initial_rows,
+        node_seed_parameters: manifest.node_seed_parameters,
     })
 }
 
@@ -501,29 +591,32 @@ fn initial_profile(
     })
 }
 
-/// Replan the immutable original staged descriptors. Random cache generation
-/// IDs and the clock do not change typed initial application records. This
-/// also rejects an empty-format artifact for a seeded source.
+/// Replan the original staged descriptors. Enumeration records do not depend
+/// on runtime facts. A Node seed uses the exact publication identity and
+/// clock, which recovery also binds to the actual output snapshot.
 fn validate_first_record_proof(
     source: &ConfigurationSnapshot,
     output_schema: &[u8],
     context: Option<&PhysicalContext>,
     rows: &[InitialTableRows],
     seeded: bool,
+    node_parameters: Option<&NodeSeedParameters>,
 ) -> Result<()> {
-    let now = &source
+    let mut options = BootstrapOptions {
+        profile: initial_profile(source, context)?,
+        ..Default::default()
+    };
+    let staged_clock = &source
         .staged
         .first()
         .context("seeded first stage is absent")?
         .creation;
-    let plan = crate::portable::plan_first(
-        source,
-        &BootstrapOptions {
-            profile: initial_profile(source, context)?,
-            ..Default::default()
-        },
-        now,
-    )?;
+    let current_clock = node_parameters.map(|parameters| {
+        options.mobile_generation = Uuid::from_bytes(parameters.generation);
+        StoredTimestamp::PostgreSql(format!("{}.000000 AD", parameters.clock.sql_text()))
+    });
+    let now = current_clock.as_ref().unwrap_or(staged_clock);
+    let plan = crate::portable::plan_first(source, &options, now)?;
     require_record_proof(plan.initial_rows(), rows, seeded)?;
     if seeded {
         validate_initial_tables(plan.created_tables(), rows)?;

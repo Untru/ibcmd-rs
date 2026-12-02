@@ -234,6 +234,23 @@ are produced together. An empty plan and a plan with populated content
 are distinct measured controls. No successful partial publication may
 skip the current-node record or the registration state.
 
+The generated current-node identity is derived from a fresh publication
+generation and its declared ThisNode identity, allowing exact replanning of
+recovery without reusing an oracle's identity. File publication uses the
+native local calendar (not UTC) and first-record version token. PostgreSQL
+uses integer version zero and binds generation and clock in a versioned
+recovery artifact to the exact live configuration postimage. SQL Server's
+assigned rowversion is captured under the original precommit relation lock;
+recovery compares those exact bytes, including after a no-op UPDATE. The
+measured ordinary own/common field defaults, fixed code, scale, empty-date
+sentinel, UUID/reference components and undefined ValueStorage are typed
+values, not backend-specific SQL strings. Tabular sections and selected
+change-registration relations start empty. The SQL Server empty date uses
+the database's existing YearOffset, and padded fixed strings are verified
+without collation-based equality. Native acceptance of the input source does
+not excuse a malformed versions inventory; that separate failure remains
+explicitly reported rather than silently accepting a truncated dump.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

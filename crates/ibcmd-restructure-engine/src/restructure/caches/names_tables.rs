@@ -12,6 +12,7 @@
 //! "Удалить..." objects, which the root lists last, come last).
 
 use anyhow::{Context, Result, bail};
+use ibcmd_restructure::service_cache::{CATALOG_KIND, DOCUMENT_KIND};
 
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 
@@ -78,6 +79,40 @@ pub struct NamesTables {
 }
 
 impl NamesTables {
+    /// The first publication's measured change-registration section. Main
+    /// entries remain separate (otherwise this relation would be mistaken
+    /// for the object's own reference type).
+    pub fn add_initial_changes(&mut self, owners: &[(&str, &str, &str, u64)]) -> Result<()> {
+        if owners.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.rest.is_empty(),
+            "initial names already contain a change-registration section"
+        );
+        let mut body = vec![Brace::atom(owners.len())];
+        for (kind, name, object, number) in owners {
+            let (russian, table_kind) =
+                kind_names(kind).context("unknown change-registration owner kind")?;
+            anyhow::ensure!(
+                *kind == CATALOG_KIND || *kind == DOCUMENT_KIND,
+                "unmeasured change-registration names family"
+            );
+            body.extend([
+                Brace::str(format!("{kind}.{name}.Changes")),
+                Brace::str(format!("{russian}.{name}.Изменения")),
+                Brace::atom(*object),
+                Brace::num(2),
+                Brace::num(0),
+                Brace::str(format!("{table_kind}ChngR{number}")),
+                Brace::atom(*number),
+                Brace::atom(crate::metadata_model::brace::NIL_UUID),
+            ]);
+        }
+        self.rest.push(Brace::List(body));
+        Ok(())
+    }
+
     /// Parses the inflated row text (BOM optional).
     pub fn parse(text: &[u8]) -> Result<Self> {
         let tree = parse_row(text).context("a07b62f0 is not brace text")?;

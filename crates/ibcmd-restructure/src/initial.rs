@@ -1,7 +1,7 @@
 //! Configuration-generated records for a newly created physical relation.
 //!
-//! The values below are the initially measured reference/ordinal shape, not
-//! SQL expressions. A new storage role requires its own native evidence.
+//! These values describe measured native record shapes, not SQL expressions.
+//! A new storage role requires its own native evidence.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,129 @@ pub fn reference_storage_bytes(uuid: &[u8; 16]) -> [u8; 16] {
 pub enum InitialValue {
     Reference([u8; 16]),
     UnsignedDecimal(u64),
+    /// A zero value in a numeric field with its original declared scale.
+    ZeroDecimal,
+    /// A physical B(16) value, distinct from an R reference column.
+    Binary16([u8; 16]),
+    ZeroReferenceType,
+    Boolean(bool),
+    EmptyString,
+    EmptyFixedString,
+    UndefinedValueStorage,
+    DateTime(InitialDateTime),
+    /// Native empty date: zero packed File date, year 1 in PostgreSQL and
+    /// year 1 plus the database's measured YearOffset in SQL Server.
+    EmptyDateTime,
+    /// The undefined discriminator of a composite field (E).
+    UndefinedType,
+    /// File stores the initial 16-byte token; PostgreSQL stores integer 0.
+    /// SQL Server assigns the token and must capture it before committing.
+    InitialRowVersion,
 }
+
+/// Whole-second calendar value in the actual backend's calendar. An SQL
+/// Server publication clock already has the configured year offset applied.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct InitialDateTime([u16; 6]);
+
+impl InitialDateTime {
+    pub fn new(parts: [u16; 6]) -> Result<Self> {
+        let value = Self(parts);
+        ensure!(
+            value.is_valid(),
+            "invalid initial record calendar date/time"
+        );
+        Ok(value)
+    }
+
+    fn is_valid(self) -> bool {
+        let [year, month, day, hour, minute, second] = self.0;
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let days = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => 0,
+        };
+        (1..=9999).contains(&year)
+            && (1..=days).contains(&day)
+            && hour < 24
+            && minute < 60
+            && second < 60
+    }
+
+    pub fn from_bcd(bytes: [u8; 7]) -> Result<Self> {
+        let mut pairs = [0u16; 7];
+        for (out, byte) in pairs.iter_mut().zip(bytes) {
+            let high = byte >> 4;
+            let low = byte & 0xf;
+            ensure!(high < 10 && low < 10, "invalid initial record BCD digit");
+            *out = u16::from(high * 10 + low);
+        }
+        Self::new([
+            pairs[0] * 100 + pairs[1],
+            pairs[2],
+            pairs[3],
+            pairs[4],
+            pairs[5],
+            pairs[6],
+        ])
+    }
+
+    /// Accept the two explicitly measured whole-second SQL clock formats.
+    pub fn from_sql_clock(text: &str) -> Result<Self> {
+        let text = text.strip_suffix(".000000 AD").unwrap_or(text);
+        let bytes = text.as_bytes();
+        ensure!(
+            bytes.len() == 19
+                && [4, 7, 10, 13, 16]
+                    .iter()
+                    .zip(b"--T::")
+                    .all(|(&i, separator)| bytes[i] == *separator),
+            "invalid initial record SQL clock"
+        );
+        let mut parts = [0u16; 6];
+        for (part, range) in parts
+            .iter_mut()
+            .zip([0..4, 5..7, 8..10, 11..13, 14..16, 17..19])
+        {
+            let digits = &bytes[range];
+            ensure!(
+                digits.iter().all(u8::is_ascii_digit),
+                "invalid initial record SQL clock digit"
+            );
+            *part = digits
+                .iter()
+                .fold(0, |value, digit| value * 10 + u16::from(digit - b'0'));
+        }
+        Self::new(parts)
+    }
+
+    pub fn sql_text(self) -> String {
+        let [year, month, day, hour, minute, second] = self.0;
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
+    }
+
+    pub fn bcd(self) -> [u8; 7] {
+        let [year, month, day, hour, minute, second] = self.0;
+        [year / 100, year % 100, month, day, hour, minute, second]
+            .map(|value| (((value / 10) << 4) | (value % 10)) as u8)
+    }
+}
+
+/// The first File row in an initially empty native Node relation has both
+/// version components set to one. Never use it for a pre-existing relation.
+pub const FIRST_FILE_ROW_VERSION: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+
+/// Platform value storage containing the undefined value. The same payload
+/// is used by structural migrations and configuration-generated rows.
+pub const UNDEFINED_VALUE_STORAGE_BYTES: &[u8] = &[
+    0x01, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF, 0xBB, 0xBF, 0x7B, 0x22, 0x55,
+    0x22, 0x7D,
+];
 
 impl InitialValue {
     pub fn reference(uuid: &[u8; 16]) -> Self {
@@ -41,6 +163,19 @@ impl InitialValue {
             (Self::UnsignedDecimal(number), SqlType::Numeric(precision, 0)) => {
                 number.checked_ilog10().map_or(1, |digits| digits + 1) <= *precision
             }
+            (Self::ZeroDecimal, SqlType::Numeric(precision, scale)) => {
+                *precision > 0 && scale <= precision
+            }
+            (Self::Binary16(_), SqlType::Binary(16)) => true,
+            (Self::ZeroReferenceType, SqlType::Binary(4)) => true,
+            (Self::Boolean(_), SqlType::Boolean) => true,
+            (Self::EmptyString, SqlType::NVarChar(1..) | SqlType::NVarCharMax) => true,
+            (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
+            (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
+            (Self::DateTime(value), SqlType::DateTime2) => value.is_valid(),
+            (Self::EmptyDateTime, SqlType::DateTime2) => true,
+            (Self::UndefinedType, SqlType::Binary(1)) => true,
+            (Self::InitialRowVersion, SqlType::Timestamp) => true,
             _ => false,
         }
     }
@@ -106,13 +241,37 @@ impl InitialTableRows {
             ensure!(
                 !column.identity
                     && !column.nullable
-                    && (column.sql_type == SqlType::Reference
-                        || matches!(column.sql_type, SqlType::Numeric(1.., 0))),
+                    && matches!(
+                        column.sql_type,
+                        SqlType::Reference
+                            | SqlType::Numeric(1.., _)
+                            | SqlType::Binary(1 | 4)
+                            | SqlType::Binary(16)
+                            | SqlType::Boolean
+                            | SqlType::NVarChar(1..)
+                            | SqlType::NVarCharMax
+                            | SqlType::NChar(1..)
+                            | SqlType::VarBinaryMax
+                            | SqlType::DateTime2
+                            | SqlType::Timestamp
+                    ),
                 "{}: unmeasured initial record column {}",
                 self.table(),
                 column.name
             );
         }
+        // The measured server-generated rowversion contract is a single
+        // current-node row, never an arbitrary multi-row version assignment.
+        let versions = self
+            .columns()
+            .iter()
+            .filter(|column| column.sql_type == SqlType::Timestamp)
+            .count();
+        ensure!(
+            versions == 0 || (versions == 1 && self.rows.len() == 1),
+            "{}: unmeasured initial rowversion cardinality",
+            self.table()
+        );
         for row in &self.rows {
             ensure!(
                 row.len() == self.columns().len(),
@@ -229,15 +388,14 @@ pub fn validate_initial_tables(
     Ok(())
 }
 
-/// Exact native schema entry and initial records for an enumeration. The
-/// caller owns descriptor validation and supplies its value UUIDs in the
-/// schema-declared collection order. No backend invents a data row.
-pub struct InitialEnumTable {
+/// Exact native schema entry and initial records for a generated relation.
+/// No backend invents a data row.
+pub struct InitialRelation {
     pub schema_entry: crate::brace::Brace,
     pub records: InitialTableRows,
 }
 
-pub fn enumeration(number: u64, values: &[[u8; 16]]) -> Result<InitialEnumTable> {
+pub fn enumeration(number: u64, values: &[[u8; 16]]) -> Result<InitialRelation> {
     use crate::schema::{TableView, enum_main_entry, physical_tables};
 
     let schema_entry = enum_main_entry(number)?;
@@ -257,10 +415,106 @@ pub fn enumeration(number: u64, values: &[[u8; 16]]) -> Result<InitialEnumTable>
         ]);
         rows.push(row);
     }
-    Ok(InitialEnumTable {
+    Ok(InitialRelation {
         schema_entry,
         records: InitialTableRows::new(definition, rows)?,
     })
+}
+
+/// The current-node record for an ExchangePlan, bound to its descriptor's
+/// ThisNode identity and a newly generated instance identity. A caller owns
+/// the one publication clock; execution must not regenerate these values.
+pub fn exchange_node(
+    number: u64,
+    code_length: u32,
+    description_length: u32,
+    record_id: &[u8; 16],
+    predefined_id: &[u8; 16],
+    clock: InitialDateTime,
+) -> Result<InitialRelation> {
+    let schema_entry = crate::schema::node_main_entry(number, code_length, description_length)?;
+    let records = exchange_node_records(
+        &schema_entry,
+        &schema_entry,
+        record_id,
+        predefined_id,
+        clock,
+    )?;
+    Ok(InitialRelation {
+        schema_entry,
+        records,
+    })
+}
+
+/// Generate the current row of a complete Node schema. Extra measured
+/// attribute fields receive native empty defaults; the owner table's
+/// tabular sections remain empty, never seeded with a phantom row.
+pub fn exchange_node_records(
+    base_entry: &crate::brace::Brace,
+    schema_entry: &crate::brace::Brace,
+    record_id: &[u8; 16],
+    predefined_id: &[u8; 16],
+    clock: InitialDateTime,
+) -> Result<InitialTableRows> {
+    use crate::schema::{TableView, physical_tables};
+    ensure!(
+        *record_id != [0; 16] && *predefined_id != [0; 16] && record_id != predefined_id,
+        "invalid exchange node identities"
+    );
+    let base_tables = physical_tables(&TableView::new(base_entry)?)?;
+    let [base_definition] = base_tables.as_slice() else {
+        anyhow::bail!("exchange node base is not a single relation");
+    };
+    let tables = physical_tables(&TableView::new(schema_entry)?)?;
+    let definition = tables
+        .first()
+        .context("exchange node schema has no main relation")?;
+    ensure!(
+        base_definition.name == definition.name
+            && definition.columns.starts_with(&base_definition.columns),
+        "exchange node schema changed the measured standard fields"
+    );
+    let mut values =
+        vec![
+            InitialValue::reference(record_id),
+            InitialValue::InitialRowVersion,
+            InitialValue::Boolean(false),
+            if base_definition.columns.iter().any(|column| {
+                column.name == "_Code" && matches!(column.sql_type, SqlType::NChar(_))
+            }) {
+                InitialValue::EmptyFixedString
+            } else {
+                InitialValue::EmptyString
+            },
+            InitialValue::EmptyString,
+            InitialValue::UnsignedDecimal(0),
+            InitialValue::UnsignedDecimal(0),
+            InitialValue::Binary16(reference_storage_bytes(predefined_id)),
+            InitialValue::DateTime(clock),
+        ];
+    ensure!(
+        values.len() == base_definition.columns.len(),
+        "exchange node standard field count differs"
+    );
+    for column in &definition.columns[base_definition.columns.len()..] {
+        values.push(match column.sql_type {
+            SqlType::NVarChar(_) | SqlType::NVarCharMax => InitialValue::EmptyString,
+            SqlType::NChar(_) => InitialValue::EmptyFixedString,
+            SqlType::Boolean => InitialValue::Boolean(false),
+            SqlType::Numeric(_, 0) => InitialValue::UnsignedDecimal(0),
+            SqlType::Numeric(_, _) => InitialValue::ZeroDecimal,
+            SqlType::DateTime2 => InitialValue::EmptyDateTime,
+            SqlType::Reference => InitialValue::Reference([0; 16]),
+            SqlType::Binary(16) => InitialValue::Binary16([0; 16]),
+            SqlType::Binary(4) if column.name.ends_with("_RTRef") => {
+                InitialValue::ZeroReferenceType
+            }
+            SqlType::VarBinaryMax => InitialValue::UndefinedValueStorage,
+            SqlType::Binary(1) if column.name.ends_with("_TYPE") => InitialValue::UndefinedType,
+            _ => anyhow::bail!("unmeasured exchange node default for {}", column.name),
+        });
+    }
+    InitialTableRows::new(definition, vec![values])
 }
 
 #[cfg(test)]
@@ -420,5 +674,105 @@ mod tests {
             group.validate(&replaced_pk).is_err(),
             "primary identity drift"
         );
+    }
+
+    #[test]
+    fn measured_current_node_values_validate_against_exact_storage_roles() {
+        let mut table = relation("_Node53");
+        for (name, ty) in [
+            ("_Version", SqlType::Timestamp),
+            ("_Marked", SqlType::Boolean),
+            ("_Code", SqlType::NVarChar(9)),
+            ("_PredefinedID", SqlType::Binary(16)),
+            ("_LastUpdate", SqlType::DateTime2),
+        ] {
+            table.columns.push(Column {
+                name: name.into(),
+                sql_type: ty,
+                nullable: false,
+                identity: false,
+            });
+        }
+        let mut seed = row(1, 0);
+        seed.extend([
+            InitialValue::InitialRowVersion,
+            InitialValue::Boolean(false),
+            InitialValue::EmptyString,
+            InitialValue::Binary16([1; 16]),
+            InitialValue::DateTime(InitialDateTime::new([2026, 12, 2, 12, 30, 0]).unwrap()),
+        ]);
+        assert!(InitialTableRows::new(&table, vec![seed.clone()]).is_ok());
+        let mut second = seed.clone();
+        second[0] = InitialValue::Reference([2; 16]);
+        assert!(InitialTableRows::new(&table, vec![seed.clone(), second]).is_err());
+        let mut invalid = seed.clone();
+        invalid[5] = InitialValue::Reference([3; 16]);
+        assert!(InitialTableRows::new(&table, vec![invalid]).is_err());
+        let mut invalid = seed;
+        invalid[6] = InitialValue::DateTime(InitialDateTime([2026, 2, 29, 0, 0, 0]));
+        assert!(InitialTableRows::new(&table, vec![invalid]).is_err());
+    }
+
+    #[test]
+    fn measured_clock_forms_preserve_backend_calendar_and_refuse_bad_dates() {
+        let date = InitialDateTime::new([2026, 12, 2, 12, 30, 0]).unwrap();
+        assert_eq!(date.bcd(), [0x20, 0x26, 0x12, 0x02, 0x12, 0x30, 0x00]);
+        assert_eq!(InitialDateTime::from_bcd(date.bcd()).unwrap(), date);
+        assert_eq!(
+            InitialDateTime::from_sql_clock("2026-12-02T12:30:00.000000 AD").unwrap(),
+            date
+        );
+        assert_eq!(
+            InitialDateTime::from_sql_clock("4026-12-02T12:30:00")
+                .unwrap()
+                .sql_text(),
+            "4026-12-02T12:30:00"
+        );
+        assert!(InitialDateTime::from_sql_clock("2026-02-29T12:30:00").is_err());
+        assert!(InitialDateTime::from_sql_clock("2026-02-28T12:30:00.000001 AD").is_err());
+        assert!(InitialDateTime::from_bcd([0x20, 0x2a, 0x12, 0x02, 0x12, 0x30, 0x00]).is_err());
+    }
+
+    #[test]
+    fn exchange_current_node_native_shape_and_values() {
+        let time = InitialDateTime::new([2026, 12, 2, 10, 30, 0]).unwrap();
+        let value = exchange_node(53, 9, 25, &[1; 16], &[2; 16], time).unwrap();
+        let actual = crate::brace::serialize(&value.schema_entry);
+        let compact = actual.replace("\r\n", "");
+        assert_eq!(
+            compact,
+            concat!(
+                "{\"Node53\",\"N\",53,\"\",{9,",
+                "{\"ID\",0,{1,{\"R\",0,0,\"Node53\",2}},\"\",0},",
+                "{\"Version\",0,{1,{\"V\",0,0,\"\",0}},\"\",0},",
+                "{\"Marked\",0,{1,{\"L\",0,0,\"\",0}},\"\",0},",
+                "{\"Code\",0,{1,{\"S\",2147483657,0,\"\",0}},\"\",0},",
+                "{\"Description\",0,{1,{\"S\",2147483673,0,\"\",0}},\"\",0},",
+                "{\"SentNo\",0,{1,{\"N\",10,0,\"\",0}},\"\",0},",
+                "{\"ReceivedNo\",0,{1,{\"N\",10,0,\"\",0}},\"\",0},",
+                "{\"PredefinedID\",0,{1,{\"B\",16,0,\"\",0}},\"\",0},",
+                "{\"LastUpdate\",0,{1,{\"T\",0,0,\"\",0}},\"\",0}},",
+                "{0},{3,{\"PredefinedID\",0,{1,\"PredefinedID\"},0,0,0,{0},0,0},",
+                "{\"Code\",1,{2,\"Code\",\"ID\"},0,0,0,{0},0,0},",
+                "{\"Descr\",1,{2,\"Description\",\"ID\"},0,0,0,{0},0,0}},1,\"R\",{0},{0},\"\",0,0}"
+            )
+        );
+        assert_eq!(value.records.table(), "_Node53");
+        assert_eq!(
+            value.records.rows()[0],
+            [
+                InitialValue::Reference([1; 16]),
+                InitialValue::InitialRowVersion,
+                InitialValue::Boolean(false),
+                InitialValue::EmptyString,
+                InitialValue::EmptyString,
+                InitialValue::UnsignedDecimal(0),
+                InitialValue::UnsignedDecimal(0),
+                InitialValue::Binary16([2; 16]),
+                InitialValue::DateTime(time)
+            ]
+        );
+        assert!(exchange_node(53, 9, 25, &[0; 16], &[2; 16], time).is_err());
+        assert!(exchange_node(53, 9, 25, &[1; 16], &[1; 16], time).is_err());
     }
 }

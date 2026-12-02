@@ -60,6 +60,7 @@ pub const CLASS_ORDER: &[&str] = &[
 const INITIAL_CLASS_ORDER: &[&str] = &[
     ibcmd_restructure::service_cache::SUBSYSTEM_KIND,
     ibcmd_restructure::service_cache::filter_service_cache::KIND,
+    "ExchangePlan",
     "Catalog",
     "Document",
     "Enum",

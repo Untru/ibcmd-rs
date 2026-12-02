@@ -5,10 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::restructure::schema::{Column, SqlType, TypeEntry, sql_type};
 
 /// Measured empty value-storage payload, shared by typed backend lowerers.
-pub const UNDEFINED_VALUE_STORAGE_BYTES: &[u8] = &[
-    0x01, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF, 0xBB, 0xBF, 0x7B, 0x22, 0x55,
-    0x22, 0x7D,
-];
+pub use ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderMarker {

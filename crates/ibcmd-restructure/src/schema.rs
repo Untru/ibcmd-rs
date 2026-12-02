@@ -576,13 +576,17 @@ pub fn remove_field_indexes(table: &mut Brace, field: &str) -> Result<Vec<String
 
 /// A declared index `{"<name>",<unique>,{<n>,"<field>"...},0,0,0,{0},0,0}`.
 fn index_brace(name: &str, unique: bool, fields: &[&str]) -> Brace {
+    declared_index_brace(name, unique, false, fields)
+}
+
+fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&str]) -> Brace {
     let mut names = vec![Brace::atom(fields.len())];
     names.extend(fields.iter().map(|field| Brace::str(*field)));
     Brace::List(vec![
         Brace::str(name),
         Brace::num(i64::from(unique)),
         Brace::List(names),
-        Brace::num(0),
+        Brace::num(i64::from(clustered)),
         Brace::num(0),
         Brace::num(0),
         Brace::List(vec![Brace::num(0)]),
@@ -612,6 +616,218 @@ pub fn enum_main_entry(number: u64) -> Result<Brace> {
         brace_list![
             Brace::num(1),
             index_brace("ByOrder", true, &["EnumOrder", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// The measured native Node main relation, before change-registration,
+/// distributed-infobase and user-member lowering.
+pub fn node_main_entry(number: u64, code_length: u32, description_length: u32) -> Result<Brace> {
+    node_main_entry_with_shape(number, code_length, description_length, true)
+}
+
+/// CodeAllowedLength changes the physical string type; Description remains
+/// variable. Native import normalizes a zero user-facing length to its
+/// declared default before this stored descriptor reaches publication.
+pub fn node_main_entry_with_shape(
+    number: u64,
+    code_length: u32,
+    description_length: u32,
+    code_variable: bool,
+) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("exchange plan DBNames number is outside the native range");
+    }
+    if !(1..=36).contains(&code_length) || !(1..=250).contains(&description_length) {
+        bail!("unmeasured exchange plan code or description length");
+    }
+    let table = format!("Node{number}");
+    let field = |name, tag, width| {
+        FieldEntry::new(name, false, vec![TypeEntry::new(tag, width, 0, "", 0)]).to_brace()
+    };
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &table, 2)]);
+    let variable_width = |width: u32| u64::from(width | 0x8000_0000);
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(9),
+            id.to_brace(),
+            field("Version", "V", 0),
+            field("Marked", "L", 0),
+            field(
+                "Code",
+                "S",
+                if code_variable {
+                    variable_width(code_length)
+                } else {
+                    u64::from(code_length)
+                }
+            ),
+            field("Description", "S", variable_width(description_length)),
+            field("SentNo", "N", 10),
+            field("ReceivedNo", "N", 10),
+            field("PredefinedID", "B", 16),
+            field("LastUpdate", "T", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(3),
+            index_brace("PredefinedID", false, &["PredefinedID"]),
+            index_brace("Code", true, &["Code", "ID"]),
+            index_brace("Descr", true, &["Description", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// Append a validated run of declared indexes after a complete initial
+/// standard index list. Existing entries and their option bytes are retained.
+pub fn append_declared_indexes(table: &mut Brace, declarations: Vec<Brace>) -> Result<()> {
+    let view = TableView::new(table)?;
+    let fields = view
+        .fields()?
+        .into_iter()
+        .map(|field| field.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut names = view
+        .indexes()?
+        .into_iter()
+        .map(|index| index.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    for declaration in &declarations {
+        let index = IndexEntry::parse(declaration)?;
+        if index.fields.is_empty()
+            || !index.fields.iter().all(|field| fields.contains(field))
+            || !names.insert(index.name)
+        {
+            bail!("invalid or duplicate generated declared index");
+        }
+    }
+    let indexes = table
+        .as_list_mut()
+        .and_then(|items| items.get_mut(6))
+        .and_then(Brace::as_list_mut)
+        .context("table entry has no index list")?;
+    indexes.extend(declarations);
+    indexes[0] = Brace::atom(indexes.len() - 1);
+    Ok(())
+}
+
+/// The singleton configuration change register created by a distributed
+/// infobase ExchangePlan. Its physical extension-properties relation is
+/// lowered by the same implicit section-key machinery as other relations.
+pub fn configuration_change_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("configuration change register number is outside the native range");
+    }
+    let field = |name, nullable, tag, width, reference, mode| {
+        FieldEntry::new(
+            name,
+            nullable,
+            vec![TypeEntry::new(tag, width, 0, reference, mode)],
+        )
+        .to_brace()
+    };
+    let extension = brace_list![
+        Brace::str("ExtProps"),
+        Brace::str("I"),
+        Brace::num(0),
+        Brace::str("ConfigChngR"),
+        brace_list![
+            Brace::num(1),
+            field("FileName", false, "S", 0x8000_0080, "", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ];
+    Ok(brace_list![
+        Brace::str("ConfigChngR"),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(4),
+            field("Node", false, "R", 0, "", 4),
+            field("MessageNo", true, "N", 10, "", 0),
+            field("MDObjID", false, "B", 16, "", 0),
+            field("ID", false, "R", 0, "ConfigChngR", 2)
+        ],
+        brace_list![Brace::num(1), extension],
+        brace_list![
+            Brace::num(2),
+            index_brace("ByNodeMsg", true, &["Node", "MessageNo", "MDObjID"]),
+            index_brace("ByDataKey", true, &["MDObjID", "Node"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// Change-registration relation for a measured reference owner. A content
+/// membership requires the relation even when automatic recording is denied.
+pub fn reference_change_entry(number: u64, owner_table: &str, main_kind: &str) -> Result<Brace> {
+    if number == 0
+        || number > i64::MAX as u64
+        || !matches!(main_kind, "Reference" | "Document")
+        || !owner_table
+            .strip_prefix(main_kind)
+            .is_some_and(|suffix| suffix.parse::<u64>().is_ok_and(|number| number > 0))
+    {
+        bail!("invalid measured change-registration owner or DBNames number");
+    }
+    let table = format!("{main_kind}ChngR{number}");
+    let field = |name, nullable, tag, width, reference, mode| {
+        FieldEntry::new(
+            name,
+            nullable,
+            vec![TypeEntry::new(tag, width, 0, reference, mode)],
+        )
+        .to_brace()
+    };
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(3),
+            field("Node", false, "R", 0, "", 4),
+            field("MessageNo", true, "N", 10, "", 0),
+            field("ID", false, "R", 0, owner_table, 3)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(2),
+            index_brace("ByNodeMsg", true, &["Node", "MessageNo", "ID"]),
+            declared_index_brace("ByDataKey", true, true, &["ID", "Node"])
         ],
         Brace::num(1),
         Brace::str("R"),
