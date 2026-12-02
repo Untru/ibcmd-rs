@@ -13,6 +13,7 @@ pub use ibcmd_schema::metadata_kind::{
     CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
     DOCUMENT_KIND, ENUM_KIND, LANGUAGE_KIND,
 };
+pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 
 pub mod configuration_rows {
     /// Import's removal list; a first publication consumes its empty marker.

@@ -16,6 +16,8 @@ mod common_resources;
 mod enumerations;
 #[path = "bootstrap/registry_identity.rs"]
 mod registry_identity;
+#[path = "bootstrap/registry_only.rs"]
+mod registry_only;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -285,6 +287,10 @@ fn member_source_input(
         }
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(mixed) = members.registry_cohort {
+        registry_only::extend_source(profile, &source, &mut configuration, &mut files, mixed);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -299,10 +305,16 @@ fn member_source_input(
         let plain = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
         staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
         if entry.kind == "CommonModule" {
-            let text = std::fs::read(
-                fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),
-            )
-            .unwrap();
+            let text = if entry.name == "CovHandlers" {
+                "\u{feff}Процедура CovSubscription(Источник, Отказ) Экспорт\r\nКонецПроцедуры\r\n"
+                    .as_bytes()
+                    .to_vec()
+            } else {
+                std::fs::read(
+                    fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),
+                )
+                .unwrap()
+            };
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
         } else if entry.kind == "CommonForm" || entry.kind == "Form" {
@@ -1670,6 +1682,7 @@ struct MemberSource {
     owned_forms: bool,
     owned_form_help: bool,
     common_resources: Option<common_resources::Case>,
+    registry_cohort: Option<bool>,
 }
 
 #[test]

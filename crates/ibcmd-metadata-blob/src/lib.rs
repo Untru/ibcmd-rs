@@ -347,6 +347,12 @@ pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
     /// Fails when a file read so far, or the tree's census, changed since
     /// the tree was opened.
     fn require_unchanged(&self) -> Result<()>;
+    /// Stored form/primitive layout, when this immutable source was decoded
+    /// from a known native configuration record. Ordinary XML censuses do
+    /// not have such a stored fact.
+    fn bound_form_layout(&self) -> Option<ibcmd_form_body::FormLayout> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +455,13 @@ impl MetadataSourceContext {
             source.require_unchanged()?;
         }
         Ok(())
+    }
+
+    /// A layout bound to the captured source, never to its host path.
+    pub fn bound_form_layout(&self) -> Option<ibcmd_form_body::FormLayout> {
+        self.original_source
+            .as_ref()
+            .and_then(|source| source.bound_form_layout())
     }
 
     /// The bytes of a source file: shared from memory when preloaded, else

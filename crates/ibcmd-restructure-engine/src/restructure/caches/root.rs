@@ -112,6 +112,9 @@ pub fn class_of_kind(kind: &str) -> Option<&'static str> {
 
 /// The kind of the objects a root collection lists (the same table the export uses).
 pub fn kind_of_class(class: &str) -> Option<&'static str> {
+    if class == ibcmd_restructure::service_cache::WebSocketClientLayout::FAMILY_UUID {
+        return Some(ibcmd_restructure::service_cache::WebSocketClientLayout::KIND);
+    }
     Some(match class {
         "2deed9b8-0056-4ffe-a473-c20a6c32a0bc" => "AccountingRegister",
         "b64d9a40-1642-11d6-a3c7-0050bae0a776" => "AccumulationRegister",
