@@ -30,7 +30,7 @@ pub fn apply_xml_translations(
     if options.domain != Domain::Interface {
         return Err("XML interface translation requires the interface domain".into());
     }
-    let inventory = preview_selected(tree, projects, options, |kind| {
+    let inventory = preview_selected(tree, projects, options, None, |kind| {
         kind != TranslationResourceKind::Module
     })?;
     let languages = interface_languages(tree, base, options)?;

@@ -19,9 +19,15 @@ pub fn prepare(root: &Path, settings: &Path) {
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="10000000-0000-4000-8000-000000000001"><Properties><Name>PortableConfig</Name></Properties><ChildObjects><Language>Romanian</Language></ChildObjects></Configuration></MetaDataObject>"#,
     ).unwrap();
     set_designer_language_code(root, "ro");
+    fs::write(source.join("CommonModules/Portable.xml"), r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20" xmlns:v8="http://v8.1c.ru/8.1/data/core"><CommonModule><Properties><Name>Portable</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Caption</v8:content></v8:item></Synonym></Properties></CommonModule></MetaDataObject>"#).unwrap();
     fs::write(&module, "Function Caption()\n    First = NStr(\"en='Order %1'\");\n    Second = NStr(\"en='Ambiguous'\");\n    Return NStr(\"en='Missing'\");\nEndFunction\n").unwrap();
     let dictionary = root.join("dictionary/src/CommonModules/Portable/Module_ro.lstr");
     fs::create_dir_all(dictionary.parent().unwrap()).unwrap();
+    fs::write(
+        dictionary.with_file_name("Portable_ro.lstr"),
+        "Synonym=First\nSynonym=Second\n",
+    )
+    .unwrap();
     fs::write(&dictionary, "Method.Caption.NStr.Order\\ %1.Lines=Comanda %1\nMethod.Caption.NStr.Ambiguous.Lines=First\nMethod.Caption.NStr.Ambiguous.Lines=Second\n").unwrap();
     profile(root, settings, INTERFACE);
 }
@@ -155,6 +161,11 @@ fn profile(
     )
     .unwrap();
     let existing = fs::read_to_string(settings).unwrap();
+    let parts = if mode == "interface" {
+        "interface-parts = { ro = [\"nstr\"] }\n"
+    } else {
+        ""
+    };
     fs::write(
         settings,
         format!(
@@ -169,6 +180,7 @@ source-language = "{source_language}"
 target-languages = ["{target}"]
 dictionary-projects = ["dictionary"]
 scopes = ['CommonModules\Portable']
+{parts}
 "#
         ),
     )
@@ -177,6 +189,10 @@ scopes = ['CommonModules\Portable']
 
 pub fn expected_bound(root: &Path) -> Value {
     let inventory = cli_inventory(bound_cli_output(root));
+    assert_eq!(
+        inventory["interface_parts"]["ro"],
+        serde_json::json!(["nstr"])
+    );
     let entries = inventory["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     for (source, translated) in [("Local", "Local override"), ("Inherited", "Base fallback")] {
@@ -217,6 +233,9 @@ fn cli_output(
             "--dictionary-project",
         ])
         .arg(root.join("dictionary"));
+    if mode == "interface" {
+        command.args(["--interface-parts", "ro=nstr"]);
+    }
     if bound {
         command
             .arg("--dictionary-project")
@@ -247,6 +266,10 @@ pub fn expected(root: &Path, case: [&str; 5]) -> Value {
     let entries = inventory["entries"].as_array().unwrap();
     let mode = case[2];
     if mode == "interface" {
+        assert_eq!(
+            inventory["interface_parts"]["ro"],
+            serde_json::json!(["nstr"])
+        );
         assert_eq!(entries.len(), 3);
         for status in ["translated", "conflict", "missing"] {
             assert!(entries.iter().any(|entry| entry["status"] == status));

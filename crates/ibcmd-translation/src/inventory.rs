@@ -1,13 +1,13 @@
 use crate::template::{self, TemplateProblem};
 use crate::{
-    DictionaryProject, Domain, KeyCase, Lookup, NstrOptions, NstrStatus, Outcome, Storage,
-    TranslationEntry, preview_nstr, resolve,
+    DictionaryProject, Domain, InterfacePart, InterfaceSelection, KeyCase, Lookup, NstrOptions,
+    NstrStatus, Outcome, Storage, TranslationEntry, preview_nstr, resolve,
 };
 use ibcmd_edt::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
     nested_template_key_prefix, translation_resources,
 };
-use ibcmd_xml::source_tree::{SourceKind, SourcePath, SourceTree};
+use ibcmd_xml::source_tree::{SourceEntry, SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -89,10 +89,21 @@ pub struct PreviewEntry {
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Inventory {
     pub entries: Vec<PreviewEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface_parts: Option<BTreeMap<String, Vec<InterfacePart>>>,
 }
 
 impl fmt::Display for Inventory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(parts) = &self.interface_parts {
+            for (language, selected) in parts {
+                write!(f, "Selected interface parts [{language}]")?;
+                for part in selected {
+                    write!(f, " {}", part.as_str())?;
+                }
+                writeln!(f)?;
+            }
+        }
         for entry in &self.entries {
             write!(
                 f,
@@ -127,13 +138,27 @@ pub fn preview(
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
 ) -> Result<Inventory, String> {
-    preview_selected(tree, projects, options, |_| true)
+    preview_selected(tree, projects, options, None, |_| true)
+}
+
+/// Preview the captions and BSL strings selected for each requested language.
+pub fn preview_interface(
+    tree: &SourceTree,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+    selection: &InterfaceSelection,
+) -> Result<Inventory, String> {
+    if options.domain != Domain::Interface {
+        return Err("interface parts require the interface domain".into());
+    }
+    preview_selected(tree, projects, options, Some(selection), |_| true)
 }
 
 pub(crate) fn preview_selected(
     tree: &SourceTree,
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
+    selection: Option<&InterfaceSelection>,
     include: impl Fn(TranslationResourceKind) -> bool,
 ) -> Result<Inventory, String> {
     let owner = options.owners.first().ok_or("missing translation owner")?;
@@ -156,10 +181,28 @@ pub(crate) fn preview_selected(
     }
     targets.sort();
     targets.dedup();
+    let targets = targets.iter().map(String::as_str).collect::<Vec<_>>();
+    let selected_targets = |part| match selection {
+        Some(selection) => selection.targets_for(&targets, part),
+        None => targets.clone(),
+    };
+    let caption_targets = selected_targets(InterfacePart::Captions);
+    let nstr_targets = selected_targets(InterfacePart::Nstr);
+    let nstr_options = PreviewOptions {
+        target_languages: &nstr_targets,
+        ..*options
+    };
+    let selected_files = tree.entries().iter().filter(|file: &&SourceEntry| {
+        if file.kind() == SourceKind::Module {
+            !nstr_targets.is_empty() && include(TranslationResourceKind::Module)
+        } else {
+            !caption_targets.is_empty()
+        }
+    });
     let resources = translation_resources(
         options.format,
         owner,
-        tree.entries().iter().map(|entry| entry.path()),
+        selected_files.clone().map(SourceEntry::path),
     )
     .map_err(|err| err.to_string())?;
     let mut physical = resources
@@ -167,7 +210,7 @@ pub(crate) fn preview_selected(
         .map(|(resource, path)| (path, resource))
         .collect::<BTreeMap<_, _>>();
     let mut entries = Vec::new();
-    for file in tree.entries() {
+    for file in selected_files {
         if options.format == TranslationSourceFormat::Edt
             && file.path().as_str().starts_with(".ibcmd-provenance/")
         {
@@ -213,7 +256,13 @@ pub(crate) fn preview_selected(
             continue;
         }
         if resource.kind == TranslationResourceKind::Module {
-            entries.extend(preview_module(file, owner, context, projects, options));
+            entries.extend(preview_module(
+                file,
+                owner,
+                context,
+                projects,
+                &nstr_options,
+            ));
             continue;
         }
         if options.domain == Domain::Model
@@ -231,7 +280,7 @@ pub(crate) fn preview_selected(
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok(fields) => {
                 for (key, variants) in fields {
-                    for target in &targets {
+                    for &target in &caption_targets {
                         let mut entry = PreviewEntry {
                             location: TranslationLocation {
                                 owner: (*owner).to_owned(),
@@ -240,7 +289,7 @@ pub(crate) fn preview_selected(
                                 source_path: file.path().as_str().to_owned(),
                                 line: None,
                             },
-                            target_language: Some(target.clone()),
+                            target_language: Some(target.to_owned()),
                             source: None,
                             previous: variants.get(target).cloned(),
                             value: None,
@@ -293,7 +342,10 @@ pub(crate) fn preview_selected(
                 b.location.line,
             ))
     });
-    Ok(Inventory { entries })
+    Ok(Inventory {
+        entries,
+        interface_parts: selection.map(|selection| selection.describe(&targets)),
+    })
 }
 
 fn preview_module(

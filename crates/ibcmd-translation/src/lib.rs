@@ -2,6 +2,7 @@
 
 mod bsl;
 mod bsl_model;
+mod interface;
 mod inventory;
 mod model_tree;
 mod properties;
@@ -18,9 +19,10 @@ pub use bsl_model::{
     BslModelOptions, BslModelOutput, BslModelReference, BslModelVariableRename,
     translate_bsl_model,
 };
+pub use interface::{InterfacePart, InterfaceSelection};
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
-    TranslationLocation, preview,
+    TranslationLocation, preview, preview_interface,
 };
 pub use model_tree::{
     ModelTreeChange, ModelTreeDiagnostic, ModelTreeInput, ModelTreeOptions, ModelTreeOutput,
