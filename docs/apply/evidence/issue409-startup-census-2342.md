@@ -102,3 +102,37 @@ two interrupted samples and bound the original RAS from the third.
 The four attempts took 39.287, 67.465, 63.263 and 52.958 seconds. Each
 released its original Job and left the selected ports free. The local
 receipt is `C:/oc-work/issue409-f12/early-anchor.out`.
+
+## Initial default worker binding
+
+The public release at `2cadbec0` on ports 200xx stopped after
+`cluster_confirmed` before `protected_default_worker_bound`. Its generic
+utility failure redacted both arguments and output. The original process
+and TCP snapshots were unavailable, so the historical failure could not
+be attributed to a provider error or a selected process row.
+
+The collector now reports only exact generated records with a dedicated
+exit code, empty stderr, and a single whitelisted line. A query failure
+includes the operation, HRESULT and CIM status. Incomplete process
+identity records give the selected PID and missing fields. Foreign or
+invalid identity and unproved utility termination still refuse. An
+observed, terminal Win32_Process query failure during protected startup
+can trigger at most two complete new TCP/CIM observations within the
+original deadline. No partial observation authorizes a RAC operation.
+
+The exact Windows PowerShell hosting the production collector was tested
+with a deliberately nonexistent CIM class. It returned exit 79,
+`IBCMD_CENSUS_V1 CIM_QUERY -2146233088 5` and zero stderr bytes.
+This control validates provider error reporting and gives no evidence that
+the 200xx failure had that cause.
+
+Three separate 8.3.27.2342 protected native creation attempts reached
+`protected_default_worker_bound` in 101.220, 182.582 and 211.224 seconds.
+They used fresh private runtime roots and ports 19540–19555. A temporary
+harness stopped immediately after the production binding and abandoned
+the original Job. A readback of all closed journals confirmed
+`cluster_confirmed` and `protected_default_worker_bound`, with no admin
+or registration intent. All selected ports became free after each Job.
+The private test did not use SQL or launch the public WORKER CLI.
+The local receipts are `C:/oc-work/issue409-f12/default-worker-probe.out`
+and `C:/oc-work/issue409-f12/default-worker-journal-receipt.json`.
