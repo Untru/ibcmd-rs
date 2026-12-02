@@ -9,7 +9,10 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::export::ObjectNames;
-use ibcmd_restructure::{brace::Brace, service_cache::ALL_REFERENCE_TYPE_SET};
+use ibcmd_restructure::{
+    brace::Brace,
+    service_cache::{ALL_REFERENCE_TYPE_SET, TYPE_SET_ORDER},
+};
 use uuid::Uuid;
 
 use crate::restructure::caches::{
@@ -90,6 +93,16 @@ pub(super) fn decode(family: Family, names: ObjectNames) -> Result<Generated> {
     ensure!(
         !type_uuid.is_nil() && !value_uuid.is_nil() && type_uuid != value_uuid,
         "invalid or aliased generated identity"
+    );
+    // Global native TypeSets keys are themselves reserved type identities.
+    // Both halves of every generated pair must be disjoint from them, not
+    // just the explicit DefinedType pattern keys inserted later.
+    ensure!(
+        TYPE_SET_ORDER
+            .iter()
+            .all(|reserved| !reserved.eq_ignore_ascii_case(type_id)
+                && !reserved.eq_ignore_ascii_case(value_id)),
+        "generated identity aliases a reserved native type set"
     );
     let pattern = match (family, names.type_definition) {
         (Family::Defined, Some(Brace::List(mut items))) => {

@@ -373,3 +373,35 @@ fn generated_type_owners_refuse_unrepresented_rows_and_aliased_identities() {
         assert!(format!("{error:#}").contains("unmeasured auxiliary asset"));
     }
 }
+
+#[test]
+fn every_generated_slot_respects_the_native_global_type_set_namespace() {
+    let reserved = ibcmd_restructure::service_cache::ALL_REFERENCE_TYPE_SET;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = cohort(profile, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&original, &options).unwrap();
+        for kind in ["DefinedType", "SettingsStorage", "WSReference"] {
+            let owner = descriptor_names(&original, kind).remove(0);
+            let plain = inflate(&original.staged_rows[&owner]).unwrap();
+            let names = object_names(kind, &parse_row_strict(&plain).unwrap()).unwrap();
+            let generated = &names.types[0];
+            for identity in [&generated.type_id, &generated.value_id] {
+                let mut modified = original.clone();
+                let text = String::from_utf8(plain.clone())
+                    .unwrap()
+                    .replace(identity, reserved);
+                modified
+                    .staged_rows
+                    .insert(owner.clone(), deflate(text.as_bytes()).unwrap());
+                assert!(
+                    plan(&modified, &options).is_err(),
+                    "{profile:?}: {kind} global type set collision admitted"
+                );
+            }
+        }
+    }
+}

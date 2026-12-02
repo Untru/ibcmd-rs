@@ -61,3 +61,19 @@ generated Catalog dependencies.
 Full native-free public File/PostgreSQL/MSSQL lifecycle and additional
 defined-type consumer/child/body/metadata families remain open; these raw
 planner replays are not a full acceptance of #817.
+
+### Global type-set identity binding
+
+The native global TypeSets keys occupy the type identity namespace. Both the
+TypeId and ValueId of every admitted generated owner are checked against the
+schema-owned `TYPE_SET_ORDER`, including manager-only SettingsStorage and
+WSReference slots that create no pattern. The previous path admitted one
+reserved-key alias (RED `9b2043e40d8261b4118de5e01338c4e6efc2455efcc73728a6f502bda00e49c2`).
+All twelve synthetic pair/family/profile refusal cases now pass, together
+with the positive controls: 69 bootstrap tests
+(`8767e48783b8a19e9202abf35e4013dddf53410ced75caa7e43d3221ff084769`)
+and 236 library tests
+(`c113ae4ce202e89c870758057c9d050bca25bbab46ed836f05f30e6f58d31ce9`).
+All-target Clippy (`92e2c571b0faf66ab96072398d79a8907a15e67f730664c1d34b5b60214731ff`)
+and policy pass, with zero additional baseline changes. Recompiled raw
+replays of every reference set produce exactly the four hashes above.
