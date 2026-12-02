@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod enumerations;
 mod forms;
 mod owned_forms;
 mod physical;
@@ -26,7 +27,7 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::initial::InitialTableRows;
 use ibcmd_restructure::service_cache::{
     self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
-    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, LANGUAGE_KIND, configuration_rows,
+    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, LANGUAGE_KIND, configuration_rows,
 };
 use uuid::Uuid;
 
@@ -209,6 +210,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     );
     let mut context = options.profile.context(root_facts.compatibility)?;
     context.names.add(&object_names("Configuration", &root)?);
+    let mut initial_type_owners = BTreeMap::<String, BTreeSet<String>>::new();
     for (kind, objects) in &root_facts.children {
         for object in objects {
             let blob = staged
@@ -221,6 +223,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 "{kind} descriptor identity {} differs from staged row {object}",
                 names.uuid
             );
+            for generated in &names.types {
+                for id in [&generated.type_id, &generated.value_id] {
+                    initial_type_owners
+                        .entry(id.to_ascii_lowercase())
+                        .or_default()
+                        .insert(names.uuid.clone());
+                }
+            }
             context.names.add(&names);
         }
     }
@@ -264,6 +274,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
     let mut common_forms = Vec::new();
+    let mut enumerations = Vec::new();
+    let mut enumeration_names = BTreeSet::new();
     let mut common_resources = BTreeMap::new();
     let mut common_resource_names = BTreeSet::new();
     let mut physical_objects = Vec::new();
@@ -321,6 +333,28 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     // Independent mixed native 27/85 measurements keep these
                     // registry flags zero for every picture availability pair.
                     (header, (0, 0))
+                }
+                ENUM_KIND => {
+                    let enumeration = enumerations::decode(blob, &context)?;
+                    ensure!(
+                        enumeration.facts.uuid == object,
+                        "Enum descriptor identity differs from staged row"
+                    );
+                    ensure!(
+                        enumeration_names.insert(enumeration.facts.name.to_lowercase()),
+                        "enumeration name is ambiguous"
+                    );
+                    records.extend(
+                        enumeration.records(
+                            &mut classes,
+                            &uuid,
+                            class_by_kind
+                                .get(kind.as_str())
+                                .context("root has no enum class")?,
+                        )?,
+                    );
+                    enumerations.push(enumeration);
+                    continue;
                 }
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row(&row_bytes(blob))?;
@@ -381,6 +415,22 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 && registry_identities.insert(record.uuid.to_ascii_lowercase())),
         "metadata registry identities are invalid or duplicated"
     );
+    for enumeration in &enumerations {
+        for generated in &enumeration.facts.generated {
+            for id in [&generated.type_id, &generated.value_id] {
+                let id = id.to_ascii_lowercase();
+                ensure!(
+                    !registry_identities.contains(&id)
+                        && !declared.contains(&id)
+                        && initial_type_owners
+                            .get(&id)
+                            .is_some_and(|owners| owners.len() == 1
+                                && owners.contains(&enumeration.facts.uuid)),
+                    "initial enumeration generated identity aliases metadata or another owner"
+                );
+            }
+        }
+    }
     for record in &records {
         ibcmd_metadata_model::metadata_model::common::validate_registry_identity(
             &record.name,
@@ -476,9 +526,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     )?;
     let consumed = owned.complete(&staged, &context)?;
     let physical = physical::build(
-        &staged,
-        &root,
-        staged[configuration_rows::ROOT],
+        physical::PhysicalInput {
+            staged: &staged,
+            root: &root,
+            root_row: staged[configuration_rows::ROOT],
+            enumerations: &enumerations,
+        },
         names,
         schema,
         &mut service,
@@ -490,6 +543,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         &physical_objects
             .iter()
             .map(|(_, facts, _)| facts.uuid.as_str())
+            .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
             .collect(),
         &owned
             .forms
@@ -565,7 +619,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         params,
         files,
         created_tables: physical.tables,
-        initial_rows: Vec::new(),
+        initial_rows: physical.initial_rows,
         asset_rows,
         preserved_platform_state: vec![
             "Params .ui licensing records",

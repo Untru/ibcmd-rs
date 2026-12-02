@@ -17,7 +17,10 @@ pub struct OwnedForms {
 }
 
 /// Direct owner collections, rather than a recursive UUID-pattern search.
-pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
+pub(crate) fn owner_collections<'a>(
+    kind: &str,
+    row: &'a Brace,
+) -> Result<Vec<(&'static str, Coll, &'a [Brace])>> {
     const VERSION: usize = 0;
     const OWNER: usize = 1;
     const COUNT: usize = 2;
@@ -26,11 +29,6 @@ pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
     const MEMBER_COUNT: usize = 1;
     const MEMBERS: usize = 2;
     let schema = layout(kind).context("unknown form owner schema")?;
-    let expected = schema
-        .collections
-        .iter()
-        .find_map(|(class, content)| matches!(content, Coll::Forms).then_some(*class))
-        .context("owner schema has no Forms collection")?;
     let fields = row
         .as_list()
         .context("form owner is not a descriptor list")?;
@@ -49,7 +47,7 @@ pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
         "form owner collection count differs"
     );
     let mut classes = BTreeSet::new();
-    let mut identities = None;
+    let mut result = Vec::new();
     for collection in &fields[COLLECTIONS..] {
         let values = collection
             .as_list()
@@ -62,13 +60,11 @@ pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
             classes.insert(class.to_ascii_lowercase()),
             "owner collection class is duplicated"
         );
-        ensure!(
-            schema
-                .collections
-                .iter()
-                .any(|(known, _)| class.eq_ignore_ascii_case(known)),
-            "owner collection class is unknown"
-        );
+        let (class, content) = schema
+            .collections
+            .iter()
+            .find(|(known, _)| class.eq_ignore_ascii_case(known))
+            .context("owner collection class is unknown")?;
         let count = values
             .get(MEMBER_COUNT)
             .and_then(Brace::as_atom)
@@ -78,35 +74,38 @@ pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
             count.checked_add(MEMBERS) == Some(values.len()),
             "owner collection member count differs"
         );
-        if class.eq_ignore_ascii_case(expected) {
-            let mut seen = BTreeSet::new();
-            identities = Some(
-                values[MEMBERS..]
-                    .iter()
-                    .map(|value| {
-                        let uuid = value
-                            .as_atom()
-                            .context("owned form identity is not an atom")?;
-                        ensure!(
-                            ibcmd_1c_text::is_uuid_like_ascii(uuid.as_bytes())
-                                && !uuid.eq_ignore_ascii_case(NIL_UUID),
-                            "owned form identity is invalid"
-                        );
-                        let uuid = uuid.to_ascii_lowercase();
-                        ensure!(
-                            seen.insert(uuid.clone()),
-                            "owned form identity is duplicated"
-                        );
-                        Ok(uuid)
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            );
-        }
+        result.push((*class, *content, &values[MEMBERS..]));
     }
-    Ok(OwnedForms {
-        class: expected,
-        identities: identities.context("owner has no declared Forms collection")?,
-    })
+    Ok(result)
+}
+
+pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
+    let collections = owner_collections(kind, row)?;
+    let (class, _, values) = collections
+        .into_iter()
+        .find(|(_, content, _)| matches!(content, Coll::Forms))
+        .context("owner schema has no Forms collection")?;
+    let mut seen = BTreeSet::new();
+    let identities = values
+        .iter()
+        .map(|value| {
+            let uuid = value
+                .as_atom()
+                .context("owned form identity is not an atom")?;
+            ensure!(
+                ibcmd_1c_text::is_uuid_like_ascii(uuid.as_bytes())
+                    && !uuid.eq_ignore_ascii_case(NIL_UUID),
+                "owned form identity is invalid"
+            );
+            let uuid = uuid.to_ascii_lowercase();
+            ensure!(
+                seen.insert(uuid.clone()),
+                "owned form identity is duplicated"
+            );
+            Ok(uuid)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(OwnedForms { class, identities })
 }
 
 /// Complete versioned wrapper used by Catalog and Document. The exported
@@ -174,7 +173,7 @@ pub fn owned_form_record(row: &Brace) -> Result<OwnedFormRecord<'_>> {
     })
 }
 
-fn validate_header(node: &Brace) -> Result<()> {
+pub(crate) fn validate_header(node: &Brace) -> Result<()> {
     const VERSION: usize = 0;
     const IDENTITY: usize = 1;
     const NAME: usize = 2;

@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/common_resources.rs"]
 mod common_resources;
+#[path = "bootstrap/enumerations.rs"]
+mod enumerations;
 #[path = "bootstrap/registry_identity.rs"]
 mod registry_identity;
 
@@ -273,6 +275,14 @@ fn member_source_input(
     }
     if let Some(resources) = members.common_resources {
         resources.extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if members.enumerations {
+        if members.coverage_enumerations {
+            enumerations::extend_coverage(profile, &source, &mut configuration, &mut files);
+        } else {
+            enumerations::extend_source(profile, &source, &mut configuration, &mut files);
+        }
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1651,6 +1661,8 @@ fn initial_section_line_number_length_controls_schema_and_xdto() {
 
 #[derive(Default)]
 struct MemberSource {
+    enumerations: bool,
+    coverage_enumerations: bool,
     own_attributes: bool,
     line_length: Option<u32>,
     common_form: bool,
