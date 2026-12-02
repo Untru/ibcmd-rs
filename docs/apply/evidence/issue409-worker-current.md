@@ -485,3 +485,13 @@ client's two sentinel 1 reads. All cases used the same installed developer
 license. The managed launcher now derives `SystemDrive` from the directory
 returned by Windows instead of inheriting the caller's environment. These
 controls did not switch workers or publish the staged rows.
+
+A public WORKER retest built at `ba1acb0e` reached the authenticated
+thin-client gate on ports 22240–22291. The original process read sentinel 1
+164 times. Before publication, Windows returned access denied while opening
+the process behind port 22262. Subsequent TCP scans showed the listener PID
+change and then disappear. The run retained the original owner at
+`phase=publication/handoff; last_event=load_confirmed`; there were no
+sentinel 2 reads. For this failure, the launcher now discards the entire
+interrupted capture only when a fresh TCP scan no longer lists that PID. It
+still requires the next complete capture to prove every selected listener.

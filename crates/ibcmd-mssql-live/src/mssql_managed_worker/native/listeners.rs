@@ -1,7 +1,9 @@
 use std::mem::{offset_of, size_of};
 
 use anyhow::{Context, Result, bail, ensure};
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, NO_ERROR,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
     MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
@@ -67,9 +69,7 @@ pub(super) fn has_job_image(
         if handle.is_null() {
             let error = std::io::Error::last_os_error();
             // The listener observation is already obsolete if its PID exited.
-            if error.raw_os_error()
-                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
-            {
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
                 continue;
             }
             return Err(error).context("open private startup listener for query");
@@ -111,19 +111,19 @@ struct Owner {
 }
 
 #[derive(Debug)]
-struct ListenerOwnerExited(u32);
+struct ListenerOwnerUnavailable(u32);
 
-impl std::fmt::Display for ListenerOwnerExited {
+impl std::fmt::Display for ListenerOwnerUnavailable {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             out,
-            "listener PID {} vanished before its handle could be opened",
+            "listener PID {} could not be bound to a live handle",
             self.0
         )
     }
 }
 
-impl std::error::Error for ListenerOwnerExited {}
+impl std::error::Error for ListenerOwnerUnavailable {}
 
 fn require_live_listener_handle(
     raw: windows_sys::Win32::Foundation::HANDLE,
@@ -133,14 +133,14 @@ fn require_live_listener_handle(
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     match unsafe { WaitForSingleObject(raw, 0) } {
-        WAIT_OBJECT_0 => Err(ListenerOwnerExited(pid).into()),
+        WAIT_OBJECT_0 => Err(ListenerOwnerUnavailable(pid).into()),
         WAIT_TIMEOUT => Ok(()),
         _ => Err(std::io::Error::last_os_error()).context("check original listener liveness"),
     }
 }
 
 pub(super) fn abandoned_listener_sample(error: &anyhow::Error, ports: &[u16]) -> Result<bool> {
-    let Some(gone) = error.downcast_ref::<ListenerOwnerExited>() else {
+    let Some(gone) = error.downcast_ref::<ListenerOwnerUnavailable>() else {
         return Ok(false);
     };
     Ok(selected(ports)?
@@ -350,13 +350,27 @@ impl Snapshot {
                     .iter()
                     .find(|row| row.pid == pid)
                     .context("selected port missing")?;
-                let owner = Owner::bind(pid, job, pinned).with_context(|| {
-                    super::listener_failure(
-                        listener,
-                        phase,
-                        "original handle, exact image or Job unproved",
-                    )
-                })?;
+                let owner = Owner::bind(pid, job, pinned)
+                    .map_err(|error| {
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error)
+                            == Some(ERROR_ACCESS_DENIED as i32)
+                        {
+                            // The caller can discard this entire sample only
+                            // after a fresh scan no longer lists this PID.
+                            error.context(ListenerOwnerUnavailable(pid))
+                        } else {
+                            error
+                        }
+                    })
+                    .with_context(|| {
+                        super::listener_failure(
+                            listener,
+                            phase,
+                            "original handle, exact image or Job unproved",
+                        )
+                    })?;
                 Ok((pid, owner))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -469,10 +483,8 @@ impl Owner {
         };
         if raw.is_null() {
             let error = std::io::Error::last_os_error();
-            if error.raw_os_error()
-                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
-            {
-                return Err(ListenerOwnerExited(pid).into());
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Err(error).context(ListenerOwnerUnavailable(pid));
             }
             return Err(error).context("retain selected listener owner");
         }
@@ -636,8 +648,10 @@ mod tests {
     fn interrupted_sample_is_discarded_only_after_its_listener_disappears() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let failure = anyhow::Error::from(ListenerOwnerExited(std::process::id()))
-            .context("interrupted listener sample");
+        let failure = anyhow::Error::from(std::io::Error::from_raw_os_error(
+            ERROR_ACCESS_DENIED as i32,
+        ))
+        .context(ListenerOwnerUnavailable(std::process::id()));
         assert!(!abandoned_listener_sample(&failure, &[port])?);
         drop(listener);
         assert!(abandoned_listener_sample(&failure, &[port])?);
