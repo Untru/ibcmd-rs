@@ -215,6 +215,8 @@ struct ShutdownCensus {
     listeners: Vec<Listener>,
 }
 
+type OwnedCensusPair = (Vec<CensusIdentity>, Vec<CensusIdentity>);
+
 fn require_census_observer(
     census: &ShutdownCensus,
     seeds: &BTreeSet<u32>,
@@ -468,7 +470,20 @@ fn incomplete_selected_birth(error: &anyhow::Error) -> Option<(u32, u64)> {
 enum CensusPurpose {
     Standalone,
     StartupBracket,
+    #[cfg(windows)]
+    AuthenticatedBracket,
     AuthenticatedRead,
+}
+
+impl CensusPurpose {
+    fn is_bracketed(self) -> bool {
+        match self {
+            Self::StartupBracket => true,
+            #[cfg(windows)]
+            Self::AuthenticatedBracket => true,
+            _ => false,
+        }
+    }
 }
 
 fn is_measured_postauth_cim_refusal(failure: &CensusCollectorFailure) -> bool {
@@ -1218,11 +1233,7 @@ impl NativeRuntime {
             let second = self.census()?;
             (first, Some(processes), second)
         } else {
-            let (first, second) = self.read_census_attestation(|runtime, purpose| {
-                let first = runtime.collect_census(None, purpose)?.owned;
-                let second = runtime.collect_census(None, purpose)?.owned;
-                Ok((first, second))
-            })?;
+            let (first, second) = self.worker_observation_censuses()?;
             (first, None, second)
         };
         for (anchor, expected) in [
@@ -1758,7 +1769,7 @@ impl OwnedRuntime for NativeRuntime {
 }
 
 impl NativeRuntime {
-    fn selected_ports(&self) -> String {
+    fn private_ports(&self) -> Vec<u16> {
         [
             self.options.agent_port,
             self.options.cluster_port,
@@ -1766,9 +1777,15 @@ impl NativeRuntime {
         ]
         .into_iter()
         .chain(self.options.worker_first..=self.options.worker_last)
-        .map(|port| port.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect()
+    }
+
+    fn selected_ports(&self) -> String {
+        self.private_ports()
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
@@ -1799,7 +1816,7 @@ impl NativeRuntime {
             &text,
             &self.selected_ports(),
             native_ports.is_some(),
-            purpose == CensusPurpose::StartupBracket,
+            purpose.is_bracketed(),
         );
         let original_index = self.collectors.len();
         if self.census_observers.len() >= 1024 {
@@ -1841,7 +1858,7 @@ impl NativeRuntime {
                 if !census.listeners.is_empty() {
                     bail!("unexpected shell listeners alongside native TCP census");
                 }
-                if purpose != CensusPurpose::StartupBracket {
+                if !purpose.is_bracketed() {
                     census.listeners = self.endpoint_listeners(ports)?;
                 }
             }
@@ -1850,7 +1867,7 @@ impl NativeRuntime {
                 .context("original census collector lost")?
                 .require_command_current()?;
             #[cfg(windows)]
-            if purpose == CensusPurpose::StartupBracket {
+            if purpose.is_bracketed() {
                 let job = &self.protected.as_ref().context("startup Job missing")?.job;
                 let image = self.options.platform_bin.join("dbda.exe");
                 for row in census
@@ -1882,12 +1899,12 @@ impl NativeRuntime {
             Ok(census)
         })();
         if let Err(error) = &result {
-            if purpose == CensusPurpose::StartupBracket
-                && (is_cim_snapshot_failure(error) || incomplete_selected_birth(error).is_some())
+            if (purpose.is_bracketed() && incomplete_selected_birth(error).is_some())
+                || (purpose == CensusPurpose::StartupBracket && is_cim_snapshot_failure(error))
             {
                 return result;
             }
-            if purpose == CensusPurpose::AuthenticatedRead
+            if purpose != CensusPurpose::Standalone
                 && !self.failed
                 && is_measured_postauth_cim_failure(error)
                 && self.collectors.len() == original_index + 1
@@ -1919,13 +1936,17 @@ impl NativeRuntime {
         // The rejected attempt and its replacement must share that budget
         // and any tighter deadline owned by the parent operation.
         let previous = self.startup_deadline;
-        let deadline = super::command::deadline(previous, self.options.timeout.saturating_mul(2))?;
+        let previous_operation = self.operation_phase_deadline;
+        let outer = previous.into_iter().chain(previous_operation).min();
+        let deadline = super::command::deadline(outer, self.options.timeout.saturating_mul(2))?;
         self.startup_deadline = Some(deadline);
+        self.operation_phase_deadline = previous_operation.map(|_| deadline);
         let result = retry_postauth_cim_attestation(deadline, || {
             let result = read(self, CensusPurpose::AuthenticatedRead);
             (result, self.failed)
         });
         self.startup_deadline = previous;
+        self.operation_phase_deadline = previous_operation;
         if result.is_err() {
             self.failed = true;
         }
@@ -2359,7 +2380,12 @@ impl NativeRuntime {
     }
 
     fn startup_remaining(&self) -> Result<Duration> {
-        remaining_budget(self.startup_deadline, Instant::now(), self.options.timeout)
+        let deadline = self
+            .startup_deadline
+            .into_iter()
+            .chain(self.operation_phase_deadline)
+            .min();
+        remaining_budget(deadline, Instant::now(), self.options.timeout)
     }
 
     fn shell(&mut self, script: String) -> Result<String> {
@@ -2409,29 +2435,12 @@ impl NativeRuntime {
         for tool in &self.anchor_tools {
             tool.check()?;
         }
-        let ports: Vec<_> = [
-            self.options.agent_port,
-            self.options.cluster_port,
-            self.options.ras_port,
-        ]
-        .into_iter()
-        .chain(self.options.worker_first..=self.options.worker_last)
-        .collect();
+        let ports = self.private_ports();
         #[cfg(windows)]
-        let native_tcp = self.protected.as_ref().map(|_| ports.as_slice());
-        #[cfg(not(windows))]
-        let native_tcp = None;
-        // Each process observation retains its original PowerShell receipt.
-        // On 2342, query both TCP families immediately after each independent
-        // process snapshot. Any listener absent from that owned snapshot fails.
-        #[cfg(windows)]
-        if self.protected.is_some()
-            && !self.authenticated_boundary
-            && self.startup_deadline.is_some()
-        {
-            return match self.require_startup_endpoint(&ports) {
-                Ok(true) => Ok(()),
-                Ok(false) => bail!("managed private endpoint is not ready"),
+        if self.protected.is_some() {
+            return match self.protected_endpoint_censuses(&ports) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => bail!("managed private endpoint is not ready"),
                 Err(error) => {
                     self.failed = true;
                     Err(error)
@@ -2439,15 +2448,30 @@ impl NativeRuntime {
             };
         }
         let (first, listeners, second) = self.read_census_attestation(|runtime, purpose| {
-            let first = runtime.collect_census(native_tcp, purpose)?;
+            let first = runtime.collect_census(None, purpose)?;
             let listeners = runtime.endpoint_listeners(&ports)?;
-            let second = runtime.collect_census(native_tcp, purpose)?;
+            let second = runtime.collect_census(None, purpose)?;
             Ok((first, listeners, second))
         })?;
         if !self.require_endpoint_pair(&first.owned, &listeners, &second.owned)? {
             bail!("managed private endpoint is not ready");
         }
         Ok(())
+    }
+
+    fn worker_observation_censuses(&mut self) -> Result<OwnedCensusPair> {
+        #[cfg(windows)]
+        if self.protected.is_some() {
+            let ports = self.private_ports();
+            return self
+                .protected_endpoint_censuses(&ports)?
+                .context("managed private endpoint is not ready during worker observation");
+        }
+        self.read_census_attestation(|runtime, purpose| {
+            let first = runtime.collect_census(None, purpose)?.owned;
+            let second = runtime.collect_census(None, purpose)?.owned;
+            Ok((first, second))
+        })
     }
 
     fn require_endpoint_pair(
@@ -2516,16 +2540,25 @@ impl NativeRuntime {
     }
 
     #[cfg(windows)]
-    fn require_startup_endpoint(&mut self, ports: &[u16]) -> Result<bool> {
-        let mut provider_retries = 2;
+    fn protected_endpoint_censuses(&mut self, ports: &[u16]) -> Result<Option<OwnedCensusPair>> {
+        if self.authenticated_boundary {
+            return self
+                .read_census_attestation(|runtime, _| runtime.bracketed_endpoint_censuses(ports));
+        }
+        self.bracketed_endpoint_censuses(ports)
+    }
+
+    #[cfg(windows)]
+    fn bracketed_endpoint_censuses(&mut self, ports: &[u16]) -> Result<Option<OwnedCensusPair>> {
+        let mut provider_retries = if self.authenticated_boundary { 1 } else { 2 };
         loop {
             self.startup_remaining()?;
             let before = self.startup_listener_snapshot(ports, "before first CIM")?;
-            let Some(first) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
+            let Some(mut first) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
                 continue;
             };
             let middle = self.startup_listener_snapshot(ports, "central bracket")?;
-            let Some(second) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
+            let Some(mut second) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
                 continue;
             };
             let after = self.startup_listener_snapshot(ports, "after second CIM")?;
@@ -2569,11 +2602,13 @@ impl NativeRuntime {
                 .cloned()
                 .collect::<Vec<_>>();
             let ready = self.require_endpoint_pair(&first.owned, &stable, &second.owned)?;
-            if self.only_startup_dbda_transitions(&transient, &[&before, &middle, &after]) {
+            if self.only_auxiliary_dbda_transitions(&transient, &[&before, &middle, &after]) {
                 middle.require_live("central bracket", &transient)?;
                 after.require_live("second CIM", &transient)?;
                 self.startup_remaining()?;
-                return Ok(ready);
+                first.owned.retain(|row| !transient.contains(&row.pid));
+                second.owned.retain(|row| !transient.contains(&row.pid));
+                return Ok(ready.then_some((first.owned, second.owned)));
             }
             // No listener from either interrupted observation can authorize RAC.
             std::thread::sleep(Duration::from_millis(25).min(self.startup_remaining()?));
@@ -2644,7 +2679,7 @@ impl NativeRuntime {
                     let after = self.startup_listener_snapshot(ports, phase)?;
                     let transient =
                         self.classify_startup_census(phase, &census, &before, &after)?;
-                    if self.only_startup_dbda_transitions(&transient, &[&before, &after]) {
+                    if self.only_auxiliary_dbda_transitions(&transient, &[&before, &after]) {
                         after.require_live(phase, &transient)?;
                         self.startup_remaining()?;
                         census.owned.retain(|row| !transient.contains(&row.pid));
@@ -2677,7 +2712,12 @@ impl NativeRuntime {
             .context("pinned startup helper absent")?;
         pinned.check()?;
         let tracker = listeners::HelperTracker::start(&protected.job, &image)?;
-        let census = self.collect_census(Some(ports), CensusPurpose::StartupBracket);
+        let purpose = if self.authenticated_boundary {
+            CensusPurpose::AuthenticatedBracket
+        } else {
+            CensusPurpose::StartupBracket
+        };
+        let census = self.collect_census(Some(ports), purpose);
         let helpers = tracker.finish()?;
         match census {
             Ok(census) => {
@@ -2685,9 +2725,19 @@ impl NativeRuntime {
                 Ok(Some(census))
             }
             Err(mut error) => {
+                if purpose == CensusPurpose::AuthenticatedBracket
+                    && !self.failed
+                    && is_measured_postauth_cim_failure(&error)
+                {
+                    // The surrounding authenticated read retries only the
+                    // entire bracket under its original budget.
+                    return Err(error);
+                }
+                let retry_provider =
+                    purpose == CensusPurpose::StartupBracket && is_cim_snapshot_failure(&error);
                 let retry = !self.failed
                     && *provider_retries > 0
-                    && (is_cim_snapshot_failure(&error)
+                    && (retry_provider
                         || if let Some((pid, birth)) = incomplete_selected_birth(&error) {
                             helpers.proved_exit(pid, birth)?
                         } else {
@@ -2767,7 +2817,7 @@ impl NativeRuntime {
     }
 
     #[cfg(windows)]
-    fn only_startup_dbda_transitions(
+    fn only_auxiliary_dbda_transitions(
         &self,
         transient: &BTreeSet<u32>,
         snapshots: &[&listeners::Snapshot],
