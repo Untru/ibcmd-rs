@@ -362,7 +362,7 @@ fn drive<O, R, T>(
 struct CreatorRetained {
     _runtime: NativeRuntime,
     journal: Journal,
-    _diagnostic: String,
+    diagnostic: String,
 }
 fn fresh(
     profile: MssqlNativePlatformProfile,
@@ -377,7 +377,7 @@ fn fresh(
         } => Fresh::Retained(CreatorRetained {
             _runtime: runtime,
             journal,
-            _diagnostic: diagnostic,
+            diagnostic,
         }),
     })
 }
@@ -388,8 +388,9 @@ fn finish<T>(completion: Completion<T, NativeManagedWorker, CreatorRetained>) ->
         Completion::Unknown(retained) => {
             let _ = catch_unwind(AssertUnwindSafe(|| match &retained {
                 Retained::Ready { owner, failure, .. } => eprintln!(
-                    "managed UNKNOWN: phase={}; root={}; nonce={}; journal={}; cluster={}; infobase={}; retaining ORIGINAL owner; no retry/undo/cleanup",
+                    "managed UNKNOWN: phase={}; last_event={}; root={}; nonce={}; journal={}; cluster={}; infobase={}; retaining ORIGINAL owner; no retry/undo/cleanup",
                     failure.phase,
+                    owner.journal().last_event().unwrap_or("none"),
                     owner.binding().root.display(),
                     owner.binding().nonce,
                     owner.journal().path().display(),
@@ -397,7 +398,9 @@ fn finish<T>(completion: Completion<T, NativeManagedWorker, CreatorRetained>) ->
                     owner.binding().infobase
                 ),
                 Retained::Creation(owner) => eprintln!(
-                    "managed UNKNOWN: phase=creation; root={}; nonce={}; journal={}; retaining ORIGINAL runtime and pipes; no retry/adoption/cleanup",
+                    "managed UNKNOWN: phase=creation; last_event={}; reason={}; root={}; nonce={}; journal={}; retaining ORIGINAL runtime and pipes; no retry/adoption/cleanup",
+                    owner.journal.last_event().unwrap_or("none"),
+                    owner.diagnostic,
                     owner
                         .journal
                         .path()

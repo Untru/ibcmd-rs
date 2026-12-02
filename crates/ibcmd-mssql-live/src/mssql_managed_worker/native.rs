@@ -580,10 +580,25 @@ pub fn create(profile: MssqlNativePlatformProfile, options: CreatorOptions) -> R
             Ok(Creation::Retained {
                 runtime,
                 journal,
-                diagnostic: format!("managed creation unproved: {}", error),
+                diagnostic: creator_diagnostic(&error),
             })
         }
     }
+}
+
+fn creator_diagnostic(error: &anyhow::Error) -> String {
+    // A native command may handle credentials. Only program literals and
+    // numeric OS error codes are suitable for the public error stream.
+    if let Some(message) = error.downcast_ref::<&'static str>() {
+        return (*message).to_owned();
+    }
+    if let Some(code) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error())
+    {
+        return format!("OS error {code}");
+    }
+    "native creation failed".into()
 }
 
 type WorkingProcess = (Uuid, ProcessIdentity);
@@ -1623,7 +1638,8 @@ impl NativeRuntime {
                     self.startup_remaining()?;
                     break;
                 }
-                _ if self.failed || Instant::now() >= deadline => {
+                Err(error) if self.failed || Instant::now() >= deadline => return Err(error),
+                Ok(_) if Instant::now() >= deadline => {
                     bail!("managed agent startup/profile unproved")
                 }
                 _ => std::thread::sleep(Duration::from_millis(100)),
@@ -2707,6 +2723,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn public_creator_diagnostic_omits_command_output() {
+        assert_eq!(
+            creator_diagnostic(&anyhow::anyhow!("endpoint owner mismatch")),
+            "endpoint owner mismatch"
+        );
+        let native_error =
+            anyhow::Error::msg(String::from("registration password in native output"));
+        assert_eq!(creator_diagnostic(&native_error), "native creation failed");
     }
 
     #[test]

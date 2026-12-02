@@ -108,6 +108,7 @@ pub struct Journal {
     path: PathBuf,
     length: u64,
     sequence: u64,
+    last_event: Option<&'static str>,
     nonce: Uuid,
     failed: bool,
 }
@@ -134,6 +135,7 @@ impl Journal {
             path: path.to_owned(),
             length: 0,
             sequence: 0,
+            last_event: None,
             nonce,
             failed: false,
         })
@@ -151,7 +153,13 @@ impl Journal {
         self.nonce
     }
 
-    fn append(&mut self, event: &str, value: impl Serialize) -> Result<()> {
+    /// Name of the last fully written record. Its payload stays private.
+    #[doc(hidden)]
+    pub fn last_event(&self) -> Option<&'static str> {
+        self.last_event
+    }
+
+    fn append(&mut self, event: &'static str, value: impl Serialize) -> Result<()> {
         if self.failed {
             bail!("managed journal already unproved");
         }
@@ -176,6 +184,7 @@ impl Journal {
                 .length
                 .checked_add(bytes.len() as u64 + 1)
                 .context("journal byte count overflow")?;
+            self.last_event = Some(event);
             Ok(())
         })();
         if result.is_err() {
