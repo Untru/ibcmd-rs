@@ -24,7 +24,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use coverage_compare::{
-    Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
+    DUMP_INFO, Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
 };
 pub(crate) use coverage_compare::{TempDirectory, cf_export, read_tree};
 
