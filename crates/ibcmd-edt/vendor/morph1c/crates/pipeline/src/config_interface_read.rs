@@ -647,10 +647,23 @@ fn validate_cai(cai: &ClientApplicationInterface) -> Result<(), String> {
 
 fn designer_panel(cur: &mut Cursor<'_>, indent: &str) -> Result<CaiPanel, String> {
     let id = name_text(cur.until(&format!("\">\r\n{indent}\t<uuid>"))?)?;
-    let uuid = name_text(cur.until(&format!("</uuid>\r\n{indent}</panel>\r\n"))?)?;
+    let uuid = name_text(cur.until("</uuid>\r\n")?)?;
+    let mut height = None;
+    let mut designer_default_height = false;
+    if cur.try_expect(&format!("{indent}\t<height>")) {
+        let h = parse_u64(&cur.until("</height>\r\n")?)?;
+        if h == 1 {
+            designer_default_height = true;
+        } else {
+            height = Some(h);
+        }
+    }
+    cur.expect(&format!("{indent}</panel>\r\n"))?;
     Ok(CaiPanel {
         id,
         name: panel_name_for_uuid(&uuid)?.to_owned(),
+        height,
+        designer_default_height,
     })
 }
 
@@ -708,7 +721,13 @@ fn write_designer_panel(out: &mut String, panel: &CaiPanel, indent: &str) {
         panel.id
     ));
     out.push_str(panel_uuid_for_name(&panel.name).unwrap_or(&panel.name));
-    out.push_str(&format!("</uuid>\r\n{indent}</panel>\r\n"));
+    out.push_str("</uuid>\r\n");
+    if let Some(h) = panel.height {
+        out.push_str(&format!("{indent}\t<height>{h}</height>\r\n"));
+    } else if panel.designer_default_height {
+        out.push_str(&format!("{indent}\t<height>1</height>\r\n"));
+    }
+    out.push_str(&format!("{indent}</panel>\r\n"));
 }
 
 fn serialize_cai_designer(cai: &ClientApplicationInterface) -> Vec<u8> {
@@ -744,12 +763,24 @@ fn edt_panel(cur: &mut Cursor<'_>, eol: &str) -> Result<CaiPanel, String> {
     let id = name_text(cur.until("\" name=\"")?)?;
     let name = name_text(cur.until("\"")?)?;
     panel_uuid_for_name(&name)?;
+    let mut height = None;
+    if cur.try_expect(" height=\"") {
+        let h = parse_u64(&cur.until("\"")?)?;
+        if h != 1 {
+            height = Some(h);
+        }
+    }
     if name == SECTION_PANEL {
         cur.expect(&format!(" displayType=\"{SECTION_DISPLAY_TYPE}\"/>{eol}"))?;
     } else {
         cur.expect(&format!("/>{eol}"))?;
     }
-    Ok(CaiPanel { id, name })
+    Ok(CaiPanel {
+        id,
+        name,
+        height,
+        designer_default_height: false,
+    })
 }
 
 fn parse_cai_edt(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
@@ -822,6 +853,9 @@ fn parse_cai_edt(bytes: &[u8]) -> Result<ClientApplicationInterface, String> {
 
 fn write_edt_panel(out: &mut String, panel: &CaiPanel, eol: &str) {
     out.push_str(&format!(" id=\"{}\" name=\"{}\"", panel.id, panel.name));
+    if let Some(h) = panel.height {
+        out.push_str(&format!(" height=\"{h}\""));
+    }
     if panel.name == SECTION_PANEL {
         out.push_str(&format!(" displayType=\"{SECTION_DISPLAY_TYPE}\""));
     }

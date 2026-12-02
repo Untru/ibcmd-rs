@@ -1,0 +1,22 @@
+[package]
+name = "ibcmd-translation"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Read external 1C translation dictionaries and resolve contextual entries"
+
+[dependencies]
+ibcmd-core = { path = "../ibcmd-core" }
+ibcmd-edt = { path = "../ibcmd-edt" }
+ibcmd-xml = { path = "../ibcmd-xml" }
+quick-xml = "0.38"
+serde = { version = "1.0", features = ["derive"] }
+yaml_serde = "0.10"
+
+[dev-dependencies]
+serde_json = "1.0"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

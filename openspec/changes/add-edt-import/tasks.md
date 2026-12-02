@@ -1,0 +1,4 @@
+- [x] 1. Add `--source-format <xml|edt>` and `--source-profile <profile>` CLI options to `infobase config import` and `infobase create --import` with strict parser validation.
+- [x] 2. Implement fail-closed EDT preflight (`prepare_edt_import_stage`) before opening or creating File (`.1CD`), MSSQLServer, or PostgreSQL infobases, supporting both provenance-bearing and pure typed EDT projects.
+- [x] 3. Verify `tests/fixtures/1c-fixtures/coverage` (8.3.27 XML 2.20 and 8.5.1.1150 XML 2.21) direct EDT import against native `ibcmd config apply` and `config export`.
+- [x] 4. Record direct EDT import vs two-step wall-clock time, peak RSS memory, and native export parity evidence in `docs/edt/evidence/milestone-0.8-fixtures-oracle.md`.

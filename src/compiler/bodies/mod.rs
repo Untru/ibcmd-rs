@@ -155,7 +155,7 @@ pub mod template {
     };
     // The evidenced compilers of the SQL adapter and the source audit.
     pub(crate) use ibcmd_compiler::compiler::bodies::template::{
-        compile_evidenced_template, compile_evidenced_template_with_resolvers,
+        compile_evidenced_template, compile_evidenced_template_with_picture_policy,
     };
 }
 

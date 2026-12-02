@@ -40,6 +40,7 @@ impl Inventory {
         let mut folded = BTreeMap::<String, String>::new();
         let mut entries = Vec::new();
         let mut identities = BTreeMap::new();
+        let mut provenance_identities = BTreeMap::new();
         let mut total = 0u64;
         while let Some(dir) = pending.pop() {
             ordinary(&dir, true)?;
@@ -96,8 +97,8 @@ impl Inventory {
                     &mut input,
                     output.as_mut().map(|file| file as &mut dyn Write),
                 )?;
-                if let Some(file) = output {
-                    file.sync_all().map_err(EdtError::source)?;
+                if let Some(mut file) = output {
+                    file.flush().map_err(EdtError::source)?;
                 }
                 ordinary(&path, false)?;
                 total = total
@@ -118,12 +119,17 @@ impl Inventory {
                     inspect(&relative, &inspect_path, byte_len, digest)
                         .map_err(|error| EdtError::new(format!("{relative}: {error}")))?
                 };
-                if let Some(uuid) = uuid
-                    && let Some(previous) = identities.insert(uuid, relative.clone())
-                {
-                    return Err(EdtError::new(format!(
-                        "duplicate source UUID: {previous} / {relative}"
-                    )));
+                if let Some(uuid) = uuid {
+                    let scope = if relative.starts_with(crate::provenance::PREFIX) {
+                        &mut provenance_identities
+                    } else {
+                        &mut identities
+                    };
+                    if let Some(previous) = scope.insert(uuid, relative.clone()) {
+                        return Err(EdtError::new(format!(
+                            "duplicate source UUID: {previous} / {relative}"
+                        )));
+                    }
                 }
                 entries.push(Entry {
                     path: relative,

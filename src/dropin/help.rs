@@ -95,6 +95,32 @@ pub fn infobase_help(program: &str) -> String {
 
 Команды:
 
+    create
+        Создание информационной базы (File .1CD, MSSQLServer, PostgreSQL)
+
+        --locale=<name> | -l <name>
+            Имя локейла информационной базы (ru_RU по умолчанию, либо en_US)
+
+        --date-offset=<years>
+            Смещение дат для Microsoft SQL Server (по умолчанию 2000)
+
+        --create-database
+            Создать базу данных в случае отсутствия
+
+        --import=<directory>
+            После создания загрузить конфигурацию из каталога XML или проекта EDT
+            (при --source-format=edt --source-profile=<profile>) в ConfigSave
+
+        --source-format=<xml|edt>
+            Формат каталога для --import (по умолчанию xml)
+
+        --source-profile=<profile>
+            Профиль проекта EDT (edt-2025.2.3-xml-2.20 или edt-2025.2.3-xml-2.21)
+            при --source-format=edt
+
+        --load=<file>
+            После создания загрузить конфигурацию из файла .cf в ConfigSave
+
     config
         Управление конфигурацией информационной базы
 
@@ -161,10 +187,17 @@ pub fn infobase_help(program: &str) -> String {
                     путь к каталогу файлов конфигурации
 
             import
-                Импорт конфигурации из XML в сохраненную конфигурацию базы
-                (таблица ConfigSave); применяет ее команда config apply.
-                Если в базе нет конфигурации дерева (пустая база), каждая
-                строка собирается из дерева, конфигурация базы не читается
+                Импорт конфигурации из XML или проекта EDT в сохраненную
+                конфигурацию базы (таблица ConfigSave); применяет ее команда
+                config apply. Если в базе нет конфигурации дерева (пустая база),
+                каждая строка собирается из дерева, конфигурация базы не читается
+
+                --source-format=<xml|edt>
+                    Формат исходного дерева: xml (по умолчанию) или edt
+
+                --source-profile=<profile>
+                    Явный профиль проекта EDT (edt-2025.2.3-xml-2.20 или
+                    edt-2025.2.3-xml-2.21); обязателен при --source-format=edt
 
                 --extension=<name> | -e <name>
                     Загрузить XML установленного активного SQL-расширения
@@ -424,13 +457,24 @@ mod tests {
     fn the_help_names_every_refused_command_and_no_platform_path() {
         let help = infobase_help("ibcmd");
         for command in [
-            "ibcmd infobase create",
+            "ibcmd infobase dump",
             "ibcmd infobase config check",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension",
         ] {
             assert!(help.contains(command), "{command}");
+        }
+        // create is served: described with its options, not listed as refused
+        assert!(!help.contains("ibcmd infobase create"));
+        for word in [
+            "--locale=<name>",
+            "--date-offset=<years>",
+            "--create-database",
+            "--import=<directory>",
+            "--load=<file>",
+        ] {
+            assert!(help.contains(word), "{word}");
         }
         assert!(help.contains("info [--out=<directory>]"));
         assert!(help.contains("status --base=<ConfigDumpInfo.xml>"));

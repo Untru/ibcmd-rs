@@ -226,6 +226,7 @@ fn build_html_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
         en(F_EXT_OUTPUT, "output"),
         rf(F_EXT_BORDER_COLOR, "borderColor"),
+        rf(F_EXT_BORDER, "border"),
     ]
 }
 
@@ -236,8 +237,10 @@ fn build_chart_ext_fields() -> Vec<FieldSpec> {
     vec![
         nt(F_EXT_WIDTH, "width"),
         bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
+        nt(F_EXT_MAX_WIDTH, "maxWidth"),
         nt(F_EXT_HEIGHT, "height"),
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
+        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
     ]
@@ -253,8 +256,10 @@ fn build_gantt_chart_ext_fields() -> Vec<FieldSpec> {
     vec![
         nt(F_EXT_WIDTH, "width"),
         bl(F_EXT_AUTO_MAX_WIDTH, "autoMaxWidth"),
+        nt(F_EXT_MAX_WIDTH, "maxWidth"),
         nt(F_EXT_HEIGHT, "height"),
         bl(F_EXT_AUTO_MAX_HEIGHT, "autoMaxHeight"),
+        nt(F_EXT_MAX_HEIGHT, "maxHeight"),
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
     ]
@@ -291,7 +296,12 @@ fn build_flowchart_ext_fields() -> Vec<FieldSpec> {
         bl(F_EXT_HORIZONTAL_STRETCH, "horizontalStretch"),
         bl(F_EXT_VERTICAL_STRETCH, "verticalStretch"),
         bl(F_EXT_EDIT, "edit"),
+        rf(F_EXT_BORDER_COLOR, "borderColor"),
     ]
+}
+
+fn build_planner_ext_fields() -> Vec<FieldSpec> {
+    build_chart_ext_fields()
 }
 
 /// extInfo ProgressBarField (`form:ProgressBarFieldExtInfo`): геометрия + `verticalStretch`
@@ -587,6 +597,11 @@ fn pdf_document_ext_spec() -> &'static EntitySpec {
     static SPEC: OnceLock<EntitySpec> = OnceLock::new();
     SPEC.get_or_init(|| leak_spec("PDFDocumentFieldExtInfo", build_pdf_document_ext_fields()))
 }
+fn planner_ext_spec() -> &'static EntitySpec {
+    use std::sync::OnceLock;
+    static SPEC: OnceLock<EntitySpec> = OnceLock::new();
+    SPEC.get_or_init(|| leak_spec("PlannerFieldExtInfo", build_planner_ext_fields()))
+}
 
 /// Канонический [`ControlSpec`] вида `ChartField` (лист): общее тело FormField + геометрия
 /// `form:ChartFieldExtInfo`.
@@ -626,6 +641,19 @@ pub fn pdf_document_field() -> &'static ControlSpec {
         kind: "PDFDocumentField",
         properties: form_field_common(),
         ext_info: pdf_document_ext_spec(),
+        container: false,
+    })
+}
+
+/// Канонический [`ControlSpec`] вида `PlannerField` (лист; поле планировщика):
+/// общее тело FormField + геометрия `form:PlannerFieldExtInfo`.
+pub fn planner_field() -> &'static ControlSpec {
+    use std::sync::OnceLock;
+    static SPEC: OnceLock<ControlSpec> = OnceLock::new();
+    SPEC.get_or_init(|| ControlSpec {
+        kind: "PlannerField",
+        properties: form_field_common(),
+        ext_info: planner_ext_spec(),
         container: false,
     })
 }

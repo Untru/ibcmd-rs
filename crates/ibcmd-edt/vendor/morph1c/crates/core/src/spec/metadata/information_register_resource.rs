@@ -12,14 +12,21 @@
 //! перетипирован Str→List (ERP-корпус: 98 непустых у IR.resources, см.
 //! [`super::information_register_attribute`]).
 
+use crate::ir::value::{PropertyValue, Token, ValueKind};
 use crate::spec::common::{EntitySpec, FieldSpec};
-use crate::spec::ir_child::base_child_fields;
+use crate::spec::ir_child::{base_child_fields, F_BINARY_DATA_STORAGE_LOCATION_USE};
 use crate::spec::metadata::information_register_attribute::retype_choice_parameters;
 
-/// Поля ресурса = IR base + retype choiceParameters (List).
+/// Поля ресурса = IR base + retype choiceParameters (List) + sparse binaryDataStorageLocationUse.
 fn information_register_resource_fields() -> Vec<FieldSpec> {
     let mut v = base_child_fields();
     retype_choice_parameters(&mut v);
+    v.push(FieldSpec::with_default(
+        F_BINARY_DATA_STORAGE_LOCATION_USE,
+        "binaryDataStorageLocationUse",
+        ValueKind::Enum,
+        PropertyValue::Enum(Token::new("")),
+    ));
     v
 }
 

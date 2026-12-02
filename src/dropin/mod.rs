@@ -48,8 +48,8 @@ use crate::cli::{
 };
 use crate::infobase::OutputDirectoryNotEmpty;
 pub use parse::{
-    ApplyRequest, Common, ExportRequest, ImportFilesRequest, ImportRequest, Invocation,
-    LoadRequest, Refusal, SaveRequest,
+    ApplyRequest, Common, CreateRequest, ExportRequest, ImportFilesRequest, ImportRequest,
+    ImportSourceFormat, Invocation, LoadRequest, Refusal, SaveRequest,
 };
 
 const PLANNED: &str = "не поддерживается в этой версии ibcmd-rs (планируется в следующих)";
@@ -124,6 +124,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Save(request)) if is_postgres(&request.common) => {
             refuse_postgres("infobase config save")
         }
+        Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
@@ -378,6 +379,7 @@ pub fn export_args(request: &ExportRequest) -> InfobaseConfigExportArgs {
         password_env: "IBCMD_USER_PSW".to_string(),
         // the built-in SQL Server client, unless `--sqlcmd` asks for sqlcmd.exe
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         extension: request.extension.clone(),
         overwrite: false,
         count_files: common.report.is_some(),
@@ -414,6 +416,7 @@ pub fn import_args(request: &ImportRequest) -> InfobaseConfigImportArgs {
         password_env: "IBCMD_USER_PSW".to_string(),
         // the built-in SQL Server client, unless `--sqlcmd` asks for sqlcmd.exe
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         // An import replaces the saved configuration, as the platform's does.
         replace_config_save: true,
         allow_non_lab: true,
@@ -434,6 +437,9 @@ pub fn import_args(request: &ImportRequest) -> InfobaseConfigImportArgs {
         } else {
             InfobaseImportVerify::Auto
         },
+        edt_source_profile: (request.source_format == ImportSourceFormat::Edt)
+            .then(|| request.source_profile.clone())
+            .flatten(),
         source_dir: PathBuf::from(&request.path),
     }
 }
@@ -446,6 +452,8 @@ pub fn import_files_args(request: &ImportFilesRequest) -> InfobaseConfigImportAr
         base_free: false,
         verify: request.verify,
         no_verify: request.no_check,
+        source_format: ImportSourceFormat::Xml,
+        source_profile: None,
         path: request.base_dir.clone().into_os_string(),
     });
     args.stage_mode = InfobaseImportStageMode::Patch;
@@ -470,6 +478,7 @@ pub fn save_args(request: &SaveRequest) -> InfobaseConfigSaveArgs {
             .clone()
             .unwrap_or_else(|| "IBCMD_DB_PSW".to_string()),
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         database_configuration: request.database_configuration,
         // Saving to a file that exists replaces it, as saving a file does;
         // the old one stays whole until the new one is complete. The
@@ -574,6 +583,12 @@ impl Operation {
     }
 }
 
+const CREATE: Operation = Operation {
+    command: "infobase create",
+    title: "Создание информационной базы",
+    ended: "завершено",
+};
+
 const EXPORT: Operation = Operation {
     command: "infobase config export",
     title: "Экспорт конфигурации в XML",
@@ -583,6 +598,12 @@ const EXPORT: Operation = Operation {
 const IMPORT: Operation = Operation {
     command: "infobase config import",
     title: "Импорт конфигурации из XML",
+    ended: "завершен",
+};
+
+const IMPORT_EDT: Operation = Operation {
+    command: "infobase config import",
+    title: "Импорт конфигурации из EDT",
     ended: "завершен",
 };
 
@@ -607,6 +628,65 @@ const SAVE: Operation = Operation {
     title: "Сохранение конфигурации в файл",
     ended: "завершено",
 };
+
+pub fn create_args(request: &CreateRequest) -> crate::infobase_create::InfobaseCreateArgs {
+    let common = &request.common;
+    let script = scratch_dir(common).join(format!(
+        "{}_create_import.sql",
+        file_part(common.db_name.as_deref().unwrap_or("create"))
+    ));
+    crate::infobase_create::InfobaseCreateArgs {
+        settings: common.settings.clone(),
+        native_config: common.native_config.clone(),
+        platform: common.platform,
+        source_version: common.source_version,
+        db_path: common.db_path.clone(),
+        dbms: common.dbms.clone(),
+        db_server: common.db_server.as_deref().map(sql_server_name),
+        db_name: common.db_name.clone(),
+        db_user: common.db_user.clone(),
+        db_pwd: common.db_pwd.clone(),
+        db_pwd_env: common
+            .db_pwd_env
+            .clone()
+            .unwrap_or_else(|| "IBCMD_DB_PSW".to_string()),
+        sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
+        locale: request.locale.clone(),
+        date_offset: request.date_offset,
+        create_database: request.create_database,
+        import_dir: request.import_dir.clone(),
+        edt_source_profile: (request.source_format == ImportSourceFormat::Edt)
+            .then(|| request.source_profile.clone())
+            .flatten(),
+        load_cf: request.load_cf.clone(),
+        verify: if request.no_verify {
+            InfobaseImportVerify::Off
+        } else if request.verify {
+            InfobaseImportVerify::On
+        } else {
+            InfobaseImportVerify::Auto
+        },
+        script_output: Some(script),
+    }
+}
+
+fn run_create(mut request: CreateRequest) -> i32 {
+    let report = request.common.report.clone();
+    if let Err(message) = read_requested_password(&mut request.common) {
+        CREATE.start();
+        return CREATE.fail_with(&message, report.as_deref());
+    }
+    crate::mssql_dump::model_export::set_quiet_summaries(
+        std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
+    );
+    let args = create_args(&request);
+    CREATE.start();
+    match crate::infobase_create::create_infobase(&args) {
+        Ok(value) => CREATE.succeed(report.as_deref(), &value),
+        Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
+    }
+}
 
 fn run_export(mut request: ExportRequest) -> i32 {
     let operation = if request.sync {
@@ -714,19 +794,24 @@ fn full_export_required_message(sync: bool) -> String {
 }
 
 fn run_import(mut request: ImportRequest) -> i32 {
+    let operation = if request.source_format == ImportSourceFormat::Edt {
+        IMPORT_EDT
+    } else {
+        IMPORT
+    };
     let report = request.common.report.clone();
     if let Err(message) = read_requested_password(&mut request.common) {
-        IMPORT.start();
-        return IMPORT.fail_with(&message, report.as_deref());
+        operation.start();
+        return operation.fail_with(&message, report.as_deref());
     }
     if request.common.extension.is_some() {
         return extension::run_import(&request);
     }
     let args = import_args(&request);
-    IMPORT.start();
+    operation.start();
     match crate::infobase::import_config(&args) {
-        Ok(value) => IMPORT.succeed(report.as_deref(), &value),
-        Err(error) => IMPORT.fail_with(&format!("{error:#}"), report.as_deref()),
+        Ok(value) => operation.succeed(report.as_deref(), &value),
+        Err(error) => operation.fail_with(&format!("{error:#}"), report.as_deref()),
     }
 }
 
@@ -801,6 +886,7 @@ pub fn load_args(request: &LoadRequest) -> InfobaseConfigLoadArgs {
             .unwrap_or_else(|| "IBCMD_DB_PSW".to_string()),
         // the built-in SQL Server client, unless `--sqlcmd` asks for sqlcmd.exe
         sqlcmd: common.sqlcmd.clone(),
+        trust_server_certificate: common.trust_server_certificate,
         input: PathBuf::from(&request.path),
     }
 }
@@ -998,6 +1084,8 @@ mod tests {
             base_free: false,
             verify: false,
             no_verify: false,
+            source_format: ImportSourceFormat::Xml,
+            source_profile: None,
             path: OsString::from("tree"),
         };
         let args = import_args(&import);

@@ -1,0 +1,102 @@
+{
+  "scope": "bounded real SQL physical snapshot/diff component; no native apply or ERP acceptance",
+  "source": {
+    "head": "a061d0d14974fa30575c35b0a82d96c4588d12d2",
+    "tree": "7212570ca1d5d1e17e0940c1dda774ac21e34805",
+    "common_sha256": "bbd6532d5c10e24a0bdddb361d085ac4c470e7e801b97a74c00dd8b0788c26ff",
+    "diff_sha256": "e5e887fb0e326cf090640497c952c7ff297c38b43f0c876b44401ee98fcfa118",
+    "verifier_sha256": "3f1c4508036fe52a9fd0a58a32e5883d64b98a910c32b0c4f7f4aef358713f9e",
+    "snapshot_sha256": "cdbb2d7754f169b92f96ce880186d61838b053aca3ff49e3af085dedba3e2bde"
+  },
+  "sql": {
+    "product": "SQL Server 2019",
+    "product_version": "15.0.2210.4",
+    "encrypted": true,
+    "provider": "System.Data.SqlClient, Version=4.6.1.6"
+  },
+  "historical_fe18": {
+    "head": "fe18f766d13b213c03fb8cffefd61a34cedfa667",
+    "physical_diff_one_header_change": true,
+    "logical_file_unchanged": true,
+    "refusals": [
+      "physical part gap",
+      "eighth-column layout",
+      "1048577-byte part over 1 MiB",
+      "zero blob budget"
+    ],
+    "all_fail_closed": true,
+    "historical_not_rerun_on_current_head": true,
+    "original_empty_payload_failed_invalid_zero_gzip_member": true
+  },
+  "current_a061": {
+    "capture_null_empty": {
+      "verified_parts": 42,
+      "payload_bytes": 532655,
+      "unique_verified_payloads": 35,
+      "empty_non_null_and_sql_null_distinct": true,
+      "nullable_header_preserved": true,
+      "empty_gzip_compressed_bytes": 20,
+      "empty_gzip_raw_bytes": 0,
+      "empty_member_sha256": "ac73670af3abed54ac6fb4695131f4099be9fbe39d6076c5d0264a6bbdae9d83",
+      "empty_index_entry_count": 1,
+      "capture_seconds": 12.64433449995704,
+      "reopened_store_passed": true,
+      "reopen_seconds": 3.9817553000175394,
+      "reopen_existing_empty_member_same": true,
+      "original_physical_and_synthetic_logical_rows_preserved": true
+    },
+    "restored_good": {
+      "verified_parts": 40,
+      "payload_bytes": 532655,
+      "unique_verified_payloads": 34,
+      "physical_table_count": 8,
+      "all_physical_tsv_equal_to_archived_baseline": true,
+      "physical_table_tsv_sha256_sorted_multiset": [
+        "17b809eb69348c69d6c92ef3dac3721098380ca58779e709ac9be5f702edd897",
+        "17b809eb69348c69d6c92ef3dac3721098380ca58779e709ac9be5f702edd897",
+        "17b809eb69348c69d6c92ef3dac3721098380ca58779e709ac9be5f702edd897",
+        "17b809eb69348c69d6c92ef3dac3721098380ca58779e709ac9be5f702edd897",
+        "26741c8e72e6adbee70ceabfdc3b03012c62b08240239ac1c786bb65477b2db8",
+        "45822aaeb960ebc0ae40a8e222e79e5e6258fe1ddb039d5cb7722184f50660f6",
+        "6b636e9edbf08e69d210add25732d87db15e604c7b7d20e5651a2d6111d4a889",
+        "96558f8ca516690626468a706182dfb83f2ea299e51a8d264b816067778a58a4"
+      ],
+      "ownership_and_exact_synthetic_schema_rows_restored": true,
+      "capture_seconds": 3.0280889999703504
+    },
+    "copied_payload_crc_refusal": {
+      "copied_good_full_verifier_passed": true,
+      "raw_payload_bytes": 300004,
+      "corrupted_copy_refused": true,
+      "refusal_class": "CRC check failed",
+      "original_pack_unchanged": true
+    }
+  },
+  "independent_portable_tests": {
+    "count": 2,
+    "passed": 2,
+    "seconds": 5.59,
+    "runtimes": [
+      "PowerShell 7.6.9",
+      "Windows PowerShell 5.1.28000.3614"
+    ]
+  },
+  "author_portable_tests": {
+    "passed": 74,
+    "full_suite_not_rerun_by_reviewer": true
+  },
+  "independent_component_review": "APPROVE",
+  "whole_issue": "OPEN",
+  "outstanding": [
+    "real ERP attribute and new-database native apply",
+    "full native write and transaction reconciliation",
+    "full local and hosted consumer gates"
+  ],
+  "not_run": [
+    "new native bootstrap",
+    "ERP",
+    "XE",
+    "Cargo/full CI",
+    "merge/release"
+  ]
+}
