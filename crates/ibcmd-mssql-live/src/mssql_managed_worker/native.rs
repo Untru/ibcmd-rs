@@ -234,10 +234,18 @@ fn require_census_observer(
             .owned
             .iter()
             .any(|other| other.pid == row.pid || other.pid == row.parent || other.parent == row.pid)
-        || census
-            .foreign
-            .iter()
-            .any(|other| other.pid == row.pid || other.parent == row.pid)
+        || census.foreign.iter().any(|other| {
+            // Windows retains the numeric PPID after a parent exits. A recycled
+            // PID cannot make a process born before this census observer its
+            // child. CIM truncates to a ten-tick interval.
+            other.pid == row.pid
+                || (other.parent == row.pid
+                    && other
+                        .birth_filetime
+                        .filter(|&birth| birth != 0)
+                        .and_then(|birth| birth.checked_add(9))
+                        .is_none_or(|latest| latest >= row.birth_filetime))
+        })
         || census
             .listeners
             .iter()

@@ -86,6 +86,36 @@ fn census_observer_separate_original_never_becomes_seed_descendant_or_listener()
 }
 
 #[test]
+fn census_observer_foreign_ppid_reuse_requires_strictly_disjoint_birth_interval() {
+    let (mut census, bound, seeds) = fixture();
+    census.foreign.push(ForeignProcessFact {
+        pid: 900,
+        parent: bound.pid,
+        birth_filetime: Some(90),
+        executable_present: false,
+        executable_path_sha256: None,
+        command_present: false,
+        command_sha256: None,
+        private_root_marker: None,
+    });
+    assert!(admitted(&census, &bound, &seeds));
+    for birth in [
+        None,
+        Some(0),
+        Some(91),
+        Some(100),
+        Some(110),
+        Some(u64::MAX),
+    ] {
+        census.foreign[0].birth_filetime = birth;
+        assert!(!admitted(&census, &bound, &seeds), "{birth:?}");
+    }
+    census.foreign[0].birth_filetime = Some(90);
+    census.foreign[0].pid = bound.pid;
+    assert!(!admitted(&census, &bound, &seeds));
+}
+
+#[test]
 fn census_observer_full_identity_replacement_and_interval_drift_refuse() {
     for fault in [
         "pid", "parent", "birth", "overflow", "image", "command", "empty", "relative",
