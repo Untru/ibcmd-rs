@@ -194,10 +194,10 @@ def verify_model(exported, collision):
         if module is None or module.attrib["uuid"] != uuid:
             raise ValueError(f"{translated} did not keep its source UUID")
         source = read(module_directory / translated / "Ext/Module.bsl")
-        if f"Function {method}() Export" not in source:
+        if f"Function {method}() Export" not in map(str.strip, source.splitlines()):
             raise ValueError(f"{translated} did not rename its method")
     shipment = read(module_directory / "ShipmentMessages/Ext/Module.bsl")
-    if "Return OrderMessages.OrderCaption();" not in shipment:
+    if "Return OrderMessages.OrderCaption();" not in map(str.strip, shipment.splitlines()):
         raise ValueError("The cross-module bound call was not renamed")
     print("Verified model language, UUIDs, renamed methods and the bound call")
 
