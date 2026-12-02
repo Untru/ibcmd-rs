@@ -105,12 +105,11 @@ def main():
     uuid = f'"({UUID})"'
     name = rf'"StdPicture\.({NAME})"'
     code = r'(-[1-9][0-9]*)'
-    uuids = ROOT / "crates/ibcmd-1c-vocab/src/pictures.rs"
-    codes = ROOT / "crates/ibcmd-metadata-model/src/metadata_model/registers_parts.rs"
+    vocabulary = ROOT / "crates/ibcmd-1c-vocab/src/pictures.rs"
     sample_uuids = read_table(args.sample, "STANDARD_PICTURES", uuid, name)
     sample_codes = read_table(args.sample, "STANDARD_PICTURE_CODES", code, name)
-    repo_uuids = read_table(uuids, "STANDARD_PICTURES", uuid, name)
-    repo_codes = read_table(codes, "STANDARD_PICTURE_CODES", f'"({NAME})"', code, reverse=True)
+    repo_uuids = read_table(vocabulary, "STANDARD_PICTURES", uuid, name)
+    repo_codes = read_table(vocabulary, "PICTURE_CODES", f'"({NAME})"', code, reverse=True)
     report = {"uuid": compare(repo_uuids, sample_uuids), "code": compare(repo_codes, sample_codes)}
     if args.help_book:
         titles = help_names(args.help_book)

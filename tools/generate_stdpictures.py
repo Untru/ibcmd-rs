@@ -8,6 +8,8 @@ from compare_stdpictures import NAME, UUID, help_names
 
 
 def prepare(book, sample, output):
+    if output.exists():
+        raise ValueError("probe output already exists; use a new TSV path")
     names = help_names(book)
     if sample:
         names.update(re.findall(rf'"StdPicture\.({NAME})"', sample.read_text(encoding="utf-8-sig")))

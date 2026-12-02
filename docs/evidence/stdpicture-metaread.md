@@ -52,7 +52,7 @@ python tools/compare_stdpictures.py ./default.txt --help-book 'C:/Program Files/
    $module | Set-Content -Encoding utf8BOM "$xml/Ext/ManagedApplicationModule.bsl"
    ```
 
-3. Загрузите конфигурацию в эту временную базу через `DESIGNER /LoadConfigFromFiles /UpdateDBCfg` и дождитесь его завершения. Запустите `ENTERPRISE /L en`. При запуске приложение запишет TSV на заданный путь и завершится.
+3. Загрузите конфигурацию в эту временную базу через `DESIGNER /LoadConfigFromFiles /UpdateDBCfg` и дождитесь его завершения. Для каждого прогона используйте новый путь TSV: непосредственно перед запуском `ENTERPRISE /L en` проверьте, что `Test-Path -LiteralPath $runtimeTsv` возвращает `False`. Приложение запишет TSV на заданный путь и завершится. После завершения проверьте, что файл появился, и только затем передавайте его генератору; тот также проверяет маркер завершения. Не используйте файл предыдущего прогона.
 4. Сгенерируйте и сравните модуль. При повторении общего списка на 8.3.27.2214 добавьте `--allow-missing SortedAsc --allow-missing SortedDesc` к команде `generate`. Параметр требует точного совпадения фактического списка ошибок с ожидаемым.
 
    ```powershell
