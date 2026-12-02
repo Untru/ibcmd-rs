@@ -403,7 +403,7 @@ fn create_file_infobase(
     })?;
 
     let now = Timestamp::now_utc();
-    let params_rows = initial
+    let mut params_rows = initial
         .params
         .iter()
         .map(|(name, bytes)| ConfigRow {
@@ -431,17 +431,105 @@ fn create_file_infobase(
         .collect::<Vec<_>>();
 
     let patch_result = (|| -> Result<()> {
-        let session = ibcmd_filedb::open_for_write(&data_file)
+        let mut session = ibcmd_filedb::open_for_write(&data_file)
             .map_err(|err| anyhow!("не удалось открыть новую 1Cv8.1CD для инициализации: {err}"))?;
-        session
-            .replace("PARAMS", &params_rows)
-            .map_err(|err| anyhow!("не удалось записать PARAMS в новую 1Cv8.1CD: {err}"))?;
-        let session = ibcmd_filedb::open_for_write(&data_file).map_err(|err| {
-            anyhow!("не удалось повторно открыть новую 1Cv8.1CD для записи FILES: {err}")
+        let source = ibcmd_config_apply::snapshot::file::read(&mut session)?.configuration;
+        ensure!(
+            source.active.is_empty() && source.staged.is_empty(),
+            "File create seed contains a configuration"
+        );
+        ensure!(
+            matches!(source.schema_storage.as_slice(), [main] if main.id == 0 && main.status == ibcmd_restructure_engine::restructure::storage::STATUS_IDLE),
+            "File create seed has an unexpected schema generation"
+        );
+        let seed_names = session
+            .config_rows("PARAMS")?
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case("DBNames"))
+            .collect::<Vec<_>>();
+        let [seed_names] = seed_names.as_slice() else {
+            bail!("File create seed has no single complete DBNames row")
+        };
+        let seed_plain =
+            ibcmd_restructure::configuration_service::inflate_complete_row(&seed_names.binary)?;
+        verify_file_initial_name_binding(&source.published_schema, &seed_plain)?;
+
+        let mut schema_rows = Vec::new();
+        let mut storage_rows = Vec::new();
+        // Windows native File 27/85 share the captured Windows SQL system
+        // numbering. The older bundled ru/POSIX seeds were created on Linux
+        // with a different native allocation order. Both service structures
+        // must be changed together, not just the names half of that pair.
+        if cfg!(windows) {
+            verify_file_initial_name_binding(DB_SCHEMA_BYTES, DB_NAMES_BYTES)?;
+            verify_file_seed_names_shape(&seed_plain, DB_NAMES_BYTES)?;
+            if source.published_schema != DB_SCHEMA_BYTES {
+                verify_file_seed_physical_shape(&source.published_schema, DB_SCHEMA_BYTES)?;
+                schema_rows = session.rows("DBSCHEMA")?;
+                storage_rows = session.rows("SCHEMASTORAGE")?;
+                let [schema] = schema_rows.as_mut_slice() else {
+                    bail!("File seed has no single DBSchema row")
+                };
+                let [storage] = storage_rows.as_mut_slice() else {
+                    bail!("File seed has no single main SchemaStorage state")
+                };
+                let schema_field = session
+                    .table("DBSCHEMA")
+                    .context("File seed has no DBSchema table")?
+                    .fields
+                    .iter()
+                    .position(|f| f.name.eq_ignore_ascii_case("SERIALIZEDDATA"))
+                    .context("File seed has no serialized schema field")?;
+                let current_field = session
+                    .table("SCHEMASTORAGE")
+                    .context("File seed has no SchemaStorage table")?
+                    .fields
+                    .iter()
+                    .position(|f| f.name.eq_ignore_ascii_case("CURRENTSCHEMA"))
+                    .context("File seed has no current schema field")?;
+                let previous = ibcmd_filedb::Cell::Binary(source.published_schema);
+                ensure!(
+                    schema.get(schema_field) == Some(&previous)
+                        && storage.get(current_field) == Some(&previous),
+                    "File seed schema images differ"
+                );
+                schema[schema_field] = ibcmd_filedb::Cell::Binary(DB_SCHEMA_BYTES.to_vec());
+                storage[current_field] = ibcmd_filedb::Cell::Binary(DB_SCHEMA_BYTES.to_vec());
+            }
+        } else {
+            // Retain the measured bundled seed's own paired native order on
+            // other hosts. Never replace its names with an unrelated SQL map.
+            let names = params_rows
+                .iter_mut()
+                .find(|row| row.file_name.eq_ignore_ascii_case("DBNames"))
+                .context("File create missing generated names row")?;
+            names.binary = seed_names.binary.clone();
+            names.data_size = names.binary.len() as u64;
+        }
+        use ibcmd_filedb::Mutation;
+        let mut mutations = vec![
+            Mutation::Config {
+                table: "PARAMS",
+                rows: &params_rows,
+            },
+            Mutation::Config {
+                table: "FILES",
+                rows: &files_rows,
+            },
+        ];
+        if !schema_rows.is_empty() {
+            mutations.push(Mutation::Rows {
+                table: "DBSCHEMA",
+                rows: &schema_rows,
+            });
+            mutations.push(Mutation::Rows {
+                table: "SCHEMASTORAGE",
+                rows: &storage_rows,
+            });
+        }
+        session.mutate(&mutations).map_err(|err| {
+            anyhow!("не удалось инициализировать служебные структуры новой 1Cv8.1CD: {err}")
         })?;
-        session
-            .replace("FILES", &files_rows)
-            .map_err(|err| anyhow!("не удалось записать FILES в новую 1Cv8.1CD: {err}"))?;
         Ok(())
     })();
 
@@ -466,6 +554,77 @@ fn create_file_infobase(
         ibparams_profile: initial.ibparams_profile,
         import: None,
     })
+}
+
+fn verify_file_initial_name_binding(schema: &[u8], names: &[u8]) -> Result<()> {
+    use ibcmd_restructure::{brace::NIL_UUID, names::DbNames, schema::DbSchema};
+    let schema = DbSchema::parse(schema)?;
+    let names = DbNames::parse(names)?;
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut numbers = std::collections::BTreeSet::new();
+    for entry in &names.entries {
+        ensure!(
+            entry.uuid == NIL_UUID
+                && kinds.insert(entry.kind.as_str())
+                && numbers.insert(entry.number)
+                && entry.number <= names.max,
+            "File seed has invalid or duplicate global names"
+        );
+    }
+    for index in 0..schema.len() {
+        let table = schema.view(index)?;
+        ensure!(
+            names.number_of(NIL_UUID, table.name()) == Some(table.number()?),
+            "File seed DBNames numbering differs from DBSchema for {}",
+            table.name()
+        );
+    }
+    Ok(())
+}
+
+fn verify_file_seed_names_shape(seed: &[u8], wanted: &[u8]) -> Result<()> {
+    use ibcmd_restructure::names::DbNames;
+    let seed = DbNames::parse(seed)?;
+    let wanted = DbNames::parse(wanted)?;
+    let kinds = |names: &DbNames| {
+        names
+            .entries
+            .iter()
+            .map(|entry| (entry.uuid.clone(), entry.kind.clone()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    ensure!(
+        seed.max == wanted.max && kinds(&seed) == kinds(&wanted),
+        "File seed global names inventory differs from the native creation profile"
+    );
+    Ok(())
+}
+
+fn verify_file_seed_physical_shape(seed: &[u8], wanted: &[u8]) -> Result<()> {
+    use ibcmd_restructure::schema::{DbSchema, physical_tables};
+    let seed = DbSchema::parse(seed)?;
+    let wanted = DbSchema::parse(wanted)?;
+    ensure!(
+        seed.len() == wanted.len(),
+        "File seed schema inventory differs from the native creation profile"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for index in 0..wanted.len() {
+        let table = wanted.view(index)?;
+        ensure!(
+            seen.insert(table.name()),
+            "Duplicate native creation table {}",
+            table.name()
+        );
+        let prior = seed.named(table.name())?;
+        ensure!(
+            prior.same_definition_except_number(&table)
+                && physical_tables(&prior)? == physical_tables(&table)?,
+            "File seed physical shape differs from the native creation profile for {}",
+            table.name()
+        );
+    }
+    Ok(())
 }
 
 fn quote_mssql_ident(ident: &str) -> Result<String> {
@@ -1015,6 +1174,68 @@ mod tests {
                 db.verify_index(table).unwrap();
             }
             assert!(!ibcmd_filedb::backup_file(&path).exists());
+        }
+    }
+
+    #[test]
+    fn file_create_keeps_native_schema_and_names_in_the_same_numbering() {
+        use ibcmd_filedb::Cell;
+        use ibcmd_restructure::{
+            brace::NIL_UUID, configuration_service::inflate_complete_row, names::DbNames,
+            schema::DbSchema,
+        };
+        let scratch = crate::test_scratch::TestScratch::new("infobase_create_schema_numbering");
+        for (label, version) in [
+            ("27", InfobaseConfigSourceVersion::V2_20),
+            ("85", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            for locale in ["en_US_POSIX", "ru_RU", "en_US"] {
+                let mut args = file_args(scratch.join(format!("{label}-{locale}")), locale);
+                args.source_version = Some(version);
+                create_infobase(&args).unwrap();
+                let mut session =
+                    ibcmd_filedb::open_for_write(args.db_path.as_ref().unwrap()).unwrap();
+                let snapshot = ibcmd_config_apply::snapshot::file::read(&mut session).unwrap();
+                let schema_bytes = &snapshot.configuration.published_schema;
+                let schema = DbSchema::parse(schema_bytes).unwrap();
+                let params = session.config_rows("PARAMS").unwrap();
+                let names_bytes = inflate_complete_row(
+                    &params
+                        .iter()
+                        .find(|r| r.file_name.eq_ignore_ascii_case("DBNames"))
+                        .unwrap()
+                        .binary,
+                )
+                .unwrap();
+                let names = DbNames::parse(&names_bytes).unwrap();
+                for table in schema.tables() {
+                    let record = table.as_list().unwrap();
+                    let name = record[0].as_str().unwrap();
+                    let number: u64 = record[2].as_atom().unwrap().parse().unwrap();
+                    assert_eq!(
+                        names.number_of(NIL_UUID, name),
+                        Some(number),
+                        "{label}/{locale}: {name} numbering mismatch"
+                    );
+                }
+                // Both measured Windows native versions use the same shared
+                // canonical schema/names pair as the captured SQL create.
+                #[cfg(windows)]
+                {
+                    assert_eq!(schema_bytes, DB_SCHEMA_BYTES, "{label}/{locale}");
+                    assert_eq!(names_bytes, DB_NAMES_BYTES, "{label}/{locale}");
+                }
+                let storage = session.rows("SCHEMASTORAGE").unwrap();
+                let current = session
+                    .table("SCHEMASTORAGE")
+                    .unwrap()
+                    .fields
+                    .iter()
+                    .position(|f| f.name.eq_ignore_ascii_case("CURRENTSCHEMA"))
+                    .unwrap();
+                assert_eq!(storage.len(), 1);
+                assert_eq!(storage[0][current], Cell::Binary(schema_bytes.clone()));
+            }
         }
     }
 
