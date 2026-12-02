@@ -88,6 +88,7 @@ fn password_slot(
 enum ManagedOperation {
     ApplySource,
     ActivateStage,
+    ActivateOnlineUndo,
 }
 
 fn validate_policy(
@@ -107,7 +108,13 @@ fn validate_policy(
     old_user: Option<&str>,
     old_password: Option<&str>,
 ) -> Result<()> {
-    if mode != MssqlMainActivationModeArg::Worker {
+    if matches!(operation, ManagedOperation::ActivateOnlineUndo) {
+        if mode != MssqlMainActivationModeArg::Online
+            || profile != MssqlNativePlatformProfile::Platform8_3_27_2342
+        {
+            bail!("guarded ONLINE undo requires platform-8.3.27.2342 and --mode online");
+        }
+    } else if mode != MssqlMainActivationModeArg::Worker {
         bail!("fresh managed worker requires --mode worker");
     }
     match operation {
@@ -119,6 +126,7 @@ fn validate_policy(
         ManagedOperation::ActivateStage => {
             profile.require_managed_staged_main_worker_supported()?
         }
+        ManagedOperation::ActivateOnlineUndo => {}
     }
     if dry_run {
         bail!(
@@ -574,6 +582,9 @@ pub(crate) fn activate(
     args: &MssqlActivateStagedMainArgs,
 ) -> Result<crate::mssql::MssqlActivateStagedMainReport> {
     require_fresh_selection(&args.managed_worker)?;
+    if args.retain_for_undo && args.managed_observe_thin_client {
+        bail!("guarded ONLINE undo cannot observe a WORKER handoff");
+    }
     if args.tail_log_output.is_some() {
         bail!(
             "--tail-log-output is only valid for live activation; fresh managed worker refused before creator effects"
@@ -583,7 +594,11 @@ pub(crate) fn activate(
         bail!("fresh managed worker does not support live recovery");
     }
     validate_policy(
-        ManagedOperation::ActivateStage,
+        if args.retain_for_undo {
+            ManagedOperation::ActivateOnlineUndo
+        } else {
+            ManagedOperation::ActivateStage
+        },
         args.platform_profile,
         args.mode,
         args.dry_run,
@@ -629,7 +644,13 @@ pub(crate) fn activate(
             let target = bind_activation(&generated, args, &resolved);
             crate::mssql::activate_staged_main_managed(&target, owner)
         },
-        cold,
+        |owner| {
+            if args.retain_for_undo {
+                Ok(()) // The guarded ONLINE operation proved cold before returning.
+            } else {
+                cold(owner)
+            }
+        },
     ))
 }
 
@@ -638,6 +659,7 @@ impl MssqlApplySourceChangeArgs {
     pub(crate) fn managed_target(&self) -> ManagedTarget<'_> {
         ManagedTarget {
             worker_mode: self.mode == MssqlMainActivationModeArg::Worker,
+            guarded_online_undo: false,
             sqlcmd: self.sqlcmd.is_some(),
             bcp_executable: self.bcp_executable.is_some(),
             extension: self.extension.is_some(),
@@ -657,6 +679,8 @@ impl MssqlActivateStagedMainArgs {
     pub(crate) fn managed_target(&self) -> ManagedTarget<'_> {
         ManagedTarget {
             worker_mode: self.mode == MssqlMainActivationModeArg::Worker,
+            guarded_online_undo: self.retain_for_undo
+                && self.mode == MssqlMainActivationModeArg::Online,
             sqlcmd: self.sqlcmd.is_some(),
             bcp_executable: self.bcp_executable.is_some(),
             extension: false,
@@ -667,6 +691,31 @@ impl MssqlActivateStagedMainArgs {
             ras_endpoint: &self.ras_endpoint,
             server: &self.server,
         }
+    }
+}
+
+pub(crate) fn choose_online_undo(operation: &str) -> Result<bool> {
+    use std::io::{self, Write};
+
+    let mut prompt = io::stderr().lock();
+    writeln!(
+        prompt,
+        "ONLINE publication {operation} verified. Enter undo or keep. EOF keeps the publication."
+    )?;
+    prompt.flush()?;
+    drop(prompt);
+    read_online_undo_choice(io::stdin().lock())
+}
+
+fn read_online_undo_choice(input: impl std::io::Read) -> Result<bool> {
+    use std::io::BufRead;
+
+    let mut line = Vec::new();
+    std::io::BufReader::new(input.take(7)).read_until(b'\n', &mut line)?;
+    match line.as_slice() {
+        b"undo\n" | b"undo\r\n" => Ok(true),
+        b"keep\n" | b"keep\r\n" | b"" => Ok(false),
+        _ => bail!("expected a single newline-terminated keep or undo command; no undo executed"),
     }
 }
 

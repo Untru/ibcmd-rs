@@ -27,6 +27,8 @@ pub(crate) mod undo;
 pub use native::{Creation, CreatorOptions, NativeRuntime, create, create_with_startup_budget};
 #[doc(hidden)]
 pub type NativeManagedWorker = ManagedWorker<native::NativeRuntime>;
+#[doc(hidden)]
+pub use undo::OnlineUndo;
 #[cfg(test)]
 mod tests;
 
@@ -629,6 +631,8 @@ impl<R: OwnedRuntime> ColdSession<'_, R> {
 pub struct ManagedTarget<'a> {
     /// The command's activation mode is `worker`.
     pub worker_mode: bool,
+    /// Dedicated initial ONLINE publication with an in-process undo decision.
+    pub guarded_online_undo: bool,
     /// The command names a `sqlcmd` executable.
     pub sqlcmd: bool,
     /// The command names a `bcp` executable.
@@ -647,6 +651,7 @@ impl NativeManagedWorker {
     #[doc(hidden)]
     pub fn require_source_target(&mut self, target: &ManagedTarget<'_>) -> Result<()> {
         if !target.worker_mode
+            || target.guarded_online_undo
             || target.sqlcmd
             || target.bcp_executable
             || target.extension
@@ -675,7 +680,7 @@ impl NativeManagedWorker {
     /// not name.
     #[doc(hidden)]
     pub fn require_activation_target(&mut self, target: &ManagedTarget<'_>) -> Result<()> {
-        if !target.worker_mode
+        if target.worker_mode == target.guarded_online_undo
             || target.sqlcmd
             || target.bcp_executable
             || target.database != self.binding.database

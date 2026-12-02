@@ -605,6 +605,7 @@ fn apply_source_change_inner(
             &MssqlActivateStagedMainArgs {
                 managed_worker: Default::default(),
                 managed_observe_thin_client: false,
+                retain_for_undo: false,
                 live_checkpoint: false,
                 live_compact_recovery: false,
                 platform_profile: args.platform_profile,

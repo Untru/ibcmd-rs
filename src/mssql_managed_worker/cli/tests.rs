@@ -7,6 +7,65 @@ use clap::Parser;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+#[test]
+fn guarded_online_choice_requires_one_explicit_command_and_eof_keeps() {
+    for input in [b"undo\n".as_slice(), b"undo\r\n"] {
+        assert!(read_online_undo_choice(input).unwrap());
+    }
+    for input in [b"keep\n".as_slice(), b"keep\r\n", b""] {
+        assert!(!read_online_undo_choice(input).unwrap());
+    }
+    for input in [b"undo".as_slice(), b"undo malformed\n", b"UNDO\n", b"\n"] {
+        assert!(read_online_undo_choice(input).is_err());
+    }
+}
+
+#[test]
+fn guarded_online_cannot_use_an_old_or_worker_target() {
+    let mut args = activation();
+    args.retain_for_undo = true;
+    args.platform_profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+    assert!(
+        crate::mssql::activate_staged_main(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("--mode online")
+    );
+    args.mode = MssqlMainActivationModeArg::Online;
+    args.managed_worker = Default::default();
+    assert!(
+        crate::mssql::activate_staged_main(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("fresh managed 2342 owner")
+    );
+}
+
+#[test]
+fn guarded_online_and_worker_observation_conflict_before_creator_effects() {
+    let mut raw = argv("mssql-activate-staged-main");
+    raw.extend([
+        "--retain-for-undo".into(),
+        "--managed-observe-thin-client".into(),
+    ]);
+    assert_eq!(
+        Cli::try_parse_from(raw).unwrap_err().kind(),
+        clap::error::ErrorKind::ArgumentConflict
+    );
+
+    let mut args = activation();
+    args.mode = MssqlMainActivationModeArg::Online;
+    args.platform_profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+    args.retain_for_undo = true;
+    args.managed_observe_thin_client = true;
+    assert!(
+        crate::mssql::activate_staged_main(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot observe a WORKER handoff")
+    );
+}
+
 fn argv(command: &str) -> Vec<String> {
     let mut args = vec![
         "ibcmd-rs",

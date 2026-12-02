@@ -378,6 +378,9 @@ pub struct MssqlActivateStagedMainReport {
     /// Internally created lifetime only; absent on generic endpoint commands.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_worker: Option<serde_json::Value>,
+    /// Resolution chosen while the original managed ONLINE owner was retained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guarded_online_undo: Option<&'static str>,
     /// What the live gate found before the promotion (#409 F-9, F-10): the log backup chain, the tail directory, the sessions whose
     /// work the switch interrupts. Only for the `live` mode on the built-in SQL client.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1020,6 +1023,26 @@ fn require_staged_main_capability(
     args: &MssqlActivateStagedMainArgs,
     managed: Option<&crate::mssql_managed_worker::NativeManagedWorker>,
 ) -> Result<()> {
+    if args.retain_for_undo {
+        if args.managed_observe_thin_client {
+            bail!("guarded ONLINE undo cannot observe a WORKER handoff");
+        }
+        if managed.is_none()
+            || args.mode != MssqlMainActivationModeArg::Online
+            || args.platform_profile
+                != crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342
+            || args.dry_run
+            || args.live_checkpoint
+            || args.live_compact_recovery
+            || args.sqlcmd.is_some()
+            || args.bcp_executable.is_some()
+            || args.interrupt_sessions
+            || args.tail_log_output.is_some()
+        {
+            bail!("guarded ONLINE undo requires the fresh managed 2342 owner and built-in SQL");
+        }
+        return Ok(());
+    }
     if managed.is_some() {
         if args.mode != MssqlMainActivationModeArg::Worker
             || args.live_checkpoint
@@ -1236,6 +1259,15 @@ fn activate_staged_main_verified_inner(
     } else {
         plan
     };
+    let (plan, online_undo) = if args.retain_for_undo {
+        let session = managed
+            .as_deref_mut()
+            .context("missing guarded ONLINE owner")?;
+        let (plan, undo) = session.prepare_online_undo(&sql, plan)?;
+        (plan, Some(undo))
+    } else {
+        (plan, None)
+    };
     if matches!(args.mode, MssqlMainActivationModeArg::Live)
         && args
             .tail_log_output
@@ -1392,12 +1424,23 @@ fn activate_staged_main_verified_inner(
     let mut live_continuation = None;
     let mut worker_switch = None;
     let mut managed_worker = None;
+    let mut guarded_online_undo = None;
     if !args.dry_run {
         let worker_plan = worker_options
             .as_ref()
             .map(crate::mssql_worker_switch::prepare_dedicated_worker)
             .transpose()?;
-        if let Some(session) = managed.as_deref_mut().filter(|_| !plan.is_no_op()) {
+        if let Some(undo) = online_undo {
+            let session = managed
+                .as_deref_mut()
+                .context("missing guarded ONLINE owner")?;
+            guarded_online_undo = Some(session.publish_and_resolve_online(
+                &sql,
+                undo,
+                || run_sql_file(&sql, &script),
+                crate::mssql_managed_worker::cli::choose_online_undo,
+            )?);
+        } else if let Some(session) = managed.as_deref_mut().filter(|_| !plan.is_no_op()) {
             // SQL stage was already physically captured by the activation plan.
             // This dispatch journals publication uncertainty and preserves a
             // confirmed COMMIT even when worker handoff cannot be proved.
@@ -1472,6 +1515,7 @@ fn activate_staged_main_verified_inner(
         live_continuation,
         worker_switch,
         managed_worker,
+        guarded_online_undo,
         config_apply: None,
         live_gate,
     })
@@ -1556,6 +1600,7 @@ fn activate_by_config_apply(
         live_continuation: None,
         worker_switch: None,
         managed_worker: None,
+        guarded_online_undo: None,
         config_apply: Some(applied),
         live_gate: None,
     })
@@ -10835,6 +10880,7 @@ mod tests {
         let args = MssqlActivateStagedMainArgs {
             managed_worker: Default::default(),
             managed_observe_thin_client: false,
+            retain_for_undo: false,
             live_checkpoint: false,
             live_compact_recovery: false,
             platform_profile: MssqlNativePlatformProfile::Platform8_5_1_1150,

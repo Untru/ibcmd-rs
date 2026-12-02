@@ -78,6 +78,24 @@ same owner proves original process completion, both pipes, its exclusive
 journal and private process/listener absence through owned cold shutdown.
 A no-op source or activation still proves that cold shutdown before returning.
 
+### Guarded ONLINE undo
+
+For an initial ordinary main-configuration stage on 8.3.27.2342 and SQL
+Server 16.0.1000.6, use the fresh managed arguments with
+`mssql-activate-staged-main --mode online --retain-for-undo`. The command
+publishes the stage, verifies the exact physical postimage, and prints an
+operation ID before reading one line from stdin. Enter `keep` to preserve the
+publication or `undo` to restore the previous configuration. EOF keeps the
+publication. Both choices require cold shutdown of the same private owner.
+
+Undo compares all five native configuration tables before changing rows.
+It removes the aliases and markers from this publication, restores the
+overwritten physical rows, and leaves ConfigSave empty. A changed row,
+second SQL client, unfinished LIVE checkpoint, or lost original owner
+prevents undo. The same process verifies the recorded SQL commit witness
+after a successful undo. The command accepts no recovery file as mutation
+authority and retains the original owner when the outcome is uncertain.
+
 Allow space in the worker port range for both workers and the manager helpers
 when clients need a fast switch. In the 2342 lab, four worker ports were
 occupied and the replacement had to wait to reuse the original port. With

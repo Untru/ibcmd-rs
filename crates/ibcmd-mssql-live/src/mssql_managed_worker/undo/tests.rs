@@ -108,6 +108,82 @@ fn fixture() -> (LiveArtifact, CapturedImage, CapturedImage) {
 }
 
 #[test]
+fn guarded_initial_online_removes_only_published_aliases_and_restores_physical_preimages() {
+    use super::super::ProcessIdentity;
+    use crate::mssql_main_activation::{
+        MainActivationMode, MainActivationSnapshot, prepare_main_activation,
+    };
+
+    let (a, mut before, _) = fixture();
+    let marker_key = (DYNAMIC_MARKER_NAME.to_owned(), 0);
+    before.tables[2].remove(&marker_key);
+    let body = &a.recovery.staged_rows[3].file_name;
+    let activation = prepare_main_activation(
+        MainActivationMode::Online,
+        a.recovery.staged_rows.clone(),
+        MainActivationSnapshot {
+            config_rows: a.recovery.overwritten_config_rows.clone(),
+            config_dynamically_updated: None,
+            params_dynamically_updated: None,
+        },
+        std::slice::from_ref(body),
+        true,
+    )
+    .unwrap();
+    let process = ProcessIdentity {
+        pid: 1,
+        parent: 2,
+        birth_100ns: 3,
+        executable: std::env::temp_dir(),
+        command_sha256: "a".repeat(64),
+    };
+    let mut binding = LifetimeBinding {
+        nonce: Uuid::new_v4(),
+        root: std::env::temp_dir(),
+        cluster: Uuid::parse_str(&a.cluster_id).unwrap(),
+        infobase: Uuid::parse_str(&a.infobase_id).unwrap(),
+        database: a.identity.database.clone(),
+        agent: process.clone(),
+        ras: process,
+    };
+    let plan =
+        GuardedUndoPlan::from_online(&binding, before.clone(), &activation, "4026-10-03 00:01:02")
+            .unwrap();
+    assert!(plan.require_binding(&binding).is_ok());
+    binding.nonce = Uuid::new_v4();
+    assert!(plan.require_binding(&binding).is_err());
+    assert_eq!(plan.desired.tables[0], before.tables[0]);
+    assert_eq!(plan.desired.tables[2], before.tables[2]);
+    assert!(plan.desired.tables[1].is_empty());
+    assert!(plan.after.tables[0].contains_key(&marker_key));
+    assert!(plan.after.tables[2].contains_key(&marker_key));
+    let sql = plan.render(true).unwrap();
+    let deletes: Vec<_> = sql
+        .lines()
+        .filter(|line| line.starts_with("DELETE FROM dbo."))
+        .collect();
+    for alias in activation.alias_rows() {
+        assert!(deletes.iter().any(|line| line.contains(&alias)));
+    }
+    assert!(
+        !deletes
+            .iter()
+            .any(|line| line.contains(&format!("N'{body}'")))
+    );
+    assert!(
+        sql.find("Config full undo snapshot changed").unwrap()
+            < sql.find("DELETE FROM dbo.").unwrap()
+    );
+    assert!(!plan.render(false).unwrap().contains("DELETE FROM dbo."));
+    let mut changed = before;
+    changed.tables[2].insert(marker_key, row(DYNAMIC_MARKER_NAME, b"foreign marker"));
+    assert!(
+        GuardedUndoPlan::from_online(&binding, changed, &activation, "4026-10-03 00:01:02")
+            .is_err()
+    );
+}
+
+#[test]
 fn full_capture_refuses_header_digest_ancillary_marker_generation_and_stage_drift() {
     for mode in [
         "config_header",

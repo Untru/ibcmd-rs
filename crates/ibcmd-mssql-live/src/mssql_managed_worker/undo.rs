@@ -1,8 +1,8 @@
-//! Cold, exact-image undo of a recorded main-script LIVE publication.
+//! Cold, exact-image undo of a recorded main-script publication.
 //!
 //! This internal API is not an artifact replay command. The borrowed ColdSession
 //! must still own the original exited kernel handles, lease and exclusive journal.
-//! It does not admit online/config-apply parity, Files/registration rewrites or
+//! It does not admit config-apply parity, Files/registration rewrites or
 //! unmeasured native layouts. Five complete seven-column tables are compared;
 //! only the Config/Params delta is restored and consumed ConfigSave stays empty.
 
@@ -13,9 +13,13 @@ use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{ColdSession, LifetimeBinding, OwnedRuntime};
-use crate::mssql_live_continue::{DatabaseIdentity, LIVE_SQL_VERSION, LiveArtifact};
-use crate::mssql_main_activation::{MainStorageRow, generation_from_versions, quote_string};
+use super::{ColdSession, LifetimeBinding, NativeManagedWorker, OwnedRuntime};
+use crate::mssql_live_continue::{
+    DatabaseIdentity, LIVE_SQL_VERSION, LiveArtifact, identity, pending_operation_query,
+};
+use crate::mssql_main_activation::{
+    MainActivationPlan, MainStorageRow, generation_from_versions, quote_string,
+};
 use crate::mssql_platform_profile::{MssqlNativePlatformProfile, exclusive_session_gate};
 use crate::sql::{SqlClient, SqlExec, SqlRow};
 
@@ -30,6 +34,9 @@ const MAX_ROWS: usize = 50_000;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SQL: usize = 32 * 1024 * 1024;
+const ONLINE_SQL_VERSION: &str = "16.0.1000.6";
+const DYNAMIC_MARKER_NAME: &str = "DynamicallyUpdated";
+const DYNAMIC_ALIAS_SEGMENT: &str = "_dynupdate_";
 type Rows = BTreeMap<(String, i32), MainStorageRow>;
 
 // Projection and rendering share the exact same statements. The projection
@@ -126,7 +133,7 @@ fn validate_row_size(bytes: usize, data_size: u64) -> Result<()> {
 
 /// No Deserialize or public row mutators: this snapshot comes from the built-in
 /// SQL adapter, not from a user's file or a connection count.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CapturedImage {
     identity: DatabaseIdentity,
     schema: String,
@@ -137,12 +144,26 @@ pub(crate) struct CapturedImage {
 
 impl CapturedImage {
     pub(crate) fn capture(sql: &SqlExec, identity: &DatabaseIdentity) -> Result<Self> {
+        Self::capture_for(
+            sql,
+            identity,
+            MssqlNativePlatformProfile::Platform8_3_27_2214,
+            LIVE_SQL_VERSION,
+        )
+    }
+
+    fn capture_for(
+        sql: &SqlExec,
+        identity: &DatabaseIdentity,
+        profile: MssqlNativePlatformProfile,
+        version: &str,
+    ) -> Result<Self> {
         let client = sql
             .client()
             .context("guarded undo requires the built-in SQL backend")?;
         validate_identity(identity)?;
         let verified = crate::mssql_platform_profile::verify_mssql_storage_profile(
-            MssqlNativePlatformProfile::Platform8_3_27_2214,
+            profile,
             client,
             &identity.database,
         )?;
@@ -157,7 +178,7 @@ impl CapturedImage {
         sql.push_str(
             "BEGIN TRY\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION;\n",
         );
-        sql.push_str(&result.identity_guard()?);
+        sql.push_str(&result.identity_guard(version)?);
         sql.push_str(
             "DECLARE @UndoCaptureRows decimal(38,0)=0,@UndoCaptureBytes decimal(38,0)=0;\n",
         );
@@ -195,11 +216,12 @@ impl CapturedImage {
         Ok(result)
     }
 
-    fn identity_guard(&self) -> Result<String> {
+    fn identity_guard(&self, version: &str) -> Result<String> {
         validate_identity(&self.identity)?;
         Ok(format!(
-            "IF NOT EXISTS (SELECT 1 FROM master.sys.databases d JOIN master.sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))=N'{LIVE_SQL_VERSION}' AND CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))=N'{}' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57561,'undo database identity/state changed',1;\nUSE {};\n",
+            "IF NOT EXISTS (SELECT 1 FROM master.sys.databases d JOIN master.sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))=N'{}' AND CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))=N'{}' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57561,'undo database identity/state changed',1;\nUSE {};\n",
             quote_string(&self.identity.database),
+            quote_string(version),
             quote_string(&self.identity.server),
             self.identity.database_guid,
             self.identity.family_guid,
@@ -268,11 +290,46 @@ impl CapturedImage {
 
 #[derive(Debug)]
 pub(crate) struct GuardedUndoPlan {
-    artifact: LiveArtifact,
+    authority: UndoAuthority,
     before: CapturedImage,
     after: CapturedImage,
     desired: CapturedImage,
     witness: String,
+}
+
+#[derive(Debug)]
+enum UndoAuthority {
+    Live(Box<LiveArtifact>),
+    Online {
+        nonce: Uuid,
+        cluster: Uuid,
+        infobase: Uuid,
+        operation: Uuid,
+        token: String,
+    },
+}
+
+impl UndoAuthority {
+    fn operation(&self) -> String {
+        match self {
+            Self::Live(artifact) => artifact.operation.clone(),
+            Self::Online { operation, .. } => operation.to_string(),
+        }
+    }
+
+    fn token(&self) -> &str {
+        match self {
+            Self::Live(artifact) => &artifact.recovery_token,
+            Self::Online { token, .. } => token,
+        }
+    }
+
+    fn engine(&self) -> &'static str {
+        match self {
+            Self::Live(_) => LIVE_SQL_VERSION,
+            Self::Online { .. } => ONLINE_SQL_VERSION,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -282,6 +339,118 @@ pub(crate) enum UndoResult {
 }
 
 impl GuardedUndoPlan {
+    fn from_online(
+        binding: &LifetimeBinding,
+        before: CapturedImage,
+        activation: &MainActivationPlan,
+        stamp: &str,
+    ) -> Result<Self> {
+        let recovery = activation.recovery();
+        let stage: Rows = recovery
+            .staged_rows
+            .iter()
+            .map(|row| ((row.file_name.clone(), row.part_no), row.clone()))
+            .collect();
+        ensure!(
+            stage.len() == recovery.staged_rows.len() && stage == before.tables[1],
+            "ONLINE undo stage differs from the planned exact rows"
+        );
+        ensure!(
+            before.tables.iter().all(|rows| rows
+                .keys()
+                .all(|(name, _)| !name.eq_ignore_ascii_case(DYNAMIC_MARKER_NAME)
+                    && !name.to_ascii_lowercase().contains(DYNAMIC_ALIAS_SEGMENT))),
+            "guarded ONLINE undo requires an ordinary baseline"
+        );
+        for row in recovery
+            .overwritten_config_rows
+            .iter()
+            .chain(&recovery.retained_config_rows)
+        {
+            ensure!(
+                before.tables[0].get(&(row.file_name.clone(), row.part_no)) == Some(row),
+                "ONLINE undo active preimage differs from the planned rows"
+            );
+        }
+        let (published, [config_marker, params_marker]) =
+            activation.initial_online_postimages(stamp)?;
+        let mut after = before.clone();
+        for row in published {
+            ensure!(
+                row.file_name.encode_utf16().count() <= 128,
+                "ONLINE undo alias exceeds storage bound"
+            );
+            let key = (row.file_name.clone(), row.part_no);
+            let replacing = stage.contains_key(&key);
+            ensure!(
+                after.tables[0].insert(key, row).is_some() == replacing,
+                "ONLINE undo publication aliases collide with the active image"
+            );
+        }
+        after.tables[0].insert((config_marker.file_name.clone(), 0), config_marker);
+        after.tables[2].insert((params_marker.file_name.clone(), 0), params_marker);
+        after.tables[1].clear();
+        let mut desired = before.clone();
+        desired.tables[1].clear();
+        let operation = Uuid::new_v4();
+        let token = hex(&Sha256::digest(serde_json::to_vec(recovery)?));
+        let witness = hex(&Sha256::digest(serde_json::to_vec(&(
+            operation.to_string(),
+            &token,
+            before.fingerprint(),
+            after.fingerprint(),
+            desired.fingerprint(),
+        ))?));
+        let plan = Self {
+            authority: UndoAuthority::Online {
+                nonce: binding.nonce,
+                cluster: binding.cluster,
+                infobase: binding.infobase,
+                operation,
+                token,
+            },
+            before,
+            after,
+            desired,
+            witness,
+        };
+        for write in [false, true] {
+            plan.render_into(&mut SqlSize::default(), write)?;
+        }
+        Ok(plan)
+    }
+
+    fn publication_guard(&self) -> Result<String> {
+        let render = |sql: &mut dyn SqlOutput| -> Result<()> {
+            let expected = self.before.identity_guard(self.authority.engine())?;
+            sql.push_str(&expected)?;
+            for (index, table) in TABLES.iter().enumerate() {
+                writeln!(
+                    sql,
+                    "DECLARE @OnlineUndoLock{index} bigint; SELECT @OnlineUndoLock{index}=COUNT_BIG(*) FROM dbo.[{table}] WITH(TABLOCKX,HOLDLOCK);"
+                )?;
+            }
+            sql.push_str(&self.before.schema_guard())?;
+            for (index, table) in TABLES.iter().enumerate() {
+                let name = format!("OnlineUndoBefore{index}");
+                expected_rows(sql, &name, &self.before.tables[index])?;
+                exact_assert(sql, table, &name)?;
+            }
+            Ok(())
+        };
+        let mut size = SqlSize::default();
+        render(&mut size)?;
+        let mut text = SqlText {
+            text: String::new(),
+            projected: size.bytes,
+        };
+        text.text
+            .try_reserve_exact(size.bytes)
+            .context("ONLINE undo preimage allocation failed")?;
+        render(&mut text)?;
+        Ok(text.text)
+    }
+
     pub(crate) fn from_live(
         artifact: &LiveArtifact,
         before: CapturedImage,
@@ -316,7 +485,7 @@ impl GuardedUndoPlan {
         for (table, rows) in TABLES.iter().zip(&before.tables) {
             ensure!(
                 rows.keys()
-                    .all(|(name, _)| !name.to_ascii_lowercase().contains("_dynupdate_")),
+                    .all(|(name, _)| !name.to_ascii_lowercase().contains(DYNAMIC_ALIAS_SEGMENT)),
                 "{table} contains unsupported alias history"
             );
         }
@@ -380,7 +549,7 @@ impl GuardedUndoPlan {
             desired.fingerprint(),
         ))?));
         let plan = Self {
-            artifact: artifact.clone(),
+            authority: UndoAuthority::Live(Box::new(artifact.clone())),
             before,
             after,
             desired,
@@ -421,10 +590,20 @@ impl GuardedUndoPlan {
     }
 
     fn require_binding(&self, b: &LifetimeBinding) -> Result<()> {
+        let matches = match &self.authority {
+            UndoAuthority::Live(artifact) => {
+                b.cluster == Uuid::parse_str(&artifact.cluster_id)?
+                    && b.infobase == Uuid::parse_str(&artifact.infobase_id)?
+            }
+            UndoAuthority::Online {
+                nonce,
+                cluster,
+                infobase,
+                ..
+            } => b.nonce == *nonce && b.cluster == *cluster && b.infobase == *infobase,
+        };
         ensure!(
-            b.database == self.artifact.identity.database
-                && b.cluster == Uuid::parse_str(&self.artifact.cluster_id)?
-                && b.infobase == Uuid::parse_str(&self.artifact.infobase_id)?,
+            b.database == self.before.identity.database && matches,
             "cold lifetime differs from undo database/cluster/infobase"
         );
         Ok(())
@@ -464,11 +643,11 @@ impl GuardedUndoPlan {
     }
 
     fn render_into<S: SqlOutput>(&self, sql: &mut S, write: bool) -> Result<()> {
-        sql.push_str(&lock_prefix(&self.artifact.identity))?;
+        sql.push_str(&lock_prefix(&self.before.identity))?;
         sql.push_str(
             "BEGIN TRY\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION;\n",
         )?;
-        sql.push_str(&self.after.identity_guard()?)?;
+        sql.push_str(&self.after.identity_guard(self.authority.engine())?)?;
         sql.push_str("DECLARE @ActivationLock int; EXEC @ActivationLock=sys.sp_getapplock @Resource=N'ibcmd-rs:main-activation',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0; IF @ActivationLock<0 THROW 57563,'undo activation lock busy',1;\n")?;
         for (i, table) in TABLES.iter().enumerate() {
             // Lock the actual schema/tables before probing trigger/column metadata.
@@ -486,11 +665,17 @@ impl GuardedUndoPlan {
         ))?;
         // An unfinished/foreign log chain never becomes undo authority merely
         // because a server process was stopped. No log backup/restoration here.
-        sql.push_str(&completed_header(&self.artifact))?;
-        let property = format!("ibcmd-rs:undo:{}", self.artifact.operation);
+        match &self.authority {
+            UndoAuthority::Live(artifact) => sql.push_str(&completed_header(artifact))?,
+            UndoAuthority::Online { .. } => sql.push_str(&format!(
+                "IF EXISTS ({}) THROW 57572,'unfinished LIVE checkpoint prevents ONLINE undo',1;\n",
+                pending_operation_query(&self.before.identity.database)
+            ))?,
+        }
+        let property = format!("ibcmd-rs:undo:{}", self.authority.operation());
         let value = format!(
             "{}:{}:{}",
-            self.artifact.recovery_token,
+            self.authority.token(),
             self.witness,
             hex(&self.before.fingerprint())
         );
@@ -515,26 +700,18 @@ impl GuardedUndoPlan {
                 exact_assert(sql, table, &format!("After{i}"))?;
             }
             for index in [0, 2] {
-                let old = &self.before.tables[index];
+                let old = &self.desired.tables[index];
                 let after = &self.after.tables[index];
                 let table = TABLES[index];
-                for (key, row) in old {
-                    if after.get(key) == Some(row) {
-                        continue;
-                    }
-                    writeln!(
-                        sql,
-                        "DELETE FROM dbo.[{table}] WHERE CONVERT(varbinary(256),FileName)=CONVERT(varbinary(256),N'{}') AND PartNo={}; IF @@ROWCOUNT<>{} THROW 57566,'undo delete accounting drift',1;",
-                        quote_string(&key.0),
-                        key.1,
-                        usize::from(after.contains_key(key))
-                    )?;
-                    insert_row(sql, table, row)?;
+                for key in after.keys().filter(|key| !old.contains_key(*key)) {
+                    delete_row(sql, table, key, true)?;
                 }
-                ensure!(
-                    after.keys().all(|k| old.contains_key(k)),
-                    "undo has unaccounted inserted ordinary rows"
-                );
+                for (key, row) in old {
+                    if after.get(key) != Some(row) {
+                        delete_row(sql, table, key, after.contains_key(key))?;
+                        insert_row(sql, table, row)?;
+                    }
+                }
             }
             for (i, table) in TABLES.iter().enumerate() {
                 exact_assert(sql, table, &format!("Desired{i}"))?;
@@ -562,6 +739,104 @@ impl GuardedUndoPlan {
             self.witness
         )?;
         Ok(())
+    }
+}
+
+/// In-memory guarded ONLINE plan bound to the original native lifetime.
+#[doc(hidden)]
+pub struct OnlineUndo(GuardedUndoPlan);
+
+impl NativeManagedWorker {
+    #[doc(hidden)]
+    pub fn prepare_online_undo(
+        &mut self,
+        sql: &SqlExec,
+        activation: MainActivationPlan,
+    ) -> Result<(MainActivationPlan, OnlineUndo)> {
+        self.prepare()?;
+        self.runtime.require_cold_sql_target(sql)?;
+        let client = sql
+            .client()
+            .context("built-in ONLINE undo SQL client required")?;
+        let identity = identity(client, &self.binding.database)?;
+        let before = CapturedImage::capture_for(
+            sql,
+            &identity,
+            MssqlNativePlatformProfile::Platform8_3_27_2342,
+            ONLINE_SQL_VERSION,
+        )?;
+        let stamp = client.query_scalar(
+            "SELECT CONVERT(varchar(27),CONVERT(datetime2(0),DATEADD(year,2000,SYSUTCDATETIME())),121);", &[]
+        )?;
+        let stamp = stamp
+            .as_ref()
+            .and_then(|value| value.as_str())
+            .filter(|value| {
+                value.len() == 19
+                    && value
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || b"- :".contains(&c))
+            })
+            .context("canonical ONLINE marker timestamp unavailable")?;
+        let undo = GuardedUndoPlan::from_online(&self.binding, before, &activation, stamp)?;
+        let plan = activation
+            .with_platform_timestamps(format!(
+                "DECLARE @now datetime2(0)=CONVERT(datetime2(0),'{}',121);",
+                quote_string(stamp)
+            ))
+            .with_precondition_sql(undo.publication_guard()?);
+        Ok((plan, OnlineUndo(undo)))
+    }
+
+    #[doc(hidden)]
+    pub fn publish_and_resolve_online(
+        &mut self,
+        sql: &SqlExec,
+        undo: OnlineUndo,
+        publish: impl FnOnce() -> Result<()>,
+        choose_undo: impl FnOnce(&str) -> Result<bool>,
+    ) -> Result<&'static str> {
+        self.prepare()?;
+        self.runtime.require_cold_sql_target(sql)?;
+        let plan = undo.0;
+        plan.require_binding(&self.binding)?;
+        let operation = plan.authority.operation();
+        self.journal
+            .append("online_undo_publication_intent", &operation)?;
+        if let Err(error) = publish() {
+            self.tainted = true;
+            self.journal
+                .append("online_undo_publication_unproved", &operation)?;
+            return Err(error.context("ONLINE publication outcome unproved; no undo authority"));
+        }
+        self.journal
+            .append("online_undo_publication_confirmed", &operation)?;
+        let observed = CapturedImage::capture_for(
+            sql,
+            &plan.after.identity,
+            MssqlNativePlatformProfile::Platform8_3_27_2342,
+            ONLINE_SQL_VERSION,
+        )?;
+        ensure!(
+            observed == plan.after,
+            "confirmed ONLINE commit has an unexpected postimage; undo refused"
+        );
+        let undo_requested = choose_undo(&operation)?;
+        self.journal
+            .append("online_undo_operator_choice", undo_requested)?;
+        let mut cold = self.shutdown()?;
+        if !undo_requested {
+            return Ok("kept");
+        }
+        ensure!(
+            cold.undo_live(&plan, sql)? == UndoResult::Committed,
+            "first ONLINE undo did not report a new commit"
+        );
+        ensure!(
+            cold.verify_live_undo(&plan, sql)? == UndoResult::AlreadyUndone,
+            "ONLINE undo commit witness was not proved"
+        );
+        Ok("undone")
     }
 }
 
@@ -658,7 +933,7 @@ fn parse_row(row: SqlRow) -> Result<MainStorageRow> {
     }
     Ok(r)
 }
-fn expected_rows<S: SqlOutput>(sql: &mut S, name: &str, rows: &Rows) -> Result<()> {
+fn expected_rows<S: SqlOutput + ?Sized>(sql: &mut S, name: &str, rows: &Rows) -> Result<()> {
     writeln!(
         sql,
         "DECLARE @{name} TABLE(FileName nvarchar(128) COLLATE Latin1_General_100_BIN2,PartNo int,Creation varchar(27),Modified varchar(27),Attributes int,DataSize bigint,ByteLength bigint,Digest binary(32),NameBytes varbinary(256),PRIMARY KEY(FileName,PartNo));"
@@ -680,7 +955,7 @@ fn expected_rows<S: SqlOutput>(sql: &mut S, name: &str, rows: &Rows) -> Result<(
     }
     Ok(())
 }
-fn exact_assert<S: SqlOutput>(sql: &mut S, table: &str, name: &str) -> Result<()> {
+fn exact_assert<S: SqlOutput + ?Sized>(sql: &mut S, table: &str, name: &str) -> Result<()> {
     let actual = format!(
         "SELECT FileName COLLATE Latin1_General_100_BIN2,PartNo,CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(int,Attributes),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),HASHBYTES('SHA2_256',BinaryData),CONVERT(varbinary(256),FileName) FROM dbo.[{table}] WITH(TABLOCKX,HOLDLOCK)"
     );
@@ -706,6 +981,21 @@ fn insert_row<S: SqlOutput>(sql: &mut S, table: &str, row: &MainStorageRow) -> R
     writeln!(
         sql,
         "); IF @@ROWCOUNT<>1 THROW 57570,'undo insert accounting drift',1;"
+    )?;
+    Ok(())
+}
+fn delete_row<S: SqlOutput>(
+    sql: &mut S,
+    table: &str,
+    key: &(String, i32),
+    present: bool,
+) -> Result<()> {
+    writeln!(
+        sql,
+        "DELETE FROM dbo.[{table}] WHERE CONVERT(varbinary(256),FileName)=CONVERT(varbinary(256),N'{}') AND PartNo={}; IF @@ROWCOUNT<>{} THROW 57566,'undo delete accounting drift',1;",
+        quote_string(&key.0),
+        key.1,
+        usize::from(present)
     )?;
     Ok(())
 }

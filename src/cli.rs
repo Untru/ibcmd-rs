@@ -2147,6 +2147,14 @@ pub struct MssqlActivateStagedMainArgs {
     #[arg(long, requires = "managed_worker_parent")]
     pub managed_observe_thin_client: bool,
 
+    /// Keep a fresh owned ONLINE publication available for an explicit keep/undo decision on stdin.
+    #[arg(
+        long,
+        requires = "managed_worker_parent",
+        conflicts_with = "managed_observe_thin_client"
+    )]
+    pub retain_for_undo: bool,
+
     /// Experimental idle-only split/continue checkpoint; already-staged activation only.
     /// Source apply refuses this option before any external process or staging.
     #[arg(long)]
