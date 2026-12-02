@@ -14,8 +14,7 @@ use super::dcs::{
     decode_compatible_dcs, validate_raw_xml_root,
 };
 use super::mxl::{
-    MxlBody, MxlCodecError, MxlCodecProfile, compile_evidenced_mxl, decode_compatible_mxl,
-    decode_evidenced_mxl,
+    MxlBody, MxlCodecProfile, compile_evidenced_mxl, decode_compatible_mxl, decode_evidenced_mxl,
 };
 use super::{BodyProfileError, SelectedBodyProfile};
 use crate::compiler::families::native::{
@@ -507,12 +506,6 @@ fn validate_html_parts(
 impl From<DcsCodecError> for TemplateCodecError {
     fn from(source: DcsCodecError) -> Self {
         Self::Dcs(source.to_string())
-    }
-}
-
-impl From<MxlCodecError> for TemplateCodecError {
-    fn from(source: MxlCodecError) -> Self {
-        Self::Mxl(source.to_string())
     }
 }
 

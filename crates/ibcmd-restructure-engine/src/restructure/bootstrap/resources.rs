@@ -1,5 +1,8 @@
-//! Strict resource descriptors and unchanged, owner-bound scalar payloads.
+//! Strict resource descriptors and unchanged, owner-bound payloads.
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::{dcs_frame, mxl, template_kind::TemplateKind};
 use ibcmd_compiler_families::compiler::families::{
     assets::{SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, decode_picture},
     template_payload,
@@ -22,14 +25,11 @@ pub(super) fn decode(
 ) -> Result<CommonResourceServiceFacts> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
     let facts = common_resource_service_facts(kind, &tree, context)?;
-    ensure!(
-        matches!(
-            facts.template_type,
-            None | Some("TextDocument" | "BinaryData")
-        ),
-        "initial template body/service generation for {:?} is not implemented",
-        facts.template_type
-    );
+    // Empty descriptors for every known template kind have the same registry
+    // effect. A present body must additionally prove its exact storage codec.
+    if let Some(kind) = facts.template_type {
+        TemplateKind::parse(kind)?;
+    }
     Ok(facts)
 }
 
@@ -38,6 +38,7 @@ pub(super) fn validate(
     facts: &CommonResourceServiceFacts,
     suffix: &str,
     blob: &[u8],
+    style_reference_types: &BTreeMap<String, String>,
 ) -> Result<()> {
     match kind {
         COMMON_PICTURE_KIND => {
@@ -56,14 +57,22 @@ pub(super) fn validate(
                 Some(suffix) == body_row_suffix(kind),
                 "template row has an undeclared body suffix"
             );
-            match facts.template_type {
-                Some("TextDocument") => {
+            let template =
+                TemplateKind::parse(facts.template_type.context("template type is missing")?)?;
+            match template {
+                TemplateKind::TextDocument => {
                     template_payload::decode_text(blob)?;
                 }
-                Some("BinaryData") => {
+                TemplateKind::BinaryData | TemplateKind::AddIn => {
                     template_payload::decode_binary(blob)?;
                 }
-                _ => bail!("initial template body codec is unsupported"),
+                TemplateKind::SpreadsheetDocument => {
+                    mxl::decode_evidenced_mxl(blob)?;
+                }
+                TemplateKind::DataCompositionSchema => {
+                    dcs_frame::validate_native_schema(blob, style_reference_types)?;
+                }
+                other => bail!("initial template body codec for {other} is unsupported"),
             }
         }
         _ => bail!("not an admitted common resource"),

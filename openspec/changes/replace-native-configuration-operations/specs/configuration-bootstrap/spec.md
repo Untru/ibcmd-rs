@@ -106,6 +106,16 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** unknown use-map effects or unsupported service consequences fail before publication
 - **AND** incremental creation guards are not relaxed
 
+#### Scenario: Initial template descriptors and non-scalar body envelopes
+
+- **GIVEN** a configuration with declared CommonTemplate descriptors of the known kinds, with absent bodies or retained native SpreadsheetDocument, DataCompositionSchema and AddIn bodies
+- **WHEN** the initial plan is built on either selected platform
+- **THEN** absent bodies are valid and all declared template types are checked against the shared vocabulary
+- **AND** populated spreadsheets use the strict native MOXCEL framing reader and populated schemas use the native document boundaries and XML role analyzer with declared StyleItem references
+- **AND** populated AddIn templates are validated by the existing exact binary envelope
+- **AND** the promoted payload bytes and all non-registry service rows match the measured native controls
+- **AND** malformed frames, unbound owners, undeclared suffixes and other unimplemented populated template kinds refuse the entire plan without publication
+
 #### Scenario: Initial owned managed Catalog and Document forms
 
 - **GIVEN** an admitted Catalog or Document with declared managed Form descriptors and complete form bundles
