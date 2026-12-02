@@ -18,14 +18,14 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct Database {
+pub(super) struct Database {
     name: String,
     oid: i64,
     address: String,
     port: i64,
 }
 
-fn database(connection: &mut PgConnection) -> Result<Database> {
+pub(super) fn database(connection: &mut PgConnection) -> Result<Database> {
     let mut values = Vec::new();
     query_on(
         connection,
@@ -149,6 +149,32 @@ impl PhysicalContext {
             .cloned()
             .collect::<Vec<_>>();
         physical::verify_restored(connection, &restored, recreated)
+    }
+
+    pub(super) fn verify_finalization(
+        &self,
+        connection: &mut PgConnection,
+        created: &[String],
+        replaced: &[String],
+    ) -> Result<()> {
+        ensure!(
+            database(connection)? == self.database,
+            "PostgreSQL finalization belongs to a different database"
+        );
+        let mut expected = self.inventory.clone();
+        expected.extend(created.iter().cloned());
+        ensure!(
+            physical::relations(connection)? == expected,
+            "PostgreSQL finalization public inventory changed"
+        );
+        physical::verify_core_unchanged(connection, &self.core)?;
+        let retained = self
+            .preserved
+            .iter()
+            .filter(|t| !replaced.contains(&t.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        physical::verify_metadata(connection, &retained)
     }
 
     pub(super) fn change(

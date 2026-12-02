@@ -10,6 +10,9 @@ use crate::sql::{
     postgres::{PgConnection, TransactionStatus, query_on},
 };
 
+mod relation;
+pub(crate) use relation::RelationName;
+
 fn decode_row(mut row: SqlRow) -> Result<StoredRow> {
     ensure!(
         row.values.len() == 8,
@@ -129,6 +132,7 @@ pub struct LockedSnapshot<'c> {
     snapshot: ConfigurationSnapshot,
     locked_relations: BTreeSet<String>,
     locked_catalogs: BTreeSet<String>,
+    locked_private_relations: BTreeSet<RelationName>,
 }
 
 fn lockset(additional: &[&str], max_identifier_bytes: usize) -> Result<BTreeSet<String>> {
@@ -177,7 +181,7 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, additional_relations, false, &[])
+        Self::begin_checked(connection, additional_relations, false, &[], &[])
     }
 
     /// Lock a complete discovered public relation inventory and compare it
@@ -187,7 +191,7 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         discovered_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true, &[])
+        Self::begin_checked(connection, discovered_relations, true, &[], &[])
     }
 
     /// The caller owns the persistent dependency set. Acquire public locks
@@ -197,7 +201,18 @@ impl<'c> LockedSnapshot<'c> {
         discovered_relations: &[&str],
         catalogs: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true, catalogs)
+        Self::begin_checked(connection, discovered_relations, true, catalogs, &[])
+    }
+
+    /// Public relations first, then all retained generation relations, then
+    /// the complete persistent catalogs, all before the first snapshot SELECT.
+    pub(crate) fn begin_with_generation_lockset(
+        connection: &'c mut PgConnection,
+        discovered_relations: &[&str],
+        retained: &[RelationName],
+        catalogs: &[&str],
+    ) -> Result<Self> {
+        Self::begin_checked(connection, discovered_relations, true, catalogs, retained)
     }
 
     fn begin_checked(
@@ -205,6 +220,7 @@ impl<'c> LockedSnapshot<'c> {
         additional_relations: &[&str],
         full_inventory: bool,
         catalogs: &[&str],
+        retained: &[RelationName],
     ) -> Result<Self> {
         crate::cancel::check()?;
         ensure!(
@@ -224,6 +240,11 @@ impl<'c> LockedSnapshot<'c> {
         )?;
         ensure!(limits.len() == 1, "missing PostgreSQL identifier bound");
         let locked_relations = lockset(additional_relations, limits[0])?;
+        let mut locked_private_relations = BTreeSet::new();
+        for relation in retained {
+            relation.require_bound(limits[0])?;
+            locked_private_relations.insert(relation.clone());
+        }
         let mut locked_catalogs = BTreeSet::new();
         for name in catalogs {
             ensure!(
@@ -259,6 +280,17 @@ impl<'c> LockedSnapshot<'c> {
                 .join(", ")
         );
         rollback.connection.query(&lock_sql, &mut |_| Ok(()))?;
+        if !locked_private_relations.is_empty() {
+            let sql = format!(
+                "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE NOWAIT",
+                locked_private_relations
+                    .iter()
+                    .map(RelationName::quoted)
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            );
+            rollback.connection.query(&sql, &mut |_| Ok(()))?;
+        }
         if !locked_catalogs.is_empty() {
             let sql = format!(
                 "LOCK TABLE {} IN SHARE MODE NOWAIT",
@@ -301,6 +333,22 @@ impl<'c> LockedSnapshot<'c> {
             seen == locked_relations,
             "PostgreSQL apply lock set changed"
         );
+        for relation in &locked_private_relations {
+            let mut definitions = Vec::new();
+            query_on(
+                rollback.connection,
+                "SELECT c.relname::text,n.nspname::text,(c.relkind='r' AND NOT EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass($1)",
+                &[crate::sql::SqlParam::Text(&relation.quoted()?)],
+                &mut |mut row| {
+                    definitions.push((row.take_text(0)?, row.take_text(1)?, row.i64(2)?));
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                definitions == [(relation.name().to_owned(), relation.schema().to_owned(), 1)],
+                "retained PostgreSQL lock set contains a missing/non-plain relation"
+            );
+        }
         ensure!(
             !full_inventory || current_inventory == locked_relations,
             "PostgreSQL relation inventory changed before configuration snapshot"
@@ -317,6 +365,7 @@ impl<'c> LockedSnapshot<'c> {
             snapshot,
             locked_relations,
             locked_catalogs,
+            locked_private_relations,
         })
     }
 
@@ -325,6 +374,15 @@ impl<'c> LockedSnapshot<'c> {
         ensure!(
             self.locked_catalogs == expected.iter().map(|name| (*name).to_owned()).collect(),
             "PostgreSQL catalog mutation lacks its complete initial catalog lockset"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn require_private_lockset(&self, expected: &[RelationName]) -> Result<()> {
+        self.require_active()?;
+        ensure!(
+            self.locked_private_relations == expected.iter().cloned().collect(),
+            "retained PostgreSQL generation lacks its complete initial relation locks"
         );
         Ok(())
     }

@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::context::PhysicalContext;
-use super::empty;
 use super::physical::TableState;
+use super::{empty, populated};
 use crate::{
     portable::PublicationPlan,
     snapshot::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp},
@@ -91,6 +91,8 @@ struct Manifest {
     physical_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     structural: Option<empty::Recovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    populated: Option<populated::Recovery>,
 }
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
@@ -124,6 +126,7 @@ pub(super) fn save(
     preserved: &[TableState],
     context: &PhysicalContext,
     structural: Option<&empty::Prepared>,
+    populated: Option<&populated::Prepared>,
 ) -> Result<PathBuf> {
     fs::create_dir_all(root).context("create PostgreSQL recovery parent")?;
     let dir = root.join(format!("postgres-publication-{}", Uuid::new_v4().simple()));
@@ -156,7 +159,12 @@ pub(super) fn save(
         .collect::<Result<_>>()?;
     pack.file.sync_all()?;
     let manifest = Manifest {
-        format: "ibcmd-postgres-publication-recovery-v2".into(),
+        format: if populated.is_some() {
+            "ibcmd-postgres-retained-recovery-v3"
+        } else {
+            "ibcmd-postgres-publication-recovery-v2"
+        }
+        .into(),
         source_fingerprint: source.fingerprint()?,
         output_fingerprint: plan.output().fingerprint()?,
         active,
@@ -166,8 +174,9 @@ pub(super) fn save(
         published_schema,
         output_schema,
         schema_storage,
-        created: structural
-            .map(|plan| plan.created.clone())
+        created: populated
+            .map(|p| p.recovery.created.clone())
+            .or_else(|| structural.map(|plan| plan.created.clone()))
             .unwrap_or_else(|| {
                 plan.created_tables()
                     .iter()
@@ -178,6 +187,7 @@ pub(super) fn save(
         physical_context: Some(context.clone()),
         physical_binding: Some(context.binding(source)?),
         structural: structural.map(|plan| plan.recovery.clone()),
+        populated: populated.map(|plan| plan.recovery.clone()),
     };
     // A recovery directory is complete only when this file exists and all
     // referenced binary ranges validate. No existing artifact is overwritten.
@@ -200,6 +210,7 @@ pub(super) struct Recovery {
     pub physical_context: Option<PhysicalContext>,
     pub output_schema: Vec<u8>,
     pub structural: Option<empty::Recovery>,
+    pub populated: Option<populated::Recovery>,
 }
 
 pub(super) fn seal(dir: &Path, created: &[TableState]) -> Result<()> {
@@ -264,8 +275,9 @@ fn unpack_rows(file: &mut File, source: Vec<Row>) -> Result<Vec<StoredRow>> {
 pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     let legacy = manifest.format == "ibcmd-postgres-first-recovery-v1";
+    let resident = manifest.format == "ibcmd-postgres-retained-recovery-v3";
     ensure!(
-        legacy || manifest.format == "ibcmd-postgres-publication-recovery-v2",
+        legacy || resident || manifest.format == "ibcmd-postgres-publication-recovery-v2",
         "unsupported PostgreSQL recovery format"
     );
     let mut file = File::open(dir.join("rows.pack"))?;
@@ -311,6 +323,23 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         );
     }
     let output_schema = blob(&mut file, &manifest.output_schema)?;
+    ensure!(
+        resident == manifest.populated.is_some()
+            && !(manifest.populated.is_some() && manifest.structural.is_some()),
+        "recovery physical strategy differs from format"
+    );
+    if let Some(populated) = &manifest.populated {
+        populated.validate(
+            &source,
+            &output_schema,
+            manifest.output_fingerprint,
+            &manifest
+                .physical_context
+                .as_ref()
+                .context("retained recovery lacks physical binding")?
+                .binding(&source)?,
+        )?;
+    }
     if let Some(structural) = &manifest.structural {
         ensure!(!legacy, "legacy recovery has structural operations");
         structural.require_binding(
@@ -357,9 +386,15 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         .cloned()
         .chain(
             manifest
-                .structural
+                .populated
                 .as_ref()
-                .map(|structural| structural.names())
+                .map(|p| p.names())
+                .or_else(|| {
+                    manifest
+                        .structural
+                        .as_ref()
+                        .map(|structural| structural.names())
+                })
                 .unwrap_or_default(),
         )
         .collect::<std::collections::BTreeSet<_>>();
@@ -381,5 +416,6 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         physical_context: manifest.physical_context,
         output_schema,
         structural: manifest.structural,
+        populated: manifest.populated,
     })
 }

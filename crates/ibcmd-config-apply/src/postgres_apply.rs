@@ -6,12 +6,13 @@ mod context;
 mod empty;
 mod index_types;
 mod physical;
+mod populated;
 mod recovery;
 mod shape;
 
 use std::path::PathBuf;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::postgres::Renderer;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
 use serde::Serialize;
@@ -46,6 +47,8 @@ pub struct Report {
     pub rebuilt_tables: usize,
     pub recovery_dir: Option<PathBuf>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_generation: Option<String>,
 }
 
 pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
@@ -66,6 +69,7 @@ struct Preview {
     plan: portable::PublicationPlan,
     physical_binding: String,
     structural_binding: Option<[u8; 32]>,
+    populated: bool,
 }
 
 enum Attempt {
@@ -83,8 +87,13 @@ fn attempt(
     // public table before its first SELECT and binds its actual inventory.
     let discovered = physical::relations(connection)?;
     let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
+    let strict_catalogs = if preview.as_ref().is_some_and(|p| p.populated) {
+        populated::catalog_lockset()
+    } else {
+        catalog::PERSISTENT.to_vec()
+    };
     let mut transaction = if strict {
-        LockedSnapshot::begin_with_catalog_lockset(connection, &names, catalog::PERSISTENT)?
+        LockedSnapshot::begin_with_catalog_lockset(connection, &names, &strict_catalogs)?
     } else {
         LockedSnapshot::begin_with_full_inventory(connection, &names)?
     };
@@ -110,6 +119,7 @@ fn attempt(
         rebuilt_tables: 0,
         recovery_dir: None,
         warnings: Vec::new(),
+        retained_generation: None,
     };
     if report.nothing_to_apply {
         transaction.commit(|_, _| Ok(()))?;
@@ -146,7 +156,18 @@ fn attempt(
     plan.require_context_binding(&context.binding(transaction.snapshot())?)?;
     let bound = physical::identifier_bound(transaction.connection())?;
     let renderer = Renderer::new(bound)?;
-    let mut structural = {
+    let mut populated = {
+        let (source, connection) = transaction.snapshot_connection();
+        populated::Prepared::prepare(
+            connection,
+            source,
+            &plan,
+            &context.binding(source)?,
+            &discovered,
+            &renderer,
+        )?
+    };
+    let mut structural = if populated.is_none() {
         let (source, connection) = transaction.snapshot_connection();
         empty::Prepared::prepare(
             connection,
@@ -156,15 +177,18 @@ fn attempt(
             &discovered,
             &renderer,
         )?
+    } else {
+        None
     };
-    if structural.is_none() {
+    if structural.is_none() && populated.is_none() {
         plan.require_no_structural_operations()?;
     }
 
     if !strict && catalog::required(&plan) {
-        let structural_binding = structural
+        let structural_binding = populated
             .as_ref()
-            .map(|prepared| prepared.source_binding());
+            .map(|p| p.binding())
+            .or_else(|| structural.as_ref().map(|p| p.source_binding()));
         // No artifact, DDL or service write has occurred. Roll back this
         // read-only plan; only a new protected snapshot may publish it.
         drop(transaction);
@@ -172,19 +196,25 @@ fn attempt(
             plan,
             physical_binding,
             structural_binding,
+            populated: populated.is_some(),
         })));
     }
     if strict {
-        catalog::require(&transaction)?;
+        transaction.require_catalog_lockset(&strict_catalogs)?;
         ensure!(
             previous_structural
                 == Some(
-                    structural
+                    populated
                         .as_ref()
-                        .map(|prepared| prepared.source_binding())
+                        .map(|p| p.binding())
+                        .or_else(|| structural.as_ref().map(|p| p.source_binding()))
                 ),
             "PostgreSQL structural physical source changed after read-only preview"
         );
+    }
+
+    if strict && catalog::required(&plan) {
+        populated::require_resolved_generation(transaction.connection())?;
     }
 
     for table in plan.created_tables() {
@@ -196,13 +226,19 @@ fn attempt(
         renderer.create_table(table, "NG")?;
     }
     if catalog::required(&plan) {
-        let tables = structural
+        let tables = populated
             .as_ref()
-            .map(|prepared| prepared.tables.as_slice())
+            .map(|p| p.tables.as_slice())
+            .or_else(|| {
+                structural
+                    .as_ref()
+                    .map(|prepared| prepared.tables.as_slice())
+            })
             .unwrap_or(plan.created_tables());
-        let replaced = structural
+        let replaced = populated
             .as_ref()
-            .map(|prepared| prepared.replaced())
+            .map(|p| p.recovery.names())
+            .or_else(|| structural.as_ref().map(|prepared| prepared.replaced()))
             .unwrap_or_default();
         catalog::reserve_types(transaction.connection(), tables, &replaced, true)?;
     }
@@ -217,20 +253,27 @@ fn attempt(
         &preserved,
         &context,
         structural.as_ref(),
+        populated.as_ref(),
     )?;
     report.recovery_dir = Some(recovery.clone());
     report.generation = Some(plan.generation().to_string());
-    report.created_tables = structural
+    report.retained_generation = populated.as_ref().map(|p| p.namespace_name());
+    report.created_tables = populated
         .as_ref()
-        .map(|plan| plan.created.len())
+        .map(|p| p.recovery.created.len())
+        .or_else(|| structural.as_ref().map(|plan| plan.created.len()))
         .unwrap_or(plan.created_tables().len());
-    report.rebuilt_tables = structural
+    report.rebuilt_tables = populated
         .as_ref()
-        .map(|plan| plan.replaced().len())
+        .map(|p| p.recovery.before.len())
+        .or_else(|| structural.as_ref().map(|plan| plan.replaced().len()))
         .unwrap_or(0);
     if let Some(structure) = &mut structural {
         let (source, connection) = transaction.snapshot_connection();
         structure.execute(connection, source, &renderer)?;
+    }
+    if let Some(structure) = &mut populated {
+        structure.execute(transaction.connection(), &renderer)?;
     }
     for table in plan.created_tables() {
         crate::cancel::check()?;
@@ -251,10 +294,12 @@ fn attempt(
         &context,
         &renderer,
         structural.as_ref(),
+        populated.as_ref(),
     )?;
-    let touched = structural
+    let touched = populated
         .as_ref()
-        .map(|plan| plan.touched())
+        .map(|p| p.recovery.touched.clone())
+        .or_else(|| structural.as_ref().map(|plan| plan.touched()))
         .unwrap_or_else(|| {
             plan.created_tables()
                 .iter()
@@ -269,6 +314,9 @@ fn attempt(
     if let Some(structure) = &structural {
         structure.seal(&recovery)?;
     }
+    if let Some(structure) = &populated {
+        structure.seal(&recovery)?;
+    }
     report.active_rows = plan.output().active.len();
     report.params_rows = plan.output().params.len();
     report.files_rows = plan.output().files.len();
@@ -277,7 +325,14 @@ fn attempt(
         drop(transaction);
     } else {
         transaction.commit(|connection, _| {
-            verify(connection, &plan, &context, &renderer, structural.as_ref())
+            verify(
+                connection,
+                &plan,
+                &context,
+                &renderer,
+                structural.as_ref(),
+                populated.as_ref(),
+            )
         })?;
         report.executed = true;
     }
@@ -308,6 +363,7 @@ fn verify(
     context: &PhysicalContext,
     renderer: &Renderer,
     structural: Option<&empty::Prepared>,
+    populated: Option<&populated::Prepared>,
 ) -> Result<()> {
     crate::cancel::check()?;
     let actual = read(connection)?;
@@ -321,10 +377,19 @@ fn verify(
         .iter()
         .map(|table| table.name.to_ascii_lowercase())
         .collect::<Vec<_>>();
-    let names = structural.map(|plan| plan.created.clone()).unwrap_or(names);
-    let replaced = structural.map(|plan| plan.replaced()).unwrap_or_default();
+    let names = populated
+        .map(|p| p.recovery.created.clone())
+        .or_else(|| structural.map(|p| p.created.clone()))
+        .unwrap_or(names);
+    let replaced = populated
+        .map(|p| p.recovery.names())
+        .or_else(|| structural.map(|p| p.replaced()))
+        .unwrap_or_default();
     context.verify_transition(connection, &names, &replaced)?;
     if let Some(structure) = structural {
+        structure.verify(connection, renderer)?;
+    }
+    if let Some(structure) = populated {
         structure.verify(connection, renderer)?;
     }
 
@@ -346,6 +411,9 @@ fn recover_on(
     artifact: &std::path::Path,
     recovery: &recovery::Recovery,
 ) -> Result<()> {
+    if recovery.populated.is_some() {
+        return resident_on(connection, artifact, recovery, false);
+    }
     let names = physical::relations(connection)?;
     let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
     let destructive = !recovery.created.is_empty()
@@ -432,6 +500,87 @@ fn recover_on(
         }
         Ok(())
     })
+}
+
+/// Discard a verified resident original generation after accepting publication.
+/// The artifact remains an audit record, but exact recovery then is unavailable.
+pub fn finalize(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
+    let recovery = recovery::load(artifact)?;
+    ensure!(
+        recovery.populated.is_some(),
+        "publication has no retained PostgreSQL generation to finalize"
+    );
+    client.with_session(|connection| resident_on(connection, artifact, &recovery, true))
+}
+
+fn resident_on(
+    connection: &mut PgConnection,
+    artifact: &std::path::Path,
+    recovery: &recovery::Recovery,
+    finalize: bool,
+) -> Result<()> {
+    let structure = recovery
+        .populated
+        .as_ref()
+        .context("resident recovery strategy missing")?;
+    let names = physical::relations(connection)?;
+    let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let private = structure.private_relations()?;
+    let catalogs = populated::catalog_lockset();
+    let mut tx =
+        LockedSnapshot::begin_with_generation_lockset(connection, &refs, &private, &catalogs)?;
+    tx.require_private_lockset(&private)?;
+    tx.require_catalog_lockset(&catalogs)?;
+    ensure!(
+        physical::relations(tx.connection())? == names,
+        "PostgreSQL public inventory changed before resident generation operation"
+    );
+    physical::canonical_output(tx.connection())?;
+    populated::require_no_event_hooks(tx.connection())?;
+    if !finalize {
+        recovery.require_postimage(tx.snapshot())?;
+    }
+    physical::require_core_layout(tx.connection())?;
+    let context = recovery
+        .physical_context
+        .as_ref()
+        .context("resident recovery physical context missing")?;
+    let renderer = Renderer::new(physical::identifier_bound(tx.connection())?)?;
+    if finalize {
+        context.verify_finalization(tx.connection(), &recovery.created, &structure.names())?;
+        physical::verify_metadata(tx.connection(), &recovery.created_states)?;
+        let post = structure.finalization_image(
+            tx.connection(),
+            artifact,
+            &recovery.source,
+            &recovery.output_schema,
+        )?;
+        let current = populated::FinalizationImage::read(tx.connection())?;
+        structure.finalize(tx.connection(), &post, &renderer)?;
+        tx.commit(|c, _| {
+            context.verify_finalization(c, &recovery.created, &structure.names())?;
+            current.require_current(c)
+        })
+    } else {
+        context.verify_transition(tx.connection(), &recovery.created, &structure.names())?;
+        physical::verify_preserved(tx.connection(), &recovery.created_states)?;
+        let post = structure.postimage(
+            tx.connection(),
+            artifact,
+            &recovery.source,
+            &recovery.output_schema,
+        )?;
+        structure.restore(tx.connection(), &post, &recovery.source, &renderer)?;
+        physical::write(tx.connection(), &recovery.source)?;
+        tx.commit(|c, _| {
+            ensure!(
+                read(c)?.fingerprint()? == recovery.source.fingerprint()?,
+                "resident PostgreSQL recovery did not restore complete source"
+            );
+            context.verify(c, &[])?;
+            physical::verify_preserved(c, &recovery.preserved)
+        })
+    }
 }
 
 #[cfg(test)]

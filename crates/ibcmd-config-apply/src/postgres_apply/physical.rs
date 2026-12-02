@@ -12,6 +12,7 @@ use ibcmd_restructure::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::snapshot::postgres::RelationName;
 use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 use crate::sql::{
     SqlParam,
@@ -62,6 +63,61 @@ pub(super) fn relations(connection: &mut PgConnection) -> Result<BTreeSet<String
         },
     )?;
     Ok(names)
+}
+
+pub(super) fn relation_identities(connection: &mut PgConnection) -> Result<Vec<serde_json::Value>> {
+    let mut values = Vec::new();
+    query_on(
+        connection,
+        "SELECT json_build_object('schema',n.nspname,'namespace',n.oid::bigint,'name',c.relname,'oid',c.oid::bigint,'kind',c.relkind,'rowtype',c.reltype::bigint,'arraytype',coalesce(r.typarray,0)::bigint,'filenode',c.relfilenode::bigint,'toast',c.reltoastrelid::bigint)::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_type r ON r.oid=c.reltype WHERE n.nspname='public' AND c.relkind IN('r','p','f','v','m') ORDER BY c.relname",
+        &[],
+        &mut |mut row| {
+            values.push(serde_json::from_str(&row.take_text(0)?)?);
+            Ok(())
+        },
+    )?;
+    Ok(values)
+}
+
+/// Database-resident lease binding excludes data, so ordinary writes remain
+/// admissible, but includes exact identities and every persistent definition.
+pub(super) fn generation_identity(connection: &mut PgConnection) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&relation_identities(connection)?)?);
+    for name in relations(connection)? {
+        let bytes = serde_json::to_vec(&(&name, definition(connection, &name)?))?;
+        hash.update(u64::try_from(bytes.len())?.to_le_bytes());
+        hash.update(bytes);
+    }
+    Ok(hash.finalize().into())
+}
+
+pub(super) fn plain_relations(connection: &mut PgConnection) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    query_on(
+        connection,
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' ORDER BY c.relname",
+        &[],
+        &mut |mut r| {
+            names.push(r.take_text(0)?);
+            Ok(())
+        },
+    )?;
+    Ok(names)
+}
+
+pub(super) fn verify_metadata(
+    connection: &mut PgConnection,
+    expected: &[TableState],
+) -> Result<()> {
+    for before in expected {
+        ensure!(
+            before.definition == definition(connection, &before.name)?,
+            "PostgreSQL persistent public definition changed: {}",
+            before.name
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -121,7 +177,14 @@ pub(super) fn core_definitions(connection: &mut PgConnection) -> Result<Vec<Core
 }
 
 fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
-    let relation = qualified(name)?;
+    definition_at(connection, &RelationName::public(name)?)
+}
+
+pub(super) fn definition_at(
+    connection: &mut PgConnection,
+    name: &RelationName,
+) -> Result<Definition> {
+    let relation = name.quoted()?;
     let mut values = Vec::new();
     query_on(connection, "SELECT json_build_object(
       'columns', (SELECT coalesce(json_agg(json_build_object('name',a.attname,'ty',format_type(a.atttypid,a.atttypmod),'not_null',a.attnotnull,'default',pg_get_expr(d.adbin,d.adrelid),'storage',a.attstorage,'identity',a.attidentity,'generated',a.attgenerated) ORDER BY a.attnum),'[]'::json) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
@@ -135,7 +198,7 @@ fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
         'constraints',(SELECT json_agg(json_build_object('name',k.conname,'definition',pg_get_constraintdef(k.oid)) ORDER BY k.conname) FROM pg_constraint k WHERE k.conrelid=c.oid)))::text FROM pg_class c WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&relation)], &mut |mut row| { values.push(serde_json::from_str(&row.take_text(0)?)?); Ok(()) })?;
     ensure!(
         values.len() == 1,
-        "missing PostgreSQL table definition {name}"
+        "missing PostgreSQL table definition {relation}"
     );
     let mut value: Definition = values.remove(0);
     value.index_types = Some(super::index_types::read(connection, &relation)?);
@@ -350,35 +413,45 @@ pub(super) struct TableState {
 
 pub(super) fn state(connection: &mut PgConnection, name: &str) -> Result<TableState> {
     let definition = definition(connection, name)?;
-    let mut hashes = BTreeMap::<[u8; 32], u64>::new();
-    let mut rows = 0u64;
-    query_on(
+    let (rows, digest) = row_digest(
         connection,
         &format!("SELECT row_to_json(t)::text FROM {} t", qualified(name)?),
         &[],
-        &mut |mut row| {
-            crate::cancel::check()?;
-            let text = row.take_text(0)?;
-            *hashes
-                .entry(Sha256::digest(text.as_bytes()).into())
-                .or_default() += 1;
-            rows = rows
-                .checked_add(1)
-                .context("PostgreSQL row count overflow")?;
-            Ok(())
-        },
     )?;
+    Ok(TableState {
+        name: name.into(),
+        definition,
+        rows,
+        digest,
+    })
+}
+
+/// Shared multiset fingerprint for backend-owned row projections. SQL is
+/// constructed from typed plans/names by the caller, never recovery text.
+pub(super) fn row_digest(
+    connection: &mut PgConnection,
+    sql: &str,
+    params: &[SqlParam<'_>],
+) -> Result<(u64, [u8; 32])> {
+    let mut hashes = BTreeMap::<[u8; 32], u64>::new();
+    let mut rows = 0u64;
+    query_on(connection, sql, params, &mut |mut row| {
+        crate::cancel::check()?;
+        let text = row.take_text(0)?;
+        *hashes
+            .entry(Sha256::digest(text.as_bytes()).into())
+            .or_default() += 1;
+        rows = rows
+            .checked_add(1)
+            .context("PostgreSQL row count overflow")?;
+        Ok(())
+    })?;
     let mut digest = Sha256::new();
     for (hash, count) in hashes {
         digest.update(hash);
         digest.update(count.to_le_bytes());
     }
-    Ok(TableState {
-        name: name.into(),
-        definition,
-        rows,
-        digest: digest.finalize().into(),
-    })
+    Ok((rows, digest.finalize().into()))
 }
 
 pub(super) fn preserved(
@@ -491,7 +564,21 @@ pub(super) fn verify_created(
         "new PostgreSQL table is not empty: {}",
         table.name
     );
-    let actual = definition(connection, &physical_name)?;
+    verify_structure_at(
+        connection,
+        table,
+        renderer,
+        &RelationName::public(&physical_name)?,
+    )
+}
+
+pub(super) fn verify_structure_at(
+    connection: &mut PgConnection,
+    table: &PhysicalTable,
+    renderer: &Renderer,
+    relation: &RelationName,
+) -> Result<()> {
+    let actual = definition_at(connection, relation)?;
     ensure!(
         actual.columns.len() == table.columns.len()
             && actual.triggers == 0

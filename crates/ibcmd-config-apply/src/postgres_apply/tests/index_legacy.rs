@@ -1,6 +1,5 @@
 use super::super::*;
 use crate::sql::postgres::PgTarget;
-use anyhow::Context as _;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 use std::{
     fs,

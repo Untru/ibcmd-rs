@@ -73,6 +73,7 @@ pub mod native_export_status;
 pub mod parallel;
 pub mod plan;
 pub mod platform;
+pub mod postgres_config_finalize;
 pub mod postgres_config_recover;
 mod postgres_infobase;
 #[cfg(feature = "platform-oracle")]

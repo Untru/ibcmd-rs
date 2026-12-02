@@ -1,5 +1,6 @@
 //! Backend catalog witnesses for exact typed empty-table restoration.
 use super::physical;
+use crate::snapshot::postgres::RelationName;
 use crate::sql::{
     SqlParam,
     postgres::{PgConnection, query_on},
@@ -84,8 +85,61 @@ pub(super) fn raw_catalog(connection: &mut PgConnection, qualified: &str) -> Res
 }
 
 pub(super) fn read(connection: &mut PgConnection, model: &PhysicalTable) -> Result<Facts> {
+    read_at(
+        connection,
+        model,
+        &RelationName::public(&model.name.to_ascii_lowercase())?,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NamespaceMove<'a> {
+    pub source_schema: &'a str,
+    pub source_oid: i64,
+    pub destination_schema: &'a str,
+    pub destination_oid: i64,
+}
+
+pub(super) fn read_at(
+    connection: &mut PgConnection,
+    model: &PhysicalTable,
+    relation: &RelationName,
+) -> Result<Facts> {
+    let facts = read_catalog_at(connection, model, relation)?;
+    facts.validate_restore()?;
+    Ok(facts)
+}
+
+/// A private generation may have index-owned types still in its original
+/// namespace. Only the exact source/rename/namespace proof admits that state.
+pub(super) fn read_retained(
+    connection: &mut PgConnection,
+    model: &PhysicalTable,
+    relation: &RelationName,
+    original: &Facts,
+    renames: &BTreeMap<String, String>,
+    movement: NamespaceMove<'_>,
+) -> Result<Facts> {
+    ensure!(
+        relation.schema() == movement.destination_schema,
+        "retained reader destination differs from its namespace proof"
+    );
+    let facts = read_catalog_at(connection, model, relation)?;
+    original.require_retained_move(&facts, renames, movement)?;
+    Ok(facts)
+}
+
+fn read_catalog_at(
+    connection: &mut PgConnection,
+    model: &PhysicalTable,
+    relation: &RelationName,
+) -> Result<Facts> {
     let name = model.name.to_ascii_lowercase();
-    let mut shape = raw_catalog(connection, &physical::qualified(&name)?)?;
+    ensure!(
+        name == relation.name(),
+        "structural relation differs from typed table model"
+    );
+    let mut shape = raw_catalog(connection, &relation.quoted()?)?;
     let mut storage = Vec::new();
     for column in shape
         .get_mut("columns")
@@ -179,7 +233,7 @@ pub(super) fn read(connection: &mut PgConnection, model: &PhysicalTable) -> Resu
             "primary constraint/index identity differs"
         );
     }
-    let index_types = super::index_types::read(connection, &physical::qualified(&name)?)?;
+    let index_types = super::index_types::read(connection, &relation.quoted()?)?;
     let facts = Facts {
         name,
         shape,
@@ -188,7 +242,6 @@ pub(super) fn read(connection: &mut PgConnection, model: &PhysicalTable) -> Resu
         constraints,
         index_types,
     };
-    facts.validate_restore()?;
     Ok(facts)
 }
 
@@ -348,6 +401,131 @@ pub(super) fn restore_names_storage(
     Ok(())
 }
 impl Facts {
+    pub(super) fn index_identities(&self) -> &[super::index_types::IndexIdentity] {
+        &self.index_types
+    }
+
+    /// Prove the supported SET SCHEMA plus leased index-name operation. All
+    /// owned OIDs, type namespaces, ACLs and other properties remain exact.
+    pub(super) fn require_retained_move(
+        &self,
+        other: &Self,
+        renames: &BTreeMap<String, String>,
+        movement: NamespaceMove<'_>,
+    ) -> Result<()> {
+        self.validate_restore()?;
+        ensure!(
+            self.name == other.name
+                && self.storage == other.storage
+                && self.constraints == other.constraints,
+            "retained move changed names, storage or constraints"
+        );
+        let required = self
+            .index_types
+            .iter()
+            .filter(|i| i.reltype != 0)
+            .map(|i| i.name.clone())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            renames.keys().cloned().collect::<BTreeSet<_>>() == required
+                && renames.values().collect::<BTreeSet<_>>().len() == renames.len(),
+            "retained index rename inventory differs from actual typed source"
+        );
+        let mut expected = self.clone();
+        for (_, name) in &mut expected.indexes {
+            if let Some(to) = renames.get(name) {
+                quote(to)?;
+                name.clone_from(to);
+            }
+        }
+        for index in &mut expected.index_types {
+            index.require_linkage()?;
+            ensure!(
+                index.namespace == movement.source_oid && index.schema == movement.source_schema,
+                "original index namespace differs from move source"
+            );
+            index.namespace = movement.destination_oid;
+            index.schema = movement.destination_schema.into();
+            if let Some(to) = renames.get(&index.name) {
+                ensure!(
+                    !index.primary,
+                    "unrepresented constraint-coupled index type move"
+                );
+                let row = index
+                    .row
+                    .as_mut()
+                    .context("leased source row type missing")?;
+                let array = index
+                    .array
+                    .as_mut()
+                    .context("leased source array type missing")?;
+                row.catalog["typname"] = Value::String(to.clone());
+                array.catalog["typname"] = Value::String(format!("_{to}"));
+                index.name.clone_from(to);
+                index.canonical_array = format!("_{to}");
+            }
+        }
+        for index in &other.index_types {
+            index.require_linkage()?;
+        }
+        ensure!(
+            expected.indexes == other.indexes && expected.index_types == other.index_types,
+            "retained index/class/type identity, namespace, owner, ACL or annotation changed"
+        );
+        let normalize = |facts: &Self, schema: &str, oid: i64| -> Result<Value> {
+            ensure!(
+                u32::try_from(oid).is_ok_and(|v| v > 0),
+                "invalid PostgreSQL namespace identity"
+            );
+            let mut shape = facts.shape.clone();
+            let identities = shape
+                .get_mut("rowtypes")
+                .and_then(Value::as_array_mut)
+                .context("missing retained type identities")?;
+            ensure!(
+                identities.len() == 2,
+                "incomplete retained row/array identities"
+            );
+            for identity in identities {
+                for field in ["namespace", "relation_namespace"] {
+                    let value = identity
+                        .get(field)
+                        .context("missing retained type namespace")?;
+                    let actual = value
+                        .as_i64()
+                        .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()));
+                    ensure!(
+                        actual == Some(oid),
+                        "retained type moved to an unexpected namespace"
+                    );
+                }
+                ensure!(
+                    text(identity, "schema")? == schema
+                        && text(identity, "relation_schema")? == schema,
+                    "retained type schema name differs"
+                );
+                let fields = identity
+                    .as_object_mut()
+                    .context("invalid retained type identity")?;
+                for field in [
+                    "namespace",
+                    "relation_namespace",
+                    "schema",
+                    "relation_schema",
+                ] {
+                    fields.remove(field);
+                }
+            }
+            Ok(shape)
+        };
+        ensure!(
+            normalize(&expected, movement.source_schema, movement.source_oid)?
+                == normalize(other, movement.destination_schema, movement.destination_oid)?,
+            "retained PostgreSQL move changed persistent physical facts"
+        );
+        Ok(())
+    }
+
     fn index_witness(&self) -> Result<Vec<Value>> {
         ensure!(
             self.index_types.len() == self.indexes.len(),

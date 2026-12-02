@@ -164,65 +164,15 @@ impl Prepared {
         inventory: &BTreeSet<String>,
         renderer: &Renderer,
     ) -> Result<Option<Self>> {
-        let Some(structure) = plan.structural_plan() else {
+        let Some(layout) =
+            super::populated::layout::Layout::prepare(source, plan, inventory, renderer)?
+        else {
             return Ok(None);
         };
-        ensure!(
-            plan.created_tables().is_empty(),
-            "mixed bootstrap and structural physical plans"
-        );
-        ensure!(
-            structure.method == crate::restructure::plan::Method::Rebuild
-                && structure
-                    .objects
-                    .iter()
-                    .all(|object| object.alter.is_empty()),
-            "unconsumed non-rebuild structural operations"
-        );
-        let old = models(&source.published_schema)?;
-        let new = models(&plan.output().published_schema)?;
-        let mut tables = Vec::new();
         let mut before = Vec::new();
-        let mut created = BTreeSet::new();
-        let mut touched = BTreeSet::new();
-        for operation in structure.tables() {
-            let name = operation.table.name.to_ascii_lowercase();
-            ensure!(
-                touched.insert(name.clone()),
-                "duplicate structural table operation"
-            );
-            let table = new
-                .get(&name)
-                .context("planned table missing from new schema")?;
-            ensure!(
-                table.columns == operation.table.columns
-                    && table.inline_pk == operation.table.inline_pk
-                    && table.implicit_prefix == operation.table.implicit_prefix,
-                "structural table differs from canonical schema"
-            );
-            ensure!(
-                !inventory.contains(&format!("{name}ng")),
-                "PostgreSQL new-generation table already exists"
-            );
-            renderer.create_table(table, "NG")?;
-            if operation.create {
-                ensure!(
-                    !old.contains_key(&name) && !inventory.contains(&name),
-                    "new structural table already exists"
-                );
-                created.insert(name.clone());
-            } else {
-                let original = old
-                    .get(&name)
-                    .context("rebuilt table missing from old schema")?;
-                ensure!(
-                    inventory.contains(&name),
-                    "missing native PostgreSQL application table"
-                );
-                ensure!(
-                    operation.old_columns == original.columns,
-                    "structural source column model differs"
-                );
+        for table in &layout.tables {
+            if let Some(original) = &table.old {
+                let name = original.name.to_ascii_lowercase();
                 ensure!(
                     physical::row_count(connection, &name)? == 0,
                     "populated PostgreSQL structural migration is not yet measured: {name}"
@@ -230,30 +180,12 @@ impl Prepared {
                 physical::verify_created(connection, original, renderer)?;
                 before.push(shape::read(connection, original)?);
             }
-            tables.push(table.clone());
         }
-        ensure!(
-            old.keys().all(|name| new.contains_key(name)),
-            "unconsumed table removal in structural schema"
-        );
-        ensure!(
-            new.keys()
-                .filter(|name| !old.contains_key(*name))
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                == created,
-            "unconsumed table creation in structural schema"
-        );
-        ensure!(
-            old.iter()
-                .all(|(name, table)| new.get(name) == Some(table) || touched.contains(name)),
-            "unconsumed physical schema change"
-        );
         let binding = Recovery::digest(&before, binding)?;
         Ok(Some(Self {
-            tables,
+            tables: layout.tables.into_iter().map(|table| table.new).collect(),
             recovery: Recovery { before, binding },
-            created: created.into_iter().collect(),
+            created: layout.created,
             after: Vec::new(),
         }))
     }

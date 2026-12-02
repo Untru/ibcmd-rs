@@ -209,6 +209,8 @@ pub enum Commands {
     MssqlConfigApply(MssqlConfigApplyArgs),
     /// Restore an unchanged own PostgreSQL publication from its guarded recovery artifact.
     PostgresConfigRecover(crate::postgres_config_recover::PostgresConfigRecoverArgs),
+    /// Discard a verified resident original PostgreSQL generation after acceptance.
+    PostgresConfigFinalize(crate::postgres_config_recover::PostgresConfigRecoverArgs),
     /// Compile, stage, and publish one existing module or managed form without native ibcmd.
     MssqlApplySourceChange(MssqlApplySourceChangeArgs),
     /// Restructure the tables of a catalog that got new attributes in the staged

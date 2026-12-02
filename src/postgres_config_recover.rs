@@ -31,6 +31,13 @@ pub struct PostgresConfigRecoverArgs {
 }
 
 pub fn run(args: &PostgresConfigRecoverArgs) -> Result<()> {
+    ibcmd_config_apply::postgres_apply::recover(&client(args)?, &args.artifact)?;
+    // Deliberately report no connection configuration or credential values.
+    println!("{{\"operation\":\"postgres-config-recover\",\"restored\":true}}");
+    Ok(())
+}
+
+pub(crate) fn client(args: &PostgresConfigRecoverArgs) -> Result<PgClient> {
     let config = resolve_connection(ConnectionRequest {
         settings: args.settings.as_deref(),
         native_config: args.native_config.as_deref(),
@@ -49,8 +56,5 @@ pub fn run(args: &PostgresConfigRecoverArgs) -> Result<()> {
     let target = config
         .postgres()?
         .context("PostgreSQL recovery target required")?;
-    ibcmd_config_apply::postgres_apply::recover(&PgClient::new(target), &args.artifact)?;
-    // Deliberately report no connection configuration or credential values.
-    println!("{{\"operation\":\"postgres-config-recover\",\"restored\":true}}");
-    Ok(())
+    Ok(PgClient::new(target))
 }

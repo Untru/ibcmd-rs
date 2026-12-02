@@ -135,6 +135,81 @@ not acquire these stronger catalog locks.
 - **THEN** it SHALL refuse before CREATE can displace the unrelated automatic array
 - **AND** preserved definitions SHALL also verify raw type identities before commit.
 
+### Requirement: Populated PostgreSQL S1 publication preserves typed data and version semantics
+
+An admitted populated migration SHALL consume the existing shared conservative
+decision, complete typed engine plan and source/default mappings. PostgreSQL
+lowering SHALL operate on typed tables, columns, values and predicates, never
+translate another backend's SQL or duplicate its metadata/default codec.
+Schema, names, all service caches, configuration generation and application
+data SHALL be published in the same protected transaction with complete
+source and physical bindings and checked postimages.
+
+Native PostgreSQL measurements SHALL determine the observable record-version
+and default rules. In particular the physical version column and system xmin
+SHALL NOT be treated as SQL Server rowversion. A recovery result SHALL state
+which measured application values and observable versions it restores;
+renewed or non-restorable version state SHALL never be reported as exact.
+Any unsupported mapping or unproved destructive version transition SHALL
+refuse before publication. These are unfinished implementation boundaries,
+not completion of the general populated-migration acceptance.
+
+#### Scenario: Widening a populated string attribute
+
+- **GIVEN** a genuine shared S1 widening plan and at least one valid application record in the affected table
+- **WHEN** the PostgreSQL executor applies the measured typed operation
+- **THEN** all source values and unrelated records SHALL be preserved and the widened schema/service generation SHALL commit together
+- **AND** observable record-version behavior SHALL match the measured PostgreSQL rule and be bound in the postimage.
+
+#### Scenario: A newly added typed default
+
+- **GIVEN** a measured PostgreSQL default for the added column's logical type and item/folder predicate
+- **WHEN** a shared typed mapping supplies an absent value during migration
+- **THEN** the PostgreSQL lowerer SHALL use that measured rule while preserving every mapped existing cell
+- **AND** unknown date, reference, version or conditional-default semantics SHALL refuse without a guessed SQL Server encoding.
+
+#### Scenario: Recovery after a populated publication
+
+- **GIVEN** a sealed populated source and complete physical/data/version postimage
+- **WHEN** recovery verifies the current state under the catalog and application locks
+- **THEN** recovery SHALL be atomic and SHALL verify its declared value/version restoration contract before commit
+- **AND** a later record, value, version, schema or service change SHALL prevent an unqualified destructive restoration.
+
+### Requirement: Populated PostgreSQL recovery retains an owned original generation
+
+The original affected tables SHALL be retained without rewriting their rows
+in a typed, owned private recovery namespace. Before any mutation, required
+database/schema/object/catalog capabilities SHALL be checked without GRANT
+or role changes. The report and artifact SHALL explicitly identify the
+database-resident generation required for exact recovery. Its namespace,
+owner/ACL, table/type/index definitions, complete record multiplicity and
+raw row identity/version state SHALL be sealed and revalidated under the
+complete initial application/catalog locks.
+
+Where the installed PostgreSQL backend leaves an index's composite/array types
+in public during SET SCHEMA, only those typed source indexes MAY receive
+reserved lease names. Every unavoidable public type SHALL be explicitly
+reported and bound to its retained index OID, with complete identity,
+namespace, owner/ACL, comments and labels. Reservations SHALL protect both
+relation and type/automatic-array names before mutation; recovery SHALL
+reverse this supported rename exactly, and finalization SHALL leave no
+lease-owned public type behind. Application aliases and catalog writes SHALL
+NOT replace that typed lifecycle.
+
+#### Scenario: Exact original version recovery
+
+- **GIVEN** unchanged public postimages and the exact sealed retained original generation
+- **WHEN** populated recovery restores the original schema/service state and returns the original tables to their namespace atomically
+- **THEN** original application cells, table/type/index identities, ctid, xmin and physical version values SHALL be restored and checked
+- **AND** no INSERT-based reconstruction SHALL be mislabeled as original-MVCC-exact recovery.
+
+#### Scenario: Explicit retained-generation finalization
+
+- **GIVEN** a verified owned retained generation and an explicit finalization request through the own command/report contract
+- **WHEN** the caller elects to discard that rollback generation
+- **THEN** only its exact bound namespace/objects SHALL be removed under the required locks and the result SHALL state that exact recovery is no longer available
+- **AND** missing ownership, altered retained rows/definitions, unexpected objects or SQL supplied by an artifact SHALL never permit an unrelated destructive operation.
+
 ### Requirement: PostgreSQL index-owned types are part of physical publication
 
 All index-owned composite and automatic array types SHALL be read through one
