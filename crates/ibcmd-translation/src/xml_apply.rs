@@ -33,19 +33,7 @@ pub fn apply_xml_translations(
     let inventory = preview_selected(tree, projects, options, |kind| {
         kind != TranslationResourceKind::Module
     })?;
-    let mut languages = registered_languages(tree, options.format)?;
-    if let Some(base) = base {
-        for (code, name) in registered_languages(base, options.format)? {
-            languages.entry(code).or_insert(name);
-        }
-    }
-    for target in options.target_languages {
-        if !languages.contains_key(&target.to_ascii_lowercase()) {
-            return Err(format!(
-                "target language {target:?} has no registered Language object in the configuration or its supplied base"
-            ));
-        }
-    }
+    let languages = interface_languages(tree, base, options)?;
 
     let mut plans: BTreeMap<&str, FieldEdits<'_>> = BTreeMap::new();
     for edit in &inventory.entries {
@@ -100,6 +88,36 @@ pub fn apply_xml_translations(
         changed,
         inventory,
     })
+}
+
+/// Validate the same language registrations for previews and writes.
+pub fn validate_interface_languages(
+    tree: &SourceTree,
+    base: Option<&SourceTree>,
+    options: &PreviewOptions<'_>,
+) -> Result<(), String> {
+    interface_languages(tree, base, options).map(drop)
+}
+
+fn interface_languages(
+    tree: &SourceTree,
+    base: Option<&SourceTree>,
+    options: &PreviewOptions<'_>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut languages = registered_languages(tree, options.format)?;
+    if let Some(base) = base {
+        for (code, name) in registered_languages(base, options.format)? {
+            languages.entry(code).or_insert(name);
+        }
+    }
+    for target in options.target_languages {
+        if !languages.contains_key(&target.to_ascii_lowercase()) {
+            return Err(format!(
+                "target language {target:?} has no registered Language object in the configuration or its supplied base"
+            ));
+        }
+    }
+    Ok(languages)
 }
 
 pub(crate) fn registered_languages(

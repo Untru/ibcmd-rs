@@ -1173,6 +1173,7 @@ dependencies = [
  "ibcmd-restructure-engine",
  "ibcmd-schema",
  "ibcmd-sql",
+ "ibcmd-translation",
  "ibcmd-v8",
  "ibcmd-xml",
  "memchr",

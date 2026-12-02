@@ -14,6 +14,7 @@ mod directory;
 mod disk;
 mod extensions;
 mod interfaces;
+mod project_intent;
 mod provenance;
 mod translation_context;
 
@@ -21,10 +22,13 @@ pub use directory::{
     DirectoryConversion, DirectoryFileAccounting, DirectorySource, read_directory_project,
     read_directory_source,
 };
+pub use project_intent::{EdtProjectIntent, edt_project_intent};
 pub use translation_context::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
     nested_template_key_prefix, translation_resource, translation_resources,
 };
+
+pub const TRANSLATION_STORAGES_PATH: &str = ".settings/translation_storages.yml";
 
 #[derive(Clone, Debug)]
 pub struct ConversionOptions {

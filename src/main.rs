@@ -71,6 +71,18 @@ fn run() -> Result<()> {
                 std::process::exit(2);
             }
         },
+        Commands::Translate(args) => {
+            let json = args.json;
+            let report = ibcmd_rs::commands::translate::run(&args);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{report}");
+            }
+            if !report.ok {
+                std::process::exit(2);
+            }
+        }
         // The platform ibcmd's modes: its syntax, its messages, its exit codes.
         Commands::Infobase(args) => std::process::exit(ibcmd_rs::dropin::run_infobase(&args.args)),
         Commands::Help(args) => std::process::exit(ibcmd_rs::dropin::run_help(&args.args)),

@@ -97,6 +97,7 @@ mod root_command_interface;
 mod source_parity_matrix;
 mod source_three_way_oracle;
 mod template_fonts;
+mod translation_cli;
 mod xml_profiles;
 
 #[test]

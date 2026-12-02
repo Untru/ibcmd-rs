@@ -44,6 +44,7 @@ pub enum PreviewStatus {
     Unsupported,
     ReadError,
     InvalidTranslation,
+    PublicationBlocked,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
