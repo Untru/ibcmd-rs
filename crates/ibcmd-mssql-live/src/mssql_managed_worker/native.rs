@@ -848,6 +848,21 @@ pub fn retained_diagnostic(error: &anyhow::Error) -> Option<String> {
             "managed infobase read confirmation",
             "infobase read confirmation",
         ),
+        ("owned shutdown attestation", "cold attestation"),
+        (
+            "owned shutdown endpoint attestation",
+            "cold endpoint attestation",
+        ),
+        ("owned shutdown graph census", "cold graph census"),
+        (
+            "owned shutdown before-signal census",
+            "cold before-signal census",
+        ),
+        ("owned shutdown anchor stop", "cold anchor stop"),
+        ("owned shutdown descendant stop", "cold descendant stop"),
+        ("owned shutdown pipe proof", "cold pipe proof"),
+        ("owned shutdown terminal proof", "cold terminal proof"),
+        ("owned shutdown network close", "cold network close"),
     ];
     let mut stage = None;
     let mut timed_out = false;
@@ -1284,22 +1299,25 @@ impl OwnedRuntime for NativeRuntime {
         if self.failed
             || self.cold
             || !self.authenticated_boundary
+            || self.startup_deadline.is_some()
             || self.collectors.iter().any(|child| !child.terminal_proved())
         {
             bail!("unproved original administration/collector forbids owned shutdown");
         }
-        self.startup_deadline = Some(
-            Instant::now()
-                .checked_add(self.options.timeout)
-                .context("owned shutdown shared deadline overflow")?,
-        );
-        // A complete authenticated barrier and both endpoint censuses precede
-        // acquisition of any PROCESS_TERMINATE right.
-        let observation = self.observe()?;
+        const STOP_WAIT: Duration = Duration::from_secs(5);
+        // Attestation uses multiple authenticated reads. Each original child
+        // has its own command deadline; exhausting one still retains it.
+        // No process is signaled until the entire original graph is proved.
+        let observation = self.observe().context("owned shutdown attestation")?;
         require_sole_target_inventory(&observation, &self.binding, &self.admitted_load)?;
-        self.require_private_endpoint()?;
-        let first = self.shutdown_census()?;
-        let second = self.shutdown_census()?;
+        self.require_private_endpoint()
+            .context("owned shutdown endpoint attestation")?;
+        let first = self
+            .shutdown_census()
+            .context("owned shutdown graph census")?;
+        let second = self
+            .shutdown_census()
+            .context("owned shutdown graph census")?;
         let a = self.descendants(&first)?;
         let b = self.descendants(&second)?;
         self.console_tool.check()?;
@@ -1344,7 +1362,9 @@ impl OwnedRuntime for NativeRuntime {
             (true, self.binding.agent.clone()),
             (false, self.binding.ras.clone()),
         ] {
-            let rows = self.shutdown_census()?;
+            let rows = self
+                .shutdown_census()
+                .context("owned shutdown before-signal census")?;
             self.require_shutdown_members(&rows)?;
             self.console_tool.check()?;
             let row = rows
@@ -1352,7 +1372,6 @@ impl OwnedRuntime for NativeRuntime {
                 .find(|row| row.pid == expected.pid)
                 .context("original shutdown anchor census absent")?;
             journal.append("cold_direct_stop_intent", &expected)?;
-            let remaining = self.startup_remaining()?.min(Duration::from_secs(5));
             let anchor = if agent {
                 &mut self.agent
             } else {
@@ -1361,24 +1380,28 @@ impl OwnedRuntime for NativeRuntime {
             anchor
                 .as_mut()
                 .context("original shutdown anchor handle absent")?
-                .stop_exact(row, &expected, remaining)?;
+                .stop_exact(row, &expected, STOP_WAIT)
+                .context("owned shutdown anchor stop")?;
             journal.append("cold_direct_stop_confirmed", &expected)?;
         }
         // The agent cannot spawn replacements now. Descendants that exited
         // naturally are proved through their retained kernel handles.
         let pids: Vec<_> = self.shutdown_handles.keys().copied().collect();
         for pid in pids {
-            let rows = self.shutdown_census()?;
+            let rows = self
+                .shutdown_census()
+                .context("owned shutdown before-signal census")?;
             self.require_shutdown_members(&rows)?;
             self.console_tool.check()?;
-            let remaining = self.startup_remaining()?.min(Duration::from_secs(5));
             let handle = self
                 .shutdown_handles
                 .get(&pid)
                 .context("retained shutdown handle absent")?;
             if let Some(row) = rows.iter().find(|row| row.pid == pid) {
                 journal.append("cold_direct_stop_intent", &handle.identity)?;
-                handle.stop_exact(row, remaining)?;
+                handle
+                    .stop_exact(row, STOP_WAIT)
+                    .context("owned shutdown descendant stop")?;
                 journal.append("cold_direct_stop_confirmed", &handle.identity)?;
             } else {
                 handle.require_exited()?;
@@ -1388,29 +1411,25 @@ impl OwnedRuntime for NativeRuntime {
         // No descendant can still hold an inherited anchor pipe now. Only at
         // this point prove EOF; a failure remains unproved, never cold/undo.
         for anchor in [&mut self.agent, &mut self.ras] {
-            let remaining = self
-                .startup_deadline
-                .context("shutdown deadline missing")?
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(5));
-            if remaining.is_zero() {
-                bail!("owned shutdown deadline before pipe proof");
-            }
             anchor
                 .as_mut()
                 .context("original shutdown anchor absent")?
-                .completed(remaining)?;
+                .completed(STOP_WAIT)
+                .context("owned shutdown pipe proof")?;
         }
         self.cold = true;
-        self.require_cold()?;
-        self.startup_remaining()?;
+        self.require_cold()
+            .context("owned shutdown terminal proof")?;
         #[cfg(windows)]
         if let Some(protected) = &mut self.protected {
-            protected.network.close()?;
+            let deadline = super::command::deadline(None, self.options.timeout)?;
+            protected
+                .network
+                .close()
+                .context("owned shutdown network close")?;
+            super::child::require_deadline(deadline).context("owned shutdown network close")?;
             journal.append("protected_network_closed", ())?;
         }
-        self.startup_remaining()?;
-        self.startup_deadline = None;
         Ok(())
     }
 
