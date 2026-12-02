@@ -9633,19 +9633,21 @@ fn build_stage_source_objects_sql(
     }
 
     for (index, object) in metadata_objects.iter().enumerate() {
-        let metadata_blob_hex = sql_hex(&object.metadata_blob);
-        let error_number = 55001 + index;
-        sql.push_str(&format!(
-            "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+        if !object.metadata_blob.is_empty() {
+            let metadata_blob_hex = sql_hex(&object.metadata_blob);
+            let error_number = 55001 + index;
+            sql.push_str(&format!(
+                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
              SELECT N'{object_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {metadata_blob_len}, 0x{metadata_blob_hex}, PartNo\n\
              FROM Config\n\
              WHERE FileName = N'{object_id}' AND PartNo = 0;\n\
              IF @@ROWCOUNT <> 1 THROW {error_number}, 'Expected to insert metadata object row into ConfigSave', 1;\n",
-            object_id = quote_string(&object.object_id),
-            metadata_blob_len = object.metadata_blob.len(),
-            metadata_blob_hex = metadata_blob_hex,
-            error_number = error_number,
-        ));
+                object_id = quote_string(&object.object_id),
+                metadata_blob_len = object.metadata_blob.len(),
+                metadata_blob_hex = metadata_blob_hex,
+                error_number = error_number,
+            ));
+        }
         for (body_index, body) in object.body_rows.iter().enumerate() {
             let body_error_number = 55501 + index * 10 + body_index;
             push_insert_metadata_body_row_sql(&mut sql, body, body_error_number, index, body_index);
@@ -9653,22 +9655,24 @@ fn build_stage_source_objects_sql(
     }
 
     for (index, module) in common_modules.iter().enumerate() {
-        let metadata_blob_hex = sql_hex(&module.metadata_blob);
-        let module_blob_hex = sql_hex(&module.module_blob);
         let metadata_error = 56001 + index * 2;
-        let body_error = metadata_error + 1;
-        sql.push_str(&format!(
-            "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+        if module.stages_metadata_row() {
+            let metadata_blob_hex = sql_hex(&module.metadata_blob);
+            sql.push_str(&format!(
+                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
              SELECT N'{module_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {metadata_blob_len}, 0x{metadata_blob_hex}, PartNo\n\
              FROM Config\n\
              WHERE FileName = N'{module_id}' AND PartNo = 0;\n\
              IF @@ROWCOUNT <> 1 THROW {metadata_error}, 'Expected to insert common module metadata row into ConfigSave', 1;\n",
-            module_id = quote_string(&module.module_id),
-            metadata_blob_len = module.metadata_blob.len(),
-            metadata_blob_hex = metadata_blob_hex,
-            metadata_error = metadata_error,
-        ));
+                module_id = quote_string(&module.module_id),
+                metadata_blob_len = module.metadata_blob.len(),
+                metadata_blob_hex = metadata_blob_hex,
+                metadata_error = metadata_error,
+            ));
+        }
         if module.has_module_body {
+            let module_blob_hex = sql_hex(&module.module_blob);
+            let body_error = metadata_error + 1;
             sql.push_str(&format!(
                 "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
                  SELECT N'{module_body_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {module_blob_len}, 0x{module_blob_hex}, PartNo\n\
@@ -10211,7 +10215,8 @@ fn build_source_stage_batches_within(
         current_bytes += item_bytes;
         match item {
             SourceStageItem::Metadata(object) => {
-                current.row_count += 1 + object.body_rows.len();
+                current.row_count +=
+                    usize::from(!object.metadata_blob.is_empty()) + object.body_rows.len();
                 current.metadata_objects.push(object);
             }
             SourceStageItem::CommonModule(module) => {
@@ -11421,6 +11426,22 @@ mod tests {
             ["u1.0"]
         );
 
+        let batches = build_source_stage_batches(vec![staged], vec![], 500);
+        let batch = &batches[0];
+        let report = &source_stage_batch_reports(&batches)[0];
+        assert_eq!(report.expected_total_rows, 4);
+        let script = super::build_stage_source_objects_sql(
+            "test",
+            &batch.metadata_objects,
+            &[],
+            b"versions",
+            true,
+            true,
+            report.expected_total_rows,
+        );
+        assert!(!script.contains("SELECT N'u1'"));
+        assert!(script.contains("u1.0"));
+
         // Nothing differs: nothing is left.
         let mut delta = delta_stage::Delta::for_test(&[], &[], &[]);
         let mut unchanged = object();
@@ -11458,6 +11479,17 @@ mod tests {
         assert!(delta.trim_module(root, &mut edited, &HashSet::new(), &none));
         assert_eq!(edited.row_ids(), ["m1.0"]);
         assert_eq!(edited.row_count(), 1);
+        let script = super::build_stage_source_objects_sql(
+            "test",
+            &[],
+            &[edited],
+            b"versions",
+            true,
+            true,
+            4,
+        );
+        assert!(!script.contains("SELECT N'm1'"));
+        assert!(script.contains("SELECT N'm1.0'"));
 
         let mut delta = delta_stage::Delta::for_test(&["commonmodules/m.xml"], &[], &[]);
         let mut renamed = module();
