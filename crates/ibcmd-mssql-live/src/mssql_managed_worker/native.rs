@@ -665,11 +665,78 @@ pub fn create_with_startup_budget(
     }
 }
 
+fn listener_diagnostic(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<ListenerFailure>()
+        .map(ToString::to_string)
+}
+
+/// Classify a retained owner failure without rendering its error chain.
+#[doc(hidden)]
+pub fn retained_diagnostic(error: &anyhow::Error) -> Option<String> {
+    if let Some(listener) = listener_diagnostic(error) {
+        return Some(listener);
+    }
+    const DEADLINE_LABELS: &[&str] = &[
+        "managed child deadline; no signal sent",
+        "managed startup deadline expired; no admission or next command",
+        "infobase phase deadline expired; no late confirmation",
+        "infobase administrative deadline",
+        "original infobase COM thread did not exit",
+        "managed thin observer deadline exceeded",
+        "owned shutdown deadline before pipe proof",
+    ];
+    const STAGE_LABELS: &[(&str, &str)] = &[
+        ("managed registration preflight", "registration preflight"),
+        (
+            "original managed registration COM command",
+            "registration COM",
+        ),
+        (
+            "managed registration confirmation after the original COM response",
+            "registration confirmation",
+        ),
+        ("managed infobase read preflight", "infobase read preflight"),
+        (
+            "original managed infobase read COM command",
+            "infobase read COM",
+        ),
+        (
+            "managed infobase read confirmation",
+            "infobase read confirmation",
+        ),
+    ];
+    let mut stage = None;
+    let mut timed_out = false;
+    for cause in error.chain() {
+        // Inspect exact protocol-owned labels, and return only fixed wording.
+        // Display text from arbitrary contexts is never returned.
+        let label = cause.to_string();
+        timed_out |= DEADLINE_LABELS.contains(&label.as_str())
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+            || cause.downcast_ref::<std::sync::mpsc::RecvTimeoutError>()
+                == Some(&std::sync::mpsc::RecvTimeoutError::Timeout);
+        stage = stage.or_else(|| {
+            STAGE_LABELS
+                .iter()
+                .find_map(|&(internal, public)| (label == internal).then_some(public))
+        });
+    }
+    match (stage, timed_out) {
+        (Some(stage), true) => Some(format!("{stage} deadline exceeded")),
+        (Some(stage), false) => Some(format!("{stage} unproved")),
+        (None, true) => Some("managed deadline exceeded".into()),
+        (None, false) => None,
+    }
+}
+
 fn creator_diagnostic(error: &anyhow::Error) -> String {
     // A native command may handle credentials. Only program literals and
     // numeric OS error codes are suitable for the public error stream.
-    if let Some(listener) = error.downcast_ref::<ListenerFailure>() {
-        return listener.to_string();
+    if let Some(listener) = listener_diagnostic(error) {
+        return listener;
     }
     if let Some(message) = error.downcast_ref::<&'static str>() {
         return (*message).to_owned();
@@ -3479,6 +3546,25 @@ mod tests {
         assert_eq!(
             creator_diagnostic(&error),
             "protected listener PID 73 port 19544 during second CIM: unproved birth"
+        );
+    }
+
+    #[test]
+    fn retained_diagnostic_extracts_typed_listener_without_its_secret_source() {
+        let underlying = anyhow::Error::msg(String::from("SQL password=not-for-output"));
+        let error = underlying
+            .context(listener_failure(
+                &Listener {
+                    pid: 73,
+                    port: 19544,
+                },
+                "second CIM",
+                "unproved birth",
+            ))
+            .context("registration wrapper");
+        assert_eq!(
+            retained_diagnostic(&error).as_deref(),
+            Some("protected listener PID 73 port 19544 during second CIM: unproved birth")
         );
     }
 

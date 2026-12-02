@@ -636,7 +636,7 @@ fn register_failure_keeps_strong_original_and_skips_consumer_shutdown() {
         Retained::Ready { failure, .. } => {
             assert_eq!(failure.phase, "register/load");
             assert_eq!(
-                failure._error.as_ref().unwrap().to_string(),
+                failure.error.as_ref().unwrap().to_string(),
                 "original register error"
             );
         }
@@ -1077,4 +1077,41 @@ fn complete_programmatic_group_cannot_adopt_any_legacy_target_field() {
         );
     }
     assert!(!missing.exists());
+}
+
+#[test]
+fn retained_ready_diagnostics_never_display_nested_error_text() {
+    fn reason(error: anyhow::Error) -> String {
+        guarded("register/load", || Err::<(), _>(error))
+            .err()
+            .expect("guarded failure")
+            .public_reason()
+    }
+
+    let secret = "registration password=private-secret; SQL=SELECT private";
+    let nested_timeout =
+        anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::TimedOut, secret))
+            .context("managed registration preflight")
+            .context(secret.to_owned());
+    assert_eq!(
+        reason(nested_timeout),
+        "registration preflight deadline exceeded"
+    );
+
+    let nested_stage = anyhow::Error::msg(secret.to_owned())
+        .context("original managed infobase read COM command")
+        .context(secret.to_owned());
+    assert_eq!(reason(nested_stage), "infobase read COM unproved");
+
+    let nested_managed_deadline =
+        anyhow::anyhow!("managed child deadline; no signal sent").context(secret.to_owned());
+    assert_eq!(reason(nested_managed_deadline), "managed deadline exceeded");
+
+    let com_timeout = anyhow::Error::new(std::sync::mpsc::RecvTimeoutError::Timeout)
+        .context("original managed registration COM command")
+        .context(secret.to_owned());
+    assert_eq!(reason(com_timeout), "registration COM deadline exceeded");
+
+    let lookalike = anyhow::Error::msg(format!("managed registration preflight: {secret}"));
+    assert_eq!(reason(lookalike), "outcome unproved");
 }

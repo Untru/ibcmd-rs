@@ -295,9 +295,20 @@ pub(crate) fn require_completed(outcome: &ManagedOutcome) -> Result<()> {
 // These values are deliberately never formatted or serialized as authority.
 struct Failure {
     phase: &'static str,
-    _error: Option<anyhow::Error>,
+    error: Option<anyhow::Error>,
     _panic: Option<Box<dyn Any + Send>>,
 }
+impl Failure {
+    fn public_reason(&self) -> String {
+        match &self.error {
+            Some(error) => {
+                super::retained_diagnostic(error).unwrap_or_else(|| "outcome unproved".into())
+            }
+            None => "internal panic; outcome unproved".into(),
+        }
+    }
+}
+
 fn guarded<T>(
     phase: &'static str,
     operation: impl FnOnce() -> Result<T>,
@@ -306,12 +317,12 @@ fn guarded<T>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(Failure {
             phase,
-            _error: Some(error),
+            error: Some(error),
             _panic: None,
         }),
         Err(payload) => Err(Failure {
             phase,
-            _error: None,
+            error: None,
             _panic: Some(payload),
         }),
     }
@@ -408,9 +419,10 @@ fn finish<T>(completion: Completion<T, NativeManagedWorker, CreatorRetained>) ->
         Completion::Unknown(retained) => {
             let _ = catch_unwind(AssertUnwindSafe(|| match &retained {
                 Retained::Ready { owner, failure, .. } => eprintln!(
-                    "managed UNKNOWN: phase={}; last_event={}; root={}; nonce={}; journal={}; cluster={}; infobase={}; retaining ORIGINAL owner; no retry/undo/cleanup",
+                    "managed UNKNOWN: phase={}; last_event={}; reason={}; root={}; nonce={}; journal={}; cluster={}; infobase={}; retaining ORIGINAL owner; no retry/undo/cleanup",
                     failure.phase,
                     owner.journal().last_event().unwrap_or("none"),
+                    failure.public_reason(),
                     owner.binding().root.display(),
                     owner.binding().nonce,
                     owner.journal().path().display(),
