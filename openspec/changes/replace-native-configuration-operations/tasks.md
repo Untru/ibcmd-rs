@@ -167,6 +167,7 @@ and `verify-change` / `review-change` to each integrated increment.
   per-value boundaries plus collision/corruption/cancel/overflow refusals.
   Proposal: [compiler resource policy](design-compiler-resource-policy.md).
   Public slices: [intake/publication B](design-compiler-resource-public-intake.md).
+  B1 component evidence: [normal CF-load Source intake](evidence/cf-load-source-resource-policy.md).
 - [ ] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   Keep the current ClaimIndex allocation frontier explicit until verified;
