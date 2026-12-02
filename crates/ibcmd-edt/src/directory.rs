@@ -295,9 +295,11 @@ fn xml_to_edt(
             "XML input occupies reserved provenance namespace",
         ));
     }
+    if let Some(root) = source.inventory.entry("Configuration.xml") {
+        codec::validate_xml_to_edt_root(&source.inventory.read_entry(root)?)?;
+    }
     let owner = stage()?;
     let config = read_config(Format::Designer, &source.inventory, version)?;
-    codec::validate_xml_to_edt_root(&config)?;
     let iface_files = interfaces::collect_from_inventory(
         &source.inventory,
         interfaces::DESIGNER_PREFIX,

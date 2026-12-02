@@ -701,8 +701,13 @@ pub(crate) fn write_project_controls(
     Ok(())
 }
 
-pub(crate) fn validate_xml_to_edt_root(config: &Configuration) -> Result<(), EdtError> {
-    if morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties) {
+pub(crate) fn validate_xml_to_edt_root(bytes: &[u8]) -> Result<(), EdtError> {
+    use ibcmd_xml::metadata::{PackageIntent, inspect_package_intent};
+
+    let document = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    if inspect_package_intent(&document).map_err(EdtError::source)?
+        == Some(PackageIntent::Extension)
+    {
         return Err(EdtError::new(
             "XML to EDT extension conversion is unsupported",
         ));
@@ -732,6 +737,13 @@ pub(crate) fn xml_to_edt(
             "XML input occupies reserved provenance namespace",
         ));
     }
+    if let Some(root) = source
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Configuration.xml")
+    {
+        validate_xml_to_edt_root(root.bytes())?;
+    }
     let stage = tempfile::Builder::new()
         .prefix("ibcmd-edt-")
         .tempdir()
@@ -739,7 +751,6 @@ pub(crate) fn xml_to_edt(
     let src = stage.path().join("xml");
     publish_new_with_limits(source, &src, large_limits()).map_err(EdtError::source)?;
     let config = read_codec(Format::Designer, &src, v)?;
-    validate_xml_to_edt_root(&config)?;
     let iface_files = interfaces::collect_from_tree(source, interfaces::DESIGNER_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
         Format::Designer,
