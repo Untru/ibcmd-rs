@@ -2559,6 +2559,22 @@ mod tests {
     }
 
     #[test]
+    fn review_source_bootstrap_preserves_typed_resource_and_interruption_causes() {
+        fn cause(error: &(dyn std::error::Error + 'static)) -> Option<&StorageBuildError> {
+            let mut current = Some(error);
+            while let Some(error) = current { if let Some(storage) = error.downcast_ref::<StorageBuildError>() { return Some(storage); } current = error.source(); }
+            None
+        }
+        for interrupted in [true, false] {
+            let error = compile_bootstrap_source_tree_with_policy(&full_tree(), XmlDialect::parse("2.20").unwrap(), &target_profile(), SourceOperationPolicy::Source, &mut || {
+                Err(if interrupted { StorageBuildError::Interrupted("typed bootstrap cancellation".into()) } else { StorageBuildError::AllocationFailed { resource: "bootstrap probe", reason: "controlled allocation".into() } })
+            }).unwrap_err();
+            assert_eq!(error.code(), if interrupted { "operation_interrupted" } else { "resource_exhausted" });
+            assert!(cause(&error).is_some(), "resource cause was reduced to text: {error}");
+        }
+    }
+
+    #[test]
     fn asset_order_matches_legacy_stable_order_including_equal_key_ties() {
         let route = SourceAssetRegistry
             .route_by_relative_path("CommonModule", "Ext/Module.bsl")

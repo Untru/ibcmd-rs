@@ -779,6 +779,33 @@ mod tests {
     }
 
     #[test]
+    fn review_external_primary_alias_preserves_contained_owner_for_both_policies() {
+        use super::super::identity::collect_artifact_identities;
+        use ibcmd_xml::{XmlReader, metadata::inspect_package_identity};
+        for (kind, internal, class) in [
+            ("ExternalDataProcessor", "DataProcessor", ibcmd_schema::external_artifact::ExternalArtifactKind::DataProcessor.class_id()),
+            ("ExternalReport", "Report", ibcmd_schema::external_artifact::ExternalArtifactKind::Report.class_id()),
+        ] {
+            let xml = format!(r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:x="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><{kind} uuid="{}"><InternalInfo><x:ContainedObject><x:ClassId>{class}</x:ClassId><x:ObjectId>{}</x:ObjectId></x:ContainedObject></InternalInfo><Properties><Name>Own</Name></Properties></{kind}></MetaDataObject>"#, uuid(10), uuid(1));
+            let scope = ArtifactScope::from_source_identity(inspect_package_identity(&XmlReader::from_slice(xml.as_bytes()).unwrap()).unwrap().unwrap()).unwrap();
+            let model = CanonicalConfiguration::new(vec![object(1, internal, None, &[101]), object(2, "Form", Some(1), &[])]).unwrap();
+            let validated = validate_configuration(&model).unwrap();
+            let identities = collect_artifact_identities(&validated, scope).unwrap();
+            for policy in [SourceOperationPolicy::Bounded, SourceOperationPolicy::Source] {
+                let graph = build_artifact_graph_with_policy(&identities, ProfileId::parse("platform-test").unwrap(), vec![
+                    ObjectStorageRoute::new(uuid(1), vec![StorageSuffix::new(".0").unwrap()]).unwrap(), ObjectStorageRoute::new(uuid(2), Vec::new()).unwrap(),
+                ], policy, &mut || Ok(())).unwrap();
+                let primary = graph.primary_object_entry(uuid(1)).expect("contained root must resolve its physical main alias");
+                assert_eq!(primary.key().as_str(), uuid(10).to_string());
+                assert!(matches!(primary.owner(), BootstrapStorageOwner::Object { uuid: owner, suffix: None } if *owner == uuid(1)));
+                assert!(graph.primary_object_entry(uuid(10)).is_none());
+                assert_eq!(graph.primary_object_entry(uuid(2)).unwrap().key().as_str(), uuid(2).to_string());
+                assert!(graph.object_entry(uuid(1), &StorageSuffix::new(".0").unwrap()).is_some());
+            }
+        }
+    }
+
+    #[test]
     fn source_policy_suffix_list_crosses_the_neutral_count_quota() {
         let suffixes = (0..262_145)
             .map(|index| StorageSuffix::new(&format!(".{index:x}")).unwrap())

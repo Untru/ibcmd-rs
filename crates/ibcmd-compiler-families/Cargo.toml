@@ -24,4 +24,4 @@ sha2 = "0.10"
 test-fixtures = []
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"

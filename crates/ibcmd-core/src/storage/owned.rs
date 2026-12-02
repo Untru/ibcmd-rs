@@ -153,6 +153,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_empty_checked_patch_operations_honor_initial_and_final_cancellation() {
+        for cancel_at in [1, 2] {
+            for operation in 0..4 {
+                let mut calls = 0;
+                let mut check = || {
+                    calls += 1;
+                    if calls >= cancel_at { Err(StorageBuildError::Interrupted("empty operation cancelled".into())) } else { Ok(()) }
+                };
+                let patch = StoragePatch::new(Vec::new()).unwrap();
+                let rejected = match operation {
+                    0 => StoragePatch::from_owned_entries(Vec::new(), SourceOperationPolicy::Source, &mut check).is_err(),
+                    1 => patch.sha256_checked(&mut check).is_err(),
+                    2 => patch.preflight_checked(&mut check).is_err(),
+                    _ => patch.into_compiled_checked(&mut check).is_err(),
+                };
+                assert!(rejected, "empty checked operation {operation} ignored cancellation at {cancel_at} (calls={calls})");
+            }
+        }
+    }
+
+    #[test]
     fn checked_patch_digest_consumption_and_blocker_order_match_legacy() {
         let target = |key| {
             StoragePatchTarget::new(
