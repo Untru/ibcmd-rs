@@ -1,8 +1,9 @@
 # Normal CAS resource policy
 
-This component removes implementation size/count quotas from the normal CAS
-materialization, export, registry lookup and SQL staging routes. It does not
-complete extension activation or the resource-policy work in the compiler.
+This component removes the specified inherited payload/image, entry-count,
+manifest, identity, aggregate-name, report and SQL-size quotas from normal CAS
+materialization, export, registry lookup and SQL staging. It does not complete
+extension activation or remove every construction/compiler resource policy.
 
 ## Production callers and shared validation
 
@@ -98,7 +99,20 @@ afterward. The SQL files allocated 184 MiB before that drop. This is transport
 evidence for synthetic consumed columns, not native configuration validity,
 activation or complete native schema parity.
 
-## Remaining compiler component
+## Remaining construction and compiler policies
+
+Per-value core constructors still impose 1024 UTF-8 bytes on StorageName and
+StorageKey, 1 MiB on opaque metadata, 4096 bytes on provenance, 65536 multipart
+parts and 64 bytes on a compression identifier. Owned CAS materialization still
+uses the name/key constructors: a logical name can pass the generic manifest
+validator and then exceed that core limit. Whether native-valid logical names
+reach this boundary has not been measured. The actual SQL physical 128-UTF16
+filename bound must not be silently generalized to logical manifest names.
+CAS currently supplies fixed small hash metadata/provenance/compression values
+and single parts; those uses do not prove the generic bounds are wire limits.
+These policies remain OPEN pending owner/protocol classification and shared
+owned/fallible construction paths. Explicit bounded compatibility APIs must
+remain separate from normal-route resource policy.
 
 Normal source compilation can still select the bounded compiler/patch layer.
 That is separate work, so this change does not establish an unlimited complete
