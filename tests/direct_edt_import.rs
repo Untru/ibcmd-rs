@@ -137,6 +137,7 @@ fn snapshot_tree(root: &Path) -> TreeSnapshot {
 fn bound_edt_extension_refuses_main_create_before_creating_target() {
     let temp = TempDir::new("edt-extension-main-create");
     let project = bound_extension_project(&temp);
+    let source_before = snapshot_tree(&project);
     let database = temp.path().join("database");
     assert!(!database.exists());
     let created = isolated_edt_command(&temp)
@@ -154,6 +155,10 @@ fn bound_edt_extension_refuses_main_create_before_creating_target() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&created.stderr);
     assert!(
+        source_before == snapshot_tree(&project),
+        "source EDT project changed: {stderr}"
+    );
+    assert!(
         !created.status.success(),
         "extension must not create main DB"
     );
@@ -168,6 +173,7 @@ fn bound_edt_extension_refuses_main_create_before_creating_target() {
 fn bound_edt_extension_refuses_main_import_without_mutating_target() {
     let temp = TempDir::new("edt-extension-main-import");
     let project = bound_extension_project(&temp);
+    let source_before = snapshot_tree(&project);
     let database = temp.path().join("database");
     let created = isolated_edt_command(&temp)
         .args([
@@ -201,6 +207,10 @@ fn bound_edt_extension_refuses_main_import_without_mutating_target() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&imported.stderr);
+    assert!(
+        source_before == snapshot_tree(&project),
+        "source EDT project changed: {stderr}"
+    );
     assert!(
         !imported.status.success(),
         "extension must not import as main"
