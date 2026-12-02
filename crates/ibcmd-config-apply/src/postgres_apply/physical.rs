@@ -123,7 +123,7 @@ fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
       'rules',(SELECT count(*) FROM pg_rewrite r WHERE r.ev_class=c.oid),
       'foreign_keys',(SELECT count(*) FROM pg_constraint k WHERE k.contype='f' AND (k.conrelid=c.oid OR k.confrelid=c.oid)),
       'row_security',c.relrowsecurity OR c.relforcerowsecurity,
-      'extra',json_build_object('owner',c.relowner,'persistence',c.relpersistence,'options',c.reloptions,'acl',c.relacl,'accessmethod',c.relam,
+      'extra',json_build_object('rowtypes',(SELECT json_agg(json_build_object('row',t.oid=c.reltype,'name',t.typname,'namespace',t.typnamespace,'schema',n.nspname) ORDER BY (t.oid=c.reltype)) FROM pg_type r JOIN pg_type t ON t.oid=r.oid OR t.oid=r.typarray JOIN pg_namespace n ON n.oid=t.typnamespace WHERE r.oid=c.reltype),'owner',c.relowner,'persistence',c.relpersistence,'options',c.reloptions,'acl',c.relacl,'accessmethod',c.relam,
         'attributes',(SELECT json_agg(json_build_object('name',a.attname,'type',a.atttypid,'collation',a.attcollation,'compression',a.attcompression,'statistics',a.attstattarget,'options',a.attoptions,'fdwoptions',a.attfdwoptions,'missing',a.attmissingval) ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
         'constraints',(SELECT json_agg(json_build_object('name',k.conname,'definition',pg_get_constraintdef(k.oid)) ORDER BY k.conname) FROM pg_constraint k WHERE k.conrelid=c.oid)))::text FROM pg_class c WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&relation)], &mut |mut row| { values.push(serde_json::from_str(&row.take_text(0)?)?); Ok(()) })?;
     ensure!(

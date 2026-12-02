@@ -1,6 +1,7 @@
 //! Own PostgreSQL first publication. Configuration semantics come only from
 //! `portable`; this adapter owns physical locks, writes and postconditions.
 
+mod catalog;
 mod context;
 mod empty;
 mod physical;
@@ -47,160 +48,239 @@ pub struct Report {
 }
 
 pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
-    client.with_session(|connection| {
-        // Discovery precedes BEGIN. The transaction locks every existing
-        // public table before its first SELECT and binds its actual inventory.
-        let discovered = physical::relations(connection)?;
-        let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
-        ensure!(
-            physical::relations(transaction.connection())? == discovered,
-            "PostgreSQL relation inventory changed before apply"
-        );
-        let first = transaction.snapshot().validate()?.is_first_application();
-        let mut report = Report {
-            backend: if first {
-                "postgres-own-first-apply"
-            } else {
-                "postgres-own-change-apply"
-            },
-            executed: false,
-            rehearsal: options.rehearse,
-            nothing_to_apply: transaction.snapshot().staged.is_empty(),
-            generation: None,
-            active_rows: transaction.snapshot().active.len(),
-            params_rows: transaction.snapshot().params.len(),
-            files_rows: transaction.snapshot().files.len(),
-            created_tables: 0,
-            rebuilt_tables: 0,
-            recovery_dir: None,
-            warnings: Vec::new(),
-        };
-        if report.nothing_to_apply {
-            transaction.commit(|_, _| Ok(()))?;
-            return Ok(report);
+    client.with_session(|connection| apply_on(connection, options))
+}
+
+pub(crate) fn apply_on(connection: &mut PgConnection, options: &Options) -> Result<Report> {
+    let mut preview = None;
+    loop {
+        match attempt(connection, options, preview.take())? {
+            Attempt::Preview(next) => preview = Some(next),
+            Attempt::Complete(report) => return Ok(report),
         }
-        physical::require_initial_extensions(transaction.connection())?;
-        physical::require_core_layout(transaction.connection())?;
-        let preserved = physical::preserved(transaction.connection(), &discovered)?;
-        let context = PhysicalContext::read(
-            transaction.connection(),
-            options.bootstrap.profile,
-            &discovered,
-            &preserved,
-        )?;
+    }
+}
+
+struct Preview {
+    plan: portable::PublicationPlan,
+    physical_binding: String,
+    structural_binding: Option<[u8; 32]>,
+}
+
+enum Attempt {
+    Preview(Box<Preview>),
+    Complete(Report),
+}
+
+fn attempt(
+    connection: &mut PgConnection,
+    options: &Options,
+    preview: Option<Box<Preview>>,
+) -> Result<Attempt> {
+    let strict = preview.is_some();
+    // Discovery precedes BEGIN. The transaction locks every existing
+    // public table before its first SELECT and binds its actual inventory.
+    let discovered = physical::relations(connection)?;
+    let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut transaction = if strict {
+        LockedSnapshot::begin_with_catalog_lockset(connection, &names, catalog::PERSISTENT)?
+    } else {
+        LockedSnapshot::begin_with_full_inventory(connection, &names)?
+    };
+    catalog::inventory_binding(&mut transaction, &discovered)?;
+    if let Some(previous) = &preview {
+        previous.plan.require_source(transaction.snapshot())?;
+    }
+    let first = transaction.snapshot().validate()?.is_first_application();
+    let mut report = Report {
+        backend: if first {
+            "postgres-own-first-apply"
+        } else {
+            "postgres-own-change-apply"
+        },
+        executed: false,
+        rehearsal: options.rehearse,
+        nothing_to_apply: transaction.snapshot().staged.is_empty(),
+        generation: None,
+        active_rows: transaction.snapshot().active.len(),
+        params_rows: transaction.snapshot().params.len(),
+        files_rows: transaction.snapshot().files.len(),
+        created_tables: 0,
+        rebuilt_tables: 0,
+        recovery_dir: None,
+        warnings: Vec::new(),
+    };
+    if report.nothing_to_apply {
+        transaction.commit(|_, _| Ok(()))?;
+        return Ok(Attempt::Complete(report));
+    }
+    physical::require_initial_extensions(transaction.connection())?;
+    physical::require_core_layout(transaction.connection())?;
+    let preserved = physical::preserved(transaction.connection(), &discovered)?;
+    let context = PhysicalContext::read(
+        transaction.connection(),
+        options.bootstrap.profile,
+        &discovered,
+        &preserved,
+    )?;
+    let physical_binding = context.binding(transaction.snapshot())?;
+    let previous_structural = preview.as_ref().map(|previous| previous.structural_binding);
+    let plan = if let Some(previous) = preview {
+        ensure!(
+            previous.physical_binding == physical_binding,
+            "PostgreSQL physical source changed after read-only catalog preview"
+        );
+        previous.plan
+    } else {
         let clock = clock(transaction.connection())?;
-        let plan = if first {
+        if first {
             portable::plan_first(transaction.snapshot(), &options.bootstrap, &clock)?
         } else {
             let (source, connection) = transaction.snapshot_connection();
             let facts = context.change(connection, source)?;
             portable::plan_change(source, &facts, &clock)?
-        };
-        plan.require_source(transaction.snapshot())?;
-        plan.require_context_binding(&context.binding(transaction.snapshot())?)?;
-        let bound = physical::identifier_bound(transaction.connection())?;
-        let renderer = Renderer::new(bound)?;
-        let mut structural = {
-            let (source, connection) = transaction.snapshot_connection();
-            empty::Prepared::prepare(
-                connection,
-                source,
-                &plan,
-                &context.binding(source)?,
-                &discovered,
-                &renderer,
-            )?
-        };
-        if structural.is_none() {
-            plan.require_no_structural_operations()?;
         }
-
-        for table in plan.created_tables() {
-            ensure!(
-                !discovered.contains(&table.name.to_ascii_lowercase()),
-                "planned PostgreSQL table already exists: {}",
-                table.name
-            );
-            renderer.create_table(table, "NG")?;
-        }
-        let current = read(transaction.connection())?;
-        plan.require_source(&current)?;
-        context.verify(transaction.connection(), &[])?;
-        // This complete artifact is durable before DDL or row publication.
-        let recovery = recovery::save(
-            &options.recovery_root,
-            transaction.snapshot(),
+    };
+    plan.require_source(transaction.snapshot())?;
+    plan.require_context_binding(&context.binding(transaction.snapshot())?)?;
+    let bound = physical::identifier_bound(transaction.connection())?;
+    let renderer = Renderer::new(bound)?;
+    let mut structural = {
+        let (source, connection) = transaction.snapshot_connection();
+        empty::Prepared::prepare(
+            connection,
+            source,
             &plan,
-            &preserved,
-            &context,
-            structural.as_ref(),
-        )?;
-        report.recovery_dir = Some(recovery.clone());
-        report.generation = Some(plan.generation().to_string());
-        report.created_tables = structural
-            .as_ref()
-            .map(|plan| plan.created.len())
-            .unwrap_or(plan.created_tables().len());
-        report.rebuilt_tables = structural
-            .as_ref()
-            .map(|plan| plan.replaced().len())
-            .unwrap_or(0);
-        if let Some(structure) = &mut structural {
-            let (source, connection) = transaction.snapshot_connection();
-            structure.execute(connection, source, &renderer)?;
-        }
-        for table in plan.created_tables() {
-            crate::cancel::check()?;
-            for statement in renderer
-                .create_table(table, "NG")?
-                .into_iter()
-                .chain(renderer.publish_generation(table, "NG")?)
-            {
-                transaction
-                    .connection()
-                    .query(&statement, &mut |_| Ok(()))?;
-            }
-        }
-        physical::write(transaction.connection(), plan.output())?;
-        verify(
-            transaction.connection(),
-            &plan,
-            &context,
+            &context.binding(source)?,
+            &discovered,
             &renderer,
-            structural.as_ref(),
-        )?;
-        let touched = structural
+        )?
+    };
+    if structural.is_none() {
+        plan.require_no_structural_operations()?;
+    }
+
+    if !strict && catalog::required(&plan) {
+        let structural_binding = structural
             .as_ref()
-            .map(|plan| plan.touched())
-            .unwrap_or_else(|| {
-                plan.created_tables()
-                    .iter()
-                    .map(|table| table.name.to_ascii_lowercase())
-                    .collect()
-            });
-        let created = touched
-            .iter()
-            .map(|name| physical::state(transaction.connection(), name))
-            .collect::<Result<Vec<_>>>()?;
-        recovery::seal(&recovery, &created)?;
-        if let Some(structure) = &structural {
-            structure.seal(&recovery)?;
+            .map(|prepared| prepared.source_binding());
+        // No artifact, DDL or service write has occurred. Roll back this
+        // read-only plan; only a new protected snapshot may publish it.
+        drop(transaction);
+        return Ok(Attempt::Preview(Box::new(Preview {
+            plan,
+            physical_binding,
+            structural_binding,
+        })));
+    }
+    if strict {
+        catalog::require(&transaction)?;
+        ensure!(
+            previous_structural
+                == Some(
+                    structural
+                        .as_ref()
+                        .map(|prepared| prepared.source_binding())
+                ),
+            "PostgreSQL structural physical source changed after read-only preview"
+        );
+    }
+
+    for table in plan.created_tables() {
+        ensure!(
+            !discovered.contains(&table.name.to_ascii_lowercase()),
+            "planned PostgreSQL table already exists: {}",
+            table.name
+        );
+        renderer.create_table(table, "NG")?;
+    }
+    if catalog::required(&plan) {
+        let tables = structural
+            .as_ref()
+            .map(|prepared| prepared.tables.as_slice())
+            .unwrap_or(plan.created_tables());
+        let replaced = structural
+            .as_ref()
+            .map(|prepared| prepared.replaced())
+            .unwrap_or_default();
+        catalog::reserve_types(transaction.connection(), tables, &replaced, true)?;
+    }
+    let current = read(transaction.connection())?;
+    plan.require_source(&current)?;
+    context.verify(transaction.connection(), &[])?;
+    // This complete artifact is durable before DDL or row publication.
+    let recovery = recovery::save(
+        &options.recovery_root,
+        transaction.snapshot(),
+        &plan,
+        &preserved,
+        &context,
+        structural.as_ref(),
+    )?;
+    report.recovery_dir = Some(recovery.clone());
+    report.generation = Some(plan.generation().to_string());
+    report.created_tables = structural
+        .as_ref()
+        .map(|plan| plan.created.len())
+        .unwrap_or(plan.created_tables().len());
+    report.rebuilt_tables = structural
+        .as_ref()
+        .map(|plan| plan.replaced().len())
+        .unwrap_or(0);
+    if let Some(structure) = &mut structural {
+        let (source, connection) = transaction.snapshot_connection();
+        structure.execute(connection, source, &renderer)?;
+    }
+    for table in plan.created_tables() {
+        crate::cancel::check()?;
+        for statement in renderer
+            .create_table(table, "NG")?
+            .into_iter()
+            .chain(renderer.publish_generation(table, "NG")?)
+        {
+            transaction
+                .connection()
+                .query(&statement, &mut |_| Ok(()))?;
         }
-        report.active_rows = plan.output().active.len();
-        report.params_rows = plan.output().params.len();
-        report.files_rows = plan.output().files.len();
-        report.warnings = plan.warnings().to_vec();
-        if options.rehearse {
-            drop(transaction);
-        } else {
-            transaction.commit(|connection, _| {
-                verify(connection, &plan, &context, &renderer, structural.as_ref())
-            })?;
-            report.executed = true;
-        }
-        Ok(report)
-    })
+    }
+    physical::write(transaction.connection(), plan.output())?;
+    verify(
+        transaction.connection(),
+        &plan,
+        &context,
+        &renderer,
+        structural.as_ref(),
+    )?;
+    let touched = structural
+        .as_ref()
+        .map(|plan| plan.touched())
+        .unwrap_or_else(|| {
+            plan.created_tables()
+                .iter()
+                .map(|table| table.name.to_ascii_lowercase())
+                .collect()
+        });
+    let created = touched
+        .iter()
+        .map(|name| physical::state(transaction.connection(), name))
+        .collect::<Result<Vec<_>>>()?;
+    recovery::seal(&recovery, &created)?;
+    if let Some(structure) = &structural {
+        structure.seal(&recovery)?;
+    }
+    report.active_rows = plan.output().active.len();
+    report.params_rows = plan.output().params.len();
+    report.files_rows = plan.output().files.len();
+    report.warnings = plan.warnings().to_vec();
+    if options.rehearse {
+        drop(transaction);
+    } else {
+        transaction.commit(|connection, _| {
+            verify(connection, &plan, &context, &renderer, structural.as_ref())
+        })?;
+        report.executed = true;
+    }
+    Ok(Attempt::Complete(report))
 }
 
 fn clock(connection: &mut PgConnection) -> Result<StoredTimestamp> {
@@ -257,78 +337,96 @@ fn verify(
 /// are checked under the complete lock set before any recovery write.
 pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
     let recovery = recovery::load(artifact)?;
-    client.with_session(|connection| {
-        let names = physical::relations(connection)?;
-        let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &refs)?;
-        ensure!(
-            physical::relations(transaction.connection())? == names,
-            "PostgreSQL relation inventory changed before recovery"
-        );
-        physical::canonical_output(transaction.connection())?;
-        recovery.require_postimage(transaction.snapshot())?;
-        physical::require_core_layout(transaction.connection())?;
-        let replaced = recovery
+    client.with_session(|connection| recover_on(connection, artifact, &recovery))
+}
+
+fn recover_on(
+    connection: &mut PgConnection,
+    artifact: &std::path::Path,
+    recovery: &recovery::Recovery,
+) -> Result<()> {
+    let names = physical::relations(connection)?;
+    let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let destructive = !recovery.created.is_empty()
+        || recovery
             .structural
             .as_ref()
-            .map(|plan| plan.names())
-            .unwrap_or_default();
-        if let Some(context) = &recovery.physical_context {
-            context.verify_transition(transaction.connection(), &recovery.created, &replaced)?;
-        }
-        let retained = recovery
-            .preserved
+            .is_some_and(|state| !state.names().is_empty());
+    let mut transaction = if destructive {
+        LockedSnapshot::begin_with_catalog_lockset(connection, &refs, catalog::PERSISTENT)?
+    } else {
+        LockedSnapshot::begin_with_full_inventory(connection, &refs)?
+    };
+    if destructive {
+        catalog::require(&transaction)?;
+    }
+    ensure!(
+        physical::relations(transaction.connection())? == names,
+        "PostgreSQL relation inventory changed before recovery"
+    );
+    physical::canonical_output(transaction.connection())?;
+    recovery.require_postimage(transaction.snapshot())?;
+    physical::require_core_layout(transaction.connection())?;
+    let replaced = recovery
+        .structural
+        .as_ref()
+        .map(|plan| plan.names())
+        .unwrap_or_default();
+    if let Some(context) = &recovery.physical_context {
+        context.verify_transition(transaction.connection(), &recovery.created, &replaced)?;
+    }
+    let retained = recovery
+        .preserved
+        .iter()
+        .filter(|table| !replaced.contains(&table.name))
+        .cloned()
+        .collect::<Vec<_>>();
+    physical::verify_preserved(transaction.connection(), &retained)?;
+    let renderer = Renderer::new(physical::identifier_bound(transaction.connection())?)?;
+    if let Some(structure) = &recovery.structural {
+        let touched = recovery
+            .created
             .iter()
-            .filter(|table| !replaced.contains(&table.name))
             .cloned()
-            .collect::<Vec<_>>();
-        physical::verify_preserved(transaction.connection(), &retained)?;
-        let renderer = Renderer::new(physical::identifier_bound(transaction.connection())?)?;
-        if let Some(structure) = &recovery.structural {
-            let touched = recovery
-                .created
-                .iter()
-                .cloned()
-                .chain(replaced.iter().cloned())
-                .collect();
-            empty::require_postimage(
-                transaction.connection(),
-                artifact,
-                &recovery.output_schema,
-                &touched,
-            )?;
-            structure.preflight(transaction.connection(), &recovery.source, &renderer)?;
-        }
+            .chain(replaced.iter().cloned())
+            .collect();
+        empty::require_postimage(
+            transaction.connection(),
+            artifact,
+            &recovery.output_schema,
+            &touched,
+        )?;
+        structure.preflight(transaction.connection(), &recovery.source, &renderer)?;
+    }
 
-        physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
-        for table in &recovery.created {
-            ensure!(
-                physical::row_count(transaction.connection(), table)? == 0,
-                "new application data prevents first-apply recovery"
-            );
+    physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
+    for table in &recovery.created {
+        ensure!(
+            physical::row_count(transaction.connection(), table)? == 0,
+            "new application data prevents first-apply recovery"
+        );
+    }
+    for table in &recovery.created {
+        transaction.connection().query(
+            &format!("DROP TABLE {}", physical::qualified(table)?),
+            &mut |_| Ok(()),
+        )?;
+    }
+    if let Some(structure) = &recovery.structural {
+        structure.restore(transaction.connection(), &recovery.source, &renderer)?;
+    }
+    physical::write(transaction.connection(), &recovery.source)?;
+    transaction.commit(|connection, _| {
+        let current = read(connection)?;
+        ensure!(
+            current.fingerprint()? == recovery.source.fingerprint()?,
+            "PostgreSQL recovery did not restore exact preimages"
+        );
+        physical::verify_preserved(connection, &recovery.preserved)?;
+        if let Some(context) = &recovery.physical_context {
+            context.verify(connection, &[])?;
         }
-        for table in &recovery.created {
-            transaction.connection().query(
-                &format!("DROP TABLE {}", physical::qualified(table)?),
-                &mut |_| Ok(()),
-            )?;
-        }
-        if let Some(structure) = &recovery.structural {
-            structure.restore(transaction.connection(), &recovery.source, &renderer)?;
-        }
-        physical::write(transaction.connection(), &recovery.source)?;
-        transaction.commit(|connection, _| {
-            let current = read(connection)?;
-            ensure!(
-                current.fingerprint()? == recovery.source.fingerprint()?,
-                "PostgreSQL recovery did not restore exact preimages"
-            );
-            physical::verify_preserved(connection, &recovery.preserved)?;
-            if let Some(context) = &recovery.physical_context {
-                context.verify(connection, &[])?;
-            }
-            Ok(())
-        })
+        Ok(())
     })
 }
 

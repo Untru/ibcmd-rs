@@ -59,6 +59,10 @@ the structural shape and retain their format contract.
 
 ## Separate concurrent-catalog gap remains open
 
+This is the historical boundary of the type-identity-only increment. The
+subsequent [catalog guard evidence](postgres-catalog-guard.md) records the
+separate protected-snapshot implementation and its capability requirements.
+
 A rollback-only probe on another owned clone established a further boundary:
 an ACCESS EXCLUSIVE application-table lock does not block the supported type
 collision. A serializable transaction still reads its older `pg_type`

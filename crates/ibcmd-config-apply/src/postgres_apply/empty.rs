@@ -94,6 +94,16 @@ impl Recovery {
         renderer: &Renderer,
     ) -> Result<()> {
         let old = models(&source.published_schema)?;
+        let tables = self
+            .before
+            .iter()
+            .map(|facts| {
+                old.get(&facts.name)
+                    .cloned()
+                    .context("old recovery type model missing")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        super::catalog::reserve_types(connection, &tables, &self.names(), false)?;
         for facts in &self.before {
             shape::witness(
                 connection,
@@ -142,6 +152,10 @@ pub(super) struct Prepared {
     pub after: Vec<Facts>,
 }
 impl Prepared {
+    pub(super) fn source_binding(&self) -> [u8; 32] {
+        self.recovery.binding
+    }
+
     pub fn prepare(
         connection: &mut PgConnection,
         source: &ConfigurationSnapshot,

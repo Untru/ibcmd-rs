@@ -212,6 +212,7 @@ fn witness_inner(
     for (position, index) in probe.indexes.iter_mut().enumerate() {
         index.name = format!("{prefix}_i{position}");
     }
+    super::catalog::reserve_types(connection, std::slice::from_ref(&probe), &[], false)?;
     for sql in renderer.create_table(&probe, "")? {
         connection.query(&sql, &mut |_| Ok(()))?;
     }

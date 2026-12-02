@@ -128,6 +128,7 @@ pub struct LockedSnapshot<'c> {
     rollback: Rollback<'c>,
     snapshot: ConfigurationSnapshot,
     locked_relations: BTreeSet<String>,
+    locked_catalogs: BTreeSet<String>,
 }
 
 fn lockset(additional: &[&str], max_identifier_bytes: usize) -> Result<BTreeSet<String>> {
@@ -176,7 +177,7 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, additional_relations, false)
+        Self::begin_checked(connection, additional_relations, false, &[])
     }
 
     /// Lock a complete discovered public relation inventory and compare it
@@ -186,13 +187,24 @@ impl<'c> LockedSnapshot<'c> {
         connection: &'c mut PgConnection,
         discovered_relations: &[&str],
     ) -> Result<Self> {
-        Self::begin_checked(connection, discovered_relations, true)
+        Self::begin_checked(connection, discovered_relations, true, &[])
+    }
+
+    /// The caller owns the persistent dependency set. Acquire public locks
+    /// first, then catalog locks before any SELECT fixes the MVCC snapshot.
+    pub(crate) fn begin_with_catalog_lockset(
+        connection: &'c mut PgConnection,
+        discovered_relations: &[&str],
+        catalogs: &[&str],
+    ) -> Result<Self> {
+        Self::begin_checked(connection, discovered_relations, true, catalogs)
     }
 
     fn begin_checked(
         connection: &'c mut PgConnection,
         additional_relations: &[&str],
         full_inventory: bool,
+        catalogs: &[&str],
     ) -> Result<Self> {
         crate::cancel::check()?;
         ensure!(
@@ -212,6 +224,14 @@ impl<'c> LockedSnapshot<'c> {
         )?;
         ensure!(limits.len() == 1, "missing PostgreSQL identifier bound");
         let locked_relations = lockset(additional_relations, limits[0])?;
+        let mut locked_catalogs = BTreeSet::new();
+        for name in catalogs {
+            ensure!(
+                !name.is_empty() && !name.contains('\0') && name.len() <= limits[0],
+                "invalid PostgreSQL catalog identifier"
+            );
+            locked_catalogs.insert((*name).to_owned());
+        }
         crate::cancel::check()?;
         let tags = connection
             .query_with_tags("BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE", &mut |_| {
@@ -239,6 +259,19 @@ impl<'c> LockedSnapshot<'c> {
                 .join(", ")
         );
         rollback.connection.query(&lock_sql, &mut |_| Ok(()))?;
+        if !locked_catalogs.is_empty() {
+            let sql = format!(
+                "LOCK TABLE {} IN SHARE MODE NOWAIT",
+                locked_catalogs
+                    .iter()
+                    .map(|name| format!("pg_catalog.\"{}\"", name.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            rollback.connection.query(&sql, &mut |_| Ok(())).context(
+                "could not acquire strict PostgreSQL persistent-catalog locks (native LOCK privileges required; no privileges were granted)"
+            )?;
+        }
         ensure!(
             rollback.connection.transaction_status() == Some(TransactionStatus::InTransaction),
             "PostgreSQL input locks are outside the apply transaction"
@@ -283,7 +316,17 @@ impl<'c> LockedSnapshot<'c> {
             rollback,
             snapshot,
             locked_relations,
+            locked_catalogs,
         })
+    }
+
+    pub(crate) fn require_catalog_lockset(&self, expected: &[&str]) -> Result<()> {
+        self.require_active()?;
+        ensure!(
+            self.locked_catalogs == expected.iter().map(|name| (*name).to_owned()).collect(),
+            "PostgreSQL catalog mutation lacks its complete initial catalog lockset"
+        );
+        Ok(())
     }
 
     pub fn snapshot(&self) -> &ConfigurationSnapshot {

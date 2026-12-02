@@ -102,3 +102,35 @@ native `config repair` operation. Credentials SHALL not enter the report.
 - **WHEN** `postgres-config-recover` runs against the bound PostgreSQL database without native tools
 - **THEN** the adapter SHALL restore the exact original source and physical state atomically
 - **AND** wrong targets, corrupt artifacts, application/catalog drift and interrupted writes SHALL fail without a partial restoration.
+
+### Requirement: Catalog-mutating PostgreSQL publication uses a protected fresh snapshot
+
+Any planned application table/type CREATE, DROP, rebuild or rename, and any
+recovery that drops/recreates tables, SHALL protect the persistent definition
+catalogs underlying its physical facts. Sorted public locks SHALL precede
+catalog SHARE locks, and all such locks SHALL precede the first SELECT of
+the final serializable snapshot. A preliminary read-only plan MAY be rolled
+back, but SHALL write no artifact, seal, DDL or service state. The final
+snapshot SHALL reread and bind the complete inventory, source and physical
+context to that preview. A late catalog lock SHALL never reuse an older
+snapshot.
+
+The caller SHALL possess PostgreSQL's ordinary privileges required for these
+LOCK modes. Missing capability SHALL produce an explicit error before any
+mutation; no role or GRANT changes and no unsafe opt-out SHALL occur. First
+publication without physical DDL, module-only publication and no-op SHALL
+not acquire these stronger catalog locks.
+
+#### Scenario: Real concurrent persistent metadata changes
+
+- **GIVEN** another session attempts supported type-name, ACL, comment or index-definition DDL
+- **WHEN** a protected catalog-mutating publication/recovery executes
+- **THEN** the conflicting DDL SHALL block/fail or the own transaction SHALL roll back without discarding either source
+- **AND** all retained/created raw row/array type identities and unrelated definitions/data SHALL remain bound.
+
+#### Scenario: A planned rowtype name is already occupied
+
+- **GIVEN** a generation/final row or array type name belongs to an unrelated persistent type
+- **WHEN** the protected plan reserves its type identities
+- **THEN** it SHALL refuse before CREATE can displace the unrelated automatic array
+- **AND** preserved definitions SHALL also verify raw type identities before commit.
