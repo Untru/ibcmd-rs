@@ -754,6 +754,132 @@ fn empty_html_template_has_no_source_body_and_preserves_its_native_descriptor() 
 }
 
 #[test]
+fn native_empty_html_full_cf_overlay_keeps_the_complete_cdi_row_and_is_supported() {
+    let root = coverage_paths::root().join("coverage-records/empty-html-template");
+    let proof: Value = serde_json::from_slice(&fs::read(root.join("proof.json")).unwrap()).unwrap();
+    let base = decode(&fs::read(root.join("base.cf.b64")).unwrap());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&base)),
+        proof["base_cf_sha256"].as_str().unwrap()
+    );
+    let temp = std::env::temp_dir().join(format!(
+        "coverage-empty-html-full-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _scratch = crate::common::Scratch::adopt(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    let empty_cf = temp.join("empty.cf");
+    let key = proof["body_key"].as_str().unwrap();
+    let descriptor_key = key.strip_suffix(".0").unwrap();
+    let body = coverage_paths::root().join("coverage-records/empty-html.txt");
+    let body = fs::read(&body).unwrap();
+    assert_eq!(body, b"\xef\xbb\xbf{5,0,0}");
+    // Recreating an overlay changes its stored version UUID. Use the exact
+    // image supplied to the native writers so the full CDI row is stable.
+    let cf = decode(&fs::read(root.join("empty-overlay.cf.b64")).unwrap());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&cf)),
+        proof["empty_overlay_cf_sha256"].as_str().unwrap()
+    );
+    fs::write(&empty_cf, &cf).unwrap();
+
+    // Strict positive control is deliberately free of unrelated service rows.
+    // Both descriptor and body payloads are taken verbatim from the full overlay.
+    let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
+    let mut entries = Vec::new();
+    for name in [descriptor_key, key] {
+        let pos = reader
+            .index()
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        let packed = reader.read_entry_data(pos).unwrap().unwrap();
+        if name == key {
+            let raw = ibcmd_cf::payload::decode_payload(
+                PayloadEncoding::RawDeflate,
+                &packed,
+                ResourceLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(raw.bytes(), body);
+        }
+        entries.push(ibcmd_v8::writer::Format15Element::named(name, Some(packed)));
+    }
+    let minimal = temp.join("minimal.cf");
+    fs::write(
+        &minimal,
+        ibcmd_v8::writer::write_format15_to_vec(&ibcmd_v8::writer::Format15Document::new(
+            7, entries,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let descriptor_path = "CommonTemplates/CovTemplateType_HTMLDocument.xml";
+    let export = |cf: &std::path::Path, out: &std::path::Path, platform: &str, strict: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        cmd.args(["cf", "export"])
+            .arg(cf)
+            .arg(out)
+            .args(["--platform", platform]);
+        if strict {
+            cmd.arg("--fail-on-opaque");
+        }
+        let output = cmd.env("PATH", "").output().unwrap();
+        assert!(output.status.success(), "{platform}: {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let row = report["export"]["storage"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["logical_name"] == key)
+            .unwrap();
+        assert_eq!(row["disposition"], "supported", "{platform}: {row}");
+        assert_eq!(row["outputs"], serde_json::json!([]), "{platform}: {row}");
+        assert!(
+            !out.join("CommonTemplates/CovTemplateType_HTMLDocument")
+                .exists()
+        );
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(fs::read(out.join(descriptor_path)).unwrap())
+            ),
+            proof["platforms"][platform]["descriptor_sha256"]
+                .as_str()
+                .unwrap()
+        );
+        report
+    };
+    for platform in ["8.3.27.2214", "8.5.1.1529"] {
+        let full = temp.join(platform);
+        export(&empty_cf, &full, platform, false);
+        let cdi = fs::read_to_string(full.join("ConfigDumpInfo.xml")).unwrap();
+        let rows: Vec<_> = cdi
+            .lines()
+            .filter(|line| line.contains("CommonTemplate.CovTemplateType_HTMLDocument.Template"))
+            .collect();
+        assert_eq!(rows, [proof["cdi_line"].as_str().unwrap()], "{platform}");
+
+        let strict_out = temp.join(format!("strict-{platform}"));
+        let report = export(&minimal, &strict_out, platform, true);
+        assert_eq!(report["export"]["storage"]["opaque"], 0);
+        assert_eq!(report["export"]["storage"]["failed"], 0);
+        assert_eq!(
+            tree(&strict_out),
+            BTreeMap::from([(
+                descriptor_path.to_owned(),
+                fs::read(full.join(descriptor_path)).unwrap()
+            )])
+        );
+    }
+}
+
+#[test]
 fn native_root_85_scroll_overlay_preserves_the_complete_stored_body() {
     let set = coverage_paths::root().join("coverage/8.5.1.1150/corpus-form-settings");
     let metadata =
