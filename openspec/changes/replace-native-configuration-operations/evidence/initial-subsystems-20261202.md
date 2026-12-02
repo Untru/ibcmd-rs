@@ -52,3 +52,45 @@ The full public Coverage staged images on both profiles now advance beyond
 the original nested-name refusal. The next refusal is the stored CommonForm
 name containing `#`; it is a separate registry identity issue. This does not
 claim full Coverage or a full native-free executor lifecycle.
+
+## Independent review follow-up
+
+The initial review (SHA-256 `7A6AE3B52F260692784EB809679AAB70510100665AC560652A66533632CA1FFD`)
+identified three concrete gaps. The corrected planner binds the content IDs to
+the actual registry (including inline metadata members), and restores native
+localized line breaks in both synopsis and explanation. A permanent regression
+asserts the complete subsystem registry records in preorder, exact flags,
+complete picture values/order, explanation values, membership/command rows,
+and accepted, malformed and unrelated interface assets.
+
+| Additional independent native controls | Valid exact cases | Manifest SHA-256 | Replay SHA-256 |
+|---|---:|---|---|
+| XML with physical CRLF | 2 | `1352BCB0604FE3EAA14299934D890E49C0A889755EF78DD64CD5BB2B227A8FD9` | `DD0770F119AE054BFD04578F886D5C19B2AFC1928094E2FB0CC83AD8B6C5F5B6` |
+| XML with physical LF and explicit CR | 2 | `5575E3B1D83165F96A0EE8456C2F6882F8185B58D88402F0B2F96DFC0BE9C9B0` | `8405622E5BBA3221DA86BAA6567D59B8DBB5E560356692BDDB85FCC4FE77BCE0` |
+| Colliding Subsystem/Filter/Catalog/Document/Enum explanations | 2 | `1AB3045619B52844F31EE35FFCC89680B6A84221CFE632D495EA2FFE814C8EC3` | `D586DD99BEDAFE4C02BC3BDEB0EA26EF67C177CA9365668AF41577F283DF4B3C` |
+| Inline catalog member, 27 | 1 | `5C69475FCF7D21313C9916AFCAA96C7B99110248415D009182B8E03942A2E610` | `33C859DB07C8EC5FF9F8D49E501F62ED7F9DC29EA6796A67BA66B873F0CA3392` |
+| Inline catalog member, 85 | 1 | `C6767C608DB172C91DD76960F52E9AF150D7C02E57654B46CF1F2E60108FB365` | `46C6669973C58C5163D938D48BC8DB0BFBE2FA15736EE92FBE329412C3099A57` |
+| CommonModule member, 27 | 1 | `ED72642B426D9B63259AF6AC87F0D6C710F486056F1A801546BD3684B7352831` | `563DA86C4F36C237BD3BC8072AD9AFEC3ECC76C9F614E19DA3896C8AEA1762A2` |
+| CommonModule member, 85 | 1 | `ADC354880CA286844511830737AEC353F11F370B206CFDF405A6DB7E9C2FDCC7` | `059338813A9D8F05020F12E4C968888C3F6647494F2B250112DF1D064EB9CB08` |
+
+Bare-LF controls on the original commit demonstrably lost a CR in the registry
+and explanation; the corrected projection matches both native XML newline
+styles, preserving explicit CR and quoted text. Native refuses both opaque and
+nil content UUIDs during import on both platforms (unknown metadata object):
+
+- 27 opaque `104BD88C02E7660C7656E91B7F1B31399FE0DB9772C5941AEE5FCC533E55E3A7`.
+- 27 nil `1ED63B840929C2F9A05642FDDA7BFA5B8221702E35993A4E9D6E7DCA6B4909EF`.
+- 85 opaque `386B2D68E851BBAEBAD75576A85CE1E644EE530E1A94A3527D1AE588A9011D5C`.
+- 85 nil `B5B535CBD9BA88524BBABD7BA5AA11E16192669BD6A7AE57B0360A9FC7D43BDD`.
+
+All 42 preceding report sets are byte-identical, including the three malformed
+native inventory refusals. Overall 80 exact valid controls / 1280 SI rows,
+including typed relations and initialized rows in the composed controls.
+
+- General helper `A5D97E2F677CEE50292D47B2A378A767126354A7B6D637CCCCEF0C3ECAA62632`.
+- Composed helper `0B1857BFEDCC071F458BCEF1578F299D4E57331F591712B0D13B887EE16BFB62`.
+- Historical replay log `DC4767493842D1D73961F9F5D294A5B3ED6DBB121814B142F80DEC24412FFDF2`.
+- Tests: 181 library + 83 bootstrap pass, one existing ignored
+  `AC472D88789236919733B0B958C02CF0C85006EED28118B8A0AED0C41B112FA1`.
+- Clippy `C7DA2DDB3315E8B648FC8A941F79768DE0C6122D6F2B80EB53F56F41A68B0C80`,
+  policy guard and format check pass; no further baseline changes.

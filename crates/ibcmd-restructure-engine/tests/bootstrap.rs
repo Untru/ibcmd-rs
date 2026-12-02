@@ -346,6 +346,7 @@ fn member_source_input(
             &mut configuration,
             &mut files,
             members.subsystem_composition,
+            members.subsystem_multiline,
         );
         files[0].1 = Arc::new(configuration.clone());
     }
@@ -1758,6 +1759,7 @@ struct MemberSource {
     filter_criteria: Option<filter_criteria::Mode>,
     subsystems: bool,
     subsystem_composition: bool,
+    subsystem_multiline: Option<bool>,
 }
 
 #[test]
