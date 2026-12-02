@@ -8,6 +8,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::{
+    self as rights, Layout as RoleLayout,
+};
 use ibcmd_compiler_families::compiler::bodies::style::{
     self, Layout as StyleLayout, StyleItemKind,
 };
@@ -65,11 +68,13 @@ pub(super) struct VerifiedDescriptor {
     pub filter: Option<super::filter_criteria::Filter>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
     style: bool,
+    role: bool,
 }
 
 pub(super) fn verified_kind(kind: &str) -> bool {
     admitted(kind)
         || kind == StyleLayout::KIND
+        || kind == RoleLayout::KIND
         || generated_types::Family::of_kind(kind).is_some()
         || kind == COMMAND_GROUP_KIND
         || kind == COMMON_COMMAND_KIND
@@ -249,6 +254,11 @@ pub(super) fn verify(
     }
     let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(root)?;
     let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
+    let role_inventory = candidates
+        .iter()
+        .any(|candidate| candidate.kind == RoleLayout::KIND)
+        .then(|| super::roles::inventory(&compiler, &files))
+        .transpose()?;
     let mut headers = HashMap::new();
     headers.try_reserve(candidate_count)?;
     for candidate in candidates {
@@ -304,6 +314,7 @@ pub(super) fn verify(
                         filter,
                         subsystem,
                         style: candidate.kind == StyleLayout::KIND,
+                        role: candidate.kind == RoleLayout::KIND,
                     }
                 )
                 .is_none(),
@@ -326,6 +337,22 @@ pub(super) fn verify(
                     style_items.get(id).copied()
                 })
                 .with_context(|| format!("invalid initial Style body {name}"))?;
+                continue;
+            }
+            if verified.role {
+                ensure!(
+                    suffix == RoleLayout::BODY_SUFFIX
+                        && SourceAssetRegistry
+                            .route_by_suffix(RoleLayout::KIND, suffix)
+                            .is_some_and(|route| route.role() == SourceAssetRole::Rights),
+                    "Role owner has an unmeasured auxiliary asset"
+                );
+                let plain = inflate_complete_row(staged[name])?;
+                let inventory = role_inventory
+                    .as_ref()
+                    .context("missing closed Role inventory")?;
+                rights::validate_plaintext(&plain, inventory)
+                    .with_context(|| format!("invalid initial Role rights body {name}"))?;
                 continue;
             }
             // Both native profiles preserve a declared CommonCommand

@@ -170,6 +170,19 @@ from the declared source dialect, not optional brand presence. Full
 XML/CF/EDT round-tripping of every style value spelling is separate from
 first-application admission of an existing staged native body.
 
+## Initial Role descriptor and rights
+
+Six matched native controls (empty Role, rights on a declared Catalog,
+and a default Role, on both platforms) change only the registry service
+row. The optional Rights row is not recreated or defaulted by apply.
+The planner reconstructs the Role descriptor and requires complete typed
+rights framing, unique targets and exact metadata/field bindings. The
+existing portable vocabulary and native rights codec are shared rather
+than using an exporter's lossy rendering as validation. Conditions are
+retained as stored, not executed or rewritten. No additional service rows
+are fabricated; extension-specific rights states remain a distinct
+admission contract.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

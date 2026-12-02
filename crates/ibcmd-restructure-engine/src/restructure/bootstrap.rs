@@ -15,6 +15,7 @@ mod owned_forms;
 mod physical;
 mod registry_only;
 mod resources;
+mod roles;
 mod root_assets;
 mod seeds;
 mod subsystems;
@@ -22,6 +23,7 @@ mod subsystems;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
 use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
@@ -624,6 +626,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
+                // Registry verification has already checked the complete
+                // native rights body and all its references.
+                asset_rows.push(name.clone());
+                continue;
+            }
             if root_assets::handles(route.role()) {
                 let forms = common_forms
                     .iter()

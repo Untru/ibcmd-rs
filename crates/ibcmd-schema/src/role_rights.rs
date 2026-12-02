@@ -4,6 +4,42 @@
 //! permutations establish these relative orders. Unlisted rights have no
 //! ranking; adapters leave their positions and complete records unchanged.
 
+/// Role body and reference discriminants shared by the native admission
+/// layer. The published body is retained in its original byte representation.
+pub struct RoleRightsLayout;
+
+impl RoleRightsLayout {
+    pub const KIND: &'static str = "Role";
+    pub const BODY_SUFFIX: &'static str = "0";
+    pub const CONFIGURATION: &'static str = "Configuration";
+    pub const ACCOUNTING_REGISTER: &'static str = "AccountingRegister";
+    pub const CHART_OF_ACCOUNTS: &'static str = "ChartOfAccounts";
+    pub const XML_CHART: &'static str = "ChartOfAccounts";
+    pub const XML_MAX_DIMENSIONS: &'static str = "MaxExtDimensionCount";
+    pub const TABULAR_SECTION: &'static str = "TabularSection";
+    pub const ZERO: &'static str = "0";
+    pub const ONE: &'static str = "1";
+    pub const TWO: &'static str = "2";
+    pub const FALSE_SENTINEL: &'static str = "4294967295";
+    pub const UNSET: &'static str = "-1";
+    pub const FIELD_CATEGORIES: [&'static str; 7] = [
+        "Attribute",
+        "Dimension",
+        "Resource",
+        "TabularSection",
+        "AccountingFlag",
+        "ExtDimensionAccountingFlag",
+        "AddressingAttribute",
+    ];
+    pub const fn flag(field: bool) -> &'static str {
+        if field { Self::ONE } else { Self::ZERO }
+    }
+
+    pub fn is_restriction_field(kind: &str) -> bool {
+        kind != Self::TABULAR_SECTION && Self::FIELD_CATEGORIES.contains(&kind)
+    }
+}
+
 const CATALOG: &[&str] = &[
     "Read",
     "View",
