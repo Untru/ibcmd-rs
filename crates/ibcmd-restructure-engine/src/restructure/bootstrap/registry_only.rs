@@ -73,6 +73,7 @@ pub(super) struct VerifiedDescriptor {
 
 pub(super) fn verified_kind(kind: &str) -> bool {
     admitted(kind)
+        || kind == crate::restructure::common::COMMON_ATTRIBUTE_KIND
         || kind == StyleLayout::KIND
         || kind == RoleLayout::KIND
         || generated_types::Family::of_kind(kind).is_some()
@@ -209,6 +210,35 @@ pub(super) fn verify(
         );
         files.push((path.clone(), xml.clone()));
         if verified_kind(kind) {
+            if kind == crate::restructure::common::COMMON_ATTRIBUTE_KIND {
+                // A data separator needs more than the ordinary shared field.
+                let properties = element
+                    .child("Properties")
+                    .context("common attribute properties")?;
+                ensure!(
+                    properties.child_text("DataSeparation") == Some("DontUse"),
+                    "initial common attribute data-separation service generation is not implemented"
+                );
+                for property in [
+                    "DataSeparationValue",
+                    "DataSeparationUse",
+                    "ConditionalSeparation",
+                ] {
+                    ensure!(
+                        properties.child_text(property).is_some_and(str::is_empty),
+                        "initial common attribute separation reference is not implemented"
+                    );
+                }
+                let content = properties
+                    .child("Content")
+                    .context("common attribute content")?;
+                ensure!(
+                    content.children.iter().all(|item| item
+                        .child_text("ConditionalSeparation")
+                        .is_some_and(str::is_empty)),
+                    "initial common attribute conditional owner use is not implemented"
+                );
+            }
             if kind == "PaletteColor" {
                 ensure!(
                     context.compat.since_8_5_1(),

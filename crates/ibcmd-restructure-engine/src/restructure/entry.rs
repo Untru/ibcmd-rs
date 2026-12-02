@@ -292,7 +292,8 @@ fn part_order(tag: &str) -> u8 {
 
 /// The type entries of an attribute: a primitive type, a value storage, a uuid, a reference type of the
 /// configuration (`R` with the table) or a composite type (`E`, the primitive parts in the fixed order
-/// `L N T S B`, and one untyped `R` when a reference is among them).
+/// `L N T S B`, then a reference part. A single distinct reference-table
+/// target retains its table identity; several targets use the untyped part).
 pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntry>> {
     attribute_pattern_types(&member.name, &member.pattern, refs)
 }
@@ -306,6 +307,9 @@ pub(super) fn attribute_pattern_types(
     let items = pattern
         .as_list()
         .with_context(|| format!("attribute {name} has no pattern"))?;
+    if items.first().and_then(Brace::as_str) != Some("Pattern") || items.len() < 2 {
+        bail!("attribute {name} has no complete type pattern");
+    }
     let items = refs.expand(&items[1..])?;
     let items = items.as_slice();
     let reference = |item: &Brace| -> Option<String> {
@@ -327,10 +331,10 @@ pub(super) fn attribute_pattern_types(
             .with_context(|| format!("attribute {name} is not covered by the entry builder"));
     }
     let mut parts: Vec<TypeEntry> = Vec::new();
-    let mut references = false;
+    let mut references = BTreeSet::new();
     for item in items {
-        if reference(item).is_some() {
-            references = true;
+        if let Some(table) = reference(item) {
+            references.insert(table);
             continue;
         }
         let mut entries = single(item)
@@ -340,8 +344,16 @@ pub(super) fn attribute_pattern_types(
     parts.sort_by_key(|part| part_order(&part.tag));
     let mut out = vec![TypeEntry::new("E", 0, 0, "", 0)];
     out.append(&mut parts);
-    if references {
-        out.push(TypeEntry::new("R", 0, 0, "", 4));
+    match references.len() {
+        0 => {}
+        1 => out.push(TypeEntry::new(
+            "R",
+            0,
+            0,
+            references.first().expect("one reference table"),
+            3,
+        )),
+        _ => out.push(TypeEntry::new("R", 0, 0, "", 4)),
     }
     Ok(out)
 }
@@ -362,6 +374,7 @@ impl Layout {
         name: &str,
         mode: i64,
         extras: &[String],
+        by_field_name: Option<&str>,
         out: &mut Vec<Brace>,
     ) -> Result<()> {
         let additional = match mode {
@@ -407,7 +420,8 @@ impl Layout {
         }
         let mut keys = vec![name];
         keys.extend(&tail);
-        out.push(index(&format!("ByField{name}"), true, &keys));
+        let default_index = format!("ByField{name}");
+        out.push(index(by_field_name.unwrap_or(&default_index), true, &keys));
         Ok(())
     }
 }
@@ -613,7 +627,7 @@ pub(crate) fn main_entry_with_filter_indexes(
             .filter(|other| **other != name)
             .cloned()
             .collect();
-        layout.field_indexes(&name, mode, &others, &mut declared)?;
+        layout.field_indexes(&name, mode, &others, None, &mut declared)?;
         if mode == 0 && filter_indexes.contains(&attribute.uuid) {
             // A criterion alone declares just the plain index, including
             // hierarchical or subordinate catalogs. Documents use their
@@ -644,8 +658,20 @@ pub(crate) fn main_entry_with_filter_indexes(
             &format!("common attribute {}", attribute.name),
         )?;
         fields.push(field(&name, false, attribute.types.clone()));
-        layout.field_indexes(&name, attribute.indexing, &additional, &mut declared)?;
-        if kind == Kind::Document && attribute.indexing == 2 {
+        let by_field = (kind == Kind::Document && attribute.indexing != 0)
+            .then(|| input.names.number_of(&attribute.uuid, BY_FIELD_KIND))
+            .flatten()
+            .map(|number| format!("{BY_FIELD_KIND}{number}"));
+        layout.field_indexes(
+            &name,
+            attribute.indexing,
+            &additional,
+            by_field.as_deref(),
+            &mut declared,
+        )?;
+        // Shared document indexes have their own native identity and do not
+        // become extra keys of the document's standard date index.
+        if kind == Kind::Document && attribute.indexing == 2 && by_field.is_none() {
             date_extra.push(name.clone());
         }
         if attribute.separates_data {

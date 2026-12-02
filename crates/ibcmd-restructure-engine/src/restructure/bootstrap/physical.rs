@@ -22,6 +22,7 @@ use crate::restructure::caches::{
     },
 };
 use crate::restructure::{
+    common::{COMMON_ATTRIBUTE_CLASS, CommonAttributes},
     create,
     names::DbNames,
     object::ObjectKind,
@@ -74,6 +75,29 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let common_order = all
+        .iter()
+        .find(|collection| collection.class == COMMON_ATTRIBUTE_CLASS)
+        .map(|collection| collection.objects.as_slice())
+        .unwrap_or_default();
+    let common = CommonAttributes::descriptors_from_rows(common_order, &|id| {
+        image.new_descriptors.get(id).and_then(|row| {
+            crate::metadata_model::brace::parse_row_strict(&crate::restructure::plan::row_bytes(
+                row,
+            ))
+            .ok()
+        })
+    })?;
+    for attribute in &common.attributes {
+        ensure!(
+            !attribute.separates_data
+                && attribute
+                    .content
+                    .keys()
+                    .all(|id| created.iter().any(|owner| owner.uuid == *id)),
+            "initial common attribute use map has an unrepresented owner or data-separation effect"
+        );
+    }
     if created.is_empty() && enumerations.is_empty() {
         let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
         if !generated_owners.is_empty() || !filter_owners.is_empty() {
@@ -154,6 +178,22 @@ pub(super) fn build(
             })
             .count()
     };
+    let common_allocations = common
+        .attributes
+        .iter()
+        .try_fold(0usize, |count, attribute| {
+            let field = created
+                .iter()
+                .any(|owner| attribute.applies_to(&owner.uuid));
+            let index = attribute.indexing != 0
+                && created.iter().any(|owner| {
+                    owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
+                });
+            count
+                .checked_add(usize::from(field))?
+                .checked_add(usize::from(index))
+        })
+        .context("initial common attribute allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -173,6 +213,7 @@ pub(super) fn build(
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
         .and_then(|count| count.checked_add(enumerations.len()))
+        .and_then(|count| count.checked_add(common_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -201,6 +242,15 @@ pub(super) fn build(
         for attribute in &item.members.attributes {
             running.allocate(&attribute.uuid, "Fld")?;
         }
+        for attribute in common.applying(&item.uuid) {
+            if running
+                .names_after
+                .number_of(&attribute.uuid, "Fld")
+                .is_none()
+            {
+                running.allocate(&attribute.uuid, "Fld")?;
+            }
+        }
         for section in &item.members.sections {
             running.allocate(&section.uuid, "VT")?;
             running.allocate(&section.uuid, "LineNo")?;
@@ -214,6 +264,16 @@ pub(super) fn build(
                     && filter_content.indexes.contains(&member.uuid)
                 {
                     running.allocate(&member.uuid, BY_FIELD_KIND)?;
+                }
+            }
+            for attribute in common.applying(&item.uuid) {
+                if attribute.indexing != 0
+                    && running
+                        .names_after
+                        .number_of(&attribute.uuid, BY_FIELD_KIND)
+                        .is_none()
+                {
+                    running.allocate(&attribute.uuid, BY_FIELD_KIND)?;
                 }
             }
         }
@@ -273,10 +333,9 @@ pub(super) fn build(
     let context = create::context(&inputs)?;
     let mut tables = vec![];
     for item in &created {
-        let (object, entry) = create::plan_created_with_filter_indexes(
+        let (object, entry) = create::plan_initial_created(
             &running,
             &schema,
-            &inputs,
             &context,
             item,
             &filter_content.indexes,
@@ -429,6 +488,14 @@ pub(super) fn build(
                     &attribute.name,
                     &attribute.pattern,
                     nullable,
+                    &refs,
+                )?);
+            }
+            for attribute in common.applying(&item.uuid) {
+                attribute_lines.push(attribute_property(
+                    &attribute.name,
+                    &attribute.pattern,
+                    false,
                     &refs,
                 )?);
             }

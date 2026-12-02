@@ -96,6 +96,16 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** scalar body decoding reuses the existing shared text/binary codec and preserves arbitrary body bytes without forced UTF8 conversion
 - **AND** unimplemented template kinds and resource variants remain explicit incomplete acceptance work rather than successful row promotion
 
+#### Scenario: Initial declared common attributes and first-use allocation
+
+- **GIVEN** a complete initial configuration with a known CommonAttribute descriptor and applicable Catalog and Document owners
+- **WHEN** the initial planner verifies the closed inventory and creates physical entries
+- **THEN** unused descriptors contribute only registry records
+- **AND** fields and shared indexes are allocated in the measured native owner traversal order rather than once per applying table
+- **AND** applicable physical entries and XDTO properties use the declared type and use-map
+- **AND** unknown use-map effects or unsupported service consequences fail before publication
+- **AND** incremental creation guards are not relaxed
+
 #### Scenario: Initial owned managed Catalog and Document forms
 
 - **GIVEN** an admitted Catalog or Document with declared managed Form descriptors and complete form bundles

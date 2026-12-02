@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/command_groups.rs"]
 mod command_groups;
+#[path = "bootstrap/common_attributes.rs"]
+mod common_attributes;
 #[path = "bootstrap/common_commands.rs"]
 mod common_commands;
 #[path = "bootstrap/common_resources.rs"]
@@ -293,6 +295,10 @@ fn member_source_input(
     }
     if let Some(resources) = members.common_resources {
         resources.extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.common_attributes {
+        common_attributes::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if members.enumerations {
@@ -1762,6 +1768,7 @@ struct MemberSource {
     owned_forms: bool,
     owned_form_help: bool,
     common_resources: Option<common_resources::Case>,
+    common_attributes: Option<common_attributes::Mode>,
     registry_cohort: Option<bool>,
     generated_type_cohort: Option<bool>,
     generated_type_standalone: Option<&'static str>,

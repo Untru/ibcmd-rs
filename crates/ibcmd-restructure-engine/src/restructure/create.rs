@@ -232,7 +232,11 @@ pub fn context(inputs: &Inputs) -> Result<Context> {
     let order = collection_of(&all, COMMON_ATTRIBUTE_CLASS)
         .map(|collection| collection.objects.clone())
         .unwrap_or_default();
-    let common = CommonAttributes::from_rows(&order, &|uuid: &str| in_context(uuid).ok())?;
+    let common = CommonAttributes::with_reference_tables(
+        &order,
+        &|uuid: &str| in_context(uuid).ok(),
+        &refs,
+    )?;
     Ok(Context {
         refs,
         common,
@@ -322,13 +326,32 @@ pub fn plan_created(
     context: &Context,
     item: &Created,
 ) -> Result<(ObjectPlan, Brace)> {
-    plan_created_with_filter_indexes(running, schema, inputs, context, item, &BTreeSet::new())
+    plan_created_with_filter_indexes(
+        running,
+        schema,
+        Some(inputs),
+        context,
+        item,
+        &BTreeSet::new(),
+    )
 }
 
-pub(crate) fn plan_created_with_filter_indexes(
+/// Called only after bootstrap has proved the complete staged inventory and
+/// allocated each applying shared field/index in the initial traversal.
+pub(crate) fn plan_initial_created(
     running: &Running,
     schema: &DbSchema,
-    inputs: &Inputs,
+    context: &Context,
+    item: &Created,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<(ObjectPlan, Brace)> {
+    plan_created_with_filter_indexes(running, schema, None, context, item, filter_indexes)
+}
+
+fn plan_created_with_filter_indexes(
+    running: &Running,
+    schema: &DbSchema,
+    incremental: Option<&Inputs>,
     context: &Context,
     item: &Created,
     filter_indexes: &BTreeSet<String>,
@@ -372,28 +395,30 @@ pub(crate) fn plan_created_with_filter_indexes(
     }
     // A common attribute that applies to every new object must be a data separator: another one adds
     // properties to the XDTO type that are not modelled (`new-object.md` 1.2).
-    for attribute in context.common.automatic() {
-        if !attribute.separates_data {
-            bail!(
-                "the common attribute {} applies to every new object and is no data separator: not built",
-                attribute.name
-            );
+    if let Some(inputs) = incremental {
+        for attribute in context.common.automatic() {
+            if !attribute.separates_data {
+                bail!(
+                    "the common attribute {} applies to every new object and is no data separator: not built",
+                    attribute.name
+                );
+            }
         }
-    }
-    for attribute in &context.common.attributes {
-        let changed = match (
-            inputs.staged.new_descriptors.get(&attribute.uuid),
-            inputs.objects.get(&attribute.uuid),
-        ) {
-            (Some(staged), Some(stored)) => row_text(staged) != row_text(stored),
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if changed {
-            bail!(
-                "the stage changes the common attribute {}: a new object is not planned with it",
-                attribute.name
-            );
+        for attribute in &context.common.attributes {
+            let changed = match (
+                inputs.staged.new_descriptors.get(&attribute.uuid),
+                inputs.objects.get(&attribute.uuid),
+            ) {
+                (Some(staged), Some(stored)) => row_text(staged) != row_text(stored),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if changed {
+                bail!(
+                    "the stage changes the common attribute {}: a new object is not planned with it",
+                    attribute.name
+                );
+            }
         }
     }
 

@@ -22,14 +22,14 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::metadata_model::brace::Brace;
-use crate::module_blob::{decode_base64_mime, encode_base64};
+use crate::module_blob::decode_base64_mime;
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
 use crate::restructure::names::{deflate, inflate};
+use ibcmd_1c_text::platform_base64_token;
 use ibcmd_restructure::descriptor::LineNumberLength;
 
-const PREFIX: &str = "{2,1,\r\n{\r\n{#base64:";
-const SUFFIX: &str = "}\r\n}\r\n}";
-const LINE: usize = 64;
+const PREFIX: &str = "{2,1,\r\n{\r\n";
+const SUFFIX: &str = "\r\n}\r\n}";
 const SEPARATOR: &str = "\r\r\n";
 
 const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
@@ -119,6 +119,21 @@ fn enumeration_block(definition: &InitialEnumeration<'_>) -> Result<String> {
 #[cfg(test)]
 mod initial_enumeration_tests {
     use super::*;
+
+    #[test]
+    fn native_xdto_exact_full_base64_line_has_a_terminal_break() {
+        let xml = format!("<model>{}</model>", "x".repeat(30));
+        let model = XdtoModel::from_xml(&xml);
+        assert_eq!(xml.len() + 3, 48);
+        let row = model.render();
+        assert!(
+            std::str::from_utf8(&row)
+                .unwrap()
+                .ends_with("\r\r\n}\r\n}\r\n}"),
+            "a full 64-character base64 line ends with the native separator"
+        );
+        assert_eq!(XdtoModel::parse(&row).unwrap(), model);
+    }
 
     #[test]
     fn empty_and_ordered_enumerations_use_exact_native_xdto_value_types() {
@@ -293,6 +308,8 @@ impl XdtoModel {
         let body = text
             .strip_prefix(PREFIX)
             .and_then(|rest| rest.strip_suffix(SUFFIX))
+            .and_then(|rest| rest.strip_prefix("{#base64:"))
+            .and_then(|rest| rest.strip_suffix('}'))
             .context("the row is not an XDTO model ({2,1,{{#base64:...}}})")?;
         let stripped: String = body.split(SEPARATOR).collect();
         let bytes = decode_base64_mime(&stripped).context("the model is not base64")?;
@@ -306,16 +323,10 @@ impl XdtoModel {
         let mut xml = Vec::with_capacity(self.xml.len() + 3);
         xml.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         xml.extend_from_slice(self.xml.as_bytes());
-        let encoded = encode_base64(&xml);
-        let mut text = String::with_capacity(encoded.len() + encoded.len() / LINE * 3 + 64);
+        let token = platform_base64_token(&xml);
+        let mut text = String::with_capacity(PREFIX.len() + token.len() + SUFFIX.len());
         text.push_str(PREFIX);
-        let mut lines = encoded.as_bytes().chunks(LINE).peekable();
-        while let Some(line) = lines.next() {
-            text.push_str(std::str::from_utf8(line).unwrap_or_default());
-            if lines.peek().is_some() {
-                text.push_str(SEPARATOR);
-            }
-        }
+        text.push_str(&token);
         text.push_str(SUFFIX);
         let mut out = Vec::with_capacity(text.len() + 3);
         if self.bom {

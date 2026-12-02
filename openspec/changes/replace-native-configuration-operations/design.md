@@ -183,6 +183,19 @@ retained as stored, not executed or rewritten. No additional service rows
 are fabricated; extension-specific rights states remain a distinct
 admission contract.
 
+## Initial common attributes
+
+Treat the common attribute descriptor as part of the closed metadata
+graph, not a physical table owner. A standalone unused attribute changes
+registry alone. For each applying Catalog or Document, allocate the
+shared field once, after the owner's own attributes and before its
+tabular sections; allocate the shared document index once after the
+applying document's members. Generate applicable table fields, indexes
+and XDTO properties through the existing physical-entry and type-model
+builders. Initial creation has verified the complete staged descriptor
+inventory; the incremental creation contract and its guard against
+changed common attributes remain separate.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed
