@@ -66,3 +66,19 @@ separate full internal startup using the original 120-second limit
 confirmed the agent administrator and reached cluster administrator
 intent before its deadline. The product startup deadline is unchanged.
 The stress did not register a database or exercise a public WORKER.
+
+## Initial RAS spawn on the public CLI
+
+The Windows release built from `6c8b9b59` had SHA-256
+`E574820A0E2E58E1F17AA0ABF1415B707F21767C84938ABD11098F96BAFFD738`.
+On 8.3.27.2342 the public WORKER on ports 19840–19891 recorded
+`ras_spawn_intent` and refused a listener on port 19860 whose PID
+was absent from the process snapshot. The listener PID was 68196.
+A later read found a running rphost with that PID. Authorization at
+the original observation instant remained unproved.
+
+The refusal preceded database registration. An independent comparison
+matched all 11 active and four staged SQL rows against the snapshot
+taken before launch. The retained CLI PID was 55716. The 24-read
+check above exercised the stable cluster; it did not cover this
+earlier RAS spawn census.
