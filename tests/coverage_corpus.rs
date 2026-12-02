@@ -1763,42 +1763,87 @@ fn raw_help_html_document_matches_both_native_writers() {
     let oracle = corpus.join("coverage-records/help-html-raw");
     let scratch = TempDirectory::new();
     let base = scratch.0.join("base.cf");
-    let patched = scratch.0.join("patched.cf");
     fs::write(&base, decode_base64(&fs::read(seed).unwrap())).unwrap();
-    let mut asset = std::ffi::OsString::from("e5acf715-95b5-5c00-9278-a4a1aeab3a58.1=");
-    asset.push(oracle.join("input.record"));
-    let overlay = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-        .args(["cf", "overlay"])
-        .arg(base)
-        .arg(&patched)
-        .args(["--platform", "8.3.27", "--raw-asset"])
-        .arg(asset)
-        .output()
-        .unwrap();
-    assert!(overlay.status.success(), "{:?}", overlay);
-
+    let raw = fs::read_to_string(oracle.join("input.record")).unwrap();
+    let page_start = raw.find("{#base64:").unwrap() + "{#base64:".len();
+    let page_end = page_start + raw[page_start..].find('}').unwrap();
+    let with_page = |page: &[u8]| {
+        format!(
+            "{}{}{}",
+            &raw[..page_start],
+            ibcmd_1c_text::encode_base64(page),
+            &raw[page_end..]
+        )
+    };
+    let native_page = fs::read(oracle.join("native-ru.html")).unwrap();
+    let rcdata = b"<HTML><HEAD><TITLE>Example <BR/> &amp; B</TITLE></HEAD><BODY><TEXTAREA>Example <BR/> &amp; B</TEXTAREA><p>ordinary <BR/></p></BODY></HTML>";
+    // The two native Windows builds normalize markup-looking text in these
+    // RCDATA elements, too. Match that measured behavior, not an HTML parser
+    // spec or an invented expectation for arbitrary recovery forms.
+    let native_rcdata = concat!(
+        "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">",
+        "<html><head><title>Example <br> &amp; B</title></head>",
+        "<body><textarea>Example <br> &amp; B</textarea><p>ordinary <br></p></body></html>"
+    )
+    .as_bytes();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(native_rcdata)),
+        "891184792958de094e8ac40ef0f25e1e8afe195b6990ee8039cc0fd02f22448b"
+    );
     let ext = "Catalogs/CovErpParityHelpNoExt/Ext/";
-    for version in ["2.20", "2.21"] {
-        let export = cf_export(&patched, &scratch.0.join(version), version).unwrap();
-        assert!(export.refusal.is_none(), "{version}: {:?}", export.refusal);
-        let actual: BTreeMap<_, _> = export
-            .files
-            .into_iter()
-            .filter_map(|(path, bytes)| {
-                let relative = path.strip_prefix(ext)?;
-                (relative == "Help.xml" || relative.starts_with("Help/"))
-                    .then(|| (relative.to_owned(), bytes))
-            })
-            .collect();
-        let expected = [
-            ("Help.xml", oracle.join(format!("help-{version}.xml"))),
-            ("Help/ru.html", oracle.join("native-ru.html")),
-            ("Help/_files/Pic1", oracle.join("native-Pic1")),
-        ]
-        .into_iter()
-        .map(|(path, expected)| (path.to_owned(), fs::read(expected).unwrap()))
-        .collect();
-        assert_eq!(actual, expected, "{version}");
+    for (label, record, expected_page) in [
+        ("raw", raw.clone(), native_page.as_slice()),
+        ("canonical", with_page(&native_page), native_page.as_slice()),
+        ("rcdata", with_page(rcdata), native_rcdata),
+    ] {
+        let input = scratch.0.join(format!("{label}.record"));
+        let patched = scratch.0.join(format!("{label}.cf"));
+        fs::write(&input, record).unwrap();
+        let mut asset = std::ffi::OsString::from("e5acf715-95b5-5c00-9278-a4a1aeab3a58.1=");
+        asset.push(&input);
+        let overlay = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "overlay"])
+            .arg(&base)
+            .arg(&patched)
+            .args(["--platform", "8.3.27", "--raw-asset"])
+            .arg(asset)
+            .output()
+            .unwrap();
+        assert!(overlay.status.success(), "{label}: {overlay:?}");
+        for version in ["2.20", "2.21"] {
+            let export = cf_export(
+                &patched,
+                &scratch.0.join(format!("{label}-{version}")),
+                version,
+            )
+            .unwrap();
+            assert!(
+                export.refusal.is_none(),
+                "{label}/{version}: {:?}",
+                export.refusal
+            );
+            let actual: BTreeMap<_, _> = export
+                .files
+                .into_iter()
+                .filter_map(|(path, bytes)| {
+                    let relative = path.strip_prefix(ext)?;
+                    (relative == "Help.xml" || relative.starts_with("Help/"))
+                        .then(|| (relative.to_owned(), bytes))
+                })
+                .collect();
+            let expected = BTreeMap::from([
+                (
+                    "Help.xml".to_owned(),
+                    fs::read(oracle.join(format!("help-{version}.xml"))).unwrap(),
+                ),
+                ("Help/ru.html".to_owned(), expected_page.to_vec()),
+                (
+                    "Help/_files/Pic1".to_owned(),
+                    fs::read(oracle.join("native-Pic1")).unwrap(),
+                ),
+            ]);
+            assert_eq!(actual, expected, "{label}/{version}");
+        }
     }
 }
 

@@ -37,3 +37,23 @@ supported layout. HTML recovery semantics for fragments, other doctypes and
 unmeasured entity forms remain open under #780. The legacy raw witness stays
 in the dedicated Coverage route because loading it via the platform's normal
 XML writer can canonicalize the controlled physical input before export.
+
+## Independent Windows controls (2026-12-03)
+
+On the current public seed, replace only the first page's base64 token in
+`help-html-raw/input.record`, retaining the attachment and every other field.
+Two distinct controls were overlaid, loaded/applied in disposable file
+infobases and exported twice by each exact native build (2214 and 1529):
+
+| Control | Raw input SHA-256 | Full native page SHA-256 |
+| --- | --- | --- |
+| Already canonical `native-ru.html` | `9016df1e670210653c8c34765860152f671a27dd88065d86b02425826ff0393c` | `88d0d5b0a4a3da08de991fee515a65f46f2194ddeecfc3094b8448c72c0970d4` |
+| Synthetic uppercase title/textarea, literal `<BR/>` and `&amp;`, ordinary paragraph | `7cc7746752f9effd60cfaecba2303bffb683943d4b2d7d2ea9ff33ccff064d31` | `891184792958de094e8ac40ef0f25e1e8afe195b6990ee8039cc0fd02f22448b` |
+
+Every native load/apply/export returned 0; both rounds matched on each
+build; the Help.xml and attachment matched the original native oracles.
+Unlike general-purpose HTML RCDATA semantics, the measured native writer
+normalizes literal markup-looking `<BR/>` inside both title and textarea
+to `<br>`. The complete 200-byte page, including BOM and doctype, is checked
+by the expanded offline test. This is the platform's measured output, not
+a claim about arbitrary HTML recovery or macOS attachment spelling.
