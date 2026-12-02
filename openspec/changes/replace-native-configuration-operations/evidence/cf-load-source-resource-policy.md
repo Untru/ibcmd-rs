@@ -114,3 +114,14 @@ work. No wire/schema/profile/suffix semantics have been relaxed.
 `cargo xtask affected --base c1c064a70` also requests the complete File suite
 and final `cargo xtask ci`. Full integrated gates and fresh independent review
 are required before integration; they are not claimed by these bounded checks.
+
+### Integrated route and independent review
+
+The independent review of `d5717f056` reran all 310 portable tests and
+verified the actual File/MSSQL evidence and unchanged policy baseline.
+PostgreSQL's public CF load also calls the shared `plan_cf_stage` route under
+its existing transaction and locks. The new source intake runs before stage
+publication there as well; no PostgreSQL wire/schema or transaction behavior
+changed. Its live positive and refusal matrix is still required and is not
+covered by the measured File/MSSQL receipt. The integrated CLI and required
+CI checks remain separate acceptance gates.
