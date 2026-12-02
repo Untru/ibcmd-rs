@@ -27,8 +27,10 @@ pub(super) enum Family {
 }
 
 impl Family {
-    // Measured native type-index traversal after the physical reference families.
-    const ORDER: [Self; 3] = [Self::Defined, Self::Ws, Self::Settings];
+    // Measured standalone native insertion order after physical reference
+    // families. In mixed configurations DefinedType collides with Catalog's
+    // hash bucket and appears earlier in the serialized iteration order.
+    const ORDER: [Self; 3] = [Self::Ws, Self::Settings, Self::Defined];
 
     pub(super) fn of_kind(kind: &str) -> Option<Self> {
         Some(match kind {
@@ -52,6 +54,14 @@ pub(super) struct Generated {
     family: Family,
     pub slot: TypeSlot,
     pattern: Option<Vec<Brace>>,
+}
+
+impl Generated {
+    /// Independent native standalone controls reserve this global name for
+    /// DefinedType and SettingsStorage, but not for WSReference alone.
+    pub(super) fn needs_constants_name(&self) -> bool {
+        matches!(self.family, Family::Defined | Family::Settings)
+    }
 }
 
 /// Consume the schema-owned name index result instead of re-reading numeric

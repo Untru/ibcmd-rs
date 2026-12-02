@@ -48,7 +48,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
 
 pub(super) fn build(
     input: PhysicalInput<'_, '_>,
-    names: DbNames,
+    mut names: DbNames,
     mut schema: DbSchema,
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     consumed: &super::owned_forms::ConsumedForms<'_>,
@@ -73,6 +73,24 @@ pub(super) fn build(
     let all = collections(root);
     if created.is_empty() && enumerations.is_empty() {
         if !generated_owners.is_empty() {
+            if generated_owners
+                .iter()
+                .any(super::generated_types::Generated::needs_constants_name)
+            {
+                let next = names
+                    .max
+                    .checked_add(1)
+                    .context("DBNames counter exhausted")?;
+                next.checked_add(1)
+                    .filter(|end| *end <= i64::MAX as u64)
+                    .context("initial DBNames counter overflow")?;
+                let mut running = Running {
+                    next,
+                    names_after: names,
+                };
+                allocate_constants_name(&mut running)?;
+                names = running.names_after;
+            }
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
             super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
@@ -165,7 +183,7 @@ pub(super) fn build(
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
-    running.allocate(NIL_UUID, "Consts")?;
+    allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
     for item in &created {
         let number = running
@@ -512,4 +530,9 @@ fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
         );
     }
     Ok(TypeIndex { sections: ordered })
+}
+
+fn allocate_constants_name(running: &mut Running) -> Result<()> {
+    running.allocate(NIL_UUID, "Consts")?;
+    Ok(())
 }

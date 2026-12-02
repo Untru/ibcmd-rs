@@ -127,7 +127,7 @@ pub(super) fn extend_standalone(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));
     for (folder, kind) in FAMILIES {
-        if *kind != family {
+        if family != "all" && *kind != family {
             continue;
         }
         let mut entries = std::fs::read_dir(public.join(folder))
@@ -168,6 +168,7 @@ fn generated_only_roots_reserve_constants_name_exactly_as_the_platform() {
             ("DefinedType", true),
             ("SettingsStorage", true),
             ("WSReference", false),
+            ("all", true),
         ] {
             let input = member_source_input(
                 profile,
@@ -191,6 +192,24 @@ fn generated_only_roots_reserve_constants_name_exactly_as_the_platform() {
                 candidate.names.number_of(NIL_UUID, "Consts"),
                 constants.then_some(control.names.max + 1)
             );
+            if family == "all" {
+                let row = candidate
+                    .params
+                    .iter()
+                    .find(|row| row.name == rows::TYPE_INDEX)
+                    .unwrap();
+                let index = TypeIndex::parse(&inflate(&row.bytes).unwrap()).unwrap();
+                let families = index
+                    .sections
+                    .iter()
+                    .map(|section| kind_of_class(&section.class).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    families,
+                    ["WSReference", "SettingsStorage", "DefinedType"],
+                    "{profile:?}: standalone type index order"
+                );
+            }
         }
     }
 }
