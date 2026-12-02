@@ -2827,16 +2827,22 @@ impl NativeRuntime {
                 } else {
                     false
                 };
-                let retry = !self.failed
-                    && *provider_retries > 0
-                    && (retry_provider
-                        || exited_dbda
+                let retry_helper = !self.failed
+                    && (exited_dbda
                         || if let Some((pid, birth)) = incomplete_selected_birth(&error) {
                             helpers.proved_exit(pid, birth)?
                         } else {
                             false
                         });
-                if retry {
+                if retry_helper {
+                    // Proven helper exits share the phase deadline, not the
+                    // retry allowance for an unclassified CIM provider error.
+                    let remaining = self
+                        .startup_remaining()
+                        .map_err(|deadline| error.context(deadline))?;
+                    std::thread::sleep(remaining.min(Duration::from_millis(75)));
+                    Ok(None)
+                } else if !self.failed && retry_provider && *provider_retries > 0 {
                     *provider_retries -= 1;
                     self.startup_remaining()
                         .map_err(|deadline| error.context(deadline))?;
