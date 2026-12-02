@@ -6,6 +6,7 @@
 //! queries): the redaction markers that keep secrets out of it and its
 //! atomic replacement path. The root re-exports it at its old path.
 
+pub mod mssql_import;
 pub mod runtime_evidence_schema;
 pub mod sql;
 pub use sql::*;

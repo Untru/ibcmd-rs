@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "measurement_date": "2026-12-01",
+  "status": "PASS_COMPLETE_PROTOCOL_V6",
+  "protocol": "issue572-callable-sql2019-native2214-v6",
+  "scope": "SQLServer2019+ direct product XMLimport with native CF-load reference; classic apply only",
+  "measured_source": "b9c12e36786b69b70f4dde40922d719ef33c409b",
+  "measured_tree": "ef8443c07759050503f6b576d61432b2d934de6f",
+  "product_version": "0.7.0",
+  "binary_sha256": "44ef03a3f2d1672a2e4bd477ca5167bcbeb25678ea32fe794083b80fbb306e37",
+  "binary_embeds_git_commit": false,
+  "compile_input_count": 1609,
+  "compile_inputs_canonical_sha256": "a7723adfb9d8ae4e17c0aa0436cac741bc31e5ffe157b18cc24c340a85b1f37d",
+  "controller_sha256": "dcf46356a77e102af551b8fa1431bc07025ed2fae5fb5b09d27e60267f1a9dee",
+  "native": {
+    "version": "8.3.27.2214",
+    "sha256": "11c77778927faef858fa4ab544ed627b9b6824a623ee7e5d6e6d5a0cf732d02b",
+    "apply_policy": "--dynamic=disable on both routes and all repeat applies; classic import acceptance only"
+  },
+  "SQL": {
+    "version": "15.0.2210.4",
+    "edition": "Developer",
+    "supported_minimum_major": 15,
+    "transport": "encrypted TDS; local self-signed certificate trusted only with explicit flag"
+  },
+  "input_cf": {
+    "path": "tests/fixtures/external/home_page/two_variable/input.cf",
+    "sha256": "f2a236f7babbc194655e903e24f7686d25dc368ec6c4d0dd61af047b8db8b86a"
+  },
+  "original_input_files": {
+    "CommonForms/ФормаСлева/Ext/Form/Module.bsl": {
+      "bytes": 187,
+      "sha256": "41b7c4e622f734a34370d95e32750957cf57e5ce9292a8fe74785f75476ebbdf"
+    },
+    "CommonForms/ФормаСлева/Ext/Form.xml": {
+      "bytes": 1768,
+      "sha256": "8f0d7691c767510375cdbd870d24de6d919ce8f48a696169c41479a03c673da5"
+    },
+    "CommonForms/ФормаСлева.xml": {
+      "bytes": 1416,
+      "sha256": "db2f165adf0fb4eb40f8c856690fc146befa4ea82c074b452f61ac80ac4e19bc"
+    },
+    "CommonForms/ФормаСправа/Ext/Form/Module.bsl": {
+      "bytes": 187,
+      "sha256": "41b7c4e622f734a34370d95e32750957cf57e5ce9292a8fe74785f75476ebbdf"
+    },
+    "CommonForms/ФормаСправа/Ext/Form.xml": {
+      "bytes": 1768,
+      "sha256": "8f0d7691c767510375cdbd870d24de6d919ce8f48a696169c41479a03c673da5"
+    },
+    "CommonForms/ФормаСправа.xml": {
+      "bytes": 1418,
+      "sha256": "1988ebf27c1eaa253c12e471d2c232096551c2a4413b88c70467337f860b4e7f"
+    },
+    "ConfigDumpInfo.xml": {
+      "bytes": 1614,
+      "sha256": "957c1f9c4c8b76280f423d40e0671101552a7eb1ce444a45dd158e2af511bb58"
+    },
+    "Configuration.xml": {
+      "bytes": 10537,
+      "sha256": "65ecb4dbf64e2a0ccd929d4f1e80230c9c92336f59bb7c501c0ef56abb8dcec3"
+    },
+    "Ext/ClientApplicationInterface.xml": {
+      "bytes": 836,
+      "sha256": "0a84b26395fff630f14b8f18797442a56711213444fcd8ba69d28f5e42c100e8"
+    },
+    "Ext/HomePageWorkArea.xml": {
+      "bytes": 741,
+      "sha256": "507f1091c632e27f28a43c130c4f87e2dcf251a238a3c29f2a282414a0f9d81c"
+    },
+    "Languages/Русский.xml": {
+      "bytes": 1251,
+      "sha256": "ddfd511fb5397985bb76298eea53c970dd647e10c40c24e2a0e7a4ca66aae250"
+    }
+  },
+  "product_input_file_count": 11,
+  "native_control_content_input_file_count": 10,
+  "native_control_input_omits_only_root_export_version_manifest": true,
+  "all_output_comparisons_include_all_eleven_files": true,
+  "native_reference_routes": {
+    "reference-import": {
+      "route": "native2214 file-context full XML -> native CF -> native SQL config load",
+      "native_cf_sha256": "894635258ce41c6689ce582fe677055957e0b4f7b78dee2a73b7ff63f50a66d5",
+      "native_cf_bytes": 81610,
+      "native_cf_export_full_eleven": {
+        "left_files": 11,
+        "right_files": 11,
+        "equal_files": 10,
+        "different": [
+          "ConfigDumpInfo.xml"
+        ],
+        "missing": [],
+        "extra": []
+      },
+      "direct_native_SQL_XML_import_claimed": false,
+      "product_input": "original eleven-file XML tree",
+      "output_files_excluded": []
+    },
+    "patch-reference-import": {
+      "route": "native2214 file-context full XML -> native CF -> native SQL config load",
+      "native_cf_sha256": "02fdf448a1bb6cd9592a7ebbfaeffb7f8590c70afaa50e0a7ebddbe49454a5a6",
+      "native_cf_bytes": 81657,
+      "native_cf_export_full_eleven": {
+        "left_files": 11,
+        "right_files": 11,
+        "equal_files": 10,
+        "different": [
+          "ConfigDumpInfo.xml"
+        ],
+        "missing": [],
+        "extra": []
+      },
+      "direct_native_SQL_XML_import_claimed": false,
+      "product_input": "original eleven-file XML tree",
+      "output_files_excluded": []
+    }
+  },
+  "complete_comparisons": {
+    "source-native-reference": {
+      "left_files": 11,
+      "right_files": 11,
+      "equal_files": 10,
+      "different": [
+        "ConfigDumpInfo.xml"
+      ],
+      "missing": [],
+      "extra": [],
+      "only_Metadata_configVersion_changes": 8
+    },
+    "reference-import-native-cf-accepted": {
+      "left_files": 11,
+      "right_files": 11,
+      "equal_files": 10,
+      "different": [
+        "ConfigDumpInfo.xml"
+      ],
+      "missing": [],
+      "extra": [],
+      "only_Metadata_configVersion_changes": 8
+    },
+    "basefree-native-twin": {
+      "left_files": 11,
+      "right_files": 11,
+      "equal_files": 10,
+      "different": [
+        "ConfigDumpInfo.xml"
+      ],
+      "missing": [],
+      "extra": [],
+      "only_Metadata_configVersion_changes": 8
+    },
+    "edited-source-native-reference": {
+      "left_files": 11,
+      "right_files": 11,
+      "equal_files": 10,
+      "different": [
+        "ConfigDumpInfo.xml"
+      ],
+      "missing": [],
+      "extra": [],
+      "only_Metadata_configVersion_changes": 8
+    },
+    "patch-reference-import-native-cf-accepted": {
+      "left_files": 11,
+      "right_files": 11,
+      "equal_files": 10,
+      "different": [
+        "ConfigDumpInfo.xml"
+      ],
+      "missing": [],
+      "extra": [],
+      "only_Metadata_configVersion_changes": 8
+    },
+    "patch-native-twin": {
+      "left_files": 11,
+      "right_files": 11,
+      "equal_files": 10,
+      "different": [
+        "ConfigDumpInfo.xml"
+      ],
+      "missing": [],
+      "extra": [],
+      "only_Metadata_configVersion_changes": 8
+    }
+  },
+  "verification": {
+    "empty_target": {
+      "checked_files": 10,
+      "identical_files": 10,
+      "state_rows": 11,
+      "read_seconds": 0.012,
+      "export_seconds": 0.028,
+      "total_seconds": 0.0405874
+    },
+    "existing_target": {
+      "checked_files": 10,
+      "identical_files": 10,
+      "state_rows": 11,
+      "read_seconds": 0.0,
+      "export_seconds": 0.007,
+      "total_seconds": 0.0080302
+    }
+  },
+  "cycles": {
+    "basefree": {
+      "command_seconds": {
+        "ours-import": 0.8393488000147045,
+        "ours-native-apply": 16.264233399997465,
+        "ours-native-export": 14.406535800022539
+      },
+      "sum_import_apply_export_command_seconds": 31.51011800003471,
+      "note": "sum of command durations, not an independent end-to-end wall interval"
+    },
+    "patch": {
+      "command_seconds": {
+        "patch-ours-import": 0.36621379997814074,
+        "patch-ours-native-apply": 8.907439400034491,
+        "patch-ours-native-export": 8.173998299986124
+      },
+      "sum_import_apply_export_command_seconds": 17.447651499998756,
+      "note": "sum of command durations, not an independent end-to-end wall interval"
+    }
+  },
+  "native_repeat_apply_no_update_checked": true,
+  "TLS_default_refused_and_storage_unchanged": true,
+  "negative_controls": {
+    "malformed-extra-xml": {
+      "refused": true,
+      "all_Config_ConfigSave_Params_physical_rows_unchanged": true,
+      "before_sha256": "336a091eb852a36c314762aca2ce6e5444238009fe0a929ce836c371fcdeeea9",
+      "after_sha256": "336a091eb852a36c314762aca2ce6e5444238009fe0a929ce836c371fcdeeea9"
+    },
+    "unlisted-bsl": {
+      "refused": true,
+      "all_Config_ConfigSave_Params_physical_rows_unchanged": true,
+      "before_sha256": "336a091eb852a36c314762aca2ce6e5444238009fe0a929ce836c371fcdeeea9",
+      "after_sha256": "336a091eb852a36c314762aca2ce6e5444238009fe0a929ce836c371fcdeeea9"
+    }
+  },
+  "physical_snapshot_scope": "all seven physical Config/ConfigSave/Params columns; BinaryData length and full SHA256",
+  "edited_public_module": {
+    "path": "CommonForms/ФормаСлева/Ext/Form/Module.bsl",
+    "sha256": "087efdd8eae8f129e7f782119f95c73831db131ac2aa8b2bd39dbcc1587b2b06",
+    "content_bytes": 239
+  },
+  "limits": [
+    "No successful direct native SQL/XML import claim; retained incomplete/stale native controls remain failures with undetermined cause.",
+    "No dynamic or highload acceptance.",
+    "No SQL2012 or native8.3.27.1859 support.",
+    "No full ERP latency/peak-memory benchmark.",
+    "Cycle sums are sums of separately measured command durations, not independent end-to-end wall intervals.",
+    "Full local and hosted merge gates and fresh exact-final-head review remain separate requirements."
+  ]
+}

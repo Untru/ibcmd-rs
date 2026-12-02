@@ -1,6 +1,6 @@
 # Команды ibcmd-rs
 
-Справочник по командам текущих исходников `master`. Проект в стадии активной доработки:
+Справочник по командам текущего checkout `ibcmd-rs`. Проект в стадии активной доработки:
 рабочим для повседневного использования он станет к версии 1.0, ход работ —
 в [майлстоунах](https://github.com/Untru/ibcmd-rs/milestones). Команды,
 которые пишут в базу, запускайте только на копиях баз.
@@ -23,9 +23,11 @@
    выгрузка и загрузка с подробными параметрами, сравнение выгрузок, а также
    [исследовательские команды](#4-остальные-команды).
 
-Полный список параметров любой команды печатает сама утилита:
-`ibcmd-rs <команда> --help` (у синтаксиса `ibcmd` справка на русском:
-`ibcmd help infobase`).
+[Таблицы параметров](CLI-PARAMETERS.md) перечисляют позиционные аргументы
+и флаги по командам и показывают, где `ibcmd-rs` поддерживает штатный синтаксис
+1С, а где добавляет свои параметры. Условия запуска для выбранной команды также
+доступны через `ibcmd-rs <команда> --help`. Справка по совместимым командам на
+русском языке доступна через `ibcmd help infobase`.
 
 **Содержание**
 
@@ -40,9 +42,9 @@
 
 Скопируйте `ibcmd-rs.exe` под именем `ibcmd.exe` в отдельную папку, и
 выгрузка, загрузка, применение конфигурации и её сохранение в файл `.cf`
-запускаются теми же командами, что у штатного `ibcmd`. Штатный `ibcmd.exe`
-платформы не удаляйте: применение, которому нужна реструктуризация вне
-[перечня S1](#применение-конфигурации), выполняет он.
+запускаются теми же командами, что у штатного `ibcmd`. Сохраняйте доступ к
+штатному `ibcmd.exe` для неподдерживаемых маршрутов, например применения
+с реструктуризацией вне [перечня S1](#применение-конфигурации).
 
 ### Создание информационной базы
 
@@ -537,7 +539,8 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 
 - режимы `server`, `eventlog`, `config`, `extension`, `mobile-app`,
   `mobile-client`, `session`, `lock`, `binary-data-storage`;
-- команды `infobase create`, `dump`, `restore`, `clear`, `replicate`;
+- команды `infobase dump`, `restore`, `clear`, `replicate` и параметры
+  `infobase create --restore` и `--apply`;
 - `infobase config check`, `reset`, `repair`,
   `support`, `data-separation`, `extension`, `generation-id`, `sign`;
 - `infobase config export all-extensions` и
@@ -1020,6 +1023,144 @@ native XML-дерева соберите исходники после #422 и �
 ibcmd-rs convert native-xml edt-project --source-format xml --target-format edt --source-profile xml-2.21 --target-profile edt-2025.2.3-xml-2.21
 ibcmd-rs convert edt-project returned-xml --source-format edt --target-format xml --source-profile edt-2025.2.3-xml-2.21 --target-profile xml-2.21
 ```
+
+### Перевод исходников и сборка
+
+`translate` и его параметры входят в [собственные команды ibcmd-rs](CLI-PARAMETERS.md#перевод-архивы-и-преобразования).
+
+#### Профиль перевода
+
+CLI, VS Code и MCP используют раздел `[[translation]]` в `ibcmd-rs.toml`.
+В CLI файл выбирается по [обычным правилам настроек](#файл-ibcmd-rstoml)
+или через переменную окружения `IBCMD_RS_CONFIG`. Пути исходников, базы и
+словарей отсчитываются от файла профиля.
+
+```toml
+[[translation]]
+id = "sales"
+mode = "interface"
+source-root = "designer-xml"
+source-format = "xml"
+source-profile = "xml-2.21"
+source-language = "en"
+target-languages = ["ru", "ro"]
+dictionary-projects = ["translations", "common-translations"]
+interface-parts = { ru = ["captions", "nstr"], ro = ["nstr"] }
+
+[[translation]]
+id = "model-en"
+mode = "model"
+source-root = "localized-xml"
+source-format = "xml"
+source-profile = "xml-2.21"
+source-language = "ru"
+target-languages = ["en"]
+dictionary-projects = ["model-names"]
+```
+
+| Часть | Что переводит |
+|---|---|
+| `captions` | Локализуемые подписи, подсказки, заголовки и другие поддерживаемые свойства метаданных, форм и ресурсов, в том числе MXL и СКД. |
+| `nstr` | Пользовательские строки в поддерживаемых вызовах `НСтр/NStr` в BSL. Подстановки в тексте сохраняются. |
+
+В профиле `sales` для русского языка переводятся обе части. Для румынского
+переводится только `НСтр/NStr`. Язык из `target-languages` без записи в
+`interface-parts` использует обе части. Ключи в `interface-parts` должны быть
+в `target-languages`, а наборы частей должны быть непустыми. Каждый выбранный
+целевой язык должен иметь объект `Language` в исходниках конфигурации или
+указанной базе расширения.
+
+| Поля профиля | Назначение |
+|---|---|
+| `id`, `mode` | Имя профиля и режим. По умолчанию используется `interface`. |
+| `source-root`, `source-format`, `source-profile` | Дерево, формат и профиль исходников. Для XML доступны `xml-2.20` и `xml-2.21`. Для EDT доступны `edt-2025.2.3-xml-2.20` и `edt-2025.2.3-xml-2.21`. |
+| `source-language`, `target-languages`, `interface-parts` | Исходный и целевые языки, выбранные части локализации для каждого целевого языка. |
+| `dictionary-projects`, `owner`, `folded-keys` | Словари в порядке приоритета, имя владельца для поиска в словарях, сравнение ключей без учёта регистра. |
+| `base-root`, `base-owner` | Исходники базовой конфигурации и при необходимости её имя для поиска в словарях. |
+| `scopes` | Логические пути области перевода, например `CommonModules/Sales`. |
+
+```powershell
+ibcmd-rs translate --translation-profile sales --target-language ro --dry-run --json
+ibcmd-rs translate --translation-profile sales --output localized-xml --strict
+ibcmd-rs translate --translation-profile sales --build localized.cf --platform 8.5.1.1150 --strict
+```
+
+`--translation-profile` берёт настройки исходников, словарей, режима и области
+из файла. Флаги исходников, словарей, режима и области допустимы при
+запуске без профиля. В командной строке задайте действие (`--dry-run`,
+`--output` или `--build`), `--platform` для сборки, а также нужные
+`--strict` и `--json`.
+Повторяемый `--target-language` сужает список языков из профиля. Выбор частей
+учитывается при поиске пропусков, в строгом режиме и при записи перевода.
+Предпросмотр показывает действующие части. В JSON их перечисляет
+`inventory.interface_parts`.
+
+#### Отдельный перевод модели
+
+Профиль `mode = "model"` конвертирует модель с `ru` на `en`. У него свои
+языки и словари. Для этого режима поле `interface-parts` недопустимо. Чтобы
+локализовать интерфейс и перевести русскую модель в одном артефакте, сначала
+запишите перевод интерфейса в новое дерево, как в примере с `--output
+localized-xml`, затем передайте это дерево профилю модели. Выполните обе
+команды из каталога с используемым `ibcmd-rs.toml`. Тогда относительные пути
+`--output localized-xml` и `source-root = "localized-xml"` указывают на одно
+дерево. Такой порядок позволяет применить словарь к исходным именам объектов
+и ключам BSL, а после локализации переименовать идентификаторы и ссылки.
+
+```powershell
+ibcmd-rs translate --translation-profile model-en --build english-model.cf --platform 8.5.1.1150 --strict
+```
+
+#### Запуск с параметрами командной строки
+
+`ibcmd-rs translate` читает проект EDT или иерархическую выгрузку Конфигуратора.
+Передайте внешний проект словаря через `--dictionary-project`. Флаг можно
+повторять в порядке приоритета. По умолчанию имя владельца словаря берётся из
+исходников. Если в `DT-INF/DEPENDENT.PMF` словаря указано другое имя проекта,
+передайте его через `--owner`.
+
+```text
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --dry-run --json
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --output localized-xml
+ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --output localized-edt
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project translations --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate designer-xml --source-format xml --source-profile xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-names --dry-run --json
+ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-names --build english.cf --platform 8.5.1.1150
+```
+
+Из исходников расширения можно собрать `.cfe`. `--base <каталог>` задаёт
+базовую конфигурацию в том же формате и профиле для проверки языков и поиска
+унаследованных словарных записей. `--base-owner` задаёт имя владельца базового
+словаря, если оно отличается от имени в исходниках.
+
+Используйте `--scope <логический-путь>`, например `CommonModules/Sales`, чтобы
+ограничить область. В режиме `interface` можно повторять `--target-language`.
+Для разового выбора частей добавьте `--interface-parts LANG=PART[,PART]` для
+нужных языков. Например, `--interface-parts 'ru=captions,nstr'` вместе с
+`--interface-parts ro=nstr` задают тот же выбор, что профиль `sales`.
+Запуск `--mode interface` без выбора частей обрабатывает обе части.
+`--strict` возвращает ошибку при пропуске перевода, пустой записи или
+неподдержанном элементе в выбранной части. При применении ошибка чтения,
+конфликт словарных значений или изменение состава подстановок в
+`НСтр/NStr` блокируют запись.
+Режим `model` выполняет преобразование `ru` → `en` для поддерживаемых имён
+метаданных, объявлений и связанных ссылок BSL. В исходниках должен быть
+зарегистрирован язык с кодом `en`. Расширение может заимствовать его из
+базы. Для расширения `--base` доступна только для чтения. Если план требует
+изменить её файлы, публикация завершается ошибкой. Для предпросмотра `--scope` ограничивает отчёт. При
+записи все связанные изменения должны помещаться в заданную область.
+
+При явном `--json` отчёт печатается в stdout и для успешного прогона, и для
+ошибки. Ошибка завершает команду с кодом 2. `--output` сохраняет исходный формат.
+`--build` компилирует переведённое дерево во временной области и атомарно
+публикует готовый архив в новый файл. Исходный проект и словари остаются
+нетронутыми. Для сборки и перевода не требуется EDT, JVM или Language Tool.
+Если перевод изменил файлы EDT, из нового дерева исключается устаревший
+снимок `.ibcmd-provenance`. Последующее преобразование читает актуальные
+исходники EDT.
+
+### Параметры конвертации XML и EDT
 
 Назначение должно быть новым каталогом. `--dry-run` выполняет чтение, проверку
 и подготовку результата без публикации; `--report <файл>` сохраняет JSON-отчёт
