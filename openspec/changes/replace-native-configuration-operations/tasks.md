@@ -153,6 +153,12 @@ and `verify-change` / `review-change` to each integrated increment.
   Independent review approved the corrected allocator regression and unchanged
   output bytes. The integrated core/CAS suites passed 272 tests. Remaining
   per-value/core/compiler/intake policies keep parent task 6c open.
+- [ ] 6d. Classify and propagate explicit source resource policy through compiler,
+  overlay, patch/outcomes and graph; preserve bounded compatibility/serde and
+  native representation semantics. Approve the exact source-intake/CF-output
+  seams before production work. Prove real dispatcher, payload, count and
+  per-value boundaries plus collision/corruption/cancel/overflow refusals.
+  Proposal: [compiler resource policy](design-compiler-resource-policy.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
