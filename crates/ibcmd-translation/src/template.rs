@@ -131,11 +131,16 @@ fn index(element: &TemplateElement<'_>, tag: &str) -> Result<Option<usize>, Stri
 
 fn composition_fields<'a>(
     root: &TemplateElement<'a>,
-) -> Result<Vec<(String, TemplateElement<'a>)>, String> {
+) -> Result<Vec<(String, TemplateElement<'a>)>, TemplateProblem> {
     let mut fields = Vec::new();
     for element in root.children(DCS_NAMESPACE) {
         match element.element.name().local() {
             "dataSet" => {
+                if nested_dataset_has_localized_title(&element) {
+                    return Err(TemplateProblem::Unsupported(
+                        "localized field titles in union member data sets have no verified dictionary address",
+                    ));
+                }
                 let Some(name) = element.child(DCS_NAMESPACE, "name") else {
                     continue;
                 };
@@ -174,18 +179,42 @@ fn composition_fields<'a>(
     Ok(fields)
 }
 
+fn nested_dataset_has_localized_title(dataset: &TemplateElement<'_>) -> bool {
+    let is_member = |child: &TemplateElement<'_>| child.element.name().local() == "item";
+    let mut pending = dataset
+        .children(DCS_NAMESPACE)
+        .filter(is_member)
+        .collect::<Vec<_>>();
+    while let Some(member) = pending.pop() {
+        if member.children(DCS_NAMESPACE).any(|field| {
+            field.element.name().local() == "field"
+                && localized_value(&field, DCS_NAMESPACE, "title").is_some()
+        }) {
+            return true;
+        }
+        pending.extend(member.children(DCS_NAMESPACE).filter(is_member));
+    }
+    false
+}
+
+fn localized_value<'a>(
+    node: &TemplateElement<'a>,
+    namespace: &'static str,
+    value_tag: &str,
+) -> Option<TemplateElement<'a>> {
+    node.child(namespace, value_tag)
+        .filter(|value| children(value.element).any(|item| item.name().local() == "item"))
+}
+
 fn named_property<'a>(
     node: &TemplateElement<'a>,
     namespace: &'static str,
     name_tag: &str,
     value_tag: &str,
 ) -> Result<Option<(String, TemplateElement<'a>)>, String> {
-    let Some(value) = node.child(namespace, value_tag) else {
+    let Some(value) = localized_value(node, namespace, value_tag) else {
         return Ok(None);
     };
-    if !children(value.element).any(|item| item.name().local() == "item") {
-        return Ok(None);
-    }
     let name = node
         .child(namespace, name_tag)
         .ok_or_else(|| format!("localized property has no {name_tag}"))?;
