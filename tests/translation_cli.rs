@@ -294,6 +294,106 @@ fn nested_object_command_edt_strict_refusal() {
     assert_nested_object_command_strict_refusal("edt");
 }
 
+#[test]
+fn nested_object_command_non_strict_preserves_descriptor_while_translating_supported_resources() {
+    let scratch = crate::common::temp_dir("translation-cli-object-command-nonstrict");
+    let dict = scratch.join("dictionary");
+    dictionary(&dict, DICTIONARY);
+    write(
+        &dict,
+        "src/Catalogs/Orders/Orders_ro.lstr",
+        "Synonym=Comenzi\n",
+    );
+    write(
+        &dict,
+        "src/Catalogs/Orders/Commands/Print/CommandModule_ro.lstr",
+        "Method.Caption.NStr.Print\\ order.Lines=Tipărește\n",
+    );
+    write(
+        &dict,
+        "src/common_ro.lsdict",
+        "#Translations for: common-interface\nPrint\\ order=Nu traduce comanda\n",
+    );
+    let before_dict = crate::common::files(&dict);
+    for format in ["xml", "edt"] {
+        let input = scratch.join(format);
+        source(&input, format);
+        let (path, module, command, descriptor) = if format == "xml" {
+            let command = r#"<Command uuid="10000000-0000-4000-8000-000000000011"><Properties><Name>Print</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Print order</v8:content></v8:item></Synonym><ToolTip><v8:item><v8:lang>en</v8:lang><v8:content>Print order hint</v8:content></v8:item></ToolTip></Properties></Command>"#;
+            (
+                "Catalogs/Orders.xml",
+                "Catalogs/Orders/Commands/Print/Ext/CommandModule.bsl",
+                command,
+                format!(
+                    r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><Catalog uuid="10000000-0000-4000-8000-000000000010"><Properties><Name>Orders</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Order labels</v8:content></v8:item></Synonym></Properties><ChildObjects>{command}</ChildObjects></Catalog></MetaDataObject>"#
+                ),
+            )
+        } else {
+            let command = r#"<commands uuid="10000000-0000-4000-8000-000000000011"><name>Print</name><synonym><key>en</key><value>Print order</value></synonym><toolTip><key>en</key><value>Print order hint</value></toolTip></commands>"#;
+            (
+                "src/Catalogs/Orders/Orders.mdo",
+                "src/Catalogs/Orders/Commands/Print/CommandModule.bsl",
+                command,
+                format!(
+                    r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000010"><name>Orders</name><synonym><key>en</key><value>Order labels</value></synonym>{command}</mdclass:Catalog>"#
+                ),
+            )
+        };
+        write(&input, path, &descriptor);
+        write(
+            &input,
+            module,
+            "Function Caption()\n Return NStr(\"en='Print order'\");\nEndFunction\n",
+        );
+        let before_input = crate::common::files(&input);
+        let run = || {
+            let mut cmd = interface_command(&input, &dict, format);
+            cmd.args(["--scope", "Catalogs/Orders"]);
+            cmd
+        };
+        let preview = report(run().arg("--dry-run").output().unwrap(), true);
+        let dest = scratch.join(format!("out-{format}"));
+        let applied = report(run().arg("--output").arg(&dest).output().unwrap(), true);
+        assert_eq!(preview["inventory"], applied["inventory"]);
+        let entries = applied["inventory"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3, "{format}: {applied}");
+        assert!(entries.iter().any(|entry| entry["status"] == "unsupported"
+            && entry["location"]["resource"] == "Catalogs/Orders/Commands/Print"
+            && entry["location"]["source_path"] == path
+            && entry["location"]["key"].is_null()));
+        assert!(entries.iter().any(|entry| entry["status"] == "translated"
+            && entry["location"]["resource"] == "Catalogs/Orders/Orders"
+            && entry["value"] == "Comenzi"));
+        assert!(entries.iter().any(|entry| entry["status"] == "translated"
+            && entry["location"]["resource"] == "Catalogs/Orders/Commands/Print/CommandModule"
+            && entry["value"] == "Tipărește"));
+        let after = crate::common::files(&dest);
+        assert_eq!(
+            before_input.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        for (name, bytes) in &before_input {
+            if name != path && name != module {
+                assert_eq!(&after[name], bytes, "unrelated file changed: {name}");
+            }
+        }
+        let translated_descriptor = std::str::from_utf8(&after[path]).unwrap();
+        assert_eq!(
+            translated_descriptor.matches(command).count(),
+            1,
+            "the complete inline command must remain byte-identical"
+        );
+        assert!(translated_descriptor.contains("Order labels"));
+        assert!(translated_descriptor.contains("Comenzi"));
+        assert!(!translated_descriptor.contains("Nu traduce comanda"));
+        let translated_module = std::str::from_utf8(&after[module]).unwrap();
+        assert!(translated_module.contains("en = 'Print order'"));
+        assert!(translated_module.contains("ro = 'Tipărește'"));
+        assert_eq!(crate::common::files(&input), before_input);
+        assert_eq!(crate::common::files(&dict), before_dict);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn publication_resolves_parent_traversal_after_symlinks() {

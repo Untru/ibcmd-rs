@@ -376,6 +376,36 @@ fn nested_object_command_edt_reports_unsupported() {
 }
 
 #[test]
+fn nested_object_command_tooltip_only_reports_unsupported_in_both_formats() {
+    for (format, path, source) in [
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><Catalog><Properties><Name>Orders</Name></Properties><ChildObjects><Command uuid="10000000-0000-4000-8000-000000000011"><Properties><Name>Print</Name><Synonym/><ToolTip><v8:item><v8:lang>en</v8:lang><v8:content>Print order hint</v8:content></v8:item></ToolTip></Properties></Command></ChildObjects></Catalog></MetaDataObject>"#,
+        ),
+        (
+            TranslationSourceFormat::Edt,
+            "src/Catalogs/Orders/Orders.mdo",
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Orders</name><commands uuid="10000000-0000-4000-8000-000000000011"><name>Print</name><toolTip><key>en</key><value>Print order hint</value></toolTip></commands></mdclass:Catalog>"#,
+        ),
+    ] {
+        let tree = SourceTree::new(vec![entry(path, source)]).unwrap();
+        let mut options = interface_options(format);
+        options.target_languages = &["ro"];
+        options.scopes = &["Catalogs/Orders/Commands/Print"];
+        let report = preview(&tree, &[], &options).unwrap();
+        assert_eq!(report.entries.len(), 1, "{format:?}: {report}");
+        let finding = &report.entries[0];
+        assert_eq!(finding.status, PreviewStatus::Unsupported);
+        assert_eq!(finding.location.resource, "Catalogs/Orders/Commands/Print");
+        assert_eq!(finding.location.source_path, path);
+        assert_eq!(finding.location.key, None);
+        assert_eq!(finding.target_language.as_deref(), Some("ro"));
+        assert!(finding.dictionary.is_empty() && finding.value.is_none());
+    }
+}
+
+#[test]
 fn form_attribute_and_item_use_independent_keys() {
     let native = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChildItems><HTMLDocumentField name="Memo"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Document</v8:content></v8:item></Title></HTMLDocumentField></ChildItems><Attributes><Attribute name="Memo"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Document</v8:content></v8:item></Title></Attribute></Attributes></Form>"#;
     let edt = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><items><name>Memo</name><title><key>en</key><value>Document</value></title></items><attributes><name>Memo</name><title><key>en</key><value>Document</value></title></attributes></form:Form>"#;
