@@ -13,6 +13,20 @@ Every pull request SHALL run the combined-corpus round trip on Windows with the 
 - **THEN** Windows compares the candidate's written and re-exported files with the native references without invoking installed 1C or live SQL
 - **AND** they do not build release archives or run the entire workspace suite on the PR critical path
 
+#### Scenario: A cold-cache measurement is requested
+
+- **GIVEN** a pull request explicitly labelled `ci:cold-cache`
+- **WHEN** the pull request checks run
+- **THEN** the normal required Windows check still runs and a separate Windows job uses the same candidate, corpus and comparison with an empty Cargo registry and target and no cache restore or save
+- **AND** the timing evidence distinguishes the queue, dependency fetch, pinned fixture checkout, candidate build and comparison
+
+#### Scenario: Compiler cache reuse before merge
+
+- **GIVEN** a successful trusted master run populated a compiler cache, or a labelled isolated cold run just compiled the candidate
+- **WHEN** a subsequent compilation uses the cache
+- **THEN** the pinned compiler cache tool serves content-addressed compilation results, while Cargo rebuilds the candidate and every round-trip comparison still runs
+- **AND** ordinary pull requests may not write or persist compiler cache entries; the isolated benchmark may warm its own disposable cache and must demonstrate a hit after cleaning local Cargo packages, with identical reports
+
 #### Scenario: A commit reaches master
 
 - **WHEN** Offline E2E runs on a push to master

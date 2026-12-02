@@ -773,7 +773,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     let original_source_dir = args.source_dir.clone();
     let is_edt = args.edt_source_profile.is_some();
     let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
-        let prepared = crate::conversion::prepare_edt_import_stage(&args.source_dir, profile)?;
+        let prepared = crate::conversion::prepare_edt_main_import_stage(&args.source_dir, profile)?;
         let mut effective = args.clone();
         effective.source_dir = prepared.stage_root().to_path_buf();
         effective.source_version = effective.source_version.or(Some(prepared.source_version));
