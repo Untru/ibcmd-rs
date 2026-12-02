@@ -39,7 +39,11 @@ controlled benchmark, add the `ci:cold-cache` label before opening the PR
 or pushing its next commit. The required Windows job is unchanged, and an
 additional Windows cold-cache job runs the same target with fresh Cargo
 registry and build directories and no cache restoration or save. Remove
-the label before ordinary follow-up pushes. Compare runner-start duration,
+the label before ordinary follow-up pushes. After reporting the cold result,
+the opt-in job cleans every local package from its isolated target directory
+and rebuilds/tests with only the dependency artifacts retained. It requires
+identical reports and records this same-runner warm replay separately, not
+as the duration of the cold check. Compare runner-start duration,
 dependency fetch, pinned fixture checkout, compilation and comparison;
 record queue time separately.
 

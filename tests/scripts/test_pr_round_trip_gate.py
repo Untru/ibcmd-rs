@@ -91,6 +91,16 @@ class EventRoutingTests(unittest.TestCase):
         self.assertIn("save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}", focused)
         self.assertIn("shared-key: pr-round-trip-lld-v1-${{ matrix.os }}-${{ matrix.target }}", focused)
 
+    def test_warm_replay_cannot_reuse_candidate_binaries(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertRegex(focused, r"- name: Replay with only dependency artifacts\s+if: matrix\.name == 'Windows cold-cache'")
+        self.assertIn("$_.source -eq $null", focused)
+        self.assertIn("clean --locked @cleanArgs", focused)
+        self.assertIn("Candidate executable survived the clean", focused)
+        self.assertIn("replay-report.json", focused)
+        self.assertIn("Warm replay differs from the cold result", focused)
+
 
 if __name__ == "__main__":
     unittest.main()

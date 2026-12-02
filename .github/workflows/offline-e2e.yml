@@ -183,12 +183,16 @@ jobs:
             $timing = "Fixture checkout: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
             Write-Host $timing
             $timing >> $env:GITHUB_STEP_SUMMARY
+            $timing | Set-Content -Encoding utf8 target/pr-round-trip/fixture-timing.txt
           }
           try {
             $fetch = [Diagnostics.Stopwatch]::StartNew()
             cargo fetch --locked --target '${{ matrix.target }}'
             $code = $LASTEXITCODE
-            "Dependency fetch: $([math]::Round($fetch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
+            $timing = "Dependency fetch: $([math]::Round($fetch.Elapsed.TotalSeconds, 1)) s"
+            Write-Host $timing
+            $timing >> $env:GITHUB_STEP_SUMMARY
+            $timing | Set-Content -Encoding utf8 target/pr-round-trip/dependency-timing.txt
             if ($code -eq 0) {
               $env:CARGO_NET_OFFLINE = 'true'
               # Only local workspace crates omit debug info; assertions and
@@ -223,7 +227,10 @@ jobs:
               cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
                 Tee-Object -FilePath target/pr-round-trip/build.log
               $code = $LASTEXITCODE
-              "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; mode: $env:CACHE_MODE; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')" >> $env:GITHUB_STEP_SUMMARY
+              $timing = "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; mode: $env:CACHE_MODE; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')"
+              Write-Host $timing
+              $timing >> $env:GITHUB_STEP_SUMMARY
+              $timing | Set-Content -Encoding utf8 target/pr-round-trip/build-timing.txt
             }
           } finally {
             Wait-Job -Job $fixtures | Out-Null
@@ -241,11 +248,61 @@ jobs:
           cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features -- --nocapture 2>&1 |
             Tee-Object -FilePath target/pr-round-trip/test.log
           $code = $LASTEXITCODE
-          "Round trip: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
+          $timing = "Round trip: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing | Set-Content -Encoding utf8 target/pr-round-trip/test-timing.txt
           exit $code
       - name: Publish the round-trip verdict
         if: always()
         run: python tools/coverage/publish_round_trip.py target/pr-round-trip/report.json
+      - name: Replay with only dependency artifacts
+        if: matrix.name == 'Windows cold-cache'
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          IBCMD_ROUND_TRIP_REPORT: target/pr-round-trip/replay-report.json
+        run: |
+          # The new candidate must be compiled again; retain only the locked
+          # registry dependency artifacts, approximating the master cache on
+          # the same machine. This never runs on an ordinary PR or master.
+          $target = Get-Item -LiteralPath $env:CARGO_TARGET_DIR
+          $expected = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'pr-round-trip-cold-target'))
+          if (-not $target.PSIsContainer -or $target.FullName -ne $expected -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refuse to clean a non-benchmark target' }
+          $metadata = cargo metadata --locked --offline --format-version 1 --filter-platform '${{ matrix.target }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate local packages for replay' }
+          $localPackages = @(($metadata | ConvertFrom-Json).packages | Where-Object { $_.source -eq $null })
+          if ($localPackages.name -notcontains 'ibcmd-rs') { throw 'Replay must clean the candidate' }
+          $cleanArgs = foreach ($package in $localPackages) { '-p'; "$($package.name)@$($package.version)" }
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          cargo --config target/pr-round-trip/profile.toml clean --locked @cleanArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency-only replay clean failed' }
+          if (Test-Path -LiteralPath (Join-Path $target.FullName 'debug/ibcmd-rs.exe')) { throw 'Candidate executable survived the clean' }
+          $timing = "Replay clean (not build): $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing | Set-Content -Encoding utf8 target/pr-round-trip/replay-timing.txt
+          $watch.Restart()
+          cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
+            Tee-Object -FilePath target/pr-round-trip/replay-build.log
+          $code = $LASTEXITCODE
+          $timing = "Replay build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing >> target/pr-round-trip/replay-timing.txt
+          if ($code -ne 0) { exit $code }
+          $watch.Restart()
+          cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features -- --nocapture 2>&1 |
+            Tee-Object -FilePath target/pr-round-trip/replay-test.log
+          $code = $LASTEXITCODE
+          $timing = "Replay round trip: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing >> target/pr-round-trip/replay-timing.txt
+          if ($code -ne 0) { exit $code }
+          python tools/coverage/publish_round_trip.py target/pr-round-trip/replay-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath target/pr-round-trip/report.json).Hash -ne (Get-FileHash -LiteralPath target/pr-round-trip/replay-report.json).Hash) { throw 'Warm replay differs from the cold result' }
       - name: Upload round-trip report and logs
         if: always()
         uses: actions/upload-artifact@v4
