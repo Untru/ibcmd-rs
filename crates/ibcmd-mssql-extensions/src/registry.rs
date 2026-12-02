@@ -1,0 +1,244 @@
+//! Pure measured registry envelopes; File and SQL profiles stay distinct.
+use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
+pub use ibcmd_schema::extension_registry::{ExtensionServiceIndexProfile, ExtensionServiceRole};
+pub fn empty_file_master_node(value: &str) -> bool {
+    value == L::EMPTY_FILE_MASTER_NODE
+}
+pub fn file_registry_number(name: &str, value: u32) -> bool {
+    L::file_number(name, value)
+}
+const EXTENSION_INFO_MAGIC_8_3_27: [u8; 4] = L::MAGIC;
+const ENVELOPE_PREFIX_BYTES: usize = L::PREFIX_BYTES;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedExtensionZippedInfo {
+    pub active_cas_root: String,
+    pub version: String,
+    pub active: bool,
+    pub safe_mode: bool,
+    pub unsafe_action_protection: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionRegistryDecodeError {
+    Truncated { actual: usize, minimum: usize },
+    UnsupportedMagic([u8; 4]),
+    UnsupportedEnvelopeHeader,
+    UnsupportedMetadataEncoding(u8),
+    InvalidMetadataLength,
+    UnsupportedBoolean { field: &'static str, value: u8 },
+    UnsupportedTrailer,
+    InvalidVersionEncoding,
+    InvalidUtf8Version,
+    UnsupportedPurpose(i64),
+    UnsupportedScope(i64),
+    InvalidHex,
+    InvalidRegistryIdLength(usize),
+}
+
+impl std::fmt::Display for ExtensionRegistryDecodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated { actual, minimum } => write!(
+                formatter,
+                "8.3.27 _ExtensionZippedInfo is truncated: {actual} bytes, need at least {minimum}"
+            ),
+            Self::UnsupportedMagic(actual) => write!(
+                formatter,
+                "unsupported _ExtensionZippedInfo magic {:02x?}; expected 8.3.27 magic {:02x?}",
+                actual, EXTENSION_INFO_MAGIC_8_3_27
+            ),
+            Self::UnsupportedEnvelopeHeader => {
+                formatter.write_str("unsupported 8.3.27 _ExtensionZippedInfo envelope header")
+            }
+            Self::UnsupportedMetadataEncoding(value) => {
+                write!(
+                    formatter,
+                    "unsupported extension metadata encoding marker 0x{value:02x}"
+                )
+            }
+            Self::InvalidMetadataLength => {
+                formatter.write_str("extension metadata length exceeds the registry body")
+            }
+            Self::UnsupportedBoolean { field, value } => {
+                write!(formatter, "unsupported {field} marker 0x{value:02x}")
+            }
+            Self::UnsupportedTrailer => {
+                formatter.write_str("unsupported extension registry trailer")
+            }
+            Self::InvalidVersionEncoding => {
+                formatter.write_str("invalid trailing extension version encoding")
+            }
+            Self::InvalidUtf8Version => formatter.write_str("extension version is not UTF-8"),
+            Self::UnsupportedPurpose(value) => {
+                write!(formatter, "unsupported _ExtensionUsePurpose value {value}")
+            }
+            Self::UnsupportedScope(value) => {
+                write!(formatter, "unsupported _ExtensionScope value {value}")
+            }
+            Self::InvalidHex => formatter.write_str("invalid SQL binary hex value"),
+            Self::InvalidRegistryIdLength(actual) => write!(
+                formatter,
+                "invalid _ExtensionsInfo._IDRRef length {actual}; expected 16 bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ExtensionRegistryDecodeError {}
+
+/// Decode the bounded 8.3.27 registry envelope.
+///
+/// The first 20 bytes after the platform marker are the active ConfigCAS SHA-1
+/// root. The parser then validates the evidenced fixed header, UTF-8/UTF-16LE
+/// metadata field, exact version position, and fixed trailer. Unknown bodies
+/// fail closed.
+pub fn decode_extension_zipped_info(
+    bytes: &[u8],
+) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
+    decode_extension_envelope(bytes, RegistryEnvelope::Sql)
+}
+
+/// The separately measured file registry profile of 8.3.27.2214. The SQL
+/// profile is deliberately unchanged; unknown envelope tags still fail.
+pub fn decode_file_extension_zipped_info(
+    bytes: &[u8],
+) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
+    decode_extension_envelope(bytes, RegistryEnvelope::File)
+}
+
+enum RegistryEnvelope {
+    Sql,
+    File,
+}
+
+fn decode_extension_envelope(
+    bytes: &[u8],
+    profile: RegistryEnvelope,
+) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
+    const BODY_HEADER_BYTES: usize = L::BODY_HEADER_BYTES;
+    const TRAILER_BYTES: usize = L::TRAILER_BYTES;
+    let minimum = ENVELOPE_PREFIX_BYTES + BODY_HEADER_BYTES + TRAILER_BYTES;
+    if bytes.len() < minimum {
+        return Err(ExtensionRegistryDecodeError::Truncated {
+            actual: bytes.len(),
+            minimum,
+        });
+    }
+    let magic: [u8; 4] = bytes[..L::MAGIC.len()]
+        .try_into()
+        .expect("checked slice length");
+    if magic != EXTENSION_INFO_MAGIC_8_3_27 {
+        return Err(ExtensionRegistryDecodeError::UnsupportedMagic(magic));
+    }
+
+    let body = &bytes[ENVELOPE_PREFIX_BYTES..];
+    let valid_header = match profile {
+        RegistryEnvelope::Sql => L::accepts_sql_header(&body[..L::CURRENT_HEADER.len()]),
+        RegistryEnvelope::File => body[..L::CURRENT_HEADER.len()] == L::CURRENT_HEADER,
+    };
+    if !valid_header {
+        return Err(ExtensionRegistryDecodeError::UnsupportedEnvelopeHeader);
+    }
+    let safe_mode = decode_bool("safe-mode", body[L::SAFE_MODE])?;
+    let unsafe_action_protection = decode_bool(
+        "unsafe-action-protection",
+        body[L::UNSAFE_ACTION_PROTECTION],
+    )?;
+    let metadata_units = usize::from(body[L::METADATA_UNITS]);
+    let metadata_bytes = match body[L::METADATA_ENCODING] {
+        0x9a => metadata_units,
+        0x97 => metadata_units
+            .checked_mul(2)
+            .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
+        value => {
+            return Err(ExtensionRegistryDecodeError::UnsupportedMetadataEncoding(
+                value,
+            ));
+        }
+    };
+    let metadata_end = BODY_HEADER_BYTES
+        .checked_add(metadata_bytes)
+        .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?;
+    if metadata_end > body.len().saturating_sub(TRAILER_BYTES) {
+        return Err(ExtensionRegistryDecodeError::InvalidMetadataLength);
+    }
+    validate_metadata_payload(
+        body[L::METADATA_ENCODING],
+        &body[BODY_HEADER_BYTES..metadata_end],
+    )?;
+    let trailer_start = body.len() - TRAILER_BYTES;
+    let version = decode_exact_version(&body[metadata_end..trailer_start])?;
+    let trailer = &body[trailer_start..];
+    if trailer[L::TRAILER_END] != 0x20 || !matches!(trailer[L::TRAILER_FLAG], 0x81 | 0x82) {
+        return Err(ExtensionRegistryDecodeError::UnsupportedTrailer);
+    }
+    let active = decode_bool("active", trailer[L::TRAILER_ACTIVE])?;
+
+    Ok(DecodedExtensionZippedInfo {
+        active_cas_root: hex_lower(&bytes[L::MAGIC.len()..ENVELOPE_PREFIX_BYTES]),
+        version,
+        active,
+        safe_mode,
+        unsafe_action_protection,
+    })
+}
+
+fn decode_bool(
+    field: &'static str,
+    value: u8,
+) -> std::result::Result<bool, ExtensionRegistryDecodeError> {
+    match value {
+        0x81 => Ok(false),
+        0x82 => Ok(true),
+        value => Err(ExtensionRegistryDecodeError::UnsupportedBoolean { field, value }),
+    }
+}
+
+fn validate_metadata_payload(
+    discriminator: u8,
+    payload: &[u8],
+) -> std::result::Result<String, ExtensionRegistryDecodeError> {
+    match discriminator {
+        0x9a => std::str::from_utf8(payload)
+            .map(str::to_owned)
+            .map_err(|_| ExtensionRegistryDecodeError::InvalidUtf8Version),
+        0x97 => {
+            let units = payload
+                .chunks_exact(2)
+                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16(&units).map_err(|_| ExtensionRegistryDecodeError::InvalidUtf8Version)
+        }
+        value => Err(ExtensionRegistryDecodeError::UnsupportedMetadataEncoding(
+            value,
+        )),
+    }
+}
+
+fn decode_exact_version(field: &[u8]) -> std::result::Result<String, ExtensionRegistryDecodeError> {
+    if field == [0x81] {
+        return Ok(String::new());
+    }
+    if field.len() < 2 || field[0] != 0x9a {
+        return Err(ExtensionRegistryDecodeError::InvalidVersionEncoding);
+    }
+    let length = usize::from(field[1]);
+    if field.len() != length + 2 {
+        return Err(ExtensionRegistryDecodeError::InvalidVersionEncoding);
+    }
+    std::str::from_utf8(&field[2..])
+        .map(str::to_owned)
+        .map_err(|_| ExtensionRegistryDecodeError::InvalidUtf8Version)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("String write");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

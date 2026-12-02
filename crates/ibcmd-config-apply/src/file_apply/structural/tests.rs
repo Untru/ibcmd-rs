@@ -509,7 +509,7 @@ fn generic_record(definition: &ibcmd_filedb::TableDefinition) -> Vec<Cell> {
 }
 
 #[test]
-fn a_real_registered_row_requires_adoption_facts_instead_of_a_default() {
+fn a_real_registered_row_with_an_unreadable_envelope_is_not_an_empty_default() {
     let (scratch, _, _) = staged(BootstrapProfile::Platform85);
     let db = FileDb::open(&scratch.0).unwrap();
     let table = db.table("_EXTENSIONSINFO").unwrap().clone();
@@ -529,7 +529,10 @@ fn a_real_registered_row_requires_adoption_facts_instead_of_a_default() {
     let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
     fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
     let error = file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap_err();
-    assert!(format!("{error:#}").contains("adopt"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("registry envelope"),
+        "{error:#}"
+    );
     assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
     assert_eq!(
         fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),

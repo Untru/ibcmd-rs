@@ -31,6 +31,8 @@ ibcmd-metadata-model = { path = "../ibcmd-metadata-model" }
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 # The native platform profile and the main activation plan.
 ibcmd-mssql-live = { path = "../ibcmd-mssql-live" }
+# Portable registry/configinfo/CAS readers shared with the existing adapters.
+ibcmd-mssql-extensions = { path = "../ibcmd-mssql-extensions" }
 # The restructuring engine S1's gate plans and runs.
 ibcmd-restructure-engine = { path = "../ibcmd-restructure-engine" }
 # Portable service-record validation shared by all backend planners.

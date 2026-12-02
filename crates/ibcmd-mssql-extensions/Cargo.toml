@@ -13,6 +13,7 @@ flate2 = "1.1"
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
 # The storage image's entry and size limits.
 ibcmd-core = { path = "../ibcmd-core" }
+ibcmd-schema = { path = "../ibcmd-schema" }
 # The database clients and the `--sqlcmd` tools the stage runs through.
 ibcmd-sql = { path = "../ibcmd-sql" }
 # The configinfo manifest's digests of the packed rows.

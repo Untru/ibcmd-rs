@@ -3,7 +3,7 @@ use crate::{
     legacy_version::InfobaseConfigSourceVersion,
     mssql_dump::{
         StorageImageSourceExportReport,
-        cas::{CasHash, CasManifest, CasStorageRow, resolve_cas_storage_image_with_origin},
+        cas::{CasHash, CasManifest, CasStorageRow},
     },
 };
 use anyhow::{Context, Result, bail};
@@ -182,22 +182,9 @@ fn resolve_file_cas_image(
     root: CasHash,
     rows: Vec<CasStorageRow>,
 ) -> Result<ibcmd_core::storage::StorageImage> {
-    let root_row = rows
-        .iter()
-        .find(|row| row.hash == root)
-        .context("missing file CAS root")?;
-    let manifest = CasManifest::decode(&root_row.packed)?;
-    if manifest.identity().storage_format != 80327 {
-        bail!(
-            "file extension storage format {} is not the measured 80327 profile",
-            manifest.identity().storage_format
-        );
-    }
-    let origin = ibcmd_core::storage::StorageOrigin::new(
-        ibcmd_core::artifact::StorageProfileId::parse("storage:file-configcas")?,
-        ibcmd_core::storage::StorageProvenance::new(&format!("file:configcas-root:{root}"))?,
-    );
-    Ok(resolve_cas_storage_image_with_origin(root, rows, origin)?)
+    Ok(ibcmd_mssql_extensions::cas::resolve_file_cas_storage_image(
+        root, rows,
+    )?)
 }
 
 #[cfg(test)]

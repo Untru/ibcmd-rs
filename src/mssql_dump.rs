@@ -125,6 +125,10 @@ pub mod config_save {
 pub mod cas {
     pub use ibcmd_dump::mssql_dump::cas::*;
 
+    #[expect(
+        unused_imports,
+        reason = "the re-export retains the facade's existing crate-private visibility"
+    )]
     pub(crate) use ibcmd_dump::mssql_dump::cas::resolve_cas_storage_image_with_origin;
 }
 

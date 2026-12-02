@@ -1,5 +1,6 @@
 //! Shared native descriptor layouts and extension adoption identities.
 
+pub mod adoption;
 mod tabular_section;
 pub use tabular_section::LineNumberLength;
 

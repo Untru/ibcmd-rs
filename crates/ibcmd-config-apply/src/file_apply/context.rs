@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod images;
+
 use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Row, TableDefinition, WriteSession};
 
@@ -36,18 +38,56 @@ fn checked_rows(session: &mut WriteSession, definition: &TableDefinition) -> Res
     Ok(session.rows(&name)?)
 }
 
-fn core_rows(session: &mut WriteSession, schema: &DbSchema, role: &str) -> Result<Vec<Row>> {
-    let entry = schema.view(
-        schema
-            .position(role)
-            .with_context(|| format!("core schema has no File role {role}"))?,
-    )?;
-    let definitions =
-        super::tables::definitions(super::initial::CORE_SCHEMA, &physical_tables(&entry)?)?;
-    let [definition] = definitions.as_slice() else {
-        anyhow::bail!("core File role has multiple physical tables")
-    };
-    checked_rows(session, definition)
+fn service_rows(session: &mut WriteSession) -> Result<BTreeMap<&'static str, Vec<Row>>> {
+    use ibcmd_filedb::{IndexDefinition, IndexField};
+    use ibcmd_mssql_extensions::registry::ExtensionServiceIndexProfile;
+    let core = DbSchema::parse(super::initial::CORE_SCHEMA)?;
+    for profile in ExtensionServiceIndexProfile::ALL {
+        let mut definitions = Vec::new();
+        let mut matches = true;
+        for role in profile.roles() {
+            let entry = core.view(
+                core.position(role.logical)
+                    .context("independent core service role absent")?,
+            )?;
+            let mut definition =
+                super::tables::definitions(super::initial::CORE_SCHEMA, &physical_tables(&entry)?)?;
+            let [definition] = definition.as_mut_slice() else {
+                anyhow::bail!("core service role has multiple physical tables")
+            };
+            definition.indexes = role
+                .indexes
+                .iter()
+                .map(|index| IndexDefinition {
+                    name: index.name.into(),
+                    unique: index.unique,
+                    fields: index
+                        .fields
+                        .iter()
+                        .map(|(name, length)| IndexField {
+                            name: (*name).into(),
+                            length: *length,
+                        })
+                        .collect(),
+                })
+                .collect();
+            let actual_name = actual_name(session, role.physical)?;
+            let actual = session
+                .table(&actual_name)
+                .context("File service role vanished")?;
+            matches &= actual.fields == definition.fields && actual.indexes == definition.indexes;
+            definitions.push((role.logical, definition.clone()));
+        }
+        if matches {
+            return definitions
+                .into_iter()
+                .map(|(role, definition)| Ok((role, checked_rows(session, &definition)?)))
+                .collect();
+        }
+    }
+    anyhow::bail!(
+        "File extension service schema-owned definition differs from complete measured index profiles"
+    )
 }
 
 fn predefined_role(name: &str) -> bool {
@@ -94,13 +134,22 @@ fn extensions(
     session: &mut WriteSession,
     source: &ConfigurationSnapshot,
 ) -> Result<ExtensionInputs> {
-    let core = DbSchema::parse(super::initial::CORE_SCHEMA)?;
-    let registered = core_rows(session, &core, "ExtensionsInfo")?.len();
-    let next = core_rows(session, &core, "ExtensionsInfoNGS")?;
+    let mut services = service_rows(session)?;
+    let registry = services
+        .remove("ExtensionsInfo")
+        .context("registry service role vanished")?;
+    let registered = registry.len();
+    let next = services
+        .remove("ExtensionsInfoNGS")
+        .context("next registry service role vanished")?;
     let active = session.config_rows("CONFIGCAS")?;
     let staged = session.config_rows("CONFIGCASSAVE")?;
-    let restructure = core_rows(session, &core, "ExtensionsRestruct")?;
-    let derived = core_rows(session, &core, "ExtensionsRestructNGS")?;
+    let restructure = services
+        .remove("ExtensionsRestruct")
+        .context("restructure service role vanished")?;
+    let derived = services
+        .remove("ExtensionsRestructNGS")
+        .context("derived service role vanished")?;
     let mut tables = BTreeSet::new();
     let mut busy = None;
     for state in source.schema_storage.iter().filter(|state| state.id != 0) {
@@ -124,10 +173,15 @@ fn extensions(
     {
         busy = Some("File has orphan extension image, schema or restructuring state".into());
     }
+    let adoptions = if registered > 0 {
+        images::read(session, &registry, &active, &staged)?
+    } else {
+        Vec::new()
+    };
     Ok(ExtensionInputs {
         registered,
-        adoptions_read: registered == 0 && busy.is_none(),
-        adoptions: Vec::new(),
+        adoptions_read: busy.is_none(),
+        adoptions,
         tables,
         schema_busy: busy,
     })
@@ -145,3 +199,6 @@ pub(super) fn read(session: &mut WriteSession, source: &FileSnapshot) -> Result<
         extensions,
     )
 }
+
+#[cfg(test)]
+mod tests;

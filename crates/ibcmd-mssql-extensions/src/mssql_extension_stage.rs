@@ -177,6 +177,7 @@ pub enum ExtensionStageError {
     InvalidRow(String),
     InvalidConfigInfo(String),
     LimitExceeded(String),
+    Interrupted(String),
     SafetyGate(String),
     Io(String),
     SqlcmdFailed {
@@ -196,6 +197,9 @@ impl Display for ExtensionStageError {
             }
             Self::LimitExceeded(reason) => {
                 write!(formatter, "extension stage limit exceeded: {reason}")
+            }
+            Self::Interrupted(reason) => {
+                write!(formatter, "extension image read interrupted: {reason}")
             }
             Self::SafetyGate(reason) => write!(formatter, "extension stage safety gate: {reason}"),
             Self::Io(reason) => write!(formatter, "extension stage I/O failed: {reason}"),
@@ -302,7 +306,20 @@ pub fn generate_container_configinfo_manifest(
 pub fn validate_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(bytes, validate_readable_storage_format)
+    validate_manifest_with_format_gate(
+        bytes,
+        validate_readable_storage_format,
+        true,
+        &mut || Ok(()),
+    )
+}
+
+/// Read-only image admission uses the same grammar; it does not stage SQL.
+pub fn validate_configinfo_manifest_for_admission(
+    bytes: &[u8],
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    validate_manifest_with_format_gate(bytes, validate_readable_storage_format, false, check)
 }
 
 /// Validates a standalone CFE's manifest, including evidenced older container
@@ -312,20 +329,28 @@ pub fn validate_configinfo_manifest(
 pub fn validate_container_configinfo_manifest(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    validate_manifest_with_format_gate(bytes, |storage_format| {
-        if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) {
-            Ok(())
-        } else {
-            validate_readable_storage_format(storage_format)
-        }
-    })
+    validate_manifest_with_format_gate(
+        bytes,
+        |storage_format| {
+            if READABLE_LEGACY_CONTAINER_STORAGE_FORMATS.contains(&storage_format) {
+                Ok(())
+            } else {
+                validate_readable_storage_format(storage_format)
+            }
+        },
+        true,
+        &mut || Ok(()),
+    )
 }
 
 fn validate_manifest_with_format_gate(
     bytes: &[u8],
     validate_format: impl FnOnce(u32) -> Result<(), ExtensionStageError>,
+    bounded: bool,
+    check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
-    if bytes.len() > MAX_CONFIGINFO_BYTES {
+    check().map_err(ExtensionStageError::Interrupted)?;
+    if bounded && bytes.len() > MAX_CONFIGINFO_BYTES {
         return Err(ExtensionStageError::LimitExceeded(format!(
             "configinfo plaintext is {} bytes; maximum is {MAX_CONFIGINFO_BYTES}",
             bytes.len()
@@ -379,7 +404,7 @@ fn validate_manifest_with_format_gate(
         .filter(|byte| !byte.is_ascii_whitespace())
         .count();
     let maximum_descriptor_base64 = MAX_CONFIGINFO_DESCRIPTOR_BYTES.div_ceil(3) * 4;
-    if descriptor_encoded_len > maximum_descriptor_base64 {
+    if bounded && descriptor_encoded_len > maximum_descriptor_base64 {
         return Err(ExtensionStageError::LimitExceeded(format!(
             "configinfo descriptor base64 has {descriptor_encoded_len} characters; maximum is {maximum_descriptor_base64}"
         )));
@@ -387,16 +412,26 @@ fn validate_manifest_with_format_gate(
     let descriptor = decode_base64_mime(identity[2]).ok_or_else(|| {
         ExtensionStageError::InvalidConfigInfo("identity descriptor is not base64".to_owned())
     })?;
-    validate_descriptor(&descriptor)?;
+    if bounded {
+        validate_descriptor(&descriptor)?;
+    }
 
     let mapping = split_braced_fields(records[2])?;
     let count = parse_count(mapping.first().copied().unwrap_or_default())?;
-    if count > MAX_STORAGE_ENTRIES {
+    if bounded && count > MAX_STORAGE_ENTRIES {
         return Err(ExtensionStageError::LimitExceeded(format!(
             "configinfo declares {count} rows; maximum is {MAX_STORAGE_ENTRIES}"
         )));
     }
-    if mapping.len() != count.saturating_mul(2).saturating_add(1) {
+    let expected_fields = count
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| {
+            ExtensionStageError::InvalidConfigInfo(
+                "mapping count overflows addressable input".into(),
+            )
+        })?;
+    if mapping.len() != expected_fields {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
             "configinfo declares {count} rows but has {} mapping fields",
             mapping.len()
@@ -405,6 +440,7 @@ fn validate_manifest_with_format_gate(
     let mut entries = Vec::with_capacity(count);
     let mut previous: Option<&str> = None;
     for index in 0..count {
+        check().map_err(ExtensionStageError::Interrupted)?;
         let logical_name = parse_quoted(mapping[index * 2 + 1]).ok_or_else(|| {
             ExtensionStageError::InvalidConfigInfo(format!(
                 "mapping entry {index} has an invalid logical name"

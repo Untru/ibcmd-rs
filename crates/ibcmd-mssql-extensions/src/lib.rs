@@ -9,7 +9,9 @@
 //! command line or the exporter and stay in the root. The moved code keeps
 //! its `crate::…` paths; the root re-exports the module at its old path.
 
+pub mod cas;
 pub mod mssql_extension_stage;
+pub mod registry;
 
 // The crate behind the root facade the moved code names by its root path
 // (`crate::sql::…`); the root re-exports it, so the path names the same

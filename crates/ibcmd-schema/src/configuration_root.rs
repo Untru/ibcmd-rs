@@ -131,6 +131,11 @@ impl V76InterfaceCompatibility {
 pub struct ExtensionRootVersionLayout;
 
 impl ExtensionRootVersionLayout {
+    pub const ROOT_IDENTITY_FIELDS: usize = 1;
+    pub const ROOT_IDENTITY_UUID: usize = 0;
+    pub fn envelope_fields(tag: &str, sections: usize, fields: usize) -> bool {
+        tag == "2" && sections > 0 && sections.checked_add(4) == Some(fields)
+    }
     pub const ROOT_FIELDS: usize = 11;
     pub const ROOT_TAG: usize = 0;
     pub const ROOT_IDENTITY: usize = 1;
