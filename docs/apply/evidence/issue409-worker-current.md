@@ -467,9 +467,21 @@ licensing wizard reporting “Не обнаружена лицензия на з
 No first client poll was recorded. An independent SQL readback still
 matched all 11 Config and 4 ConfigSave rows, including their binary
 payload hashes and headers. This run reached client admission before SQL
-publication. The current-license dependency prevents the managed
-same-session replacement test from advancing.
+publication. This attempt did not reach same-session replacement.
 
 Receipts are in
 `C:/oc-work/issue409-worker-current/public-cli-2342/runtime-503bf75b-2ec2-4064-8666-2d5c7ca4251b/controller.jsonl`
 and `C:/oc-work/issue409-sql/startup-control/read-21840-client-window.log`.
+
+A subsequent control used the installed 8.3.27.2342 binaries to launch a
+fresh native cluster with private filtered ports and a COPY_ONLY restore of
+the same SQL fixture. In the normal Windows environment, the fixture's
+thin client authenticated and read sentinel 1 twice. Starting the native
+agent and RAS with the managed command's minimal environment reproduced the
+server-license dialog after successful fixture authentication. Adding only
+the common and per-user Windows data directories still produced the error.
+Adding only `SystemDrive` to the minimal environment restored the old
+client's two sentinel 1 reads. All cases used the same installed developer
+license. The managed launcher now derives `SystemDrive` from the directory
+returned by Windows instead of inheriting the caller's environment. These
+controls did not switch workers or publish the staged rows.

@@ -277,6 +277,10 @@ impl OriginalChild {
         if let Some(root) = protected_root {
             let system = super::native::system_directory()?;
             let windows = system.parent().context("Windows directory is absent")?;
+            let Some(std::path::Component::Prefix(system_drive)) = windows.components().next()
+            else {
+                bail!("Windows system drive is absent");
+            };
             let executable_directory = executable
                 .parent()
                 .context("managed executable directory is absent")?;
@@ -286,6 +290,8 @@ impl OriginalChild {
                 .env_clear()
                 .env("SystemRoot", windows)
                 .env("WINDIR", windows)
+                // 1C 8.3.27.2342 needs SystemDrive for native server licensing.
+                .env("SystemDrive", system_drive.as_os_str())
                 .env("PATH", search)
                 .env(
                     "PSModulePath",
