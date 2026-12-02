@@ -21,7 +21,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use ibcmd_cf::archive::decode_packed_archive_with_policy;
 use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
 use ibcmd_core::artifact::StorageProfileId;

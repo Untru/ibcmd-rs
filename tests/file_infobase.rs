@@ -1538,7 +1538,7 @@ fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
             metadata.storage_version(),
             damaged
                 .into_iter()
-                .map(|(name, bytes)| Format15Element::named(name, Some(bytes)))
+                .map(|(name, bytes)| Format15Element::named(&name, Some(bytes)))
                 .collect(),
         );
         let bad = dir.join(format!("damaged-{trailing}.cf"));
