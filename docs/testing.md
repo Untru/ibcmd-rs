@@ -64,7 +64,9 @@ The task runner has its own dependency-free workspace. Run its regression
 tests with `cargo test --locked --manifest-path xtask/Cargo.toml`.
 
 Both the focused Windows PR lane and the full Windows matrix run the
-portable strict SQL trace tests without a database. The full local gate
+portable strict SQL trace tests without a database. The focused job overlaps
+the same trace suite with fixture preparation and Rust compilation, waits
+for all three to complete successfully, and uploads its trace log. The full local gate
 runs the same portable tests on Windows.
 
 The research probes and the live MSSQL tests below are behind features and

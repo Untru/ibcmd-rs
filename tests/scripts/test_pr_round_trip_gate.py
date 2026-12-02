@@ -72,7 +72,7 @@ class EventRoutingTests(unittest.TestCase):
         self.assertIn("--test coverage_round_trip", focused)
         self.assertIn("submodule update --init --checkout --depth 1", focused)
         self.assertIn("cargo fetch --locked --target", focused)
-        self.assertIn("Wait-Job -Job $fixtures", focused)
+        self.assertIn("Wait-Job -Job @($fixtures, $trace)", focused)
         self.assertIn("if: always()", focused)
         self.assertNotIn("continue-on-error:", focused)
         self.assertNotIn("--workspace", focused)
@@ -114,6 +114,15 @@ class EventRoutingTests(unittest.TestCase):
         self.assertIn("sccache --show-stats --stats-format=json", focused)
         self.assertRegex(focused, r"- name: Save trusted compiler cache\s+if: github\.event_name == 'push' && github\.ref == 'refs/heads/master' && matrix\.name == 'Windows'")
         self.assertNotIn("pull_request_target", workflow)
+
+    def test_trace_suite_overlaps_build_but_remains_blocking(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertIn("$trace = Start-Job", focused)
+        self.assertIn("python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'", focused)
+        self.assertIn("Wait-Job -Job @($fixtures, $trace)", focused)
+        self.assertIn("if ($trace.State -ne 'Completed')", focused)
+        self.assertIn("sql-trace.log", focused)
 
 
 if __name__ == "__main__":

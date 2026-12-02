@@ -242,6 +242,19 @@ jobs:
             $timing >> $env:GITHUB_STEP_SUMMARY
             $timing | Set-Content -Encoding utf8 target/pr-round-trip/fixture-timing.txt
           }
+          $trace = Start-Job -ArgumentList (Get-Location).Path -ScriptBlock {
+            param($workspace)
+            $ErrorActionPreference = 'Stop'
+            Set-Location -LiteralPath $workspace
+            $env:PYTHONDONTWRITEBYTECODE = '1'
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py' 2>&1 |
+              Tee-Object -FilePath target/pr-round-trip/sql-trace.log
+            if ($LASTEXITCODE -ne 0) { throw 'Strict SQL trace tests failed' }
+            $timing = "SQL trace tests: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+            Write-Host $timing
+            $timing | Set-Content -Encoding utf8 target/pr-round-trip/sql-trace-timing.txt
+          }
           try {
             $fetch = [Diagnostics.Stopwatch]::StartNew()
             cargo fetch --locked --target '${{ matrix.target }}'
@@ -290,10 +303,11 @@ jobs:
               $timing | Set-Content -Encoding utf8 target/pr-round-trip/build-timing.txt
             }
           } finally {
-            Wait-Job -Job $fixtures | Out-Null
-            Receive-Job -Job $fixtures
+            Wait-Job -Job @($fixtures, $trace) | Out-Null
+            Receive-Job -Job @($fixtures, $trace)
           }
           if ($fixtures.State -ne 'Completed') { throw 'Pinned coverage was not prepared' }
+          if ($trace.State -ne 'Completed') { throw 'Strict SQL trace tests failed' }
           exit $code
       - name: Measure combined round trips and collect discrepancies
         shell: pwsh
@@ -395,11 +409,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Test strict SQL trace tools without a database
-        shell: pwsh
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
       - name: Save trusted compiler cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.name == 'Windows' && steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
