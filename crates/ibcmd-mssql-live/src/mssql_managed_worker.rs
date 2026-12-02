@@ -24,7 +24,7 @@ mod native;
 #[allow(dead_code)]
 pub(crate) mod undo;
 #[doc(hidden)]
-pub use native::{Creation, CreatorOptions, NativeRuntime, create};
+pub use native::{Creation, CreatorOptions, NativeRuntime, create, create_with_startup_budget};
 #[doc(hidden)]
 pub type NativeManagedWorker = ManagedWorker<native::NativeRuntime>;
 #[cfg(test)]

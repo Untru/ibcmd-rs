@@ -36,7 +36,7 @@ pub(crate) fn selects_fresh(group: &ManagedWorkerCliArgs) -> Result<bool> {
         group.managed_infobase_user.is_some(),
         group.managed_infobase_pwd_env.is_some(),
     ];
-    if present.iter().all(|value| !value) {
+    if present.iter().all(|value| !value) && group.managed_startup_timeout_seconds.is_none() {
         return Ok(false);
     }
     if !present.iter().all(|value| *value) {
@@ -195,6 +195,12 @@ fn resolve_inputs_with(
         bail!(
             "managed timeout must be 1..120 seconds and worker range must contain 1..128 nonzero ports"
         );
+    }
+    if group
+        .managed_startup_timeout_seconds
+        .is_some_and(|s| !(1..=900).contains(&s))
+    {
+        bail!("managed startup timeout must be 1..900 seconds");
     }
     let ports = [agent_port, cluster_port, ras_port];
     if ports.contains(&0)
@@ -367,19 +373,25 @@ struct CreatorRetained {
 fn fresh(
     profile: MssqlNativePlatformProfile,
     options: CreatorOptions,
+    startup_seconds: Option<u64>,
 ) -> Result<Fresh<NativeManagedWorker, CreatorRetained>> {
-    Ok(match super::create(profile, options)? {
-        Creation::Ready(owner) => Fresh::Ready(owner),
-        Creation::Retained {
-            runtime,
-            journal,
-            diagnostic,
-        } => Fresh::Retained(CreatorRetained {
-            _runtime: runtime,
-            journal,
-            diagnostic,
-        }),
-    })
+    let startup_budget = startup_seconds
+        .map(Duration::from_secs)
+        .unwrap_or(options.timeout);
+    Ok(
+        match super::create_with_startup_budget(profile, options, startup_budget)? {
+            Creation::Ready(owner) => Fresh::Ready(owner),
+            Creation::Retained {
+                runtime,
+                journal,
+                diagnostic,
+            } => Fresh::Retained(CreatorRetained {
+                _runtime: runtime,
+                journal,
+                diagnostic,
+            }),
+        },
+    )
 }
 
 fn finish<T>(completion: Completion<T, NativeManagedWorker, CreatorRetained>) -> Result<T> {
@@ -541,7 +553,11 @@ pub(crate) fn apply(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     )?;
-    let created = fresh(args.platform_profile, resolved.creator.clone())?;
+    let created = fresh(
+        args.platform_profile,
+        resolved.creator.clone(),
+        args.managed_worker.managed_startup_timeout_seconds,
+    )?;
     finish(drive(
         created,
         NativeManagedWorker::register_and_load,
@@ -594,7 +610,11 @@ pub(crate) fn activate(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     )?;
-    let created = fresh(args.platform_profile, resolved.creator.clone())?;
+    let created = fresh(
+        args.platform_profile,
+        resolved.creator.clone(),
+        args.managed_worker.managed_startup_timeout_seconds,
+    )?;
     finish(drive(
         created,
         NativeManagedWorker::register_and_load,

@@ -21,6 +21,11 @@ Supply every member of the explicit creation group:
 | `--managed-registration-user`, `--managed-registration-pwd-env` | SQL login and password environment slot for the new 1C registration |
 | `--managed-infobase-user`, `--managed-infobase-pwd-env` | Explicit infobase login and password environment slot |
 
+For a slow Windows host, `--managed-startup-timeout-seconds` sets one absolute
+budget (1 to 900 seconds) through initial ownership and administrator verification.
+It defaults to `--managed-timeout-seconds`. Individual commands, handoff and
+shutdown retain the shorter command budget.
+
 The three control ports must fall outside the worker range. The native creator
 also checks private listener absence and pins the actual executable files.
 The 2342 creator requires an elevated Windows process, the machine-wide 2342

@@ -431,6 +431,10 @@ fn invalid_ports_and_deadline_refuse_before_credentials_or_creation() {
             ..portable_group()
         },
         ManagedWorkerCliArgs {
+            managed_startup_timeout_seconds: Some(901),
+            ..portable_group()
+        },
+        ManagedWorkerCliArgs {
             managed_worker_last: Some(18188),
             ..portable_group()
         },

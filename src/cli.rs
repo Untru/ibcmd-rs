@@ -2123,6 +2123,9 @@ pub struct ManagedWorkerCliArgs {
     pub managed_worker_last: Option<u16>,
     #[arg(long, requires = "managed_worker_parent")]
     pub managed_timeout_seconds: Option<u64>,
+    /// Total budget for initial cluster creation and administrator checks.
+    #[arg(long, requires = "managed_worker_parent", value_parser = clap::value_parser!(u64).range(1..=900))]
+    pub managed_startup_timeout_seconds: Option<u64>,
     /// SQL login used only by the new 1C registration; independent of --sql-user.
     #[arg(long, requires = "managed_worker_parent")]
     pub managed_registration_user: Option<String>,

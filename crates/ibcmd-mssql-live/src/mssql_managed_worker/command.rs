@@ -8,12 +8,10 @@ use anyhow::{Context, Result, bail};
 use super::child::{OriginalChild, require_deadline};
 
 pub(crate) fn deadline(startup: Option<Instant>, timeout: Duration) -> Result<Instant> {
-    let deadline = match startup {
-        Some(deadline) => deadline,
-        None => Instant::now()
-            .checked_add(timeout)
-            .context("managed command deadline overflow")?,
-    };
+    let command = Instant::now()
+        .checked_add(timeout)
+        .context("managed command deadline overflow")?;
+    let deadline = startup.map_or(command, |phase| phase.min(command));
     require_deadline(deadline)?;
     Ok(deadline)
 }
@@ -70,4 +68,21 @@ pub(crate) fn strict_text(output: (i32, Vec<u8>, Vec<u8>)) -> Result<String> {
         bail!("managed utility command failed; arguments/output redacted");
     }
     String::from_utf8(out).context("managed utility response must be strict UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn longer_bootstrap_budget_keeps_the_per_command_limit() {
+        let start = Instant::now();
+        let phase = start + Duration::from_secs(900);
+        let limit = Duration::from_secs(10);
+        let end = deadline(Some(phase), limit).unwrap();
+        assert!(end >= start + limit && end <= Instant::now() + limit);
+        assert!(end < phase);
+        let short = start + Duration::from_secs(1);
+        assert_eq!(deadline(Some(short), limit).unwrap(), short);
+    }
 }

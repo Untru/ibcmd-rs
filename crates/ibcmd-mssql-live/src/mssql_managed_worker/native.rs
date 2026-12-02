@@ -399,9 +399,21 @@ struct ProtectedStartup {
 
 #[doc(hidden)]
 pub fn create(profile: MssqlNativePlatformProfile, options: CreatorOptions) -> Result<Creation> {
+    let budget = options.timeout;
+    create_with_startup_budget(profile, options, budget)
+}
+
+#[doc(hidden)]
+pub fn create_with_startup_budget(
+    profile: MssqlNativePlatformProfile,
+    options: CreatorOptions,
+    startup_budget: Duration,
+) -> Result<Creation> {
     #[cfg(windows)]
     let mut options = options;
     if !cfg!(windows)
+        || startup_budget.is_zero()
+        || startup_budget > Duration::from_secs(900)
         || options.timeout.is_zero()
         || options.timeout > Duration::from_secs(120)
         || options.worker_first == 0
@@ -562,7 +574,7 @@ pub fn create(profile: MssqlNativePlatformProfile, options: CreatorOptions) -> R
     };
     let mut journal = journal;
     let result = (|| -> Result<()> {
-        runtime.bootstrap(&mut journal)?;
+        runtime.bootstrap(&mut journal, startup_budget)?;
         let o = runtime.observe()?;
         if o.binding != runtime.binding
             || !o.registrations.is_empty()
@@ -1692,9 +1704,9 @@ impl NativeRuntime {
         Ok(())
     }
 
-    fn bootstrap(&mut self, journal: &mut Journal) -> Result<()> {
+    fn bootstrap(&mut self, journal: &mut Journal, budget: Duration) -> Result<()> {
         let deadline = Instant::now()
-            .checked_add(self.options.timeout)
+            .checked_add(budget)
             .context("startup deadline overflow")?;
         self.startup_deadline = Some(deadline);
         let ports: Vec<_> = [
