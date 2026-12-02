@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Mode {
     Ordinary,
     Predefined,
+    Multiline,
     All,
 }
 
@@ -34,7 +35,7 @@ pub(super) fn extend_source(
     let jobs = public.join("ScheduledJobs");
     let mut entries = match mode {
         Mode::Ordinary => vec![jobs.join("CovTemplate.xml")],
-        Mode::Predefined => vec![jobs.join("CovPredefined_true.xml")],
+        Mode::Predefined | Mode::Multiline => vec![jobs.join("CovPredefined_true.xml")],
         Mode::All => std::fs::read_dir(&jobs)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -45,7 +46,7 @@ pub(super) fn extend_source(
     for file in entries {
         let name = file.file_stem().unwrap().to_str().unwrap();
         let mut xml = std::fs::read_to_string(&file).unwrap();
-        if matches!(mode, Mode::Predefined) {
+        if matches!(mode, Mode::Predefined | Mode::Multiline) {
             xml = xml
                 .replace(
                     "<Description/>",
@@ -61,6 +62,11 @@ pub(super) fn extend_source(
                     "<RestartIntervalOnFailure>10</RestartIntervalOnFailure>",
                     "<RestartIntervalOnFailure>25</RestartIntervalOnFailure>",
                 );
+            if matches!(mode, Mode::Multiline) {
+                xml = xml
+                    .replace("Schedule control", "Schedule\ncontrol &amp; sample")
+                    .replace("ControlKey", "Control&#13;Key");
+            }
         }
         files.push((
             source.join("ScheduledJobs").join(file.file_name().unwrap()),
@@ -228,5 +234,106 @@ fn predefined_job_seed_is_descriptor_bound_and_replan_stable() {
         assert_eq!(other.initial_rows[0].rows()[0][1..], row[1..]);
         opts.mobile_generation = Uuid::nil();
         assert!(plan(&input, &opts).is_err());
+    }
+}
+
+#[test]
+fn predefined_job_seed_preserves_native_multiline_text() {
+    use ibcmd_restructure::initial::InitialValue;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                scheduled_jobs: Some(Mode::Multiline),
+                ..Default::default()
+            },
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let output = plan(&input, &opts).unwrap();
+        let row = &output.initial_rows[0].rows()[0];
+        assert_eq!(
+            row[1],
+            InitialValue::Text("Schedule\ncontrol & sample".into())
+        );
+        assert_eq!(row[2], InitialValue::Text("Control\rKey".into()));
+        // Native loader's physical CRLF and explicit CR/LF entities produce
+        // this retained stored string. Runtime instantiation removes exactly
+        // one CR before each LF—not all CRs—and preserves lone CR.
+        let job = descriptor_names(&input, "ScheduledJob").remove(0);
+        let original = String::from_utf8(inflate(&input.staged_rows[&job]).unwrap()).unwrap();
+        let changed = original.replace(
+            "Schedule\r\ncontrol & sample",
+            "L1\r\nL2|C1\r\r\nC2|E1\r\r\nE2|D1\r\r\r\nD2|F1\r\nF2|R1\rR2",
+        );
+        assert_ne!(original, changed);
+        input
+            .staged_rows
+            .insert(job, deflate(changed.as_bytes()).unwrap());
+        regenerate_versions(&mut input);
+        let output = plan(&input, &opts).unwrap();
+        assert_eq!(
+            output.initial_rows[0].rows()[0][1],
+            InitialValue::Text("L1\nL2|C1\r\nC2|E1\r\nE2|D1\r\r\nD2|F1\nF2|R1\rR2".into())
+        );
+    }
+}
+
+#[test]
+fn scheduled_job_refuses_unbound_or_non_module_method() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                scheduled_jobs: Some(Mode::Predefined),
+                ..Default::default()
+            },
+        );
+        let job = descriptor_names(&input, "ScheduledJob").remove(0);
+        let catalog = descriptor_names(&input, "Catalog").remove(0);
+        let module = descriptor_names(&input, "CommonModule")
+            .into_iter()
+            .find(|id| {
+                String::from_utf8(inflate(&input.staged_rows[id]).unwrap())
+                    .unwrap()
+                    .contains("\"CovHandlers\"")
+            })
+            .unwrap();
+        let plain = String::from_utf8(inflate(&input.staged_rows[&job]).unwrap()).unwrap();
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut admitted = Vec::new();
+        for (case, mutated) in [
+            plain.replace(&module, &catalog),
+            plain.replace("\"CovJob\"", "\"\""),
+            plain.replace("\"CovJob\"", "\"Cov Job\""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_ne!(mutated, plain);
+            let mut candidate = input.clone();
+            candidate
+                .staged_rows
+                .insert(job.clone(), deflate(mutated.as_bytes()).unwrap());
+            regenerate_versions(&mut candidate);
+            if plan(&candidate, &opts).is_ok() {
+                admitted.push(case);
+            }
+        }
+        assert!(
+            admitted.is_empty(),
+            "{profile:?} admitted unbound method cases {admitted:?}"
+        );
     }
 }

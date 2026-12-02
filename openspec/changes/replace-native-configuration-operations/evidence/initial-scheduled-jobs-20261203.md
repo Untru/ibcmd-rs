@@ -88,3 +88,51 @@ native operations establish or read back the oracle, not candidate apply.
   are unchanged. No full configuration apply or release acceptance claim is
   made. Other families, source ingestion parity, non-initial updates and
   runtime job changes remain subject to their own contracts.
+
+### Independent review corrections and text domain
+
+Review of `7ad5311604809ca63e4ff35a9d1b3d51be4e909a` identified two P2
+findings; sealed report SHA-256
+`9b1739abbf8fea5bd73a6e24f7c6f172f0a93cc1a68e4665781bbacbb9faa884`.
+The complete stored handler is now bound to an actual CommonModule in the
+closed descriptor index and its final method segment uses the compiler's
+existing identifier predicate. Three mutated staged method cases were
+admitted before the fix and are now rejected. Independent native disabled
+ordinary job controls confirmed empty method import fails on both profiles;
+native does tolerate a non-module owner or whitespace method in disabled
+metadata. Those four inputs are explicitly refused by the callable-handler
+admission contract; we do not claim native itself refuses them or that such
+unmodeled runtime states are supported. Native method control summary SHA-256
+`94b632ab449c54347ed9dc010bb0d01baafc069eb9b5b94e01ee0b5633d60b89`.
+
+Additional native multiline and mixed-newline predefined controls on both
+profiles measured the **stored-to-instance** conversion: remove exactly one
+CR before every LF, not all CRs; preserve lone CR and explicit preceding
+CRs. A Windows CRLF source can produce a stored CRCRLF whose instance value
+is CRLF; a physical LF source produces stored CRLF whose instance is LF.
+Reparsing XML or restoring the descriptor's CRLF gave incorrect instance
+text. The existing schema-owned simple descriptor reader now projects the
+runtime text directly from the stored record, sharing its text extraction
+with the exporter. All four targeted tests pass, including the mixed
+explicit character/physical line-break regression.
+
+Rebuilt v3 replay (SHA-256
+`eaa9d0c6da787ae7ebc6d9f90478143bbb700d05ab3bdb6e5ff3834a553d75d7`):
+the original ten reports remain byte-identical and all four new controls
+match native. This raises the candidate's admitted ScheduledJob cohort to
+**14 controls / 224 exact SI**. New immutable native manifests:
+multiline `314c061fd642efffd98e7a3020a7526a610d9a4cb47a7d3f222ab211bc5659d0`;
+mixed line breaks `81457c4afe5a2000a91bdb417e72acd9f8748c1a2a6cbe056e8fb07cccf692e6`.
+Both v3 replay reports for the two new cohorts have SHA-256
+`a1a2e94673cd54fde033d1ad6a96ab9fa448b62e7549bb64f02509bdc7799934`.
+
+The own File v2 executor (SHA-256
+`89a8178d769a9b52e497e10a9e05a7de0509b386f3cff61a38ad1433789be506`)
+re-applied **all 14** controls, compared complete physical rows and logical
+activation data, and confirmed stage backup and byte-identical no-stage
+repeat. Multiline report SHA-256
+`f238ed177a6b85f5b2f7aea9a3cee70943ffd542b473cf3e356d6fa8514ae85a`;
+mixed line breaks `60499505e90d9a0f673ed6fba708fec3e2e6d7f969757d6706d916388b516da2`;
+mixed and standalone reruns respectively
+`7cfc6c94e0a3e0974feccc18ce9d52de5588c029cd79cf3602153fcbf4c19a22`
+and `7fe15a08930990ad4a6b38c961b781514deec071b2a1ad1982f4d4c32d6a8f64`.

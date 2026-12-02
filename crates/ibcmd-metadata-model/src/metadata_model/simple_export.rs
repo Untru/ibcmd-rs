@@ -446,10 +446,31 @@ fn event_subscription(payload: &Brace, context: &ExportContext) -> Result<Elemen
 
 /// `{2,<md base>,"<Key>","<Description>",<Use>,<Predefined>,<module>,
 /// "<method>",<RestartCountOnFailure>,<RestartIntervalOnFailure>}`
+fn scheduled_job_text(fields: &[Brace]) -> Result<(String, String)> {
+    Ok((
+        xml_text(string(item(fields, 3)?)?),
+        xml_text(string(item(fields, 2)?)?),
+    ))
+}
+
+/// Exact runtime Description and Key from a stored scheduled-job descriptor.
+/// Initial instantiation removes one CR before each LF from the stored
+/// string (as does XML export), while retaining explicit preceding CRs.
+/// Project the stored values directly, without XML serialization/reparse.
+pub fn scheduled_job_runtime_text(row: &Brace) -> Result<(String, String)> {
+    let root = list(row)?;
+    if number(item(root, 0)?)? != 1 {
+        bail!("not a scheduled job descriptor row");
+    }
+    let fields = record(item(root, 1)?, "2", "ScheduledJob")?;
+    scheduled_job_text(fields)
+}
+
 fn scheduled_job(payload: &Brace, context: &ExportContext) -> Result<Element> {
     let fields = record(payload, "2", "ScheduledJob")?;
     let head = header(item(fields, 1)?)?;
     let [name, synonym, comment] = header_elements(&head)?;
+    let (description, key) = scheduled_job_text(fields)?;
     Ok(object(
         "ScheduledJob",
         &head.uuid,
@@ -461,8 +482,8 @@ fn scheduled_job(payload: &Brace, context: &ExportContext) -> Result<Element> {
                 "MethodName",
                 handler_text(item(fields, 6)?, item(fields, 7)?, &context.names)?,
             ))
-            .child(leaf("Description", xml_text(string(item(fields, 3)?)?)))
-            .child(leaf("Key", xml_text(string(item(fields, 2)?)?)))
+            .child(leaf("Description", description))
+            .child(leaf("Key", key))
             .child(leaf("Use", bool_text(item(fields, 4)?)?))
             .child(leaf("Predefined", bool_text(item(fields, 5)?)?))
             .child(leaf("RestartCountOnFailure", atom(item(fields, 8)?)?))

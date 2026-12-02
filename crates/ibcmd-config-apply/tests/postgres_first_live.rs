@@ -412,6 +412,16 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
                 .any(|v| matches!(v, InitialValue::GeneratedBinary16(_)))
         })
         .context("predefined scheduled job seed required")?;
+    let [
+        _,
+        InitialValue::Text(description),
+        InitialValue::Text(key),
+        ..,
+    ] = group.rows()[0].as_slice()
+    else {
+        anyhow::bail!("invalid scheduled-job seed text shape");
+    };
+    let description_cast = Renderer::new(63)?.column_type(&group.columns()[1])?;
     let table = format!("public.{}", Renderer::new(63)?.identifier(group.table())?);
     let run = |statement: &str| -> Result<()> {
         client.with_session(|c| {
@@ -450,8 +460,8 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let initial = row()?;
     let actual: serde_json::Value = serde_json::from_str(&initial)?;
     ensure!(
-        actual["_description"] == "Schedule control"
-            && actual["_jobkey"] == "ControlKey"
+        actual["_description"] == description.as_str()
+            && actual["_jobkey"] == key.as_str()
             && actual["_use"] == false
             && actual["_restartcount"] == 7
             && actual["_restartperiod"] == 25
@@ -459,15 +469,9 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
     );
     let after = client.with_session(read)?.fingerprint()?;
     ensure!(postgres_apply::apply(&client, &options)?.nothing_to_apply && row()? == initial);
-    for (change, reset) in [
-        (
-            "_description=_description || ' '",
-            "_description='Schedule control'",
-        ),
-        (
-            "_parameters=_parameters || decode('00','hex')",
-            "_parameters=decode('4120','hex')",
-        ),
+    for (change, is_description) in [
+        ("_description=_description || ' '", true),
+        ("_parameters=_parameters || decode('00','hex')", false),
     ] {
         run(&format!("UPDATE {table} SET {change}"))?;
         let drift = row()?;
@@ -477,7 +481,21 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
                 && row()? == drift
                 && client.with_session(read)?.fingerprint()? == after
         );
-        run(&format!("UPDATE {table} SET {reset}"))?;
+        if is_description {
+            client.with_session(|connection| {
+                query_on(
+                    connection,
+                    &format!("UPDATE {table} SET _description=$1::{description_cast}"),
+                    &[SqlParam::Text(description.as_str())],
+                    &mut |_| Ok(()),
+                )?;
+                Ok(())
+            })?;
+        } else {
+            run(&format!(
+                "UPDATE {table} SET _parameters=decode('4120','hex')"
+            ))?;
+        }
         ensure!(row()? == initial);
     }
     postgres_apply::recover(&client, artifact)?;

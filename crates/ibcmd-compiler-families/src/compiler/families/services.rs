@@ -2575,7 +2575,9 @@ fn invalid_model<T>(
     Err(ServiceMetadataBuildError::InvalidModel { object, reason })
 }
 
-fn valid_identifier_segment(value: &str) -> bool {
+/// A canonical service-handler identifier segment, shared by compilation
+/// and publication admission of stored descriptors.
+pub fn valid_identifier_segment(value: &str) -> bool {
     !value.is_empty()
         && !value.contains('.')
         && !value.chars().any(char::is_whitespace)

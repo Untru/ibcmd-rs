@@ -239,6 +239,22 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
             })
         })
         .context("predefined scheduled job seed required")?;
+    use ibcmd_restructure::initial::InitialValue;
+    let [
+        _,
+        InitialValue::Text(description),
+        InitialValue::Text(key),
+        ..,
+    ] = group.rows()[0].as_slice()
+    else {
+        anyhow::bail!("invalid scheduled-job seed text shape");
+    };
+    let description_hex = description
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
+    let description_reset = format!("_Description=CONVERT(nvarchar(max),0x{description_hex})");
     let table = group.table();
     ensure!(table.strip_prefix("_ScheduledJobs").is_some_and(
         |suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
@@ -271,8 +287,8 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let rows=client.query_rows(&format!("{prefix}SELECT _Description,_JobKey,CONVERT(varchar(max),_Parameters,2),CONVERT(varchar(20),_RestartCount),CONVERT(varchar(20),_RestartPeriod) FROM dbo.[{table}]"),&[])?;
     ensure!(
         rows.len() == 1
-            && rows[0].text(0)? == "Schedule control"
-            && rows[0].text(1)? == "ControlKey"
+            && rows[0].text(0)? == description.as_str()
+            && rows[0].text(1)? == key.as_str()
             && rows[0].text(2)? == "4120"
             && rows[0].text(3)? == "7"
             && rows[0].text(4)? == "25"
@@ -283,10 +299,7 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
             && current()? == actual
     );
     for (change, reset) in [
-        (
-            "_Description=_Description+N' '",
-            "_Description=N'Schedule control'",
-        ),
+        ("_Description=_Description+N' '", description_reset.as_str()),
         (
             "_Parameters=CONVERT(varbinary(max),_Parameters)+0x00",
             "_Parameters=0x4120",
