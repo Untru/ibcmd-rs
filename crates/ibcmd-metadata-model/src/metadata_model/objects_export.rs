@@ -760,6 +760,24 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         .child(children))
 }
 
+/// Semantic child traversal, using the same order and collection mapping as
+/// XML export; this is independent of the binary storage collection order.
+pub(crate) fn child_object_order(kind: &str) -> Result<Vec<(&'static str, Coll)>> {
+    let layout = layout(kind).ok_or_else(|| anyhow!("{kind} has no layout"))?;
+    let spec = spec(kind)?;
+    Ok(spec
+        .children
+        .iter()
+        .flat_map(|tag| {
+            layout
+                .collections
+                .iter()
+                .filter(move |(_, content)| collection_tag(content) == Some(*tag))
+                .copied()
+        })
+        .collect())
+}
+
 /// The XML element kind a collection holds.
 fn collection_tag(content: &Coll) -> Option<&'static str> {
     Some(match content {

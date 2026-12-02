@@ -149,13 +149,60 @@ pub fn initial_object_records(
     Ok(records)
 }
 
-fn object_records_with(
-    resolve: &mut dyn FnMut(&str) -> Result<usize>,
+/// Initial-only traversal can bind owned records exactly where the existing
+/// metadata XML owner places their collection. Incremental constructors retain
+/// their old contracts and require an already established class registry.
+pub fn initial_object_records_with(
+    classes: &mut Vec<String>,
     kind: &str,
     facts: &ObjectFacts,
     members: &Members,
     owner: &str,
+    additional: &mut impl FnMut(&str, &mut Vec<String>) -> Result<Vec<NewRecord>>,
 ) -> Result<Vec<NewRecord>> {
+    use ibcmd_restructure::descriptor::Coll;
+    let mut planned = classes.clone();
+    let mut out = vec![object_record(
+        &mut |class| initial_class(&mut planned, class),
+        kind,
+        facts,
+        owner,
+    )?];
+    for (class, collection) in
+        ibcmd_metadata_model::metadata_model::objects::child_object_order(kind)?
+    {
+        if Some(class) == attribute_class(kind) {
+            for member in &members.attributes {
+                out.push(attribute_record(
+                    &mut |class| initial_class(&mut planned, class),
+                    member,
+                    &facts.uuid,
+                    class,
+                )?);
+            }
+        } else if matches!(collection, Coll::TabularSections { .. }) {
+            for section in &members.sections {
+                out.extend(section_records(
+                    &mut |class| initial_class(&mut planned, class),
+                    section,
+                    &facts.uuid,
+                    class,
+                )?);
+            }
+        } else {
+            out.extend(additional(class, &mut planned)?);
+        }
+    }
+    *classes = planned;
+    Ok(out)
+}
+
+fn object_record(
+    resolve: &mut dyn FnMut(&str) -> Result<usize>,
+    kind: &str,
+    facts: &ObjectFacts,
+    owner: &str,
+) -> Result<NewRecord> {
     let class = class_of_kind(kind).with_context(|| format!("no root class for {kind}"))?;
     let flag = |name: &str| -> Result<u8> {
         match facts.number(name)? {
@@ -164,14 +211,24 @@ fn object_records_with(
             other => bail!("{name} of {kind} {} is {other}, not a flag", facts.name),
         }
     };
-    let mut out = vec![NewRecord {
+    Ok(NewRecord {
         uuid: facts.uuid.clone(),
         parent: owner.to_owned(),
         kind: resolve(class)?,
         name: facts.name.clone(),
         synonyms: synonyms(&facts.synonym),
         flags: (flag("IncludeHelpInContents")?, flag("UseStandardCommands")?),
-    }];
+    })
+}
+
+fn object_records_with(
+    resolve: &mut dyn FnMut(&str) -> Result<usize>,
+    kind: &str,
+    facts: &ObjectFacts,
+    members: &Members,
+    owner: &str,
+) -> Result<Vec<NewRecord>> {
+    let mut out = vec![object_record(resolve, kind, facts, owner)?];
     let attributes = attribute_class(kind).context("the kind has no attribute class")?;
     for attribute in &members.attributes {
         out.push(attribute_record(

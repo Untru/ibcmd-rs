@@ -29,6 +29,11 @@ use super::brace::Brace;
 use super::{DescriptorContext, ObjectXml};
 pub(crate) use ibcmd_restructure::descriptor::*;
 
+/// Native semantic child traversal shared with the existing XML exporter.
+pub fn child_object_order(kind: &str) -> Result<Vec<(&'static str, parts::Coll)>> {
+    export::child_object_order(kind)
+}
+
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let layout =
         layout(object.kind).ok_or_else(|| anyhow!("{} is not a reference object", object.kind))?;

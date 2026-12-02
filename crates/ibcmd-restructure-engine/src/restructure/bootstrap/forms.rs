@@ -71,6 +71,7 @@ pub fn add(
 pub fn order_properties(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     records: &[NewRecord],
+    physical_owners: &std::collections::BTreeSet<&str>,
     deferred_owned: &std::collections::BTreeSet<&str>,
 ) -> Result<()> {
     let help = HelpProps::parse(&service[rows::HELP_PROPS])?;
@@ -82,21 +83,23 @@ pub fn order_properties(
         );
     }
     let mut insertion = Vec::new();
-    // Owned-role properties are bound after the physical owners' properties,
-    // even though registry records keep their normal metadata preorder.
-    // The paired native first-apply oracle includes colliding owner/form keys.
-    for record in records
+    // Native first application visits physical owners, then common forms,
+    // then the owned forms, and finally the global entry. Six independent
+    // mixed/profile/colliding-key controls establish this insertion lifecycle;
+    // the existing platform hash-container model determines the stored order.
+    let traversal = records
         .iter()
-        .filter(|record| !deferred_owned.contains(record.uuid.as_str()))
-    {
-        if let Some(entry) = by_key.remove(&record.uuid) {
-            insertion.push(entry);
-        }
-    }
-    for record in records
-        .iter()
-        .filter(|record| deferred_owned.contains(record.uuid.as_str()))
-    {
+        .filter(|record| physical_owners.contains(record.uuid.as_str()))
+        .chain(records.iter().filter(|record| {
+            !physical_owners.contains(record.uuid.as_str())
+                && !deferred_owned.contains(record.uuid.as_str())
+        }))
+        .chain(
+            records
+                .iter()
+                .filter(|record| deferred_owned.contains(record.uuid.as_str())),
+        );
+    for record in traversal {
         if let Some(entry) = by_key.remove(&record.uuid) {
             insertion.push(entry);
         }

@@ -109,7 +109,24 @@ pub(super) fn build(
         next,
         names_after: names,
     };
-    create::allocate(&mut running, &created)?;
+    // First application allocates all main tables, then completes each
+    // owner's attributes and sections before entering the next owner. The
+    // incremental creation allocator has a separate, retained contract.
+    for item in &created {
+        running.allocate(&item.uuid, item.kind.table_kind())?;
+    }
+    for item in &created {
+        for attribute in &item.members.attributes {
+            running.allocate(&attribute.uuid, "Fld")?;
+        }
+        for section in &item.members.sections {
+            running.allocate(&section.uuid, "VT")?;
+            running.allocate(&section.uuid, "LineNo")?;
+            for attribute in &section.attributes {
+                running.allocate(&attribute.uuid, "Fld")?;
+            }
+        }
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();

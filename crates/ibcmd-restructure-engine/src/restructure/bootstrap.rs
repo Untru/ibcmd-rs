@@ -7,6 +7,7 @@
 mod forms;
 mod owned_forms;
 mod physical;
+mod resources;
 mod root_assets;
 mod seeds;
 
@@ -23,8 +24,8 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::{
-    self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND,
-    LANGUAGE_KIND, configuration_rows,
+    self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
+    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, LANGUAGE_KIND, configuration_rows,
 };
 use uuid::Uuid;
 
@@ -259,6 +260,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     }];
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
     let mut common_forms = Vec::new();
+    let mut common_resources = BTreeMap::new();
+    let mut common_resource_names = BTreeSet::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -303,6 +306,18 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     common_forms.push(form);
                     result
                 }
+                COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
+                    let resource = resources::decode(&kind, blob, &context)?;
+                    let header = resource.header.clone();
+                    ensure!(
+                        common_resource_names.insert((kind.clone(), header.name.to_lowercase())),
+                        "common resource name is ambiguous within its metadata family"
+                    );
+                    common_resources.insert(object.clone(), resource);
+                    // Independent mixed native 27/85 measurements keep these
+                    // registry flags zero for every picture availability pair.
+                    (header, (0, 0))
+                }
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row(&row_bytes(blob))?;
                     decode_object(&kind, &tree, &context)
@@ -316,15 +331,15 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     let members =
                         crate::restructure::caches::members::Members::parse(&kind, &tree)?;
                     records.extend(
-                        crate::restructure::caches::registry::initial_object_records(
+                        crate::restructure::caches::registry::initial_object_records_with(
                             &mut classes,
                             &kind,
                             &facts,
                             &members,
                             &uuid,
+                            &mut |class, classes| owned.records(&object, class, classes),
                         )?,
                     );
-                    records.extend(owned.records(&object, &mut classes)?);
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -382,6 +397,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let kind = kinds
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            if let Some(resource) = common_resources.get(owner) {
+                resources::validate(kind, resource, suffix, staged[name])
+                    .with_context(|| format!("invalid common resource body {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
@@ -452,6 +473,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     forms::order_properties(
         &mut service,
         &records,
+        &physical_objects
+            .iter()
+            .map(|(_, facts, _)| facts.uuid.as_str())
+            .collect(),
         &owned
             .forms
             .iter()
@@ -531,6 +556,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             "Params .ui licensing records",
             "Params.ibparams.inf and locale.inf instance identities",
             "_DbCopiesInfoBaseUse platform host descriptions",
+            "Files ConfigCAS/extension GC timestamp bookkeeping is not generated",
+            "Files help-search index rebuilding is not implemented",
         ],
     })
 }

@@ -636,6 +636,116 @@ impl CommonPicture {
     }
 }
 
+/// Facts required to publish a configuration-owned resource without losing
+/// unknown descriptor fields. Other template kinds retain their typed name;
+/// the first-application planner decides which body codecs it supports.
+#[derive(Clone, Debug)]
+pub struct CommonResourceServiceFacts {
+    pub header: Header,
+    pub template_type: Option<&'static str>,
+}
+
+pub fn common_resource_service_facts(
+    kind: &str,
+    row: &Brace,
+    context: &crate::metadata_model::export::ExportContext,
+) -> Result<CommonResourceServiceFacts> {
+    use anyhow::ensure;
+    use ibcmd_schema::common_resource::{CommonResourceDescriptor as D, MetadataHeader as H};
+    use ibcmd_schema::metadata_kind::{COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND};
+    let expected = match kind {
+        COMMON_PICTURE_KIND => D::PICTURE_FIELD_COUNT,
+        COMMON_TEMPLATE_KIND => D::TEMPLATE_FIELD_COUNT,
+        _ => bail!("not a common resource family"),
+    };
+    let root = row
+        .as_list()
+        .context("common resource is not a descriptor")?;
+    ensure!(
+        root.len() == D::FIELD_COUNT
+            && root[D::VERSION_SLOT].as_atom() == Some(D::VERSION)
+            && root[D::COLLECTION_COUNT_SLOT].as_atom() == Some(D::NO_COLLECTIONS),
+        "unsupported common resource descriptor envelope"
+    );
+    let fields = root[D::RECORD_SLOT]
+        .as_list()
+        .context("common resource record is not a list")?;
+    ensure!(
+        fields.len() == expected
+            && fields[D::RECORD_VERSION_SLOT].as_atom() == Some(D::RECORD_VERSION),
+        "unsupported common resource record"
+    );
+    let header = fields[D::HEADER_SLOT]
+        .as_list()
+        .context("resource header is not a list")?;
+    ensure!(
+        header.len() == H::FIELD_COUNT && header[H::VERSION_SLOT].as_atom() == Some(H::VERSION),
+        "unsupported resource header"
+    );
+    let identity = header[H::IDENTITY_SLOT]
+        .as_list()
+        .context("resource identity is not a list")?;
+    ensure!(
+        identity.len() == H::IDENTITY_FIELD_COUNT
+            && identity[H::IDENTITY_VERSION_SLOT].as_atom() == Some(H::IDENTITY_VERSION)
+            && identity[H::IDENTITY_RESERVED_SLOT].as_atom() == Some(H::RESERVED),
+        "unsupported resource identity envelope"
+    );
+    let uuid = identity[H::UUID_SLOT]
+        .as_atom()
+        .context("resource UUID is not an atom")?;
+    ensure!(
+        ibcmd_1c_text::is_uuid_like_ascii(uuid.as_bytes())
+            && !uuid.eq_ignore_ascii_case(super::brace::NIL_UUID),
+        "invalid resource UUID"
+    );
+    ensure!(
+        header[H::NAME_SLOT]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+            && header[H::COMMENT_SLOT].as_str().is_some(),
+        "invalid resource header text"
+    );
+    ensure!(
+        H::RESERVED_SLOTS
+            .iter()
+            .all(|slot| header[*slot].as_atom() == Some(H::RESERVED))
+            && header[H::NIL_SLOT].as_atom() == Some(super::brace::NIL_UUID),
+        "unsupported resource header reserved fields"
+    );
+    // Reuse the existing inverse writer for booleans, localized strings, enum
+    // codes and escaped XML. Validation above closes its tolerant envelope.
+    let object = crate::metadata_model::export::decode_object(kind, row, context)?;
+    let xml = crate::metadata_model::export::write_document(&object, &context.version);
+    let xml = MetadataXml::parse(xml.as_bytes())?;
+    let object = xml.object()?;
+    let properties = object
+        .child("Properties")
+        .context("resource has no properties")?;
+    let header = Header::from_properties(
+        object.attr("uuid").context("resource has no UUID")?,
+        properties,
+    );
+    let template_type = if kind == COMMON_TEMPLATE_KIND {
+        let name = properties
+            .child_text("TemplateType")
+            .context("resource has no template kind")?;
+        Some(
+            TEMPLATE_TYPES
+                .iter()
+                .find(|(known, _)| *known == name)
+                .context("resource template kind is not mapped")?
+                .0,
+        )
+    } else {
+        None
+    };
+    Ok(CommonResourceServiceFacts {
+        header,
+        template_type,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Templates
 // ---------------------------------------------------------------------------

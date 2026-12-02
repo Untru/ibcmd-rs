@@ -82,10 +82,15 @@ impl InitialOwnedForms {
         Ok(())
     }
 
-    pub fn records(&self, owner: &str, classes: &mut Vec<String>) -> Result<Vec<NewRecord>> {
+    pub fn records(
+        &self,
+        owner: &str,
+        class: &str,
+        classes: &mut Vec<String>,
+    ) -> Result<Vec<NewRecord>> {
         self.forms
             .iter()
-            .filter(|form| form.owner == owner)
+            .filter(|form| form.owner == owner && form.class == class)
             .map(|form| {
                 Ok(NewRecord {
                     uuid: form.facts.header.uuid.clone(),

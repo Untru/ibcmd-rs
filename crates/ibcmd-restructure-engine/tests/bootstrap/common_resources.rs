@@ -1,0 +1,601 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Case {
+    Picture,
+    Text,
+    Binary,
+    Mixed,
+}
+
+impl Case {
+    fn objects(self) -> Vec<(&'static str, &'static str, &'static str, u128)> {
+        let mut result = Vec::new();
+        if matches!(self, Self::Picture | Self::Mixed) {
+            result.push(("CommonPictures", "CovTemplate", "ResourcePicture", 0x100));
+        }
+        if matches!(self, Self::Text | Self::Mixed) {
+            result.push((
+                "CommonTemplates",
+                "CovTemplateType_TextDocument",
+                "ResourceText",
+                0x1000,
+            ));
+        }
+        if matches!(self, Self::Binary | Self::Mixed) {
+            result.push((
+                "CommonTemplates",
+                "CovTemplateType_BinaryData",
+                "ResourceBinary",
+                0x10,
+            ));
+        }
+        result
+    }
+
+    pub(super) fn extend_source(
+        self,
+        profile: BootstrapProfile,
+        source: &std::path::Path,
+        configuration: &mut Vec<u8>,
+        files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    ) {
+        let version = match profile {
+            BootstrapProfile::Platform83 => "8.3.27.2342",
+            BootstrapProfile::Platform85 => "8.5.1.1150",
+        };
+        let coverage = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage")
+            .join(version);
+        let mut children = String::new();
+        for (collection, template, name, identity) in self.objects() {
+            let set = collection.to_ascii_lowercase();
+            let bytes =
+                std::fs::read(coverage.join(format!("{set}/native/{collection}/{template}.xml")))
+                    .unwrap();
+            let document =
+                ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&bytes).unwrap();
+            let object = document.object().unwrap();
+            let old_uuid = object.attr("uuid").unwrap();
+            let uuid = Uuid::from_u128(identity).to_string();
+            let xml = String::from_utf8(bytes.clone())
+                .unwrap()
+                .replace(old_uuid, &uuid)
+                .replace(
+                    &format!("<Name>{template}</Name>"),
+                    &format!("<Name>{name}</Name>"),
+                );
+            files.push((
+                source.join(format!("{collection}/{name}.xml")),
+                Arc::new(xml.into_bytes()),
+            ));
+            let kind = collection.strip_suffix('s').unwrap();
+            children.push_str(&format!("<{kind}>{name}</{kind}>"));
+        }
+        let xml = String::from_utf8(configuration.clone()).unwrap();
+        assert_eq!(xml.matches("</ChildObjects>").count(), 1);
+        *configuration = xml
+            .replace("</ChildObjects>", &(children + "</ChildObjects>"))
+            .into_bytes();
+    }
+}
+
+fn mixed_input(profile: BootstrapProfile, resources: Option<Case>) -> BootstrapInput {
+    member_source_input(
+        profile,
+        false,
+        Some(1),
+        true,
+        MemberSource {
+            own_attributes: true,
+            line_length: Some(5),
+            common_form: true,
+            owned_forms: true,
+            common_resources: resources,
+            ..Default::default()
+        },
+    )
+}
+
+fn require_resources(case: Case) {
+    let mut refusals = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut opts = options();
+        opts.profile = profile;
+        plan(&mixed_input(profile, None), &opts)
+            .expect("the existing mixed baseline must be valid");
+        let input = mixed_input(profile, Some(case));
+        let before = input.staged_rows.clone();
+        let result = match plan(&input, &opts) {
+            Ok(result) => result,
+            Err(error) => {
+                refusals.push(format!("{profile:?}: {error:#}"));
+                continue;
+            }
+        };
+        assert_eq!(input.staged_rows, before);
+        let row = result
+            .params
+            .iter()
+            .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+            .unwrap();
+        let registry = ibcmd_restructure_engine::si::parse(&inflate(&row.bytes).unwrap()).unwrap();
+        for (_, _, name, id) in case.objects() {
+            let uuid = Uuid::from_u128(id).to_string();
+            assert!(
+                registry
+                    .records
+                    .iter()
+                    .any(|record| record.uuid == uuid && record.name == name)
+            );
+        }
+    }
+    assert!(
+        refusals.is_empty(),
+        "native common resource families need a complete initial plan: {}",
+        refusals.join("; ")
+    );
+}
+
+#[test]
+fn initial_empty_common_picture_keeps_the_existing_mixed_configuration() {
+    require_resources(Case::Picture);
+}
+
+#[test]
+fn initial_empty_text_template_keeps_the_existing_mixed_configuration() {
+    require_resources(Case::Text);
+}
+
+#[test]
+fn initial_empty_binary_template_keeps_the_existing_mixed_configuration() {
+    require_resources(Case::Binary);
+}
+
+#[test]
+fn initial_common_resources_bind_unique_interleaved_identities() {
+    require_resources(Case::Mixed);
+}
+
+#[test]
+fn initial_mixed_members_allocate_each_owner_before_the_next_owner() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let result = plan(
+            &mixed_input(profile, Some(Case::Mixed)),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        for (identity, kind, expected) in [
+            (1001, "Fld", 55),
+            (10000, "VT", 56),
+            (10000, "LineNo", 57),
+            (10005, "Fld", 58),
+            (2001, "Fld", 59),
+            (20000, "VT", 60),
+            (20000, "LineNo", 61),
+            (20005, "Fld", 62),
+        ] {
+            assert_eq!(
+                result
+                    .names
+                    .number_of(&Uuid::from_u128(identity).to_string(), kind),
+                Some(expected),
+                "{profile:?}/{identity}/{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_registry_follows_each_owners_declared_collection_order() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = mixed_input(profile, Some(Case::Mixed));
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let registry = result
+            .params
+            .iter()
+            .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+            .unwrap();
+        let registry =
+            ibcmd_restructure_engine::si::parse(&inflate(&registry.bytes).unwrap()).unwrap();
+        for (kind, expected) in [
+            ("Catalog", vec![1001, 10000, 10005, 900000]),
+            ("Document", vec![2001, 900001, 20000, 20005]),
+        ] {
+            let owner = descriptor_names(&input, kind).remove(0);
+            let start = registry
+                .records
+                .iter()
+                .position(|record| record.uuid == owner)
+                .unwrap();
+            let actual = registry.records[start + 1..start + 5]
+                .iter()
+                .map(|record| record.uuid.clone())
+                .collect::<Vec<_>>();
+            let expected = expected
+                .into_iter()
+                .map(|value| Uuid::from_u128(value).to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{profile:?}/{kind}");
+        }
+    }
+}
+
+#[test]
+fn initial_help_properties_follow_native_owner_then_form_lifecycle() {
+    let mut mismatches = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for colliding in [false, true] {
+            let mut input = mixed_input(profile, Some(Case::Mixed));
+            let mut common = descriptor_names(&input, "CommonForm").remove(0);
+            if colliding {
+                let replacement = Uuid::from_u128(0x13).to_string();
+                let root = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+                    &input.staged_rows["root"],
+                )
+                .unwrap();
+                for key in [&root, &common] {
+                    let plain =
+                        String::from_utf8(inflate(&input.staged_rows[key]).unwrap()).unwrap();
+                    input.staged_rows.insert(
+                        key.clone(),
+                        deflate(plain.replace(&common, &replacement).as_bytes()).unwrap(),
+                    );
+                }
+                let descriptor = input.staged_rows.remove(&common).unwrap();
+                input.staged_rows.insert(replacement.clone(), descriptor);
+                let body = input.staged_rows.remove(&format!("{common}.0")).unwrap();
+                input.staged_rows.insert(format!("{replacement}.0"), body);
+                common = replacement;
+                regenerate_versions(&mut input);
+            }
+            let result = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let row = result
+                .params
+                .iter()
+                .find(|row| row.name == ibcmd_restructure::service_cache::rows::HELP_PROPS)
+                .unwrap();
+            let actual =
+                ibcmd_restructure_engine::restructure::caches::help_props::HelpProps::parse(
+                    &inflate(&row.bytes).unwrap(),
+                )
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>();
+            let catalog = descriptor_names(&input, "Catalog").remove(0);
+            let document = descriptor_names(&input, "Document").remove(0);
+            let catalog_form = Uuid::from_u128(900000).to_string();
+            let document_form = Uuid::from_u128(900001).to_string();
+            let nil = Uuid::nil().to_string();
+            let expected = match (profile, colliding) {
+                (BootstrapProfile::Platform83, false) => {
+                    vec![catalog, nil, document_form, catalog_form, document, common]
+                }
+                (BootstrapProfile::Platform83, true) => {
+                    vec![catalog, nil, document_form, catalog_form, common, document]
+                }
+                (BootstrapProfile::Platform85, false) => {
+                    vec![catalog, common, document, nil, document_form, catalog_form]
+                }
+                (BootstrapProfile::Platform85, true) => {
+                    vec![catalog, document, nil, document_form, catalog_form, common]
+                }
+            };
+            if actual != expected {
+                mismatches.push(format!(
+                    "{profile:?}/colliding={colliding}: {actual:?} != {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "native mixed property-map lifecycle differs: {}",
+        mismatches.join("; ")
+    );
+}
+
+fn populated_input(profile: BootstrapProfile) -> BootstrapInput {
+    use ibcmd_compiler_families::compiler::families::{assets::encode_picture, template_payload};
+    let mut input = mixed_input(profile, Some(Case::Mixed));
+    let image = ibcmd_core::asset::Asset::from_bytes(
+        include_bytes!("../../../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png").to_vec(),
+        "image/png",
+    ).unwrap();
+    for (id, bytes) in [
+        (0x100, encode_picture(&image).unwrap()),
+        (
+            0x1000,
+            template_payload::encode_text(b"text\0with byte \xff\r\n").unwrap(),
+        ),
+        (
+            0x10,
+            template_payload::encode_binary(b"\x00\x80\xffbinary\r\n").unwrap(),
+        ),
+    ] {
+        input
+            .staged_rows
+            .insert(format!("{}.0", Uuid::from_u128(id)), bytes);
+    }
+    regenerate_versions(&mut input);
+    input
+}
+
+#[test]
+fn common_resource_payloads_are_validated_and_promoted_without_rewriting() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let empty = plan(&mixed_input(profile, Some(Case::Mixed)), &opts).unwrap();
+        let input = populated_input(profile);
+        let original = input.staged_rows.clone();
+        let result = plan(&input, &opts).unwrap();
+        assert_eq!(input.staged_rows, original);
+        assert_eq!(result.schema, empty.schema);
+        assert_eq!(result.names, empty.names);
+        for row in result.params.iter().filter(|row| row.name.ends_with(".si")) {
+            let baseline = empty
+                .params
+                .iter()
+                .find(|before| before.name == row.name)
+                .unwrap();
+            assert_eq!(
+                inflate(&row.bytes).unwrap(),
+                inflate(&baseline.bytes).unwrap()
+            );
+        }
+        for id in [0x100, 0x1000, 0x10] {
+            assert!(
+                result
+                    .asset_rows
+                    .contains(&format!("{}.0", Uuid::from_u128(id)))
+            );
+        }
+    }
+}
+
+#[test]
+fn corrupt_or_unbound_resource_bodies_fail_before_returning_a_plan() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = populated_input(profile);
+        for id in [0x100, 0x1000, 0x10] {
+            let name = format!("{}.0", Uuid::from_u128(id));
+            for corrupt in 0..4 {
+                let mut input = original.clone();
+                let mut bytes = input.staged_rows.remove(&name).unwrap();
+                match corrupt {
+                    0 => bytes = vec![42],
+                    1 => {
+                        bytes.pop();
+                    }
+                    2 => bytes.push(42),
+                    _ => {
+                        input
+                            .staged_rows
+                            .insert(format!("{}.invalid", Uuid::from_u128(id)), bytes.clone());
+                    }
+                }
+                input.staged_rows.insert(name.clone(), bytes);
+                regenerate_versions(&mut input);
+                let before = input.staged_rows.clone();
+                assert!(
+                    plan(&input, &opts).is_err(),
+                    "{profile:?}/{name}/corruption={corrupt}"
+                );
+                assert_eq!(input.staged_rows, before);
+            }
+        }
+        let mut unbound = original.clone();
+        unbound
+            .staged_rows
+            .insert(format!("{}.0", Uuid::from_u128(0xdead)), vec![42]);
+        regenerate_versions(&mut unbound);
+        assert!(plan(&unbound, &opts).is_err());
+        let mut missing_owner = original.clone();
+        missing_owner
+            .staged_rows
+            .remove(&Uuid::from_u128(0x100).to_string());
+        regenerate_versions(&mut missing_owner);
+        assert!(plan(&missing_owner, &opts).is_err());
+        let mut unlisted = original;
+        let mut names = unlisted.staged_rows.keys().cloned().collect::<Vec<_>>();
+        names.retain(|name| name != &format!("{}.0", Uuid::from_u128(0x100)));
+        unlisted.staged_rows.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        );
+        assert!(plan(&unlisted, &opts).is_err());
+    }
+}
+
+#[test]
+fn resource_descriptors_reject_unknown_envelopes_reserved_fields_and_header_records() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row_strict, serialize_row};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = populated_input(profile);
+        for id in [0x100, 0x1000, 0x10] {
+            let name = Uuid::from_u128(id).to_string();
+            for corrupt in 0..11 {
+                let mut input = original.clone();
+                let mut tree =
+                    parse_row_strict(&inflate(&input.staged_rows[&name]).unwrap()).unwrap();
+                let Brace::List(root) = &mut tree else {
+                    unreachable!()
+                };
+                match corrupt {
+                    0 => root[0] = Brace::num(999),
+                    1 => root[2] = Brace::num(1),
+                    2 => root.push(Brace::num(0)),
+                    _ => {
+                        let Brace::List(record) = &mut root[1] else {
+                            unreachable!()
+                        };
+                        if corrupt == 10 {
+                            record[2] = Brace::num(999);
+                        } else if corrupt == 3 {
+                            record[0] = Brace::num(999);
+                        } else if corrupt == 4 {
+                            record.push(Brace::num(0));
+                        } else {
+                            let Brace::List(header) = &mut record[1] else {
+                                unreachable!()
+                            };
+                            match corrupt {
+                                5 => header[5] = Brace::num(1),
+                                6 => header[3] = Brace::List(vec![Brace::num(999)]),
+                                7 => header[7] = Brace::uuid(&Uuid::from_u128(0x123).to_string()),
+                                8 => header[2] = Brace::num(0),
+                                _ => {
+                                    let Brace::List(identity) = &mut header[1] else {
+                                        unreachable!()
+                                    };
+                                    identity[1] = Brace::num(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                input
+                    .staged_rows
+                    .insert(name.clone(), deflate(&serialize_row(&tree)).unwrap());
+                regenerate_versions(&mut input);
+                assert!(
+                    plan(&input, &opts).is_err(),
+                    "{profile:?}/{name}/corruption={corrupt}"
+                );
+            }
+            for lexical in 0..2 {
+                let mut input = original.clone();
+                let mut bytes = inflate(&input.staged_rows[&name]).unwrap();
+                if lexical == 0 {
+                    let comma = bytes.iter().position(|b| *b == b',').unwrap();
+                    bytes[comma] = b' ';
+                } else {
+                    bytes.extend_from_slice(b"{0}");
+                }
+                input
+                    .staged_rows
+                    .insert(name.clone(), deflate(&bytes).unwrap());
+                assert!(plan(&input, &opts).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn resource_identity_aliases_and_wrong_codec_owners_are_refused() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = populated_input(profile);
+        let old = Uuid::from_u128(0x100).to_string();
+        let identity = Uuid::from_u128(0xabc123).to_string();
+        let root = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+            &input.staged_rows["root"],
+        )
+        .unwrap();
+        for key in [&root, &old] {
+            let plain = String::from_utf8(inflate(&input.staged_rows[key]).unwrap()).unwrap();
+            input.staged_rows.insert(
+                key.clone(),
+                deflate(plain.replace(&old, &identity).as_bytes()).unwrap(),
+            );
+        }
+        let descriptor = input.staged_rows.remove(&old).unwrap();
+        input.staged_rows.insert(identity.clone(), descriptor);
+        let body = input.staged_rows.remove(&format!("{old}.0")).unwrap();
+        input.staged_rows.insert(format!("{identity}.0"), body);
+        regenerate_versions(&mut input);
+        plan(&input, &opts).expect("a clean unique hexadecimal resource identity is valid");
+        for key in [&identity, &format!("{identity}.0")] {
+            let mut alias = input.clone();
+            assert_ne!(*key, key.to_ascii_uppercase());
+            alias
+                .staged_rows
+                .insert(key.to_ascii_uppercase(), alias.staged_rows[key].clone());
+            assert!(plan(&alias, &opts).is_err());
+        }
+        let mut wrong_owner = input;
+        let picture = format!("{identity}.0");
+        let binary = format!("{}.0", Uuid::from_u128(0x10));
+        let picture_bytes = wrong_owner.staged_rows[&picture].clone();
+        let binary_bytes = wrong_owner.staged_rows[&binary].clone();
+        wrong_owner.staged_rows.insert(picture, binary_bytes);
+        wrong_owner.staged_rows.insert(binary, picture_bytes);
+        assert!(plan(&wrong_owner, &opts).is_err());
+    }
+}
+
+#[test]
+fn same_family_resource_name_aliases_are_refused_but_distinct_families_are_valid() {
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = populated_input(profile);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let binary = Uuid::from_u128(0x10).to_string();
+        for alias in ["ResourceText", "resourcetext"] {
+            let mut input = original.clone();
+            let plain = String::from_utf8(inflate(&input.staged_rows[&binary]).unwrap()).unwrap();
+            input.staged_rows.insert(
+                binary.clone(),
+                deflate(plain.replace("ResourceBinary", alias).as_bytes()).unwrap(),
+            );
+            regenerate_versions(&mut input);
+            if plan(&input, &opts).is_ok() {
+                accepted.push(format!("{profile:?}/{alias}"));
+            }
+        }
+        let mut distinct = original;
+        let plain = String::from_utf8(inflate(&distinct.staged_rows[&binary]).unwrap()).unwrap();
+        distinct.staged_rows.insert(
+            binary.clone(),
+            deflate(
+                plain
+                    .replace("ResourceBinary", "ResourcePicture")
+                    .as_bytes(),
+            )
+            .unwrap(),
+        );
+        regenerate_versions(&mut distinct);
+        plan(&distinct, &opts).expect("the same name is legal in distinct resource families");
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted ambiguous resource identities: {}",
+        accepted.join("; ")
+    );
+}

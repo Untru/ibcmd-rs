@@ -10,6 +10,9 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/common_resources.rs"]
+mod common_resources;
+
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
 }
@@ -265,6 +268,10 @@ fn member_source_input(
             }
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
+    }
+    if let Some(resources) = members.common_resources {
+        resources.extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
@@ -561,7 +568,7 @@ fn explicit_cache_generations_make_the_entire_plan_reproducible() {
     let two = plan(&input, &options).unwrap();
     assert_eq!(one.params, two.params);
     assert_eq!(one.files, two.files);
-    assert_eq!(one.preserved_platform_state.len(), 3);
+    assert_eq!(one.preserved_platform_state.len(), 5);
     options
         .cache_generations
         .insert("missing.si".into(), Uuid::new_v4());
@@ -1648,6 +1655,7 @@ struct MemberSource {
     full_types: bool,
     owned_forms: bool,
     owned_form_help: bool,
+    common_resources: Option<common_resources::Case>,
 }
 
 #[test]
