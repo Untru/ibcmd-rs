@@ -21,8 +21,9 @@ use ibcmd_core::version::PlatformBuild;
 use super::super::CompileAxes;
 use super::super::graph::{BootstrapGraph, StorageSuffix};
 use super::native::{
-    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_without_bom,
-    required_list, required_text, required_token, serialize_without_bom, text, token,
+    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_optional_bom,
+    parse_without_bom, required_list, required_text, required_token, serialize_without_bom, text,
+    token,
 };
 use ibcmd_module_blob::{pack_module_blob_bytes_base_free, unpack_module_container_text};
 
@@ -1249,7 +1250,7 @@ pub fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
 #[doc(hidden)]
 pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
-    let value = parse_without_bom(&plain).map_err(native_error)?;
+    let value = parse_optional_bom(&plain).map_err(native_error)?;
     let root = exact_list(&value, 3, "picture body").map_err(native_error)?;
     exact_token(&root[0], "1", "picture body marker").map_err(native_error)?;
     let dimensions = exact_list(&root[1], 4, "picture dimensions").map_err(native_error)?;
@@ -1258,7 +1259,11 @@ pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     }
     let payload = exact_list(&root[2], 1, "picture payload wrapper").map_err(native_error)?;
     let payload = exact_list(&payload[0], 1, "picture payload").map_err(native_error)?;
-    decode_base64_token(&payload[0])
+    // Native pictures wrap base64 at 64 columns with CRCRLF. Preserve the
+    // canonical decoder's padding-bit checks after removing only line breaks.
+    let wrapped = required_token(&payload[0], "base64 token").map_err(native_error)?;
+    let unwrapped = token(wrapped.replace(['\r', '\n'], ""));
+    decode_base64_token(&unwrapped)
 }
 
 fn encode_help(help: &HelpAssets) -> Result<Vec<u8>, AssetCodecError> {
@@ -1818,6 +1823,42 @@ mod tests {
             registry.canonical_owner_name(role_route, "Editor", Some("malformed")),
             Err(SourceAssetRelationError::OwnerMismatch)
         );
+    }
+
+    #[test]
+    fn native_common_picture_bom_and_legacy_payloads_share_exact_framing() {
+        let pixel = include_bytes!(
+            "../../../../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png"
+        );
+        let plain = concat!(
+            "\u{feff}{1,\r\n{0,0,-1,-1},\r\n{\r\n",
+            "{#base64:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8Dw\r\r\n",
+            "HwAFAAH/iZk9HQAAAABJRU5ErkJggg==}\r\n}\r\n}"
+        );
+        // Independent synthetic native 27/85 import/apply produced this BOM envelope.
+        let native = deflate_bytes(plain.as_bytes()).unwrap();
+        assert_eq!(decode_picture(&native).unwrap(), pixel);
+        let asset = Asset::from_bytes(pixel.to_vec(), "image/png").unwrap();
+        let legacy = encode_picture(&asset).unwrap();
+        assert!(!inflate(&legacy).unwrap().starts_with(b"\xef\xbb\xbf"));
+        assert_eq!(decode_picture(&legacy).unwrap(), pixel);
+        let double_bom = format!("\u{feff}{plain}");
+        for malformed in [
+            double_bom,
+            plain.replace("{0,0,-1,-1}", "{0,0,-1}"),
+            plain.replace("{1,", "{999,"),
+            format!("{plain}{{0}}"),
+            plain.replace("ggg==", "ggh=="),
+            plain.replace("\r\r\n", "\t"),
+        ] {
+            assert!(decode_picture(&deflate_bytes(malformed.as_bytes()).unwrap()).is_err());
+        }
+        let mut trailing = native.clone();
+        trailing.push(42);
+        assert!(decode_picture(&trailing).is_err());
+        let mut truncated = native;
+        truncated.pop();
+        assert!(decode_picture(&truncated).is_err());
     }
 
     #[test]
