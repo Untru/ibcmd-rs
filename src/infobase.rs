@@ -810,6 +810,21 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
             args.source_dir.display()
         );
     }
+    if !args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::BaseFree) {
+        bail!("частичная загрузка файлов не собирает конфигурацию с нуля: --base-free не применим");
+    }
+    let configuration_uuid =
+        if args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::Auto) {
+            Some(tree_configuration_uuid(&stage_args.source_root)?)
+        } else {
+            None
+        };
+    let prepared = crate::mssql::prepare_source_import(
+        &stage_args,
+        args.trust_server_certificate,
+        configuration_uuid.as_deref(),
+    )?;
+    let target = prepared.target();
     let (base_free, reason, target_config_rows) = match args.stage_mode {
         // A partial import patches the rows of the objects it names; a
         // sparse directory has no Configuration.xml to compare the target by.
@@ -828,8 +843,9 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         InfobaseImportStageMode::BaseFree => (true, "asked for (--base-free)".to_string(), -1),
         InfobaseImportStageMode::Patch => (false, "asked for".to_string(), -1),
         InfobaseImportStageMode::Auto => {
-            let configuration = tree_configuration_uuid(&stage_args.source_root)?;
-            let target = crate::mssql::import_target_state(&stage_args, &configuration)?;
+            let configuration = configuration_uuid
+                .as_deref()
+                .expect("auto mode has a configuration UUID");
             let base_free = !target.holds_configuration;
             let reason = if target.config_rows == 0 {
                 "the target's Config is empty".to_string()
@@ -852,7 +868,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     // takes the target's own rows; a compiled one can carry a slip of the
     // compiler): the guard checks every stage unless asked not to.
     stage_args.verify = !matches!(args.verify, InfobaseImportVerify::Off);
-    let report = crate::mssql::stage_source_objects(&stage_args)?;
+    let report = crate::mssql::stage_prepared_source_import(&stage_args, prepared)?;
 
     Ok(finish_report(InfobaseConfigImportReport {
         operation: "infobase config import",
@@ -1277,15 +1293,21 @@ fn settle_platform(
             Ok(())
         }
         PlatformNeed::Import { source_dir } => {
+            // A prior operation's exact build must not leak into an import
+            // selected only by its XML dialect or by default settings.
+            crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                return crate::settings::commands::check_tree(
-                    platform,
-                    &source_root,
-                    &config.db_name,
-                );
+                crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                crate::platform::note_export_platform(platform);
+                return Ok(());
             }
             if config.xml_version_given {
+                if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
+                    crate::platform::note_export_platform(crate::platform::parse(
+                        &build.to_string(),
+                    )?);
+                }
                 return Ok(());
             }
             let source_root = absolute_path(source_dir)?;
@@ -1306,6 +1328,9 @@ fn settle_platform(
                     &source_root,
                     &config.db_name,
                 )?;
+                if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                    crate::platform::note_export_platform(resolved.value);
+                }
                 config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
                 config.xml_version_given = true;
             }

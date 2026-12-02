@@ -1,0 +1,82 @@
+{
+  "protocol": "issue572-tools-transport-delta-v1",
+  "delta_parent_commit": "846c5d0624508c5f007fc118027f44062a1ab426",
+  "measured_date": "2026-12-01",
+  "compiled_source": {
+    "path": "src/mssql/import_guard.rs",
+    "working_bytes_sha256": "6da255e875067355c4e7598fa8f893e893d4b0c4664fa01cb802b6e1fb3ed756",
+    "rust_toolchain": "1.95.0",
+    "test_binary_sha256": "e6ce3dd35f61e49f68f7c7785af55daef9183ad56b7a0477248498536b4e591a"
+  },
+  "red": {
+    "command": "cargo test --locked -p ibcmd-rs --lib mssql::import_guard:: --no-default-features -- --test-threads=1",
+    "production_code_commit": "846c5d0624508c5f007fc118027f44062a1ab426",
+    "new_tests_only": true,
+    "exit_code": 101,
+    "passed": 2,
+    "failed": 2,
+    "failure": "both trust settings attempted to launch deliberately nonexistent sqlcmd instead of refusing backend admission",
+    "external_SQL_process_started": false,
+    "network_or_database_write": false
+  },
+  "green": {
+    "same_command_as_red": true,
+    "exit_code": 0,
+    "passed": 4,
+    "failed": 0,
+    "controls": [
+      "built-in supported reads preserve both certificate policies, no JSON/writes",
+      "old/unknown built-in engines refuse before snapshot/writes",
+      "external Tools refuse with trust=false",
+      "external Tools refuse with trust=true"
+    ]
+  },
+  "other_checks": [
+    {
+      "command": "cargo test --locked -p ibcmd-rs --lib mssql::import_2019_regressions:: --no-default-features",
+      "result": "1 passed"
+    },
+    {
+      "command": "cargo xtask check",
+      "result": "4 passed: format, workspace crates clippy, root compile, affected ibcmd-sql tests"
+    },
+    {
+      "command": "npx --yes @fission-ai/openspec@1.6.0 validate enforce-mssql-import-2019 --strict --no-interactive",
+      "environment": {
+        "OPENSPEC_TELEMETRY": "0"
+      },
+      "result": "valid; exit0"
+    }
+  ],
+  "receipt_sha256": {
+    "tools-transport-red.log": "b84bac1baad39c5735633c62120e2635f031c9293f9e7318bb44629c586f5dbb",
+    "tools-transport-green.log": "057bd8c5b6943ab5ff704b56280b2062aaa471b459bc2803d69022048200bdfc",
+    "tools-transport-initial-query.log": "9a3f94d018b9fba658b14f0a08b6a614b86575944f3b4537cc616f0c4e4d898f",
+    "tools-transport-check.log": "b31220c9865eab66f6100a131f9051770c9687cbac2c973ab5dc5f06bc675787",
+    "tools-transport-openspec.log": "856d4c974614bb4ef96e3f756c74b59d59cdc3a0fc3b291cdad0f8002a104dd0"
+  },
+  "historical_native_measurement": {
+    "source_commit": "846c5d0624508c5f007fc118027f44062a1ab426",
+    "product_binary_sha256": "ac40d8e4d5771529a884a5cc3d048a35912f22ff4e6ff052332d3077ddc8c356",
+    "SQL": "15.0.2210.4",
+    "native": "8.3.27.2214",
+    "record": "sql2019-2214-20261201.json",
+    "not_rebound_to_delta": true
+  },
+  "unchanged_native_acceptance_compile_inputs_sha256": {
+    "crates/ibcmd-sql/src/lib.rs": "d5e3af26c6791cff5b0f8b59e9e62a8ec1e78422f6840f59835c6247d636336f",
+    "crates/ibcmd-sql/src/mssql_import.rs": "79d81f67960f3e342cf5bd272952922577e5cc696bd5543c16cf63a5c155976e",
+    "crates/ibcmd-sql/src/mssql_import/live.rs": "44a481573195128c1339d53a2fed38d44d048849974e676b295abcda634d6361",
+    "src/infobase.rs": "386df83f692b11acc57160a77ef563515109d2be8da00d9cdfcc5362f6f0c08b",
+    "src/mssql.rs": "5abe4a3edf99dc7373026fb11379d696ceade929028cf0b4265acf19393de840",
+    "src/mssql/empty_stage.rs": "a06a0662130de8401240ad5e598beb876d45c08187186459ecd6e3e80863853b"
+  },
+  "no_new_native_or_SQL_execution_for_delta": true,
+  "no_new_iter_binary_measurement": true,
+  "no_dependency_or_vendor_change": true,
+  "remaining": [
+    "fresh exact-head independent re-review",
+    "aggregate local CI",
+    "GitHub CI on exact aggregate HEAD"
+  ]
+}

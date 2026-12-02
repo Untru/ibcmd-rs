@@ -24,9 +24,67 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use coverage_compare::{
-    Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
+    DUMP_INFO, Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
 };
 pub(crate) use coverage_compare::{TempDirectory, cf_export, read_tree};
+
+#[test]
+fn stored_role_right_order_matches_complete_native_rights() {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-stored-right-order");
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("set.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let recipe: Value =
+            serde_json::from_slice(&fs::read(set.join("input/recipe.json")).unwrap()).unwrap();
+        let archive = ibcmd_cf::archive::decode_packed_archive(
+            fs::File::open(&cf).unwrap(),
+            ResourceLimits::for_input_bytes(fs::metadata(&cf).unwrap().len()),
+            StorageProfileId::parse("storage:stored-right-order-test").unwrap(),
+        )
+        .unwrap();
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|entry| entry.name() == recipe["entry"].as_str().unwrap())
+            .unwrap();
+        let body = ibcmd_module_blob::inflate_raw(entry.payload()).unwrap();
+        assert_eq!(body, fs::read(set.join("input/body.txt")).unwrap());
+        assert_eq!(
+            sha256_hex(&body),
+            "00a47dc5863874a2cb726c9b97c56314dca745dc9f64b1592e557838e5081b4d",
+            "{build}: retain the noncanonical physical witness"
+        );
+        let exported = cf_export(&cf, &temp.0.join("out"), version).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let mut expected = BTreeMap::new();
+        for variant in manifest["variants"].as_array().unwrap() {
+            for file in variant["files"].as_array().unwrap() {
+                let relative = file["path"].as_str().unwrap();
+                expected.insert(
+                    relative.to_owned(),
+                    fs::read(set.join("native").join(relative)).unwrap(),
+                );
+            }
+        }
+        let mut actual = exported.files;
+        actual.remove(DUMP_INFO);
+        assert_eq!(
+            actual, expected,
+            "{build}: complete native source tree including Rights.xml"
+        );
+    }
+}
 
 #[test]
 fn release_070_writer_witnesses_match_complete_native_files() {
@@ -2336,6 +2394,51 @@ fn english_composition_parameter_names_match_native() {
             }
             assert!(compared > 0, "{platform}/{name}: no templates");
         }
+    }
+}
+
+#[test]
+fn empty_composition_picture_values_follow_the_explicit_build() {
+    let temp = TempDirectory::new();
+    let relative = "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml";
+    for (platform, set_name) in [
+        ("8.5.1.1150", "corpus-nested-composition-contexts"),
+        ("8.5.1.1529", "combined"),
+    ] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(platform)
+            .join(set_name);
+        let cf = temp.0.join(format!("{platform}.cf"));
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let out = temp.0.join(platform);
+        let export = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(&cf)
+            .arg(&out)
+            .args(["--platform", platform])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let actual = export_result(
+            export.status.success(),
+            &export.stdout,
+            &export.stderr,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(
+            actual
+                .files
+                .get(relative)
+                .expect("complete DCS template exported"),
+            &fs::read(set.join("native").join(relative)).unwrap(),
+            "{platform}: explicit build must reproduce the complete native DCS template"
+        );
     }
 }
 

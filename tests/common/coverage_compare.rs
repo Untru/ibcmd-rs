@@ -15,7 +15,7 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const DUMP_INFO: &str = "ConfigDumpInfo.xml";
+pub(crate) const DUMP_INFO: &str = "ConfigDumpInfo.xml";
 
 pub(crate) struct TempDirectory(pub(crate) PathBuf);
 
