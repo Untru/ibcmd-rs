@@ -18,6 +18,8 @@ mod common_attributes;
 mod common_commands;
 #[path = "bootstrap/common_resources.rs"]
 mod common_resources;
+#[path = "bootstrap/constants.rs"]
+mod constants;
 #[path = "bootstrap/enumerations.rs"]
 mod enumerations;
 #[path = "bootstrap/exchange_plans.rs"]
@@ -385,6 +387,10 @@ fn member_source_input(
     }
     if let Some(mode) = members.scheduled_jobs {
         scheduled_jobs::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.constant_options {
+        constants::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1806,6 +1812,7 @@ struct MemberSource {
     exchange_edge_fields: bool,
     exchange_invalid_section_index: bool,
     scheduled_jobs: Option<scheduled_jobs::Mode>,
+    constant_options: Option<constants::Mode>,
 }
 
 #[test]
