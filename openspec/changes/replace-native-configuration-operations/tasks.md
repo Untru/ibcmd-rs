@@ -57,13 +57,15 @@ and `verify-change` / `review-change` to each integrated increment.
   Research for two populated File RV tables on both platforms is retained in
   [native File matrix](evidence/file-rv-default-matrix.md); the bounded
   implementation and its independent review are tracked in 3b2b1 below.
-- [ ] 3b2b1. Admit the measured per-table File RV rebuild using the existing
+- [x] 3b2b1. Admit the measured per-table File RV rebuild using the existing
   encoder. Prove two populated roots, physical live traversal, both-platform
   defaults, complete records/keys, backup/repeat and unchanged failure behavior
   through permanent generated tests and native-free candidate CLI comparisons.
   Implementation and four actual cycles are retained in
   [File multi-RV evidence](evidence/file-multi-rv-implementation.md);
-  independent implementation review is pending.
+  Independent implementation review approved all four fresh cycles, exact
+  staged-copy exports, recovery/repeat and the old-guard RED. The integrated
+  branch also passed all 17 migration tests and all-target compilation.
 - [ ] 4a. Extend `crates/ibcmd-filedb/src/` with general table records and
   schema mutations needed by service and application tables, joining
   CONFIG-family changes in the same locked, verified private generation.
@@ -77,7 +79,7 @@ and `verify-change` / `review-change` to each integrated increment.
   service/configuration/schema/data publication. Evidence:
   [File structural consumer](../../../docs/apply/evidence/file-structural-consumer.md),
   independently approved after 49 offline tests and saved native27 replay.
-  This does not complete task 4b, native85 or multi-table RV semantics.
+  This does not complete task 4b or the remaining structural classes/families.
   Both-profile defaults and per-table RV ordering are now measured and
   independently approved: [matrix](evidence/file-rv-default-matrix.md).
   Production integration and CLI acceptance remain separate open work.
@@ -115,6 +117,12 @@ and `verify-change` / `review-change` to each integrated increment.
   representability failure explicitly. Keep separately selected caller-bounded
   compatibility policies out of normal routes. Prove former boundaries and
   unchanged corruption/refusal behavior; obtain independent review.
+- [x] 6c1. Remove the enumerated CAS payload/image/manifest/count/SQL quotas,
+  preserve explicit bounded APIs and eliminate infallible sort scratch from
+  the expanded path. Evidence: [CAS size policy](evidence/cas-production-size-policy.md).
+  Independent review approved the corrected allocator regression and unchanged
+  output bytes. The integrated core/CAS suites passed 272 tests. Remaining
+  per-value/core/compiler/intake policies keep parent task 6c open.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

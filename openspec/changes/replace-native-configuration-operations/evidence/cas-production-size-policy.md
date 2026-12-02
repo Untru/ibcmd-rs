@@ -108,6 +108,17 @@ Follow-up verification passed 41 library tests and the isolated allocation
 regression, all-target crate clippy, fmt, the unchanged policy baseline and strict
 OpenSpec validation. These targeted results supplement the initial 706-test run.
 
+The same independent reviewer approved the correction after rebuilding the
+original allocator probe against the fixed library. At 262145 rows, the normal
+and second-allocation-fault cases return the same 17825947-byte manifest with
+one matching allocation; the first-reservation fault returns Resource. The
+production unsafe prohibition and isolated allocator boundary were inspected.
+The final review report SHA256 is
+`c7a0eeb42f84ca64cca8afaa21c3a5ce93cd812849409bf9a9f9b1ee1eea35a3`.
+After integration with the current master, 230 core tests, 41 CAS/stage tests
+and the isolated allocation regression passed. Final integrated CI and the
+remaining policies below are separate open work.
+
 ## Own-client SQL transport measurement
 
 A disposable SQL database with synthetic consumed service columns exercised the
