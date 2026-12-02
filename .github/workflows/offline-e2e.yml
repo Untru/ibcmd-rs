@@ -329,6 +329,7 @@ jobs:
         run: python tools/coverage/publish_round_trip.py target/pr-round-trip/report.json
       - name: Record compiler cache statistics
         if: always()
+        id: compiler-stats
         shell: pwsh
         run: |
           if (-not $env:RUSTC_WRAPPER) { return }
@@ -337,6 +338,7 @@ jobs:
           $stats | Set-Content -Encoding utf8 target/pr-round-trip/compiler-cache-build.json
           $parsed = $stats | ConvertFrom-Json
           if ($env:SCCACHE_LOCAL_RW_MODE -eq 'READ_ONLY' -and ($parsed.effective_cache_mode -ne 'ReadOnly' -or $parsed.stats.cache_writes -ne 0)) { throw 'PR compiler cache was not read-only' }
+          "writes=$($parsed.stats.cache_writes)" >> $env:GITHUB_OUTPUT
           sccache --show-stats
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Replay with warm compiler cache
@@ -410,7 +412,7 @@ jobs:
           retention-days: 14
 
       - name: Save trusted compiler cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.name == 'Windows' && steps.compiler-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.name == 'Windows' && steps.compiler-cache.outputs.cache-hit != 'true' && fromJSON(steps.compiler-stats.outputs.writes || '0') > 0
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.SCCACHE_DIR }}

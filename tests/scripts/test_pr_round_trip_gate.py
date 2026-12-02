@@ -113,6 +113,7 @@ class EventRoutingTests(unittest.TestCase):
         self.assertIn("RUSTC_WRAPPER=", focused)
         self.assertIn("sccache --show-stats --stats-format=json", focused)
         self.assertRegex(focused, r"- name: Save trusted compiler cache\s+if: github\.event_name == 'push' && github\.ref == 'refs/heads/master' && matrix\.name == 'Windows'")
+        self.assertIn("fromJSON(steps.compiler-stats.outputs.writes || '0') > 0", focused)
         self.assertNotIn("pull_request_target", workflow)
 
     def test_trace_suite_overlaps_build_but_remains_blocking(self):
