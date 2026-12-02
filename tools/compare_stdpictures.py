@@ -56,6 +56,16 @@ def compare(repo, sample):
     }
 
 
+def read_sample(path):
+    uuid = f'"({UUID})"'
+    name = rf'"StdPicture\.({NAME})"'
+    code = r'(-[1-9][0-9]*)'
+    return (
+        read_table(path, "STANDARD_PICTURES", uuid, name),
+        read_table(path, "STANDARD_PICTURE_CODES", code, name),
+    )
+
+
 def help_names(path):
     """Read PictureLib property titles from the embedded ZIP entries of shcntx_root.hbk."""
     data = path.read_bytes()
@@ -106,8 +116,7 @@ def main():
     name = rf'"StdPicture\.({NAME})"'
     code = r'(-[1-9][0-9]*)'
     vocabulary = ROOT / "crates/ibcmd-1c-vocab/src/pictures.rs"
-    sample_uuids = read_table(args.sample, "STANDARD_PICTURES", uuid, name)
-    sample_codes = read_table(args.sample, "STANDARD_PICTURE_CODES", code, name)
+    sample_uuids, sample_codes = read_sample(args.sample)
     repo_uuids = read_table(vocabulary, "STANDARD_PICTURES", uuid, name)
     repo_codes = read_table(vocabulary, "PICTURE_CODES", f'"({NAME})"', code, reverse=True)
     report = {"uuid": compare(repo_uuids, sample_uuids), "code": compare(repo_codes, sample_codes)}

@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-from compare_stdpictures import NAME, UUID, help_names
+from compare_stdpictures import NAME, UUID, help_names, read_sample
 
 
 def prepare(book, sample, output):
@@ -12,7 +12,9 @@ def prepare(book, sample, output):
         raise ValueError("probe output already exists; use a new TSV path")
     names = help_names(book)
     if sample:
-        names.update(re.findall(rf'"StdPicture\.({NAME})"', sample.read_text(encoding="utf-8-sig")))
+        sample_uuids, sample_codes = read_sample(sample)
+        names.update(sample_uuids)
+        names.update(sample_codes)
     destination = output.resolve().as_posix().replace('"', '""')
     print(f'''Процедура ПриНачалеРаботыСистемы()
     Результат = Новый ЗаписьТекста("{destination}", КодировкаТекста.UTF8);
@@ -55,12 +57,16 @@ def generate(source, allow_missing):
         if not match:
             raise ValueError(f"unsupported serialized picture: {name}")
         uuid, code = match.groups()
+        if code is not None and int(code) < -(2 ** 31):
+            raise ValueError(f"picture code outside i32: {name}")
         table, key = (uuids, uuid.lower()) if uuid else (codes, int(code))
         if key in table:
             raise ValueError(f"duplicate key {key}: {table[key]}, {name}")
         table[key] = name
     if not seen or missing != set(allow_missing):
         raise ValueError(f"unexpected unavailable names: {sorted(missing)}")
+    if not uuids or not codes:
+        raise ValueError("expected both UUID and code picture tables")
     for label, key_type, table in (
         ("STANDARD_PICTURES", "&str", uuids),
         ("STANDARD_PICTURE_CODES", "i32", codes),
