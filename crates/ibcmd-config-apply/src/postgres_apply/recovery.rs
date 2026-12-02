@@ -541,7 +541,7 @@ fn require_record_proof(
     seeded: bool,
 ) -> Result<()> {
     ensure!(
-        seeded == !records.is_empty(),
+        seeded != records.is_empty(),
         "initial records do not match first recovery strategy"
     );
     ensure!(
