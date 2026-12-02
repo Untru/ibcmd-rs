@@ -93,6 +93,13 @@ and `verify-change` / `review-change` to each integrated increment.
   / `src/dropin/apply.rs`. Read and write on one connection, lock/check
   preimages before mutations, run typed DDL/data/service changes and
   postconditions before commit. Depends on 3b and 5a.
+- [x] 5b1. Protect the measured initial and empty-restructure PostgreSQL
+  generations and recovery targets against type/index identity and
+  persistent catalog drift, including automatic index-extension
+  dependencies. Evidence: [catalog/index safety](evidence/postgres-index-type-safety.md)
+  and [43-step CI and 32 fresh integrated cases](evidence/integrated-verification-37ce.md).
+  Independent correction review approved. Populated structures and full
+  backend/family acceptance keep 5b open.
 - [x] 6a. Bootstrap real MSSQL first apply from an empty own-created base
   in `crates/ibcmd-config-apply/src/`, including schema, names, service
   caches and initial registrations. Reproduce the saved seven-row failing
@@ -132,5 +139,6 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.
-  Intermediate integrated checkpoint: [39-step CI and fresh SQL cycles](evidence/integrated-verification-1409.md).
+  Intermediate integrated checkpoints: [39-step CI and fresh SQL cycles](evidence/integrated-verification-1409.md)
+  and [43-step CI / 32 observed candidate cases](evidence/integrated-verification-37ce.md).
   This does not complete the full backend/data/family acceptance matrix.

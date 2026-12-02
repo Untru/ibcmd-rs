@@ -124,5 +124,9 @@ claim that an actual PostgreSQL 17 first apply/recovery was executed.
 
 The integrated `ibcmd-config-apply` library passed 267 ordinary tests (ten
 existing explicit live opt-ins); all-target clippy with warnings denied,
-formatting, physical policy and strict OpenSpec passed. Independent follow-up
-review and current combined CI remain required.
+formatting, physical policy and strict OpenSpec passed. The same independent
+reviewer approved the exact corrections after fresh both-profile live
+validation. The [current integrated checkpoint](integrated-verification-37ce.md)
+retains all 43 CI steps and 32 fresh candidate cases, including 18 first
+publication/recovery and two represented empty structural cases. This is
+not full populated or arbitrary-family apply acceptance.
