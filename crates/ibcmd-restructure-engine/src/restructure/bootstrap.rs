@@ -273,6 +273,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         .unwrap_or_default();
     let subsystem_nodes =
         subsystems::bind(subsystem_roots, &uuid, &staged, &mut context, &mut declared)?;
+    context.names.validate_unique_logical_names()?;
     let version =
         inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
     ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(

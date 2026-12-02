@@ -263,6 +263,11 @@ BSL identifier. Names representable verbatim by the shared source path policy
 SHALL be preserved without lexical rewriting, including interior punctuation,
 spaces and leading digits. Path navigation and names that would require source
 path substitution SHALL be rejected before deriving a virtual descriptor path.
+The portable source policy SHALL also reject edge whitespace/terminal periods
+that the XML/Win32 path contracts normalize, and reserved Win32 device stems.
+The closed stored and reconstructed source indexes SHALL reject distinct
+metadata identities with the same case-insensitive logical full name before
+selecting any reference target.
 The strict identifier grammar of external-code consumers remains unchanged.
 
 #### Scenario: Native import accepts a non-BSL identifier as a metadata name
@@ -272,3 +277,8 @@ The strict identifier grammar of external-code consumers remains unchanged.
 - **THEN** the exact name spelling and identity are preserved
 - **AND** a dotted nested subsystem name is resolved relative to its exact declared owner, not split on punctuation
 - **AND** the other native service cache and schema rows remain unchanged
+
+#### Scenario: Dotted names make two distinct identities indistinguishable
+
+- **WHEN** a root metadata name equals an inline or owned member's logical full name
+- **THEN** both closed graph validation and closed source-index assembly reject the ambiguous binding before publishing any row

@@ -214,6 +214,22 @@ impl NameIndex {
         }
     }
 
+    /// A closed publication graph cannot choose an arbitrary metadata UUID
+    /// for one logical full name. Literal punctuation may make a root name
+    /// coincide with an inline or owned member's name. The tolerant dump
+    /// index remains usable for inspection, not for ambiguous publication.
+    pub fn validate_unique_logical_names(&self) -> Result<()> {
+        let mut seen = HashMap::new();
+        seen.try_reserve(self.names.len())?;
+        for (id, name) in &self.names {
+            anyhow::ensure!(
+                seen.insert(name.to_lowercase(), id).is_none(),
+                "ambiguous logical metadata name {name}"
+            );
+        }
+        Ok(())
+    }
+
     /// Adds one child object of an already named owner (`Catalog.X.Form.F`).
     /// A row whose collection names a child the platform writes as its own
     /// descriptor needs this without a second `ObjectNames`.

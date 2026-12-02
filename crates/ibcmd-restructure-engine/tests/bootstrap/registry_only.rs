@@ -266,6 +266,6 @@ fn registry_only_owners_refuse_extra_fields_assets_and_competing_names() {
             .staged_rows
             .insert(from.clone(), deflate(duplicate.as_bytes()).unwrap());
         let error = plan(&input, &options).unwrap_err();
-        assert!(format!("{error:#}").contains("another owner in its metadata family"));
+        assert!(format!("{error:#}").contains("ambiguous logical metadata name"));
     }
 }

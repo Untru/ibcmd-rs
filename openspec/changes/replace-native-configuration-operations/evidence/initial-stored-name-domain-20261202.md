@@ -69,3 +69,38 @@ The next independent blocker is a missing owned Form name on a Report for 27
 and on a DocumentJournal for 85. This is a remaining generic owned-descriptor
 graph and initial physical/service generation task, not a field name issue.
 No claim of full native-free backend lifecycle is made.
+
+## Independent review follow-up
+
+Initial review SHA-256
+`181C10A25E9D7141D5D30E4309A367DA284FBD3BFDFECDEC876CEA14ED958916`
+identified two P2 gaps. The final portable segment policy rejects trim-loss,
+terminal period and documented Win32 reserved device stems (including the
+extension and superscript forms); it preserves all measured native interior
+punctuation and introduces no length cap. Win32 naming and whitespace rules:
+[Naming Files, Paths, and Namespaces](https://learn.microsoft.com/windows/win32/fileio/naming-a-file),
+[Whitespace in file and folder names](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/file-folder-name-whitespace-characters).
+
+The stored NameIndex now rejects identical case-folded logical names of
+distinct metadata identities; the closed source ConfigIndex also checks the
+object/inline-child namespace before insertion and removes exactly one XML
+extension when deriving owner relative paths. Permanent tests include a
+root-vs-inline collision, the pre-existing case collision, an owner name
+ending in `.xml`, and all unsafe source segment probes. The general tolerant
+export index and external-code BSL identifier predicate are unchanged.
+
+All 59 report sets after this follow-up are byte-identical (98 valid / 1568 SI,
+20 relations / 30 rows, four malformed staging counts refused). Exact final
+helper hashes `023CF770C035A10891B0157BBF47B76D13E331B6971C8F1DE1162C74C0087518`,
+`349643C456ADAAC02A5280289285CA28C4FF6F876704AF297EE0E955BF7F433C`, and
+single-case composed `DF5AE766739BB3502D2F422941867E2D8830672F7FC30343C5224BD8B876555B`.
+Replay history `8E07D1145F80B4C94AA9D502D793047DF16B04F46BE6950B20BC6FD9683A6375`.
+
+- Engine 181+87 tests pass (one existing ignored), log
+  `B7133FD6A4B49683AC3E1ED1AD3DE16552C333917A8AB09941CA19ED392207EB`.
+- Text 14 and metadata-model 93 tests pass, log
+  `83C8BCB8AD80F124109B1A9B2D3C31290DCBBA2A1289B459F86C9779E3958294`.
+- Clippy `86DF47EF4BF6650211ABBC53ED447030FC851623862FF89B6A0F0EF452973DE8`;
+  format, policy guard (no baseline delta) and strict OpenSpec pass.
+- The full public Coverage read-only preflight still advances to unbound
+  Report Forms (27) and DocumentJournal Forms (85), without publication.

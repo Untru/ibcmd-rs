@@ -210,6 +210,13 @@ fn invalid_metadata_source_segments_never_produce_an_initial_registry() {
                 "",
                 ".",
                 "..",
+                " trailing",
+                "trailing ",
+                "terminal.",
+                "NUL",
+                "aux.xml",
+                "COM¹",
+                "LPT9",
             ] {
                 let mut input = original.clone();
                 mutate_header(&mut input, &key, |header| header[2] = Brace::str(name));
@@ -224,6 +231,61 @@ fn invalid_metadata_source_segments_never_produce_an_initial_registry() {
         "invalid metadata source segments were admitted: {}",
         accepted.join("; ")
     );
+}
+
+#[test]
+fn distinct_root_and_inline_owners_cannot_publish_one_logical_name() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(2),
+            false,
+            MemberSource {
+                own_attributes: true,
+                ..Default::default()
+            },
+        );
+        let catalog = descriptor_names(&input, "Catalog");
+        let other = catalog
+            .iter()
+            .find(|id| {
+                String::from_utf8(inflate(&input.staged_rows[*id]).unwrap())
+                    .unwrap()
+                    .contains("\"CovUseStandardCommands_false\"")
+            })
+            .unwrap()
+            .clone();
+        for name in [
+            "CovTemplate.Attribute.OwnText",
+            "covtemplate.attribute.owntext",
+        ] {
+            let mut candidate = input.clone();
+            let plain =
+                String::from_utf8(inflate(&candidate.staged_rows[&other]).unwrap()).unwrap();
+            candidate.staged_rows.insert(
+                other.clone(),
+                deflate(
+                    plain
+                        .replace("\"CovUseStandardCommands_false\"", &format!("\"{name}\""))
+                        .as_bytes(),
+                )
+                .unwrap(),
+            );
+            let error = format!(
+                "{:#}",
+                plan(
+                    &candidate,
+                    &BootstrapOptions {
+                        profile,
+                        ..options()
+                    }
+                )
+                .unwrap_err()
+            );
+            assert!(error.contains("ambiguous logical metadata name"), "{error}");
+        }
+    }
 }
 
 #[test]
