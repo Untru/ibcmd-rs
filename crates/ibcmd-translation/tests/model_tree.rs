@@ -77,7 +77,7 @@ fn object_form_bundle(
     match format {
         Edt => {
             let base = format!(
-                r#"<Catalog uuid="{CATALOG}"><name>CorpusList</name><attributes><name>SortKey</name></attributes><forms uuid="{BASE_FORM}"><name>ListForm</name></forms></Catalog>"#
+                r#"<Catalog uuid="{CATALOG}"><name>CorpusList</name><attributes><name>SortKey</name></attributes><tabularSections><name>Lines</name><attributes><name>LineField</name></attributes></tabularSections><forms uuid="{BASE_FORM}"><name>ListForm</name></forms></Catalog>"#
             );
             let extension = format!(
                 r#"<Catalog uuid="{CATALOG_EXTENSION}"><name>CorpusList</name><objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>{CATALOG}</extendedConfigurationObject><forms uuid="{EXTENSION_FORM}"><name>ListForm</name><objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>{BASE_FORM}</extendedConfigurationObject></forms></Catalog>"#
@@ -97,7 +97,7 @@ fn object_form_bundle(
         }
         DesignerXml => {
             let base = format!(
-                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="{CATALOG}"><Properties><Name>CorpusList</Name></Properties><ChildObjects><Attribute><Properties><Name>SortKey</Name></Properties></Attribute><Form>ListForm</Form></ChildObjects></Catalog></MetaDataObject>"#
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="{CATALOG}"><Properties><Name>CorpusList</Name></Properties><ChildObjects><Attribute><Properties><Name>SortKey</Name></Properties></Attribute><TabularSection><Properties><Name>Lines</Name></Properties><ChildObjects><Attribute><Properties><Name>LineField</Name></Properties></Attribute></ChildObjects></TabularSection><Form>ListForm</Form></ChildObjects></Catalog></MetaDataObject>"#
             );
             let extension = format!(
                 r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="{CATALOG_EXTENSION}"><Properties><Name>CorpusList</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{CATALOG}</ExtendedConfigurationObject></Properties><ChildObjects><Form>ListForm</Form></ChildObjects></Catalog></MetaDataObject>"#
@@ -149,13 +149,12 @@ fn model_bundle<'a>(
     ]
 }
 
-#[test]
-fn bsl_form_metadata_reference_requires_a_proved_child_binding() {
-    let temp = tempfile::tempdir().unwrap();
-    let dictionaries = [dictionary(&temp)];
-    let affected = "Procedure ReadValue()\n    Message(Object.SortKey);\nEndProcedure\n";
-    let unaffected = "Procedure ReadValue(Object)\n    Message(Object.SortKey);\n    Message(Other.SortKey);\nEndProcedure\n";
-    for (format, typed_form, overlay) in [
+fn typed_form_bodies() -> [(
+    ibcmd_edt::TranslationSourceFormat,
+    &'static str,
+    &'static str,
+); 2] {
+    [
         (
             DesignerXml,
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"><ChildItems><InputField><DataPath>Object.SortKey</DataPath></InputField></ChildItems><Attributes><Attribute name="Object"><Type><v8:Type>cfg:CatalogObject.CorpusList</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#,
@@ -166,7 +165,16 @@ fn bsl_form_metadata_reference_requires_a_proved_child_binding() {
             r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><items><dataPath>Object.SortKey</dataPath></items><attributes><name>Object</name><valueType><types>CatalogObject.CorpusList</types></valueType><mainAttribute>true</mainAttribute></attributes></form:Form>"#,
             r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"/>"#,
         ),
-    ] {
+    ]
+}
+
+#[test]
+fn bsl_form_metadata_reference_requires_a_proved_child_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(&temp)];
+    let affected = "Procedure ReadValue()\n    Message(Object.SortKey);\nEndProcedure\n";
+    let unaffected = "Procedure ReadValue(Object)\n    Message(Object.SortKey);\n    Message(Other.SortKey);\nEndProcedure\n";
+    for (format, typed_form, overlay) in typed_form_bodies() {
         for (owner, modules) in [
             ("Base", [affected, unaffected]),
             ("Extension", [unaffected, affected]),
@@ -206,6 +214,64 @@ fn bsl_form_metadata_reference_requires_a_proved_child_binding() {
             assert_eq!(std::str::from_utf8(module.bytes()).unwrap(), unaffected);
         }
     }
+}
+
+#[test]
+fn bsl_form_metadata_checks_explicit_current_form_and_balanced_row_indexes() {
+    let temp = tempfile::tempdir().unwrap();
+    dictionary(&temp);
+    let catalog = temp
+        .path()
+        .join("src/Catalogs/CorpusList/CorpusList_en.trans");
+    let original = std::fs::read_to_string(&catalog).unwrap();
+    std::fs::write(
+        catalog,
+        original + "TabularSection.Lines.Attribute.LineField.Name=RenamedLineField\n",
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Base").unwrap()];
+    let mut missed = Vec::new();
+    for (format, typed_form, overlay) in typed_form_bodies() {
+        for (access, source) in [
+            ("ThisForm.Object.SortKey", typed_form.to_owned()),
+            (
+                "ЭтаФорма.Объект.SortKey",
+                typed_form
+                    .replace("name=\"Object\"", "name=\"Объект\"")
+                    .replace(">Object<", ">Объект<")
+                    .replace("Object.SortKey", "Объект.SortKey"),
+            ),
+            ("Object.Lines[0].LineField", typed_form.to_owned()),
+            (
+                "ThisForm.Object.Lines[Indexes[0]].LineField",
+                typed_form.to_owned(),
+            ),
+        ] {
+            let affected = format!("Procedure ReadValue()\n    Message({access});\nEndProcedure\n");
+            for (owner, scripts) in [
+                ("Base", [affected.as_str(), ""]),
+                ("Extension", ["", affected.as_str()]),
+            ] {
+                let sources = object_form_bundle(format, [&source, overlay], scripts);
+                match translate_model_trees(
+                    &model_bundle(format, &sources),
+                    &dictionaries,
+                    &options(),
+                ) {
+                    Ok(_) => missed.push(format!("{format:?} {owner} {access}")),
+                    Err(error) => {
+                        assert!(error.starts_with(&format!("{owner}:")), "{error}");
+                        assert!(error.contains("Module.bsl:2"), "{error}");
+                        assert!(error.contains(access), "{error}");
+                    }
+                }
+            }
+        }
+        let unaffected = "Procedure ReadValue(Object, ThisForm)\n    Message(Object.Lines[0].LineField);\n    Message(ThisForm.Object.SortKey);\n    Message(Other.Object.Lines[0].LineField);\nEndProcedure\n";
+        let sources = object_form_bundle(format, [typed_form, overlay], [unaffected, unaffected]);
+        translate_model_trees(&model_bundle(format, &sources), &dictionaries, &options()).unwrap();
+    }
+    assert!(missed.is_empty(), "missed bound references {missed:?}");
 }
 
 #[test]
