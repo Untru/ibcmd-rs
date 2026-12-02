@@ -44,12 +44,14 @@ definitions and records for the outer publisher's single atomic generation.
 - **AND** deleted slots do not consume an ordinal and the wire ordinal is checked without an arbitrary record limit
 - **AND** an explicitly mapped source row-version retains its original bytes
 
-#### Scenario: A batch has an unresolved cross-table generated-version cursor
+#### Scenario: Multiple populated tables regenerate their own record versions
 
 - **GIVEN** two populated table rebuilds both require generated record versions
-- **WHEN** native cross-table assignment has not been measured for that transition
-- **THEN** preparation refuses the unresolved batch before any publication
-- **AND** the source and previous recovery generation remain unchanged
+- **WHEN** the admitted typed transition prepares the measured File rebuild
+- **THEN** each table independently starts its physical live-record ordinal at zero
+- **AND** both version portions use that table's new data-object generation and ordinal
+- **AND** a copied source version in another table remains byte-for-byte unchanged
+- **AND** cancellation, corrupt source indexes, stale snapshots or a late failure publish no table and preserve the previous recovery generation
 
 #### Scenario: Native empty dates differ from inapplicable folder values
 

@@ -57,6 +57,10 @@ and `verify-change` / `review-change` to each integrated increment.
   Research for two populated File RV tables on both platforms is retained in
   [native File matrix](evidence/file-rv-default-matrix.md); candidate execution
   and the reviewed removal of the cross-table refusal remain pending.
+- [ ] 3b2b1. Admit the measured per-table File RV rebuild using the existing
+  encoder. Prove two populated roots, physical live traversal, both-platform
+  defaults, complete records/keys, backup/repeat and unchanged failure behavior
+  through permanent generated tests and native-free candidate CLI comparisons.
 - [ ] 4a. Extend `crates/ibcmd-filedb/src/` with general table records and
   schema mutations needed by service and application tables, joining
   CONFIG-family changes in the same locked, verified private generation.

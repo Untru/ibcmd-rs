@@ -50,7 +50,6 @@ pub(crate) fn prepare(
     let after = DbSchema::parse(new_schema)?;
     let mut names = BTreeSet::new();
     let mut tables = Vec::new();
-    let mut generated_versions = None;
     for object in objects {
         for table in &object.tables {
             crate::cancel::check()?;
@@ -107,17 +106,6 @@ pub(crate) fn prepare(
                 session.verify_table_indexes(&old.name)?;
                 let values = values(table)?;
                 let source_rows = session.rows(&old.name)?;
-                if !source_rows.is_empty()
-                    && values
-                        .iter()
-                        .any(|value| matches!(value, Value::GeneratedRowVersion))
-                {
-                    ensure!(
-                        generated_versions.is_none(),
-                        "File cross-table row-version assignment requires measured native batch ordering"
-                    );
-                    generated_versions = Some(old.name.clone());
-                }
                 source_rows
                     .into_iter()
                     .enumerate()
