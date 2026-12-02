@@ -99,7 +99,8 @@ pub fn infobase_help(program: &str) -> String {
         Создание информационной базы (File .1CD, MSSQLServer, PostgreSQL)
 
         --locale=<name> | -l <name>
-            Имя локейла информационной базы (ru_RU по умолчанию, либо en_US)
+            Имя локейла информационной базы (ru_RU по умолчанию, либо en_US;
+            en_US_POSIX поддерживается для файловой базы)
 
         --date-offset=<years>
             Смещение дат для Microsoft SQL Server (по умолчанию 2000)

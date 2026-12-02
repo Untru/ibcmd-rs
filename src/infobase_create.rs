@@ -57,7 +57,7 @@ pub struct InfobaseCreateArgs {
     pub db_pwd_env: String,
     pub sqlcmd: Option<PathBuf>,
     pub trust_server_certificate: bool,
-    /// `ru_RU` (default) or `en_US`.
+    /// `ru_RU` (default), `en_US`, or `en_US_POSIX` for File.
     pub locale: Option<String>,
     /// Date offset in years (MSSQL `_YearOffset`, default 2000).
     pub date_offset: i32,
@@ -97,6 +97,7 @@ pub struct InfobaseCreateReport {
 enum LocaleKind {
     RuRu,
     EnUs,
+    EnUsPosix,
 }
 
 impl LocaleKind {
@@ -113,8 +114,9 @@ impl LocaleKind {
             {
                 Ok(Self::EnUs)
             }
+            Some(value) if value.eq_ignore_ascii_case("en_us_posix") => Ok(Self::EnUsPosix),
             Some(other) => bail!(
-                "локейл '{other}' пока не поддерживается в ibcmd-rs infobase create (поддерживаются ru_RU и en_US)"
+                "локейл '{other}' пока не поддерживается в ibcmd-rs infobase create (поддерживаются ru_RU, en_US и en_US_POSIX для File)"
             ),
         }
     }
@@ -123,14 +125,16 @@ impl LocaleKind {
         match self {
             Self::RuRu => "ru_RU",
             Self::EnUs => "en_US",
+            Self::EnUsPosix => "en_US_POSIX",
         }
     }
 
-    fn mssql_collation(self) -> &'static str {
-        match self {
+    fn mssql_collation(self) -> Result<&'static str> {
+        Ok(match self {
             Self::RuRu => "Cyrillic_General_CI_AS",
             Self::EnUs => "Latin1_General_CI_AS",
-        }
+            Self::EnUsPosix => bail!("локейл en_US_POSIX для MSSQL ещё не измерен"),
+        })
     }
 }
 
@@ -230,6 +234,10 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         _ => None,
     };
     let locale = LocaleKind::parse(args.locale.as_deref())?;
+    ensure!(
+        locale != LocaleKind::EnUsPosix || args.db_path.is_some(),
+        "локейл en_US_POSIX сейчас реализован для файловых баз (--db-path), не для SQL"
+    );
     let platform_8_5 = wants_platform_8_5(args)
         || (args.platform.is_none()
             && args.source_version.is_none()
@@ -372,7 +380,7 @@ fn create_file_infobase(
 
     let seed_gz = match locale {
         LocaleKind::RuRu => FILE_EMPTY_RU_GZ,
-        LocaleKind::EnUs => FILE_EMPTY_EN_GZ,
+        LocaleKind::EnUs | LocaleKind::EnUsPosix => FILE_EMPTY_EN_GZ,
     };
     let mut decoder = GzDecoder::new(seed_gz);
     let mut raw = Vec::new();
@@ -506,7 +514,7 @@ fn create_mssql_infobase(
     })?;
     let base_target = sql.target().clone();
     let quoted_db = quote_mssql_ident(&config.db_name)?;
-    let target_collation = locale.mssql_collation();
+    let target_collation = locale.mssql_collation()?;
 
     let master_client = MssqlClient::new(
         SqlTarget {
@@ -708,6 +716,7 @@ fn pick_postgres_locale(admin: &PgClient, locale: LocaleKind) -> Result<(String,
                 Ok(("en_US.UTF-8".to_string(), "en_US.UTF-8".to_string()))
             }
         }
+        LocaleKind::EnUsPosix => bail!("локейл en_US_POSIX для PostgreSQL ещё не измерен"),
     }
 }
 
@@ -895,29 +904,7 @@ mod tests {
     fn creates_file_infobase_and_initializes_unique_params() {
         let dir = crate::test_scratch::TestScratch::new("infobase_create_file");
         let db_dir = dir.join("new-ib");
-        let args = InfobaseCreateArgs {
-            settings: None,
-            native_config: None,
-            platform: None,
-            source_version: None,
-            db_path: Some(db_dir.clone()),
-            dbms: None,
-            db_server: None,
-            db_name: None,
-            db_user: None,
-            db_pwd: None,
-            db_pwd_env: "IBCMD_DB_PSW".to_string(),
-            sqlcmd: None,
-            trust_server_certificate: false,
-            locale: Some("ru_RU".to_string()),
-            date_offset: 2000,
-            create_database: true,
-            import_dir: None,
-            edt_source_profile: None,
-            load_cf: None,
-            verify: InfobaseImportVerify::Auto,
-            script_output: None,
-        };
+        let args = file_args(db_dir.clone(), "ru_RU");
         let report = create_infobase(&args).unwrap();
         assert_eq!(report.backend, "file-infobase-create");
         assert!(report.database_created);
@@ -938,5 +925,83 @@ mod tests {
         );
         // Second create on same path must refuse cleanly.
         assert!(create_infobase(&args).is_err());
+    }
+
+    fn file_args(db_dir: PathBuf, locale: &str) -> InfobaseCreateArgs {
+        InfobaseCreateArgs {
+            settings: None,
+            native_config: None,
+            platform: None,
+            source_version: None,
+            db_path: Some(db_dir),
+            dbms: None,
+            db_server: None,
+            db_name: None,
+            db_user: None,
+            db_pwd: None,
+            db_pwd_env: "IBCMD_DB_PSW".to_string(),
+            sqlcmd: None,
+            trust_server_certificate: false,
+            locale: Some(locale.to_string()),
+            date_offset: 2000,
+            create_database: true,
+            import_dir: None,
+            edt_source_profile: None,
+            load_cf: None,
+            verify: InfobaseImportVerify::Auto,
+            script_output: None,
+        }
+    }
+
+    #[test]
+    fn creates_the_measured_posix_file_locale_without_relabeling_the_seed() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_posix");
+        for (name, version) in [
+            ("27", InfobaseConfigSourceVersion::V2_20),
+            ("85", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let db_dir = dir.join(name);
+            let mut args = file_args(db_dir.clone(), "en_US_POSIX");
+            args.source_version = Some(version);
+            let report = create_infobase(&args).unwrap();
+            assert_eq!(report.locale, "en_US_POSIX");
+            let mut db = ibcmd_filedb::FileDb::open(&db_dir).unwrap();
+            assert_eq!(db.locale(), "en_US_POSIX");
+            let params = db.config_rows("PARAMS").unwrap();
+            let locale = params
+                .iter()
+                .find(|row| row.file_name == "locale.inf")
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&locale.binary)
+                    .unwrap()
+                    .contains("\"en_US_POSIX\"")
+            );
+            assert_eq!(params.len(), 6);
+            for table in ["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"] {
+                db.verify_index(table).unwrap();
+            }
+            assert!(!ibcmd_filedb::backup_file(&db_dir).exists());
+        }
+    }
+
+    #[test]
+    fn posix_file_locale_does_not_select_an_unmeasured_sql_collation() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_posix_sql_refusal");
+        for dbms in ["MSSQLServer", "PostgreSQL"] {
+            let mut args = file_args(dir.join(dbms), "en_US_POSIX");
+            args.db_path = None;
+            args.dbms = Some(dbms.to_owned());
+            let error = create_infobase(&args).unwrap_err();
+            assert!(error.to_string().contains("не для SQL"), "{error:#}");
+        }
+        assert_eq!(
+            LocaleKind::EnUs.mssql_collation().unwrap(),
+            "Latin1_General_CI_AS"
+        );
+        assert_eq!(
+            LocaleKind::RuRu.mssql_collation().unwrap(),
+            "Cyrillic_General_CI_AS"
+        );
     }
 }

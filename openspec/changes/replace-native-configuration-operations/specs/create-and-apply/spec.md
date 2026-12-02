@@ -27,3 +27,17 @@ backup on the operator's behalf.
 
 - **WHEN** create is given both apply and sqlcmd
 - **THEN** the command refuses before target creation
+
+### Requirement: Preserve the measured File locale during own creation
+
+The File initializer SHALL support a measured `en_US_POSIX` locale using the
+corresponding physical seed and matching locale service record. It SHALL
+report the requested locale and retain usable native indexes; it SHALL NOT
+reinterpret that File collation as an unrelated SQL database collation.
+
+#### Scenario: A POSIX File base is created on either supported profile
+
+- **WHEN** own create requests `en_US_POSIX` on a new File base
+- **THEN** the root object's physical locale and Params.locale.inf agree
+- **AND** the native configuration-family indexes are readable and writable
+- **AND** the base can be staged and applied without a platform executable

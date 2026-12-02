@@ -71,6 +71,12 @@ and `verify-change` / `review-change` to each integrated increment.
   CONFIG-family changes in the same locked, verified private generation.
   Tests must cover mixed table writes, indexes, growth, table creation and
   rollback after a later failure, preserving unrelated data and backup.
+- [x] 4a1. Reproduce and correct the measured complete text index key
+  component (empty/braced values and secondary continuations) on both
+  File profiles and both measured collations. Independent review read back
+  all 8 complete generated Coverage snapshots and every physical index.
+  Evidence: [text index](evidence/file-index-coverage-text.md). Other
+  collations and arbitrary Unicode remain open under 4a.
 - [ ] 4b. Connect the typed apply plan to File in `src/dropin/apply.rs` and
   `src/dropin/mod.rs`. Check source snapshots under the writer lock, publish
   all changes once and verify service/schema state. Depends on 3b and 4a.
@@ -124,6 +130,15 @@ and `verify-change` / `review-change` to each integrated increment.
   generating them. Prove owner binding, optional-body rules, corruption refusal,
   order controls and native-free candidate cycles. Other resource/template
   variants remain open; independent review is required.
+  The implementation/correction has independent approval and the actual
+  saved stages match CONFIG/schema/DBNames/32 SI on both profiles. The
+  three empty-form export differences and fresh-create path are recorded
+  in [integrated resource/locale proof](evidence/resource-cycle-and-file-locale.md);
+  complete resource-cycle acceptance is still open.
+- [ ] 6b3. Preserve the native default empty root AutoCommandBar on the
+  measured managed-form shape; reproduce in generated Coverage on both
+  XML profiles before changing the decoder. Re-run the mixed resource
+  cycles and preserve old form corpus/baseline behavior.
 - [ ] 6c. Remove implementation size/count ceilings from normal CAS export and
   extension staging, including image materialization, manifest/identity,
   selected SQL capture, registry lookup and generated staging SQL. Reuse the
@@ -144,6 +159,12 @@ and `verify-change` / `review-change` to each integrated increment.
   service data, preserved application records and failed/stale plans.
   Keep immutable manifests and exact binary/source provenance on F:.
   Depends on 4b, 5b, 6a and 6b.
+- [ ] 7a. Complete native File locale creation/roundtrip. The explicit
+  `en_US_POSIX` initializer now passes the two-profile own creation tests.
+  Actual physical `en_US` initialization and the full associated index
+  codec remain open; distinguish the native root locale from the service
+  row and never claim parity for the relabeled POSIX seed. See
+  [locale proof](evidence/resource-cycle-and-file-locale.md).
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.
