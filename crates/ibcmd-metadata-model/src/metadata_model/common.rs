@@ -1242,7 +1242,7 @@ impl CommandGroup {
 }
 
 /// The class a common command's `{2,<uuid>,<class>}` identity names.
-const COMMAND_CLASS: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
+const COMMAND_CLASS: &str = ibcmd_schema::command_service_cache::COMMON_COMMAND_CLASS;
 
 #[doc(hidden)]
 pub const PARAMETER_USE_MODES: &[(&str, i64)] = &[("Single", 0), ("Multiple", 1)];
@@ -1352,7 +1352,9 @@ fn command_group_uuid(reference: &str, context: &DescriptorContext) -> Result<St
         return resolve(context, reference);
     }
     // `0:<uuid>`: a group spelled by its uuid.
-    if let Some(uuid) = reference.strip_prefix("0:") {
+    if let Some(uuid) =
+        reference.strip_prefix(ibcmd_schema::command_service_cache::EXPLICIT_UUID_REFERENCE_PREFIX)
+    {
         return Ok(uuid.to_ascii_lowercase());
     }
     bail!("unsupported command group {reference:?}")
