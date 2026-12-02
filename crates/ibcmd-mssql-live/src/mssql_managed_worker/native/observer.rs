@@ -131,7 +131,7 @@ impl NativeRuntime {
     }
 
     pub(super) fn recheck_thin_client(&mut self, worker: &WorkingProcess) -> Result<()> {
-        let Some(observer) = &self.thin_observer else {
+        let Some(observer) = &mut self.thin_observer else {
             return Ok(());
         };
         let before = observer
@@ -141,12 +141,7 @@ impl NativeRuntime {
         let (expected_session, expected_calls, expected_client) =
             (before.session, before.calls, before.client.clone());
         let path = observer.log.clone();
-        let log = read_log(
-            observer
-                .retained_log
-                .as_ref()
-                .context("observer log handle absent")?,
-        )?;
+        let log = observer.read_current_log()?;
         if !log.starts_with(&observer.previous_log) {
             bail!("managed thin poll history changed before commit");
         }
@@ -237,7 +232,7 @@ impl NativeRuntime {
         // Three polls must be appended after replacement proof, not merely
         // after SQL commit while the old worker is still serving requests.
         let floor = if after {
-            observer.read_log()?
+            observer.read_current_log()?
         } else {
             Vec::new()
         };
@@ -247,7 +242,10 @@ impl NativeRuntime {
         let target = if after { b'2' } else { b'1' };
         let needed = if after { 3 } else { 1 };
         loop {
-            let bytes = observer.read_log()?;
+            let Some(bytes) = observer.read_log()? else {
+                sleep_until(deadline)?;
+                continue;
+            };
             let count = verified_polls(&floor, &bytes, target)?;
             if count >= needed
                 && let Some((session, calls)) = self.thin_rac_session(worker.0)?
@@ -352,58 +350,109 @@ fn sleep_until(deadline: Instant) -> Result<()> {
 }
 
 impl ThinObserver {
-    fn read_log(&mut self) -> Result<Vec<u8>> {
+    fn read_log(&mut self) -> Result<Option<Vec<u8>>> {
         if self.retained_log.is_none() {
-            self.retained_log = open_log(&self.log)?;
+            self.retained_log = open_log(&self.log, true)?;
         }
-        self.retained_log
-            .as_ref()
-            .map_or_else(|| Ok(Vec::new()), read_log)
+        let Some(original) = &self.retained_log else {
+            return Ok(None);
+        };
+        let Some(reader) = open_log(&self.log, false)? else {
+            return Ok(None);
+        };
+        if file_id(original)? != file_id(&reader)? {
+            bail!("managed thin poll path no longer names original file");
+        }
+        let mut bytes = Vec::new();
+        reader.take(LOG_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LOG_LIMIT {
+            bail!("managed thin poll file capacity invalid");
+        }
+        Ok(Some(bytes))
+    }
+
+    fn read_current_log(&mut self) -> Result<Vec<u8>> {
+        // The native writer opens the file exclusively for each append.
+        for _ in 0..5 {
+            if let Some(bytes) = self.read_log()? {
+                return Ok(bytes);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        bail!("managed thin poll file temporarily unavailable")
     }
 }
 
-fn open_log(path: &Path) -> Result<Option<fs::File>> {
+fn open_log(path: &Path, metadata_only: bool) -> Result<Option<fs::File>> {
     let name = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    if !name.is_file() || name.len() > LOG_LIMIT {
+        bail!("managed thin poll file shape or capacity invalid");
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
     {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        if name.file_attributes() & 0x400 != 0 {
-            bail!("managed thin poll path reparse point");
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        if metadata_only {
+            // Access 0 keeps the original file ID pinned and does not
+            // conflict with the fixture's exclusive DATA writer.
+            options.access_mode(0);
         }
-        // Keep the original open through both phases, permitting fixture
-        // appends but preventing replacement/deletion on Windows.
-        options.share_mode(1 | 2);
     }
-    if !name.is_file() || name.len() > LOG_LIMIT {
-        bail!("managed thin poll file shape or capacity invalid");
-    }
+    #[cfg(not(windows))]
+    let _ = metadata_only;
     let file = match options.open(path) {
         Ok(file) => file,
         #[cfg(windows)]
-        Err(error) if error.raw_os_error() == Some(32) => return Ok(None),
+        Err(error)
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error.into()),
     };
-    if file.metadata()?.created()? != name.created()? {
-        bail!("managed thin poll path was replaced");
-    }
+    let _ = file_id(&file)?;
     Ok(Some(file))
 }
 
-fn read_log(mut file: &fs::File) -> Result<Vec<u8>> {
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    file.take(LOG_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LOG_LIMIT {
-        bail!("managed thin poll file capacity invalid");
+#[cfg(windows)]
+fn file_id(file: &fs::File) -> Result<(u32, u32, u32)> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: the live file handle and initialized output storage remain valid.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    Ok(bytes)
+    // SAFETY: the successful call initialized the output.
+    let information = unsafe { information.assume_init() };
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!("managed thin poll path reparse point");
+    }
+    Ok((
+        information.dwVolumeSerialNumber,
+        information.nFileIndexHigh,
+        information.nFileIndexLow,
+    ))
+}
+
+#[cfg(not(windows))]
+fn file_id(file: &fs::File) -> Result<SystemTime> {
+    Ok(file.metadata()?.created()?)
 }
 
 fn verified_polls(floor: &[u8], bytes: &[u8], target: u8) -> Result<usize> {

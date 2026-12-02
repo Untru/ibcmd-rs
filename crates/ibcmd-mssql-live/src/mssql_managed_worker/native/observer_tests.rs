@@ -51,3 +51,31 @@ fn sole_authenticated_thin_session_requires_target_owned_connection() {
     connections[0].insert("process".into(), Uuid::nil().to_string());
     assert!(thin_session(&sessions, &connections, infobase, worker, "Reader").is_err());
 }
+
+#[cfg(windows)]
+#[test]
+fn metadata_pin_tolerates_exclusive_native_style_append() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let log = crate::test_scratch::TestScratch::adopt(
+        std::env::temp_dir().join(format!("ibcmd-worker-observer-{}.log", Uuid::new_v4())),
+    );
+    fs::write(&log, b"before\n").unwrap();
+    let mut observer = ThinObserver {
+        log: log.to_path_buf(),
+        previous_log: Vec::new(),
+        retained_log: None,
+        before: None,
+    };
+    assert_eq!(observer.read_log().unwrap().unwrap(), b"before\n");
+    let mut exclusive_writer = fs::OpenOptions::new()
+        .append(true)
+        .share_mode(0)
+        .open(&log)
+        .unwrap();
+    exclusive_writer.write_all(b"after\n").unwrap();
+    assert!(observer.read_log().unwrap().is_none());
+    drop(exclusive_writer);
+    assert_eq!(observer.read_log().unwrap().unwrap(), b"before\nafter\n");
+}
