@@ -229,10 +229,18 @@ fn part_order(tag: &str) -> u8 {
 /// configuration (`R` with the table) or a composite type (`E`, the primitive parts in the fixed order
 /// `L N T S B`, and one untyped `R` when a reference is among them).
 pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntry>> {
-    let items = member
-        .pattern
+    attribute_pattern_types(&member.name, &member.pattern, refs)
+}
+
+/// Lower the same typed pattern for a new or existing object's attribute.
+pub(super) fn attribute_pattern_types(
+    name: &str,
+    pattern: &Brace,
+    refs: &RefTables,
+) -> Result<Vec<TypeEntry>> {
+    let items = pattern
         .as_list()
-        .with_context(|| format!("attribute {} has no pattern", member.name))?;
+        .with_context(|| format!("attribute {name} has no pattern"))?;
     let items = refs.expand(&items[1..], 0)?;
     let items = items.as_slice();
     let reference = |item: &Brace| -> Option<String> {
@@ -250,12 +258,8 @@ pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntr
         if let Some(table) = reference(item) {
             return Ok(one("R", 0, 0, &table, 3));
         }
-        return single(item).with_context(|| {
-            format!(
-                "attribute {} is not covered by the entry builder",
-                member.name
-            )
-        });
+        return single(item)
+            .with_context(|| format!("attribute {name} is not covered by the entry builder"));
     }
     let mut parts: Vec<TypeEntry> = Vec::new();
     let mut references = false;
@@ -264,12 +268,8 @@ pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntr
             references = true;
             continue;
         }
-        let mut entries = single(item).with_context(|| {
-            format!(
-                "attribute {} is not covered by the entry builder",
-                member.name
-            )
-        })?;
+        let mut entries = single(item)
+            .with_context(|| format!("attribute {name} is not covered by the entry builder"))?;
         parts.append(&mut entries);
     }
     parts.sort_by_key(|part| part_order(&part.tag));
