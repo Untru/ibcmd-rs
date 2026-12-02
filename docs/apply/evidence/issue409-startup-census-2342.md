@@ -51,3 +51,18 @@ retained interval, PID 47376 was born in it, and original worker PID
 The Job reached zero processes and zero selected listeners. All 288
 temporary WFP filters closed. See the local receipt under
 `C:/oc-work/issue409-f12/6a60ca5b-9cc8-4dfa-8c83-b8b20304ffa1`.
+
+The no-SQL pre-administrator stress on ports 19540–19555 completed 24
+consecutive production census brackets followed by signed native
+`rac agent version` reads. Each returned 8.3.27.2342. The reads took
+310.877 seconds in total, between 7.121 and 25.829 seconds each. The
+private Job and filters were released, with all selected ports free.
+The local receipt `C:/oc-work/issue409-f12/endpoint-stress.out` has
+SHA-256 `076E6CBCE28ECF3D2CBD4B0968BC9E7CBF48DFF83CCF027C982661E8164D256B`.
+
+The diagnostic run used its own 360-second bound. An earlier diagnostic
+with 240 seconds completed 22 reads and stopped at its deadline. A
+separate full internal startup using the original 120-second limit
+confirmed the agent administrator and reached cluster administrator
+intent before its deadline. The product startup deadline is unchanged.
+The stress did not register a database or exercise a public WORKER.
