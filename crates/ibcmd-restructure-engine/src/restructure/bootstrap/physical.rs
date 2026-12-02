@@ -43,11 +43,12 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
+    pub generated_owners: Vec<super::generated_types::Generated>,
 }
 
 pub(super) fn build(
     input: PhysicalInput<'_, '_>,
-    names: DbNames,
+    mut names: DbNames,
     mut schema: DbSchema,
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     consumed: &super::owned_forms::ConsumedForms<'_>,
@@ -57,6 +58,7 @@ pub(super) fn build(
         root,
         root_row,
         enumerations,
+        generated_owners,
     } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -68,7 +70,33 @@ pub(super) fn build(
         ..Default::default()
     };
     let created = create::find_created(&image)?;
+    let all = collections(root);
     if created.is_empty() && enumerations.is_empty() {
+        if !generated_owners.is_empty() {
+            if generated_owners
+                .iter()
+                .any(super::generated_types::Generated::needs_constants_name)
+            {
+                let next = names
+                    .max
+                    .checked_add(1)
+                    .context("DBNames counter exhausted")?;
+                next.checked_add(1)
+                    .filter(|end| *end <= i64::MAX as u64)
+                    .context("initial DBNames counter overflow")?;
+                let mut running = Running {
+                    next,
+                    names_after: names,
+                };
+                allocate_constants_name(&mut running)?;
+                names = running.names_after;
+            }
+            let mut sections = Vec::new();
+            let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
+            super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+            service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
+            service.insert(rows::TYPE_SETS, sets.render());
+        }
         return Ok(PhysicalBootstrap {
             schema,
             names,
@@ -77,7 +105,6 @@ pub(super) fn build(
         });
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
-    let all = collections(root);
     let mut keyed = Vec::new();
     for mut item in created {
         consumed.account_for_physical(&mut item)?;
@@ -156,7 +183,7 @@ pub(super) fn build(
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
-    running.allocate(NIL_UUID, "Consts")?;
+    allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
     for item in &created {
         let number = running
@@ -435,19 +462,8 @@ pub(super) fn build(
             }
         }
     }
-    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
-    let index = TypeIndex {
-        sections: section_order
-            .into_iter()
-            .map(|class| {
-                sections
-                    .iter()
-                    .find(|section| section.class == class)
-                    .expect("input section")
-                    .clone()
-            })
-            .collect(),
-    };
+    super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+    let index = ordered_type_index(sections)?;
     // Native inserts global type-pattern properties after the metadata walk.
     help.entries.extend(global_help);
     let help_order = iteration_order(help.entries.iter().map(|entry| entry.key.as_str()))?;
@@ -498,4 +514,25 @@ pub(super) fn build(
         tables,
         initial_rows,
     })
+}
+
+fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
+    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
+    let mut ordered = Vec::new();
+    ordered.try_reserve(section_order.len())?;
+    for class in section_order {
+        ordered.push(
+            sections
+                .iter()
+                .find(|section| section.class == class)
+                .context("missing initial type index section")?
+                .clone(),
+        );
+    }
+    Ok(TypeIndex { sections: ordered })
+}
+
+fn allocate_constants_name(running: &mut Running) -> Result<()> {
+    running.allocate(NIL_UUID, "Consts")?;
+    Ok(())
 }

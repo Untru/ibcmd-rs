@@ -1,0 +1,407 @@
+use super::*;
+use ibcmd_metadata_model::metadata_model::{export::object_names, xml::MetadataXml};
+use ibcmd_restructure::{brace::parse_row_strict, service_cache::rows};
+use ibcmd_restructure_engine::restructure::caches::{
+    root::{collections, kind_of_class},
+    type_index::TypeIndex,
+    type_sets::TypeSets,
+};
+
+const FAMILIES: &[(&str, &str)] = &[
+    ("DefinedTypes", "DefinedType"),
+    ("SettingsStorages", "SettingsStorage"),
+    ("WSReferences", "WSReference"),
+];
+
+fn append(configuration: &mut Vec<u8>, kind: &str, name: &str) {
+    *configuration = String::from_utf8(configuration.clone())
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            &format!("<{kind}>{name}</{kind}></ChildObjects>"),
+        )
+        .into_bytes();
+}
+
+pub(super) fn extend_source(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    mixed: bool,
+) {
+    let platform = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
+    ));
+    let template = std::fs::read_to_string(public.join("Catalogs/CovTemplate.xml")).unwrap();
+    let model = MetadataXml::parse(template.as_bytes()).unwrap();
+    let object = model.object().unwrap();
+    for (index, name) in [
+        "CovNetworkAlpha",
+        "CovNetworkBeta",
+        "CovNetworkGamma",
+        "CovOwnedProducts",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = 0xfad000 + index as u128 * 32;
+        let mut xml = template.replace("CovTemplate", name).replace(
+            object.attr("uuid").unwrap(),
+            &Uuid::from_u128(base).to_string(),
+        );
+        for (offset, child) in object
+            .child("InternalInfo")
+            .unwrap()
+            .children
+            .iter()
+            .flat_map(|generated| &generated.children)
+            .enumerate()
+        {
+            xml = xml.replace(
+                &child.text,
+                &Uuid::from_u128(base + offset as u128 + 1).to_string(),
+            );
+        }
+        append(configuration, "Catalog", name);
+        files.push((
+            source.join("Catalogs").join(format!("{name}.xml")),
+            Arc::new(xml.into_bytes()),
+        ));
+    }
+    if !mixed {
+        return;
+    }
+    for (folder, kind) in FAMILIES {
+        let mut entries = std::fs::read_dir(public.join(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "xml"))
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            let data = std::fs::read(&path).unwrap();
+            append(
+                configuration,
+                kind,
+                path.file_stem().unwrap().to_str().unwrap(),
+            );
+            files.push((
+                source.join(folder).join(path.file_name().unwrap()),
+                Arc::new(data),
+            ));
+        }
+    }
+}
+
+fn cohort(profile: BootstrapProfile, mixed: bool) -> BootstrapInput {
+    member_source_input(
+        profile,
+        false,
+        Some(1),
+        true,
+        MemberSource {
+            generated_type_cohort: Some(mixed),
+            common_form: true,
+            ..Default::default()
+        },
+    )
+}
+
+pub(super) fn extend_standalone(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    family: &str,
+) {
+    let platform = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
+    ));
+    for (folder, kind) in FAMILIES {
+        if family != "all" && *kind != family {
+            continue;
+        }
+        let mut entries = std::fs::read_dir(public.join(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "xml"))
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            let xml = std::fs::read_to_string(&path).unwrap();
+            if *kind == "DefinedType" && xml.contains("<v8:Type>cfg:") {
+                continue;
+            }
+            append(
+                configuration,
+                kind,
+                path.file_stem().unwrap().to_str().unwrap(),
+            );
+            files.push((
+                source.join(folder).join(path.file_name().unwrap()),
+                Arc::new(xml.into_bytes()),
+            ));
+        }
+    }
+}
+
+#[test]
+fn generated_only_roots_reserve_constants_name_exactly_as_the_platform() {
+    use ibcmd_restructure::brace::NIL_UUID;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let control = member_source_input(profile, false, None, false, MemberSource::default());
+        let control = plan(&control, &options).unwrap();
+        for (family, constants) in [
+            ("DefinedType", true),
+            ("SettingsStorage", true),
+            ("WSReference", false),
+            ("all", true),
+        ] {
+            let input = member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    generated_type_standalone: Some(family),
+                    ..Default::default()
+                },
+            );
+            let candidate = plan(&input, &options).unwrap();
+            assert_eq!(candidate.schema.to_text(), control.schema.to_text());
+            assert!(candidate.created_tables.is_empty() && candidate.initial_rows.is_empty());
+            assert_eq!(
+                candidate.names.max,
+                control.names.max + u64::from(constants),
+                "{profile:?}: {family}"
+            );
+            assert_eq!(
+                candidate.names.number_of(NIL_UUID, "Consts"),
+                constants.then_some(control.names.max + 1)
+            );
+            if family == "all" {
+                let row = candidate
+                    .params
+                    .iter()
+                    .find(|row| row.name == rows::TYPE_INDEX)
+                    .unwrap();
+                let index = TypeIndex::parse(&inflate(&row.bytes).unwrap()).unwrap();
+                let families = index
+                    .sections
+                    .iter()
+                    .map(|section| kind_of_class(&section.class).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    families,
+                    ["WSReference", "SettingsStorage", "DefinedType"],
+                    "{profile:?}: standalone type index order"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn measured_generated_type_roots_publish_exact_declared_patterns_and_manager_slots() {
+    let mut refused = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let aux = cohort(profile, false);
+        let input = cohort(profile, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let control = plan(&aux, &options).unwrap();
+        let mixed = match plan(&input, &options) {
+            Ok(plan) => plan,
+            Err(error) => {
+                refused.push(format!("{profile:?}: {error:#}"));
+                continue;
+            }
+        };
+        assert_eq!(control.schema.to_text(), mixed.schema.to_text());
+        assert_eq!(control.names.to_text(), mixed.names.to_text());
+        assert_eq!(control.created_tables, mixed.created_tables);
+        assert_eq!(control.initial_rows, mixed.initial_rows);
+        let payloads = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| -> BTreeMap<String,Vec<u8>> {
+            plan.params.iter().filter(|row| row.name.ends_with(".si")).map(|row| (row.name.clone(), inflate(&row.bytes).unwrap())).collect()
+        };
+        let control_rows = payloads(&control);
+        let mixed_rows = payloads(&mixed);
+        let mut changed = control_rows
+            .keys()
+            .filter(|name| control_rows[*name] != mixed_rows[*name])
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        changed.sort_unstable();
+        assert_eq!(changed, [rows::REGISTRY, rows::TYPE_INDEX, rows::TYPE_SETS]);
+        let root_id = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+            &input.staged_rows["root"],
+        )
+        .unwrap();
+        let root = parse_row_strict(&inflate(&input.staged_rows[&root_id]).unwrap()).unwrap();
+        let root = collections(&root);
+        let index = TypeIndex::parse(&mixed_rows[rows::TYPE_INDEX]).unwrap();
+        let control_sets = TypeSets::parse(&control_rows[rows::TYPE_SETS]).unwrap();
+        let sets = TypeSets::parse(&mixed_rows[rows::TYPE_SETS]).unwrap();
+        let mut patterns = Vec::new();
+        for (_, kind) in FAMILIES {
+            let collection = root
+                .iter()
+                .find(|collection| kind_of_class(&collection.class) == Some(*kind))
+                .unwrap();
+            let objects = &collection.objects;
+            let section = index.section(&collection.class).unwrap();
+            assert_eq!(section.entries.len(), objects.len());
+            assert!(!objects.is_empty());
+            for object in objects {
+                let tree = parse_row_strict(&inflate(&input.staged_rows[object]).unwrap()).unwrap();
+                let names = object_names(kind, &tree).unwrap();
+                let [generated] = names.types.as_slice() else {
+                    panic!("measured singleton generated type")
+                };
+                let [slot] = section
+                    .entries
+                    .iter()
+                    .find(|entry| entry.object == *object)
+                    .unwrap()
+                    .types
+                    .as_slice()
+                else {
+                    panic!("measured singleton type slot")
+                };
+                assert_eq!(slot.type_id, generated.type_id);
+                assert_eq!(slot.value_id, generated.value_id);
+                assert_eq!(slot.index, 0);
+                if let Some(pattern) = names.type_definition {
+                    patterns.push((
+                        generated.type_id.clone(),
+                        pattern.as_list().unwrap()[1..].to_vec(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(patterns.len(), 4);
+        let at = control_sets.sets.len() - 4; // measured global-seed position
+        let mut expected = control_sets.sets;
+        expected.splice(at..at, patterns);
+        assert_eq!(sets.sets, expected);
+    }
+    assert!(
+        refused.is_empty(),
+        "measured generated-type roots refused: {refused:?}"
+    );
+}
+
+#[test]
+fn generated_type_owners_refuse_unrepresented_rows_and_aliased_identities() {
+    use ibcmd_restructure::brace::{Brace, serialize_row};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = cohort(profile, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&original, &options).unwrap();
+        let defined = descriptor_names(&original, "DefinedType");
+        let ws = descriptor_names(&original, "WSReference");
+        let settings = descriptor_names(&original, "SettingsStorage");
+        let read = |owner: &str| {
+            parse_row_strict(&inflate(&original.staged_rows[owner]).unwrap()).unwrap()
+        };
+        let first = object_names("DefinedType", &read(&defined[0])).unwrap();
+        let other = object_names("SettingsStorage", &read(&settings[0])).unwrap();
+        let id = &first.types[0].type_id;
+        for replacement in [
+            &first.types[0].value_id,
+            &other.types[0].type_id,
+            &ws[0],
+            &ibcmd_restructure::service_cache::ALL_REFERENCE_TYPE_SET.to_owned(),
+        ] {
+            let mut input = original.clone();
+            let plain = String::from_utf8(inflate(&input.staged_rows[&defined[0]]).unwrap())
+                .unwrap()
+                .replace(id, replacement);
+            input
+                .staged_rows
+                .insert(defined[0].clone(), deflate(plain.as_bytes()).unwrap());
+            let before = input.staged_rows.clone();
+            assert!(
+                plan(&input, &options).is_err(),
+                "{profile:?}: aliased generated identity admitted"
+            );
+            assert_eq!(input.staged_rows, before);
+        }
+        let mut input = original.clone();
+        let mut tree = read(&ws[0]);
+        let Brace::List(items) = &mut tree else {
+            panic!("expected descriptor tuple")
+        };
+        items.push(Brace::num(123));
+        input
+            .staged_rows
+            .insert(ws[0].clone(), deflate(&serialize_row(&tree)).unwrap());
+        assert!(
+            plan(&input, &options).is_err(),
+            "{profile:?}: unrepresented descriptor field admitted"
+        );
+        let mut input = original.clone();
+        let harmless_module = ibcmd_module_blob::pack_module_blob_bytes_base_free(
+            b"Procedure Probe()\nEndProcedure\n",
+            None,
+        )
+        .unwrap()
+        .blob;
+        input
+            .staged_rows
+            .insert(format!("{}.0", settings[0]), harmless_module);
+        regenerate_versions(&mut input);
+        let error = plan(&input, &options).unwrap_err();
+        assert!(format!("{error:#}").contains("unmeasured auxiliary asset"));
+    }
+}
+
+#[test]
+fn every_generated_slot_respects_the_native_global_type_set_namespace() {
+    let reserved = ibcmd_restructure::service_cache::ALL_REFERENCE_TYPE_SET;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = cohort(profile, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&original, &options).unwrap();
+        for kind in ["DefinedType", "SettingsStorage", "WSReference"] {
+            let owner = descriptor_names(&original, kind).remove(0);
+            let plain = inflate(&original.staged_rows[&owner]).unwrap();
+            let names = object_names(kind, &parse_row_strict(&plain).unwrap()).unwrap();
+            let generated = &names.types[0];
+            for identity in [&generated.type_id, &generated.value_id] {
+                let mut modified = original.clone();
+                let text = String::from_utf8(plain.clone())
+                    .unwrap()
+                    .replace(identity, reserved);
+                modified
+                    .staged_rows
+                    .insert(owner.clone(), deflate(text.as_bytes()).unwrap());
+                assert!(
+                    plan(&modified, &options).is_err(),
+                    "{profile:?}: {kind} global type set collision admitted"
+                );
+            }
+        }
+    }
+}

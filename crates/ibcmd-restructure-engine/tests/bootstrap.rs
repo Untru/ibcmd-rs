@@ -14,6 +14,8 @@ use uuid::Uuid;
 mod common_resources;
 #[path = "bootstrap/enumerations.rs"]
 mod enumerations;
+#[path = "bootstrap/generated_types.rs"]
+mod generated_types;
 #[path = "bootstrap/registry_identity.rs"]
 mod registry_identity;
 #[path = "bootstrap/registry_only.rs"]
@@ -289,6 +291,20 @@ fn member_source_input(
     }
     if let Some(mixed) = members.registry_cohort {
         registry_only::extend_source(profile, &source, &mut configuration, &mut files, mixed);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mixed) = members.generated_type_cohort {
+        generated_types::extend_source(profile, &source, &mut configuration, &mut files, mixed);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(family) = members.generated_type_standalone {
+        generated_types::extend_standalone(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            family,
+        );
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1683,6 +1699,8 @@ struct MemberSource {
     owned_form_help: bool,
     common_resources: Option<common_resources::Case>,
     registry_cohort: Option<bool>,
+    generated_type_cohort: Option<bool>,
+    generated_type_standalone: Option<&'static str>,
 }
 
 #[test]
