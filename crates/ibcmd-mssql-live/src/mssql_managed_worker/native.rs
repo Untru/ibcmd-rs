@@ -385,10 +385,35 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
 const CENSUS_REFUSAL_EXIT: i32 = 79;
 const CENSUS_INCOMPLETE_BIRTH_TAG: &str = "OWNED_INCOMPLETE_BIRTH";
 
+#[derive(Debug, PartialEq, Eq)]
+enum CimImage {
+    Other,
+    Ragent,
+    Ras,
+    Rmngr,
+    Rphost,
+    Dbda,
+    Conhost,
+}
+
+impl CimImage {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::Ragent => "ragent",
+            Self::Ras => "ras",
+            Self::Rmngr => "rmngr",
+            Self::Rphost => "rphost",
+            Self::Dbda => "dbda",
+            Self::Conhost => "conhost",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct IncompleteCimProvenance {
     parent: u32,
-    image: &'static str,
+    image: CimImage,
     selection: u32,
     kernel: Option<&'static str>,
 }
@@ -452,7 +477,7 @@ impl std::fmt::Display for CensusCollectorFailure {
                         out,
                         "; parent={} CIM image={} birth FILETIME={} selection={} kernel={}",
                         detail.parent,
-                        detail.image,
+                        detail.image.label(),
                         sampled_birth.unwrap_or(0),
                         reasons,
                         detail.kernel.unwrap_or("not sampled")
@@ -608,13 +633,13 @@ fn census_refusal_token(bytes: &[u8]) -> Option<CensusCollectorFailure> {
     let extended = if let [birth, parent, image, selection] = extra {
         let canonical = |field: &str| field.parse::<u32>().ok().filter(|v| v.to_string() == field);
         let image = match canonical(image)? {
-            0 => "other",
-            1 => "ragent",
-            2 => "ras",
-            3 => "rmngr",
-            4 => "rphost",
-            5 => "dbda",
-            6 => "conhost",
+            0 => CimImage::Other,
+            1 => CimImage::Ragent,
+            2 => CimImage::Ras,
+            3 => CimImage::Rmngr,
+            4 => CimImage::Rphost,
+            5 => CimImage::Dbda,
+            6 => CimImage::Conhost,
             _ => return None,
         };
         let selection = canonical(selection)?;
@@ -1911,7 +1936,7 @@ impl NativeRuntime {
                         birth: Some(row.birth_filetime),
                         provenance: Some(IncompleteCimProvenance {
                             parent: row.parent,
-                            image: "dbda",
+                            image: CimImage::Dbda,
                             selection: 6,
                             kernel: None,
                         }),
@@ -2796,7 +2821,7 @@ impl NativeRuntime {
                     detail.kernel = Some(kernel.label());
                     // A short-lived dbda can exit between tracker samples. A
                     // birth-matched Job exit only permits a fresh census.
-                    detail.image == "dbda"
+                    detail.image == CimImage::Dbda
                         && detail.selection == 2
                         && kernel == listeners::JobPidState::ExitedOriginal
                 } else {
