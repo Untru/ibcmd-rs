@@ -7,6 +7,7 @@ publish = false
 description = "Read external 1C translation dictionaries and resolve contextual entries"
 
 [dependencies]
+ibcmd-core = { path = "../ibcmd-core" }
 ibcmd-edt = { path = "../ibcmd-edt" }
 ibcmd-xml = { path = "../ibcmd-xml" }
 quick-xml = "0.38"

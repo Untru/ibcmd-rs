@@ -4,6 +4,7 @@ mod bsl;
 mod inventory;
 mod properties;
 mod settings;
+mod xml_apply;
 
 pub use bsl::{
     NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrStatus, NstrTranslation, preview_nstr,
@@ -14,6 +15,7 @@ pub use inventory::{
     TranslationLocation, preview,
 };
 pub use settings::StoragePreferences;
+pub use xml_apply::{XmlTranslation, apply_xml_translations};
 
 use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;

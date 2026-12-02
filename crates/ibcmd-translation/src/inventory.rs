@@ -12,6 +12,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::rc::Rc;
+
+const DESIGNER_DATA_CORE: &str = "http://v8.1c.ru/8.1/data/core";
 
 pub struct PreviewOptions<'a> {
     pub format: TranslationSourceFormat,
@@ -241,7 +244,10 @@ pub(crate) fn preview_selected(
                             dictionary: Vec::new(),
                             detail: None,
                         };
-                        if let Some(source) = variants.get(&source_language) {
+                        if let Some(source) = variants
+                            .get(&source_language)
+                            .filter(|source| !source.is_empty())
+                        {
                             entry.source = Some(source.clone());
                             let request = Lookup {
                                 domain: options.domain,
@@ -465,6 +471,33 @@ fn file_diagnostic(
 
 type Fields = BTreeMap<String, BTreeMap<String, String>>;
 
+#[derive(Clone, Default)]
+struct NamespaceScope<'a>(Rc<BTreeMap<&'a str, &'a str>>);
+
+impl<'a> NamespaceScope<'a> {
+    fn with_element(&self, element: &'a XmlElement) -> Self {
+        let mut scope = self.clone();
+        for attribute in element.attributes() {
+            if let AttributeKind::Namespace(prefix) = attribute.kind() {
+                Rc::make_mut(&mut scope.0)
+                    .insert(prefix.as_deref().unwrap_or_default(), attribute.value());
+            }
+        }
+        scope
+    }
+
+    fn matches(&self, element: &'a XmlElement, expected: Option<&str>) -> bool {
+        let prefix = element.name().prefix();
+        let scope = self.with_element(element);
+        let uri = scope
+            .0
+            .get(prefix.unwrap_or_default())
+            .copied()
+            .filter(|uri| !uri.is_empty());
+        uri == expected && (expected.is_some() || prefix.is_none())
+    }
+}
+
 fn read_fields(
     bytes: &[u8],
     options: &PreviewOptions<'_>,
@@ -477,12 +510,20 @@ fn read_fields(
     match (resource.kind, options.domain) {
         (TranslationResourceKind::Metadata, Domain::Interface) => {
             let properties = metadata_properties(root, options.format)?;
+            let root_scope = NamespaceScope::default().with_element(root);
+            let scope = match options.format {
+                TranslationSourceFormat::Edt => root_scope,
+                TranslationSourceFormat::DesignerXml => root_scope
+                    .with_element(designer_metadata_object(root)?)
+                    .with_element(properties),
+            };
             if resource_in_scope {
                 add_fields(
                     &mut fields,
                     options.format,
                     properties,
                     resource.key_prefix.as_deref(),
+                    &scope,
                 )?;
             }
             if options.format == TranslationSourceFormat::Edt {
@@ -495,7 +536,13 @@ fn read_fields(
                                 options.scopes,
                             ))
                     {
-                        add_fields(&mut fields, options.format, member, Some(&prefix))?;
+                        add_fields(
+                            &mut fields,
+                            options.format,
+                            member,
+                            Some(&prefix),
+                            &scope.with_element(member),
+                        )?;
                     }
                 }
             }
@@ -518,14 +565,22 @@ fn read_fields(
             if root.name().local() != "Form" {
                 return Err("expected a Form document".into());
             }
-            add_fields(&mut fields, options.format, root, None)?;
-            let mut pending = vec![root];
-            while let Some(parent) = pending.pop() {
+            let root_scope = NamespaceScope::default().with_element(root);
+            add_fields(&mut fields, options.format, root, None, &root_scope)?;
+            let mut pending = vec![(root, root_scope)];
+            while let Some((parent, scope)) = pending.pop() {
                 for child in children(parent) {
+                    let child_scope = scope.with_element(child);
                     if let Some(prefix) = form_member(options.format, parent, child)? {
-                        add_fields(&mut fields, options.format, child, Some(&prefix))?;
+                        add_fields(
+                            &mut fields,
+                            options.format,
+                            child,
+                            Some(&prefix),
+                            &child_scope,
+                        )?;
                     }
-                    pending.push(child);
+                    pending.push((child, child_scope));
                 }
             }
         }
@@ -548,25 +603,29 @@ pub(crate) fn nested_edt_form_prefix(element: &XmlElement) -> Result<Option<Stri
     Ok(Some(nested_form_key_prefix(&name)))
 }
 
-fn metadata_properties(
+pub(crate) fn metadata_properties(
     root: &XmlElement,
     format: TranslationSourceFormat,
 ) -> Result<&XmlElement, String> {
     match format {
         TranslationSourceFormat::Edt => Ok(root),
         TranslationSourceFormat::DesignerXml => {
-            if root.name().local() != "MetaDataObject" {
-                return Err("expected a MetaDataObject descriptor".into());
-            }
-            children(root)
-                .next()
-                .and_then(|object| child(object, "Properties"))
+            child(designer_metadata_object(root)?, "Properties")
                 .ok_or_else(|| "missing descriptor Properties".into())
         }
     }
 }
 
-fn form_member(
+fn designer_metadata_object(root: &XmlElement) -> Result<&XmlElement, String> {
+    if root.name().local() != "MetaDataObject" {
+        return Err("expected a MetaDataObject descriptor".into());
+    }
+    children(root)
+        .next()
+        .ok_or_else(|| "missing descriptor Properties".into())
+}
+
+pub(crate) fn form_member(
     format: TranslationSourceFormat,
     parent: &XmlElement,
     element: &XmlElement,
@@ -603,7 +662,7 @@ fn form_member(
     Ok(Some(format!("{class}.{name}")))
 }
 
-fn canonical_field(name: &str) -> Option<&'static str> {
+pub(crate) fn canonical_field(name: &str) -> Option<&'static str> {
     match name {
         "synonym" | "Synonym" => Some("Synonym"),
         "title" | "Title" => Some("Title"),
@@ -614,32 +673,61 @@ fn canonical_field(name: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn field_key(name: &str, prefix: Option<&str>) -> String {
+    prefix.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}.{name}"))
+}
+
 fn add_fields(
     fields: &mut Fields,
     format: TranslationSourceFormat,
     element: &XmlElement,
     prefix: Option<&str>,
+    scope: &NamespaceScope<'_>,
 ) -> Result<(), String> {
+    let mut localized: Fields = BTreeMap::new();
     for field in children(element) {
         let Some(name) = canonical_field(field.name().local()) else {
             continue;
         };
-        let key = prefix.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}.{name}"));
-        let slots = fields.entry(key.clone()).or_default();
+        let key = field_key(name, prefix);
+        let existing = localized.contains_key(&key);
+        let slots = localized.entry(key.clone()).or_default();
+        let field_scope = scope.with_element(field);
         match format {
-            TranslationSourceFormat::Edt => save_pair(slots, field, "key", "value", &key)?,
+            TranslationSourceFormat::Edt => save_pair(slots, field, format, &field_scope, &key)?,
             TranslationSourceFormat::DesignerXml => {
-                for item in children(field) {
-                    if item.name().local() != "item" {
-                        return Err(format!("unexpected localized item in {key}"));
-                    }
-                    save_pair(slots, item, "lang", "content", &key)?;
+                if existing {
+                    return Err(format!("multiple localized properties for {key}"));
                 }
+                read_wrapped_variants(slots, field, &field_scope, &key)?;
             }
         }
-        if slots.is_empty() {
-            fields.remove(&key);
+    }
+    for (key, slots) in localized {
+        if !slots.is_empty() && fields.insert(key.clone(), slots).is_some() {
+            return Err(format!("multiple localized form members for {key}"));
         }
+    }
+    Ok(())
+}
+
+fn read_wrapped_variants(
+    slots: &mut BTreeMap<String, String>,
+    field: &XmlElement,
+    scope: &NamespaceScope<'_>,
+    key: &str,
+) -> Result<(), String> {
+    for item in children(field) {
+        if item.name().local() != "item" || !scope.matches(item, Some(DESIGNER_DATA_CORE)) {
+            return Err(format!("unexpected localized item in {key}"));
+        }
+        save_pair(
+            slots,
+            item,
+            TranslationSourceFormat::DesignerXml,
+            &scope.with_element(item),
+            key,
+        )?;
     }
     Ok(())
 }
@@ -647,12 +735,16 @@ fn add_fields(
 fn save_pair(
     slots: &mut BTreeMap<String, String>,
     container: &XmlElement,
-    lang_tag: &str,
-    text_tag: &str,
+    format: TranslationSourceFormat,
+    scope: &NamespaceScope<'_>,
     key: &str,
 ) -> Result<(), String> {
+    let (lang_tag, text_tag, namespace) = match format {
+        TranslationSourceFormat::Edt => ("key", "value", None),
+        TranslationSourceFormat::DesignerXml => ("lang", "content", Some(DESIGNER_DATA_CORE)),
+    };
     let mut elements = children(container).peekable();
-    if elements.peek().is_none() {
+    if format == TranslationSourceFormat::Edt && elements.peek().is_none() {
         return Ok(());
     }
     let (mut lang, mut text) = (None, None);
@@ -663,6 +755,9 @@ fn save_pair(
             tag if tag == text_tag => &mut text,
             _ => continue,
         };
+        if !scope.matches(element, namespace) {
+            return Err(format!("unexpected namespace for localized {tag} in {key}"));
+        }
         if selected.replace(element).is_some() {
             return Err(format!("multiple localized {tag} elements in {key}"));
         }
@@ -684,18 +779,18 @@ fn save_pair(
     Ok(())
 }
 
-fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+pub(crate) fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     element.children().iter().filter_map(|node| match node {
         XmlNode::Element(element) => Some(element),
         _ => None,
     })
 }
 
-fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+pub(crate) fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
     children(element).find(|candidate| candidate.name().local() == name)
 }
 
-fn leaf_text(element: &XmlElement) -> Result<String, String> {
+pub(crate) fn leaf_text(element: &XmlElement) -> Result<String, String> {
     let mut text = String::new();
     for node in element.children() {
         match node {
