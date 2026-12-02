@@ -120,3 +120,11 @@ SHALL refuse before publishing any operation.
 - **WHEN** an envelope has a complete implemented typed planner
 - **THEN** all sixteen SI rows, native names and physical schema consequences SHALL match that case's independent native reference
 - **AND** the same typed output SHALL be consumed by each supported backend without invoking a native process.
+
+#### Scenario: Initial filter criteria with represented physical member content
+
+- **GIVEN** closed initial descriptors for filter criteria and their referenced catalog/document attributes including tabular attributes
+- **WHEN** the planner binds those members to their verified owners and compatible type patterns
+- **THEN** filter membership and owner/member mappings SHALL follow the measured native order and preserve each actual member pattern
+- **AND** the initial physical plan SHALL allocate and declare the measured additional indexes once per member while preserving explicit metadata indexes
+- **AND** an unresolved, ambiguous or incompatible member SHALL refuse before publishing any operation.

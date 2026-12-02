@@ -22,7 +22,9 @@
 //! the object (`Description`, or `Code` when there is none, and `ID`, `Marked`; `Date_Time`, `ID`, `Marked`
 //! for a document, whose `ByDocDate` also lists the field).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_restructure::service_cache::filter_service_cache::BY_FIELD_KIND;
+use std::collections::BTreeSet;
 
 use crate::brace_list;
 use crate::metadata_model::brace::Brace;
@@ -34,7 +36,7 @@ use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::catalog::type_entries;
 use crate::restructure::common::CommonAttributes;
 use crate::restructure::names::DbNames;
-use crate::restructure::schema::{FieldEntry, TypeEntry};
+use crate::restructure::schema::{FieldEntry, SqlType, TypeEntry, field_columns};
 
 /// Catalog or document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +220,23 @@ fn field(name: &str, nullable: bool, types: Vec<TypeEntry>) -> Brace {
     FieldEntry::new(name, nullable, types).to_brace()
 }
 
+/// A filter criterion always implies a physical index. The platform rejects
+/// unlimited strings and storage values as filter members; reject every LOB
+/// component after lowering the logical field, including composite fields.
+fn verify_filter_key(entry: &FieldEntry, name: &str) -> Result<()> {
+    let indexable = field_columns(entry)?.iter().all(|column| {
+        !matches!(
+            column.sql_type,
+            SqlType::VarBinaryMax | SqlType::NVarCharMax
+        )
+    });
+    ensure!(
+        indexable,
+        "filter content physical key {name} contains an unindexable unlimited field"
+    );
+    Ok(())
+}
+
 fn one(tag: &str, a: u64, b: u64, reference: &str, k: i64) -> Vec<TypeEntry> {
     vec![TypeEntry::new(tag, a, b, reference, k)]
 }
@@ -395,6 +414,15 @@ impl Layout {
 
 /// The entry of the object's main table with its sub-tables.
 pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
+    main_entry_with_filter_indexes(input, &BTreeSet::new())
+}
+
+/// The initial descriptor traversal can supply additional physical indexes
+/// from bound filter-criterion content. It does not alter metadata Indexing.
+pub(crate) fn main_entry_with_filter_indexes(
+    input: &EntryInput<'_>,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<Brace> {
     let kind = input.kind;
     let facts = input.facts;
     let members = input.members;
@@ -575,13 +603,32 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             );
         let types = attribute_types(attribute, input.refs)?;
         let mode = attribute.indexing.unwrap_or(0);
-        fields.push(field(&name, nullable, types));
+        let entry = FieldEntry::new(&name, nullable, types);
+        if filter_indexes.contains(&attribute.uuid) {
+            verify_filter_key(&entry, &name)?;
+        }
+        fields.push(entry.to_brace());
         let others: Vec<String> = additional
             .iter()
             .filter(|other| **other != name)
             .cloned()
             .collect();
         layout.field_indexes(&name, mode, &others, &mut declared)?;
+        if mode == 0 && filter_indexes.contains(&attribute.uuid) {
+            // A criterion alone declares just the plain index, including
+            // hierarchical or subordinate catalogs. Documents use their
+            // separately allocated native ByField identity.
+            let index_name = if kind == Kind::Document {
+                let number = input
+                    .names
+                    .number_of(&attribute.uuid, BY_FIELD_KIND)
+                    .context("initial filter document index has no DBNames number")?;
+                format!("{BY_FIELD_KIND}{number}")
+            } else {
+                format!("{BY_FIELD_KIND}{name}")
+            };
+            declared.push(index(&index_name, true, &[&name, "ID"]));
+        }
         if kind == Kind::Document && mode == 2 {
             date_extra.push(name);
         }
@@ -625,7 +672,14 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
     // the sub-tables
     let mut subtables: Vec<Brace> = Vec::new();
     for section in &members.sections {
-        subtables.push(subtable(input.names, input.refs, kind, &table, section)?);
+        subtables.push(subtable_with_filter_indexes(
+            input.names,
+            input.refs,
+            kind,
+            &table,
+            section,
+            filter_indexes,
+        )?);
     }
 
     Ok(Brace::List(vec![
@@ -653,6 +707,17 @@ pub fn subtable(
     kind: Kind,
     owner: &str,
     section: &SectionMember,
+) -> Result<Brace> {
+    subtable_with_filter_indexes(names, refs, kind, owner, section, &BTreeSet::new())
+}
+
+fn subtable_with_filter_indexes(
+    names: &DbNames,
+    refs: &RefTables,
+    kind: Kind,
+    owner: &str,
+    section: &SectionMember,
+    filter_indexes: &BTreeSet<String>,
 ) -> Result<Brace> {
     let number = names
         .number_of(&section.uuid, "VT")
@@ -694,8 +759,17 @@ pub fn subtable(
                 section.name
             );
         }
-        fields.push(field(&name, false, types));
+        let entry = FieldEntry::new(&name, false, types);
+        if filter_indexes.contains(&attribute.uuid) {
+            verify_filter_key(&entry, &name)?;
+        }
+        fields.push(entry.to_brace());
         match attribute.indexing.unwrap_or(0) {
+            0 if filter_indexes.contains(&attribute.uuid) => declared.push(index(
+                &format!("{BY_FIELD_KIND}{name}"),
+                false,
+                &[&name, "ID"],
+            )),
             0 => {}
             // the index of a sub-table is not unique (its key is the row of the owner, not the field)
             1 => declared.push(index(&format!("ByField{name}"), false, &[&name, "ID"])),

@@ -1,5 +1,4 @@
-//! Initial empty-content filter criteria. Nonempty Content additionally
-//! binds physical index structures and requires a separate measured plan.
+//! Initial filter criteria and their bound physical member mappings.
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -8,7 +7,7 @@ use ibcmd_metadata_model::metadata_model::{
     common::{Header, Localized},
     export::ObjectNames,
     native_text,
-    types::type_pattern,
+    types::{object_uuid, type_pattern},
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -18,12 +17,14 @@ use ibcmd_restructure::{
 use uuid::Uuid;
 
 use crate::restructure::caches::{
+    members::Member,
     names_tables::{Entry as NameEntry, NamesTables},
     order::iteration_order,
     root::{Collection, kind_of_class},
     synonyms::Synonyms,
     type_index::{Entry as TypeEntry, Section, TypeSlot},
 };
+use crate::restructure::create::Created;
 
 pub(super) struct Filter {
     pub owner: String,
@@ -31,7 +32,104 @@ pub(super) struct Filter {
     pub slots: Vec<TypeSlot>,
     pub use_standard_commands: bool,
     pattern: Brace,
+    content: Vec<String>,
     presentations: Vec<(&'static str, Localized)>,
+}
+
+/// An explicitly referenced attribute of a physical owner. The member's
+/// pattern is retained independently of the filter's own pattern.
+struct BoundMember<'a> {
+    owner: &'a str,
+    section: Option<&'a str>,
+    member: &'a Member,
+}
+
+pub(super) struct ContentPlan<'a> {
+    /// Shared physical consequence; one additional index per member at most.
+    pub indexes: BTreeSet<String>,
+    /// Per-criterion mappings, in the physical descriptor traversal order.
+    records: BTreeMap<String, Vec<BoundMember<'a>>>,
+}
+
+pub(super) fn bind_content<'a>(
+    filters: &[Filter],
+    created: &'a [Created],
+) -> Result<ContentPlan<'a>> {
+    let mut requested = BTreeMap::<&str, Vec<&Filter>>::new();
+    for filter in filters {
+        let mut unique = BTreeSet::new();
+        for id in &filter.content {
+            ensure!(
+                unique.insert(id.as_str()),
+                "duplicated filter content member {id}"
+            );
+            requested.entry(id.as_str()).or_default().push(filter);
+        }
+    }
+    let mut plan = ContentPlan {
+        indexes: BTreeSet::new(),
+        records: BTreeMap::new(),
+    };
+    for item in created {
+        let members = item
+            .members
+            .attributes
+            .iter()
+            .map(|member| (None, member))
+            .chain(item.members.sections.iter().flat_map(|section| {
+                section
+                    .attributes
+                    .iter()
+                    .map(move |member| (Some(section.uuid.as_str()), member))
+            }));
+        for (section, member) in members {
+            let Some(criteria) = requested.get(member.uuid.as_str()) else {
+                continue;
+            };
+            ensure!(
+                plan.indexes.insert(member.uuid.clone()),
+                "ambiguous filter content member {}",
+                member.uuid
+            );
+            for filter in criteria {
+                ensure!(
+                    patterns_overlap(&filter.pattern, &member.pattern)?,
+                    "filter {} has incompatible type for member {}",
+                    filter.owner,
+                    member.uuid
+                );
+                plan.records
+                    .entry(filter.owner.clone())
+                    .or_default()
+                    .push(BoundMember {
+                        owner: item.uuid.as_str(),
+                        section,
+                        member,
+                    });
+            }
+        }
+    }
+    ensure!(
+        requested.keys().all(|id| plan.indexes.contains(*id)),
+        "filter content requires a represented physical attribute"
+    );
+    Ok(plan)
+}
+
+fn patterns_overlap(filter: &Brace, member: &Brace) -> Result<bool> {
+    let (filter_tag, selected) = filter
+        .as_list()
+        .and_then(|items| items.split_first())
+        .context("filter type pattern")?;
+    let (member_tag, actual) = member
+        .as_list()
+        .and_then(|items| items.split_first())
+        .context("member type pattern")?;
+    ensure!(
+        filter_tag == &Brace::str("Pattern") && member_tag == filter_tag,
+        "unrepresented filter/member pattern envelope"
+    );
+    Ok(selected.iter().any(|pattern| actual.contains(pattern)))
 }
 
 pub(super) fn decode(
@@ -88,11 +186,20 @@ pub(super) fn decode(
         .object()?
         .child("Properties")
         .context("filter criterion properties")?;
+    let content_node = props.child("Content").context("filter criterion content")?;
+    let mut content = Vec::new();
+    content.try_reserve_exact(content_node.children.len())?;
+    for item in content_node.children_named("Item") {
+        let id = object_uuid(item.text.trim(), context)?;
+        ensure!(
+            crate::text::is_uuid_text(&id) && !Uuid::parse_str(&id)?.is_nil(),
+            "invalid filter content member identity"
+        );
+        content.push(id.to_ascii_lowercase());
+    }
     ensure!(
-        props
-            .child("Content")
-            .is_some_and(|content| content.children.is_empty()),
-        "nonempty filter criterion content requires a physical index plan"
+        content.len() == content_node.children.len(),
+        "unrepresented filter content item"
     );
     ensure!(
         ["DefaultForm", "AuxiliaryForm"].iter().all(|property| props
@@ -139,6 +246,7 @@ pub(super) fn decode(
         slots,
         use_standard_commands,
         pattern,
+        content,
         presentations,
     })
 }
@@ -148,6 +256,7 @@ pub(super) fn decode(
 /// the normal native hash iteration order.
 pub(super) fn append(
     filters: &[Filter],
+    content: &ContentPlan<'_>,
     root: &[Collection],
     sections: &mut Vec<Section>,
     names: &mut NamesTables,
@@ -177,18 +286,57 @@ pub(super) fn append(
     );
     let count = i64::try_from(filters.len()).context("filter criterion count overflow")?;
     let mut items = vec![Brace::num(count)];
-    items.try_reserve_exact(
-        filters
-            .len()
-            .checked_mul(4)
-            .context("filter cache length overflow")?,
-    )?;
+    // Each criterion contributes its three header tokens and final pattern;
+    // each member contributes one hash key and five mapping tokens.
+    let slots = filters
+        .iter()
+        .try_fold(0usize, |total, filter| {
+            total
+                .checked_add(4)?
+                .checked_add(filter.content.len().checked_mul(6)?)
+        })
+        .context("filter cache length overflow")?;
+    items.try_reserve_exact(slots)?;
     names.entries.try_reserve_exact(filters.len())?;
     for owner in &collection.objects {
         let filter = by_owner
             .get(owner.as_str())
             .context("root filter has no verified descriptor")?;
-        items.extend([Brace::atom(owner), Brace::num(0), Brace::num(0)]);
+        let records = content
+            .records
+            .get(owner)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        ensure!(
+            records.len() == filter.content.len(),
+            "incomplete filter content mapping"
+        );
+        let member_count =
+            i64::try_from(filter.content.len()).context("filter member count overflow")?;
+        items.push(Brace::atom(owner));
+        items.push(Brace::num(member_count));
+        items.extend(
+            iteration_order(filter.content.iter().map(String::as_str))?
+                .into_iter()
+                .map(Brace::atom),
+        );
+        items.push(Brace::num(member_count));
+        for record in records {
+            let mut section_ref = vec![Brace::num(layout::MEMBER_REFERENCE_TAG)];
+            if let Some(section) = record.section {
+                section_ref.push(Brace::atom(section));
+            }
+            items.extend([
+                Brace::atom(record.owner),
+                Brace::num(layout::MEMBER_MAPPING_COUNT),
+                Brace::List(vec![
+                    Brace::num(layout::MEMBER_REFERENCE_TAG),
+                    Brace::atom(&record.member.uuid),
+                ]),
+                Brace::List(section_ref),
+                record.member.pattern.clone(),
+            ]);
+        }
         names.entries.push(NameEntry {
             name: format!("{}.{}", layout::KIND, filter.name),
             russian_name: format!("{}.{}", layout::RUSSIAN_KIND, filter.name),

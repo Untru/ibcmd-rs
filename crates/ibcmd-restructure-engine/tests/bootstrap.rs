@@ -269,6 +269,12 @@ fn member_source_input(
                         )
                         .into_bytes();
                 }
+                if matches!(
+                    members.filter_criteria,
+                    Some(filter_criteria::Mode::ContentUnlimited)
+                ) {
+                    attr = attr.replace("<v8:Length>12</v8:Length>", "<v8:Length>0</v8:Length>");
+                }
                 let text = String::from_utf8(xml).unwrap();
                 xml = if text.contains("<ChildObjects/>") {
                     text.replace(
