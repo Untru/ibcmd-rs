@@ -53,3 +53,18 @@ Remaining resource frontiers include public intake/CF selection, intermediate
 scalar and family body models, canonical model/intake validation allocations,
 and the old ModuleContainer importer's legacy reader/owned decoding. This
 increment neither bypasses their validation nor calls the whole route unlimited.
+
+The subsequent DEFLATE correction preserves actual output-reserve failures as
+StorageBuildError::AllocationFailed through special-row and bootstrap adapters.
+Previously IO OutOfMemory from the checked compressor became Deflate and then
+family_compiler_rejected. An isolated one-shot allocator regression now exercises
+the actual 8-byte raw sink and 24-byte public root/bootstrap output failures;
+bootstrap must return resource_exhausted with the typed origin. Its tiny fixture
+uses a measured test-only callback checkpoint and verifies the actual single
+reserve hit. Initial import/type compilation errors and an exploratory fault at
+an unrelated later allocation are excluded from RED evidence. The permanent
+runtime RED asserts the actual Deflate and family_compiler_rejected failures.
+Other IO kinds and the original cancellation cause retain their classifications;
+bounded compression and compressed bytes are unchanged. Production unsafe and
+lint/dependency policies are unchanged. Large boundary runs need no repetition
+for this error-only adapter correction; final integrated CI remains mandatory.

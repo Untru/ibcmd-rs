@@ -1435,13 +1435,23 @@ fn raw_deflate_with_policy(
         Compression::best(),
         &mut || check().map_err(Into::into),
     )
-    .map_err(|error| match error.downcast::<StorageBuildError>() {
+    .map_err(checked_deflate_error)
+}
+
+fn checked_deflate_error(error: anyhow::Error) -> SpecialEntryBuildError {
+    match error.downcast::<StorageBuildError>() {
         Ok(error) => SpecialEntryBuildError::Storage(error),
         Err(error) => match error.downcast::<io::Error>() {
+            Ok(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                SpecialEntryBuildError::Storage(StorageBuildError::AllocationFailed {
+                    resource: "bootstrap raw deflate output",
+                    reason: error.to_string(),
+                })
+            }
             Ok(error) => SpecialEntryBuildError::Deflate(error),
             Err(error) => SpecialEntryBuildError::Deflate(io::Error::other(error.to_string())),
         },
-    })
+    }
 }
 
 pub(crate) fn allocation(
@@ -1681,6 +1691,25 @@ mod tests {
 
     fn profile() -> SpecialEntryProfile {
         SpecialEntryProfile::fixture("platform-8.3.27.1989", 80_327)
+    }
+
+    #[test]
+    fn checked_deflate_error_preserves_other_io_and_original_cancellation() {
+        for kind in [
+            io::ErrorKind::WriteZero,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::Other,
+        ] {
+            let mapped = checked_deflate_error(io::Error::new(kind, "original IO cause").into());
+            let SpecialEntryBuildError::Deflate(error) = mapped else {
+                panic!("non-resource IO became a resource error: {mapped}");
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), "original IO cause");
+        }
+        let original = StorageBuildError::Interrupted("original cancellation".into());
+        let mapped = checked_deflate_error(original.clone().into());
+        assert!(matches!(mapped, SpecialEntryBuildError::Storage(error) if error == original));
     }
 
     #[test]
