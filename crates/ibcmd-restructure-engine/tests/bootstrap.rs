@@ -318,9 +318,7 @@ fn member_source_input(
             &mut configuration,
             &mut files,
             all,
-            members.exchange_owned_fields,
-            members.exchange_edge_fields,
-            members.exchange_invalid_section_index,
+            &members,
         );
         files[0].1 = Arc::new(configuration.clone());
     }

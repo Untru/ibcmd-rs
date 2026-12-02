@@ -6,10 +6,11 @@ pub(super) fn extend_source(
     configuration: &mut Vec<u8>,
     files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
     all: bool,
-    owned_fields: bool,
-    edge_fields: bool,
-    invalid_section_index: bool,
+    members: &MemberSource,
 ) {
+    let owned_fields = members.exchange_owned_fields;
+    let edge_fields = members.exchange_edge_fields;
+    let invalid_section_index = members.exchange_invalid_section_index;
     let platform = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
         BootstrapProfile::Platform85 => "8.5.1.1529",
@@ -214,8 +215,7 @@ fn exchange_plan_refuses_indexed_unlimited_section_field() {
         Some(ibcmd_restructure::initial::InitialDateTime::new([2026, 12, 2, 12, 0, 0]).unwrap());
     let error =
         ibcmd_restructure_engine::restructure::bootstrap::plan_with_clock(&input, &opts, clock)
-            .err()
-            .expect("indexed unlimited section must be refused");
+            .expect_err("indexed unlimited section must be refused");
     assert!(
         format!("{error:#}").contains("unindexable unlimited field"),
         "{error:#}"
@@ -236,6 +236,7 @@ fn exchange_plan_refuses_inconsistent_counted_collections_and_based_on() {
             MemberSource {
                 exchange_plans: Some(false),
                 exchange_owned_fields: true,
+                common_attributes: Some(common_attributes::Mode::Automatic),
                 ..Default::default()
             },
         );
@@ -315,12 +316,15 @@ fn exchange_plan_refuses_inconsistent_counted_collections_and_based_on() {
                 .staged_rows
                 .insert(id.clone(), deflate(&serialize_row(&changed)).unwrap());
             regenerate_versions(&mut candidate);
-            if ibcmd_restructure_engine::restructure::bootstrap::plan_with_clock(
+            match ibcmd_restructure_engine::restructure::bootstrap::plan_with_clock(
                 &candidate, &opts, clock,
-            )
-            .is_ok()
-            {
-                admitted.push(case);
+            ) {
+                Ok(_) => admitted.push(case),
+                Err(error) if case == 5 => assert!(
+                    format!("{error:#}").contains("malformed exchange plan BasedOn"),
+                    "{error:#}"
+                ),
+                Err(_) => {}
             }
         }
         assert!(

@@ -240,6 +240,9 @@ pub fn plan_with_clock(
                 .get(object)
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let tree = parse_row(&row_bytes(blob))?;
+            if kind == exchange_plans::KIND {
+                exchange_plans::validate_wire(&tree)?;
+            }
             let names = object_names(kind, &tree)?;
             ensure!(
                 names.uuid == *object,

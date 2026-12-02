@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::restructure::caches::{
-    facts::ObjectFacts, members::Members, plan::reference_type_slots,
+    facts::ObjectFacts,
+    members::Members,
+    plan::reference_type_slots,
+    slots::{RecordMap, owner_record},
 };
 
 pub(super) const KIND: &str = EXCHANGE_PLAN_KIND;
@@ -39,13 +42,26 @@ pub(super) struct ExchangePlan {
     code_variable: bool,
 }
 
+/// Check counted descriptor envelopes and the unsupported reference list
+/// before any permissive export/name-index reader can consume them.
+pub(super) fn validate_wire(tree: &Brace) -> Result<()> {
+    validate_complete_member_collections(KIND, tree)?;
+    let (record, tag) = owner_record(tree)?;
+    let map = RecordMap::new(KIND, tag)?;
+    ensure!(
+        map.slot(record, "BasedOn")? == &Brace::List(vec![Brace::num(0), Brace::num(0)]),
+        "unmeasured or malformed exchange plan BasedOn service consequences"
+    );
+    Ok(())
+}
+
 pub(super) fn decode(
     blob: &[u8],
     content: Option<&[u8]>,
     context: &ExportContext,
 ) -> Result<ExchangePlan> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
-    validate_complete_member_collections(KIND, &tree)?;
+    validate_wire(&tree)?;
     decode_object(KIND, &tree, context)?;
     let facts = ObjectFacts::parse(KIND, &tree)?;
     let members = Members::parse(KIND, &tree)?;
@@ -119,10 +135,8 @@ pub(super) fn decode(
         _ => anyhow::bail!("invalid DistributedInfoBase flag"),
     };
     ensure!(
-        facts.number("DataHistory")? == 0
-            && facts.number("IncludeConfigurationExtensions")? == 0
-            && facts.slot("BasedOn")? == &Brace::List(vec![Brace::num(0), Brace::num(0)]),
-        "unmeasured exchange plan history, extension or based-on service consequences"
+        facts.number("DataHistory")? == 0 && facts.number("IncludeConfigurationExtensions")? == 0,
+        "unmeasured exchange plan history or extension service consequences"
     );
     let code_length = u32::try_from(facts.number("CodeLength")?)?;
     let description_length = u32::try_from(facts.number("DescriptionLength")?)?;
