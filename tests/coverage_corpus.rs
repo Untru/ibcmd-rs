@@ -2341,6 +2341,11 @@ fn planner_service_ids_include_native_reserved_actions_panel() {
     .unwrap();
     let exported = cf_export(&cf, &temp.0.join("out"), "2.21").unwrap();
     let native = read_tree(&set.join("native"));
+    // The native navigation corpus includes the combined clear-marks/MainTable witness.
+    assert!(
+        native.contains_key("CommonForms/CovTableClearMarksWithMainTable/Ext/Form.xml"),
+        "missing native clear-marks/MainTable form witness"
+    );
     let mut compared = 0;
     for (path, bytes) in native
         .iter()
@@ -2353,7 +2358,7 @@ fn planner_service_ids_include_native_reserved_actions_panel() {
         );
         compared += 1;
     }
-    assert_eq!(compared, 12);
+    assert_eq!(compared, 13);
 }
 
 /// English-script configurations serialize built-in DCS setting names in
