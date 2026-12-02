@@ -671,7 +671,10 @@ mod tests {
         let pid = child.id();
         assert!(child.wait()?.success());
         let error = require_live_listener_handle(child.as_raw_handle(), pid).unwrap_err();
-        assert_eq!(error.downcast_ref::<ListenerOwnerExited>().unwrap().0, pid);
+        assert_eq!(
+            error.downcast_ref::<ListenerOwnerUnavailable>().unwrap().0,
+            pid
+        );
         Ok(())
     }
 
