@@ -81,7 +81,8 @@ impl Collation {
     /// `c - 0x57`).
     ///
     /// `ru_RU`: a digit is `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
-    /// whatever its case; `-` is `06 10`, `_` `06 0C`, `.` `09`, `/` `0B 67`.
+    /// whatever its case; `-` is `06 10`, `_` `06 0C`, `.` `09`, `/` `0B 67`,
+    /// `{` `0A B7`, `}` `0A B9`.
     fn push_primary(self, c: char, key: &mut Vec<u8>) -> bool {
         if !verified_char(c) {
             return false;
@@ -106,6 +107,8 @@ impl Collation {
                 '_' => key.extend_from_slice(&[0x06, 0x0C]),
                 '.' => key.push(0x09),
                 '/' => key.extend_from_slice(&[0x0B, 0x67]),
+                '{' => key.extend_from_slice(&[0x0A, 0xB7]),
+                '}' => key.extend_from_slice(&[0x0A, 0xB9]),
                 _ => return false,
             },
         }
@@ -114,10 +117,34 @@ impl Collation {
 }
 
 /// Characters whose weights were checked byte for byte against native
-/// indexes: digits, Latin letters, `-`, `.`, `/` and `_`. Other characters
+/// indexes: digits, Latin letters, `-`, `.`, `/`, `_`, `{` and `}`. Other characters
 /// are refused instead of guessed.
 fn verified_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_')
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_' | '{' | '}')
+}
+
+/// Complete secondary-strength sort key of a measured case-insensitive text
+/// value. Ends with `00`; an empty value has just `01 00`. The caller owns
+/// the physical field/key capacity (ordinary fields are not FILENAME).
+pub(crate) fn append_text_key(collation: Collation, text: &str, key: &mut Vec<u8>) -> Result<()> {
+    for c in text.chars() {
+        if !collation.push_primary(c, key) {
+            return Err(Error::Refused(format!(
+                "Строка «{text}»: символ {c:?} вне проверенной коллации ключа индекса"
+            )));
+        }
+    }
+    key.push(0x01);
+    let mut remaining = text.encode_utf16().count();
+    while remaining > SECONDARY_RUN {
+        key.push(SECONDARY_COMMON + SECONDARY_RUN as u8);
+        remaining -= SECONDARY_RUN;
+    }
+    if remaining != 0 {
+        key.push(SECONDARY_COMMON + (remaining - 1) as u8);
+    }
+    key.push(0x00);
+    Ok(())
 }
 
 /// The 392-byte key of a CONFIG-family row: the name's primary weights, `01`,
@@ -130,21 +157,7 @@ pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result
         )));
     }
     let mut key = Vec::with_capacity(CONFIG_KEY_LEN);
-    for c in file_name.chars() {
-        if !collation.push_primary(c, &mut key) {
-            return Err(Error::Refused(format!(
-                "Имя строки «{file_name}»: символ {c:?} вне проверенной коллации ключа индекса"
-            )));
-        }
-    }
-    key.push(0x01);
-    let mut remaining = count;
-    while remaining > SECONDARY_RUN {
-        key.push(SECONDARY_COMMON + SECONDARY_RUN as u8);
-        remaining -= SECONDARY_RUN;
-    }
-    key.push(SECONDARY_COMMON + (remaining - 1) as u8);
-    key.push(0x00);
+    append_text_key(collation, file_name, &mut key)?;
     key.extend_from_slice(&crate::record::pack_decimal(part_no as u64, 10));
     if key.len() > CONFIG_KEY_LEN {
         return Err(Error::Refused(format!(
@@ -700,6 +713,34 @@ mod tests {
             &[0x01, 0x2a, 0x00, 0x10, 0, 0, 0, 0, 0x10]
         );
         assert_eq!(k.len(), CONFIG_KEY_LEN);
+    }
+
+    #[test]
+    fn braced_service_name_uses_measured_posix_weights() {
+        // Full public Coverage 8.3.27.2214 and 8.5.1.1529 FILES keys
+        // independently establish these brace weights, including their order.
+        let key = config_key(Collation::Posix, "{ABC}", 0).unwrap();
+        assert_eq!(
+            &key[..16],
+            &[
+                0x28, 0x3f, 0x24, 0x28, 0x25, 0x28, 0x26, 0x28, 0x27, 0x28, 0x3f, 0x26, 0x01, 0x09,
+                0x00, 0x10
+            ]
+        );
+        assert!(key[16..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn braced_service_name_uses_measured_russian_weights() {
+        // Same Coverage CFs, independently created under ru_RU on both platforms.
+        let key = config_key(Collation::Russian, "{ABC}", 0).unwrap();
+        assert_eq!(
+            &key[..11],
+            &[
+                0x0a, 0xb7, 0x27, 0x29, 0x2b, 0x0a, 0xb9, 0x01, 0x09, 0x00, 0x10
+            ]
+        );
+        assert!(key[11..].iter().all(|byte| *byte == 0));
     }
 
     #[test]

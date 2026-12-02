@@ -568,13 +568,7 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
                     component.length.min(field.length)
                 };
                 let text: std::string::String = value.chars().take(length as usize).collect();
-                let encoded = index::config_key(collation, &text, 0)?;
-                let end = encoded
-                    .iter()
-                    .position(|b| *b == 1)
-                    .ok_or_else(|| corrupt("missing collation separator"))?
-                    + 3;
-                key.extend_from_slice(&encoded[..end]);
+                index::append_text_key(collation, &text, &mut key)?;
                 capacity += length as usize * 3 + 2;
             }
             _ => {
@@ -845,4 +839,94 @@ pub(crate) fn binary_bytes(rows: &[Row]) -> u64 {
             _ => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IndexField;
+
+    fn indexed_text(length: u32, kind: FieldKind) -> Table {
+        let definition = IndexDefinition {
+            name: "BYTEXT".into(),
+            unique: true,
+            fields: vec![
+                IndexField {
+                    name: "VALUE".into(),
+                    length,
+                },
+                IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                },
+            ],
+        };
+        Table {
+            name: "TESTDATA".into(),
+            fields: vec![
+                Field {
+                    name: "VALUE".into(),
+                    kind,
+                    nullable: false,
+                    length,
+                    precision: 0,
+                    case_insensitive: true,
+                },
+                Field {
+                    name: "ID".into(),
+                    kind: FieldKind::Binary,
+                    nullable: false,
+                    length: 16,
+                    precision: 0,
+                    case_insensitive: false,
+                },
+            ],
+            index_names: vec![definition.name.clone()],
+            indexes: vec![definition],
+            records_page: 0,
+            blob_page: 0,
+            index_page: 0,
+        }
+    }
+
+    #[test]
+    fn empty_indexed_text_preserves_the_next_component() {
+        // Native exchange-plan self-node CODE/DESCRIPTION keys contain 01 00,
+        // immediately followed by the record identity, then zero padding.
+        for kind in [FieldKind::FixedString, FieldKind::VarString] {
+            for length in [9, 25] {
+                let table = indexed_text(length, kind);
+                let row = vec![String("".into()), Binary(vec![0x42; 16])];
+                let mut expected = vec![1, 0];
+                expected.extend_from_slice(&[0x42; 16]);
+                expected.resize(length as usize * 3 + 2 + 16, 0);
+                for collation in [Collation::Posix, Collation::Russian] {
+                    assert_eq!(
+                        key(&table, &table.indexes[0], &row, collation).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_text_preserves_all_secondary_runs_and_field_capacity() {
+        // The same measured secondary compression as CONFIG names, but an
+        // ordinary string field is not limited to the FILENAME field width.
+        for (length, secondary) in [(65, &[0x45, 0x05][..]), (130, &[0x45, 0x45, 0x06][..])] {
+            let table = indexed_text(length, FieldKind::VarString);
+            let row = vec![String("A".repeat(length as usize)), Binary(vec![0x42; 16])];
+            let mut expected = [0x28, 0x25].repeat(length as usize);
+            expected.push(1);
+            expected.extend_from_slice(secondary);
+            expected.push(0);
+            expected.extend_from_slice(&[0x42; 16]);
+            expected.resize(length as usize * 3 + 2 + 16, 0);
+            assert_eq!(
+                key(&table, &table.indexes[0], &row, Collation::Posix).unwrap(),
+                expected
+            );
+        }
+    }
 }
