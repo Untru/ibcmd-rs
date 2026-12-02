@@ -806,6 +806,8 @@ fn subtable_with_filter_indexes(
         let entry = FieldEntry::new(&name, false, types);
         if filter_indexes.contains(&attribute.uuid) {
             verify_filter_key(&entry, &name)?;
+        } else if attribute.indexing.unwrap_or(0) != 0 {
+            verify_index_key(&entry, &name, "indexed section attribute")?;
         }
         fields.push(entry.to_brace());
         match attribute.indexing.unwrap_or(0) {

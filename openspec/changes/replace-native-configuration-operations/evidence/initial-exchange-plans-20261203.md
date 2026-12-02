@@ -83,6 +83,28 @@ MSSQL end-to-end XML import parity.
   are not new compatibility policies; see the exact baseline diff for the
   two replaced hashes. Other baseline records are retained unchanged.
 
+### Independent review corrections
+
+The independent review of `4226a38d7e746f3471d91e2e2d9151634d401811`
+found four admission gaps; sealed review SHA-256
+`45b55527891fb4b15c3aaaf474498a4d378bc1c2ba13e0333c6174c76aff0122`.
+Regression cases first failed on the reviewed revision: eight generated
+identity/XDTO cases were admitted, an indexed unlimited section column
+was admitted, and six inconsistent counted-collection/BasedOn cases were
+admitted. The fixes validate all generated pairs from the schema-owned name
+reader (both owner and section), identity disjointness and reserved type
+sets, XDTO type/property NCNames, all direct and nested member collection
+cardinalities, and the exact empty BasedOn wire shape. Explicitly indexed
+section fields now use the same physical-key guard as ordinary attributes.
+All seven ExchangePlan regression tests passed after these corrections.
+
+Read-only replay rebuilt after the corrections (executable SHA-256
+`abe0ac0978bee1d22b9065e573da536076b36ae07b5d1e712915db8f4ff5e5d5`):
+all 21 admitted controls still produce the same exact replay reports;
+the single malformed native counter is still refused with the same report
+SHA-256 `507d5772eb67ec68904c27e4ba9aca587826a39279757b11c466fc863a99a3`.
+The basic and additional replay SHA-256 values above are unchanged.
+
 ## Still open
 
 The four complete Coverage preflights (original/Russian profiles on both

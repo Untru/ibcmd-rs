@@ -8,6 +8,7 @@ pub(super) fn extend_source(
     all: bool,
     owned_fields: bool,
     edge_fields: bool,
+    invalid_section_index: bool,
 ) {
     let platform = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
@@ -78,10 +79,19 @@ pub(super) fn extend_source(
                     children.push_str(&attribute);
                 }
             }
-            children.push_str(
-                &section_xml("ExchangePlans", "CovTemplate", 0x817100, 5, false)
-                    .replace("DocumentTabularSection", "ExchangePlanTabularSection"),
-            );
+            let section = section_xml("ExchangePlans", "CovTemplate", 0x817100, 5, false)
+                .replace("DocumentTabularSection", "ExchangePlanTabularSection");
+            let section = if invalid_section_index {
+                section
+                    .replace("<v8:Length>12</v8:Length>", "<v8:Length>0</v8:Length>")
+                    .replace(
+                        "<Indexing>DontIndex</Indexing>",
+                        "<Indexing>Index</Indexing>",
+                    )
+            } else {
+                section
+            };
+            children.push_str(&section);
             let mut text = String::from_utf8(bytes).unwrap();
             if edge_fields {
                 text = text.replace(
@@ -109,6 +119,215 @@ pub(super) fn extend_source(
         .unwrap()
         .replace("</ChildObjects>", &(children + "</ChildObjects>"))
         .into_bytes();
+}
+
+#[test]
+fn exchange_plan_refuses_aliased_generated_pairs_and_invalid_xdto_names() {
+    use ibcmd_metadata_model::metadata_model::{brace::parse_row_strict, export::object_names};
+    use ibcmd_restructure::{initial::InitialDateTime, service_cache::TYPE_SET_ORDER};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                exchange_plans: Some(false),
+                exchange_owned_fields: true,
+                ..Default::default()
+            },
+        );
+        let id = descriptor_names(&input, "ExchangePlan").remove(0);
+        let plain = String::from_utf8(inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+        let names =
+            object_names("ExchangePlan", &parse_row_strict(plain.as_bytes()).unwrap()).unwrap();
+        assert_eq!(names.types.len(), 7);
+        let root = &names.types[0];
+        let section = names
+            .types
+            .iter()
+            .find(|slot| slot.category == "TabularSection")
+            .unwrap();
+        let row = names
+            .types
+            .iter()
+            .find(|slot| slot.category == "TabularSectionRow")
+            .unwrap();
+        let mutations = [
+            plain.replace(&root.value_id, &root.type_id),
+            plain.replace(&root.value_id, &Uuid::nil().to_string()),
+            plain.replace(&section.value_id, &root.value_id),
+            plain.replace(&row.value_id, &section.value_id),
+            plain.replace(&row.value_id, TYPE_SET_ORDER[0]),
+            plain.replace(&row.value_id, &id),
+            plain.replace("\"CovTemplate\"", "\"Cov Template\""),
+            plain.replace("\"Rows\"", "\"1Rows\""),
+        ];
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let clock = Some(InitialDateTime::new([2026, 12, 2, 12, 0, 0]).unwrap());
+        let mut admitted = Vec::new();
+        for (case, mutated) in mutations.into_iter().enumerate() {
+            assert_ne!(mutated, plain);
+            let mut candidate = input.clone();
+            candidate
+                .staged_rows
+                .insert(id.clone(), deflate(mutated.as_bytes()).unwrap());
+            regenerate_versions(&mut candidate);
+            if ibcmd_restructure_engine::restructure::bootstrap::plan_with_clock(
+                &candidate, &opts, clock,
+            )
+            .is_ok()
+            {
+                admitted.push(case);
+            }
+        }
+        assert!(
+            admitted.is_empty(),
+            "{profile:?} admitted invalid generated identity or XDTO name cases {admitted:?}"
+        );
+    }
+}
+
+#[test]
+fn exchange_plan_refuses_indexed_unlimited_section_field() {
+    let profile = BootstrapProfile::Platform83;
+    let input = member_source_input(
+        profile,
+        false,
+        Some(1),
+        true,
+        MemberSource {
+            exchange_plans: Some(false),
+            exchange_owned_fields: true,
+            exchange_invalid_section_index: true,
+            ..Default::default()
+        },
+    );
+    let opts = BootstrapOptions {
+        profile,
+        ..options()
+    };
+    let clock =
+        Some(ibcmd_restructure::initial::InitialDateTime::new([2026, 12, 2, 12, 0, 0]).unwrap());
+    let error =
+        ibcmd_restructure_engine::restructure::bootstrap::plan_with_clock(&input, &opts, clock)
+            .err()
+            .expect("indexed unlimited section must be refused");
+    assert!(
+        format!("{error:#}").contains("unindexable unlimited field"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn exchange_plan_refuses_inconsistent_counted_collections_and_based_on() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row_strict, serialize_row};
+    use ibcmd_restructure::descriptor::{Coll, layout};
+    use ibcmd_restructure_engine::restructure::caches::slots::RecordMap;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                exchange_plans: Some(false),
+                exchange_owned_fields: true,
+                ..Default::default()
+            },
+        );
+        let id = descriptor_names(&input, "ExchangePlan").remove(0);
+        let tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+        let layout = layout("ExchangePlan").unwrap();
+        let attr_class = layout
+            .collections
+            .iter()
+            .find_map(|(class, c)| matches!(c, Coll::Children("Attribute", _)).then_some(*class))
+            .unwrap();
+        let section_class = layout
+            .collections
+            .iter()
+            .find_map(|(class, c)| matches!(c, Coll::TabularSections { .. }).then_some(*class))
+            .unwrap();
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let clock = Some(
+            ibcmd_restructure::initial::InitialDateTime::new([2026, 12, 2, 12, 0, 0]).unwrap(),
+        );
+        let mut admitted = Vec::new();
+        for case in 0..6 {
+            let mut changed = tree.clone();
+            let Brace::List(fields) = &mut changed else {
+                unreachable!()
+            };
+            if case == 0 {
+                fields[2] = Brace::num(fields.len() as i64 - 2);
+            } else if case == 1 || case == 2 {
+                let attr = fields
+                    .iter_mut()
+                    .find(|node| {
+                        node.as_list()
+                            .and_then(|list| list.first())
+                            .and_then(Brace::as_atom)
+                            == Some(attr_class)
+                    })
+                    .unwrap();
+                let Brace::List(values) = attr else {
+                    unreachable!()
+                };
+                values[1] = Brace::num(if case == 1 { 0 } else { values.len() as i64 });
+            } else if case == 3 || case == 4 {
+                let section = fields
+                    .iter_mut()
+                    .find(|node| {
+                        node.as_list()
+                            .and_then(|list| list.first())
+                            .and_then(Brace::as_atom)
+                            == Some(section_class)
+                    })
+                    .unwrap();
+                let Brace::List(section) = section else {
+                    unreachable!()
+                };
+                let Brace::List(item) = &mut section[2] else {
+                    unreachable!()
+                };
+                let Brace::List(attrs) = &mut item[2] else {
+                    unreachable!()
+                };
+                attrs[1] = Brace::num(if case == 3 { 0 } else { attrs.len() as i64 });
+            } else {
+                let Brace::List(owner) = &mut fields[1] else {
+                    unreachable!()
+                };
+                let tag = owner[0].as_atom().unwrap().parse().unwrap();
+                let map = RecordMap::new("ExchangePlan", tag).unwrap();
+                owner[map.names["BasedOn"]] =
+                    Brace::List(vec![Brace::num(0), Brace::num(0), Brace::num(7)]);
+            }
+            let mut candidate = input.clone();
+            candidate
+                .staged_rows
+                .insert(id.clone(), deflate(&serialize_row(&changed)).unwrap());
+            regenerate_versions(&mut candidate);
+            if ibcmd_restructure_engine::restructure::bootstrap::plan_with_clock(
+                &candidate, &opts, clock,
+            )
+            .is_ok()
+            {
+                admitted.push(case);
+            }
+        }
+        assert!(
+            admitted.is_empty(),
+            "{profile:?} admitted malformed descriptor counts/references {admitted:?}"
+        );
+    }
 }
 
 #[test]

@@ -607,18 +607,15 @@ pub fn plan_with_clock(
                 && !initial_type_owners.contains_key(&exchange.this_node),
             "ExchangePlan ThisNode aliases a metadata or generated identity"
         );
-        for generated in &exchange.facts.generated {
-            for id in [&generated.type_id, &generated.value_id] {
-                let id = Uuid::parse_str(id)?;
-                ensure!(
-                    !registry_identities.contains(&id)
-                        && !declared_identities.contains(&id)
-                        && initial_type_owners
-                            .get(&id)
-                            .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
-                    "exchange plan generated identity aliases metadata or another owner"
-                );
-            }
+        for id in &exchange.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "exchange plan generated identity aliases metadata or another owner"
+            );
         }
     }
     for generated in &generated_owners {

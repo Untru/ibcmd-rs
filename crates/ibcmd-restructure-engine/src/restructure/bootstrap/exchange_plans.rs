@@ -3,12 +3,14 @@
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict, serialize_row},
-    export::{ExportContext, decode_object},
+    export::{ExportContext, decode_object, object_names},
+    xml_names::is_ncname,
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
+    descriptor::validate_complete_member_collections,
     initial::{InitialDateTime, InitialRelation, exchange_node_records},
-    service_cache::EXCHANGE_PLAN_KIND,
+    service_cache::{EXCHANGE_PLAN_KIND, TYPE_SET_ORDER},
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -27,6 +29,8 @@ pub(super) const CONTENT_SUFFIX: &str = "1";
 pub(super) struct ExchangePlan {
     pub facts: ObjectFacts,
     pub members: Members,
+    /// Both halves of every generated pair, including nested sections.
+    pub generated_identities: std::collections::BTreeSet<Uuid>,
     pub this_node: Uuid,
     pub distributed: bool,
     pub content: Vec<(String, u8)>,
@@ -41,6 +45,7 @@ pub(super) fn decode(
     context: &ExportContext,
 ) -> Result<ExchangePlan> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+    validate_complete_member_collections(KIND, &tree)?;
     decode_object(KIND, &tree, context)?;
     let facts = ObjectFacts::parse(KIND, &tree)?;
     let members = Members::parse(KIND, &tree)?;
@@ -57,6 +62,50 @@ pub(super) fn decode(
                 .all(|(index, slot)| usize::try_from(slot.index).ok() == Some(index)),
         "exchange plan generated types differ from measured descriptor layout"
     );
+    // The schema-owned name reader includes both generated pairs of every
+    // tabular section, unlike the owner-only facts. A same-owner alias is
+    // not a distinct type even when the global owner map sees one owner.
+    let names = object_names(KIND, &tree)?;
+    ensure!(
+        members
+            .sections
+            .len()
+            .checked_mul(2)
+            .and_then(|count| count.checked_add(slots.len()))
+            == Some(names.types.len()),
+        "exchange plan generated type count differs from owned section layout"
+    );
+    let mut generated_identities = std::collections::BTreeSet::new();
+    for generated in &names.types {
+        // Generated XDTO types have qualified names with a fixed family
+        // prefix. The section property itself uses the unqualified NCName.
+        ensure!(
+            is_ncname(&generated.name),
+            "exchange plan generated XDTO type name is not an XML NCName"
+        );
+        for value in [&generated.type_id, &generated.value_id] {
+            ensure!(
+                crate::text::is_uuid_text(value),
+                "invalid exchange plan generated identity spelling"
+            );
+            let id = Uuid::parse_str(value)?;
+            ensure!(
+                !id.is_nil()
+                    && generated_identities.insert(id)
+                    && TYPE_SET_ORDER
+                        .iter()
+                        .all(|reserved| !reserved.eq_ignore_ascii_case(value)),
+                "exchange plan generated identity is nil, aliased or reserved"
+            );
+        }
+    }
+    ensure!(
+        members
+            .sections
+            .iter()
+            .all(|section| is_ncname(&section.name)),
+        "exchange plan section XDTO property name is not an XML NCName"
+    );
     let this_node = Uuid::parse_str(
         facts
             .slot("ThisNode")?
@@ -72,7 +121,7 @@ pub(super) fn decode(
     ensure!(
         facts.number("DataHistory")? == 0
             && facts.number("IncludeConfigurationExtensions")? == 0
-            && facts.references("BasedOn")?.is_empty(),
+            && facts.slot("BasedOn")? == &Brace::List(vec![Brace::num(0), Brace::num(0)]),
         "unmeasured exchange plan history, extension or based-on service consequences"
     );
     let code_length = u32::try_from(facts.number("CodeLength")?)?;
@@ -85,6 +134,7 @@ pub(super) fn decode(
     Ok(ExchangePlan {
         facts,
         members,
+        generated_identities,
         this_node,
         distributed,
         content: content.map(content_items).transpose()?.unwrap_or_default(),

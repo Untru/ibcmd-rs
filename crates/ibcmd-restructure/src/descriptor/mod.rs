@@ -6,7 +6,10 @@ pub use tabular_section::LineNumberLength;
 mod enumeration;
 pub use enumeration::enumeration_values;
 mod owned_form;
-pub use owned_form::{OwnedFormRecord, OwnedForms, owned_form_record, owned_forms};
+pub use owned_form::{
+    OwnedFormRecord, OwnedForms, owned_form_record, owned_forms,
+    validate_complete_member_collections,
+};
 
 /// How a family wraps a tabular section record `{11,...}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

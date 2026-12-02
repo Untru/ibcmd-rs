@@ -320,6 +320,7 @@ fn member_source_input(
             all,
             members.exchange_owned_fields,
             members.exchange_edge_fields,
+            members.exchange_invalid_section_index,
         );
         files[0].1 = Arc::new(configuration.clone());
     }
@@ -1799,6 +1800,7 @@ struct MemberSource {
     exchange_plans: Option<bool>,
     exchange_owned_fields: bool,
     exchange_edge_fields: bool,
+    exchange_invalid_section_index: bool,
 }
 
 #[test]
