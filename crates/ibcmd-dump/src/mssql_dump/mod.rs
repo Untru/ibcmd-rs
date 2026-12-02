@@ -3875,6 +3875,15 @@ struct DumpedRow {
     timings: MssqlDumpTimingReport,
 }
 
+fn export_empty_dcs_picture_spelling() -> ibcmd_schema::dcs_picture_values::EmptyPictureSpelling {
+    use ibcmd_schema::dcs_picture_values::EmptyPictureSpelling;
+    if ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture() {
+        EmptyPictureSpelling::Readable
+    } else {
+        EmptyPictureSpelling::Stored
+    }
+}
+
 struct DumpRowContext<'a> {
     fail_on_model_fallback: bool,
     /// `--model-export`: descriptors of the modelled kinds go through it.
@@ -3887,6 +3896,7 @@ struct DumpRowContext<'a> {
     table: &'a str,
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    empty_dcs_picture: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
@@ -4628,6 +4638,7 @@ fn dump_table_rows_with_options_mode(
         table,
         source_version,
         chart_series_names: MoxelChartSeriesAutomaticName::Stored,
+        empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -6483,6 +6494,7 @@ fn dump_table_rows_streamed(
         table,
         source_version,
         chart_series_names,
+        empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
         extract_module_text,

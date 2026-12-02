@@ -64,6 +64,8 @@ pub const METHODS: &[&str] = &[
     "config/pending",
     "config/apply",
     "config/apply/prepare",
+    "translation/list",
+    "translation/preview",
 ];
 
 /// The stack of the worker thread: the export walks deeply nested sources
@@ -352,6 +354,13 @@ struct InitializeParams {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TranslationPreviewParams {
+    profile: String,
+    target_language: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConnectParams {
     auth: Option<infobases::AuthMode>,
@@ -484,6 +493,8 @@ impl State {
             "config/pending" => self.pending(parse(params)?),
             "config/apply" => self.apply_config(parse(params)?),
             "config/apply/prepare" => self.prepare_apply(parse(params)?),
+            "translation/list" => self.translation_list(),
+            "translation/preview" => self.translation_preview(parse(params)?),
             other => Err(RpcError::new(
                 codes::METHOD_NOT_FOUND,
                 format!("no method {other}"),
@@ -578,6 +589,37 @@ impl State {
             })
             .collect::<Vec<_>>();
         Ok(json!({ "infobases": infobases }))
+    }
+
+    fn translation_list(&self) -> Result<Value, RpcError> {
+        let profiles =
+            crate::translation_preview::load_profiles(&self.settings).map_err(failure)?;
+        Ok(
+            json!({"profiles": profiles.values().map(|profile| profile.choice()).collect::<Vec<_>>() }),
+        )
+    }
+
+    fn translation_preview(&self, params: TranslationPreviewParams) -> Result<Value, RpcError> {
+        let profiles =
+            crate::translation_preview::load_profiles(&self.settings).map_err(failure)?;
+        let profile = profiles
+            .get(&params.profile)
+            .ok_or_else(|| RpcError::invalid_params("unknown translation profile"))?;
+        let preview = profile
+            .preview_directory(&params.target_language)
+            .map_err(failure)?;
+        let value = serde_json::to_value(preview).map_err(|error| failure(error.into()))?;
+        if serde_json::to_vec(&value)
+            .map_err(|error| failure(error.into()))?
+            .len()
+            > rpc::MAX_BODY_BYTES
+        {
+            return Err(RpcError::new(
+                codes::OPERATION_FAILED,
+                "translation result too large, narrow the configured scopes",
+            ));
+        }
+        Ok(value)
     }
 
     fn entry(&self, id: &str) -> Result<&Entry, RpcError> {

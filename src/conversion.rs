@@ -5,7 +5,7 @@
 //! or any other subprocess.
 
 mod edt;
-pub(crate) use edt::prepare_edt_import_stage;
+pub(crate) use edt::{prepare_edt_import_stage, prepare_edt_main_import_stage};
 
 use std::{
     error::Error,
@@ -1615,12 +1615,12 @@ fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-struct TemporaryDirectory {
+pub(crate) struct TemporaryDirectory {
     path: PathBuf,
 }
 
 impl TemporaryDirectory {
-    fn new(label: &str) -> std::io::Result<Self> {
+    pub(crate) fn new(label: &str) -> std::io::Result<Self> {
         let root = std::env::temp_dir();
         for attempt in 0_u32..1_024 {
             let path = root.join(format!(
@@ -1639,7 +1639,7 @@ impl TemporaryDirectory {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

@@ -9,6 +9,8 @@
 //! --object` (the selective one), byte for byte.
 
 mod common;
+#[path = "common/translation_preview_fixture.rs"]
+mod translation_preview_fixture;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +21,107 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ibcmd-rs");
+
+#[test]
+fn translation_preview_uses_the_same_fixture_decisions_as_the_cli() {
+    let corpus = Corpus::new("translation-preview");
+    translation_preview_fixture::prepare(&corpus.root, &corpus.settings);
+    let expected =
+        translation_preview_fixture::expected(&corpus.root, translation_preview_fixture::INTERFACE);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let profiles = server.ok("translation/list", json!({}));
+    assert_eq!(profiles["profiles"][0]["id"], "test");
+    assert_eq!(profiles["profiles"][0]["targetLanguages"], json!(["ro"]));
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"ro"}),
+    );
+    assert_eq!(report["inventory"], expected);
+    let forbidden = server.error(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"ro","path":"outside"}),
+    );
+    assert_eq!(forbidden, ibcmd_rs::server::rpc::codes::INVALID_PARAMS);
+    translation_preview_fixture::set_designer_language_code(&corpus.root, "de");
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED,
+    );
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[test]
+fn translation_model_preview_matches_the_edt_cli() {
+    let corpus = Corpus::new("translation-preview-model");
+    translation_preview_fixture::prepare_model(&corpus.root, &corpus.settings);
+    let expected =
+        translation_preview_fixture::expected(&corpus.root, translation_preview_fixture::MODEL);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let profiles = server.ok("translation/list", json!({}));
+    assert_eq!(profiles["profiles"][0]["mode"], "model");
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"en"}),
+    );
+    assert_eq!(report["inventory"], expected);
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[test]
+fn translation_preview_uses_the_configured_edt_base() {
+    let corpus = Corpus::new("translation-preview-bound");
+    translation_preview_fixture::prepare_bound(&corpus.root, &corpus.settings);
+    let expected = translation_preview_fixture::expected_bound(&corpus.root);
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", json!({"protocolVersion":"1.4"}));
+    let report = server.ok(
+        "translation/preview",
+        json!({"profile":"test","targetLanguage":"ro"}),
+    );
+    assert_eq!(report["inventory"], expected);
+    assert_eq!(
+        report["sourceRoots"]["LocalOwner"],
+        json!(corpus.root.join("source"))
+    );
+    assert_eq!(
+        report["sourceRoots"]["BaseOwner"],
+        json!(corpus.root.join("base"))
+    );
+    fs::write(
+        corpus.root.join("base/.project"),
+        "<projectDescription><name>WrongBase</name></projectDescription>",
+    )
+    .unwrap();
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
+    fs::write(
+        corpus.root.join("base/.project"),
+        "<projectDescription><name>PortableBase</name></projectDescription>",
+    )
+    .unwrap();
+    translation_preview_fixture::set_bound_source_extension(&corpus.root, false);
+    assert_eq!(
+        server.error(
+            "translation/preview",
+            json!({"profile":"test","targetLanguage":"ro"})
+        ),
+        ibcmd_rs::server::rpc::codes::OPERATION_FAILED
+    );
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
 
 /// (infobase id, fixture): a configuration with `Ext` bodies of its own,
 /// a language and two common forms; constants, defined types, an exchange

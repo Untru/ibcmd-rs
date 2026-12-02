@@ -15,6 +15,7 @@ members = [
     "crates/ibcmd-v8",
     "crates/ibcmd-cf",
     "crates/ibcmd-edt",
+    "crates/ibcmd-translation",
     "crates/ibcmd-number-format",
     "crates/ibcmd-filedb",
     "crates/ibcmd-postgres",
@@ -74,6 +75,7 @@ ibcmd-schema = { path = "crates/ibcmd-schema" }
 ibcmd-v8 = { path = "crates/ibcmd-v8" }
 ibcmd-xml = { path = "crates/ibcmd-xml" }
 ibcmd-edt = { path = "crates/ibcmd-edt" }
+ibcmd-translation = { path = "crates/ibcmd-translation" }
 ibcmd-filedb = { path = "crates/ibcmd-filedb" }
 ibcmd-postgres = { path = "crates/ibcmd-postgres" }
 ibcmd-form-schema = { path = "crates/ibcmd-form-schema" }
@@ -141,7 +143,7 @@ rustix = { version = "1.1.5", features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 # Integrated (Windows) logins to SQL Server through SSPI.
 tiberius = { version = "0.13", default-features = false, features = ["winauth"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_System_SystemInformation"] }
 
 # Fast rebuilds while iterating on a compiler against the lab corpora:
 # `cargo build --profile iter` -> target/iter/ibcmd-rs.exe.
@@ -161,6 +163,10 @@ formats-designer = { path = "crates/ibcmd-edt/vendor/morph1c/crates/formats/desi
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+[[test]]
+name = "coverage_round_trip"
+path = "tests/coverage_round_trip.rs"
 
 # Suites that run engine operations in the test process itself, which keep
 # process-wide state for the one operation a process runs: cancellation

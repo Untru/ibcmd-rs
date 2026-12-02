@@ -29,6 +29,47 @@ explicitly and never inherits a global SQL login/password for that connection.
 An actual SQL query must succeed before the status shows a connected database.
 No live SQL or Windows login was used to validate this initial client.
 
+## Предпросмотр перевода
+
+Добавьте профиль в `ibcmd-rs.toml` рабочего проекта. Пути отсчитываются от
+этого файла, словари перечисляются в порядке приоритета.
+
+```toml
+[[translation]]
+id = "sales"
+source-root = "designer-xml"
+source-format = "xml"
+source-profile = "xml-2.21"
+source-language = "en"
+target-languages = ["ro", "ru"]
+dictionary-projects = ["sales-dictionary", "common-dictionary"]
+interface-parts = { ru = ["captions", "nstr"], ro = ["nstr"] }
+# scopes = ["CommonModules/Sales"]
+```
+
+Для проекта EDT задайте `source-format = "edt"` и профиль
+`edt-2025.2.3-xml-2.21` или `edt-2025.2.3-xml-2.20` в соответствии с его
+версией платформы. Дополнительно можно задать `owner` и `folded-keys`.
+`captions` включает локализуемые подписи метаданных, форм и ресурсов.
+`nstr` включает пользовательские строки `НСтр/NStr` в модулях BSL.
+Язык без записи в `interface-parts` использует обе части.
+
+Для предпросмотра модели создайте отдельный профиль с `mode = "model"`,
+`source-language = "ru"` и `target-languages = ["en"]`. У него свои словари и
+нет поля `interface-parts`. По умолчанию используется `mode = "interface"`.
+Для расширения `base-root` указывает исходники базовой конфигурации в том же
+формате и профиле. `base-owner` задаёт имя владельца словаря базы при его
+отличии от имени проекта. Словарь расширения имеет приоритет перед словарём
+базовой конфигурации.
+
+Запустите **ibcmd-rs: Предпросмотр перевода**, выберите рабочий проект, профиль
+и язык. Предпросмотр показывает выбранные части, изменения, конфликты и
+пропуски. Тот же профиль можно проверить из каталога рабочего проекта через
+`ibcmd-rs translate --translation-profile sales --target-language ro --dry-run`.
+Выбор строки открывает файл объекта или соответствующую строку BSL.
+Предпросмотр работает без подключения к базе и сохраняет исходники без изменений.
+[Запуск перевода и сборки](../../docs/COMMANDS.md#перевод-исходников-и-сборка).
+
 ## Shared configuration and secrets
 
 Database `server`, `name`, `platform` (and existing `rows-dir`) remain in the normal
