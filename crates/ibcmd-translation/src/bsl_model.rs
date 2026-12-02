@@ -72,6 +72,48 @@ impl std::error::Error for BslModelError {}
 
 type Names = BTreeMap<String, String>;
 
+pub(crate) fn affected_bsl_member(
+    text: &str,
+    mut affected: impl FnMut(&str, &str) -> Option<String>,
+) -> Result<Option<(usize, String)>, (usize, String)> {
+    let syntax = Parsed::new(text)?;
+    for index in 0..syntax.tokens.len() {
+        let Some(receiver) = syntax.word(index) else {
+            continue;
+        };
+        if !syntax.is(index + 1, '.')
+            || syntax.prefixed(index, '.')
+            || syntax.prefixed(index, '~')
+            || syntax.directive_at(index).is_some()
+        {
+            continue;
+        }
+        let folded = receiver.to_lowercase();
+        if syntax.module.symbols.contains_key(&folded)
+            || syntax
+                .method_at(index)
+                .is_some_and(|method| syntax.methods[method].scope.symbols.contains_key(&folded))
+        {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut member = index + 2;
+        while syntax.is(member - 1, '.')
+            && let Some(word) = syntax.word(member)
+            && !syntax.is(member + 1, '(')
+        {
+            members.push(word);
+            member += 2;
+        }
+        if !members.is_empty()
+            && let Some(message) = affected(receiver, &members.join("."))
+        {
+            return Ok(Some((syntax.line(index), message)));
+        }
+    }
+    Ok(None)
+}
+
 struct ModulePlan {
     methods: Names,
     variables: Names,

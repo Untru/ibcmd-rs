@@ -90,6 +90,7 @@ pub fn translate_model_trees(
     let mut diagnostics = Vec::new();
     let mut declarations = Vec::new();
     let mut modules = Vec::new();
+    let mut forms = BTreeMap::new();
     let languages = inputs
         .iter()
         .map(|input| {
@@ -205,7 +206,12 @@ pub fn translate_model_trees(
                     common: None,
                     form: xml::owner_form(&resource),
                 }),
-                _ => (),
+                TranslationResourceKind::Form => {
+                    if let Some(form) = xml::owner_form(&resource) {
+                        forms.insert((owner, form), file);
+                    }
+                }
+                TranslationResourceKind::Template => {}
             }
         }
     }
@@ -222,6 +228,83 @@ pub fn translate_model_trees(
             module.common = declarations.iter().position(|item| {
                 item.owner == module.owner && item.source == format!("CommonModule.{name}")
             });
+        }
+    }
+    let form_declarations = declarations
+        .iter()
+        .enumerate()
+        .filter(|(_, declaration)| {
+            matches!(
+                declaration_shape(&declaration.source).0,
+                "Form" | "CommonForm"
+            )
+        })
+        .map(|(index, declaration)| ((declaration.owner, declaration.source.as_str()), index))
+        .collect::<BTreeMap<_, _>>();
+    let adopted_forms = |owner: usize, form: &str| {
+        let declaration = form_declarations.get(&(owner, form)).copied();
+        std::iter::successors(declaration.and_then(|index| adoptions[index]), |index| {
+            adoptions[*index]
+        })
+        .map(|index| {
+            let base = &declarations[index];
+            (base.owner, base.source.as_str())
+        })
+    };
+    if changes.iter().any(|change| {
+        matches!(
+            declaration_shape(&change.source).0,
+            "Attribute" | "TabularSection"
+        ) && change.source.rsplit('.').next().map(str::to_lowercase)
+            != change.target.rsplit('.').next().map(str::to_lowercase)
+    }) {
+        let bindings = forms
+            .iter()
+            .map(|((owner, form), file)| {
+                let input = &inputs[*owner];
+                let bindings = xml::form_object_bindings(file, input.format)
+                    .map_err(|error| located(input, file.path(), error))?;
+                Ok(((*owner, form.as_str()), bindings))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let renames = owners
+            .iter()
+            .map(|owners| xml::FileRenames::new(owners, &changes))
+            .collect::<Vec<_>>();
+        for module in &modules {
+            let Some(form) = module.form.as_deref() else {
+                continue;
+            };
+            let mut scope = BTreeMap::new();
+            for bindings in std::iter::once((module.owner, form))
+                .chain(adopted_forms(module.owner, form))
+                .filter_map(|key| bindings.get(&key))
+            {
+                for (name, value) in bindings {
+                    scope.entry(name.as_str()).or_insert(value.as_deref());
+                }
+            }
+            if !scope.values().any(Option::is_some) {
+                continue;
+            }
+            let input = &inputs[module.owner];
+            let path = module.file.path();
+            let text = std::str::from_utf8(module.file.bytes())
+                .map_err(|error| located(input, path, error))?;
+            match crate::bsl_model::affected_bsl_member(text, |receiver, members| {
+                let owner = scope.get(receiver.to_lowercase().as_str()).copied()??;
+                let original = format!("{receiver}.{members}");
+                let updated =
+                    xml::rename_data_member(receiver, members, owner, &renames[module.owner])?;
+                (updated.to_lowercase() != original.to_lowercase()).then(|| {
+                    format!("cannot verify BSL form member {original:?} of {owner} after rename to {updated:?}")
+                })
+            }) {
+                Ok(None) => {}
+                Ok(Some((line, message))) | Err((line, message)) => {
+                    return Err(format!("{}:{path}:{line}: {message}", input.owner));
+                }
+            }
         }
     }
     let statements = modules
@@ -269,11 +352,11 @@ pub fn translate_model_trees(
     )
     .map_err(|error| error.to_string())?;
     let mut modules_by_path = BTreeMap::new();
-    let mut handlers = BTreeMap::<_, &Vec<BslModelChange>>::new();
+    let mut handlers = BTreeMap::<_, &[BslModelChange]>::new();
     for (index, module) in modules.iter().enumerate() {
         modules_by_path.insert((module.owner, module.file.path()), index);
-        if let Some(form) = &module.form {
-            handlers.insert((module.owner, form.clone()), &bsl[index].methods);
+        if let Some(form) = module.form.as_deref() {
+            handlers.insert((module.owner, form), &bsl[index].methods);
         }
         changes.extend(
             bsl[index]
@@ -342,14 +425,25 @@ pub fn translate_model_trees(
                 }
                 (text.as_bytes() != file.bytes()).then(|| text.into_bytes())
             } else if xml::is_source_xml(file.path()) {
-                let method_bindings = xml::form_from_path(file.path(), input.format)
-                    .and_then(|form| handlers.get(&(owner, form)).copied());
+                let form = xml::form_from_path(file.path(), input.format);
+                let method_bindings = form
+                    .as_deref()
+                    .and_then(|form| handlers.get(&(owner, form)))
+                    .copied()
+                    .unwrap_or_default();
+                let base_methods = form
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(|form| adopted_forms(owner, form))
+                    .filter_map(|base| handlers.get(&base).copied())
+                    .collect::<Vec<_>>();
                 xml::rewrite_file(
                     input,
                     file,
                     english,
                     &renames,
-                    method_bindings.map(Vec::as_slice),
+                    method_bindings,
+                    &base_methods,
                 )
                 .map_err(|error| located(input, file.path(), error))?
             } else {
