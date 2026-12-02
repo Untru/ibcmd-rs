@@ -439,3 +439,30 @@ The permanent regression suite also checks valid UUID picture references
 without requiring an export-name lookup, and rejects malformed references.
 All prior policy baseline records remain unchanged; the new helper adds
 only the four reviewed diagnostic fingerprints.
+
+## Navigator localized records
+
+A fresh review preserved a valid native navigation group's complete framing
+and replaced its Title with `{999}`. The permanent computed-slot regression
+confirmed acceptance by the complete reader, native-layout validator and
+bootstrap planner before the fix. TooltipTitle had the same gap: its role
+was checked only as a braced record.
+
+Both localized roles now come from `FormControlFramingSchema`, following the
+paired native group writer's title and tooltip fields and their common
+functional-prefix offset. They use the same complete localized-string
+grammar as root and modern appended titles and WarningOnEdit. The tolerant
+exporter reader remains unchanged. No storage bytes are normalized.
+
+The regression checks each role under both native and explicit source
+envelopes, with and without the prefix. Valid empty, single-language,
+multilingual and escaped-quote records pass. Unknown records, compact empty
+records in this native group role, missing members, malformed quoted strings
+and overflowing declared counts fail. This is localized-record framing;
+it adds no general UI-property semantic or platform-runtime claim.
+
+
+The follow-up passes all 24 CommonForm regressions and the same 759 retained
+native graphs, including 308 navigation groups. All 89 input SHA-256 hashes
+remain unchanged. Affected package tests, all-target clippy, the physical
+policy guard and strict OpenSpec pass. The baseline is unchanged.

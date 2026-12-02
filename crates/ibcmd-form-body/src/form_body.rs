@@ -11126,7 +11126,7 @@ pub fn parse_form_localized_strings(field: &str) -> Vec<(String, String)> {
     parse_1c_synonyms(field)
 }
 
-fn parse_form_warning_on_edit_localized_strings(field: &str) -> Option<Vec<(String, String)>> {
+pub(super) fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
     let field = field.trim();
     (scan_1c_braced_value(field, 0)? == field.len()).then_some(())?;
     let fields = split_1c_braced_fields(field, 0)?;
@@ -14439,7 +14439,7 @@ fn parse_form_child_item_with_metadata_owners(
     let warning_on_edit = field_schema_and_options
         .as_ref()
         .and_then(|(schema, _)| fields.get(schema.warning_on_edit_slot()))
-        .and_then(|field| parse_form_warning_on_edit_localized_strings(field))
+        .and_then(|field| parse_form_localized_strings_complete(field))
         .unwrap_or_default();
     let header_picture = parse_form_field_header_picture(
         wrapper,

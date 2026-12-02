@@ -1,6 +1,6 @@
 //! Initial root records use complete typed grammars; braced framing alone
 //! cannot authorize publication. The exporter keeps its tolerant readers.
-use super::{parse_form_table_counted_uuid_list, parse_form_warning_on_edit_localized_strings};
+use super::{parse_form_localized_strings_complete, parse_form_table_counted_uuid_list};
 use crate::strict::fields;
 use anyhow::{Context, Result, ensure};
 use ibcmd_form_schema::{
@@ -20,7 +20,7 @@ pub(crate) fn validate_required_root_records<'a>(
         if source && FormRootVariant::source_empty_title(&title_fields) {
             true
         } else {
-            parse_form_warning_on_edit_localized_strings(title).is_some()
+            parse_form_localized_strings_complete(title).is_some()
         },
         "form root title has an unknown localized-string layout"
     );
@@ -221,7 +221,7 @@ pub(crate) fn validate_modern_root_records(layout: &str) -> Result<()> {
         let raw = root[slot];
         match role {
             FormRootV85AppendedRole::LocalizedText => ensure!(
-                parse_form_warning_on_edit_localized_strings(raw).is_some(),
+                parse_form_localized_strings_complete(raw).is_some(),
                 "modern root localized title is malformed"
             ),
             FormRootV85AppendedRole::Picture => {

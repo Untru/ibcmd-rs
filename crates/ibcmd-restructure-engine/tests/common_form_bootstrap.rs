@@ -1124,3 +1124,115 @@ fn modern_root_picture_references_do_not_require_an_export_name_lookup() {
         assert_root_admission(&mut reference, &format!("{{{}}}", env.join(",")), valid);
     }
 }
+
+#[test]
+fn navigator_localized_records_are_complete_in_native_and_source_envelopes() {
+    use ibcmd_form_schema::{
+        FormBodyEnvelopeSchema, FormControlFramingSchema, FormRootMemberKind, FormRootPrefixSchema,
+        FormRootTrailerRecords,
+    };
+    let mut reference = reference();
+    let (envelope, root) = classic_root_parts(&reference);
+    let borrowed = root.iter().map(String::as_str).collect::<Vec<_>>();
+    let prefix = FormRootPrefixSchema::from_raw_layout(&borrowed, |slot| {
+        let value = borrowed[slot].trim();
+        if value.starts_with('{') {
+            FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            FormRootMemberKind::Uuid
+        } else {
+            FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    let trailer = FormRootTrailerRecords::from_raw_layout(
+        borrowed.first().copied(),
+        &borrowed[prefix.trailer_start()..],
+    )
+    .unwrap();
+    assert!(trailer.navigators().is_empty());
+    let position = prefix.trailer_start() + trailer.navigators().start;
+    // Clean native group framing with the root-only navigation discriminator,
+    // absent options and no optional tooltip. No configuration payload is used.
+    let navigator = r#"{22,{0},0,0,0,7,"Navigator",{1,0},{1,0},0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},0,0,1,0,0,0,3,3,0}"#;
+    for restricted in [false, true] {
+        let mut nav = ibcmd_1c_text::split_1c_braced_fields(navigator, 0)
+            .unwrap()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if restricted {
+            let before = FormControlFramingSchema::from_raw_layout(
+                &nav.iter().map(String::as_str).collect::<Vec<_>>(),
+                |slot| control_member_kind(&nav[slot]),
+            )
+            .unwrap();
+            let flag = before.functional_options_presence_slot();
+            nav[flag] = "1".to_owned();
+            nav.insert(flag + 1, r#"{0,{0,{"B",0},0}}"#.to_owned());
+        }
+        let view = nav.iter().map(String::as_str).collect::<Vec<_>>();
+        let frame = FormControlFramingSchema::from_raw_layout(&view, |slot| {
+            control_member_kind(view[slot])
+        })
+        .unwrap();
+        assert_eq!(frame.offset(), usize::from(restricted));
+        for source in [false, true] {
+            let mut env = envelope.clone();
+            if source {
+                env.truncate(
+                    FormBodyEnvelopeSchema::from_raw("4", 7)
+                        .unwrap()
+                        .roles()
+                        .len(),
+                );
+            }
+            let candidate = |nav: &[String]| {
+                let mut changed = root.clone();
+                changed[position - 1] = "1".to_owned();
+                changed.insert(position, format!("{{{}}}", nav.join(",")));
+                root_candidate(&env, &changed)
+            };
+            assert_root_admission(&mut reference, &candidate(&nav), true);
+            for (slot, role) in frame.navigator_localized_members().unwrap() {
+                for valid in [
+                    r#"{1,0}"#,
+                    r#"{1,1,{"ru","Title"}}"#,
+                    r#"{1,2,{"ru","Title ""quoted"""},{"en","Title"}}"#,
+                ] {
+                    let mut changed = nav.clone();
+                    changed[slot] = valid.to_owned();
+                    assert_root_admission(&mut reference, &candidate(&changed), true);
+                }
+                for broken in [
+                    "{999}",
+                    "{0}",
+                    "{1,1}",
+                    "{1,18446744073709551615}",
+                    r#"{1,1,{"ru",{999}}}"#,
+                    r#"{1,1,{"ru","Title"JUNK}}"#,
+                ] {
+                    let mut changed = nav.clone();
+                    changed[slot] = broken.to_owned();
+                    let text = candidate(&changed);
+                    reference
+                        .input
+                        .staged_rows
+                        .insert(reference.body.clone(), deflate(text.as_bytes()).unwrap());
+                    let reader =
+                        ibcmd_form_body::FormBodyContainer::parse_complete(&text, &BTreeMap::new())
+                            .is_ok();
+                    let native = ibcmd_form_body::parse_form_body_plain(&text)
+                        .unwrap()
+                        .validate_native_layout()
+                        .is_ok();
+                    let planner = plan(&reference.input, &BootstrapOptions::default()).is_ok();
+                    assert!(
+                        !reader && !native && !planner,
+                        "{role:?} source={source} prefix={restricted} accepted: reader={reader}, native={native}, planner={planner}"
+                    );
+                }
+            }
+        }
+    }
+}

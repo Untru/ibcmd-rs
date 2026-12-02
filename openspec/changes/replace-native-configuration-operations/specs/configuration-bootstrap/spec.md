@@ -181,3 +181,11 @@ remain unchanged.
 - **AND** event head/tail identities, handler framing, command UUIDs, localized strings, navigator groups and mobile content use their shared typed schemas
 - **AND** the retained valid native graph corpus and paired source writer grammars remain admitted
 - **AND** unknown report-list profiles fail explicitly rather than being accepted as opaque braces
+
+#### Scenario: A navigator declares malformed localized text
+
+- **GIVEN** a valid root navigation group, optionally carrying a functional-options prefix
+- **WHEN** either its Title or TooltipTitle is an unknown record, an incomplete language tuple, or an inconsistent localized-string count
+- **THEN** the complete reader, native-layout validator and bootstrap planner reject it before publication
+- **AND** both slots come from the group framing schema, including the declared prefix offset
+- **AND** valid empty, multilingual and escaped-quote localized records remain admitted under the native and explicit source envelopes

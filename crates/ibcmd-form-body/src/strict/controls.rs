@@ -247,6 +247,15 @@ pub(super) fn validate(
                 schema.options_slot().is_none(),
                 "root navigator has unknown options"
             );
+            for (slot, role) in schema
+                .navigator_localized_members()
+                .context("navigator localized roles are absent")?
+            {
+                ensure!(
+                    form_body::parse_form_localized_strings_complete(view[slot]).is_some(),
+                    "navigator {role:?} localized record is malformed"
+                );
+            }
         } else if !schema.is_source() && kind == FormControlKind::AutoCommandBar {
             ensure!(
                 ibcmd_form_schema::FormRootAutoCommandBarSchema::from_raw_layout(

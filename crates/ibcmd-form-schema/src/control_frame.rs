@@ -26,6 +26,13 @@ pub enum FormEmbeddedControlKind {
     Navigator,
 }
 
+/// Localized group records written by the paired NativeGroupItem formatter.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FormGroupLocalizedTextRole {
+    Title,
+    TooltipTitle,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormControlFramingSchema {
     family: u8,
@@ -50,6 +57,8 @@ impl FormControlFramingSchema {
     pub const GROUP_CHILD_COUNT_SLOT: usize = 21;
     const CONDITIONAL_MEMBER_SLOT: usize = 5;
     const GROUP_KIND_SLOT: usize = 5;
+    const GROUP_TITLE_SLOT: usize = 7;
+    const GROUP_TOOLTIP_TITLE_SLOT: usize = 8;
 
     pub fn from_raw_layout(
         fields: &[&str],
@@ -385,6 +394,20 @@ impl FormControlFramingSchema {
             AutoCommandBar => lead == Some("1") && options.len() == 4,
             _ => false,
         }
+    }
+    /// Root navigators use the native group title/tooltip fields. A declared
+    /// functional-options prefix shifts both fields together.
+    pub fn navigator_localized_members(&self) -> Option<[(usize, FormGroupLocalizedTextRole); 2]> {
+        self.navigator.then_some([
+            (
+                Self::GROUP_TITLE_SLOT + self.offset,
+                FormGroupLocalizedTextRole::Title,
+            ),
+            (
+                Self::GROUP_TOOLTIP_TITLE_SLOT + self.offset,
+                FormGroupLocalizedTextRole::TooltipTitle,
+            ),
+        ])
     }
     pub const fn is_navigator(&self) -> bool {
         self.navigator

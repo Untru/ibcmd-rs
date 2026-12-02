@@ -12,7 +12,10 @@
 mod control_kind;
 pub use control_kind::FormControlKind;
 mod control_frame;
-pub use control_frame::{FormControlFramingSchema, FormControlMemberKind, FormEmbeddedControlKind};
+pub use control_frame::{
+    FormControlFramingSchema, FormControlMemberKind, FormEmbeddedControlKind,
+    FormGroupLocalizedTextRole,
+};
 mod event_collection;
 pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
 mod body_envelope;
