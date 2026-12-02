@@ -297,6 +297,7 @@ fn xml_to_edt(
     }
     let owner = stage()?;
     let config = read_config(Format::Designer, &source.inventory, version)?;
+    codec::validate_xml_to_edt_root(&config)?;
     let iface_files = interfaces::collect_from_inventory(
         &source.inventory,
         interfaces::DESIGNER_PREFIX,
@@ -365,13 +366,13 @@ fn edt_to_xml(
         .inventory
         .entry("DT-INF/PROJECT.PMF")
         .ok_or_else(|| EdtError::new("PROJECT.PMF missing"))?;
-    let has_base =
-        codec::project_version_bytes(&source.inventory.read_entry(manifest)?, options, version)?;
+    let manifest_bytes = source.inventory.read_entry(manifest)?;
+    let base = codec::project_version_bytes(&manifest_bytes, options, version)?;
     let descriptor = source
         .inventory
         .entry("src/Configuration/Configuration.mdo")
         .ok_or_else(|| EdtError::new("missing src/Configuration/Configuration.mdo"))?;
-    let mut extension_nature = false;
+    let mut nature = None;
     for (index, entry) in source
         .inventory
         .entries
@@ -383,8 +384,10 @@ fn edt_to_xml(
             entry.path.as_str(),
             "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
         ) {
-            extension_nature |=
-                codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
+            nature = nature.or(codec::validate_control(
+                &entry.path,
+                &source.inventory.read_entry(index)?,
+            )?);
         } else if entry.path != crate::TRANSLATION_STORAGES_PATH
             && !entry.path.starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(&entry.path)
@@ -397,7 +400,7 @@ fn edt_to_xml(
     }
     let owner = stage()?;
     let typed_source = Inventory::scan(&source.inventory.root.join("src"))?;
-    let borrowed = if has_base {
+    let borrowed = if base.is_some() {
         BorrowedLanguages::read(&source.inventory.read_entry(descriptor)?)?
     } else {
         BorrowedLanguages::default()
@@ -406,11 +409,7 @@ fn edt_to_xml(
         let project = owner.path().join("typed-extension");
         let control = project.join("DT-INF");
         fs::create_dir_all(&control).map_err(EdtError::source)?;
-        fs::write(
-            control.join("PROJECT.PMF"),
-            source.inventory.read_entry(manifest)?,
-        )
-        .map_err(EdtError::source)?;
+        fs::write(control.join("PROJECT.PMF"), &manifest_bytes).map_err(EdtError::source)?;
         let destination = project.join("src");
         typed_source.copy_to(&destination)?;
         fs::write(destination.join(borrowed_languages::CONFIGURATION), bytes)
@@ -420,7 +419,7 @@ fn edt_to_xml(
         typed_source
     };
     let mut config = read_config(Format::Edt, &typed_source, version)?;
-    codec::validate_project_root(has_base, extension_nature, &config)?;
+    codec::validate_project_root(base, nature, &config)?;
     let iface_files =
         interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
@@ -496,7 +495,7 @@ fn edt_to_xml(
                 version,
                 &iface_files,
             )?;
-            if has_base {
+            if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 Inventory::scan(&destination)?
             } else {

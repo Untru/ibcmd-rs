@@ -191,6 +191,23 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
         memory,
         read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap()
     );
+    let Err(memory_reverse) = xml_to_edt(&memory, &options()) else {
+        panic!("in-memory reverse conversion accepted an extension");
+    };
+    let Err(directory_reverse) = read_directory_source(directory.stage_root())
+        .unwrap()
+        .xml_to_edt(&options())
+    else {
+        panic!("directory reverse conversion accepted an extension");
+    };
+    for error in [memory_reverse, directory_reverse] {
+        assert!(
+            error
+                .to_string()
+                .contains("XML to EDT extension conversion is unsupported"),
+            "{error}"
+        );
+    }
     let language = memory
         .entries()
         .iter()

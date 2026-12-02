@@ -44,6 +44,7 @@ pub enum PreviewStatus {
     Unsupported,
     ReadError,
     InvalidTranslation,
+    PublicationBlocked,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -247,7 +248,10 @@ pub(crate) fn preview_selected(
                             dictionary: Vec::new(),
                             detail: None,
                         };
-                        if let Some(source) = variants.get(&source_language) {
+                        if let Some(source) = variants
+                            .get(&source_language)
+                            .filter(|source| !source.is_empty())
+                        {
                             entry.source = Some(source.clone());
                             let request = Lookup {
                                 domain: options.domain,

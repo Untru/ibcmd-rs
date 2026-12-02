@@ -66,6 +66,204 @@ const DESIGNER_CONFIGURATION: &str = r#"<MetaDataObject xmlns="http://v8.1c.ru/8
 const DESIGNER_LANGUAGE: &str = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Language uuid="b7b98933-1d75-4762-9aae-cd01e39a07a9"><Properties><Name>English</Name><LanguageCode>en</LanguageCode></Properties></Language></MetaDataObject>"#;
 const EDT_CONFIGURATION: &str = r#"<Configuration><name>Configuration</name><scriptVariant>Russian</scriptVariant><defaultLanguage>Language.Russian</defaultLanguage><languages><name>English</name><languageCode>en</languageCode></languages><catalogs>Catalog.CorpusList</catalogs></Configuration>"#;
 
+fn object_form_bundle(
+    format: ibcmd_edt::TranslationSourceFormat,
+    artwork: [&str; 2],
+    bsl: [&str; 2],
+) -> [SourceTree; 2] {
+    const BASE_FORM: &str = "1e23a53a-4698-4e03-a08e-c03fbb419543";
+    const EXTENSION_FORM: &str = "2ccb06a5-41e3-4244-98ba-5bf8bbff0696";
+    let [base_xml, extension_xml] = artwork;
+    let [base_bsl, extension_bsl] = bsl;
+    match format {
+        Edt => {
+            let base = format!(
+                r#"<Catalog uuid="{CATALOG}"><name>CorpusList</name><attributes><name>SortKey</name></attributes><forms uuid="{BASE_FORM}"><name>ListForm</name></forms></Catalog>"#
+            );
+            let extension = format!(
+                r#"<Catalog uuid="{CATALOG_EXTENSION}"><name>CorpusList</name><objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>{CATALOG}</extendedConfigurationObject><forms uuid="{EXTENSION_FORM}"><name>ListForm</name><objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>{BASE_FORM}</extendedConfigurationObject></forms></Catalog>"#
+            );
+            [
+                (base, base_xml, base_bsl),
+                (extension, extension_xml, extension_bsl),
+            ]
+            .map(|(catalog, form, module)| {
+                tree(&[
+                    ("src/Configuration/Configuration.mdo", EDT_CONFIGURATION),
+                    ("src/Catalogs/CorpusList/CorpusList.mdo", &catalog),
+                    ("src/Catalogs/CorpusList/Forms/ListForm/Form.form", form),
+                    ("src/Catalogs/CorpusList/Forms/ListForm/Module.bsl", module),
+                ])
+            })
+        }
+        DesignerXml => {
+            let base = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="{CATALOG}"><Properties><Name>CorpusList</Name></Properties><ChildObjects><Attribute><Properties><Name>SortKey</Name></Properties></Attribute><Form>ListForm</Form></ChildObjects></Catalog></MetaDataObject>"#
+            );
+            let extension = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="{CATALOG_EXTENSION}"><Properties><Name>CorpusList</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{CATALOG}</ExtendedConfigurationObject></Properties><ChildObjects><Form>ListForm</Form></ChildObjects></Catalog></MetaDataObject>"#
+            );
+            let base_form = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Form uuid="{BASE_FORM}"><Properties><Name>ListForm</Name></Properties></Form></MetaDataObject>"#
+            );
+            let extension_form = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Form uuid="{EXTENSION_FORM}"><Properties><Name>ListForm</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{BASE_FORM}</ExtendedConfigurationObject></Properties></Form></MetaDataObject>"#
+            );
+            [
+                (base, base_form, base_xml, base_bsl),
+                (extension, extension_form, extension_xml, extension_bsl),
+            ]
+            .map(|(catalog, form, body, module)| {
+                tree(&[
+                    ("Configuration.xml", DESIGNER_CONFIGURATION),
+                    ("Languages/English.xml", DESIGNER_LANGUAGE),
+                    ("Catalogs/CorpusList.xml", &catalog),
+                    ("Catalogs/CorpusList/Forms/ListForm.xml", &form),
+                    ("Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml", body),
+                    (
+                        "Catalogs/CorpusList/Forms/ListForm/Ext/Form/Module.bsl",
+                        module,
+                    ),
+                ])
+            })
+        }
+    }
+}
+
+fn model_bundle<'a>(
+    format: ibcmd_edt::TranslationSourceFormat,
+    sources: &'a [SourceTree; 2],
+) -> [ModelTreeInput<'a>; 2] {
+    [
+        ModelTreeInput {
+            owner: "Base",
+            base_owner: None,
+            format,
+            source: &sources[0],
+        },
+        ModelTreeInput {
+            owner: "Extension",
+            base_owner: Some("Base"),
+            format,
+            source: &sources[1],
+        },
+    ]
+}
+
+#[test]
+fn bsl_form_metadata_reference_requires_a_proved_child_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(&temp)];
+    let affected = "Procedure ReadValue()\n    Message(Object.SortKey);\nEndProcedure\n";
+    let unaffected = "Procedure ReadValue(Object)\n    Message(Object.SortKey);\n    Message(Other.SortKey);\nEndProcedure\n";
+    for (format, typed_form, overlay) in [
+        (
+            DesignerXml,
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"><ChildItems><InputField><DataPath>Object.SortKey</DataPath></InputField></ChildItems><Attributes><Attribute name="Object"><Type><v8:Type>cfg:CatalogObject.CorpusList</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#,
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><Attributes/></Form>"#,
+        ),
+        (
+            Edt,
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><items><dataPath>Object.SortKey</dataPath></items><attributes><name>Object</name><valueType><types>CatalogObject.CorpusList</types></valueType><mainAttribute>true</mainAttribute></attributes></form:Form>"#,
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"/>"#,
+        ),
+    ] {
+        for (owner, modules) in [
+            ("Base", [affected, unaffected]),
+            ("Extension", [unaffected, affected]),
+        ] {
+            let sources = object_form_bundle(format, [typed_form, overlay], modules);
+            let error =
+                translate_model_trees(&model_bundle(format, &sources), &dictionaries, &options())
+                    .unwrap_err();
+            assert!(error.starts_with(&format!("{owner}:")), "{error}");
+            assert!(error.contains("Module.bsl:2"), "{error}");
+            assert!(error.contains("Object.SortKey"), "{error}");
+            assert!(error.contains("Catalog.CorpusList"), "{error}");
+        }
+        let sources = object_form_bundle(format, [typed_form, overlay], [unaffected, unaffected]);
+        let result =
+            translate_model_trees(&model_bundle(format, &sources), &dictionaries, &options())
+                .unwrap();
+        let form = result.trees[0]
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.path().as_str().ends_with("Form.xml")
+                    || entry.path().as_str().ends_with("Form.form")
+            })
+            .unwrap();
+        assert!(
+            std::str::from_utf8(form.bytes())
+                .unwrap()
+                .contains("Object.RankKey")
+        );
+        for source in result.trees {
+            let module = source
+                .entries()
+                .iter()
+                .find(|entry| entry.path().as_str().ends_with("Module.bsl"))
+                .unwrap();
+            assert_eq!(std::str::from_utf8(module.bytes()).unwrap(), unaffected);
+        }
+    }
+}
+
+#[test]
+fn adopted_form_handlers_are_scoped_to_the_measured_base_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    dictionary(&temp);
+    std::fs::write(
+        temp.path()
+            .join("src/Catalogs/CorpusList/Forms/ListForm/Module_en.trans"),
+        "Method.ПриОткрытии.Name=OpenLedger\n",
+    )
+    .unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Base").unwrap()];
+    let base_bsl = "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nКонецПроцедуры\n";
+    let native = include_str!(
+        "../../../tests/fixtures/external/v85_extension/adopted_form_events/Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml"
+    );
+    let native_module = include_str!(
+        "../../../tests/fixtures/external/v85_extension/adopted_form_events/Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form/Module.bsl"
+    );
+    let base_native = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><Events><Event name="OnOpen">ПриОткрытии</Event></Events><Attributes/></Form>"#;
+    let sources = object_form_bundle(
+        DesignerXml,
+        [base_native, native],
+        [base_bsl, native_module],
+    );
+    let translated = translate_model_trees(
+        &model_bundle(DesignerXml, &sources),
+        &dictionaries,
+        &options(),
+    )
+    .unwrap();
+    let form = text(
+        &translated.trees[1],
+        "Catalogs/OrderLedger/Forms/OrderList/Ext/Form.xml",
+    );
+    assert!(
+        form.contains(r#"<Event name="OnOpen" callType="Before">Расш_ПриОткрытииПеред</Event>"#),
+        "{form}"
+    );
+    assert!(
+        form.contains(r#"<Event name="OnOpen" callType="Before">OpenLedger</Event>"#),
+        "{form}"
+    );
+    let base_edt = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><events><name>OnOpen</name><handler>ПриОткрытии</handler></events></form:Form>"#;
+    let overlay = r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"><events><name>OnOpen</name><handler>ПриОткрытии</handler></events></form:Form>"#;
+    let sources = object_form_bundle(Edt, [base_edt, overlay], [base_bsl, native_module]);
+    let error =
+        translate_model_trees(&model_bundle(Edt, &sources), &dictionaries, &options()).unwrap_err();
+    assert!(
+        error.contains("Extension:src/Catalogs/CorpusList/Forms/ListForm/Form.form"),
+        "{error}"
+    );
+    assert!(error.contains("inherited form handler"), "{error}");
+    assert!(error.contains("ПриОткрытии"), "{error}");
+}
+
 #[test]
 fn reports_scoped_bsl_renames_with_their_dictionary_keys_in_both_formats() {
     let temp = tempfile::tempdir().unwrap();
