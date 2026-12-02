@@ -247,6 +247,17 @@ pub struct ExportContext {
 }
 
 impl ExportContext {
+    /// Resolve stored descriptor references against the same complete source
+    /// tree used by the descriptor compiler.
+    pub fn from_source(root: &Path, version: &str) -> Result<Self> {
+        let descriptors = super::DescriptorContext::new(root, version)?;
+        Ok(Self {
+            names: NameIndex::from_config_index(&descriptors.index),
+            version: version.to_owned(),
+            compat: super::objects::parts::compatibility(&descriptors),
+        })
+    }
+
     /// The XML is written in dialect `2.21` rather than `2.20`.
     pub fn is_xml_2_21(&self) -> bool {
         self.version != "2.20"
@@ -471,6 +482,35 @@ pub fn export_descriptor(kind: &str, row: &[u8], context: &ExportContext) -> Res
     let tree = parse_row(row)?;
     let object = decode_object(kind, &tree, context)?;
     Ok(write_document(&object, &context.version))
+}
+
+/// Whether the existing header-only patch can preserve the child collection.
+/// Names, synonyms and comments have a separate lossless patch; every other
+/// child property, including nested members and their order, must agree.
+pub fn same_child_properties(left: &Element, right: &Element) -> bool {
+    fn without_headers(node: &mut Element) {
+        let owner = Element::attr(node, "uuid").is_some();
+        for child in &mut node.children {
+            if owner && child.name == "Properties" {
+                child.children.retain(|property| {
+                    !matches!(property.name.as_str(), "Name" | "Synonym" | "Comment")
+                });
+            }
+            without_headers(child);
+        }
+    }
+    let project = |object: &Element| {
+        let mut children = object
+            .child("ChildObjects")
+            .cloned()
+            .unwrap_or_else(|| Element {
+                name: "ChildObjects".to_owned(),
+                ..Element::default()
+            });
+        without_headers(&mut children);
+        write_document(&children, "2.21")
+    };
+    project(left) == project(right)
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +806,52 @@ mod tests {
     use super::values::{Owner, data_path_text};
     use super::*;
     use ibcmd_restructure::brace_list;
+
+    #[test]
+    fn child_projection_ignores_only_the_separate_header_patch() {
+        let read = |text: &str| {
+            super::super::xml::MetadataXml::parse(text.as_bytes())
+                .unwrap()
+                .object()
+                .unwrap()
+                .clone()
+        };
+        let source = concat!(
+            "<MetaDataObject><Catalog><ChildObjects><TabularSection uuid=\"section\">",
+            "<Properties><Name>Lines</Name><LineNumberLength>5</LineNumberLength></Properties>",
+            "<ChildObjects><Attribute uuid=\"field\"><Properties><Name>Field</Name>",
+            "<Synonym/><Comment>old</Comment><Type><Length>20</Length></Type>",
+            "<Indexing>DontIndex</Indexing></Properties></Attribute></ChildObjects>",
+            "</TabularSection></ChildObjects></Catalog></MetaDataObject>"
+        );
+        let base = read(source);
+        let headers = source
+            .replace("<Name>Field</Name>", "<Name>Renamed</Name>")
+            .replace("<Comment>old</Comment>", "<Comment>new</Comment>")
+            .replace("<Synonym/>", "<Synonym><item>title</item></Synonym>");
+        assert!(same_child_properties(&base, &read(&headers)));
+        for (from, to) in [
+            ("<Length>20</Length>", "<Length>40</Length>"),
+            (
+                "<Indexing>DontIndex</Indexing>",
+                "<Indexing>Index</Indexing>",
+            ),
+            (
+                "<LineNumberLength>5</LineNumberLength>",
+                "<LineNumberLength>9</LineNumberLength>",
+            ),
+            ("uuid=\"field\"", "uuid=\"other\""),
+        ] {
+            assert!(
+                !same_child_properties(&base, &read(&source.replace(from, to))),
+                "{from}"
+            );
+        }
+        let empty = read("<MetaDataObject><Catalog><ChildObjects/></Catalog></MetaDataObject>");
+        let absent = read("<MetaDataObject><Catalog/></MetaDataObject>");
+        assert!(same_child_properties(&empty, &absent));
+        assert!(!same_child_properties(&base, &absent));
+    }
 
     /// Lines as the platform writes them: tabs, CRLF, no final newline.
     fn native(version: &str, lines: &[&str]) -> String {

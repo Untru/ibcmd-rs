@@ -37,6 +37,80 @@ fn fresh_output(tag: &str, ext: &str) -> common::Scratch {
 }
 
 #[test]
+fn an_existing_child_type_edit_is_loaded_with_strict_verification() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain");
+    let work = common::temp_dir("load-existing-child-type");
+    fs::create_dir_all(&work).unwrap();
+    let base = work.join("base.cf");
+    let tree = work.join("edited");
+    let output = work.join("loaded.cf");
+    let back = work.join("back");
+    let invoke = |args: &[&std::ffi::OsStr]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(args)
+            .args(["--platform", "8.3.27.2214"])
+            .env("PATH", "")
+            .env_remove("IBCMD_RS_LOAD_NO_VERIFY")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    invoke(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        "--base-free".as_ref(),
+        source.as_os_str(),
+        base.as_os_str(),
+    ]);
+    invoke(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        base.as_os_str(),
+        tree.as_os_str(),
+    ]);
+    let path = "Catalogs/CorpusList.xml";
+    let original = fs::read_to_string(tree.join(path)).unwrap();
+    let from = "<v8:Length>20</v8:Length>";
+    assert_eq!(original.matches(from).count(), 1);
+    let edited = original.replace(from, "<v8:Length>40</v8:Length>");
+    fs::write(tree.join(path), &edited).unwrap();
+    let base_before = fs::read(&base).unwrap();
+    invoke(&[
+        "cf".as_ref(),
+        "load".as_ref(),
+        "--base".as_ref(),
+        base.as_os_str(),
+        tree.as_os_str(),
+        output.as_os_str(),
+    ]);
+    invoke(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        output.as_os_str(),
+        back.as_os_str(),
+    ]);
+    assert_eq!(fs::read(&base).unwrap(), base_before);
+    assert_eq!(fs::read_to_string(back.join(path)).unwrap(), edited);
+    let before = common::files(&tree);
+    let after = common::files(&back);
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>()
+    );
+    for (path, bytes) in before {
+        if path != "ConfigDumpInfo.xml" {
+            assert_eq!(after[&path], bytes, "neighbour changed: {path}");
+        }
+    }
+}
+
+#[test]
 fn edited_modules_and_form_round_trip_through_export() {
     let (base, tree) = exported("test_processor", "input.epf", "load-edit");
     let module = tree.join("ТестОбработка/Ext/ObjectModule.bsl");

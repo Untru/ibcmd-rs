@@ -86,6 +86,9 @@ pub fn compile_source_rows_offline(
         .iter()
         .map(|path| path.replace('\\', "/"))
         .collect::<std::collections::HashSet<_>>();
+    let child_context = std::sync::OnceLock::<
+        std::result::Result<crate::metadata_model::export::ExportContext, String>,
+    >::new();
     let in_base = |xml: &PathBuf| -> Result<bool> {
         if fresh.contains(&relative(xml)) {
             return Ok(false);
@@ -116,7 +119,41 @@ pub fn compile_source_rows_offline(
         };
         // The root's child lists are the caller's (`cf load` rewrites its
         // families); its row is always patched.
-        if properties.kind == "Configuration" || same_children(&bytes, row) {
+        if properties.kind == "Configuration" {
+            return Ok(true);
+        }
+        if same_children(&bytes, row) {
+            // The stored-row patch changes headers, not attribute types,
+            // indexing or section properties. Compare the modeled children
+            // before choosing that path; UUID equality alone is insufficient.
+            if !adopted && matches!(properties.kind.as_str(), "Catalog" | "Document") {
+                let context = child_context
+                    .get_or_init(|| {
+                        let build = || -> Result<crate::metadata_model::export::ExportContext> {
+                            let root = fs::read(source_root.join("Configuration.xml"))?;
+                            let version = source_xml_version_from_bytes(&root)?
+                                .context("Configuration.xml declares no source version")?;
+                            crate::metadata_model::export::ExportContext::from_source(
+                                source_root,
+                                &version,
+                            )
+                        };
+                        build().map_err(|error| format!("{error:#}"))
+                    })
+                    .as_ref()
+                    .map_err(|message| anyhow!("{message}"))?;
+                let stored = crate::metadata_model::export::decode_object(
+                    &properties.kind,
+                    &crate::metadata_model::brace::parse_row(row.as_bytes())?,
+                    context,
+                )?;
+                if !crate::metadata_model::export::same_child_properties(
+                    metadata.object()?,
+                    &stored,
+                ) {
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         }
         // A patch of the base row keeps its children (attributes, tabular
