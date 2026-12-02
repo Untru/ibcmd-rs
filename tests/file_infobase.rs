@@ -1505,7 +1505,7 @@ fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
         "config".into(),
         "load".into(),
         db_path(&db),
-        input.into_os_string(),
+        input.as_os_str().to_owned(),
     ]);
     ok(&output);
     assert!(ibcmd_filedb::backup_file(&db).is_file());
@@ -1520,6 +1520,47 @@ fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
     let module = rows.iter().find(|row| row.file_name == module_key).unwrap();
     let plain = ibcmd_module_blob::unpack_plain_text_module_body(&module.binary).unwrap();
     assert_eq!(plain, text.as_bytes());
+    drop(stored);
+    let before = fs::read(&db).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+    let source = fs::read(&input).unwrap();
+    // The last stream is verified after the complete high-ratio module. A
+    // failure there must not replace either the live file or its prior backup.
+    for trailing in [false, true] {
+        let mut damaged = entries.clone();
+        let version = damaged.get_mut("versions").unwrap();
+        if trailing {
+            version.push(0);
+        } else {
+            version.pop();
+        }
+        let document = Format15Document::new(
+            metadata.storage_version(),
+            damaged
+                .into_iter()
+                .map(|(name, bytes)| Format15Element::named(name, Some(bytes)))
+                .collect(),
+        );
+        let bad = dir.join(format!("damaged-{trailing}.cf"));
+        let bad_bytes = write_format15_to_vec(&document).unwrap();
+        fs::write(&bad, &bad_bytes).unwrap();
+        let refusal = run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "load".into(),
+            db_path(&db),
+            bad.as_os_str().to_owned(),
+        ]);
+        assert!(!refusal.status.success(), "{refusal:?}");
+        assert!(
+            String::from_utf8_lossy(&refusal.stderr).contains("element versions"),
+            "{refusal:?}"
+        );
+        assert_eq!(fs::read(&db).unwrap(), before);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+        assert_eq!(fs::read(&bad).unwrap(), bad_bytes);
+        assert_eq!(fs::read(&input).unwrap(), source);
+    }
 }
 
 #[test]

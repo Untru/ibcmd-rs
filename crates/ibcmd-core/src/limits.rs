@@ -1,16 +1,19 @@
-//! Shared resource limits for untrusted standalone-converter inputs.
+//! Shared limits for explicitly bounded converter compatibility operations.
+//!
+//! The depth/count/ratio values below are implementation policy, not native
+//! representation facts. An explicitly selected Source operation keeps checked
+//! actual accounting without those quotas; its container/backend still owns
+//! physical extents, addresses and field widths. No policy is inferred from data.
 //!
 //! Limits live in `ibcmd-core` so every container adapter applies the same
 //! bounded contract without depending on a concrete binary format.
 //!
 //! # Two different things are bounded here, and they are not interchangeable
 //!
-//! * **Hostile-input defences** are shape bounds that no honest producer ever
-//!   approaches: [`DEFAULT_MAX_COMPRESSION_RATIO`] (per payload), the per-entry
+//! * **Bounded shape policies** include [`DEFAULT_MAX_COMPRESSION_RATIO`] (per payload), the per-entry
 //!   payload cap, the entry count, and the nesting depth. They are fixed
-//!   constants on purpose — a decompression bomb is defined by its *shape*, not
-//!   by how large the file the user picked happens to be. Nothing in this
-//!   module relaxes them.
+//!   constants for callers choosing the bounded contract. Source accounting
+//!   does not reinterpret those constants as native format limits.
 //! * **Memory budgets** are the aggregate byte ceilings. A fixed constant is
 //!   the wrong lever for them in an offline CLI: the tool reads one local file
 //!   that the user named, and the exact physical ceiling on how many encoded
@@ -242,6 +245,7 @@ impl Default for ResourceLimits {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceBudget {
     limits: ResourceLimits,
+    policy: SourceOperationPolicy,
     depth: usize,
     entries: usize,
     encoded_bytes: u64,
@@ -250,18 +254,23 @@ pub struct ResourceBudget {
 
 impl ResourceBudget {
     /// Selects explicit source-operation accounting; never inferred from data.
-    pub const fn with_policy(limits: ResourceLimits, _policy: SourceOperationPolicy) -> Self {
-        Self::new(limits)
-    }
-
-    pub const fn new(limits: ResourceLimits) -> Self {
+    pub const fn with_policy(limits: ResourceLimits, policy: SourceOperationPolicy) -> Self {
         Self {
             limits,
+            policy,
             depth: 0,
             entries: 0,
             encoded_bytes: 0,
             decoded_bytes: 0,
         }
+    }
+
+    pub const fn new(limits: ResourceLimits) -> Self {
+        Self::with_policy(limits, SourceOperationPolicy::Bounded)
+    }
+
+    pub const fn policy(&self) -> SourceOperationPolicy {
+        self.policy
     }
 
     pub const fn limits(&self) -> ResourceLimits {
@@ -285,27 +294,36 @@ impl ResourceBudget {
     }
 
     pub const fn remaining_encoded_bytes(&self) -> u64 {
-        self.limits
-            .max_encoded_bytes
-            .saturating_sub(self.encoded_bytes)
+        let maximum = match self.policy {
+            SourceOperationPolicy::Bounded => self.limits.max_encoded_bytes,
+            SourceOperationPolicy::Source => u64::MAX,
+        };
+        maximum.saturating_sub(self.encoded_bytes)
     }
 
     pub const fn remaining_decoded_bytes(&self) -> u64 {
-        self.limits
-            .max_decoded_bytes
-            .saturating_sub(self.decoded_bytes)
+        let maximum = match self.policy {
+            SourceOperationPolicy::Bounded => self.limits.max_decoded_bytes,
+            SourceOperationPolicy::Source => u64::MAX,
+        };
+        maximum.saturating_sub(self.decoded_bytes)
     }
 
     /// Enters one nested container level, rejecting excessive depth first.
     pub fn enter_container(&mut self) -> Result<(), ResourceLimitError> {
-        let actual = self
-            .depth
-            .checked_add(1)
-            .ok_or(ResourceLimitError::DepthExceeded {
-                maximum: self.limits.max_depth,
-                actual: usize::MAX,
-            })?;
-        if actual > self.limits.max_depth {
+        let actual = self.depth.checked_add(1).ok_or_else(|| {
+            if self.policy == SourceOperationPolicy::Source {
+                ResourceLimitError::CounterOverflow {
+                    counter: "container depth",
+                }
+            } else {
+                ResourceLimitError::DepthExceeded {
+                    maximum: self.limits.max_depth,
+                    actual: usize::MAX,
+                }
+            }
+        })?;
+        if self.policy == SourceOperationPolicy::Bounded && actual > self.limits.max_depth {
             return Err(ResourceLimitError::DepthExceeded {
                 maximum: self.limits.max_depth,
                 actual,
@@ -333,44 +351,71 @@ impl ResourceBudget {
         decoded_bytes: u64,
         compressed: bool,
     ) -> Result<(), ResourceLimitError> {
-        let entries =
-            self.entries
-                .checked_add(1)
-                .ok_or(ResourceLimitError::EntryCountExceeded {
+        let entries = self.entries.checked_add(1).ok_or_else(|| {
+            if self.policy == SourceOperationPolicy::Source {
+                ResourceLimitError::CounterOverflow {
+                    counter: "payload entries",
+                }
+            } else {
+                ResourceLimitError::EntryCountExceeded {
                     maximum: self.limits.max_entries,
                     actual: usize::MAX,
-                })?;
-        if entries > self.limits.max_entries {
+                }
+            }
+        })?;
+        if self.policy == SourceOperationPolicy::Bounded && entries > self.limits.max_entries {
             return Err(ResourceLimitError::EntryCountExceeded {
                 maximum: self.limits.max_entries,
                 actual: entries,
             });
         }
-        let total_encoded = self.encoded_bytes.checked_add(encoded_bytes).ok_or(
-            ResourceLimitError::EncodedBytesExceeded {
-                maximum: self.limits.max_encoded_bytes,
-                actual: u64::MAX,
-            },
-        )?;
-        if total_encoded > self.limits.max_encoded_bytes {
+        let total_encoded = self
+            .encoded_bytes
+            .checked_add(encoded_bytes)
+            .ok_or_else(|| {
+                if self.policy == SourceOperationPolicy::Source {
+                    ResourceLimitError::CounterOverflow {
+                        counter: "encoded payload bytes",
+                    }
+                } else {
+                    ResourceLimitError::EncodedBytesExceeded {
+                        maximum: self.limits.max_encoded_bytes,
+                        actual: u64::MAX,
+                    }
+                }
+            })?;
+        if self.policy == SourceOperationPolicy::Bounded
+            && total_encoded > self.limits.max_encoded_bytes
+        {
             return Err(ResourceLimitError::EncodedBytesExceeded {
                 maximum: self.limits.max_encoded_bytes,
                 actual: total_encoded,
             });
         }
-        let total_decoded = self.decoded_bytes.checked_add(decoded_bytes).ok_or(
-            ResourceLimitError::DecodedBytesExceeded {
-                maximum: self.limits.max_decoded_bytes,
-                actual: u64::MAX,
-            },
-        )?;
-        if total_decoded > self.limits.max_decoded_bytes {
+        let total_decoded = self
+            .decoded_bytes
+            .checked_add(decoded_bytes)
+            .ok_or_else(|| {
+                if self.policy == SourceOperationPolicy::Source {
+                    ResourceLimitError::CounterOverflow {
+                        counter: "decoded payload bytes",
+                    }
+                } else {
+                    ResourceLimitError::DecodedBytesExceeded {
+                        maximum: self.limits.max_decoded_bytes,
+                        actual: u64::MAX,
+                    }
+                }
+            })?;
+        if self.policy == SourceOperationPolicy::Bounded
+            && total_decoded > self.limits.max_decoded_bytes
+        {
             return Err(ResourceLimitError::DecodedBytesExceeded {
                 maximum: self.limits.max_decoded_bytes,
                 actual: total_decoded,
             });
         }
-        if compressed {
+        if self.policy == SourceOperationPolicy::Bounded && compressed {
             ensure_compression_ratio(
                 encoded_bytes,
                 decoded_bytes,
@@ -404,6 +449,9 @@ pub fn ensure_compression_ratio(
 /// A deterministic resource-limit failure suitable for adapter diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResourceLimitError {
+    CounterOverflow {
+        counter: &'static str,
+    },
     InvalidZero {
         name: &'static str,
     },
@@ -434,6 +482,9 @@ pub enum ResourceLimitError {
 impl Display for ResourceLimitError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CounterOverflow { counter } => {
+                write!(formatter, "resource accounting counter overflow: {counter}")
+            }
             Self::InvalidZero { name } => {
                 write!(formatter, "resource limit `{name}` must be non-zero")
             }
@@ -505,6 +556,37 @@ mod tests {
                 .record_payload(2, 10_000, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn source_accounting_overflow_is_typed_and_does_not_consume_state() {
+        let mut budget = ResourceBudget::with_policy(tiny(), SourceOperationPolicy::Source);
+        budget.record_payload(u64::MAX, u64::MAX, false).unwrap();
+        let before = budget.clone();
+        assert!(matches!(
+            budget.record_payload(1, 0, false),
+            Err(ResourceLimitError::CounterOverflow { .. })
+        ));
+        assert_eq!(budget, before);
+        assert!(matches!(
+            budget.record_payload(0, 1, false),
+            Err(ResourceLimitError::CounterOverflow { .. })
+        ));
+        assert_eq!(budget, before);
+        budget.entries = usize::MAX;
+        let before = budget.clone();
+        assert!(matches!(
+            budget.record_payload(0, 0, false),
+            Err(ResourceLimitError::CounterOverflow { .. })
+        ));
+        assert_eq!(budget, before);
+        budget.depth = usize::MAX;
+        let before = budget.clone();
+        assert!(matches!(
+            budget.enter_container(),
+            Err(ResourceLimitError::CounterOverflow { .. })
+        ));
+        assert_eq!(budget, before);
     }
 
     #[test]

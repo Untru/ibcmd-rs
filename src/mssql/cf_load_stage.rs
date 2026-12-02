@@ -22,10 +22,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use ibcmd_cf::archive::decode_packed_archive;
+use ibcmd_cf::archive::decode_packed_archive_with_policy;
 use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 use serde::Serialize;
 
 use crate::cli::MssqlLoadConfigArgs;
@@ -91,9 +92,28 @@ pub fn load_config_command(args: &MssqlLoadConfigArgs) -> Result<LoadConfigRepor
 
 /// The rows a load of the `.cf` at `path` stages: one per element, in the
 /// container's order, every element a complete raw-deflate stream (checked
-/// under the reader's limits, so a damaged file is refused by element name
+/// with explicit Source accounting, so a damaged file is refused by element name
 /// before anything is written).
 pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
+    let mut cancelled = None;
+    let result = cf_stage_rows_with_check(path, &mut || {
+        crate::cancel::check().map_err(|error| {
+            cancelled = Some(error);
+            StorageBuildError::Interrupted(error.to_string())
+        })
+    });
+    match (result, cancelled) {
+        (Err(error), Some(cancelled)) => Err(anyhow::Error::new(cancelled).context(error)),
+        (result, _) => result,
+    }
+}
+
+/// The same normal-source intake with an explicit cooperative resource check.
+pub fn cf_stage_rows_with_check(
+    path: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<CfStageRow>> {
+    check()?;
     let file =
         fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let length = file
@@ -101,8 +121,14 @@ pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
         .with_context(|| format!("failed to read {}", path.display()))?
         .len();
     let limits = ResourceLimits::for_input_bytes(length);
-    let archive = decode_packed_archive(file, limits, StorageProfileId::parse("storage:cf-cli")?)
-        .map_err(|error| anyhow!("{} is not a readable .cf: {error}", path.display()))?;
+    let archive = decode_packed_archive_with_policy(
+        file,
+        limits,
+        StorageProfileId::parse("storage:cf-cli")?,
+        SourceOperationPolicy::Source,
+        check,
+    )
+    .with_context(|| format!("{} could not be read as a complete .cf", path.display()))?;
     let (_, _, entries) = archive.into_parts();
     for required in REQUIRED_ROWS {
         if !entries.iter().any(|entry| entry.name() == required) {
@@ -112,14 +138,19 @@ pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
             );
         }
     }
-    let mut decoder = PayloadDecoder::new(limits);
-    let mut rows = Vec::with_capacity(entries.len());
+    let mut decoder = PayloadDecoder::with_policy(limits, SourceOperationPolicy::Source);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(entries.len())
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "CF load stage rows",
+            reason: error.to_string(),
+        })?;
     for entry in entries {
         decoder
-            .decode(PayloadEncoding::RawDeflate, entry.payload())
-            .map_err(|error| {
-                anyhow!(
-                    "element {} of {} is not one raw-deflate stream: {error}",
+            .verify_with_check(PayloadEncoding::RawDeflate, entry.payload(), check)
+            .with_context(|| {
+                format!(
+                    "element {} of {} could not be completely verified",
                     entry.name(),
                     path.display()
                 )
@@ -127,6 +158,7 @@ pub fn cf_stage_rows(path: &Path) -> Result<Vec<CfStageRow>> {
         let (file_name, blob) = entry.into_parts();
         rows.push(CfStageRow { file_name, blob });
     }
+    check()?;
     Ok(rows)
 }
 
@@ -394,6 +426,57 @@ mod tests {
         assert!(apply.contains("USE [Db];"), "{apply}");
         assert!(apply.contains(") <> 5\n"), "{apply}");
         assert!(apply.contains("DELETE FROM dbo.ConfigSave;"), "{apply}");
+    }
+
+    #[test]
+    fn checked_cf_stage_preserves_typed_early_mid_and_final_interruption() {
+        let dir = scratch("checked-interruption");
+        let document = Format15Document::new(
+            4,
+            ["root", "version", "versions"]
+                .into_iter()
+                .map(|name| {
+                    Format15Element::named(
+                        name,
+                        Some(deflate(&vec![b' '; 256 * 1024], Compression::default())),
+                    )
+                })
+                .collect(),
+        );
+        let cf = dir.join("complete.cf");
+        let original = write_format15_to_vec(&document).unwrap();
+        fs::write(&cf, &original).unwrap();
+        let mut calls = 0;
+        let rows = cf_stage_rows_with_check(&cf, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(calls > 3);
+        for fail_at in [1, calls / 2, calls] {
+            let mut current = 0;
+            let error = cf_stage_rows_with_check(&cf, &mut || {
+                current += 1;
+                if current == fail_at {
+                    Err(StorageBuildError::Interrupted(
+                        "controlled cancellation".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(
+                error.chain().any(|cause| matches!(
+                    cause.downcast_ref::<StorageBuildError>(),
+                    Some(StorageBuildError::Interrupted(_))
+                )),
+                "{error:#}"
+            );
+            assert_eq!(current, fail_at);
+            assert_eq!(fs::read(&cf).unwrap(), original);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! being guessed into a multipart sequence.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
     io::{Read, Seek, SeekFrom},
@@ -15,6 +15,7 @@ use std::{
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
     storage::{
         CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageBuildError, StorageEntry,
         StorageImage, StorageKey, StorageName, StorageOrigin, StoragePayloads, StorageProvenance,
@@ -437,6 +438,77 @@ pub fn decode_packed_archive<R: Read + Seek>(
     })
 }
 
+/// Reads packed records with explicitly selected Source accounting and checks.
+/// Payload interpretation remains with the caller; this never infers encoding.
+pub fn decode_packed_archive_with_policy<R: Read + Seek>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<PackedCfArchive, ArchiveDecodeError> {
+    check().map_err(ArchiveDecodeError::Resource)?;
+    if policy == SourceOperationPolicy::Bounded {
+        let archive = decode_packed_archive(source, limits, source_profile)?;
+        check().map_err(ArchiveDecodeError::Resource)?;
+        return Ok(archive);
+    }
+    let mut reader = StreamingReader::open_with_policy(source, limits, policy, check)
+        .map_err(ArchiveDecodeError::Reader)?;
+    let mut first = HashMap::new();
+    first
+        .try_reserve(reader.index().entries.len())
+        .map_err(|error| archive_allocation("CF name inventory", error))?;
+    for (index, entry) in reader.index().entries.iter().enumerate() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        if let Some(previous) = first.insert(entry.name.as_str(), index) {
+            return Err(ArchiveDecodeError::DuplicateName {
+                name: archive_text(&entry.name)?,
+                first_index: previous,
+                duplicate_index: index,
+            });
+        }
+    }
+    drop(first);
+    let metadata = read_metadata(&mut reader)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(reader.index().entries.len())
+        .map_err(|error| archive_allocation("CF packed records", error))?;
+    for index in 0..reader.index().entries.len() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        let name = archive_text(&reader.index().entries[index].name)?;
+        let payload = reader
+            .read_entry_data_checked(index, check)
+            .map_err(ArchiveDecodeError::Reader)?
+            .unwrap_or_default();
+        entries.push(PackedCfEntry { name, payload });
+    }
+    check().map_err(ArchiveDecodeError::Resource)?;
+    Ok(PackedCfArchive {
+        metadata,
+        source_profile,
+        entries,
+    })
+}
+
+fn archive_allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> ArchiveDecodeError {
+    ArchiveDecodeError::Resource(StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    })
+}
+fn archive_text(value: &str) -> Result<String, ArchiveDecodeError> {
+    let mut text = String::new();
+    text.try_reserve_exact(value.len())
+        .map_err(|error| archive_allocation("CF physical name", error))?;
+    text.push_str(value);
+    Ok(text)
+}
+
 fn reject_duplicate_names(index: &ContainerIndex) -> Result<(), ArchiveDecodeError> {
     let mut first = BTreeMap::<&str, usize>::new();
     for (entry_index, entry) in index.entries.iter().enumerate() {
@@ -509,6 +581,7 @@ fn read_metadata<R: Read + Seek>(
 
 #[derive(Debug)]
 pub enum ArchiveDecodeError {
+    Resource(StorageBuildError),
     Reader(ReaderError),
     DuplicateName {
         name: String,
@@ -544,6 +617,7 @@ pub enum ArchiveDecodeError {
 impl fmt::Display for ArchiveDecodeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resource(source) => source.fmt(formatter),
             Self::Reader(source) => source.fmt(formatter),
             Self::DuplicateName {
                 name,
@@ -602,6 +676,7 @@ impl fmt::Display for ArchiveDecodeError {
 impl Error for ArchiveDecodeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Resource(source) => Some(source),
             Self::Reader(source) => Some(source),
             Self::Payload { source, .. } => Some(source),
             Self::StorageEntry { source, .. } | Self::StorageImage(source) => Some(source),
@@ -637,6 +712,130 @@ mod tests {
             StorageProfileId::parse(&format!("storage:cf-{revision}-clean-room")).unwrap(),
             StorageProvenance::new("checked-in clean-room CF fixture").unwrap(),
         )
+    }
+
+    #[test]
+    fn source_packed_archive_keeps_both_native_revisions_and_cancellation() {
+        use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
+        for fixture in [
+            include_str!("../../../tests/fixtures/cf/format15-clean-room.cf.b64"),
+            include_str!("../../../tests/fixtures/cf/format16-clean-room.cf.b64"),
+        ] {
+            let bytes = decode_base64(fixture);
+            let profile = StorageProfileId::parse("storage:test").unwrap();
+            let bounded = decode_packed_archive(
+                Cursor::new(&bytes),
+                ResourceLimits::default(),
+                profile.clone(),
+            )
+            .unwrap();
+            let mut calls = 0;
+            let source = super::decode_packed_archive_with_policy(
+                Cursor::new(&bytes),
+                ResourceLimits::new(1, 1, 1, 1, 1).unwrap(),
+                profile.clone(),
+                SourceOperationPolicy::Source,
+                &mut || {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(source.metadata(), bounded.metadata());
+            assert_eq!(source.entries(), bounded.entries());
+            for fail_at in [1, calls / 2, calls] {
+                let mut current = 0;
+                let error = super::decode_packed_archive_with_policy(
+                    Cursor::new(&bytes),
+                    ResourceLimits::default(),
+                    profile.clone(),
+                    SourceOperationPolicy::Source,
+                    &mut || {
+                        current += 1;
+                        if current == fail_at {
+                            Err(StorageBuildError::Interrupted(
+                                "controlled cancellation".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+                let mut cause: &(dyn std::error::Error + 'static) = &error;
+                while let Some(next) = cause.source() {
+                    cause = next;
+                }
+                assert!(
+                    matches!(
+                        cause.downcast_ref::<StorageBuildError>(),
+                        Some(StorageBuildError::Interrupted(_))
+                    ),
+                    "{error}"
+                );
+                assert_eq!(current, fail_at);
+            }
+        }
+    }
+
+    #[test]
+    fn source_packed_archive_preserves_records_and_duplicate_refusal() {
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+        let limits = ResourceLimits::new(1, 1, 1, 1, 1).unwrap();
+        let bytes = write_format15_to_vec(&Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("first", Some(b"first".to_vec())),
+                Format15Element::named("second", Some(b"second".to_vec())),
+            ],
+        ))
+        .unwrap();
+        let profile = StorageProfileId::parse("storage:test").unwrap();
+        assert!(decode_packed_archive(Cursor::new(&bytes), limits, profile.clone()).is_err());
+        let source = super::decode_packed_archive_with_policy(
+            Cursor::new(&bytes),
+            limits,
+            profile.clone(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .entries()
+                .iter()
+                .map(|entry| (entry.name(), entry.payload()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("first", b"first".as_slice()),
+                ("second", b"second".as_slice())
+            ]
+        );
+        let duplicate = write_format15_to_vec(&Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("same", Some(b"first".to_vec())),
+                Format15Element::named("same", Some(b"second".to_vec())),
+            ],
+        ))
+        .unwrap();
+        let old = decode_packed_archive(
+            Cursor::new(&duplicate),
+            ResourceLimits::default(),
+            profile.clone(),
+        )
+        .err()
+        .unwrap();
+        let new = super::decode_packed_archive_with_policy(
+            Cursor::new(&duplicate),
+            ResourceLimits::default(),
+            profile,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(new.to_string(), old.to_string());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! data page headers. Entry payload bytes are fetched on an explicit read.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     error::Error,
     fmt,
     io::{self, Read, Seek, SeekFrom},
@@ -70,20 +70,26 @@ pub struct StreamingReader<R> {
     source: R,
     index: ContainerIndex,
     limits: ResourceLimits,
+    policy: SourceOperationPolicy,
 }
 
 impl<R: Read + Seek> StreamingReader<R> {
     /// Opens with an explicitly selected operation policy and cooperative checks.
     pub fn open_with_policy(
-        source: R,
+        mut source: R,
         limits: ResourceLimits,
-        _policy: SourceOperationPolicy,
+        policy: SourceOperationPolicy,
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Self, ReaderError> {
         check().map_err(ReaderError::Storage)?;
-        let reader = Self::open(source, limits)?;
+        let index = build_index(&mut source, limits, policy, check)?;
         check().map_err(ReaderError::Storage)?;
-        Ok(reader)
+        Ok(Self {
+            source,
+            index,
+            limits,
+            policy,
+        })
     }
 
     pub fn read_entry_data_checked(
@@ -92,17 +98,38 @@ impl<R: Read + Seek> StreamingReader<R> {
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Option<Vec<u8>>, ReaderError> {
         check().map_err(ReaderError::Storage)?;
-        let data = self.read_entry_data(index)?;
+        let chain = &self
+            .index
+            .entries
+            .get(index)
+            .ok_or(ReaderError::EntryIndexOutOfRange {
+                index,
+                count: self.index.entries.len(),
+            })?
+            .data;
+        let data = chain
+            .as_ref()
+            .map(|chain| {
+                read_chain_payload(
+                    &mut self.source,
+                    chain,
+                    if self.policy == SourceOperationPolicy::Source {
+                        self.index.stream_length
+                    } else {
+                        self.limits.max_encoded_bytes()
+                    },
+                    self.policy,
+                    check,
+                )
+            })
+            .transpose()?;
         check().map_err(ReaderError::Storage)?;
         Ok(data)
     }
 
-    pub fn open(mut source: R, limits: ResourceLimits) -> Result<Self, ReaderError> {
-        let index = build_index(&mut source, limits)?;
-        Ok(Self {
-            source,
-            index,
-            limits,
+    pub fn open(source: R, limits: ResourceLimits) -> Result<Self, ReaderError> {
+        Self::open_with_policy(source, limits, SourceOperationPolicy::Bounded, &mut || {
+            Ok(())
         })
     }
 
@@ -127,7 +154,7 @@ impl<R: Read + Seek> StreamingReader<R> {
     }
 
     pub fn read_entry_header(&mut self, index: usize) -> Result<Vec<u8>, ReaderError> {
-        let chain = self
+        let chain = &self
             .index
             .entries
             .get(index)
@@ -135,28 +162,22 @@ impl<R: Read + Seek> StreamingReader<R> {
                 index,
                 count: self.index.entries.len(),
             })?
-            .header
-            .clone();
-        read_chain_payload(&mut self.source, &chain, self.limits.max_encoded_bytes())
+            .header;
+        read_chain_payload(
+            &mut self.source,
+            chain,
+            if self.policy == SourceOperationPolicy::Source {
+                self.index.stream_length
+            } else {
+                self.limits.max_encoded_bytes()
+            },
+            self.policy,
+            &mut || Ok(()),
+        )
     }
 
     pub fn read_entry_data(&mut self, index: usize) -> Result<Option<Vec<u8>>, ReaderError> {
-        let chain = self
-            .index
-            .entries
-            .get(index)
-            .ok_or(ReaderError::EntryIndexOutOfRange {
-                index,
-                count: self.index.entries.len(),
-            })?
-            .data
-            .clone();
-        chain
-            .as_ref()
-            .map(|chain| {
-                read_chain_payload(&mut self.source, chain, self.limits.max_encoded_bytes())
-            })
-            .transpose()
+        self.read_entry_data_checked(index, &mut || Ok(()))
     }
 
     pub fn read_named_data(&mut self, name: &str) -> Result<Option<Vec<u8>>, ReaderError> {
@@ -525,11 +546,49 @@ struct IndexState {
     claims: ClaimIndex,
     pages: usize,
     maximum_pages: usize,
+    policy: SourceOperationPolicy,
+}
+
+// Membership is never enumerated, so Source hashing preserves cycle diagnostics.
+enum ChainAddresses {
+    Bounded(BTreeSet<u64>),
+    Source(HashSet<u64>),
+}
+impl ChainAddresses {
+    fn new(policy: SourceOperationPolicy) -> Self {
+        match policy {
+            SourceOperationPolicy::Bounded => Self::Bounded(BTreeSet::new()),
+            SourceOperationPolicy::Source => Self::Source(HashSet::new()),
+        }
+    }
+    fn insert(&mut self, address: u64) -> Result<bool, ReaderError> {
+        match self {
+            Self::Bounded(values) => Ok(values.insert(address)),
+            Self::Source(values) => {
+                values
+                    .try_reserve(1)
+                    .map_err(|error| reader_allocation("CF chain address membership", error))?;
+                Ok(values.insert(address))
+            }
+        }
+    }
+}
+
+fn reader_allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> ReaderError {
+    ReaderError::Storage(StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    })
 }
 
 fn build_index<R: Read + Seek>(
     source: &mut R,
     limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<ContainerIndex, ReaderError> {
     let stream_length = stream_length(source)?;
     let layout = detect_layout(source, stream_length)?;
@@ -547,7 +606,20 @@ fn build_index<R: Read + Seek>(
             .unwrap(),
     );
 
-    let maximum_pages = limits.max_entries().saturating_mul(PAGE_MULTIPLIER).max(1);
+    let maximum_pages = match policy {
+        SourceOperationPolicy::Bounded => {
+            limits.max_entries().saturating_mul(PAGE_MULTIPLIER).max(1)
+        }
+        // Every claimed page owns a disjoint physical header; a sparse large
+        // file does not require allocating its possible page count up front.
+        SourceOperationPolicy::Source => {
+            usize::try_from(stream_length / layout.block_header_size as u64).unwrap_or(usize::MAX)
+        }
+    };
+    let maximum_encoded = match policy {
+        SourceOperationPolicy::Bounded => limits.max_encoded_bytes(),
+        SourceOperationPolicy::Source => stream_length,
+    };
     let mut state = IndexState {
         claims: ClaimIndex::with_initial(
             layout.base_offset,
@@ -556,18 +628,20 @@ fn build_index<R: Read + Seek>(
         ),
         pages: 0,
         maximum_pages,
+        policy,
     };
-    index_free_pages(source, stream_length, layout, marker, &mut state)?;
+    index_free_pages(source, stream_length, layout, marker, &mut state, check)?;
     let toc = index_chain(
         source,
         stream_length,
         layout,
         layout.file_header_size as u64,
         &mut state,
+        check,
     )?;
     let mut structural_bytes = toc.data_size;
-    ensure_structural_limit(structural_bytes, limits)?;
-    let toc_bytes = read_chain_payload(source, &toc, limits.max_encoded_bytes())?;
+    ensure_structural_limit(structural_bytes, maximum_encoded)?;
+    let toc_bytes = read_chain_payload(source, &toc, maximum_encoded, policy, check)?;
     if toc_bytes.len() % layout.record_size != 0 {
         return Err(ReaderError::TocSizeNotDivisible {
             size: toc.data_size,
@@ -575,7 +649,7 @@ fn build_index<R: Read + Seek>(
         });
     }
     let entry_count = toc_bytes.len() / layout.record_size;
-    if entry_count > limits.max_entries() {
+    if policy == SourceOperationPolicy::Bounded && entry_count > limits.max_entries() {
         return Err(ResourceLimitError::EntryCountExceeded {
             maximum: limits.max_entries(),
             actual: entry_count,
@@ -583,9 +657,19 @@ fn build_index<R: Read + Seek>(
         .into());
     }
 
-    let mut entries = Vec::with_capacity(entry_count);
+    let mut entries = if policy == SourceOperationPolicy::Bounded {
+        Vec::with_capacity(entry_count)
+    } else {
+        Vec::new()
+    };
+    if policy == SourceOperationPolicy::Source {
+        entries
+            .try_reserve_exact(entry_count)
+            .map_err(|error| reader_allocation("CF container entries", error))?;
+    }
     let mut encoded_payload_bytes = 0_u64;
     for (index, raw) in toc_bytes.chunks_exact(layout.record_size).enumerate() {
+        check().map_err(ReaderError::Storage)?;
         let header_address = read_address(raw, 0, layout.address_width);
         let data_address = read_address(raw, layout.address_width, layout.address_width);
         let marker = read_address(raw, layout.address_width * 2, layout.address_width);
@@ -599,30 +683,44 @@ fn build_index<R: Read + Seek>(
             return Err(ReaderError::AbsentHeaderAddress { index });
         }
 
-        let header = index_chain(source, stream_length, layout, header_address, &mut state)?;
+        let header = index_chain(
+            source,
+            stream_length,
+            layout,
+            header_address,
+            &mut state,
+            check,
+        )?;
         structural_bytes = structural_bytes.checked_add(header.data_size).ok_or(
             ReaderError::StructuralBytesExceeded {
-                maximum: limits.max_encoded_bytes(),
+                maximum: maximum_encoded,
                 actual: u64::MAX,
             },
         )?;
-        ensure_structural_limit(structural_bytes, limits)?;
-        let header_bytes = read_chain_payload(source, &header, limits.max_encoded_bytes())?;
+        ensure_structural_limit(structural_bytes, maximum_encoded)?;
+        let header_bytes = read_chain_payload(source, &header, maximum_encoded, policy, check)?;
         let name = element_name(&header_bytes, index)?;
 
         let data = if data_address == layout.sentinel {
             None
         } else {
-            let chain = index_chain(source, stream_length, layout, data_address, &mut state)?;
+            let chain = index_chain(
+                source,
+                stream_length,
+                layout,
+                data_address,
+                &mut state,
+                check,
+            )?;
             encoded_payload_bytes = encoded_payload_bytes.checked_add(chain.data_size).ok_or(
                 ResourceLimitError::EncodedBytesExceeded {
-                    maximum: limits.max_encoded_bytes(),
+                    maximum: maximum_encoded,
                     actual: u64::MAX,
                 },
             )?;
-            if encoded_payload_bytes > limits.max_encoded_bytes() {
+            if encoded_payload_bytes > maximum_encoded {
                 return Err(ResourceLimitError::EncodedBytesExceeded {
-                    maximum: limits.max_encoded_bytes(),
+                    maximum: maximum_encoded,
                     actual: encoded_payload_bytes,
                 }
                 .into());
@@ -716,11 +814,13 @@ fn index_free_pages<R: Read + Seek>(
     layout: Layout,
     start: u64,
     state: &mut IndexState,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<(), ReaderError> {
     let mut address = start;
-    let mut seen = BTreeSet::new();
+    let mut seen = ChainAddresses::new(state.policy);
     while address != layout.sentinel {
-        if !seen.insert(address) {
+        check().map_err(ReaderError::Storage)?;
+        if !seen.insert(address)? {
             return Err(ReaderError::Cycle {
                 start_address: start,
                 address,
@@ -760,7 +860,13 @@ fn index_free_pages<R: Read + Seek>(
         }
         state.claims.ensure_unclaimed(physical, end)?;
         state.claims.insert_unchecked(physical, end, start);
-        state.pages += 1;
+        state.pages = state
+            .pages
+            .checked_add(1)
+            .ok_or(ReaderError::PageCountExceeded {
+                maximum: state.maximum_pages,
+                actual: usize::MAX,
+            })?;
         if state.pages > state.maximum_pages {
             return Err(ReaderError::PageCountExceeded {
                 maximum: state.maximum_pages,
@@ -778,15 +884,17 @@ fn index_chain<R: Read + Seek>(
     layout: Layout,
     start_address: u64,
     state: &mut IndexState,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<ChainIndex, ReaderError> {
     let mut address = start_address;
-    let mut seen = BTreeSet::new();
+    let mut seen = ChainAddresses::new(state.policy);
     let mut pages = Vec::new();
     let mut declared_size = None;
     let mut collected = 0_u64;
 
     loop {
-        if !seen.insert(address) {
+        check().map_err(ReaderError::Storage)?;
+        if !seen.insert(address)? {
             return Err(ReaderError::Cycle {
                 start_address,
                 address,
@@ -853,6 +961,11 @@ fn index_chain<R: Read + Seek>(
         state
             .claims
             .insert_unchecked(physical, page_end, start_address);
+        if state.policy == SourceOperationPolicy::Source {
+            pages
+                .try_reserve(1)
+                .map_err(|error| reader_allocation("CF chain pages", error))?;
+        }
         pages.push(PageIndex {
             address,
             payload_offset: header_end,
@@ -977,7 +1090,10 @@ fn read_chain_payload<R: Read + Seek>(
     source: &mut R,
     chain: &ChainIndex,
     maximum: u64,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<u8>, ReaderError> {
+    check().map_err(ReaderError::Storage)?;
     if chain.data_size > maximum {
         return Err(ResourceLimitError::EncodedBytesExceeded {
             maximum,
@@ -991,8 +1107,18 @@ fn read_chain_payload<R: Read + Seek>(
             actual: chain.data_size,
         })
     })?;
-    let mut output = Vec::with_capacity(capacity);
+    let mut output = if policy == SourceOperationPolicy::Bounded {
+        Vec::with_capacity(capacity)
+    } else {
+        Vec::new()
+    };
+    if policy == SourceOperationPolicy::Source {
+        output
+            .try_reserve_exact(capacity)
+            .map_err(|error| reader_allocation("CF chain payload", error))?;
+    }
     for page in &chain.pages {
+        check().map_err(ReaderError::Storage)?;
         let length = usize::try_from(page.data_length).map_err(|_| {
             ReaderError::Limit(ResourceLimitError::EncodedBytesExceeded {
                 maximum,
@@ -1007,17 +1133,30 @@ fn read_chain_payload<R: Read + Seek>(
                 actual: u64::MAX,
             })?;
         output.resize(end, 0);
-        read_exact_at(source, page.payload_offset, &mut output[start..end])?;
+        if policy == SourceOperationPolicy::Bounded {
+            read_exact_at(source, page.payload_offset, &mut output[start..end])?;
+        } else {
+            let mut position = page.payload_offset;
+            for chunk in output[start..end].chunks_mut(64 * 1024) {
+                check().map_err(ReaderError::Storage)?;
+                read_exact_at(source, position, chunk)?;
+                position =
+                    position
+                        .checked_add(chunk.len() as u64)
+                        .ok_or(ReaderError::RangeOverflow {
+                            address: position,
+                            length: chunk.len() as u64,
+                        })?;
+            }
+        }
     }
+    check().map_err(ReaderError::Storage)?;
     Ok(output)
 }
 
-fn ensure_structural_limit(actual: u64, limits: ResourceLimits) -> Result<(), ReaderError> {
-    if actual > limits.max_encoded_bytes() {
-        return Err(ReaderError::StructuralBytesExceeded {
-            maximum: limits.max_encoded_bytes(),
-            actual,
-        });
+fn ensure_structural_limit(actual: u64, maximum: u64) -> Result<(), ReaderError> {
+    if actual > maximum {
+        return Err(ReaderError::StructuralBytesExceeded { maximum, actual });
     }
     Ok(())
 }
@@ -1129,6 +1268,53 @@ mod tests {
                 .unwrap(),
             b"first"
         );
+    }
+
+    #[test]
+    fn source_reader_preserves_complete_container_corruption_refusals() {
+        use crate::writer::{Format15Document, Format15Element, write_format15_to_vec};
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+        let bytes = write_format15_to_vec(&Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("first", Some(b"first".to_vec())),
+                Format15Element::named("second", Some(b"second".to_vec())),
+            ],
+        ))
+        .unwrap();
+        let toc = format15::FILE_HEADER_SIZE + format15::BLOCK_HEADER_SIZE;
+        let address = std::mem::size_of::<u32>();
+        let mut marker = bytes.clone();
+        marker[toc + 2 * address..toc + 3 * address].fill(0);
+        let mut overlap = bytes.clone();
+        overlap
+            [toc + format15::ELEMENT_ADDRESS_SIZE..toc + format15::ELEMENT_ADDRESS_SIZE + address]
+            .copy_from_slice(&bytes[toc..toc + address]);
+        let mut bad_address = bytes.clone();
+        bad_address[toc + address..toc + 2 * address]
+            .copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        let mut cycle = bytes.clone();
+        cycle[format15::FILE_HEADER_SIZE..toc].copy_from_slice(&block_header(
+            1024,
+            512,
+            format15::FILE_HEADER_SIZE as u64,
+            8,
+        ));
+        let truncated = bytes[..bytes.len() - 1].to_vec();
+        for malformed in [marker, overlap, bad_address, cycle, truncated] {
+            let bounded = StreamingReader::open(Cursor::new(&malformed), ResourceLimits::default())
+                .err()
+                .unwrap();
+            let source = StreamingReader::open_with_policy(
+                Cursor::new(&malformed),
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(source, bounded);
+        }
     }
 
     fn legacy_ensure_unclaimed(

@@ -53,8 +53,10 @@ pub struct PayloadDecoder {
 
 impl PayloadDecoder {
     /// Explicitly selects the source operation policy without inferring it.
-    pub const fn with_policy(limits: ResourceLimits, _policy: SourceOperationPolicy) -> Self {
-        Self::new(limits)
+    pub const fn with_policy(limits: ResourceLimits, policy: SourceOperationPolicy) -> Self {
+        Self {
+            budget: ResourceBudget::with_policy(limits, policy),
+        }
     }
 
     /// Checks cooperative cancellation while validating a complete payload.
@@ -64,10 +66,32 @@ impl PayloadDecoder {
         input: &[u8],
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<DecodedPayload, PayloadDecodeError> {
-        check().map_err(PayloadDecodeError::Storage)?;
-        let decoded = self.decode(encoding, input)?;
-        check().map_err(PayloadDecodeError::Storage)?;
-        Ok(decoded)
+        let policy = self.budget.policy();
+        let initial = match encoding {
+            PayloadEncoding::Stored if policy == SourceOperationPolicy::Bounded => input.len(),
+            PayloadEncoding::Stored => input.len().min(CODEC_BUFFER_BYTES),
+            PayloadEncoding::RawDeflate => input.len().saturating_mul(2).min(CODEC_BUFFER_BYTES),
+        };
+        let mut bytes = Vec::new();
+        let mut initialized = false;
+        self.decode_to(encoding, input, check, &mut |chunk| {
+            if !initialized {
+                if policy == SourceOperationPolicy::Bounded {
+                    bytes = Vec::with_capacity(initial);
+                } else {
+                    bytes
+                        .try_reserve_exact(initial)
+                        .map_err(payload_allocation)?;
+                }
+                initialized = true;
+            }
+            if policy == SourceOperationPolicy::Source {
+                bytes.try_reserve(chunk.len()).map_err(payload_allocation)?;
+            }
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(DecodedPayload { encoding, bytes })
     }
 
     /// Verifies a complete stream without publishing a decoded payload.
@@ -77,7 +101,8 @@ impl PayloadDecoder {
         input: &[u8],
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<(), PayloadDecodeError> {
-        self.decode_with_check(encoding, input, check).map(|_| ())
+        self.decode_to(encoding, input, check, &mut |_| Ok(()))
+            .map(|_| ())
     }
 
     pub const fn new(limits: ResourceLimits) -> Self {
@@ -104,6 +129,17 @@ impl PayloadDecoder {
         encoding: PayloadEncoding,
         input: &[u8],
     ) -> Result<DecodedPayload, PayloadDecodeError> {
+        self.decode_with_check(encoding, input, &mut || Ok(()))
+    }
+
+    fn decode_to(
+        &mut self,
+        encoding: PayloadEncoding,
+        input: &[u8],
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+        accept: &mut impl FnMut(&[u8]) -> Result<(), PayloadDecodeError>,
+    ) -> Result<u64, PayloadDecodeError> {
+        check().map_err(PayloadDecodeError::Storage)?;
         let encoded = u64::try_from(input.len()).map_err(|_| {
             PayloadDecodeError::Limit(ResourceLimitError::EncodedBytesExceeded {
                 maximum: self.budget.limits().max_encoded_bytes(),
@@ -116,39 +152,53 @@ impl PayloadDecoder {
         let mut candidate = self.budget.clone();
         candidate.record_payload(encoded, 0, false)?;
 
-        let remaining_decoded = self.budget.remaining_decoded_bytes();
-        let bytes = match encoding {
+        let policy = self.budget.policy();
+        let decoded = match encoding {
             PayloadEncoding::Stored => {
-                if encoded > remaining_decoded {
+                if policy == SourceOperationPolicy::Bounded
+                    && encoded > self.budget.remaining_decoded_bytes()
+                {
                     return Err(ResourceLimitError::DecodedBytesExceeded {
                         maximum: self.budget.limits().max_decoded_bytes(),
                         actual: self.budget.decoded_bytes().saturating_add(encoded),
                     }
                     .into());
                 }
-                input.to_vec()
+                accept(&[])?;
+                for chunk in input.chunks(CODEC_BUFFER_BYTES) {
+                    check().map_err(PayloadDecodeError::Storage)?;
+                    accept(chunk)?;
+                }
+                encoded
             }
-            PayloadEncoding::RawDeflate => decode_raw_deflate(
-                input,
-                self.budget.decoded_bytes(),
-                self.budget.limits().max_decoded_bytes(),
-                self.budget.limits().max_compression_ratio(),
-            )?,
+            PayloadEncoding::RawDeflate => {
+                accept(&[])?;
+                decode_raw_deflate(
+                    input,
+                    self.budget.decoded_bytes(),
+                    self.budget.limits(),
+                    policy,
+                    check,
+                    accept,
+                )?
+            }
         };
-        let decoded = u64::try_from(bytes.len()).map_err(|_| {
-            PayloadDecodeError::Limit(ResourceLimitError::DecodedBytesExceeded {
-                maximum: self.budget.limits().max_decoded_bytes(),
-                actual: u64::MAX,
-            })
-        })?;
 
         // Rebuild from the original budget because the preflight candidate
         // already counted the entry with zero decoded bytes.
         let mut committed = self.budget.clone();
         committed.record_payload(encoded, decoded, encoding == PayloadEncoding::RawDeflate)?;
+        check().map_err(PayloadDecodeError::Storage)?;
         self.budget = committed;
-        Ok(DecodedPayload { encoding, bytes })
+        Ok(decoded)
     }
+}
+
+fn payload_allocation(error: std::collections::TryReserveError) -> PayloadDecodeError {
+    PayloadDecodeError::Storage(StorageBuildError::AllocationFailed {
+        resource: "CF decoded payload",
+        reason: error.to_string(),
+    })
 }
 
 /// Decodes exactly one payload with a fresh budget.
@@ -205,16 +255,18 @@ pub fn encode_payload(
 fn decode_raw_deflate(
     input: &[u8],
     already_decoded: u64,
-    maximum_decoded: u64,
-    maximum_ratio: u64,
-) -> Result<Vec<u8>, PayloadDecodeError> {
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    accept: &mut impl FnMut(&[u8]) -> Result<(), PayloadDecodeError>,
+) -> Result<u64, PayloadDecodeError> {
     let encoded = u64::try_from(input.len()).unwrap_or(u64::MAX);
     let mut inflater = Decompress::new(false);
-    let mut output = Vec::with_capacity(input.len().saturating_mul(2).min(CODEC_BUFFER_BYTES));
     let mut input_offset = 0usize;
     let mut buffer = [0_u8; CODEC_BUFFER_BYTES];
 
     loop {
+        check().map_err(PayloadDecodeError::Storage)?;
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let status = inflater
@@ -235,16 +287,22 @@ fn decode_raw_deflate(
             .ok_or(PayloadDecodeError::CounterOverflow)?;
 
         let decoded_total = inflater.total_out();
-        let aggregate_decoded = already_decoded.saturating_add(decoded_total);
-        if aggregate_decoded > maximum_decoded {
+        let aggregate_decoded = already_decoded
+            .checked_add(decoded_total)
+            .ok_or(PayloadDecodeError::CounterOverflow)?;
+        if policy == SourceOperationPolicy::Bounded
+            && aggregate_decoded > limits.max_decoded_bytes()
+        {
             return Err(ResourceLimitError::DecodedBytesExceeded {
-                maximum: maximum_decoded,
+                maximum: limits.max_decoded_bytes(),
                 actual: aggregate_decoded,
             }
             .into());
         }
-        ensure_compression_ratio(encoded, decoded_total, maximum_ratio)?;
-        output.extend_from_slice(&buffer[..produced]);
+        if policy == SourceOperationPolicy::Bounded {
+            ensure_compression_ratio(encoded, decoded_total, limits.max_compression_ratio())?;
+        }
+        accept(&buffer[..produced])?;
 
         match status {
             Status::StreamEnd => {
@@ -253,7 +311,7 @@ fn decode_raw_deflate(
                         trailing: input.len() - input_offset,
                     });
                 }
-                return Ok(output);
+                return Ok(decoded_total);
             }
             Status::Ok | Status::BufError => {
                 if consumed == 0 && produced == 0 {
@@ -419,6 +477,74 @@ mod tests {
         assert_eq!(source.budget().decoded_bytes(), plain.len() as u64);
         assert_eq!(source.budget().encoded_bytes(), packed.len() as u64);
         assert_eq!(source.budget().entries(), 1);
+    }
+
+    #[test]
+    fn source_stream_refusals_and_cancellation_preserve_accounting() {
+        let bytes = vec![b'x'; 2 * 1024 * 1024];
+        let packed = encode_payload(
+            PayloadEncoding::RawDeflate,
+            &bytes,
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        let make = || {
+            PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        };
+        let mut healthy = make();
+        let mut checks = 0;
+        healthy
+            .verify_with_check(PayloadEncoding::RawDeflate, &packed, &mut || {
+                checks += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(checks > 2);
+        for stop in [1, checks / 2, checks] {
+            let mut decoder = make();
+            let before = decoder.budget().clone();
+            let mut calls = 0;
+            let result =
+                decoder.verify_with_check(PayloadEncoding::RawDeflate, &packed, &mut || {
+                    calls += 1;
+                    if calls >= stop {
+                        Err(StorageBuildError::Interrupted("stream cancelled".into()))
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert!(matches!(
+                result,
+                Err(PayloadDecodeError::Storage(StorageBuildError::Interrupted(
+                    _
+                )))
+            ));
+            assert_eq!(decoder.budget(), &before);
+        }
+        let mut trailing = packed.clone();
+        trailing.push(0);
+        for corrupt in [
+            trailing,
+            packed[..packed.len() - 1].to_vec(),
+            b"not DEFLATE".to_vec(),
+        ] {
+            let mut decoder = make();
+            let before = decoder.budget().clone();
+            assert!(
+                decoder
+                    .verify_with_check(PayloadEncoding::RawDeflate, &corrupt, &mut || Ok(()))
+                    .is_err()
+            );
+            assert_eq!(decoder.budget(), &before);
+        }
+        let mut decoded = make();
+        assert_eq!(
+            decoded
+                .decode_with_check(PayloadEncoding::RawDeflate, &packed, &mut || Ok(()))
+                .unwrap()
+                .bytes(),
+            &bytes
+        );
     }
 
     fn limits(decoded: u64, ratio: u64) -> ResourceLimits {
