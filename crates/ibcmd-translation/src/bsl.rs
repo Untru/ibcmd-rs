@@ -310,7 +310,8 @@ fn plan_nstr(
                 }
                 if changed {
                     let raw = &module[literal.span.clone()];
-                    edits.push((literal.span.clone(), encode_literal(&variants, raw, module)));
+                    let encoded = encode_literal(&variants, raw, module, &literal.string_comments);
+                    edits.push((literal.span.clone(), encoded));
                 }
             }
             _ => (),
@@ -365,6 +366,7 @@ fn line_at(starts: &[usize], offset: usize) -> usize {
 struct Token<'a> {
     kind: TokenKind<'a>,
     span: Range<usize>,
+    string_comments: Box<[(usize, &'a str)]>,
 }
 
 impl Token<'_> {
@@ -377,6 +379,11 @@ enum TokenKind<'a> {
     Identifier(&'a str),
     String(String),
     Punctuation(char),
+}
+
+struct BslString<'a> {
+    value: String,
+    comments: Vec<(usize, &'a str)>,
 }
 
 fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, NstrError> {
@@ -394,11 +401,13 @@ fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, Nstr
             continue;
         }
         let start = offset;
+        let mut string_comments = Vec::new();
         let kind = if c == '"' {
-            let (len, value) =
+            let (len, string) =
                 bsl_string(remaining).map_err(|reason| at(line_at(lines, start), reason))?;
             offset += len;
-            TokenKind::String(value)
+            string_comments = string.comments;
+            TokenKind::String(string.value)
         } else if c.is_alphabetic() || c == '_' {
             let length = remaining
                 .char_indices()
@@ -413,40 +422,58 @@ fn tokenize<'a>(module: &'a str, lines: &[usize]) -> Result<Vec<Token<'a>>, Nstr
         tokens.push(Token {
             kind,
             span: start..offset,
+            string_comments: string_comments.into_boxed_slice(),
         });
     }
     Ok(tokens)
 }
 
-fn bsl_string(input: &str) -> Result<(usize, String), &'static str> {
+fn bsl_string(input: &str) -> Result<(usize, BslString<'_>), &'static str> {
     let mut chars = input.char_indices().skip(1).peekable();
-    let mut output = String::new();
+    let mut value = String::new();
+    let mut comments = Vec::new();
+    let mut continuation = 0;
     while let Some((offset, c)) = chars.next() {
         match c {
             '"' if chars.peek().is_some_and(|(_, next)| *next == '"') => {
                 chars.next();
-                output.push('"');
+                value.push('"');
             }
-            '"' => return Ok((offset + 1, output)),
+            '"' => return Ok((offset + 1, BslString { value, comments })),
             '\r' | '\n' => {
-                if c == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
-                    chars.next();
+                let (pipe, has_comment) = bsl_continuation(&mut chars)?;
+                if has_comment {
+                    comments.push((continuation, &input[offset..pipe]));
                 }
-                while chars
-                    .peek()
-                    .is_some_and(|(_, next)| matches!(next, ' ' | '\t'))
-                {
-                    chars.next();
-                }
-                if chars.next().is_none_or(|(_, next)| next != '|') {
-                    return Err("missing continuation in multiline string");
-                }
-                output.push('\n');
+                continuation += 1;
+                value.push('\n');
             }
-            _ => output.push(c),
+            _ => value.push(c),
         }
     }
     Err("unterminated BSL string")
+}
+
+fn bsl_continuation(
+    chars: &mut Peekable<impl Iterator<Item = (usize, char)>>,
+) -> Result<(usize, bool), &'static str> {
+    let mut has_comment = false;
+    loop {
+        while chars
+            .peek()
+            .is_some_and(|(_, next)| matches!(next, ' ' | '\t' | '\r' | '\n'))
+        {
+            chars.next();
+        }
+        match chars.next() {
+            Some((pipe, '|')) => return Ok((pipe, has_comment)),
+            Some((_, '/')) if chars.peek().is_some_and(|(_, next)| *next == '/') => {
+                has_comment = true;
+                chars.find(|(_, next)| matches!(next, '\r' | '\n'));
+            }
+            _ => return Err("missing continuation in multiline string"),
+        }
+    }
 }
 
 fn parse_variants(input: &str) -> Result<Vec<(String, String)>, &'static str> {
@@ -525,7 +552,12 @@ fn normalized_line_breaks(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn encode_literal(variants: &[(String, String)], original: &str, module: &str) -> String {
+fn encode_literal(
+    variants: &[(String, String)],
+    original: &str,
+    module: &str,
+    comments: &[(usize, &str)],
+) -> String {
     let line_break = if module.contains("\r\n") {
         "\r\n"
     } else if module.contains('\r') && !module.contains('\n') {
@@ -545,6 +577,8 @@ fn encode_literal(variants: &[(String, String)], original: &str, module: &str) -
         })
         .unwrap_or("\t");
     let mut encoded = String::from("\"");
+    let mut comments = comments.iter().peekable();
+    let mut continuation = 0;
     for (index, (lang, text)) in variants.iter().enumerate() {
         if index > 0 {
             encoded.push_str("; ");
@@ -556,9 +590,15 @@ fn encode_literal(variants: &[(String, String)], original: &str, module: &str) -
                 '\'' => encoded.push_str("''"),
                 '"' => encoded.push_str("\"\""),
                 '\n' => {
-                    encoded.push_str(line_break);
-                    encoded.push_str(indent);
+                    if let Some((_, prefix)) = comments.next_if(|(index, _)| *index == continuation)
+                    {
+                        encoded.push_str(prefix);
+                    } else {
+                        encoded.push_str(line_break);
+                        encoded.push_str(indent);
+                    }
                     encoded.push('|');
+                    continuation += 1;
                 }
                 _ => encoded.push(c),
             }
@@ -566,6 +606,16 @@ fn encode_literal(variants: &[(String, String)], original: &str, module: &str) -
         encoded.push('\'');
     }
     encoded.push('"');
+    if comments.peek().is_none() {
+        return encoded;
+    }
+
+    // Keep comments from removed continuation lines in order before the call punctuation.
+    for (_, prefix) in comments {
+        let end = prefix.rfind(['\r', '\n']).expect("continuation line break");
+        encoded.push_str(&prefix[..=end]);
+    }
+    encoded.push_str(indent);
     encoded
 }
 
@@ -574,13 +624,24 @@ fn placeholders(text: &str) -> Option<BTreeMap<&str, usize>> {
     let bytes = text.as_bytes();
     let mut offset = 0;
     while offset < bytes.len() {
-        if bytes[offset] != b'%' {
+        let start = offset;
+        let marker = bytes[offset];
+        offset += 1;
+        if marker == b'%' && bytes.get(offset) == Some(&b'%') {
             offset += 1;
             continue;
         }
-        offset += 1;
-        if bytes.get(offset) == Some(&b'%') {
-            offset += 1;
+        let close = match marker {
+            b'%' => Some(b'%'),
+            b'[' => Some(b']'),
+            _ => None,
+        };
+        if let Some(length) = close.and_then(|close| named_placeholder(&text[offset..], close)) {
+            offset += length + 1;
+            *result.entry(&text[start..offset]).or_insert(0) += 1;
+            continue;
+        }
+        if marker != b'%' {
             continue;
         }
 
@@ -604,4 +665,14 @@ fn placeholders(text: &str) -> Option<BTreeMap<&str, usize>> {
         offset = end + usize::from(parenthesized);
     }
     Some(result)
+}
+
+fn named_placeholder(text: &str, close: u8) -> Option<usize> {
+    let mut chars = text.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_alphabetic() && first != '_' {
+        return None;
+    }
+    let (end, next) = chars.find(|(_, c)| !c.is_alphanumeric() && *c != '_')?;
+    (next == char::from(close)).then_some(end)
 }
