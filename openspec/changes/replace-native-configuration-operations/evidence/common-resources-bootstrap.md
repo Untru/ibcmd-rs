@@ -151,3 +151,12 @@ including backups and publication atomicity, remains required after root
 integration. It must use a clean labelled binary with empty PATH and no native
 fallback; this document does not claim that unexecuted acceptance run. Full
 local CI and independent review belong to the integrated component gate.
+
+
+## Independent review correction
+
+The first component review found invalid metadata names and synonym language
+codes could reach a malformed generated registry. The shared initial identity
+admission, strict generated-registry check and permanent failing-first tests
+are recorded in [the follow-up evidence](common-resources-registry-identity.md).
+The six complete native matrix comparisons remain exact after the correction.

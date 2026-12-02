@@ -314,7 +314,7 @@ fn initial_help_properties_follow_native_owner_then_form_lifecycle() {
     );
 }
 
-fn populated_input(profile: BootstrapProfile) -> BootstrapInput {
+pub(super) fn populated_input(profile: BootstrapProfile) -> BootstrapInput {
     use ibcmd_compiler_families::compiler::families::{assets::encode_picture, template_payload};
     let mut input = mixed_input(profile, Some(Case::Mixed));
     let image = ibcmd_core::asset::Asset::from_bytes(

@@ -377,6 +377,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 && registry_identities.insert(record.uuid.to_ascii_lowercase())),
         "metadata registry identities are invalid or duplicated"
     );
+    for record in &records {
+        ibcmd_metadata_model::metadata_model::common::validate_registry_identity(
+            &record.name,
+            &record.synonyms,
+        )
+        .with_context(|| format!("invalid initial metadata identity {}", record.uuid))?;
+    }
     let mut asset_rows = Vec::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
@@ -454,7 +461,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         );
     }
     let mut service = seeds::cache_rows();
-    service.insert(seeds::REGISTRY, registry_text(&classes, &records));
+    let registry = registry_text(&classes, &records);
+    parse_row(&registry).context("generated initial registry has invalid brace framing")?;
+    crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
+    service.insert(seeds::REGISTRY, registry);
     forms::add(&mut service, &common_forms)?;
     owned.add_service(
         &mut service,

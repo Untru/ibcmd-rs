@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/common_resources.rs"]
 mod common_resources;
+#[path = "bootstrap/registry_identity.rs"]
+mod registry_identity;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)

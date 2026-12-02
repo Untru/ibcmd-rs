@@ -91,6 +91,23 @@ pub struct Header {
     pub comment: String,
 }
 
+/// Domain admission before an initial registry is rendered. Names are metadata
+/// identifiers; synonym values are display text. Code spelling and exact-case
+/// duplicate detection preserve existing language identities without rewriting.
+pub fn validate_registry_identity(name: &str, synonyms: &[(String, String)]) -> Result<()> {
+    use ibcmd_xml::metadata::identity::{is_object_name, is_synonym_language_code};
+    anyhow::ensure!(is_object_name(name), "metadata name is not a 1C identifier");
+    let mut languages = std::collections::BTreeSet::new();
+    anyhow::ensure!(
+        synonyms
+            .iter()
+            .all(|(language, _)| is_synonym_language_code(language)
+                && languages.insert(language.as_str())),
+        "metadata synonym language is malformed, empty or duplicated"
+    );
+    Ok(())
+}
+
 impl Header {
     pub fn from_properties(uuid: &str, properties: &Element) -> Self {
         Self {

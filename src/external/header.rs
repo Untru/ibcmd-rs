@@ -127,11 +127,7 @@ pub fn parse_main(main_uuid: &str, text: &str) -> Result<Option<ExternalMain>> {
 
 /// A 1C object name: a letter or `_`, then letters, digits and `_`.
 pub(crate) fn is_object_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+    ibcmd_xml::metadata::identity::is_object_name(name)
 }
 
 /// The configuration row (BOM-prefixed) the pipeline decodes as the same

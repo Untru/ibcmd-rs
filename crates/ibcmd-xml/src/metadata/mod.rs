@@ -16,6 +16,7 @@ mod fallback;
 mod functional_option;
 mod functional_options_parameter;
 mod hierarchical_objects;
+pub mod identity;
 mod language;
 mod order;
 mod package;
