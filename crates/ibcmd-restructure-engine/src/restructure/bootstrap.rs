@@ -23,6 +23,7 @@ use ibcmd_metadata_model::metadata_model::{
     root::export::configuration_service_facts,
     xml::MetadataXml,
 };
+use ibcmd_restructure::initial::InitialTableRows;
 use ibcmd_restructure::service_cache::{
     self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
     COMMON_TEMPLATE_KIND, DOCUMENT_KIND, LANGUAGE_KIND, configuration_rows,
@@ -109,6 +110,9 @@ pub struct BootstrapPlan {
     pub params: Vec<ServiceRow>,
     pub files: Vec<ServiceRow>,
     pub created_tables: Vec<PhysicalTable>,
+    /// Complete configuration-generated records in newly created relations.
+    /// Executors must consume these together with the exact created definitions.
+    pub initial_rows: Vec<InitialTableRows>,
     /// Declared module assets whose bytes the apply moves unchanged. They
     /// do not contribute schema or service-cache entries. This includes
     /// protected modules; this planner does not rewrite their payloads.
@@ -561,6 +565,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         params,
         files,
         created_tables: physical.tables,
+        initial_rows: Vec::new(),
         asset_rows,
         preserved_platform_state: vec![
             "Params .ui licensing records",
