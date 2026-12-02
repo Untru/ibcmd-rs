@@ -224,9 +224,9 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         args.import_dir.as_deref(),
         args.edt_source_profile.as_deref(),
     ) {
-        (Some(import_dir), Some(profile)) => Some(crate::conversion::prepare_edt_import_stage(
-            import_dir, profile,
-        )?),
+        (Some(import_dir), Some(profile)) => Some(
+            crate::conversion::prepare_edt_main_import_stage(import_dir, profile)?,
+        ),
         _ => None,
     };
     let locale = LocaleKind::parse(args.locale.as_deref())?;

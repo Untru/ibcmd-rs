@@ -2883,13 +2883,17 @@ fn write_source_asset_inner(
                         asset.primary_path.display()
                     )
                 })?;
-                let text = super::dcs_2_21::with_8_5_picture_values(&text, context.object_refs)
-                    .with_context(|| {
-                        format!(
-                            "failed to write the 8.5 picture values of source asset {}",
-                            asset.primary_path.display()
-                        )
-                    })?;
+                let text = super::dcs_2_21::with_8_5_picture_values_for_policy(
+                    &text,
+                    context.object_refs,
+                    context.empty_dcs_picture,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to write the 8.5 picture values of source asset {}",
+                        asset.primary_path.display()
+                    )
+                })?;
                 match super::dcs_2_21::extract_absolute_png_values(&text)? {
                     Some((xml, png)) => (xml.into_bytes(), Some(png)),
                     None => (text.into_bytes(), None),
