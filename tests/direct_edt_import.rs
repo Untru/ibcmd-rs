@@ -2,9 +2,16 @@
 //! `infobase config import --source-format edt --source-profile <profile>`
 //! and `infobase create --import <dir> --source-format edt --source-profile <profile>`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
+
+use ibcmd_xml::{
+    XmlReader,
+    metadata::{PackageIntent, inspect_package_intent},
+};
 
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
@@ -39,6 +46,183 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn isolated_edt_command(temp: &TempDir) -> Command {
+    let mut command = Command::new(ibcmd_rs_bin());
+    command
+        .current_dir(temp.path())
+        .env("PATH", "")
+        .env("JAVA_HOME", "")
+        .env("APPDATA", temp.path().join("appdata"))
+        .env_remove("IBCMD_RS_CONFIG");
+    command
+}
+
+// Use the same typed, bound-language extension as the crate's public
+// memory/directory parity fixture. First prove that the real CLI conversion
+// produces an Extension: these tests must not pass merely because the input
+// is malformed or the converter itself rejects it.
+fn bound_extension_project(temp: &TempDir) -> PathBuf {
+    let project = temp.path().join("project");
+    let source = project.join("src/Configuration");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir(project.join("DT-INF")).unwrap();
+    fs::write(
+        source.join("Configuration.mdo"),
+        include_bytes!("../crates/ibcmd-edt/tests/fixtures/bound-language/Configuration.mdo"),
+    )
+    .unwrap();
+    fs::write(
+        project.join("DT-INF/PROJECT.PMF"),
+        b"Base-Project: ExtensionBase\nRuntime-Version: 8.5.1\nManifest-Version: 1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join(".project"),
+        "<projectDescription><name>TranslationProbe</name><buildSpec><buildCommand><name>org.eclipse.xtext.ui.shared.xtextBuilder</name></buildCommand></buildSpec><natures><nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature><nature>org.eclipse.xtext.ui.shared.xtextNature</nature></natures></projectDescription>",
+    )
+    .unwrap();
+    let xml = temp.path().join("xml");
+    let converted = isolated_edt_command(temp)
+        .arg("convert")
+        .arg(&project)
+        .arg(&xml)
+        .args([
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+            "--target-format=xml",
+            "--target-profile=xml-2.21",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        converted.status.success(),
+        "convert bound extension: {}",
+        String::from_utf8_lossy(&converted.stderr)
+    );
+    let document = XmlReader::from_slice(&fs::read(xml.join("Configuration.xml")).unwrap())
+        .expect("parse converted configuration descriptor");
+    assert_eq!(
+        inspect_package_intent(&document).unwrap(),
+        Some(PackageIntent::Extension)
+    );
+    project
+}
+
+type TreeSnapshot = BTreeMap<PathBuf, (SystemTime, Option<Vec<u8>>)>;
+
+fn snapshot_tree(root: &Path) -> TreeSnapshot {
+    fn visit(root: &Path, path: &Path, entries: &mut TreeSnapshot) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        let relative = path.strip_prefix(root).unwrap().to_path_buf();
+        let modified = metadata.modified().unwrap();
+        if metadata.is_dir() {
+            entries.insert(relative, (modified, None));
+            for child in fs::read_dir(path).unwrap() {
+                visit(root, &child.unwrap().path(), entries);
+            }
+        } else {
+            assert!(metadata.is_file(), "unexpected entry: {path:?}");
+            entries.insert(relative, (modified, Some(fs::read(path).unwrap())));
+        }
+    }
+
+    let mut entries = BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
+
+#[test]
+fn bound_edt_extension_refuses_main_create_before_creating_target() {
+    let temp = TempDir::new("edt-extension-main-create");
+    let project = bound_extension_project(&temp);
+    let source_before = snapshot_tree(&project);
+    let database = temp.path().join("database");
+    assert!(!database.exists());
+    let created = isolated_edt_command(&temp)
+        .args([
+            "infobase",
+            "create",
+            "--create-database",
+            "--platform=8.5.1.1150",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+        ])
+        .arg(format!("--db-path={}", database.display()))
+        .arg(format!("--import={}", project.display()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&created.stderr);
+    assert!(
+        source_before == snapshot_tree(&project),
+        "source EDT project changed: {stderr}"
+    );
+    assert!(
+        !created.status.success(),
+        "extension must not create main DB"
+    );
+    assert!(!database.exists(), "target directory was created: {stderr}");
+    assert!(
+        stderr.contains("EDT extension project cannot be imported as a main configuration"),
+        "expected explicit wrong-package diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn bound_edt_extension_refuses_main_import_without_mutating_target() {
+    let temp = TempDir::new("edt-extension-main-import");
+    let project = bound_extension_project(&temp);
+    let source_before = snapshot_tree(&project);
+    let database = temp.path().join("database");
+    let created = isolated_edt_command(&temp)
+        .args([
+            "infobase",
+            "create",
+            "--create-database",
+            "--platform=8.5.1.1150",
+        ])
+        .arg(format!("--db-path={}", database.display()))
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "create disposable File DB: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(database.join("1Cv8.1CD").is_file());
+    let before = snapshot_tree(&database);
+    let imported = isolated_edt_command(&temp)
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--platform=8.5.1.1150",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+            "--verify",
+        ])
+        .arg(format!("--db-path={}", database.display()))
+        .arg(&project)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&imported.stderr);
+    assert!(
+        source_before == snapshot_tree(&project),
+        "source EDT project changed: {stderr}"
+    );
+    assert!(
+        !imported.status.success(),
+        "extension must not import as main"
+    );
+    assert!(
+        before == snapshot_tree(&database),
+        "target DB tree (including sidecars) changed: {stderr}"
+    );
+    assert!(
+        stderr.contains("EDT extension project cannot be imported as a main configuration"),
+        "expected explicit wrong-package diagnostic, got: {stderr}"
+    );
 }
 
 #[test]
