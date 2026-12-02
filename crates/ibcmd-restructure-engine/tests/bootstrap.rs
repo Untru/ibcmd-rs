@@ -358,6 +358,10 @@ fn member_source_input(
         registry_only::extend_styles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if members.roles {
+        registry_only::extend_roles(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -1770,6 +1774,7 @@ struct MemberSource {
     subsystem_multiline: Option<bool>,
     other_owned: bool,
     styles: bool,
+    roles: bool,
 }
 
 #[test]

@@ -324,3 +324,27 @@ No physical table or other service cache SHALL be fabricated for Style.
 - **WHEN** its standalone Style body is packed from XML
 - **THEN** it uses the platform 8.5 body revision and the explicit absent-brand trailer
 - **AND** 2.20 source continues to use its distinct measured revision
+
+### Requirement: Preserve declared Role rights on first application
+
+The initial planner SHALL reconstruct each complete Role descriptor and
+register its identity. Its optional rights body SHALL be validated by the
+shared native rights grammar and bound to the closed staged metadata
+inventory before publication. Declared rights, restriction conditions,
+restriction fields and templates SHALL remain unchanged; a malformed or
+unbound object, right or restriction SHALL fail before publication.
+The measured Role-only change SHALL NOT create schema objects or
+additional service-cache rows.
+
+#### Scenario: First application of empty, populated and default roles
+
+- **GIVEN** a valid configuration containing an empty role and a role with rights on declared objects
+- **WHEN** the first-application planner generates the new service state
+- **THEN** each role is registered once and the optional validated rights body is preserved unchanged
+- **AND** both the native descriptor and rights references resolve to their exact declared metadata identities
+- **AND** other native service rows and schema remain identical to the matched Role-free control
+
+#### Scenario: A rights body has a malformed or unbound reference
+
+- **WHEN** the body contains an unknown object, wrong nested slot family, unknown right, malformed restriction or duplicate identity
+- **THEN** the planner refuses the staged configuration without publishing any row
