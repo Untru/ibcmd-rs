@@ -137,6 +137,16 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn startup_wait_refuses_matching_image_outside_the_original_job() -> Result<()> {
+        let socket = TcpListener::bind("127.0.0.1:0")?;
+        let port = socket.local_addr()?.port();
+        let job = super::super::quarantine::BootstrapJob::new()?;
+        let error = has_job_image(&[port], &job, &std::env::current_exe()?).unwrap_err();
+        assert_eq!(error.to_string(), "startup listener outside original Job");
+        Ok(())
+    }
+
+    #[test]
     fn both_loopback_families_report_the_original_listener_pid() -> Result<()> {
         let ipv4 = TcpListener::bind("127.0.0.1:0")?;
         let ipv6 = TcpListener::bind("[::1]:0")?;
