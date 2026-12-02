@@ -292,13 +292,13 @@ pub fn translate_model_trees(
             let path = module.file.path();
             let text = std::str::from_utf8(module.file.bytes())
                 .map_err(|error| located(input, path, error))?;
-            match crate::bsl_model::affected_bsl_member(text, |receiver, members| {
+            match crate::bsl_model::affected_bsl_member(text, |receiver, members, access| {
                 let owner = scope.get(receiver.to_lowercase().as_str()).copied()??;
                 let original = format!("{receiver}.{members}");
                 let updated =
                     xml::rename_data_member(receiver, members, owner, &renames[module.owner])?;
                 (updated.to_lowercase() != original.to_lowercase()).then(|| {
-                    format!("cannot verify BSL form member {original:?} of {owner} after rename to {updated:?}")
+                    format!("cannot verify BSL form member {access:?} of {owner} after rename to {updated:?}")
                 })
             }) {
                 Ok(None) => {}

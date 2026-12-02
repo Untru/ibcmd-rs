@@ -343,7 +343,7 @@ impl<'a> Parsed<'a> {
         }
     }
 
-    fn statement_start(&self, index: usize, method: Option<usize>) -> bool {
+    pub(super) fn statement_start(&self, index: usize, method: Option<usize>) -> bool {
         if index == 0 || method.is_some_and(|method| self.methods[method].body == index) {
             return true;
         }
