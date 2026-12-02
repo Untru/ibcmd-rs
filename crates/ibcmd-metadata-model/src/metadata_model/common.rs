@@ -91,12 +91,16 @@ pub struct Header {
     pub comment: String,
 }
 
-/// Domain admission before an initial registry is rendered. Names are metadata
-/// identifiers; synonym values are display text. Code spelling and exact-case
-/// duplicate detection preserve existing language identities without rewriting.
+/// Domain admission before an initial registry is rendered. Native stored
+/// names need one verbatim source path segment, not a BSL identifier. Synonym
+/// values are display text. Code spelling and exact-case duplicate detection
+/// preserve existing language identities without rewriting.
 pub fn validate_registry_identity(name: &str, synonyms: &[(String, String)]) -> Result<()> {
-    use ibcmd_xml::metadata::identity::{is_object_name, is_synonym_language_code};
-    anyhow::ensure!(is_object_name(name), "metadata name is not a 1C identifier");
+    use ibcmd_xml::metadata::identity::is_synonym_language_code;
+    anyhow::ensure!(
+        ibcmd_1c_text::is_source_path_segment(name),
+        "metadata name cannot be preserved as one source path segment"
+    );
     let mut languages = std::collections::BTreeSet::new();
     anyhow::ensure!(
         synonyms

@@ -290,7 +290,7 @@ impl DescriptorContext {
         }
         Ok(Self {
             root: root.to_path_buf(),
-            index: ConfigIndex::build_from_files(root, files)
+            index: ConfigIndex::build_from_files_strict(root, files)
                 .context("failed to index closed descriptor tree")?,
             source: MetadataSourceContext::with_original_source(std::sync::Arc::new(
                 ClosedDescriptorSource {

@@ -443,7 +443,10 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
             let name = full
                 .strip_prefix(kind)
                 .and_then(|rest| rest.strip_prefix('.'))
-                .filter(|name| !name.is_empty() && !name.contains('.'))
+                // The root collection itself determines ownership. A stored
+                // short name can contain a literal dot; splitting the string
+                // cannot establish metadata nesting.
+                .filter(|name| ibcmd_1c_text::is_source_path_segment(name))
                 .ok_or_else(|| anyhow!("{uuid} is {full}, not a top-level {kind}"))?;
             element.children.push(leaf(kind, name));
         }

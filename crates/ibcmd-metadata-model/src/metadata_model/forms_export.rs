@@ -168,14 +168,15 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
         let full = names
             .name(uuid)
             .ok_or_else(|| anyhow!("no name for subsystem {uuid}"))?;
-        let (owner, name) = full
-            .rsplit_once(".Subsystem.")
-            .ok_or_else(|| anyhow!("{full} is not a nested subsystem"))?;
-        if let Some(own) = names.name(&head.uuid)
-            && own != owner
-        {
-            bail!("subsystem {full} is not owned by {own}");
-        }
+        let separator = ibcmd_schema::metadata_kind::SUBSYSTEM_OWNER_SEPARATOR;
+        let name = if let Some(own) = names.name(&head.uuid) {
+            full.strip_prefix(&format!("{own}{separator}"))
+                .ok_or_else(|| anyhow!("subsystem {full} is not owned by {own}"))?
+        } else {
+            full.rsplit_once(separator)
+                .map(|(_, name)| name)
+                .ok_or_else(|| anyhow!("{full} is not a nested subsystem"))?
+        };
         children.children.push(leaf("Subsystem", name));
     }
     Ok(el("Subsystem")
