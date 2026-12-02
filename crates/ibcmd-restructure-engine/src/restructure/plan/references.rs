@@ -1,0 +1,464 @@
+//! Direct reference additions to existing physical objects. The stored
+//! NamesTables, both descriptor images, DBNames and DBSchema must agree.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_metadata_model::metadata_model::{
+    export::{names::owned_objects_strict, object_names, owned_object_names},
+    root::export::{ConfigurationServiceFacts, configuration_service_facts},
+};
+use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
+use uuid::Uuid;
+
+use super::Inputs;
+use crate::metadata_model::brace::{Brace, parse_row_strict};
+use crate::restructure::{
+    caches::{
+        facts::ObjectFacts,
+        names_tables::{Entry, NamesTables, kind_names},
+        plan::rows,
+        xdto_types::{RefNames, attribute_property},
+    },
+    catalog::{AttributeFacts, type_entries},
+    entry::{RefTables, attribute_pattern_types},
+    names::DbNames,
+    schema::{DbSchema, SqlType, TypeEntry, physical_tables},
+    xdto,
+};
+
+fn wire_id(text: &str) -> Result<Uuid> {
+    ensure!(
+        crate::text::is_uuid_text(text),
+        "invalid reference UUID spelling"
+    );
+    let id = Uuid::parse_str(text)?;
+    ensure!(!id.is_nil(), "nil reference identity");
+    Ok(id)
+}
+
+fn unique<T>(mut items: impl Iterator<Item = T>, message: &str) -> Result<T> {
+    let result = items.next().context(message.to_owned())?;
+    ensure!(items.next().is_none(), "duplicate {message}");
+    Ok(result)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GeneratedPair {
+    owner: Uuid,
+    type_id: Uuid,
+    value_id: Uuid,
+    category: String,
+}
+
+/// The target's type and value identities must be unique in the complete
+/// active/staged metadata graph, not merely in the table cache. A non-table
+/// generated type or embedded child may have no NamesTables entry at all.
+struct DescriptorGraph<'a> {
+    descriptors: BTreeMap<Uuid, &'a Vec<u8>>,
+    root: ConfigurationServiceFacts,
+    metadata: BTreeSet<Uuid>,
+    // None means an identity has more than one occurrence, even within one
+    // owner. Never choose an arbitrary occurrence from an ambiguous graph.
+    generated: BTreeMap<Uuid, Option<GeneratedPair>>,
+}
+
+impl<'a> DescriptorGraph<'a> {
+    fn read(rows: &'a BTreeMap<String, Vec<u8>>, id: Uuid) -> Result<Self> {
+        let mut descriptors = BTreeMap::new();
+        for (name, bytes) in rows {
+            if let Ok(identity) = Uuid::parse_str(name) {
+                ensure!(
+                    wire_id(name)? == identity && descriptors.insert(identity, bytes).is_none(),
+                    "ambiguous reference descriptor identity"
+                );
+            }
+        }
+        let descriptor = |owner: Uuid| -> Result<Brace> {
+            parse_row_strict(&inflate_complete_row(
+                descriptors
+                    .get(&owner)
+                    .context("reference descriptor binding")?,
+            )?)
+        };
+        let root = configuration_service_facts(&descriptor(id)?)?;
+        ensure!(
+            wire_id(&root.uuid)? == id,
+            "reference configuration identity differs"
+        );
+        let mut metadata = descriptors.keys().copied().collect::<BTreeSet<_>>();
+        metadata.insert(wire_id(&root.module_group_uuid)?);
+        let mut generated = BTreeMap::new();
+        let mut pending = Vec::new();
+        for (kind, objects) in &root.children {
+            for object in objects {
+                pending.try_reserve(1)?;
+                pending.push((wire_id(object)?, kind.as_str(), None::<String>));
+            }
+        }
+        let mut processed = BTreeSet::from([id]);
+        while let Some((owner, kind, parent)) = pending.pop() {
+            ensure!(
+                processed.insert(owner),
+                "reference descriptor graph has duplicate ownership"
+            );
+            let tree = descriptor(owner)?;
+            let names = if let Some(parent) = parent.as_deref() {
+                owned_object_names(kind, &tree, parent)?
+            } else {
+                object_names(kind, &tree)?
+            };
+            ensure!(
+                wire_id(&names.uuid)? == owner,
+                "reference descriptor identity differs from root graph"
+            );
+            for (_, child) in names.children {
+                metadata.insert(wire_id(&child)?);
+            }
+            for name in names.types {
+                let pair = GeneratedPair {
+                    owner,
+                    type_id: wire_id(&name.type_id)?,
+                    value_id: wire_id(&name.value_id)?,
+                    category: name.category,
+                };
+                for identity in [pair.type_id, pair.value_id] {
+                    generated
+                        .entry(identity)
+                        .and_modify(|previous| *previous = None)
+                        .or_insert_with(|| Some(pair.clone()));
+                }
+            }
+            // External data source tables/cubes, recalculations, and other
+            // separately stored owned descriptors use the model's own routes.
+            // No depth ceiling or field-position guesses are needed.
+            let children = owned_objects_strict(&tree)?;
+            pending.try_reserve(children.len())?;
+            for (kind, child) in children {
+                pending.push((wire_id(&child)?, kind, Some(names.full_name.clone())));
+            }
+        }
+        ensure!(
+            descriptors.keys().all(|key| processed.contains(key)),
+            "reference descriptor graph has unclassified rows"
+        );
+        Ok(Self {
+            descriptors,
+            root,
+            metadata,
+            generated,
+        })
+    }
+
+    fn descriptor(&self, owner: Uuid) -> Result<Brace> {
+        parse_row_strict(&inflate_complete_row(
+            self.descriptors
+                .get(&owner)
+                .context("reference descriptor binding")?,
+        )?)
+    }
+
+    fn bind(&self, pair: &GeneratedPair) -> Result<()> {
+        for identity in [pair.type_id, pair.value_id] {
+            ensure!(
+                !self.metadata.contains(&identity)
+                    && self.generated.get(&identity).and_then(Option::as_ref) == Some(pair),
+                "ambiguous reference generated identity {identity}"
+            );
+        }
+        Ok(())
+    }
+}
+
+struct ContextualNames<'a> {
+    tables: NamesTables,
+    active: DescriptorGraph<'a>,
+    staged: DescriptorGraph<'a>,
+}
+
+impl<'a> ContextualNames<'a> {
+    fn read(inputs: &'a Inputs) -> Result<Self> {
+        let configuration = parse_root_plain(&inflate_complete_row(&inputs.root_row)?)?;
+        let id = wire_id(&configuration.configuration_uuid)?;
+        let (_, bytes) = unique(
+            inputs
+                .cache_rows
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(rows::NAMES_TABLES)),
+            "reference NamesTables cache row",
+        )?;
+        let text = inflate_complete_row(bytes)?;
+        parse_row_strict(&text)?;
+        Ok(Self {
+            tables: NamesTables::parse(&text)?,
+            active: DescriptorGraph::read(&inputs.staged.old_descriptors, id)?,
+            staged: DescriptorGraph::read(&inputs.staged.new_descriptors, id)?,
+        })
+    }
+}
+
+/// Lazily checked only for explicit, single direct-reference additions. The
+/// existing primitive API and its diagnostics remain unchanged for all other
+/// inputs. Reuse a validated binding for every attribute with that type.
+pub(super) struct References<'a> {
+    inputs: &'a Inputs,
+    schema: &'a DbSchema,
+    names: &'a DbNames,
+    context: RefCell<Option<ContextualNames<'a>>>,
+    bindings: RefCell<BTreeMap<Uuid, Entry>>,
+}
+
+impl<'a> References<'a> {
+    pub(super) fn new(inputs: &'a Inputs, schema: &'a DbSchema, names: &'a DbNames) -> Self {
+        Self {
+            inputs,
+            schema,
+            names,
+            context: RefCell::new(None),
+            bindings: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    fn binding(&self, pattern: &Brace) -> Result<Entry> {
+        let Some([head, item]) = pattern.as_list() else {
+            anyhow::bail!("not a single direct reference pattern");
+        };
+        let Some([tag, id]) = item.as_list() else {
+            anyhow::bail!("not a direct reference item");
+        };
+        ensure!(
+            head.as_str() == Some("Pattern") && tag.as_str() == Some("#"),
+            "not a direct reference pattern"
+        );
+        let id = wire_id(id.as_atom().context("reference type is not a plain UUID")?)?;
+        if let Some(entry) = self.bindings.borrow().get(&id) {
+            return Ok(entry.clone());
+        }
+        let mut context = self.context.borrow_mut();
+        if context.is_none() {
+            *context = Some(ContextualNames::read(self.inputs)?);
+        }
+        let context = context.as_ref().expect("initialized above");
+        let entries = &context.tables.entries;
+        let entry = unique(
+            entries.iter().filter(|entry| {
+                entry
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| Uuid::parse_str(&table.type_id).ok() == Some(id))
+            }),
+            "reference type NamesTables binding",
+        )?;
+        let table = entry
+            .table
+            .as_ref()
+            .context("reference NamesTables entry lacks a table")?;
+        ensure!(
+            wire_id(&table.type_id)? == id,
+            "reference cache type differs"
+        );
+        let owner = wire_id(&entry.object)?;
+        unique(
+            entries
+                .iter()
+                .filter(|candidate| Uuid::parse_str(&candidate.object).ok() == Some(owner)),
+            "reference object NamesTables binding",
+        )?;
+        unique(
+            entries.iter().filter(|candidate| {
+                candidate
+                    .table
+                    .as_ref()
+                    .is_some_and(|other| other.sql.eq_ignore_ascii_case(&table.sql))
+            }),
+            "reference physical NamesTables binding",
+        )?;
+
+        let (kind, name) = entry
+            .name
+            .split_once('.')
+            .context("reference has no metadata kind and name")?;
+        ensure!(
+            matches!(
+                kind,
+                ibcmd_restructure::service_cache::CATALOG_KIND
+                    | ibcmd_restructure::service_cache::DOCUMENT_KIND
+            ),
+            "direct incremental reference target family is not measured"
+        );
+        let (russian, table_kind) = kind_names(kind).context("missing reference table kind")?;
+        ensure!(
+            entry.russian_name == format!("{russian}.{name}")
+                && table.sql == format!("{table_kind}{}", table.number),
+            "reference NamesTables identity is inconsistent"
+        );
+        let mut bound_pair = None;
+        for image in [&context.active, &context.staged] {
+            let group = unique(
+                image.root.children.iter().flat_map(|(group, objects)| {
+                    objects.iter().filter_map(move |object| {
+                        (Uuid::parse_str(object).ok() == Some(owner)).then_some(group)
+                    })
+                }),
+                "reference root collection binding",
+            )?;
+            ensure!(
+                group == kind,
+                "reference target belongs to another metadata kind"
+            );
+            let facts = ObjectFacts::parse(kind, &image.descriptor(owner)?)?;
+            ensure!(
+                wire_id(&facts.uuid)? == owner && facts.name == name,
+                "reference descriptor identity differs"
+            );
+            let generated = unique(
+                facts.generated.iter().filter(|generated| {
+                    Uuid::parse_str(&generated.type_id).ok() == Some(id)
+                        || Uuid::parse_str(&generated.value_id).ok() == Some(id)
+                }),
+                "reference descriptor generated type binding",
+            )?;
+            ensure!(
+                generated.category == "Ref"
+                    && wire_id(&generated.type_id)? == id
+                    && wire_id(&generated.value_id)? != id,
+                "reference descriptor does not declare the bound Ref type"
+            );
+            let pair = GeneratedPair {
+                owner,
+                type_id: wire_id(&generated.type_id)?,
+                value_id: wire_id(&generated.value_id)?,
+                category: generated.category.to_owned(),
+            };
+            image.bind(&pair)?;
+            if let Some(active) = &bound_pair {
+                ensure!(
+                    active == &pair,
+                    "active and staged reference type/value identities differ"
+                );
+            } else {
+                bound_pair = Some(pair);
+            }
+        }
+        let names = unique(
+            self.names
+                .entries_of(&entry.object)
+                .filter(|record| record.kind == table_kind),
+            "reference DBNames object binding",
+        )?;
+        let numbered = unique(
+            self.names
+                .entries
+                .iter()
+                .filter(|record| record.kind == table_kind && record.number == table.number),
+            "reference DBNames table binding",
+        )?;
+        ensure!(
+            names.number == table.number && wire_id(&numbered.uuid)? == owner,
+            "reference DBNames binding differs"
+        );
+        let mut views = Vec::new();
+        for position in 0..self.schema.len() {
+            let view = self.schema.view(position)?;
+            if view.name().eq_ignore_ascii_case(&table.sql) {
+                views.push(view);
+            }
+        }
+        let view = unique(views.into_iter(), "reference DBSchema table binding")?;
+        ensure!(
+            view.name() == table.sql,
+            "reference DBSchema table spelling differs"
+        );
+        let tables = physical_tables(&view)?;
+        let main = tables.first().context("missing reference physical table")?;
+        let key = unique(
+            main.columns
+                .iter()
+                .filter(|column| column.name.eq_ignore_ascii_case("_IDRRef")),
+            "reference physical identity column",
+        )?;
+        ensure!(
+            main.name == format!("_{}", table.sql)
+                && key.sql_type == SqlType::Reference
+                && !key.nullable
+                && !key.identity,
+            "reference physical identity differs from native reference storage"
+        );
+        self.bindings.borrow_mut().insert(id, entry.clone());
+        Ok(entry.clone())
+    }
+
+    pub(super) fn types(&self, attribute: &AttributeFacts) -> Result<Vec<TypeEntry>> {
+        match type_entries(&attribute.pattern_node) {
+            Ok(entries) => Ok(entries),
+            Err(original) => {
+                let entry = self
+                    .binding(&attribute.pattern_node)
+                    .with_context(|| original.to_string())?;
+                let table = entry.table.context("validated reference has no table")?;
+                let refs =
+                    RefTables::default().with_table(&entry.object, &table.type_id, &table.sql);
+                attribute_pattern_types(&attribute.name, &attribute.pattern_node, &refs)
+            }
+        }
+    }
+
+    pub(super) fn property(
+        &self,
+        attribute: &AttributeFacts,
+        field: &TypeEntry,
+        nullable: bool,
+    ) -> Result<String> {
+        if field.tag != "R" {
+            return xdto::property_line(field, &attribute.name, nullable);
+        }
+        let entry = self.binding(&attribute.pattern_node)?;
+        let names = RefNames::build(&NamesTables {
+            entries: vec![entry],
+            rest: Vec::new(),
+        });
+        let line = attribute_property(&attribute.name, &attribute.pattern_node, nullable, &names)?;
+        Ok(line
+            .strip_prefix("\t\t\t")
+            .and_then(|line| line.strip_suffix("\r\n"))
+            .context("native XDTO property has invalid line framing")?
+            .to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an explicitly selected retained native public infobase"]
+    fn read_only_descriptor_graph_census() -> Result<()> {
+        let path = std::env::var_os("IBCMD_RS_REFERENCE_GRAPH_READ_ONLY_FILE")
+            .context("provide a retained public infobase file")?;
+        let mut db = ibcmd_filedb::FileDb::open(std::path::Path::new(&path))?;
+        let mut parts = db.config_rows("CONFIG")?;
+        parts.sort_by(|a, b| (&a.file_name, a.part_no).cmp(&(&b.file_name, b.part_no)));
+        let mut rows = BTreeMap::<String, Vec<u8>>::new();
+        for row in parts {
+            rows.entry(row.file_name).or_default().extend(row.binary);
+        }
+        let pointer = rows.remove("root").context("native CONFIG root absent")?;
+        let configuration = parse_root_plain(&inflate_complete_row(&pointer)?)?;
+        rows.retain(|name, _| Uuid::parse_str(name).is_ok());
+        let graph = DescriptorGraph::read(&rows, wire_id(&configuration.configuration_uuid)?)?;
+        ensure!(
+            !graph.descriptors.is_empty(),
+            "native descriptor graph is empty"
+        );
+        println!(
+            "{} descriptor rows, {} metadata identities, {} generated identities",
+            graph.descriptors.len(),
+            graph.metadata.len(),
+            graph.generated.len()
+        );
+        Ok(())
+    }
+}

@@ -38,3 +38,28 @@ unimplemented physical mutation SHALL fail before publication.
 - **WHEN** a typed migration requires an unmeasured physical value or row-version transition
 - **THEN** it is recorded as unfinished implementation and refused before writing
 - **AND** the executor does not substitute another backend's SQL literal
+
+### Requirement: Resolve direct reference additions from the measured graph
+
+For a measured direct reference type added to an existing object, the planner
+SHALL bind the generated reference type to the target descriptor, root
+collection, native NamesTables entry, DBNames allocation and exact physical
+schema. The same bound type SHALL determine both the field and the XDTO
+property. Each backend SHALL preserve the current records and initialize the
+new column with the native empty reference representation.
+
+#### Scenario: A populated catalog gains a direct reference attribute
+
+- **WHEN** its staged attribute type and target reference identity are present
+  and consistent throughout the measured graph
+- **THEN** the plan includes the correct typed reference field, XDTO property
+  and backend-independent empty-reference default
+- **AND** native-free execution on each represented backend preserves the
+  original application values and exact preimage/recovery conditions
+
+#### Scenario: The reference graph is inconsistent
+
+- **WHEN** a required type, target, table allocation or descriptor binding is
+  missing, ambiguous, changed or not represented by the measured rules
+- **THEN** publication SHALL refuse before any mutation rather than guessing
+  a table or treating the reference type as a primitive type

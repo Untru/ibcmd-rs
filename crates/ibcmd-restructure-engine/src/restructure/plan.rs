@@ -24,6 +24,7 @@
 //! property of another object that changes its table (a register's dimension order, ...). Run this only on
 //! an image the check has passed.
 
+mod references;
 pub mod value;
 
 use value::{ColumnValue, FolderCondition, FolderMarker};
@@ -984,6 +985,7 @@ struct Stored<'a> {
     schema: &'a DbSchema,
     main_names: &'a DbNames,
     predefined: &'a BTreeSet<String>,
+    references: &'a references::References<'a>,
 }
 
 /// What the objects share while they are planned one after another.
@@ -1112,10 +1114,12 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         next: next_number(counter_sources.iter().copied()),
         names_after: main_names.clone(),
     };
+    let references = references::References::new(inputs, &schema, &main_names);
     let stored = Stored {
         schema: &schema,
         main_names: &main_names,
         predefined: &inputs.predefined_tables,
+        references: &references,
     };
 
     // The created objects take their numbers first, all of them (`create::allocate`: the main tables, then the
@@ -1264,7 +1268,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             .map(|&index| &objects[index])
             .collect();
         if !options.skip_xdto {
-            let row = xdto_update(inputs, &subset, &planned, &rows)?;
+            let row = xdto_update(inputs, &subset, &planned, &rows, &references)?;
             put_row(&mut rows, row);
         }
         if !options.skip_registry {
@@ -1470,7 +1474,9 @@ fn plan_object(
         if indexing != 0 && method == Method::AlterAdd {
             bail!("the alter method adds columns without indexes");
         }
-        let entries = type_entries(&attribute.pattern_node)
+        let entries = stored
+            .references
+            .types(attribute)
             .with_context(|| format!("attribute {}", attribute.name))?;
         let nullable = new_facts.nullable(attribute, has_folder);
         let number = running.allocate(&attribute.uuid, "Fld")?;
@@ -2035,6 +2041,7 @@ fn xdto_update(
     prepared: &[&Prepared],
     objects: &[&ObjectPlan],
     earlier: &[RowText],
+    references: &references::References<'_>,
 ) -> Result<RowText> {
     let first = prepared
         .iter()
@@ -2074,7 +2081,8 @@ fn xdto_update(
                     .types
                     .first()
                     .context("a new field has no type")?;
-                let line = xdto::property_line(entry, &addition.name, addition.field.nullable)?;
+                let line =
+                    references.property(&attributes[index], entry, addition.field.nullable)?;
                 let after = index
                     .checked_sub(1)
                     .map(|before| attributes[before].name.as_str());
