@@ -38,6 +38,12 @@ fn run() -> Result<()> {
     let subcommand: &ArgMatches = &subcommand;
 
     match cli.command {
+        Commands::BuildInfo => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ibcmd_rs::commands::build_info::report()?)?
+            );
+        }
         Commands::Convert(args) => {
             let result = ibcmd_rs::conversion::convert(&args);
             let report = match &result {

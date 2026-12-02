@@ -23,6 +23,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Print package version and optional compile-time source identity as JSON.
+    BuildInfo,
     /// Convert complete configurations offline through explicit format and profile adapters.
     Convert(ConvertArgs),
     /// Inspect, verify, export, or overlay CF without an installed 1C platform.

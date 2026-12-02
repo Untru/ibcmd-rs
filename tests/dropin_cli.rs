@@ -43,6 +43,28 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+#[test]
+fn build_info_is_compiled_and_cannot_be_spoofed_by_runtime_environment() {
+    let baseline = run(&["build-info"]);
+    assert!(baseline.status.success(), "{}", text(&baseline.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&baseline.stdout).unwrap();
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        value["commit"].is_null() || value["commit"].as_str().is_some_and(|sha| sha.len() == 40)
+    );
+    assert!(value["dirty"].is_null() || value["dirty"].is_boolean());
+    let spoof = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .arg("build-info")
+        .env("PATH", "")
+        .env("IBCMD_BUILD_COMMIT", "not-a-compiled-commit")
+        .env("IBCMD_BUILD_DIRTY", "not-a-compiled-dirty-state")
+        .output()
+        .unwrap();
+    assert!(spoof.status.success(), "{}", text(&spoof.stderr));
+    assert_eq!(spoof.stdout, baseline.stdout);
+    assert!(baseline.stderr.is_empty());
+}
+
 /// What ibcmd-rs does not serve.
 const UNSUPPORTED: i32 = 1;
 /// A malformed or incomplete command line, as the platform's.
