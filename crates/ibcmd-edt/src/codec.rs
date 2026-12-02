@@ -701,8 +701,13 @@ pub(crate) fn write_project_controls(
     Ok(())
 }
 
-pub(crate) fn validate_xml_to_edt_root(config: &Configuration) -> Result<(), EdtError> {
-    if morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties) {
+pub(crate) fn validate_xml_to_edt_root(bytes: &[u8]) -> Result<(), EdtError> {
+    use ibcmd_xml::metadata::{PackageIntent, inspect_package_intent};
+
+    let document = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    if inspect_package_intent(&document).map_err(EdtError::source)?
+        == Some(PackageIntent::Extension)
+    {
         return Err(EdtError::new(
             "XML to EDT extension conversion is unsupported",
         ));
