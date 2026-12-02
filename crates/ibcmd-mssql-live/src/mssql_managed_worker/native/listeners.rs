@@ -110,6 +110,38 @@ struct Owner {
     handle: std::os::windows::io::OwnedHandle,
 }
 
+/// Query-only original handles for the one helper allowed to interrupt startup.
+pub(super) struct HelperSnapshot {
+    started: u64,
+    owners: std::collections::BTreeMap<u32, Owner>,
+}
+
+impl HelperSnapshot {
+    pub fn capture(job: &super::quarantine::BootstrapJob, image: &std::path::Path) -> Result<Self> {
+        let started = filetime_now();
+        let owners = job
+            .process_ids()?
+            .into_iter()
+            .filter_map(|pid| {
+                Owner::bind(pid, job, &[image])
+                    .ok()
+                    .map(|owner| (pid, owner))
+            })
+            .collect();
+        Ok(Self { started, owners })
+    }
+
+    pub fn proved_exit(&self, pid: u32, cim_birth: u64) -> Result<bool> {
+        let Some(owner) = self.owners.get(&pid) else {
+            return Ok(false);
+        };
+        if !(cim_birth..=cim_birth.saturating_add(9)).contains(&owner.birth) {
+            return Ok(false);
+        }
+        owner.exited_in(self.started, filetime_now())
+    }
+}
+
 impl Snapshot {
     pub fn capture(
         ports: &[u16],

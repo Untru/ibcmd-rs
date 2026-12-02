@@ -331,6 +331,7 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
 }
 
 const CENSUS_REFUSAL_EXIT: i32 = 79;
+const CENSUS_INCOMPLETE_BIRTH_TAG: &str = "OWNED_INCOMPLETE_BIRTH";
 
 #[derive(Debug)]
 enum CensusCollectorFailure {
@@ -343,6 +344,7 @@ enum CensusCollectorFailure {
         role: &'static str,
         pid: u32,
         fields: u8,
+        birth: Option<u64>,
     },
     Bounds(&'static str),
     Processing(&'static str),
@@ -360,7 +362,9 @@ impl std::fmt::Display for CensusCollectorFailure {
                 "census {operation} failed (HRESULT 0x{:08X}, CIM status {status})",
                 *hresult as u32
             ),
-            Self::Incomplete { role, pid, fields } => {
+            Self::Incomplete {
+                role, pid, fields, ..
+            } => {
                 let executable = fields & 1 != 0;
                 let command = fields & 2 != 0;
                 let birth = fields & 4 != 0;
@@ -387,6 +391,17 @@ fn is_cim_snapshot_failure(error: &anyhow::Error) -> bool {
     )
 }
 
+fn incomplete_selected_birth(error: &anyhow::Error) -> Option<(u32, u64)> {
+    match error.downcast_ref::<CensusCollectorFailure>()? {
+        CensusCollectorFailure::Incomplete {
+            pid,
+            birth: Some(birth),
+            ..
+        } => Some((*pid, *birth)),
+        _ => None,
+    }
+}
+
 fn census_collector_text(output: (i32, Vec<u8>, Vec<u8>)) -> Result<String> {
     let (exit, out, err) = &output;
     if *exit == CENSUS_REFUSAL_EXIT
@@ -404,7 +419,7 @@ fn census_refusal_token(bytes: &[u8]) -> Option<CensusCollectorFailure> {
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))?;
     let fields = text.split(' ').collect::<Vec<_>>();
-    let ["IBCMD_CENSUS_V1", tag, a, b] = fields.as_slice() else {
+    let ["IBCMD_CENSUS_V1", tag, a, b, extra @ ..] = fields.as_slice() else {
         return None;
     };
     let parse_i32 = |value: &str| value.parse::<i32>().ok().filter(|n| n.to_string() == value);
@@ -424,8 +439,34 @@ fn census_refusal_token(bytes: &[u8]) -> Option<CensusCollectorFailure> {
             .parse::<u8>()
             .ok()
             .filter(|fields| (1..=7).contains(fields) && fields.to_string() == *b)?;
-        Some(CensusCollectorFailure::Incomplete { role, pid, fields })
+        Some(CensusCollectorFailure::Incomplete {
+            role,
+            pid,
+            fields,
+            birth: None,
+        })
     };
+    if let [value] = extra
+        && *tag == CENSUS_INCOMPLETE_BIRTH_TAG
+        && let Ok(birth) = value.parse::<u64>()
+        && birth != 0
+        && birth.to_string() == *value
+        && let Ok(missing) = b.parse::<u8>()
+        && missing & 4 == 0
+    {
+        let mut failure = incomplete("selected process")?;
+        if let CensusCollectorFailure::Incomplete {
+            birth: original_birth,
+            ..
+        } = &mut failure
+        {
+            *original_birth = Some(birth);
+        }
+        return Some(failure);
+    }
+    if !extra.is_empty() {
+        return None;
+    }
     match *tag {
         "CIM_QUERY" => provider("Win32_Process CIM query"),
         "TCP_QUERY" => provider("TCP listener query"),
@@ -466,8 +507,9 @@ fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool
         )
     };
     r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-function StopCensus([string]$tag,$a=0,$b=0) {
- [Console]::Out.WriteLine("IBCMD_CENSUS_V1 $tag $a $b")
+function StopCensus([string]$tag,$a=0,$b=0,$birth=$null) {
+ $suffix=if($null -ne $birth){" $birth"}else{''}
+ [Console]::Out.WriteLine("IBCMD_CENSUS_V1 $tag $a $b$suffix")
  exit 79
 }
 function ProviderFailure([string]$tag,$record) {
@@ -482,7 +524,23 @@ try {
 try {$listeners=__LISTENER_QUERY__} catch {ProviderFailure 'TCP_QUERY' $_}
 if($listeners.Count -gt 512){StopCensus 'TCP_BOUND'}
 $ids=[Collections.Generic.HashSet[uint32]]::new(); foreach($id in @(__SEEDS__)){[void]$ids.Add([uint32]$id)}
-do{$n=$ids.Count; foreach($p in $all){if($ids.Contains([uint32]$p.ParentProcessId)){[void]$ids.Add([uint32]$p.ProcessId)}}}while($n -ne $ids.Count)
+$byPid=@{}
+foreach($p in $all){
+ $id=[uint32]$p.ProcessId
+ if($byPid.ContainsKey($id)){StopCensus 'PROCESSING'}
+ $byPid[$id]=$p
+}
+do{
+ $n=$ids.Count
+ foreach($p in $all){
+  $ppid=[uint32]$p.ParentProcessId
+  if(!$ids.Contains($ppid)){continue}
+  $parent=$byPid[$ppid]
+  if($parent -and $p.CreationDate -and $parent.CreationDate -and
+     ($p.CreationDate.ToFileTimeUtc()+9) -lt $parent.CreationDate.ToFileTimeUtc()){continue}
+  [void]$ids.Add([uint32]$p.ProcessId)
+ }
+}while($n -ne $ids.Count)
 $sha=[Security.Cryptography.SHA256]::Create()
 function TextDigest([string]$value){[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value))).Replace('-','')}
 $owned=@();$foreign=@();$observer=$null
@@ -499,7 +557,12 @@ foreach($p in $all){
    if($missing){StopCensus 'OBSERVER_INCOMPLETE' ([uint32]$p.ProcessId) $missing}
    $observer=@{identity=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=$p.ExecutablePath;command=$p.CommandLine}}
   }elseif($selected){
-  if($missing){StopCensus 'OWNED_INCOMPLETE' ([uint32]$p.ProcessId) $missing}
+  if($missing){
+   if(__BRACKETED__ -and $p.CreationDate){
+    StopCensus 'OWNED_INCOMPLETE_BIRTH' ([uint32]$p.ProcessId) $missing ([uint64]$p.CreationDate.ToFileTimeUtc())
+   }
+   StopCensus 'OWNED_INCOMPLETE' ([uint32]$p.ProcessId) $missing
+  }
   $owned+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=$p.ExecutablePath;command=$p.CommandLine}
  }else{
   $foreign+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=$(if($p.CreationDate){[uint64]$p.CreationDate.ToFileTimeUtc()}else{$null});executable_present=([bool]$p.ExecutablePath);executable_path_sha256=$(if($p.ExecutablePath){TextDigest $p.ExecutablePath}else{$null});command_present=([bool]$p.CommandLine);command_sha256=$(if($p.CommandLine){TextDigest $p.CommandLine}else{$null});private_root_marker=$marker}
@@ -510,6 +573,7 @@ $ls=@($listeners|ForEach-Object{@{port=[uint16]$_.LocalPort;pid=[uint32]$_.Ownin
 if(!$observer){StopCensus 'OBSERVER_MISSING'}
 ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress
 }catch{StopCensus 'PROCESSING'}"#
+    .replace("__BRACKETED__", if native_tcp { "$true" } else { "$false" })
     .replace("__PROCESS_QUERY__", processes)
     .replace("__LISTENER_QUERY__", listeners)
     .replace("__ROOT__", root).replace("__SEEDS__", seeds).replace("__PORTS__", ports)
@@ -1607,7 +1671,9 @@ impl NativeRuntime {
             Ok(census)
         })();
         if let Err(error) = &result {
-            if externally_bracketed && is_cim_snapshot_failure(error) {
+            if externally_bracketed
+                && (is_cim_snapshot_failure(error) || incomplete_selected_birth(error).is_some())
+            {
                 return result;
             }
             self.failed = true;
@@ -2346,17 +2412,36 @@ impl NativeRuntime {
         ports: &[u16],
         provider_retries: &mut usize,
     ) -> Result<Option<ShutdownCensus>> {
+        let protected = self.protected.as_ref().context("protected owner missing")?;
+        let image = self.options.platform_bin.join("dbda.exe");
+        let pinned = self
+            .anchor_tools
+            .iter()
+            .find(|tool| tool.path == image)
+            .context("pinned startup helper absent")?;
+        pinned.check()?;
+        let helpers = listeners::HelperSnapshot::capture(&protected.job, &image)?;
         match self.collect_census(Some(ports), true) {
             Ok(census) => Ok(Some(census)),
-            Err(error)
-                if !self.failed && *provider_retries > 0 && is_cim_snapshot_failure(&error) =>
-            {
-                *provider_retries -= 1;
-                self.startup_remaining()
-                    .map_err(|deadline| error.context(deadline))?;
-                Ok(None)
+            Err(error) => {
+                let retry = !self.failed
+                    && *provider_retries > 0
+                    && (is_cim_snapshot_failure(&error)
+                        || if let Some((pid, birth)) = incomplete_selected_birth(&error) {
+                            helpers.proved_exit(pid, birth)?
+                        } else {
+                            false
+                        });
+                if retry {
+                    *provider_retries -= 1;
+                    self.startup_remaining()
+                        .map_err(|deadline| error.context(deadline))?;
+                    Ok(None)
+                } else {
+                    self.failed = true;
+                    Err(error)
+                }
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -3845,6 +3930,67 @@ mod tests {
                 "managed utility command failed; arguments/output redacted"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn incomplete_live_cim_projection_requires_original_helper_exit() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let system = Path::new(r"C:\Windows\System32");
+        let image = system.join("cmd.exe");
+        let job = quarantine::BootstrapJob::new().unwrap();
+        let mut helper = Command::new(&image)
+            .args(["/d", "/q", "/k"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign(&helper).unwrap();
+        let snapshot = listeners::HelperSnapshot::capture(&job, &image).unwrap();
+        let unrelated = quarantine::BootstrapJob::new().unwrap();
+        let foreign = listeners::HelperSnapshot::capture(&unrelated, &image).unwrap();
+        let pid = helper.id();
+        // Keep the actual WMI row's PID and creation time. Inject only the
+        // missing image/command fields at the projection boundary.
+        let script = shutdown_census_script("ibcmd-isolated-cim-fault", &pid.to_string(), "0", true)
+            .replace(
+                "if(!$p.CreationDate){$missing=$missing -bor 4}",
+                &format!("if($p.ProcessId -eq {pid}){{$missing=3}}; if(!$p.CreationDate){{$missing=$missing -bor 4}}"),
+            );
+        let output = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        let error =
+            census_collector_text((output.status.code().unwrap(), output.stdout, output.stderr))
+                .unwrap_err();
+        let (reported_pid, birth) =
+            incomplete_selected_birth(&error).expect("exact incomplete CIM receipt");
+        assert_eq!(reported_pid, pid);
+        assert!(
+            !snapshot.proved_exit(pid, birth).unwrap(),
+            "live opaque row must refuse"
+        );
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        assert!(
+            !foreign.proved_exit(pid, birth).unwrap(),
+            "otherwise matching process outside the original Job must refuse"
+        );
+        assert!(
+            !snapshot.proved_exit(pid, birth - 100).unwrap(),
+            "wrong birth must refuse"
+        );
+        assert!(
+            snapshot.proved_exit(pid, birth).unwrap(),
+            "exact exited helper allows only resampling"
+        );
     }
 
     #[test]

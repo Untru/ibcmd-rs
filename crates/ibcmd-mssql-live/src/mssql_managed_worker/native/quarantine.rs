@@ -190,6 +190,42 @@ impl BootstrapJob {
         Ok(())
     }
 
+    pub fn process_ids(&self) -> Result<Vec<u32>> {
+        // The ABI is two DWORD counts followed by an aligned ULONG_PTR array.
+        #[repr(C)]
+        struct List {
+            assigned: u32,
+            count: u32,
+            pids: [usize; 128],
+        }
+        let mut list = List {
+            assigned: 0,
+            count: 0,
+            pids: [0; 128],
+        };
+        os_result(
+            unsafe {
+                QueryInformationJobObject(
+                    self.raw(),
+                    JobObjectBasicProcessIdList,
+                    (&raw mut list).cast(),
+                    size_of_val(&list) as u32,
+                    null_mut(),
+                )
+            },
+            "read original Job process list",
+        )?;
+        let count = usize::try_from(list.count)?;
+        anyhow::ensure!(
+            list.assigned == list.count && count <= list.pids.len(),
+            "complete bounded Job PID list required"
+        );
+        list.pids[..count]
+            .iter()
+            .map(|&pid| Ok(u32::try_from(pid)?))
+            .collect()
+    }
+
     pub fn require_empty(&self) -> Result<()> {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         os_result(
