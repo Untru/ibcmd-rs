@@ -1,6 +1,8 @@
 //! Directory conversion keeps physical payloads in owned stages; the public model stays authoritative.
 use crate::{
-    ConversionOptions, Disposition, EdtError, codec,
+    ConversionOptions, Disposition, EdtError,
+    borrowed_languages::{self, BorrowedLanguages},
+    codec,
     disk::{self, Inventory},
     interfaces, provenance,
 };
@@ -363,14 +365,13 @@ fn edt_to_xml(
         .inventory
         .entry("DT-INF/PROJECT.PMF")
         .ok_or_else(|| EdtError::new("PROJECT.PMF missing"))?;
-    codec::project_version_bytes(&source.inventory.read_entry(manifest)?, options, version)?;
-    if source
+    let has_base =
+        codec::project_version_bytes(&source.inventory.read_entry(manifest)?, options, version)?;
+    let descriptor = source
         .inventory
         .entry("src/Configuration/Configuration.mdo")
-        .is_none()
-    {
-        return Err(EdtError::new("missing src/Configuration/Configuration.mdo"));
-    }
+        .ok_or_else(|| EdtError::new("missing src/Configuration/Configuration.mdo"))?;
+    let mut extension_nature = false;
     for (index, entry) in source
         .inventory
         .entries
@@ -382,7 +383,8 @@ fn edt_to_xml(
             entry.path.as_str(),
             "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
         ) {
-            codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
+            extension_nature |=
+                codec::validate_control(&entry.path, &source.inventory.read_entry(index)?)?;
         } else if !entry.path.starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(&entry.path)
         {
@@ -394,7 +396,30 @@ fn edt_to_xml(
     }
     let owner = stage()?;
     let typed_source = Inventory::scan(&source.inventory.root.join("src"))?;
-    let config = read_config(Format::Edt, &typed_source, version)?;
+    let borrowed = if has_base {
+        BorrowedLanguages::read(&source.inventory.read_entry(descriptor)?)?
+    } else {
+        BorrowedLanguages::default()
+    };
+    let typed_source = if let Some(bytes) = &borrowed.codec_input {
+        let project = owner.path().join("typed-extension");
+        let control = project.join("DT-INF");
+        fs::create_dir_all(&control).map_err(EdtError::source)?;
+        fs::write(
+            control.join("PROJECT.PMF"),
+            source.inventory.read_entry(manifest)?,
+        )
+        .map_err(EdtError::source)?;
+        let destination = project.join("src");
+        typed_source.copy_to(&destination)?;
+        fs::write(destination.join(borrowed_languages::CONFIGURATION), bytes)
+            .map_err(EdtError::source)?;
+        Inventory::scan(&destination)?
+    } else {
+        typed_source
+    };
+    let mut config = read_config(Format::Edt, &typed_source, version)?;
+    codec::validate_project_root(has_base, extension_nature, &config)?;
     let iface_files =
         interfaces::collect_from_inventory(&source.inventory, interfaces::EDT_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
@@ -426,13 +451,6 @@ fn edt_to_xml(
             }),
     );
     cleanup_stage(&rebuilt.root)?;
-    let rendered = render_with_interfaces(
-        Format::Designer,
-        &config,
-        &owner.path().join("rendered"),
-        version,
-        &iface_files,
-    )?;
     let output = match restore(&source.inventory, options, &config)? {
         Some(original) => {
             let original_config = read_config(Format::Designer, &original, version)?;
@@ -467,7 +485,23 @@ fn edt_to_xml(
             cleanup_stage(&original_rebuilt.root)?;
             original.copy_to(&owner.path().join("restored"))?
         }
-        None => rendered,
+        None => {
+            codec::project_designer_script_default(&mut config);
+            let destination = owner.path().join("rendered");
+            let rendered = render_with_interfaces(
+                Format::Designer,
+                &config,
+                &destination,
+                version,
+                &iface_files,
+            )?;
+            if has_base {
+                borrowed.write_designer(&destination)?;
+                Inventory::scan(&destination)?
+            } else {
+                rendered
+            }
+        }
     };
     let canonical = codec::canonical_inventory_with_policy(
         &output,

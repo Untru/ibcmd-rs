@@ -7,6 +7,7 @@ use ibcmd_core::model::CanonicalConfiguration;
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 use std::path::Path;
 
+mod borrowed_languages;
 mod bounded;
 mod codec;
 mod directory;
@@ -14,10 +15,15 @@ mod disk;
 mod extensions;
 mod interfaces;
 mod provenance;
+mod translation_context;
 
 pub use directory::{
     DirectoryConversion, DirectoryFileAccounting, DirectorySource, read_directory_project,
     read_directory_source,
+};
+pub use translation_context::{
+    TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
+    translation_resource, translation_resources,
 };
 
 #[derive(Clone, Debug)]
