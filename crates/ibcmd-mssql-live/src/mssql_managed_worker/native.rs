@@ -622,7 +622,13 @@ fn census_refusal_token(bytes: &[u8]) -> Option<CensusCollectorFailure> {
     }
 }
 
-fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool) -> String {
+fn shutdown_census_script(
+    root: &str,
+    seeds: &str,
+    ports: &str,
+    native_tcp: bool,
+    startup_image_lookup: bool,
+) -> String {
     let (processes, listeners) = if native_tcp {
         (
             "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine,Name -OperationTimeoutSec 10",
@@ -687,7 +693,8 @@ foreach($p in $all){
    if($missing){StopCensus 'OBSERVER_INCOMPLETE' ([uint32]$p.ProcessId) $missing}
    $observer=@{identity=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=$p.ExecutablePath;command=$p.CommandLine}}
   }elseif($selected){
-  if($missing){
+  $lookup=(__STARTUP_IMAGE_LOOKUP__ -and $missing -eq 1 -and $inGraph -and $marker -eq $true -and $p.Name -ieq 'dbda.exe')
+  if($missing -and !$lookup){
    if(__BRACKETED__ -and $p.CreationDate){
     $nameCode=switch($p.Name){'ragent.exe'{1};'ras.exe'{2};'rmngr.exe'{3};'rphost.exe'{4};'dbda.exe'{5};'conhost.exe'{6};default{0}}
     $fromSeed=[uint32]$p.ProcessId -in @(__SEEDS__)
@@ -697,7 +704,7 @@ foreach($p in $all){
    }
    StopCensus 'OWNED_INCOMPLETE' ([uint32]$p.ProcessId) $missing
   }
-  $owned+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=$p.ExecutablePath;command=$p.CommandLine}
+  $owned+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=[string]$p.ExecutablePath;command=$p.CommandLine}
  }else{
   $foreign+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=$(if($p.CreationDate){[uint64]$p.CreationDate.ToFileTimeUtc()}else{$null});executable_present=([bool]$p.ExecutablePath);executable_path_sha256=$(if($p.ExecutablePath){TextDigest $p.ExecutablePath}else{$null});command_present=([bool]$p.CommandLine);command_sha256=$(if($p.CommandLine){TextDigest $p.CommandLine}else{$null});private_root_marker=$marker}
  }
@@ -708,6 +715,7 @@ if(!$observer){StopCensus 'OBSERVER_MISSING'}
 ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress
 }catch{StopCensus 'PROCESSING'}"#
     .replace("__BRACKETED__", if native_tcp { "$true" } else { "$false" })
+    .replace("__STARTUP_IMAGE_LOOKUP__", if startup_image_lookup { "$true" } else { "$false" })
     .replace("__PROCESS_QUERY__", processes)
     .replace("__LISTENER_QUERY__", listeners)
     .replace("__ROOT__", root).replace("__SEEDS__", seeds).replace("__PORTS__", ports)
@@ -1753,8 +1761,13 @@ impl NativeRuntime {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let script =
-            shutdown_census_script(&root, &text, &self.selected_ports(), native_ports.is_some());
+        let script = shutdown_census_script(
+            &root,
+            &text,
+            &self.selected_ports(),
+            native_ports.is_some(),
+            purpose == CensusPurpose::StartupBracket,
+        );
         let original_index = self.collectors.len();
         if self.census_observers.len() >= 1024 {
             self.failed = true;
@@ -1803,6 +1816,35 @@ impl NativeRuntime {
                 .get_mut(original_index)
                 .context("original census collector lost")?
                 .require_command_current()?;
+            #[cfg(windows)]
+            if purpose == CensusPurpose::StartupBracket {
+                let job = &self.protected.as_ref().context("startup Job missing")?.job;
+                let image = self.options.platform_bin.join("dbda.exe");
+                for row in census
+                    .owned
+                    .iter_mut()
+                    .filter(|row| row.executable.as_os_str().is_empty())
+                {
+                    row.executable = listeners::recover_startup_helper_image(
+                        row.pid,
+                        row.birth_filetime,
+                        job,
+                        &image,
+                    )
+                    .with_context(|| CensusCollectorFailure::Incomplete {
+                        role: "selected process",
+                        pid: row.pid,
+                        fields: 1,
+                        birth: Some(row.birth_filetime),
+                        provenance: Some(IncompleteCimProvenance {
+                            parent: row.parent,
+                            image: "dbda",
+                            selection: 6,
+                            kernel: None,
+                        }),
+                    })?;
+                }
+            }
             require_shutdown_census(&census, &seeds)?;
             Ok(census)
         })();
@@ -3793,11 +3835,11 @@ mod tests {
         census.owned.pop();
         census.owned[2].command.clear();
         assert!(require_shutdown_census(&census, &seeds).is_err());
-        let script = shutdown_census_script("C:\\owned", "10,11", "7540,7545", false);
+        let script = shutdown_census_script("C:\\owned", "10,11", "7540,7545", false, false);
         assert!(script.contains("if($selected)"));
         assert!(script.contains("command_sha256="));
         assert!(!script.contains("Name -in"));
-        let native_tcp = shutdown_census_script("C:\\owned", "10,11", "7540,7545", true);
+        let native_tcp = shutdown_census_script("C:\\owned", "10,11", "7540,7545", true, false);
         assert!(native_tcp.contains("$listeners=@()"));
         assert!(!native_tcp.contains("Get-NetTCPConnection"));
         assert!(native_tcp.contains("CreationDate,ExecutablePath,CommandLine"));
@@ -4174,7 +4216,7 @@ mod tests {
         let pid = helper.id();
         // Keep the actual WMI row's PID and creation time. Inject only the
         // missing image/command fields at the projection boundary.
-        let script = shutdown_census_script("ibcmd-isolated-cim-fault", &pid.to_string(), "0", true)
+        let script = shutdown_census_script("ibcmd-isolated-cim-fault", &pid.to_string(), "0", true, false)
             .replace(
                 "if(!$p.CreationDate){$missing=$missing -bor 4}",
                 &format!("if($p.ProcessId -eq {pid}){{$missing=3}}; if(!$p.CreationDate){{$missing=$missing -bor 4}}"),
@@ -4202,12 +4244,19 @@ mod tests {
             listeners::job_pid_diagnostic(pid, birth - 100, &job),
             "birth mismatch"
         );
+        assert_eq!(
+            listeners::recover_startup_helper_image(pid, birth, &job, &image).unwrap(),
+            image
+        );
+        assert!(listeners::recover_startup_helper_image(pid, birth, &unrelated, &image).is_err());
+        assert!(listeners::recover_startup_helper_image(pid, birth - 100, &job, &image).is_err());
         assert!(
             !snapshot.proved_exit(pid, birth).unwrap(),
             "live opaque row must refuse"
         );
         helper.kill().unwrap();
         helper.wait().unwrap();
+        assert!(listeners::recover_startup_helper_image(pid, birth, &job, &image).is_err());
         let interval = tracker.finish().unwrap();
         assert!(
             interval.proved_exit(pid, birth).unwrap(),

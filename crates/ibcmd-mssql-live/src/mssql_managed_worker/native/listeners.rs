@@ -134,6 +134,20 @@ pub(super) fn abandoned_listener_sample(error: &anyhow::Error, ports: &[u16]) ->
         .all(|listener| listener.pid != gone.0))
 }
 
+pub(super) fn recover_startup_helper_image(
+    pid: u32,
+    cim_birth: u64,
+    job: &super::quarantine::BootstrapJob,
+    image: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let owner = Owner::bind(pid, job, &[image])?;
+    ensure!(
+        (cim_birth..=cim_birth.saturating_add(9)).contains(&owner.birth) && !owner.exited()?,
+        "startup helper image does not belong to the live original CIM process"
+    );
+    Ok(owner.image)
+}
+
 // A query-only, birth-checked diagnosis. Never grants authority to a PID.
 pub(super) fn job_pid_diagnostic(
     pid: u32,

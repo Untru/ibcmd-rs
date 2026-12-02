@@ -609,7 +609,7 @@ fn root_selected_readonly_census_observer_original_handle_and_both() -> Result<(
         "-NoProfile".into(),
         "-NonInteractive".into(),
         "-Command".into(),
-        shutdown_census_script(&root, "", "0", false),
+        shutdown_census_script(&root, "", "0", false, false),
     ];
     let outcome = protect_readonly(ReadonlyCustody::new(), |custody| {
         let original_index = custody.collectors.len();
