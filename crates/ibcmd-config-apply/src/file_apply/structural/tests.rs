@@ -1,0 +1,645 @@
+use std::{collections::BTreeMap, fs, io::Read, path::PathBuf, sync::Arc};
+
+use ibcmd_filedb::{Cell, ConfigRow, FieldKind, FileDb, Mutation, Timestamp, open_for_write};
+use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+
+use crate::{
+    file_apply,
+    portable::plan_change,
+    restructure::{
+        bootstrap::BootstrapProfile,
+        names::{DbNames, deflate},
+    },
+    snapshot::{StoredTimestamp, file},
+};
+
+const ATTRIBUTE: &str = r#"<Attribute uuid="9ce70b7a-323a-4aee-b905-14c77f7acba5">
+				<Properties>
+					<Name>StableText</Name>
+					<Synonym>
+						<v8:item>
+							<v8:lang>ru</v8:lang>
+							<v8:content>Stable text</v8:content>
+						</v8:item>
+					</Synonym>
+					<Comment/>
+					<Type>
+						<v8:Type>xs:string</v8:Type>
+						<v8:StringQualifiers>
+							<v8:Length>12</v8:Length>
+							<v8:AllowedLength>Variable</v8:AllowedLength>
+						</v8:StringQualifiers>
+					</Type>
+					<PasswordMode>false</PasswordMode>
+					<Format/>
+					<EditFormat/>
+					<ToolTip/>
+					<MarkNegatives>false</MarkNegatives>
+					<Mask/>
+					<MultiLine>false</MultiLine>
+					<ExtendedEdit>false</ExtendedEdit>
+					<MinValue xsi:nil="true"/>
+					<MaxValue xsi:nil="true"/>
+					<FillFromFillingValue>false</FillFromFillingValue>
+					<FillValue xsi:type="xs:string"/>
+					<FillChecking>DontCheck</FillChecking>
+					<ChoiceFoldersAndItems>Items</ChoiceFoldersAndItems>
+					<ChoiceParameterLinks/>
+					<ChoiceParameters/>
+					<QuickChoice>Auto</QuickChoice>
+					<CreateOnInput>Auto</CreateOnInput>
+					<ChoiceForm/>
+					<LinkByType/>
+					<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>
+					<Use>ForItem</Use>
+					<Indexing>DontIndex</Indexing>
+					<FullTextSearch>Use</FullTextSearch>
+					<DataHistory>Use</DataHistory>
+				</Properties>
+			</Attribute>"#;
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn fixture() -> Scratch {
+    let path = std::env::temp_dir().join(format!("ibcmd-file-structure-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/file-infobase/empty.1CD.gz");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(input).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    fs::write(scratch.0.join("1Cv8.1CD"), bytes).unwrap();
+    scratch
+}
+
+fn rows(scratch: &Scratch, profile: BootstrapProfile, width: u32) -> BTreeMap<String, Vec<u8>> {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let (folder, version, catalog) = match profile {
+        BootstrapProfile::Platform83 => (
+            "empty-xml-8.3.27",
+            "2.20",
+            "1c-fixtures/coverage/8.3.27.2342/catalogs/native/Catalogs/CovTemplate.xml",
+        ),
+        BootstrapProfile::Platform85 => (
+            "empty-xml-8.5.1",
+            "2.21",
+            "1c-fixtures/coverage/8.5.1.1529/combined/native/Catalogs/CovTemplate.xml",
+        ),
+    };
+    let base = fixtures.join("file-infobase").join(folder);
+    let source = scratch.0.join("source");
+    let configuration=fs::read_to_string(base.join("Configuration.xml")).unwrap().replace("</ChildObjects>","<Catalog>CovTemplate</Catalog><CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>");
+    let mut files = vec![(
+        source.join("Configuration.xml"),
+        Arc::new(configuration.as_bytes().to_vec()),
+    )];
+    for entry in fs::read_dir(base.join("Languages")).unwrap() {
+        let path = entry.unwrap().path();
+        files.push((
+            source.join("Languages").join(path.file_name().unwrap()),
+            Arc::new(fs::read(path).unwrap()),
+        ));
+    }
+    let catalog = fs::read_to_string(fixtures.join(catalog)).unwrap();
+    let attribute = ATTRIBUTE.replace(
+        "<v8:Length>12</v8:Length>",
+        &format!("<v8:Length>{width}</v8:Length>"),
+    );
+    let catalog = if width == 0 {
+        catalog
+    } else if catalog.contains("<ChildObjects/>") {
+        catalog.replace(
+            "<ChildObjects/>",
+            &format!("<ChildObjects>{attribute}</ChildObjects>"),
+        )
+    } else {
+        catalog.replace("</ChildObjects>", &format!("{attribute}</ChildObjects>"))
+    };
+    files.push((
+        source.join("Catalogs/CovTemplate.xml"),
+        Arc::new(catalog.into_bytes()),
+    ));
+    let module = fs::read_to_string(
+        fixtures.join("file-infobase/tiny-source/CommonModules/ФайловаяБазаПроверка.xml"),
+    )
+    .unwrap()
+    .replace("version=\"2.21\"", &format!("version=\"{version}\""));
+    files.push((
+        source.join("CommonModules/ФайловаяБазаПроверка.xml"),
+        Arc::new(module.into_bytes()),
+    ));
+    let context = DescriptorContext::with_files(&source, version, &files).unwrap();
+    let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+    let mut rows = BTreeMap::from([("root".into(), deflate(&root::root_row(&facts)).unwrap())]);
+    for entry in context.index.objects.values() {
+        let xml = &files.iter().find(|(p, _)| p == &entry.path).unwrap().1;
+        let plain = compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap();
+        rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
+        if entry.kind == "CommonModule" {
+            let text = fs::read(fixtures.join(
+                "file-infobase/tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl",
+            ))
+            .unwrap();
+            rows.insert(
+                format!("{}.0", entry.uuid),
+                ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None)
+                    .unwrap()
+                    .blob,
+            );
+        }
+    }
+    rows.insert(
+        "version".into(),
+        deflate(&root::version_row(&facts).unwrap()).unwrap(),
+    );
+    let names = rows.keys().cloned().collect::<Vec<_>>();
+    rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || {
+            uuid::Uuid::new_v4().to_string()
+        }))
+        .unwrap(),
+    );
+    rows
+}
+
+fn stage(scratch: &Scratch, rows: BTreeMap<String, Vec<u8>>) {
+    let mut rows = rows
+        .into_iter()
+        .map(|(file_name, binary)| ConfigRow {
+            file_name,
+            part_no: 0,
+            creation: Timestamp([0; 7]),
+            modified: Timestamp([0; 7]),
+            attributes: 0,
+            data_size: binary.len() as u64,
+            binary,
+        })
+        .collect::<Vec<_>>();
+    let deleted = deflate("\u{feff}0".as_bytes()).unwrap();
+    rows.push(ConfigRow {
+        file_name: "deleted".into(),
+        part_no: 0,
+        creation: Timestamp([0; 7]),
+        modified: Timestamp([0; 7]),
+        attributes: 0,
+        data_size: deleted.len() as u64,
+        binary: deleted,
+    });
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &rows)
+        .unwrap();
+}
+
+fn staged(profile: BootstrapProfile) -> (Scratch, String, Vec<Cell>) {
+    let scratch = fixture();
+    stage(&scratch, rows(&scratch, profile, 0));
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    stage(&scratch, rows(&scratch, profile, 12));
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let params = db.config_rows("PARAMS").unwrap();
+    let names = DbNames::parse_row(
+        &params
+            .iter()
+            .find(|r| r.file_name == "DBNames")
+            .unwrap()
+            .binary,
+    )
+    .unwrap();
+    let table = format!(
+        "_Reference{}",
+        names
+            .entries
+            .iter()
+            .find(|e| e.kind == "Reference")
+            .unwrap()
+            .number
+    );
+    let definition = db.table(&table).unwrap().clone();
+    drop(db);
+    let mut record = definition
+        .fields
+        .iter()
+        .map(|f| match f.kind {
+            FieldKind::Binary => Cell::Binary(vec![
+                if f.name == "_IDRREF" { 4 } else { 0 };
+                f.length as usize
+            ]),
+            FieldKind::RowVersion => {
+                Cell::RowVersion([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0])
+            }
+            FieldKind::Bool => Cell::Bool(false),
+            FieldKind::Numeric => Cell::Number("0".into()),
+            FieldKind::VarString | FieldKind::FixedString => Cell::String(
+                match f.name.as_str() {
+                    "_CODE" => "R001",
+                    "_DESCRIPTION" => "row",
+                    _ => "kept α😀",
+                }
+                .into(),
+            ),
+            FieldKind::DateTime => Cell::DateTime(Timestamp([0; 7])),
+            FieldKind::Image => Cell::Binary(Vec::new()),
+            FieldKind::Text => Cell::String(String::new()),
+        })
+        .collect::<Vec<_>>();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Rows {
+            table: &table,
+            rows: &[record.clone()],
+        }])
+        .unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    record = db.rows(&table).unwrap().remove(0);
+    drop(db);
+    stage(&scratch, rows(&scratch, profile, 30));
+    (scratch, table, record)
+}
+
+#[test]
+fn complete_file_structure_is_published_with_data_service_state_backup_and_repeat() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let (scratch, table, record) = staged(profile);
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let (session, source, plan) = planned(&scratch, profile);
+        let expected = plan.output().fingerprint().unwrap();
+        let report = file_apply::apply_plan(session, &source, &plan).unwrap();
+        assert_eq!(report.restructured_tables, 1);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            before
+        );
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let actual = db.rows(&table).unwrap().remove(0);
+        let definition = db.table(&table).unwrap();
+        for ((field, actual), old) in definition.fields.iter().zip(&actual).zip(&record) {
+            if field.kind != FieldKind::RowVersion {
+                assert_eq!(actual, old);
+            } else {
+                assert_eq!(
+                    actual,
+                    &Cell::RowVersion([1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+                );
+            }
+        }
+        assert!(
+            definition
+                .fields
+                .iter()
+                .any(|f| f.name.starts_with("_FLD") && f.length == 30)
+        );
+        db.verify_table_indexes(&table).unwrap();
+        assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(db);
+        let mut session = open_for_write(&scratch.0).unwrap();
+        let after = file::read(&mut session).unwrap();
+        assert_eq!(after.configuration.fingerprint().unwrap(), expected);
+        assert!(after.configuration.validate().unwrap().staged.is_none());
+        drop(session);
+        let published = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        assert!(
+            file_apply::apply(&scratch.0, Some(profile))
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), published);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            before
+        );
+    }
+}
+
+fn planned(
+    scratch: &Scratch,
+    profile: BootstrapProfile,
+) -> (
+    ibcmd_filedb::WriteSession,
+    file::FileSnapshot,
+    crate::portable::PublicationPlan,
+) {
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let source = file::read(&mut session).unwrap();
+    let context = file_apply::read_change_context(&mut session, &source, profile).unwrap();
+    let plan = plan_change(
+        &source.configuration,
+        &context,
+        &StoredTimestamp::File(Timestamp::now_utc().0),
+    )
+    .unwrap();
+    assert!(plan.structural_plan().is_some());
+    (session, source, plan)
+}
+
+#[test]
+fn final_structural_failure_keeps_every_source_and_the_previous_backup() {
+    let (scratch, _, _) = staged(BootstrapProfile::Platform83);
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+    let (session, source, plan) = planned(&scratch, BootstrapProfile::Platform83);
+    let mut calls = 0;
+    let error = file_apply::apply_plan_guarded(session, &source, &plan, |_| {
+        calls += 1;
+        if calls == 2 {
+            return Err(ibcmd_filedb::Error::Refused(
+                "late structural refusal".into(),
+            ));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(calls, 2);
+    assert!(error.to_string().contains("late structural"));
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"previous recovery"
+    );
+}
+
+#[test]
+fn a_structural_plan_cannot_cross_an_unrelated_physical_change() {
+    let (scratch, _, _) = staged(BootstrapProfile::Platform85);
+    let (session, source, plan) = planned(&scratch, BootstrapProfile::Platform85);
+    let fingerprint = source.configuration.fingerprint().unwrap();
+    drop(session);
+    let control = ibcmd_filedb::TableDefinition {
+        name: "STRUCTURALCONTROL".into(),
+        fields: vec![ibcmd_filedb::Field {
+            name: "ID".into(),
+            kind: FieldKind::Binary,
+            nullable: false,
+            length: 16,
+            precision: 0,
+            case_insensitive: false,
+        }],
+        indexes: vec![],
+    };
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &control,
+            rows: &[vec![Cell::Binary(vec![4; 16])]],
+        }])
+        .unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let fresh = file::read(&mut session).unwrap();
+    assert_eq!(fresh.configuration.fingerprint().unwrap(), fingerprint);
+    let error = file_apply::apply_plan(session, &fresh, &plan).unwrap_err();
+    assert!(error.to_string().contains("context"), "{error:#}");
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"previous recovery"
+    );
+}
+
+#[test]
+fn a_corrupt_application_index_is_not_rebuilt_by_public_apply() {
+    let (scratch, table, _) = staged(BootstrapProfile::Platform83);
+    let db = FileDb::open(&scratch.0).unwrap();
+    let at = db.table(&table).unwrap().index_page as usize * db.page_size();
+    drop(db);
+    let mut bytes = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    bytes[at..at + 2].fill(0);
+    fs::write(scratch.0.join("1Cv8.1CD"), &bytes).unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+    let error = file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform83)).unwrap_err();
+    assert!(format!("{error:#}").contains("сигнатура"), "{error:#}");
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), bytes);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"previous recovery"
+    );
+}
+
+#[test]
+fn an_untrusted_empty_registry_does_not_prove_structural_absence() {
+    let (scratch, _, _) = staged(BootstrapProfile::Platform85);
+    let db = FileDb::open(&scratch.0).unwrap();
+    let table = db.table("_EXTENSIONSINFO").unwrap().clone();
+    drop(db);
+    let mut definition = ibcmd_filedb::TableDefinition {
+        name: table.name,
+        fields: table.fields,
+        indexes: vec![],
+    };
+    definition
+        .fields
+        .iter_mut()
+        .find(|f| f.name == "_IDRREF")
+        .unwrap()
+        .length = 8;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &definition,
+            rows: &[],
+        }])
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+    let error = file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap_err();
+    assert!(
+        error.to_string().contains("schema-owned definition"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"previous recovery"
+    );
+}
+
+#[test]
+fn actual_orphan_and_prepared_extension_images_are_not_empty_facts() {
+    for table in ["CONFIGCAS", "CONFIGCASSAVE"] {
+        let (scratch, _, _) = staged(BootstrapProfile::Platform83);
+        let row = ConfigRow {
+            file_name: "unresolved-extension-image".into(),
+            part_no: 0,
+            creation: Timestamp([0; 7]),
+            modified: Timestamp([0; 7]),
+            attributes: 0,
+            data_size: 1,
+            binary: vec![42],
+        };
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace(table, &[row])
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+        let error = file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform83)).unwrap_err();
+        assert!(format!("{error:#}").contains("extension"), "{error:#}");
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            b"previous recovery"
+        );
+    }
+}
+
+fn generic_record(definition: &ibcmd_filedb::TableDefinition) -> Vec<Cell> {
+    definition
+        .fields
+        .iter()
+        .map(|field| match field.kind {
+            FieldKind::Binary => Cell::Binary(vec![17; field.length as usize]),
+            FieldKind::RowVersion => Cell::RowVersion([1; 16]),
+            FieldKind::Bool => Cell::Bool(false),
+            FieldKind::Numeric => Cell::Number("0".into()),
+            FieldKind::DateTime => Cell::DateTime(Timestamp([0; 7])),
+            FieldKind::VarString | FieldKind::FixedString => Cell::String("Fixture".into()),
+            FieldKind::Text => Cell::String(format!("0:{}", "0".repeat(32))),
+            FieldKind::Image => Cell::Binary(Vec::new()),
+        })
+        .collect()
+}
+
+#[test]
+fn a_real_registered_row_requires_adoption_facts_instead_of_a_default() {
+    let (scratch, _, _) = staged(BootstrapProfile::Platform85);
+    let db = FileDb::open(&scratch.0).unwrap();
+    let table = db.table("_EXTENSIONSINFO").unwrap().clone();
+    drop(db);
+    let definition = ibcmd_filedb::TableDefinition {
+        name: table.name.clone(),
+        fields: table.fields,
+        indexes: table.indexes,
+    };
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Rows {
+            table: &table.name,
+            rows: &[generic_record(&definition)],
+        }])
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+    let error = file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85)).unwrap_err();
+    assert!(format!("{error:#}").contains("adopt"), "{error:#}");
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"previous recovery"
+    );
+}
+
+fn add_predefined(scratch: &Scratch, table: &str, populated: bool) {
+    use crate::restructure::schema::{DbSchema, physical_tables};
+    use ibcmd_restructure::brace::Brace;
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let source = file::read(&mut session).unwrap();
+    let mut schema = DbSchema::parse(&source.configuration.published_schema).unwrap();
+    let mut entry =
+        schema.tables()[schema.position(table.trim_start_matches('_')).unwrap()].clone();
+    let mut params = session.config_rows("PARAMS").unwrap();
+    let book = params
+        .iter_mut()
+        .find(|r| r.file_name == "DBNames")
+        .unwrap();
+    let mut names = DbNames::parse_row(&book.binary).unwrap();
+    let owner = names
+        .entries
+        .iter()
+        .find(|e| e.kind == "Reference")
+        .unwrap()
+        .uuid
+        .clone();
+    let number = names.max + 1;
+    names.append(&owner, "RefSInf", number).unwrap();
+    book.binary = names.to_row().unwrap();
+    book.data_size = book.binary.len() as u64;
+    let name = format!("RefSInf{number}");
+    let Brace::List(ref mut fields) = entry else {
+        panic!()
+    };
+    fields[0] = Brace::str(&name);
+    schema.insert_rebuilt(entry);
+    let position = schema.position(&name).unwrap();
+    let physical = physical_tables(&schema.view(position).unwrap())
+        .unwrap()
+        .remove(0);
+    let definition = super::super::tables::definition(&schema, &physical).unwrap();
+    let text = schema.to_text();
+    let storage_slot = session
+        .table("SCHEMASTORAGE")
+        .unwrap()
+        .fields
+        .iter()
+        .position(|f| f.name == "CURRENTSCHEMA")
+        .unwrap();
+    let mut storage = session.rows("SCHEMASTORAGE").unwrap();
+    storage[0][storage_slot] = Cell::Binary(text.clone());
+    let published_slot = session
+        .table("DBSCHEMA")
+        .unwrap()
+        .fields
+        .iter()
+        .position(|f| f.name == "SERIALIZEDDATA")
+        .unwrap();
+    let mut published = session.rows("DBSCHEMA").unwrap();
+    published[0][published_slot] = Cell::Binary(text);
+    let records = if populated {
+        vec![generic_record(&definition)]
+    } else {
+        vec![]
+    };
+    session
+        .mutate(&[
+            Mutation::Define {
+                definition: &definition,
+                rows: &records,
+            },
+            Mutation::Config {
+                table: "PARAMS",
+                rows: &params,
+            },
+            Mutation::Rows {
+                table: "DBSCHEMA",
+                rows: &published,
+            },
+            Mutation::Rows {
+                table: "SCHEMASTORAGE",
+                rows: &storage,
+            },
+        ])
+        .unwrap();
+}
+
+#[test]
+fn predefined_state_is_read_from_real_records_and_their_schema() {
+    for populated in [false, true] {
+        let (scratch, table, _) = staged(BootstrapProfile::Platform83);
+        add_predefined(&scratch, &table, populated);
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+        let result = file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform83));
+        if populated {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("companion table"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+                b"previous recovery"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}

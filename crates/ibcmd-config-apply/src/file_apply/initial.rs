@@ -10,7 +10,7 @@ use crate::{
 
 // The independently retained core schema used by own infobase creation. An
 // untrusted target description cannot prove that an empty registry is native.
-const CORE_SCHEMA: &[u8] =
+pub(super) const CORE_SCHEMA: &[u8] =
     include_bytes!("../../../../docs/apply/evidence/native-create-8.3.27/DBSchema.txt");
 
 pub(super) fn require_environment(

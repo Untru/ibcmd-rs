@@ -1,14 +1,9 @@
 //! Configuration publication in a closed File base, without platform executables.
 
+mod context;
 mod initial;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "typed structural publisher integration is a separate increment"
-    )
-)]
 mod migration;
+mod structural;
 mod tables;
 
 use std::path::{Path, PathBuf};
@@ -35,6 +30,7 @@ pub struct FileApplyReport {
     pub params_rows: usize,
     pub files_rows: usize,
     pub created_tables: usize,
+    pub restructured_tables: usize,
     pub backup: Option<PathBuf>,
     pub preserved_platform_state: Vec<String>,
     pub warnings: Vec<String>,
@@ -51,6 +47,7 @@ fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
         params_rows: snapshot.params.len(),
         files_rows: snapshot.files.len(),
         created_tables: 0,
+        restructured_tables: 0,
         backup: None,
         preserved_platform_state: Vec::new(),
         warnings: Vec::new(),
@@ -132,12 +129,14 @@ pub fn read_change_context(
             registration_work |= !session.rows(&name)?.is_empty();
         }
     }
+    let facts = context::read(session, source)?;
     ChangeContext::verified(
         &source.configuration,
         source.source_identity().to_owned(),
         profile,
         registration_work,
-    )
+    )?
+    .with_structural_facts(&source.configuration, facts)
 }
 
 fn logical(rows: &[StoredRow], name: &str) -> Option<Vec<u8>> {
@@ -182,11 +181,19 @@ fn infer_profile(snapshot: &ConfigurationSnapshot) -> Result<BootstrapProfile> {
 /// The backend consumes a shared semantic plan; it does not manufacture schema
 /// or service changes by copying staging rows or interpreting SQL strings.
 pub fn apply_plan(
-    mut session: WriteSession,
+    session: WriteSession,
     source: &FileSnapshot,
     plan: &PublicationPlan,
 ) -> Result<FileApplyReport> {
-    plan.require_no_structural_operations()?;
+    apply_plan_guarded(session, source, plan, |_| Ok(()))
+}
+
+fn apply_plan_guarded(
+    mut session: WriteSession,
+    source: &FileSnapshot,
+    plan: &PublicationPlan,
+    mut check: impl FnMut(&std::fs::Metadata) -> ibcmd_filedb::Result<()>,
+) -> Result<FileApplyReport> {
     source.require_current(&session)?;
     plan.require_source(&source.configuration)?;
     plan.require_context_binding(source.source_identity())?;
@@ -195,6 +202,7 @@ pub fn apply_plan(
     }
     let output = plan.output();
     output.validate()?;
+    let application = structural::prepare(&mut session, source, plan)?;
     ensure!(
         output.staged.is_empty(),
         "File publication plan leaves a pending stage"
@@ -243,9 +251,16 @@ pub fn apply_plan(
             rows: &[],
         });
     }
+    if let Some(application) = &application {
+        mutations.extend(application.mutations());
+    }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());
     result.created_tables = definitions.len();
+    if let Some(structural) = plan.structural_plan() {
+        result.created_tables += structural.tables().filter(|table| table.create).count();
+        result.restructured_tables = structural.tables().filter(|table| !table.create).count();
+    }
     result.warnings = plan.warnings().to_vec();
     result.preserved_platform_state = plan
         .preserved_platform_state()
@@ -253,8 +268,10 @@ pub fn apply_plan(
         .map(|value| (*value).to_owned())
         .collect();
     let reports =
-        session.mutate_at_snapshot_guarded(source.source_identity(), &mutations, |_| {
-            crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
+        session.mutate_at_snapshot_guarded(source.source_identity(), &mutations, |metadata| {
+            crate::cancel::check()
+                .map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))?;
+            check(metadata)
         })?;
     result.backup = reports.first().map(|report| report.backup.clone());
     Ok(result)
