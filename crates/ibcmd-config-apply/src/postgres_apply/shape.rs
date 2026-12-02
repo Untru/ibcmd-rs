@@ -30,6 +30,9 @@ pub(super) struct Facts {
     index_types: Vec<super::index_types::IndexIdentity>,
 }
 
+// PostgreSQL 18 adds conenforced/conperiod to pg_constraint. Read these
+// properties through the catalog row's JSON object so older servers return
+// null for an absent field, while newer servers retain the actual value.
 const CATALOG: &str = r#"SELECT json_build_object(
  'rowtypes',(SELECT json_agg(json_build_object('kind',CASE WHEN t.oid=c.reltype THEN 'row' ELSE 'array' END,'name',t.typname,'namespace',t.typnamespace,'schema',(SELECT n.nspname FROM pg_namespace n WHERE n.oid=t.typnamespace),'relation_name',c.relname,'relation_namespace',c.relnamespace,'relation_schema',(SELECT n.nspname FROM pg_namespace n WHERE n.oid=c.relnamespace),'canonical_name',CASE WHEN t.oid=c.reltype THEN c.relname::text ELSE ('_'||c.relname)::name::text END,'owner',t.typowner,'acl',t.typacl,'comment',obj_description(t.oid,'pg_type'),
    'labels',(SELECT json_agg(json_build_object('provider',s.provider,'label',s.label) ORDER BY s.provider) FROM pg_seclabel s WHERE s.objoid=t.oid AND s.classoid='pg_type'::regclass)) ORDER BY (t.oid=c.reltype)) FROM pg_type t WHERE t.oid=c.reltype OR t.oid=(SELECT r.typarray FROM pg_type r WHERE r.oid=c.reltype)),
@@ -48,8 +51,9 @@ const CATALOG: &str = r#"SELECT json_build_object(
    'labels',(SELECT json_agg(json_build_object('provider',s.provider,'label',s.label) ORDER BY s.provider) FROM pg_seclabel s WHERE s.objoid=c.oid AND s.classoid='pg_class'::regclass AND s.objsubid=a.attnum)) ORDER BY a.attnum),'[]'::json) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
  'indexes',(SELECT coalesce(json_agg(json_build_object('name',ic.relname,'owner',ic.relowner,'method',ic.relam,'tablespace',ic.reltablespace,'options',ic.reloptions,'acl',ic.relacl,'persistence',ic.relpersistence,'comment',obj_description(ic.oid,'pg_class'),'attributes',i.indnatts,'keys',i.indnkeyatts,'unique',i.indisunique,'nullsnotdistinct',i.indnullsnotdistinct,'primary',i.indisprimary,'exclusion',i.indisexclusion,'immediate',i.indimmediate,'clustered',i.indisclustered,'valid',i.indisvalid,'ready',i.indisready,'live',i.indislive,'replica',i.indisreplident,'columns',i.indkey::text,'collations',i.indcollation::text,'classes',i.indclass::text,'flags',i.indoption::text,'predicate',pg_get_expr(i.indpred,i.indrelid),'expressions',pg_get_expr(i.indexprs,i.indrelid),
    'keysql',(SELECT json_agg(pg_get_indexdef(i.indexrelid,k,false) ORDER BY k) FROM generate_series(1,i.indnatts) k),
+   'extension_dependencies',(SELECT coalesce(json_agg(json_build_object('type',d.deptype,'extension',d.refobjid,'object_subid',d.objsubid,'referenced_subid',d.refobjsubid) ORDER BY d.deptype,d.refobjid,d.objsubid,d.refobjsubid),'[]'::json) FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=ic.oid AND d.refclassid='pg_extension'::regclass),
    'labels',(SELECT json_agg(json_build_object('provider',s.provider,'label',s.label) ORDER BY s.provider) FROM pg_seclabel s WHERE s.objoid=ic.oid AND s.classoid='pg_class'::regclass)) ORDER BY ic.relname),'[]'::json) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid),
- 'constraints',(SELECT coalesce(json_agg(json_build_object('name',k.conname,'kind',k.contype,'key',coalesce(k.conkey,ARRAY[]::smallint[]),'deferrable',k.condeferrable,'deferred',k.condeferred,'valid',k.convalidated,'enforced',k.conenforced,'local',k.conislocal,'inheritance',k.coninhcount,'noinherit',k.connoinherit,'period',k.conperiod,'parent',k.conparentid,'definition',pg_get_constraintdef(k.oid),'comment',obj_description(k.oid,'pg_constraint'),'labels',(SELECT json_agg(json_build_object('provider',s.provider,'label',s.label) ORDER BY s.provider) FROM pg_seclabel s WHERE s.objoid=k.oid AND s.classoid='pg_constraint'::regclass)) ORDER BY k.conname),'[]'::json) FROM pg_constraint k WHERE k.conrelid=c.oid))::text FROM pg_class c WHERE c.oid=to_regclass($1)"#;
+ 'constraints',(SELECT coalesce(json_agg(json_build_object('name',k.conname,'kind',k.contype,'key',coalesce(k.conkey,ARRAY[]::smallint[]),'deferrable',k.condeferrable,'deferred',k.condeferred,'valid',k.convalidated,'enforced',to_jsonb(k)->'conenforced','local',k.conislocal,'inheritance',k.coninhcount,'noinherit',k.connoinherit,'period',to_jsonb(k)->'conperiod','parent',k.conparentid,'definition',pg_get_constraintdef(k.oid),'comment',obj_description(k.oid,'pg_constraint'),'labels',(SELECT json_agg(json_build_object('provider',s.provider,'label',s.label) ORDER BY s.provider) FROM pg_seclabel s WHERE s.objoid=k.oid AND s.classoid='pg_constraint'::regclass)) ORDER BY k.conname),'[]'::json) FROM pg_constraint k WHERE k.conrelid=c.oid))::text FROM pg_class c WHERE c.oid=to_regclass($1)"#;
 
 fn text(value: &Value, key: &str) -> Result<String> {
     value
@@ -427,6 +431,20 @@ impl Facts {
     fn validate_restore(&self) -> Result<()> {
         quote(&self.name)?;
         self.witness_shape()?;
+        // A recreated index has no automatic extension dependency unless the
+        // relationship is explicitly restored. This writer cannot reproduce
+        // such relationships; refuse before creating a structural probe.
+        if let Some(indexes) = self.shape.get("indexes").and_then(Value::as_array) {
+            for index in indexes {
+                ensure!(
+                    index
+                        .get("extension_dependencies")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty),
+                    "unrepresented PostgreSQL physical properties: index extension dependencies"
+                );
+            }
+        }
         for (column, code) in &self.storage {
             quote(column)?;
             ensure!(

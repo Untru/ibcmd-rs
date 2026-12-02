@@ -166,7 +166,10 @@ unrelated automatic array.
 First-publication and structural recovery SHALL retain the same complete raw
 catalog facts used by the existing typed shape reader. Names, namespaces,
 table/column/index properties, comments, labels, owner/ACL and replication
-identity SHALL remain bound alongside index-owned types. All destructive
+identity SHALL remain bound alongside index-owned types and persistent index
+extension dependencies. Catalog fields introduced by a newer PostgreSQL
+server SHALL retain their actual values when present and represent absence
+without requiring those fields on older servers. All destructive
 targets and empty originals to recreate SHALL have complete proofs before
 any recovery write, including disposable witness DDL. Exact current-state
 comparisons SHALL never replace a present proof with legacy compatibility.
@@ -176,6 +179,13 @@ comparisons SHALL never replace a present proof with legacy compatibility.
 - **GIVEN** a first publication and a later table, column or index comment or replication-identity change
 - **WHEN** recovery checks its current catalog postimage
 - **THEN** recovery SHALL refuse before destructive writes and preserve the full current source and catalog state.
+
+#### Scenario: An index has an automatic extension dependency
+
+- **GIVEN** a source index with an explicit extension dependency, or such a dependency added after publication
+- **WHEN** destructive structural publication or recovery verifies the relational catalog
+- **THEN** the relationship SHALL be preserved exactly or the operation SHALL refuse before replacing or dropping the index
+- **AND** every source row, definition and existing dependency SHALL remain unchanged after refusal.
 
 #### Scenario: A legacy artifact lacks complete catalog facts
 

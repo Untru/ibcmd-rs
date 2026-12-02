@@ -42,6 +42,16 @@ fn sql(client: &PgClient, sql: &str) -> Result<()> {
     client.with_session(|c| c.query(sql, &mut |_| Ok(())))
 }
 
+// PostgreSQL permits an ordinary index to depend on an extension without
+// making the index an extension member. Dropping the index removes this link.
+fn index_extension_dependencies(client: &PgClient) -> Result<Vec<String>> {
+    client.with_session(|c| {
+        let mut values = Vec::new();
+        query_on(c,"SELECT row_to_json(d)::text FROM pg_depend d JOIN pg_class k ON k.oid=d.objid JOIN pg_namespace n ON n.oid=k.relnamespace WHERE d.classid='pg_class'::regclass AND d.refclassid='pg_extension'::regclass AND n.nspname='public' AND k.relkind='i' ORDER BY d.objid,d.objsubid,d.refobjid,d.refobjsubid,d.deptype",&[],&mut |mut row|{values.push(row.take_text(0)?);Ok(())})?;
+        Ok(values)
+    })
+}
+
 fn catalogs(client: &PgClient) -> Result<Vec<String>> {
     client.with_session(|c| {
         let mut values=Vec::new();
@@ -64,10 +74,18 @@ fn index_type_source_extras_are_refused_without_publication() -> Result<()> {
         "displaced-array" => {
             "CREATE TYPE public.__reference53_2 AS (collision integer); DROP TYPE public.__reference53_2"
         }
+        "extension-dependency" => "ALTER INDEX public._reference53_2 DEPENDS ON EXTENSION plpgsql",
         _ => anyhow::bail!("unknown index type fixture case"),
     };
     sql(&client, sql_text)?;
     let before = facts(&client)?;
+    let dependencies = index_extension_dependencies(&client)?;
+    if case == "extension-dependency" {
+        ensure!(
+            !dependencies.is_empty(),
+            "fixture index dependency was not established"
+        );
+    }
     let source = client.with_session(|c| read(c)?.fingerprint())?;
     let result = postgres_apply::apply(&client, &options);
     ensure!(
@@ -91,6 +109,7 @@ fn index_type_source_extras_are_refused_without_publication() -> Result<()> {
         client.with_session(|c| read(c)?.fingerprint())? == source,
         "configuration changed after refused apply"
     );
+    ensure!(index_extension_dependencies(&client)? == dependencies);
     Ok(())
 }
 
@@ -112,10 +131,20 @@ fn index_type_postimage_change_prevents_recovery() -> Result<()> {
             "displaced-array" => {
                 "CREATE TYPE public.__reference53_2 AS (collision integer); DROP TYPE public.__reference53_2"
             }
+            "extension-dependency" => {
+                "ALTER INDEX public._reference53_2 DEPENDS ON EXTENSION plpgsql"
+            }
             _ => anyhow::bail!("unknown postimage fixture case"),
         },
     )?;
     let before = facts(&client)?;
+    let dependencies = index_extension_dependencies(&client)?;
+    if case == "extension-dependency" {
+        ensure!(
+            !dependencies.is_empty(),
+            "fixture index dependency was not established"
+        );
+    }
     let source = client.with_session(|c| read(c)?.fingerprint())?;
     let result = postgres_apply::recover(&client, report.recovery_dir.as_ref().unwrap());
     ensure!(
@@ -129,6 +158,7 @@ fn index_type_postimage_change_prevents_recovery() -> Result<()> {
     );
     ensure!(facts(&client)? == before);
     ensure!(client.with_session(|c| read(c)?.fingerprint())? == source);
+    ensure!(index_extension_dependencies(&client)? == dependencies);
     Ok(())
 }
 
@@ -174,6 +204,10 @@ fn first_index_type_postimage_change_prevents_recovery() -> Result<()> {
                 "COMMENT ON INDEX public.{} IS 'first index annotation'",
                 quote(&row)
             ),
+            "extension-dependency" => format!(
+                "ALTER INDEX public.{} DEPENDS ON EXTENSION plpgsql",
+                quote(&row)
+            ),
             "table-comment" => format!(
                 "COMMENT ON TABLE public.{} IS 'first table annotation'",
                 quote(&table)
@@ -190,6 +224,13 @@ fn first_index_type_postimage_change_prevents_recovery() -> Result<()> {
     let before = facts(&client)?;
     let snapshot = client.with_session(|c| read(c)?.fingerprint())?;
     let definitions = catalogs(&client)?;
+    let dependencies = index_extension_dependencies(&client)?;
+    if case == "extension-dependency" {
+        ensure!(
+            !dependencies.is_empty(),
+            "fixture index dependency was not established"
+        );
+    }
     let result = postgres_apply::recover(&client, report.recovery_dir.as_ref().unwrap());
     ensure!(
         result.is_err(),
@@ -203,5 +244,6 @@ fn first_index_type_postimage_change_prevents_recovery() -> Result<()> {
         catalogs(&client)? == definitions,
         "first recovery changed persistent catalog state after refusal"
     );
+    ensure!(index_extension_dependencies(&client)? == dependencies);
     Ok(())
 }

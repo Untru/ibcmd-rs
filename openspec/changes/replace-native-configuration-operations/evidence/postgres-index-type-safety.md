@@ -89,3 +89,40 @@ the existing `IBCMD_RS_PG_TEST_*` environment contract. They must never be
 pointed at a retained reference database. The immutable local manifest binds
 the exact source, test binaries, RED/GREEN receipts and clone cleanup proofs;
 the parent integration retains the required CI and independent review gates.
+
+## Independent-review corrections
+
+The first review found that an ordinary index can retain an automatic
+extension dependency in `pg_depend` that the original shape and index-type
+queries did not capture. Dropping the index would silently remove that
+relationship. The shared raw catalog witness now retains the exact referenced
+extension identity, dependency type and subobject coordinates for each index.
+The existing protected catalog set already includes `pg_depend`. A typed
+recreation rejects a nonempty or missing index dependency witness before
+creating its probe; recovery compares the captured dependencies as part of
+the complete current physical definition. No dependency is synthesized or
+silently removed.
+
+Six permanent live regressions exercise both profiles: empty source apply,
+empty structural recovery after publication, and first-publication recovery.
+All six first failed on the integrated pre-correction executor for the exact
+publication/data-loss assertion, then passed on the corrected source. Every
+refusal preserves the original configuration fingerprint and index dependency
+rows. All twelve disposable databases were removed. The RED and GREEN local
+manifests have SHA256 respectively
+`24bf0197172854071b06d2bc51f0d64eb80af210f74c0617246fc408715047db` and
+`bea9063861146e5ba6f443fa4b57dc63cee5736035495a252a602dd71e2eb1d9`.
+
+The shared query no longer directly references the PostgreSQL 18-only
+`pg_constraint.conenforced` and `conperiod` columns. It projects those
+properties through the catalog row's JSON object, preserving their values
+when present and representing a missing field as null. On the installed
+PostgreSQL 18.1-2.1C server, comparison to the original field expressions was
+exact for all 194 catalog constraint rows. A SQL record without those fields
+returned null for both. This is compatibility evidence for the query, not a
+claim that an actual PostgreSQL 17 first apply/recovery was executed.
+
+The integrated `ibcmd-config-apply` library passed 267 ordinary tests (ten
+existing explicit live opt-ins); all-target clippy with warnings denied,
+formatting, physical policy and strict OpenSpec passed. Independent follow-up
+review and current combined CI remain required.
