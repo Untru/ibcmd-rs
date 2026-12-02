@@ -1521,7 +1521,7 @@ fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
     let plain = ibcmd_module_blob::unpack_plain_text_module_body(&module.binary).unwrap();
     assert_eq!(plain, text.as_bytes());
     drop(stored);
-    let before = fs::read(&db).unwrap();
+    let before = fs::read(ibcmd_filedb::data_file(&db)).unwrap();
     let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
     let source = fs::read(&input).unwrap();
     // The last stream is verified after the complete high-ratio module. A
@@ -1556,7 +1556,7 @@ fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
             String::from_utf8_lossy(&refusal.stderr).contains("element versions"),
             "{refusal:?}"
         );
-        assert_eq!(fs::read(&db).unwrap(), before);
+        assert_eq!(fs::read(ibcmd_filedb::data_file(&db)).unwrap(), before);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
         assert_eq!(fs::read(&bad).unwrap(), bad_bytes);
         assert_eq!(fs::read(&input).unwrap(), source);
