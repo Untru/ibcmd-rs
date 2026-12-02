@@ -294,7 +294,7 @@ impl Prepared {
                 crate::cancel::check()?;
                 connection.query(&sql, &mut |_| Ok(()))?;
             }
-            facts.published(table)?;
+            facts.published(connection, table)?;
             self.after.push(facts);
         }
         self.verify(connection, renderer)

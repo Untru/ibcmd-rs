@@ -60,6 +60,12 @@ Original storage flags and generated constraint/index names SHALL be retained
 as exact physical facts. Catalog SQL text SHALL never be used as an executable
 replacement for typed rendering.
 
+Persistent row/automatic-array type names and namespaces SHALL be captured in
+the physical preimage and postimage. A generated-name witness SHALL normalize
+only identities proven to match the backend's unconflicted naming rule and
+the physical table's namespace. A collision-displaced identity that cannot be
+restored exactly SHALL refuse before replacing the source table.
+
 #### Scenario: Extra physical behavior or occupied source
 
 - **GIVEN** actual records or a physical property not represented by the typed restoration model
@@ -72,6 +78,15 @@ replacement for typed rendering.
 - **WHEN** recovery verifies all source and output bindings
 - **THEN** typed old definitions, original storage flags and exact constraint/index names SHALL be restored with original configuration/service rows in one transaction
 - **AND** any added application record or changed catalog postimage SHALL prevent destructive restoration.
+
+#### Scenario: Automatic array identity displaced through supported type DDL
+
+- **GIVEN** an automatic array type persistently renamed by a supported CREATE TYPE collision
+- **WHEN** own apply prepares an empty-table replacement
+- **THEN** it SHALL refuse before replacing the original table and preserve the exact type names/namespaces and source
+- **GIVEN** the same persistent identity drift after a committed publication
+- **WHEN** recovery checks the physical postimage
+- **THEN** it SHALL refuse before destructive restoration and preserve the later identity.
 
 ### Requirement: PostgreSQL recovery has an explicit own command
 

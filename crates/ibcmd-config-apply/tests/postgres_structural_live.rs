@@ -336,3 +336,142 @@ fn empty_structural_stage_publishes_and_recovers_exactly() -> Result<()> {
     );
     Ok(())
 }
+
+fn identity_environment() -> Result<(PgClient, Options)> {
+    let target = PgTarget::new(
+        &std::env::var("IBCMD_RS_PG_TEST_SERVER")?,
+        &std::env::var("IBCMD_RS_PG_TEST_DATABASE")?,
+        Some(&std::env::var("IBCMD_RS_PG_TEST_USER")?),
+        None,
+    )?;
+    let profile = if std::env::var("IBCMD_RS_PG_TEST_PROFILE")? == "83" {
+        BootstrapProfile::Platform83
+    } else {
+        BootstrapProfile::Platform85
+    };
+    let client = PgClient::new(target);
+    query(
+        &client,
+        "CREATE TABLE public._ibcmd_empty_control(id integer NOT NULL); INSERT INTO public._ibcmd_empty_control VALUES(1); CREATE TABLE public.\"_REFERENCE53\"(id integer NOT NULL); INSERT INTO public.\"_REFERENCE53\" VALUES(17)",
+    )?;
+    ensure!(controls(&client)? == [1, 17]);
+    ensure!(!client.with_session(read)?.staged.is_empty());
+    Ok((
+        client,
+        Options {
+            bootstrap: BootstrapOptions {
+                profile,
+                ..Default::default()
+            },
+            recovery_root: std::env::var_os("IBCMD_RS_PG_TEST_RECOVERY")
+                .unwrap()
+                .into(),
+            rehearse: false,
+        },
+    ))
+}
+
+fn type_identities(client: &PgClient) -> Result<Vec<String>> {
+    client.with_session(|c| {
+        let mut identities = Vec::new();
+        query_on(c, "SELECT json_build_object('row',t.oid=c.reltype,'name',t.typname,'namespace',t.typnamespace,'schema',n.nspname)::text FROM pg_class c JOIN pg_type r ON r.oid=c.reltype JOIN pg_type t ON t.oid=r.oid OR t.oid=r.typarray JOIN pg_namespace n ON n.oid=t.typnamespace WHERE c.oid='public._reference53'::regclass ORDER BY (t.oid=c.reltype)", &[], &mut |mut row| { identities.push(row.take_text(0)?); Ok(()) })?;
+        ensure!(identities.len() == 2);
+        Ok(identities)
+    })
+}
+
+fn displace_array(client: &PgClient) -> Result<()> {
+    query(
+        client,
+        "CREATE TYPE public.__reference53 AS (collision integer); DROP TYPE public.__reference53",
+    )
+}
+
+// PostgreSQL renames the row and automatic array types with the table. This
+// fixture cleanup uses supported table DDL, never ALTER of the implicit array.
+fn reset_type_identity(client: &PgClient) -> Result<()> {
+    let temporary = format!("_ibcmd_identity_{}", uuid::Uuid::new_v4().simple());
+    query(
+        client,
+        &format!(
+            "ALTER TABLE public._reference53 RENAME TO {}; ALTER TABLE public.{} RENAME TO _reference53",
+            quote(&temporary),
+            quote(&temporary)
+        ),
+    )
+}
+
+#[test]
+#[ignore = "requires a fresh explicitly selected owned PostgreSQL staged clone"]
+fn displaced_source_array_identity_refuses_before_replacement() -> Result<()> {
+    let (client, options) = identity_environment()?;
+    let original = type_identities(&client)?;
+    displace_array(&client)?;
+    let displaced = type_identities(&client)?;
+    ensure!(displaced != original);
+    let before = client.with_session(read)?.fingerprint()?;
+    let definitions = physical(&client)?;
+    let refused = postgres_apply::apply(&client, &options);
+    eprintln!(
+        "source displaced={displaced:?}; result={refused:?}; actual={:?}",
+        type_identities(&client)?
+    );
+    ensure!(
+        refused.is_err(),
+        "noncanonical source array identity was admitted"
+    );
+    ensure!(type_identities(&client)? == displaced);
+    ensure!(client.with_session(read)?.fingerprint()? == before);
+    ensure!(physical(&client)? == definitions && controls(&client)? == [1, 17]);
+    reset_type_identity(&client)?;
+    ensure!(type_identities(&client)? == original);
+    let applied = postgres_apply::apply(&client, &options)?;
+    ensure!(applied.executed && applied.rebuilt_tables > 0);
+    postgres_apply::recover(&client, applied.recovery_dir.as_ref().unwrap())?;
+    ensure!(type_identities(&client)? == original);
+    ensure!(client.with_session(read)?.fingerprint()? == before);
+    ensure!(physical(&client)? == definitions && controls(&client)? == [1, 17]);
+    eprintln!(
+        "source type identity refused unchanged; canonical apply/recovery restored names and namespaces exactly"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a fresh explicitly selected owned PostgreSQL staged clone"]
+fn displaced_postimage_array_identity_prevents_recovery() -> Result<()> {
+    let (client, options) = identity_environment()?;
+    let source = client.with_session(read)?.fingerprint()?;
+    let original = type_identities(&client)?;
+    let definitions = physical(&client)?;
+    let applied = postgres_apply::apply(&client, &options)?;
+    ensure!(applied.executed && applied.rebuilt_tables > 0);
+    let post = client.with_session(read)?.fingerprint()?;
+    let post_definitions = physical(&client)?;
+    let canonical = type_identities(&client)?;
+    displace_array(&client)?;
+    let displaced = type_identities(&client)?;
+    ensure!(displaced != canonical);
+    let refused = postgres_apply::recover(&client, applied.recovery_dir.as_ref().unwrap());
+    eprintln!(
+        "postimage displaced={displaced:?}; result={refused:?}; actual={:?}",
+        type_identities(&client)?
+    );
+    ensure!(
+        refused.is_err(),
+        "recovery discarded persistent array type identity drift"
+    );
+    ensure!(type_identities(&client)? == displaced);
+    ensure!(client.with_session(read)?.fingerprint()? == post);
+    ensure!(physical(&client)? == post_definitions && controls(&client)? == [1, 17]);
+    reset_type_identity(&client)?;
+    ensure!(type_identities(&client)? == canonical);
+    postgres_apply::recover(&client, applied.recovery_dir.as_ref().unwrap())?;
+    ensure!(type_identities(&client)? == original);
+    ensure!(client.with_session(read)?.fingerprint()? == source);
+    ensure!(physical(&client)? == definitions && controls(&client)? == [1, 17]);
+    eprintln!(
+        "postimage identity drift refused unchanged; coherent recovery restored source and all type identities"
+    );
+    Ok(())
+}

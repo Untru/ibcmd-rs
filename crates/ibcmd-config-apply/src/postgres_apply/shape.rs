@@ -29,7 +29,7 @@ pub(super) struct Facts {
 }
 
 const CATALOG: &str = r#"SELECT json_build_object(
- 'rowtypes',(SELECT json_agg(json_build_object('kind',CASE WHEN t.oid=c.reltype THEN 'row' ELSE 'array' END,'owner',t.typowner,'acl',t.typacl,'comment',obj_description(t.oid,'pg_type'),
+ 'rowtypes',(SELECT json_agg(json_build_object('kind',CASE WHEN t.oid=c.reltype THEN 'row' ELSE 'array' END,'name',t.typname,'namespace',t.typnamespace,'schema',(SELECT n.nspname FROM pg_namespace n WHERE n.oid=t.typnamespace),'relation_name',c.relname,'relation_namespace',c.relnamespace,'relation_schema',(SELECT n.nspname FROM pg_namespace n WHERE n.oid=c.relnamespace),'canonical_name',CASE WHEN t.oid=c.reltype THEN c.relname::text ELSE ('_'||c.relname)::name::text END,'owner',t.typowner,'acl',t.typacl,'comment',obj_description(t.oid,'pg_type'),
    'labels',(SELECT json_agg(json_build_object('provider',s.provider,'label',s.label) ORDER BY s.provider) FROM pg_seclabel s WHERE s.objoid=t.oid AND s.classoid='pg_type'::regclass)) ORDER BY (t.oid=c.reltype)) FROM pg_type t WHERE t.oid=c.reltype OR t.oid=(SELECT r.typarray FROM pg_type r WHERE r.oid=c.reltype)),
  'table',json_build_object('kind',c.relkind,'owner',c.relowner,'method',c.relam,'tablespace',c.reltablespace,'persistence',c.relpersistence,'options',c.reloptions,'acl',c.relacl,'replica',c.relreplident,'oftype',c.reloftype,'partition',c.relispartition,'rls',c.relrowsecurity,'force_rls',c.relforcerowsecurity,'comment',obj_description(c.oid,'pg_class'),
    'inheritance',(SELECT count(*) FROM pg_inherits h WHERE h.inhrelid=c.oid OR h.inhparent=c.oid),
@@ -201,6 +201,7 @@ fn witness_inner(
     strict_storage: bool,
 ) -> Result<()> {
     expected.validate_restore()?;
+    let expected_shape = expected.witness_shape()?;
     ensure!(
         !model.columns.iter().any(|column| column.identity),
         "empty structural identity state is not yet measured"
@@ -221,7 +222,7 @@ fn witness_inner(
         "new PostgreSQL storage policy differs"
     );
     ensure!(
-        actual.shape == expected.shape,
+        actual.witness_shape()? == expected_shape,
         "unrepresented PostgreSQL physical properties in {}",
         expected.name
     );
@@ -329,10 +330,52 @@ pub(super) fn restore_names_storage(
     Ok(())
 }
 impl Facts {
+    /// PostgreSQL's first makeArrayTypeName candidate is an underscore plus
+    /// the relation name, clipped by the native `name` type. Only canonical
+    /// generated identities may be normalized for a differently named probe.
+    /// Raw identities remain in the serialized facts and postimage equality.
+    fn witness_shape(&self) -> Result<Value> {
+        let mut shape = self.shape.clone();
+        for identity in shape
+            .get_mut("rowtypes")
+            .and_then(Value::as_array_mut)
+            .context("missing PostgreSQL type identity facts")?
+        {
+            let name = text(identity, "name")?;
+            let canonical_name = text(identity, "canonical_name")?;
+            quote(&name)?;
+            quote(&canonical_name)?;
+            ensure!(
+                name == canonical_name && text(identity, "relation_name")? == self.name,
+                "unrepresented PostgreSQL persistent type identity: {name} (expected {canonical_name})"
+            );
+            let namespace = identity
+                .get("namespace")
+                .context("missing type namespace")?;
+            let relation_namespace = identity
+                .get("relation_namespace")
+                .context("missing relation namespace")?;
+            ensure!(
+                !namespace.is_null()
+                    && namespace == relation_namespace
+                    && text(identity, "schema")? == text(identity, "relation_schema")?,
+                "unrepresented PostgreSQL persistent type namespace"
+            );
+            let identity = identity
+                .as_object_mut()
+                .context("invalid PostgreSQL type identity")?;
+            identity.remove("name");
+            identity.remove("canonical_name");
+            identity.remove("relation_name");
+        }
+        Ok(shape)
+    }
+
     /// Validate the closed restoration vocabulary before issuing any DDL,
     /// including when facts came from an externally supplied recovery pack.
     fn validate_restore(&self) -> Result<()> {
         quote(&self.name)?;
+        self.witness_shape()?;
         for (column, code) in &self.storage {
             quote(column)?;
             ensure!(
@@ -353,7 +396,17 @@ impl Facts {
         }
         Ok(())
     }
-    pub(super) fn published(&mut self, model: &PhysicalTable) -> Result<()> {
+    pub(super) fn published(
+        &mut self,
+        connection: &mut PgConnection,
+        model: &PhysicalTable,
+    ) -> Result<()> {
+        let before = self.witness_shape()?;
+        let actual = read(connection, model)?;
+        ensure!(
+            actual.witness_shape()? == before,
+            "published PostgreSQL physical type/layout differs"
+        );
         self.name = model.name.to_ascii_lowercase();
         for (role, name) in &mut self.indexes {
             if let Some(position) = role.strip_prefix("declared") {
@@ -366,6 +419,17 @@ impl Facts {
                     .to_ascii_lowercase();
             }
         }
+        self.shape
+            .as_object_mut()
+            .context("invalid PostgreSQL shape")?
+            .insert(
+                "rowtypes".into(),
+                actual
+                    .shape
+                    .get("rowtypes")
+                    .context("published type identities missing")?
+                    .clone(),
+            );
         Ok(())
     }
 }
@@ -384,7 +448,10 @@ mod tests {
     fn facts() -> Facts {
         Facts {
             name: "_owned".into(),
-            shape: Value::Null,
+            shape: serde_json::json!({"rowtypes":[
+                {"name":"__owned","canonical_name":"__owned","namespace":"2200","schema":"public","relation_name":"_owned","relation_namespace":"2200","relation_schema":"public"},
+                {"name":"_owned","canonical_name":"_owned","namespace":"2200","schema":"public","relation_name":"_owned","relation_namespace":"2200","relation_schema":"public"}
+            ]}),
             storage: vec![("_field".into(), "p".into())],
             indexes: vec![],
             constraints: vec![NamedConstraint {
@@ -407,5 +474,23 @@ mod tests {
         value = facts();
         value.constraints[0].name.push('\0');
         assert!(value.validate_restore().is_err());
+    }
+
+    #[test]
+    fn persistent_type_identity_is_not_discarded_by_probe_normalization() {
+        let value = facts();
+        assert!(value.witness_shape().is_ok());
+        let mut drift = value.clone();
+        drift.shape["rowtypes"][0]["name"] = Value::String("___owned".into());
+        assert!(drift.witness_shape().is_err());
+        drift = value.clone();
+        drift.shape["rowtypes"][1]["name"] = Value::String("_OWNED".into());
+        assert!(drift.witness_shape().is_err());
+        drift = value.clone();
+        drift.shape["rowtypes"][0]["namespace"] = Value::String("other namespace".into());
+        assert!(drift.witness_shape().is_err());
+        drift = value;
+        drift.shape["rowtypes"][1]["schema"] = Value::String("Other".into());
+        assert!(drift.witness_shape().is_err());
     }
 }
