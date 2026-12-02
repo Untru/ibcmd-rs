@@ -1420,12 +1420,41 @@ pub fn pack_style_body_blob_from_xml(
     pack_style_body_blob_from_xml_with_base(&[], xml, source)
 }
 
+#[cfg(test)]
+mod style_body_profile_tests {
+    use super::*;
+
+    #[test]
+    fn source_dialect_selects_style_layout_even_without_brand_colour() -> Result<()> {
+        let xml = |dialect| {
+            format!(
+                r##"<Style version="{dialect}"><Item name="FormBackColor"><Color>#112233</Color></Item></Style>"##
+            )
+        };
+        for (dialect, expected, layout85) in [
+            ("2.20", "{1,1,{{-1},0,{3,0,{3351057}}}}", false),
+            ("2.21", "{2,1,{{-1},0,{4,0,{3351057},0}},{0}}", true),
+        ] {
+            let packed = pack_style_body_blob_from_xml(xml(dialect).as_bytes(), None)?;
+            let plain = inflate_raw(&packed.blob)?;
+            let text = String::from_utf8(plain.clone())?.replace(['\r', '\n'], "");
+            assert_eq!(text.trim_start_matches('\u{feff}'), expected);
+            ibcmd_compiler_families::compiler::bodies::style::validate_plaintext(
+                &plain,
+                layout85,
+                &|_| None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub fn pack_style_body_blob_from_xml_with_base(
     base_blob: &[u8],
     xml: &[u8],
     source: Option<&MetadataSourceContext>,
 ) -> Result<PackedStyleBodyBlob> {
-    let items = parse_style_body_xml_items(xml)?;
+    let (dialect, items) = parse_style_body_xml_items(xml)?;
     let brands = items
         .iter()
         .filter(|item| item.name == "FirstBrand")
@@ -1434,6 +1463,21 @@ pub fn pack_style_body_blob_from_xml_with_base(
         anyhow::bail!("Style body has more than one FirstBrand colour");
     }
     let brand = brands.first().copied();
+    // The row revision follows the exported source dialect, not whether
+    // the optional FirstBrand value happens to be present. Native 8.5
+    // writes revision 2 and an explicit empty brand trailer even when the
+    // configuration's compatibility mode is 8.3.
+    let layout_8_5 = match dialect.as_deref() {
+        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_83) => {
+            if brand.is_some() {
+                anyhow::bail!("FirstBrand is not a 2.20 Style body value");
+            }
+            false
+        }
+        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_85) => true,
+        None => brand.is_some(),
+        Some(other) => anyhow::bail!("unsupported Style body XML dialect {other}"),
+    };
     if !base_blob.is_empty() {
         let formatted_by_key = items
             .iter()
@@ -1499,16 +1543,16 @@ pub fn pack_style_body_blob_from_xml_with_base(
     // shapes). Laid out as the platform stores it: the BOM, every nested
     // record on its own line, a list that ends with one closed on its own line.
     let mut entries = vec![
-        StyleNode::token(if brand.is_some() { "2" } else { "1" }),
+        StyleNode::token(if layout_8_5 { "2" } else { "1" }),
         StyleNode::token((items.len() - usize::from(brand.is_some())).to_string()),
     ];
     for item in &items {
         if item.name == "FirstBrand" {
             continue;
         }
-        entries.push(style_body_item_node(item, source, brand.is_some())?);
+        entries.push(style_body_item_node(item, source, layout_8_5)?);
     }
-    if brand.is_some() {
+    if layout_8_5 {
         entries.push(style_body_brand_node(brand, source)?);
     }
     let mut text = String::from("\u{feff}");
@@ -2032,18 +2076,24 @@ enum StyleBodyXmlValue {
     Border(BTreeMap<String, String>),
 }
 
-fn parse_style_body_xml_items(xml: &[u8]) -> Result<Vec<StyleBodyXmlItem>> {
+fn parse_style_body_xml_items(xml: &[u8]) -> Result<(Option<String>, Vec<StyleBodyXmlItem>)> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();
     let mut items = Vec::<StyleBodyXmlItem>::new();
     let mut item_name = None::<String>;
     let mut color_text = None::<String>;
+    let mut dialect = None;
 
     loop {
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if path.is_empty()
+                    && local == ibcmd_schema::metadata_storage_facts::StyleBodyLayout::KIND
+                {
+                    dialect = xml_attr_value(&event, "version");
+                }
                 if path_ends_with(&path, &["Style"]) && local == "Item" {
                     item_name = xml_attr_value(&event, "name");
                     color_text = None;
@@ -2054,6 +2104,11 @@ fn parse_style_body_xml_items(xml: &[u8]) -> Result<Vec<StyleBodyXmlItem>> {
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if path.is_empty()
+                    && local == ibcmd_schema::metadata_storage_facts::StyleBodyLayout::KIND
+                {
+                    dialect = xml_attr_value(&event, "version");
+                }
                 if path_ends_with(&path, &["Style", "Item"]) {
                     if local == "Font" {
                         let name = item_name
@@ -2129,7 +2184,7 @@ fn parse_style_body_xml_items(xml: &[u8]) -> Result<Vec<StyleBodyXmlItem>> {
         buffer.clear();
     }
 
-    Ok(items)
+    Ok((dialect, items))
 }
 
 fn format_style_body_item(

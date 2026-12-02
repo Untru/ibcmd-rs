@@ -22,6 +22,7 @@ mod subsystems;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
@@ -610,6 +611,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             if let Some(resource) = common_resources.get(owner) {
                 resources::validate(kind, resource, suffix, staged[name])
                     .with_context(|| format!("invalid common resource body {name}"))?;
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if kind == StyleLayout::KIND {
+                // Registry verification already proved the complete body and
+                // its closed references before any service record is emitted.
+                ensure!(suffix == StyleLayout::SUFFIX, "unknown Style row suffix");
                 asset_rows.push(name.clone());
                 continue;
             }

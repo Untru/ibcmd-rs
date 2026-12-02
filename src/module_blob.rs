@@ -1606,7 +1606,7 @@ mod tests {
         )?;
         let source = MetadataSourceContext::new(root.clone());
         let xml = br##"<?xml version="1.0" encoding="UTF-8"?>
-<Style xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" version="2.21">
+<Style xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" version="2.20">
 	<Item name="FormBackColor">
 		<Color>web:Cream</Color>
 	</Item>

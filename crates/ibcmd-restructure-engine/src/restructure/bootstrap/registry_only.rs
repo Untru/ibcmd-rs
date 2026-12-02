@@ -8,6 +8,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::style::{
+    self, Layout as StyleLayout, StyleItemKind,
+};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
@@ -61,10 +64,12 @@ pub(super) struct VerifiedDescriptor {
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub filter: Option<super::filter_criteria::Filter>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
+    style: bool,
 }
 
 pub(super) fn verified_kind(kind: &str) -> bool {
     admitted(kind)
+        || kind == StyleLayout::KIND
         || generated_types::Family::of_kind(kind).is_some()
         || kind == COMMAND_GROUP_KIND
         || kind == COMMON_COMMAND_KIND
@@ -129,6 +134,7 @@ pub(super) fn verify(
     candidates.try_reserve_exact(candidate_count)?;
     let mut names = HashSet::new();
     names.try_reserve(total)?;
+    let mut style_items = HashMap::new();
     // A subsystem's path and identity come from its checked parent chain;
     // every other root object has a top-level path.
     let root_descriptors = children
@@ -170,6 +176,21 @@ pub(super) fn verify(
             header.uuid == *object,
             "descriptor identity differs from staged owner"
         );
+        if kind == StyleLayout::ITEM_KIND {
+            let kind = match element
+                .child("Properties")
+                .and_then(|node| node.child_text("Type"))
+            {
+                Some(StyleLayout::XML_COLOR) => StyleItemKind::Color,
+                Some(StyleLayout::XML_FONT) => StyleItemKind::Font,
+                Some(StyleLayout::XML_BORDER) => StyleItemKind::Border,
+                _ => anyhow::bail!("unrepresented StyleItem type"),
+            };
+            ensure!(
+                style_items.insert(object.clone(), kind).is_none(),
+                "duplicate StyleItem identity"
+            );
+        }
         validate_registry_identity(&header.name, &header.synonym).with_context(|| {
             format!("invalid {kind} registry identity {object}: {}", header.name)
         })?;
@@ -282,6 +303,7 @@ pub(super) fn verify(
                         common_command,
                         filter,
                         subsystem,
+                        style: candidate.kind == StyleLayout::KIND,
                     }
                 )
                 .is_none(),
@@ -294,6 +316,18 @@ pub(super) fn verify(
         if let Some((owner, suffix)) = name.rsplit_once('.')
             && let Some(verified) = headers.get(owner)
         {
+            if verified.style {
+                ensure!(
+                    suffix == StyleLayout::SUFFIX,
+                    "Style owner has an unmeasured auxiliary asset"
+                );
+                let plain = inflate_complete_row(staged[name])?;
+                style::validate_plaintext(&plain, context.is_xml_2_21(), &|id| {
+                    style_items.get(id).copied()
+                })
+                .with_context(|| format!("invalid initial Style body {name}"))?;
+                continue;
+            }
             // Both native profiles preserve a declared CommonCommand
             // module without changing its descriptor-derived caches;
             // the shared initial asset loop validates its full framing.
