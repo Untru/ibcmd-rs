@@ -309,12 +309,67 @@ fn redact_managed_secrets(value: &str, secrets: &[&str]) -> String {
         })
 }
 
+pub(crate) enum ManagedRegistrationEvidence<'a> {
+    Rac(&'a str),
+    #[cfg(windows)]
+    WorkingProcess(&'a ManagedPhysicalRegistration),
+}
+
+#[cfg(windows)]
+pub(crate) struct ManagedPhysicalRegistration {
+    pub name: String,
+    pub dbms: String,
+    pub server: String,
+    pub database: String,
+}
+
+#[cfg(windows)]
+impl ManagedPhysicalRegistration {
+    pub(crate) fn require_target(&self, server: &str, database: &str) -> Result<()> {
+        if self.name != database
+            || self.dbms != "MSSQLServer"
+            || !self.database.eq_ignore_ascii_case(database)
+            || normalized_sql_server(&self.server) != normalized_sql_server(server)
+        {
+            bail!("owned worker did not report the exact physical MSSQL infobase mapping");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn managed_worker_physical_mapping_requires_all_authenticated_fields() {
+    let mut registration = ManagedPhysicalRegistration {
+        name: "ManagedIB".into(),
+        dbms: "MSSQLServer".into(),
+        server: "tcp:127.0.0.1,14409".into(),
+        database: "managedib".into(),
+    };
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_ok()
+    );
+    assert!(
+        registration
+            .require_target("127.0.0.1,14408", "ManagedIB")
+            .is_err()
+    );
+    registration.database.clear();
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_err()
+    );
+}
+
 pub(crate) fn verify_mssql_native_profile_managed_observation(
     claimed: MssqlNativePlatformProfile,
     options: MssqlNativeProfileVerificationOptions<'_>,
     authentication: &ManagedRacReadAuth<'_>,
     agent_version: &str,
-    registration: &str,
+    registration: ManagedRegistrationEvidence<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
     // Authenticated native diagnostics can echo both internal account names
     // and passwords. These remain owned-worker credentials, never required
@@ -337,12 +392,18 @@ pub(crate) fn verify_mssql_native_profile_managed_observation(
         let infobase_id = options
             .infobase_id
             .context("managed profile infobase UUID absent")?;
-        require_registered_database(
-            &parse_rac_blocks(registration),
-            &infobase_id.to_string(),
-            options.server,
-            options.database,
-        )?;
+        match registration {
+            ManagedRegistrationEvidence::Rac(raw) => require_registered_database(
+                &parse_rac_blocks(raw),
+                &infobase_id.to_string(),
+                options.server,
+                options.database,
+            )?,
+            #[cfg(windows)]
+            ManagedRegistrationEvidence::WorkingProcess(receipt) => {
+                receipt.require_target(options.server, options.database)?;
+            }
+        }
         let build = parse_rac_agent_build(agent_version)?;
         let probe = parse_probe(&run_probe(&options)?)?;
         verify_probe(

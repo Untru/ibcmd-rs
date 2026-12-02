@@ -16,11 +16,17 @@ use uuid::Uuid;
 
 use super::child::{CensusIdentity, KernelProcess, OriginalChild};
 use super::{Journal, LifetimeBinding, ManagedWorker, Observation, OwnedRuntime, ProcessIdentity};
-use crate::mssql_platform_profile::{ManagedRacReadAuth, MssqlNativePlatformProfile};
+#[cfg(windows)]
+use crate::mssql_platform_profile::ManagedPhysicalRegistration;
+use crate::mssql_platform_profile::{
+    ManagedRacReadAuth, ManagedRegistrationEvidence, MssqlNativePlatformProfile,
+};
 
 mod authentication;
 #[cfg(test)]
 mod census_observer_tests;
+#[cfg(windows)]
+mod infobase_com;
 mod inventory;
 #[cfg(windows)]
 mod listeners;
@@ -75,6 +81,7 @@ fn require_measured_2342_image(name: &str, digest: &str) -> Result<()> {
         "rmngr.exe" => "EA59F74C5B891FEB84066332FF7269C89DA64445D0E38C1D17E2BB941C607D50",
         "rphost.exe" => "2261FFC9E2D46EB35D903E596B8077A504CE494FD84F1EEB4F1BCB3A00660546",
         "dbda.exe" => "5DF875593829B6F674CDB0B6042C537FA3588F78F7B6DAC695560ED025D9E267",
+        "comcntr.dll" => "5CA7D51DABA0F250F27CA3623527DB3555FD23D86C5C50EA9AEF260255E487D9",
         "1cv8c.exe" => "0261917E24B8C3C0E53CF075356E27D2192125F72E4275BFCDFB3D75DEC6CA21",
         _ => bail!("unrecognized managed 2342 executable"),
     };
@@ -372,6 +379,12 @@ pub struct NativeRuntime {
     protected: Option<ProtectedStartup>,
 }
 
+enum RegistrationRead {
+    Rac(String),
+    #[cfg(windows)]
+    WorkingProcess(ManagedPhysicalRegistration),
+}
+
 #[cfg(windows)]
 struct ProtectedStartup {
     job: quarantine::BootstrapJob,
@@ -379,6 +392,9 @@ struct ProtectedStartup {
     _root: fs::File,
     early_worker: Option<KernelProcess>,
     thin_client: Option<Tool>,
+    connector: Tool,
+    caller: Tool,
+    pending_com: Option<infobase_com::Call>,
 }
 
 #[doc(hidden)]
@@ -403,6 +419,9 @@ pub fn create(profile: MssqlNativePlatformProfile, options: CreatorOptions) -> R
     };
     #[cfg(windows)]
     if protected_profile {
+        if !cfg!(target_arch = "x86_64") {
+            bail!("managed 2342 requires the measured x64 Windows host");
+        }
         let platform = quarantine::installed_vendor_bin()?;
         let shell = system_directory()?
             .join("WindowsPowerShell")
@@ -456,6 +475,9 @@ pub fn create(profile: MssqlNativePlatformProfile, options: CreatorOptions) -> R
     #[cfg(windows)]
     let protected = if protected_profile {
         let job = quarantine::BootstrapJob::new()?;
+        let connector = Tool::pin(options.platform_bin.join("comcntr.dll"))?;
+        require_measured_2342_image("comcntr.dll", &connector.digest)?;
+        let caller = Tool::pin(std::env::current_exe()?)?;
         let thin_client_path = options.platform_bin.join("1cv8c.exe");
         let thin_client = thin_client_path
             .try_exists()?
@@ -481,6 +503,9 @@ pub fn create(profile: MssqlNativePlatformProfile, options: CreatorOptions) -> R
             _root: root_handle,
             early_worker: None,
             thin_client,
+            connector,
+            caller,
+            pending_com: None,
         })
     } else {
         fs::create_dir(&root)?;
@@ -858,18 +883,9 @@ impl OwnedRuntime for NativeRuntime {
         }
         // The intent is retained even if the native response is lost.
         self.admitted_load.insert(infobase);
-        self.rac(
-            vec![
-                "infobase".into(),
-                "info".into(),
-                format!("--cluster={}", self.binding.cluster),
-                format!("--infobase={infobase}"),
-                format!("--infobase-user={}", self.options.infobase_user),
-                format!("--infobase-pwd={}", self.options.infobase_password),
-            ],
-            false,
-            true,
-        )?;
+        let user = self.options.infobase_user.clone();
+        let password = self.options.infobase_password.clone();
+        self.authenticated_registration(Some(&user), Some(&password))?;
         #[cfg(windows)]
         if self
             .protected
@@ -1291,31 +1307,157 @@ impl NativeRuntime {
             bail!("managed profile target identity drift");
         }
         let agent_version = self.rac(vec!["agent".into(), "version".into()], true, true)?;
+        let registration =
+            self.authenticated_registration(options.infobase_user, options.infobase_pwd)?;
+        let evidence = match &registration {
+            RegistrationRead::Rac(raw) => ManagedRegistrationEvidence::Rac(raw),
+            #[cfg(windows)]
+            RegistrationRead::WorkingProcess(receipt) => {
+                ManagedRegistrationEvidence::WorkingProcess(receipt)
+            }
+        };
+        crate::mssql_platform_profile::verify_mssql_native_profile_managed_observation(
+            claimed,
+            options,
+            &self.credentials(),
+            &agent_version,
+            evidence,
+        )
+    }
+
+    fn authenticated_registration(
+        &mut self,
+        user: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<RegistrationRead> {
+        if user.is_none() && password.is_some() {
+            bail!("infobase password requires user");
+        }
+        #[cfg(windows)]
+        if self.protected.is_some() {
+            let previous = self.startup_deadline;
+            self.startup_deadline = Some(super::command::deadline(previous, self.options.timeout)?);
+            let result = self.read_protected_registration(user, password);
+            self.startup_deadline = previous;
+            return result.map(RegistrationRead::WorkingProcess);
+        }
+
         let mut args = vec![
             "infobase".into(),
             "info".into(),
             format!("--cluster={}", self.binding.cluster),
             format!("--infobase={}", self.binding.infobase),
         ];
-        if let Some(user) = options.infobase_user {
+        if let Some(user) = user {
             args.extend([
                 format!("--infobase-user={user}"),
-                format!(
-                    "--infobase-pwd={}",
-                    options.infobase_pwd.unwrap_or_default()
-                ),
+                format!("--infobase-pwd={}", password.unwrap_or_default()),
             ]);
-        } else if options.infobase_pwd.is_some() {
-            bail!("infobase password requires user");
         }
-        let registration = self.rac(args, false, true)?;
-        crate::mssql_platform_profile::verify_mssql_native_profile_managed_observation(
-            claimed,
-            options,
-            &self.credentials(),
-            &agent_version,
-            &registration,
-        )
+        self.rac(args, false, true).map(RegistrationRead::Rac)
+    }
+
+    #[cfg(windows)]
+    fn read_protected_registration(
+        &mut self,
+        user: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<ManagedPhysicalRegistration> {
+        if self.failed
+            || self
+                .protected
+                .as_ref()
+                .is_some_and(|protected| protected.pending_com.is_some())
+        {
+            bail!("unproved original infobase operation");
+        }
+        let worker = self.infobase_worker_endpoint()?;
+        let protected = self.protected.as_mut().context("protected owner absent")?;
+        protected.connector.check()?;
+        protected.caller.check()?;
+        let request = infobase_com::Request {
+            dll: protected.connector.path.clone(),
+            port: worker.2,
+            cluster_user: self.administrator.clone(),
+            cluster_password: self.password.clone(),
+            infobase_user: user.unwrap_or_default().into(),
+            infobase_password: password.unwrap_or_default().into(),
+        };
+        let permit = protected
+            .network
+            .admit_image([worker.2], &protected.caller.path)?;
+        match infobase_com::Call::spawn(request) {
+            Ok(call) => protected.pending_com = Some(call),
+            Err(error) => {
+                if let Err(revoke) = protected.network.revoke_image(&permit) {
+                    self.failed = true;
+                    return Err(revoke);
+                }
+                return Err(error);
+            }
+        }
+        let call = protected
+            .pending_com
+            .as_mut()
+            .context("original COM call missing")?;
+        let deadline = self
+            .startup_deadline
+            .context("shared infobase deadline missing")?;
+        let result = match call.complete(deadline) {
+            Ok(result) => result,
+            Err(error) => {
+                self.failed = true;
+                return Err(error);
+            }
+        };
+        protected.pending_com = None;
+        if let Err(error) = protected.network.revoke_image(&permit) {
+            self.failed = true;
+            return Err(error);
+        }
+        if self.infobase_worker_endpoint()? != worker {
+            self.failed = true;
+            bail!("owned infobase worker changed during administrative read");
+        }
+        let receipt = result?;
+        receipt.require_target(&self.options.database_server, &self.binding.database)?;
+        Ok(receipt)
+    }
+
+    #[cfg(windows)]
+    fn infobase_worker_endpoint(&mut self) -> Result<(Uuid, ProcessIdentity, u16)> {
+        let observed = self.observe()?;
+        require_sole_target_inventory(&observed, &self.binding, &self.admitted_load)?;
+        let (worker, identity) = observed.worker.context("owned infobase worker missing")?;
+        let raw = self.rac(
+            vec![
+                "process".into(),
+                "list".into(),
+                format!("--cluster={}", self.binding.cluster),
+            ],
+            false,
+            true,
+        )?;
+        let rows = blocks(&raw)?;
+        let [(reported_worker, pid)] = parse_rac_workers(&raw)?[..] else {
+            bail!("infobase worker endpoint inventory ambiguous");
+        };
+        let port = rows[0]
+            .get("port")
+            .context("infobase worker port missing")?
+            .parse::<u16>()?;
+        if worker != reported_worker
+            || identity.pid != pid
+            || !(self.options.worker_first..=self.options.worker_last).contains(&port)
+        {
+            bail!("infobase worker endpoint identity changed");
+        }
+        self.require_private_endpoint()?;
+        let listeners = listeners::selected(&[port])?;
+        if listeners.is_empty() || listeners.iter().any(|listener| listener.pid != pid) {
+            bail!("infobase worker listener ownership unproved");
+        }
+        Ok((worker, identity, port))
     }
 
     fn credentials(&self) -> ManagedRacReadAuth<'_> {

@@ -516,6 +516,14 @@ impl NetworkGate {
         ports: impl IntoIterator<Item = u16>,
         image: &Path,
     ) -> Result<()> {
+        self.admit_image(ports, image).map(|_| ())
+    }
+
+    pub fn admit_image(
+        &mut self,
+        ports: impl IntoIterator<Item = u16>,
+        image: &Path,
+    ) -> Result<Vec<u64>> {
         self.verify()?;
         let app = AppId::new(image)?;
         let sid = Descriptor::new("D:(A;;0x1;;;BA)")?;
@@ -523,7 +531,7 @@ impl NetworkGate {
             size: unsafe { GetSecurityDescriptorLength(sid.0) },
             data: sid.0.cast(),
         };
-        let mut name = "ibcmd managed thin client"
+        let mut name = "ibcmd managed runtime client"
             .encode_utf16()
             .chain([0])
             .collect::<Vec<_>>();
@@ -558,6 +566,36 @@ impl NetworkGate {
             self.filters.truncate(previous_count);
         }
         result?;
+        let admitted = self.filters[previous_count..].to_vec();
+        if let Err(error) = self.verify() {
+            self.revoke_image(&admitted)?;
+            return Err(error);
+        }
+        Ok(admitted)
+    }
+
+    pub fn revoke_image(&mut self, filters: &[u64]) -> Result<()> {
+        wfp_result(
+            unsafe { FwpmTransactionBegin0(self.engine, 0) },
+            "begin managed runtime permit removal",
+        )?;
+        let result = (|| {
+            for id in filters {
+                wfp_result(
+                    unsafe { FwpmFilterDeleteById0(self.engine, *id) },
+                    "remove managed runtime permit",
+                )?;
+            }
+            wfp_result(
+                unsafe { FwpmTransactionCommit0(self.engine) },
+                "commit managed runtime permit removal",
+            )
+        })();
+        if result.is_err() {
+            unsafe { FwpmTransactionAbort0(self.engine) };
+        }
+        result?;
+        self.filters.retain(|id| !filters.contains(id));
         self.verify()
     }
 }
