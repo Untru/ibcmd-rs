@@ -289,6 +289,65 @@ fn changed_value(
 }
 
 #[test]
+fn initial_enum_values_preserve_native_non_identifier_names() {
+    use ibcmd_restructure::{brace::Brace, service_cache::rows};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = generated(profile, true);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let before = plan(&input, &opts).unwrap();
+        let registry = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            inflate(
+                &plan
+                    .params
+                    .iter()
+                    .find(|row| row.name == rows::REGISTRY)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap()
+        };
+        let old = registry(&before);
+        let parsed = ibcmd_restructure_engine::si::parse(&old).unwrap();
+        let parent = Uuid::from_u128(0xa001).to_string();
+        let first = parsed
+            .records
+            .iter()
+            .find(|record| record.parent == parent)
+            .unwrap();
+        for name in ["Value.Dot", "1Value", "Value#Tag", "Value With Space"] {
+            let mut candidate = input.clone();
+            changed_value(&mut candidate, |fields| {
+                let Brace::List(value) = &mut fields[2] else {
+                    unreachable!()
+                };
+                let Brace::List(record) = &mut value[0] else {
+                    unreachable!()
+                };
+                let Brace::List(header) = &mut record[1] else {
+                    unreachable!()
+                };
+                header[2] = Brace::str(name);
+            });
+            let after = plan(&candidate, &opts).unwrap();
+            assert_eq!(after.schema.to_text(), before.schema.to_text());
+            assert_eq!(after.names, before.names);
+            assert_eq!(after.initial_rows, before.initial_rows);
+            let text = String::from_utf8(old[first.start..first.end].to_vec()).unwrap();
+            let mut expected = old.clone();
+            expected.splice(
+                first.start..first.end,
+                text.replacen(&format!("\"{}\"", first.name), &format!("\"{name}\""), 1)
+                    .into_bytes(),
+            );
+            assert_eq!(registry(&after), expected);
+        }
+    }
+}
+
+#[test]
 fn initial_enum_rejects_incomplete_or_aliased_children_before_returning_plan() {
     use ibcmd_restructure::brace::Brace;
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
@@ -336,7 +395,10 @@ fn initial_enum_rejects_incomplete_or_aliased_children_before_returning_plan() {
                         panic!()
                     };
                     match case {
-                        6 => header[2] = Brace::str("Bad.Name"),
+                        // A dot is a native-admitted stored EnumValue name;
+                        // the invalid-source-name probe must use a real path
+                        // separator rather than an invented BSL restriction.
+                        6 => header[2] = Brace::str("Bad/Name"),
                         7 => header[5] = Brace::num(999),
                         _ => {
                             let Brace::List(identity) = &mut header[1] else {
