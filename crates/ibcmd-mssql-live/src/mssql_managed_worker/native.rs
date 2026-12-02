@@ -377,7 +377,6 @@ impl std::fmt::Display for CensusCollectorFailure {
 
 impl std::error::Error for CensusCollectorFailure {}
 
-#[cfg(windows)]
 fn is_cim_snapshot_failure(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<CensusCollectorFailure>(),
@@ -1562,7 +1561,6 @@ impl NativeRuntime {
             Ok(census)
         })();
         if let Err(error) = &result {
-            #[cfg(windows)]
             if externally_bracketed && is_cim_snapshot_failure(error) {
                 return result;
             }
