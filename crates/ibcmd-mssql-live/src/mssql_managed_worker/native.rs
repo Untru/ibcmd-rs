@@ -330,6 +330,130 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
     Ok(())
 }
 
+const CENSUS_REFUSAL_EXIT: i32 = 79;
+
+#[derive(Debug)]
+enum CensusCollectorFailure {
+    Provider {
+        operation: &'static str,
+        hresult: i32,
+        status: i32,
+    },
+    Incomplete {
+        role: &'static str,
+        pid: u32,
+        fields: u8,
+    },
+    Bounds(&'static str),
+    Processing(&'static str),
+}
+
+impl std::fmt::Display for CensusCollectorFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Provider {
+                operation,
+                hresult,
+                status,
+            } => write!(
+                out,
+                "census {operation} failed (HRESULT 0x{:08X}, CIM status {status})",
+                *hresult as u32
+            ),
+            Self::Incomplete { role, pid, fields } => {
+                let executable = fields & 1 != 0;
+                let command = fields & 2 != 0;
+                let birth = fields & 4 != 0;
+                write!(
+                    out,
+                    "census {role} PID {pid} incomplete (missing executable={executable}, command={command}, birth={birth})"
+                )
+            }
+            Self::Bounds(bound) => write!(out, "census {bound} bound exceeded"),
+            Self::Processing(operation) => write!(out, "census {operation} failed"),
+        }
+    }
+}
+
+impl std::error::Error for CensusCollectorFailure {}
+
+#[cfg(windows)]
+fn is_cim_snapshot_failure(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<CensusCollectorFailure>(),
+        Some(CensusCollectorFailure::Provider {
+            operation: "Win32_Process CIM query",
+            ..
+        })
+    )
+}
+
+fn census_collector_text(output: (i32, Vec<u8>, Vec<u8>)) -> Result<String> {
+    let (exit, out, err) = &output;
+    if *exit == CENSUS_REFUSAL_EXIT
+        && err.is_empty()
+        && let Some(failure) = census_refusal_token(out)
+    {
+        return Err(failure.into());
+    }
+    super::command::strict_text(output)
+}
+
+fn census_refusal_token(bytes: &[u8]) -> Option<CensusCollectorFailure> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))?;
+    let fields = text.split(' ').collect::<Vec<_>>();
+    let ["IBCMD_CENSUS_V1", tag, a, b] = fields.as_slice() else {
+        return None;
+    };
+    let parse_i32 = |value: &str| value.parse::<i32>().ok().filter(|n| n.to_string() == value);
+    let provider = |operation| {
+        Some(CensusCollectorFailure::Provider {
+            operation,
+            hresult: parse_i32(a)?,
+            status: parse_i32(b)?,
+        })
+    };
+    let incomplete = |role| {
+        let pid = a
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid != 0 && pid.to_string() == *a)?;
+        let fields = b
+            .parse::<u8>()
+            .ok()
+            .filter(|fields| (1..=7).contains(fields) && fields.to_string() == *b)?;
+        Some(CensusCollectorFailure::Incomplete { role, pid, fields })
+    };
+    match *tag {
+        "CIM_QUERY" => provider("Win32_Process CIM query"),
+        "TCP_QUERY" => provider("TCP listener query"),
+        "OWNED_INCOMPLETE" => incomplete("selected process"),
+        "OBSERVER_INCOMPLETE" => incomplete("observer"),
+        "PROCESS_BOUND" if *a == "0" && *b == "0" => {
+            Some(CensusCollectorFailure::Bounds("process count"))
+        }
+        "TCP_BOUND" if *a == "0" && *b == "0" => {
+            Some(CensusCollectorFailure::Bounds("listener count"))
+        }
+        "FIELD_BOUND" if *a == "0" && *b == "0" => {
+            Some(CensusCollectorFailure::Bounds("process field"))
+        }
+        "OBSERVER_MISSING" if *a == "0" && *b == "0" => Some(CensusCollectorFailure::Processing(
+            "original observer presence",
+        )),
+        "OBSERVER_DUPLICATE" if *a == "0" && *b == "0" => Some(CensusCollectorFailure::Processing(
+            "original observer singleton",
+        )),
+        "PROCESSING" if *a == "0" && *b == "0" => Some(CensusCollectorFailure::Processing(
+            "process projection or serialization",
+        )),
+        _ => None,
+    }
+}
+
 fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool) -> String {
     let (processes, listeners) = if native_tcp {
         (
@@ -343,22 +467,40 @@ fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool
         )
     };
     r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$all=@(__PROCESS_QUERY__ | Select-Object -First 4097); if($all.Count -gt 4096){throw 'cold census bound'}
-$listeners=__LISTENER_QUERY__; if($listeners.Count -gt 512){throw 'cold listener bound'}
+function StopCensus([string]$tag,$a=0,$b=0) {
+ [Console]::Out.WriteLine("IBCMD_CENSUS_V1 $tag $a $b")
+ exit 79
+}
+function ProviderFailure([string]$tag,$record) {
+ $e=$record.Exception
+ $cim=0
+ if($e -is [Microsoft.Management.Infrastructure.CimException]){$cim=[int]$e.StatusCode}
+ StopCensus $tag ([int]$e.HResult) $cim
+}
+try {
+ try {$all=@(__PROCESS_QUERY__ | Select-Object -First 4097)} catch {ProviderFailure 'CIM_QUERY' $_}
+ if($all.Count -gt 4096){StopCensus 'PROCESS_BOUND'}
+try {$listeners=__LISTENER_QUERY__} catch {ProviderFailure 'TCP_QUERY' $_}
+if($listeners.Count -gt 512){StopCensus 'TCP_BOUND'}
 $ids=[Collections.Generic.HashSet[uint32]]::new(); foreach($id in @(__SEEDS__)){[void]$ids.Add([uint32]$id)}
 do{$n=$ids.Count; foreach($p in $all){if($ids.Contains([uint32]$p.ParentProcessId)){[void]$ids.Add([uint32]$p.ProcessId)}}}while($n -ne $ids.Count)
 $sha=[Security.Cryptography.SHA256]::Create()
 function TextDigest([string]$value){[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value))).Replace('-','')}
 $owned=@();$foreign=@();$observer=$null
 foreach($p in $all){
- if(($p.CommandLine -and $p.CommandLine.Length -gt 32768) -or ($p.ExecutablePath -and $p.ExecutablePath.Length -gt 32768)){throw 'cold field bound'}
+ if(($p.CommandLine -and $p.CommandLine.Length -gt 32768) -or ($p.ExecutablePath -and $p.ExecutablePath.Length -gt 32768)){StopCensus 'FIELD_BOUND'}
  $marker=if($p.CommandLine){$p.CommandLine.IndexOf('__ROOT__',[StringComparison]::OrdinalIgnoreCase) -ge 0}else{$null}
  $selected=$ids.Contains([uint32]$p.ProcessId) -or $marker -eq $true -or @($listeners|Where-Object{$_.OwningProcess -eq $p.ProcessId}).Count -gt 0
+ $missing=0
+ if(!$p.ExecutablePath){$missing=$missing -bor 1}
+ if(!$p.CommandLine){$missing=$missing -bor 2}
+ if(!$p.CreationDate){$missing=$missing -bor 4}
   if([uint32]$p.ProcessId -eq [uint32]$PID){
-   if($observer -or !$p.ExecutablePath -or !$p.CommandLine -or !$p.CreationDate){throw 'cold observer complete singleton absent'}
+   if($observer){StopCensus 'OBSERVER_DUPLICATE'}
+   if($missing){StopCensus 'OBSERVER_INCOMPLETE' ([uint32]$p.ProcessId) $missing}
    $observer=@{identity=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=$p.ExecutablePath;command=$p.CommandLine}}
   }elseif($selected){
-  if(!$p.ExecutablePath -or !$p.CommandLine -or !$p.CreationDate){throw 'cold relevant complete identity absent'}
+  if($missing){StopCensus 'OWNED_INCOMPLETE' ([uint32]$p.ProcessId) $missing}
   $owned+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=$p.ExecutablePath;command=$p.CommandLine}
  }else{
   $foreign+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=$(if($p.CreationDate){[uint64]$p.CreationDate.ToFileTimeUtc()}else{$null});executable_present=([bool]$p.ExecutablePath);executable_path_sha256=$(if($p.ExecutablePath){TextDigest $p.ExecutablePath}else{$null});command_present=([bool]$p.CommandLine);command_sha256=$(if($p.CommandLine){TextDigest $p.CommandLine}else{$null});private_root_marker=$marker}
@@ -366,8 +508,9 @@ foreach($p in $all){
 }
 $sha.Dispose()
 $ls=@($listeners|ForEach-Object{@{port=[uint16]$_.LocalPort;pid=[uint32]$_.OwningProcess}})
-if(!$observer){throw 'cold original observer missing'}
-ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress"#
+if(!$observer){StopCensus 'OBSERVER_MISSING'}
+ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress
+}catch{StopCensus 'PROCESSING'}"#
     .replace("__PROCESS_QUERY__", processes)
     .replace("__LISTENER_QUERY__", listeners)
     .replace("__ROOT__", root).replace("__SEEDS__", seeds).replace("__PORTS__", ports)
@@ -737,6 +880,9 @@ fn creator_diagnostic(error: &anyhow::Error) -> String {
     // numeric OS error codes are suitable for the public error stream.
     if let Some(listener) = listener_diagnostic(error) {
         return listener;
+    }
+    if let Some(census) = error.downcast_ref::<CensusCollectorFailure>() {
+        return census.to_string();
     }
     if let Some(message) = error.downcast_ref::<&'static str>() {
         return (*message).to_owned();
@@ -1357,7 +1503,7 @@ impl NativeRuntime {
             bound: None,
         });
         let result = (|| {
-            let raw = self.shell(script)?;
+            let raw = self.shell_with_policy(script, census_collector_text)?;
             if self.collectors.len() != original_index + 1
                 || self.census_observers[slot].original_index != original_index
             {
@@ -1396,7 +1542,11 @@ impl NativeRuntime {
             require_shutdown_census(&census, &seeds)?;
             Ok(census)
         })();
-        if result.is_err() {
+        if let Err(error) = &result {
+            #[cfg(windows)]
+            if externally_bracketed && is_cim_snapshot_failure(error) {
+                return result;
+            }
             self.failed = true;
         }
         result
@@ -1828,6 +1978,14 @@ impl NativeRuntime {
     }
 
     fn shell(&mut self, script: String) -> Result<String> {
+        self.shell_with_policy(script, super::command::strict_text)
+    }
+
+    fn shell_with_policy<T>(
+        &mut self,
+        script: String,
+        policy: impl FnOnce((i32, Vec<u8>, Vec<u8>)) -> Result<T>,
+    ) -> Result<T> {
         let tool = self.pwsh.clone();
         let argv = vec![
             "-NoProfile".into(),
@@ -1835,7 +1993,7 @@ impl NativeRuntime {
             "-Command".into(),
             script,
         ];
-        self.execute(&tool, &argv, super::command::strict_text)
+        self.execute(&tool, &argv, policy)
     }
 
     fn census(&mut self) -> Result<Vec<CensusIdentity>> {
@@ -1971,12 +2129,17 @@ impl NativeRuntime {
 
     #[cfg(windows)]
     fn require_startup_endpoint(&mut self, ports: &[u16]) -> Result<bool> {
+        let mut provider_retries = 2;
         loop {
             self.startup_remaining()?;
             let before = self.startup_listener_snapshot(ports, "before first CIM")?;
-            let first = self.collect_census(Some(ports), true)?;
+            let Some(first) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
+                continue;
+            };
             let middle = self.startup_listener_snapshot(ports, "central bracket")?;
-            let second = self.collect_census(Some(ports), true)?;
+            let Some(second) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
+                continue;
+            };
             let after = self.startup_listener_snapshot(ports, "after second CIM")?;
 
             let mut transient =
@@ -2081,10 +2244,14 @@ impl NativeRuntime {
         #[cfg(windows)]
         if self.protected.is_some() {
             let result = (|| {
+                let mut provider_retries = 2;
                 loop {
                     self.startup_remaining()?;
                     let before = self.startup_listener_snapshot(ports, phase)?;
-                    let census = self.collect_census(Some(ports), true)?;
+                    let Some(census) = self.startup_cim_snapshot(ports, &mut provider_retries)?
+                    else {
+                        continue;
+                    };
                     let after = self.startup_listener_snapshot(ports, phase)?;
                     let transient =
                         self.classify_startup_census(phase, &census, &before, &after)?;
@@ -2103,6 +2270,26 @@ impl NativeRuntime {
         }
         let _ = (ports, phase);
         self.census()
+    }
+
+    #[cfg(windows)]
+    fn startup_cim_snapshot(
+        &mut self,
+        ports: &[u16],
+        provider_retries: &mut usize,
+    ) -> Result<Option<ShutdownCensus>> {
+        match self.collect_census(Some(ports), true) {
+            Ok(census) => Ok(Some(census)),
+            Err(error)
+                if !self.failed && *provider_retries > 0 && is_cim_snapshot_failure(&error) =>
+            {
+                *provider_retries -= 1;
+                self.startup_remaining()
+                    .map_err(|deadline| error.context(deadline))?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(windows)]
@@ -3524,6 +3711,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn census_public_diagnostic_requires_exact_generated_protocol() {
+        let report = |exit, out: &[u8], err: &[u8]| {
+            creator_diagnostic(
+                &census_collector_text((exit, out.to_vec(), err.to_vec())).unwrap_err(),
+            )
+        };
+        let row = b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE 684 3\r\n";
+        assert_eq!(
+            report(79, row, b""),
+            "census selected process PID 684 incomplete (missing executable=true, command=true, birth=false)"
+        );
+        assert_eq!(
+            report(79, b"IBCMD_CENSUS_V1 CIM_QUERY -2146233088 1\n", b""),
+            "census Win32_Process CIM query failed (HRESULT 0x80131500, CIM status 1)"
+        );
+        for (exit, out, err) in [
+            (1, row.as_slice(), b"".as_slice()),
+            (79, row.as_slice(), b"secret stderr".as_slice()),
+            (79, b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE 684 8\n", b""),
+            (79, b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE 684 3\nextra", b""),
+        ] {
+            assert_eq!(
+                report(exit, out, err),
+                "managed utility command failed; arguments/output redacted"
+            );
+        }
     }
 
     #[test]
