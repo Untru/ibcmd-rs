@@ -130,3 +130,30 @@ boundaries, 262,144 image entries and a 64 KiB opaque identity descriptor. These
 are implementation ceilings, not protocol limits. Removing them from the other
 #817 routes remains required by the unbounded-configuration goal; this component
 does not describe the entire tool as free of limits.
+
+## Descriptor delimiter framing
+
+Descriptor admission uses the common brace owner's `parse_row_strict` policy.
+The string/list/token decoder is shared with the existing `parse_row`; the
+legacy entry point retains its permissive behavior. The strict policy requires
+a comma between values and rejects empty fields and trailing values before
+metadata-header interpretation. Quoted empty strings and empty lists are values;
+BOM, native whitespace, multilingual strings and doubled-quote escapes retain
+their meaning. No size, ratio, depth or record-count ceiling was introduced.
+
+Three permanent failing-first regressions removed the comma after a header's
+identity, removed the comma after its name, or inserted an empty adoption-tail
+field. Before the correction all three were accepted as ordinary non-adoption
+(nine controls passed, three expected-refusal assertions failed). A separate
+native whole-fixture regression changes an ordinary descriptor, recompresses
+it, rebuilds its configinfo digest references and updates the real registry
+root. The public held-session `read_change_context` accepted that fully rehashed
+graph before the correction. It now refuses the empty field; the entire source
+and previous recovery backup remain byte-identical. The unmodified native
+applied/mixed fixtures remain positive image-reading controls.
+
+The corrective validation repeats the full component suites, including the
+large streaming/cancellation cases and the public File extension-export CLI.
+Its immutable follow-up receipt records the exact commands, results and source
+hashes. The remaining acceptance and legacy resource-policy scope above is
+unchanged.

@@ -135,11 +135,22 @@ fn write_node(out: &mut String, node: &Brace, nested: bool) {
 
 /// Parses a stored row (BOM optional).
 pub fn parse_row(bytes: &[u8]) -> Result<Brace> {
+    parse_row_with_policy(bytes, false)
+}
+
+/// Parses a complete stored row with mandatory delimiters and no empty fields.
+/// Quoted empty strings and empty lists remain values. The legacy reader keeps
+/// its permissive framing for callers that do not use descriptor admission.
+pub fn parse_row_strict(bytes: &[u8]) -> Result<Brace> {
+    parse_row_with_policy(bytes, true)
+}
+
+fn parse_row_with_policy(bytes: &[u8], strict: bool) -> Result<Brace> {
     let text = std::str::from_utf8(bytes).map_err(|error| anyhow!("row is not UTF-8: {error}"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();
     let mut position = skip_space(bytes, 0);
-    let (root, end) = parse_list(text, position)?;
+    let (root, end) = parse_list(text, position, strict)?;
     position = skip_space(bytes, end);
     if position != bytes.len() {
         bail!("trailing text after the row at byte {position}");
@@ -154,7 +165,7 @@ fn skip_space(bytes: &[u8], mut position: usize) -> usize {
     position
 }
 
-fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
+fn parse_list(text: &str, start: usize, strict: bool) -> Result<(Brace, usize)> {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'{') {
         bail!("expected '{{' at byte {start}");
@@ -162,17 +173,27 @@ fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
     let mut items = Vec::new();
     let mut position = start + 1;
     let mut token_start: Option<usize> = None;
+    let mut needs_separator = false;
+    let mut after_separator = false;
     loop {
         let Some(&byte) = bytes.get(position) else {
             bail!("unclosed list opened at byte {start}");
         };
         match byte {
             b'{' => {
-                let (child, end) = parse_list(text, position)?;
+                if strict && (needs_separator || token_start.is_some()) {
+                    bail!("missing field delimiter at byte {position}");
+                }
+                let (child, end) = parse_list(text, position, strict)?;
                 items.push(child);
                 position = end;
+                needs_separator = true;
+                after_separator = false;
             }
             b'"' => {
+                if strict && (needs_separator || token_start.is_some()) {
+                    bail!("missing field delimiter at byte {position}");
+                }
                 let mut value = String::new();
                 let mut cursor = position + 1;
                 let mut segment = cursor;
@@ -193,18 +214,40 @@ fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
                 }
                 items.push(Brace::Str(value));
                 position = cursor + 1;
+                needs_separator = true;
+                after_separator = false;
             }
             b',' | b'}' => {
                 if let Some(begin) = token_start.take() {
                     items.push(Brace::Atom(text[begin..position].trim().to_string()));
+                    needs_separator = true;
+                    after_separator = false;
+                }
+                if strict
+                    && ((byte == b',' && !needs_separator) || (byte == b'}' && after_separator))
+                {
+                    bail!("empty field at byte {position}");
                 }
                 position += 1;
                 if byte == b'}' {
                     return Ok((Brace::List(items), position));
                 }
+                needs_separator = false;
+                after_separator = true;
+            }
+            b'\r' | b'\n' | b' ' | b'\t' if strict => {
+                if let Some(begin) = token_start.take() {
+                    items.push(Brace::Atom(text[begin..position].to_string()));
+                    needs_separator = true;
+                    after_separator = false;
+                }
+                position += 1;
             }
             b'\r' | b'\n' => position += 1,
             _ => {
+                if strict && needs_separator {
+                    bail!("missing field delimiter at byte {position}");
+                }
                 if token_start.is_none() {
                     token_start = Some(position);
                 }
@@ -225,5 +268,47 @@ mod tests {
         assert_eq!(String::from_utf8(serialize_row(&tree)).unwrap(), text);
         assert_eq!(tree.at(&[2]), Some(&Brace::Atom("0".into())));
         assert_eq!(tree.at(&[3]), Some(&Brace::Str("a\"b".into())));
+    }
+
+    #[test]
+    fn strict_framing_accepts_quoted_values_bom_and_native_whitespace() {
+        let text =
+            "\u{feff}\r\n {\t1,\r\n{\"Русский, \"\"имя\"\"\",\"English\",\"\"}, {}, 0\t}\r\n";
+        let tree = parse_row_strict(text.as_bytes()).unwrap();
+        assert_eq!(tree.at(&[1, 0]), Some(&Brace::str("Русский, \"имя\"")));
+        assert_eq!(tree.at(&[1, 2]), Some(&Brace::str("")));
+        assert_eq!(tree.at(&[2]), Some(&Brace::list(vec![])));
+        assert_eq!(parse_row_strict(&serialize_row(&tree)).unwrap(), tree);
+    }
+
+    #[test]
+    fn strict_framing_refuses_empty_fields_adjacent_values_and_trailing_tokens() {
+        for text in [
+            "{,}",
+            "{,0}",
+            "{0,}",
+            "{0,,1}",
+            "{0, ,1}",
+            "{{0}{1}}",
+            "{0{1}}",
+            "{{0}1}",
+            "{\"A\"{0}}",
+            "{{0}\"A\"}",
+            "{0\"A\"}",
+            "{\"A\"0}",
+            "{0 1}",
+            "{0}\"trailing\"",
+            "{0}{}",
+        ] {
+            assert!(parse_row_strict(text.as_bytes()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn legacy_framing_remains_permissive() {
+        for text in ["{{0}{1}}", "{\"A\"{0}}", "{0,,1}"] {
+            assert!(parse_row(text.as_bytes()).is_ok(), "{text}");
+            assert!(parse_row_strict(text.as_bytes()).is_err(), "{text}");
+        }
     }
 }

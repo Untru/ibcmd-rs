@@ -450,7 +450,8 @@ pub fn adopted_object_from_plain(
     if !requires_descriptor_ast(name)? {
         return Ok(None);
     }
-    let tree = crate::brace::parse_row(plain).with_context(|| format!("descriptor row {name}"))?;
+    let tree =
+        crate::brace::parse_row_strict(plain).with_context(|| format!("descriptor row {name}"))?;
     let mut found = Vec::new();
     headers(&tree, &mut found).with_context(|| format!("descriptor header {name}"))?;
     let owner = found

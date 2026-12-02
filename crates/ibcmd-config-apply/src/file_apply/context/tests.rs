@@ -1,4 +1,8 @@
-use std::{fs, io::Read, path::PathBuf};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+};
 
 use ibcmd_filedb::{FileDb, Mutation, TableDefinition, open_for_write};
 
@@ -276,4 +280,167 @@ fn missing_or_corrupt_native_images_never_become_empty_adoption_facts() {
             b"previous recovery"
         );
     }
+}
+
+#[test]
+fn rehashed_malformed_descriptor_refuses_context_without_changing_source_or_backup() {
+    use ibcmd_mssql_extensions::{
+        cas::{CasHash, CasManifest},
+        mssql_extension_stage::{ExtensionStageRow, generate_configinfo_manifest},
+        registry::decode_file_extension_zipped_info,
+    };
+    use ibcmd_restructure::descriptor::adoption::{
+        adopted_object_from_plain, requires_descriptor_ast,
+    };
+
+    fn pack(plain: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plain).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    let scratch = fixture("applied");
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut active = db.config_rows("CONFIGCAS").unwrap();
+    let registry = db.extension_registry().unwrap();
+    let info = &registry[0].zipped_info;
+    let root = CasHash::parse_hex(
+        &decode_file_extension_zipped_info(info)
+            .unwrap()
+            .active_cas_root,
+    )
+    .unwrap();
+    let root_row = active
+        .iter()
+        .find(|row| row.file_name == root.to_hex())
+        .unwrap()
+        .clone();
+    let manifest = CasManifest::decode(&root_row.binary).unwrap();
+    let mut replacement = None;
+    for entry in manifest.entries() {
+        if !requires_descriptor_ast(&entry.logical_name).unwrap()
+            || entry.logical_name == manifest.identity().configuration_id.to_string()
+        {
+            continue;
+        }
+        let row = active
+            .iter()
+            .find(|row| row.file_name == entry.content_hash.to_hex())
+            .unwrap();
+        assert_eq!(row.part_no, 0);
+        let mut plain = Vec::new();
+        flate2::read::DeflateDecoder::new(row.binary.as_slice())
+            .read_to_end(&mut plain)
+            .unwrap();
+        if adopted_object_from_plain(&entry.logical_name, &plain, false)
+            .unwrap()
+            .is_some()
+        {
+            continue;
+        }
+        let tree = ibcmd_restructure::brace::parse_row(&plain).unwrap();
+        let text = ibcmd_restructure::brace::serialize(&tree);
+        let tail = ",0,0,00000000-0000-0000-0000-000000000000,0";
+        if !text.contains(tail) {
+            continue;
+        }
+        let malformed = text.replacen(tail, ",0,,0,00000000-0000-0000-0000-000000000000,0", 1);
+        let mut changed = row.clone();
+        changed.binary = pack(malformed.as_bytes());
+        let digest = CasHash::for_packed_bytes(&changed.binary);
+        changed.file_name = digest.to_hex();
+        changed.data_size = changed.binary.len().try_into().unwrap();
+        replacement = Some((entry.logical_name.clone(), digest, changed));
+        break;
+    }
+    let (name, hash, changed) =
+        replacement.expect("native ordinary descriptor with an adoption tail");
+    active.push(changed);
+    let content = manifest
+        .entries()
+        .iter()
+        .map(|entry| {
+            let digest = if entry.logical_name == name {
+                hash
+            } else {
+                entry.content_hash
+            };
+            let row = active
+                .iter()
+                .find(|row| row.file_name == digest.to_hex())
+                .unwrap();
+            ExtensionStageRow::new(entry.logical_name.clone(), row.binary.clone())
+        })
+        .collect::<Vec<_>>();
+    let mut new_root = root_row.clone();
+    new_root.binary = pack(&generate_configinfo_manifest(manifest.identity(), &content).unwrap());
+    let new_hash = CasHash::for_packed_bytes(&new_root.binary);
+    new_root.file_name = new_hash.to_hex();
+    new_root.data_size = new_root.binary.len().try_into().unwrap();
+    active.push(new_root);
+    let table = db.table("_EXTENSIONSINFO").unwrap();
+    let at = table
+        .fields
+        .iter()
+        .position(|f| f.name == "_EXTENSIONZIPPEDINFO")
+        .unwrap();
+    let mut records = db.rows("_EXTENSIONSINFO").unwrap();
+    let record = records
+        .iter_mut()
+        .find(|r| r.get(at) == Some(&ibcmd_filedb::Cell::Binary(info.clone())))
+        .unwrap();
+    let ibcmd_filedb::Cell::Binary(bytes) = &mut record[at] else {
+        unreachable!()
+    };
+    let positions = bytes
+        .windows(root.as_bytes().len())
+        .enumerate()
+        .filter_map(|(at, bytes)| (bytes == root.as_bytes()).then_some(at))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        positions.len(),
+        1,
+        "the measured envelope contains one active digest"
+    );
+    let start = positions[0];
+    bytes[start..start + new_hash.as_bytes().len()].copy_from_slice(new_hash.as_bytes());
+    assert_eq!(
+        decode_file_extension_zipped_info(bytes)
+            .unwrap()
+            .active_cas_root,
+        new_hash.to_hex()
+    );
+    drop(db);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "CONFIGCAS",
+                rows: &active,
+            },
+            Mutation::Rows {
+                table: "_EXTENSIONSINFO",
+                rows: &records,
+            },
+        ])
+        .unwrap();
+    fs::write(ibcmd_filedb::backup_file(&scratch.0), b"previous recovery").unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let mut session = open_for_write(&scratch.0).unwrap();
+    let source = crate::snapshot::file::read(&mut session).unwrap();
+    let error = crate::file_apply::read_change_context(
+        &mut session,
+        &source,
+        crate::restructure::bootstrap::BootstrapProfile::Platform83,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("empty field"), "{error:#}");
+    source.require_current(&session).unwrap();
+    drop(session);
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        b"previous recovery"
+    );
 }

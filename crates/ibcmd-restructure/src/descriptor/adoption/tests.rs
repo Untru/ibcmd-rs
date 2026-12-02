@@ -3,6 +3,28 @@ use std::io::Write;
 
 const ID: &str = "00000000-0000-0000-0000-000000000015";
 
+fn ordinary() -> String {
+    format!("{{1,{{3,{{1,0,{ID}}},\"Own\",{{0}},\"\",0,0,{NIL_UUID},0}}}}")
+}
+
+#[test]
+fn missing_comma_after_identity_is_not_proof_of_non_adoption() {
+    let text = ordinary().replace("},\"Own\"", "}\"Own\"");
+    assert!(adopted_object_from_plain(ID, text.as_bytes(), false).is_err());
+}
+
+#[test]
+fn missing_comma_after_name_is_not_proof_of_non_adoption() {
+    let text = ordinary().replace("\"Own\",{0}", "\"Own\"{0}");
+    assert!(adopted_object_from_plain(ID, text.as_bytes(), false).is_err());
+}
+
+#[test]
+fn an_empty_tail_field_is_not_proof_of_non_adoption() {
+    let text = ordinary().replace(",0,0,", ",0,,0,");
+    assert!(adopted_object_from_plain(ID, text.as_bytes(), false).is_err());
+}
+
 fn packed(bytes: &[u8]) -> Vec<u8> {
     let mut encoder =
         flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
