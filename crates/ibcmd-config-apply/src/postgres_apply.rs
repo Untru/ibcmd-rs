@@ -2,8 +2,10 @@
 //! `portable`; this adapter owns physical locks, writes and postconditions.
 
 mod context;
+mod empty;
 mod physical;
 mod recovery;
+mod shape;
 
 use std::path::PathBuf;
 
@@ -39,6 +41,7 @@ pub struct Report {
     pub params_rows: usize,
     pub files_rows: usize,
     pub created_tables: usize,
+    pub rebuilt_tables: usize,
     pub recovery_dir: Option<PathBuf>,
     pub warnings: Vec<String>,
 }
@@ -69,6 +72,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             params_rows: transaction.snapshot().params.len(),
             files_rows: transaction.snapshot().files.len(),
             created_tables: 0,
+            rebuilt_tables: 0,
             recovery_dir: None,
             warnings: Vec::new(),
         };
@@ -94,10 +98,24 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             portable::plan_change(source, &facts, &clock)?
         };
         plan.require_source(transaction.snapshot())?;
-        plan.require_no_structural_operations()?;
         plan.require_context_binding(&context.binding(transaction.snapshot())?)?;
         let bound = physical::identifier_bound(transaction.connection())?;
         let renderer = Renderer::new(bound)?;
+        let mut structural = {
+            let (source, connection) = transaction.snapshot_connection();
+            empty::Prepared::prepare(
+                connection,
+                source,
+                &plan,
+                &context.binding(source)?,
+                &discovered,
+                &renderer,
+            )?
+        };
+        if structural.is_none() {
+            plan.require_no_structural_operations()?;
+        }
+
         for table in plan.created_tables() {
             ensure!(
                 !discovered.contains(&table.name.to_ascii_lowercase()),
@@ -116,10 +134,22 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             &plan,
             &preserved,
             &context,
+            structural.as_ref(),
         )?;
         report.recovery_dir = Some(recovery.clone());
         report.generation = Some(plan.generation().to_string());
-        report.created_tables = plan.created_tables().len();
+        report.created_tables = structural
+            .as_ref()
+            .map(|plan| plan.created.len())
+            .unwrap_or(plan.created_tables().len());
+        report.rebuilt_tables = structural
+            .as_ref()
+            .map(|plan| plan.replaced().len())
+            .unwrap_or(0);
+        if let Some(structure) = &mut structural {
+            let (source, connection) = transaction.snapshot_connection();
+            structure.execute(connection, source, &renderer)?;
+        }
         for table in plan.created_tables() {
             crate::cancel::check()?;
             for statement in renderer
@@ -133,13 +163,30 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             }
         }
         physical::write(transaction.connection(), plan.output())?;
-        verify(transaction.connection(), &plan, &context, &renderer)?;
-        let created = plan
-            .created_tables()
+        verify(
+            transaction.connection(),
+            &plan,
+            &context,
+            &renderer,
+            structural.as_ref(),
+        )?;
+        let touched = structural
+            .as_ref()
+            .map(|plan| plan.touched())
+            .unwrap_or_else(|| {
+                plan.created_tables()
+                    .iter()
+                    .map(|table| table.name.to_ascii_lowercase())
+                    .collect()
+            });
+        let created = touched
             .iter()
-            .map(|t| physical::state(transaction.connection(), &t.name.to_ascii_lowercase()))
+            .map(|name| physical::state(transaction.connection(), name))
             .collect::<Result<Vec<_>>>()?;
         recovery::seal(&recovery, &created)?;
+        if let Some(structure) = &structural {
+            structure.seal(&recovery)?;
+        }
         report.active_rows = plan.output().active.len();
         report.params_rows = plan.output().params.len();
         report.files_rows = plan.output().files.len();
@@ -147,7 +194,9 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         if options.rehearse {
             drop(transaction);
         } else {
-            transaction.commit(|connection, _| verify(connection, &plan, &context, &renderer))?;
+            transaction.commit(|connection, _| {
+                verify(connection, &plan, &context, &renderer, structural.as_ref())
+            })?;
             report.executed = true;
         }
         Ok(report)
@@ -177,6 +226,7 @@ fn verify(
     plan: &portable::PublicationPlan,
     context: &PhysicalContext,
     renderer: &Renderer,
+    structural: Option<&empty::Prepared>,
 ) -> Result<()> {
     crate::cancel::check()?;
     let actual = read(connection)?;
@@ -190,7 +240,13 @@ fn verify(
         .iter()
         .map(|table| table.name.to_ascii_lowercase())
         .collect::<Vec<_>>();
-    context.verify(connection, &names)?;
+    let names = structural.map(|plan| plan.created.clone()).unwrap_or(names);
+    let replaced = structural.map(|plan| plan.replaced()).unwrap_or_default();
+    context.verify_transition(connection, &names, &replaced)?;
+    if let Some(structure) = structural {
+        structure.verify(connection, renderer)?;
+    }
+
     for table in plan.created_tables() {
         physical::verify_created(connection, table, renderer)?;
     }
@@ -212,10 +268,38 @@ pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
         physical::canonical_output(transaction.connection())?;
         recovery.require_postimage(transaction.snapshot())?;
         physical::require_core_layout(transaction.connection())?;
+        let replaced = recovery
+            .structural
+            .as_ref()
+            .map(|plan| plan.names())
+            .unwrap_or_default();
         if let Some(context) = &recovery.physical_context {
-            context.verify(transaction.connection(), &recovery.created)?;
+            context.verify_transition(transaction.connection(), &recovery.created, &replaced)?;
         }
-        physical::verify_preserved(transaction.connection(), &recovery.preserved)?;
+        let retained = recovery
+            .preserved
+            .iter()
+            .filter(|table| !replaced.contains(&table.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        physical::verify_preserved(transaction.connection(), &retained)?;
+        let renderer = Renderer::new(physical::identifier_bound(transaction.connection())?)?;
+        if let Some(structure) = &recovery.structural {
+            let touched = recovery
+                .created
+                .iter()
+                .cloned()
+                .chain(replaced.iter().cloned())
+                .collect();
+            empty::require_postimage(
+                transaction.connection(),
+                artifact,
+                &recovery.output_schema,
+                &touched,
+            )?;
+            structure.preflight(transaction.connection(), &recovery.source, &renderer)?;
+        }
+
         physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
         for table in &recovery.created {
             ensure!(
@@ -228,6 +312,9 @@ pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
                 &format!("DROP TABLE {}", physical::qualified(table)?),
                 &mut |_| Ok(()),
             )?;
+        }
+        if let Some(structure) = &recovery.structural {
+            structure.restore(transaction.connection(), &recovery.source, &renderer)?;
         }
         physical::write(transaction.connection(), &recovery.source)?;
         transaction.commit(|connection, _| {

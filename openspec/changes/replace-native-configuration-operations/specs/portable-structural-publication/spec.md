@@ -49,3 +49,41 @@ index projection, without inheriting the MSSQL key-count bound.
 - **WHEN** recovery runs
 - **THEN** it SHALL restore the exact original empty-table definitions and source/service rows atomically
 - **AND** new application data or changed physical/data postimages SHALL prevent destructive recovery.
+
+### Requirement: PostgreSQL proves exact physical restoration before replacing empty tables
+
+Before an affected original table is dropped, the executor SHALL prove that
+its complete represented catalog shape can be recreated from the typed old
+schema. Owner, ACL, storage options, column/index semantics and dependencies
+SHALL be checked against typed DDL witnesses inside the held transaction.
+Original storage flags and generated constraint/index names SHALL be retained
+as exact physical facts. Catalog SQL text SHALL never be used as an executable
+replacement for typed rendering.
+
+#### Scenario: Extra physical behavior or occupied source
+
+- **GIVEN** actual records or a physical property not represented by the typed restoration model
+- **WHEN** the executor prepares the replacement
+- **THEN** it SHALL refuse without committing any table/configuration/service mutation.
+
+#### Scenario: Exact typed structural recovery
+
+- **GIVEN** a sealed structural postimage and unchanged empty affected tables
+- **WHEN** recovery verifies all source and output bindings
+- **THEN** typed old definitions, original storage flags and exact constraint/index names SHALL be restored with original configuration/service rows in one transaction
+- **AND** any added application record or changed catalog postimage SHALL prevent destructive restoration.
+
+### Requirement: PostgreSQL recovery has an explicit own command
+
+The own `postgres-config-recover` command SHALL resolve the PostgreSQL target
+through the existing connection/settings and password-source contracts, then
+invoke only the public guarded recovery adapter on the supplied immutable
+artifact directory. It SHALL never run a native command or reinterpret the
+native `config repair` operation. Credentials SHALL not enter the report.
+
+#### Scenario: Guarded recovery through the command line
+
+- **GIVEN** a committed own publication and its complete unchanged recovery artifact
+- **WHEN** `postgres-config-recover` runs against the bound PostgreSQL database without native tools
+- **THEN** the adapter SHALL restore the exact original source and physical state atomically
+- **AND** wrong targets, corrupt artifacts, application/catalog drift and interrupted writes SHALL fail without a partial restoration.

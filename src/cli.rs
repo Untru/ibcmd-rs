@@ -207,6 +207,8 @@ pub enum Commands {
     /// restructuring gate does not judge, one file of an object that stays)
     /// is refused whole.
     MssqlConfigApply(MssqlConfigApplyArgs),
+    /// Restore an unchanged own PostgreSQL publication from its guarded recovery artifact.
+    PostgresConfigRecover(crate::postgres_config_recover::PostgresConfigRecoverArgs),
     /// Compile, stage, and publish one existing module or managed form without native ibcmd.
     MssqlApplySourceChange(MssqlApplySourceChangeArgs),
     /// Restructure the tables of a catalog that got new attributes in the staged

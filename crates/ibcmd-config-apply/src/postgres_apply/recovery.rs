@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::context::PhysicalContext;
+use super::empty;
 use super::physical::TableState;
 use crate::{
     portable::PublicationPlan,
@@ -88,6 +89,8 @@ struct Manifest {
     physical_context: Option<PhysicalContext>,
     #[serde(default)]
     physical_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    structural: Option<empty::Recovery>,
 }
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
@@ -120,6 +123,7 @@ pub(super) fn save(
     plan: &PublicationPlan,
     preserved: &[TableState],
     context: &PhysicalContext,
+    structural: Option<&empty::Prepared>,
 ) -> Result<PathBuf> {
     fs::create_dir_all(root).context("create PostgreSQL recovery parent")?;
     let dir = root.join(format!("postgres-publication-{}", Uuid::new_v4().simple()));
@@ -162,14 +166,18 @@ pub(super) fn save(
         published_schema,
         output_schema,
         schema_storage,
-        created: plan
-            .created_tables()
-            .iter()
-            .map(|t| t.name.to_ascii_lowercase())
-            .collect(),
+        created: structural
+            .map(|plan| plan.created.clone())
+            .unwrap_or_else(|| {
+                plan.created_tables()
+                    .iter()
+                    .map(|t| t.name.to_ascii_lowercase())
+                    .collect()
+            }),
         preserved: preserved.to_vec(),
         physical_context: Some(context.clone()),
         physical_binding: Some(context.binding(source)?),
+        structural: structural.map(|plan| plan.recovery.clone()),
     };
     // A recovery directory is complete only when this file exists and all
     // referenced binary ranges validate. No existing artifact is overwritten.
@@ -190,6 +198,8 @@ pub(super) struct Recovery {
     pub preserved: Vec<TableState>,
     pub created_states: Vec<TableState>,
     pub physical_context: Option<PhysicalContext>,
+    pub output_schema: Vec<u8>,
+    pub structural: Option<empty::Recovery>,
 }
 
 pub(super) fn seal(dir: &Path, created: &[TableState]) -> Result<()> {
@@ -301,6 +311,18 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         );
     }
     let output_schema = blob(&mut file, &manifest.output_schema)?;
+    if let Some(structural) = &manifest.structural {
+        ensure!(!legacy, "legacy recovery has structural operations");
+        structural.require_binding(
+            &manifest
+                .physical_context
+                .as_ref()
+                .context("structural recovery lacks physical binding")?
+                .binding(&source)?,
+        )?;
+        structural.validate(&source, &output_schema)?;
+    }
+
     let table_names = |bytes: &[u8]| -> Result<std::collections::BTreeSet<String>> {
         use crate::restructure::schema::{DbSchema, physical_tables};
         let schema = DbSchema::parse(bytes)?;
@@ -329,16 +351,26 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     );
     let created_states: Vec<TableState> =
         serde_json::from_reader(File::open(dir.join("postimage.json"))?)?;
+    let expected = manifest
+        .created
+        .iter()
+        .cloned()
+        .chain(
+            manifest
+                .structural
+                .as_ref()
+                .map(|structural| structural.names())
+                .unwrap_or_default(),
+        )
+        .collect::<std::collections::BTreeSet<_>>();
     ensure!(
-        created_states
-            .iter()
-            .map(|s| &s.name)
-            .collect::<std::collections::BTreeSet<_>>()
-            == manifest
-                .created
+        created_states.len() == expected.len()
+            && created_states
                 .iter()
-                .collect::<std::collections::BTreeSet<_>>(),
-        "recovery created-table inventory differs"
+                .map(|state| state.name.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                == expected,
+        "recovery physical table inventory differs"
     );
     Ok(Recovery {
         source,
@@ -347,5 +379,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         preserved: manifest.preserved,
         created_states,
         physical_context: manifest.physical_context,
+        output_schema,
+        structural: manifest.structural,
     })
 }

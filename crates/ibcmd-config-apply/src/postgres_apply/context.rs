@@ -105,6 +105,15 @@ impl PhysicalContext {
     }
 
     pub(super) fn verify(&self, connection: &mut PgConnection, created: &[String]) -> Result<()> {
+        self.verify_transition(connection, created, &[])
+    }
+
+    pub(super) fn verify_transition(
+        &self,
+        connection: &mut PgConnection,
+        created: &[String],
+        replaced: &[String],
+    ) -> Result<()> {
         crate::cancel::check()?;
         ensure!(
             database(connection)? == self.database,
@@ -120,7 +129,14 @@ impl PhysicalContext {
             physical::core_definitions(connection)? == self.core,
             "PostgreSQL core physical definitions changed"
         );
-        physical::verify_preserved(connection, &self.preserved)
+        let replaced = replaced.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let retained = self
+            .preserved
+            .iter()
+            .filter(|table| !replaced.contains(table.name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        physical::verify_preserved(connection, &retained)
     }
 
     pub(super) fn change(
