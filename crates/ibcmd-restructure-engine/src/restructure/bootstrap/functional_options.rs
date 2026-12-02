@@ -66,31 +66,42 @@ pub(super) fn decode(
 
 pub(super) fn content_cache(
     options: &[FunctionalOption],
-    registered: &BTreeSet<Uuid>,
+    registered: &BTreeMap<Uuid, (&str, usize)>,
 ) -> Result<Vec<u8>> {
-    // The two-profile multi-content controls distinguish this first-seen
-    // traversal from unordered-map order: two targets share a hash bucket.
-    let mut positions = BTreeMap::<&str, usize>::new();
-    let mut entries = Vec::<(&str, Vec<&str>)>::new();
+    // Native walks the eligible targets in registry preorder, not the
+    // option's Content list. The shared hash-map traversal then determines
+    // serialization. Reversing 24 target references leaves the native
+    // cache unchanged, including colliding UUIDs and the ninth insertion.
+    let mut entries = BTreeMap::<usize, (&str, Vec<&str>)>::new();
     for option in options {
         for id in &option.content {
-            ensure!(
-                registered.contains(&Uuid::parse_str(id)?),
-                "functional option content is not a registered metadata identity"
-            );
-            let index = *positions.entry(id).or_insert_with(|| {
-                let at = entries.len();
-                entries.push((id, Vec::new()));
-                at
-            });
-            entries[index].1.push(&option.uuid);
+            let (class, position) = registered
+                .get(&Uuid::parse_str(id)?)
+                .context("functional option content is not a registered metadata identity")?;
+            let visible =
+                ibcmd_restructure::service_cache::functional_option_cache::visibility(class)
+                    .context("functional option content has an unmeasured registry class")?;
+            if !visible {
+                continue;
+            }
+            entries
+                .entry(*position)
+                .or_insert_with(|| (id, Vec::new()))
+                .1
+                .push(&option.uuid);
         }
     }
+    let entries = entries.into_values().collect::<Vec<_>>();
+    let mut table = crate::restructure::caches::order::MsvcTable::new();
+    for (target, _) in &entries {
+        table.insert(crate::restructure::caches::order::uuid_hash(target)?);
+    }
     let mut body = vec![Brace::atom(entries.len())];
-    for (target, ids) in entries {
+    for &position in table.order() {
+        let (target, ids) = &entries[position];
         body.push(Brace::atom(target));
         body.push(Brace::atom(ids.len()));
-        body.extend(ids.into_iter().map(Brace::atom));
+        body.extend(ids.iter().map(Brace::atom));
     }
     Ok(serialize_row(&Brace::List(vec![
         Brace::num(0),

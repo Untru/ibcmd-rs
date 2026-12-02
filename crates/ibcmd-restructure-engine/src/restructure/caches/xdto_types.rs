@@ -329,7 +329,11 @@ impl XdtoModel {
     /// Native emits constant value-manager and empty value-key object types
     /// after the physical object blocks, in the declared constant order.
     pub(crate) fn append_initial_constant(&mut self, name: &str, value: &str) -> Result<()> {
-        ensure!(is_ncname(name), "invalid constant XDTO name");
+        ensure!(
+            is_ncname(&format!("ConstantValueManager.{name}"))
+                && is_ncname(&format!("ConstantValueKey.{name}")),
+            "invalid constant XDTO name"
+        );
         let at = self
             .xml
             .find("\t</package>")

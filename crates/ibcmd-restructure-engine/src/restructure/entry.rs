@@ -188,6 +188,21 @@ impl RefTables {
         Ok(out)
     }
 
+    /// Semantic type pattern for an XDTO property: the same closed,
+    /// cycle-checked defined-type expansion used by physical field lowering.
+    pub(super) fn expanded_pattern(&self, pattern: &Brace) -> Result<Brace> {
+        let items = pattern.as_list().context("a type pattern is not a list")?;
+        ensure!(
+            items.first().and_then(Brace::as_str) == Some("Pattern"),
+            "invalid type pattern header"
+        );
+        let items = self.expand(&items[1..])?;
+        ensure!(!items.is_empty(), "empty expanded type pattern");
+        let mut result = vec![Brace::str("Pattern")];
+        result.extend(items.into_iter().cloned());
+        Ok(Brace::List(result))
+    }
+
     /// Adds a table by hand (the object, its `Ref` type id and its table).
     pub fn with_table(mut self, object: &str, type_id: &str, table: &str) -> Self {
         self.by_type

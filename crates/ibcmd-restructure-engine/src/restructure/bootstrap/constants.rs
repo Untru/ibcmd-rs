@@ -42,6 +42,12 @@ pub(super) struct Constant {
     explanation: Vec<(String, String)>,
 }
 
+impl Constant {
+    pub(super) fn type_pattern(&self) -> &Brace {
+        &self.pattern
+    }
+}
+
 pub(super) fn decode(
     xml: &[u8],
     header: &Header,
@@ -245,15 +251,14 @@ pub(super) fn append_caches(
 
 pub(super) fn append_xdto(
     constants: &[Constant],
+    tables: &RefTables,
     refs: &crate::restructure::caches::xdto_types::RefNames,
     model: &mut crate::restructure::caches::xdto_types::XdtoModel,
 ) -> Result<()> {
     for constant in constants {
+        let pattern = tables.expanded_pattern(&constant.pattern)?;
         let value = crate::restructure::caches::xdto_types::attribute_property(
-            "Value",
-            &constant.pattern,
-            false,
-            refs,
+            "Value", &pattern, false, refs,
         )?;
         model.append_initial_constant(&constant.name, &value)?;
     }

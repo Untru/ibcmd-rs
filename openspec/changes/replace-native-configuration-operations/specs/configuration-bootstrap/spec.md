@@ -151,7 +151,9 @@ changes as one verified operation without invoking native ibcmd.
 - **GIVEN** complete admitted Constant descriptors and FunctionalOption content referencing declared metadata
 - **WHEN** the first publication is planned
 - **THEN** native typed singleton tables and records, names, generated type caches and presentation entries are allocated in measured order
-- **AND** functional-option locations resolve to a published boolean store and content bindings generate the complete inverse service cache
+- **AND** declared DefinedType uses resolve for storage and XDTO and publish the exact direct, inverse and global type-usage properties
+- **AND** generated XDTO names are validated in their emitted qualified form
+- **AND** functional-option locations resolve to a published boolean store and measured visible registry classes generate the inverse service cache without deleting invisible references from the descriptor
 - **AND** an unrepresented store, malformed descriptor or unidentified target fails before any write
 - **AND** execution and recovery verify the exact singleton record and owned metadata state across the three supported backends
 

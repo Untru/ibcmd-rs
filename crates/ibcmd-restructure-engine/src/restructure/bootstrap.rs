@@ -23,6 +23,7 @@ mod root_assets;
 mod scheduled_jobs;
 mod seeds;
 mod subsystems;
+mod type_dependencies;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -807,9 +808,25 @@ pub fn plan_with_clock(
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
     if !functional_options.is_empty() {
+        let registered_classes = records
+            .iter()
+            .enumerate()
+            .map(|(position, record)| {
+                Ok((
+                    Uuid::parse_str(&record.uuid)?,
+                    (
+                        classes
+                            .get(record.kind)
+                            .context("initial registry class missing")?
+                            .as_str(),
+                        position,
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         service.insert(
             protocol::CACHE_CF8B5E0F,
-            functional_options::content_cache(&functional_options, &registry_identities)?,
+            functional_options::content_cache(&functional_options, &registered_classes)?,
         );
     }
     forms::add(&mut service, &common_forms)?;
@@ -819,6 +836,7 @@ pub fn plan_with_clock(
         physical_objects.iter().map(|(_, facts, _)| facts),
     )?;
     let consumed = owned.complete(&staged, &context)?;
+    let type_dependencies = type_dependencies::Dependencies::build(&constants, &generated_owners)?;
     let physical = physical::build(
         physical::PhysicalInput {
             staged: &staged,
@@ -843,29 +861,32 @@ pub fn plan_with_clock(
     subsystems::add(&mut service, &subsystem_owners, &root_collections)?;
     forms::order_properties(
         &mut service,
-        &records,
-        &physical_objects
-            .iter()
-            .map(|(_, facts, _)| facts.uuid.as_str())
-            .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
-            .collect(),
-        &exchange_plans
-            .iter()
-            .map(|item| item.facts.uuid.as_str())
-            .collect(),
-        &subsystem_owners
-            .iter()
-            .map(|node| node.header.uuid.as_str())
-            .collect(),
-        &command_group_owners
-            .iter()
-            .map(|group| group.header.uuid.as_str())
-            .collect(),
-        &owned
-            .forms
-            .iter()
-            .map(|form| form.facts.header.uuid.as_str())
-            .collect(),
+        forms::PropertyTraversal {
+            records: &records,
+            physical_owners: &physical_objects
+                .iter()
+                .map(|(_, facts, _)| facts.uuid.as_str())
+                .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+                .collect(),
+            exchange_owners: &exchange_plans
+                .iter()
+                .map(|item| item.facts.uuid.as_str())
+                .collect(),
+            subsystems: &subsystem_owners
+                .iter()
+                .map(|node| node.header.uuid.as_str())
+                .collect(),
+            command_groups: &command_group_owners
+                .iter()
+                .map(|group| group.header.uuid.as_str())
+                .collect(),
+            deferred_owned: &owned
+                .forms
+                .iter()
+                .map(|form| form.facts.header.uuid.as_str())
+                .collect(),
+            type_dependencies: &type_dependencies,
+        },
     )?;
     for (kind, facts, _) in &physical_objects {
         let object_kind = match kind.as_str() {

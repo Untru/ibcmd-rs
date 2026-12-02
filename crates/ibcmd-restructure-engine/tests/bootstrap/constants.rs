@@ -11,6 +11,11 @@ pub(super) enum Mode {
     ScalarDefaults,
     ReferenceDefaults,
     NonBooleanOption,
+    ValidNames,
+    InvalidName,
+    DefinedBool,
+    UnusualContent,
+    OrderedContent,
 }
 
 pub(super) fn extend_source(
@@ -28,7 +33,7 @@ pub(super) fn extend_source(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));
     let mut children = String::new();
-    let mut paths = if matches!(mode, Mode::All) {
+    let mut paths = if matches!(mode, Mode::All | Mode::ValidNames | Mode::OrderedContent) {
         std::fs::read_dir(public.join("Constants"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -42,13 +47,44 @@ pub(super) fn extend_source(
         vec![public.join("Constants/CovFlag.xml")]
     };
     paths.sort();
+    let mut ordered_target_names = Vec::new();
     for path in paths {
         let name = path.file_stem().unwrap().to_str().unwrap();
-        children.push_str(&format!("<Constant>{name}</Constant>"));
+        let stored_name = match (mode, name) {
+            (Mode::ValidNames, "CovFlag") => "1Leading",
+            (Mode::ValidNames, "CovTemplate") => "-Dash",
+            (Mode::ValidNames, "CovDataLockControlMode_Automatic") => "Name.With.Dot",
+            (Mode::InvalidName, "CovFlag") => "Hash#Inside",
+            _ => name,
+        };
+        let mut xml = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(name, stored_name);
+        if matches!(mode, Mode::DefinedBool) {
+            let at = xml.find("<Type>").unwrap();
+            let end = at + xml[at..].find("</Type>").unwrap() + "</Type>".len();
+            xml.replace_range(
+                at..end,
+                "<Type><v8:TypeSet>cfg:DefinedType.CovTemplate</v8:TypeSet></Type>",
+            );
+        }
+        children.push_str(&format!("<Constant>{stored_name}</Constant>"));
+        ordered_target_names.push(stored_name.to_owned());
         files.push((
-            source.join("Constants").join(path.file_name().unwrap()),
-            Arc::new(std::fs::read(path).unwrap()),
+            source.join(format!("Constants/{stored_name}.xml")),
+            Arc::new(xml.into_bytes()),
         ));
+    }
+    if matches!(mode, Mode::DefinedBool) {
+        let mut xml = std::fs::read_to_string(public.join("DefinedTypes/CovTemplate.xml")).unwrap();
+        let at = xml.find("<Type>").unwrap();
+        let end = at + xml[at..].find("</Type>").unwrap() + "</Type>".len();
+        xml.replace_range(at..end, "<Type><v8:Type>xs:boolean</v8:Type></Type>");
+        files.push((
+            source.join("DefinedTypes/CovTemplate.xml"),
+            Arc::new(xml.into_bytes()),
+        ));
+        children.push_str("<DefinedType>CovTemplate</DefinedType>");
     }
     let variants: &[(&str, &str)] = match mode {
         Mode::ScalarDefaults => &[
@@ -117,7 +153,7 @@ pub(super) fn extend_source(
         children.push_str(&format!("<Constant>{name}</Constant>"));
     }
     let options: &[(&str, &str)] = match mode {
-        Mode::EmptyOptions => &[
+        Mode::EmptyOptions | Mode::DefinedBool => &[
             ("CovTemplate_FO", ""),
             ("CovPrivilegedGetMode_false_FO", ""),
         ],
@@ -136,6 +172,11 @@ pub(super) fn extend_source(
             ),
         ],
         Mode::NonBooleanOption => &[("CovTemplate_FO", "")],
+        Mode::OrderedContent => &[("CovTemplate_FO", "")],
+        Mode::UnusualContent => &[(
+            "CovTemplate_FO",
+            "<xr:Object>ScheduledJob.CovPredefined_true</xr:Object><xr:Object>FunctionalOption.CovTemplate_FO</xr:Object><xr:Object>Constant.CovFlag</xr:Object><xr:Object>CommonModule.CovHandlers</xr:Object>",
+        )],
         _ => &[],
     };
     for (name, content) in options {
@@ -144,6 +185,16 @@ pub(super) fn extend_source(
         if matches!(mode, Mode::NonBooleanOption) {
             xml = xml.replace("Constant.CovFlag", "Constant.CovTemplate");
         }
+        let ordered_content = ordered_target_names
+            .iter()
+            .rev()
+            .map(|name| format!("<xr:Object>Constant.{name}</xr:Object>"))
+            .collect::<String>();
+        let content = if matches!(mode, Mode::OrderedContent) {
+            ordered_content.as_str()
+        } else {
+            content
+        };
         if !content.is_empty() {
             xml = xml.replace("<Content/>", &format!("<Content>{content}</Content>"));
         }
@@ -157,6 +208,220 @@ pub(super) fn extend_source(
         .unwrap()
         .replace("</ChildObjects>", &(children + "</ChildObjects>"))
         .into_bytes();
+}
+
+#[test]
+fn functional_option_inverse_map_follows_hashed_registry_order_at_scale() {
+    use ibcmd_restructure::service_cache::{CACHE_CF8B5E0F, rows::REGISTRY};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                constant_options: Some(Mode::OrderedContent),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let row = |name| result.params.iter().find(|r| r.name == name).unwrap();
+        let registry =
+            ibcmd_restructure_engine::si::parse(&inflate(&row(REGISTRY).bytes).unwrap()).unwrap();
+        let ids = descriptor_names(&input, "Constant");
+        let ordered = registry
+            .records
+            .iter()
+            .filter(|record| ids.contains(&record.uuid))
+            .map(|record| record.uuid.as_str())
+            .collect::<Vec<_>>();
+        let expected =
+            ibcmd_restructure_engine::restructure::caches::order::iteration_order(ordered).unwrap();
+        let body = ibcmd_metadata_model::metadata_model::brace::parse_row_strict(
+            &inflate(&row(CACHE_CF8B5E0F).bytes).unwrap(),
+        )
+        .unwrap();
+        let fields = body.as_list().unwrap()[1].as_list().unwrap();
+        let actual = fields[1..]
+            .chunks_exact(3)
+            .map(|entry| {
+                assert_eq!(entry[1].as_atom(), Some("1"));
+                entry[0].as_atom().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn initial_constant_xdto_validates_emitted_type_names_not_the_bare_name() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let build = |mode| {
+            member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    constant_options: Some(mode),
+                    ..Default::default()
+                },
+            )
+        };
+        let valid = plan(&build(Mode::ValidNames), &opts).unwrap();
+        let raw = valid
+            .params
+            .iter()
+            .find(|p| p.name == ibcmd_restructure::service_cache::rows::XDTO)
+            .unwrap();
+        let model = ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel::parse(
+            &inflate(&raw.bytes).unwrap(),
+        )
+        .unwrap();
+        for name in ["1Leading", "-Dash", "Name.With.Dot"] {
+            assert!(model.xml.contains(&format!("ConstantValueManager.{name}")));
+            assert!(model.xml.contains(&format!("ConstantValueKey.{name}")));
+        }
+        let invalid = plan(&build(Mode::InvalidName), &opts).unwrap_err();
+        assert!(format!("{invalid:#}").contains("constant XDTO name"));
+    }
+}
+
+#[test]
+fn initial_constant_defined_boolean_type_resolves_for_storage_and_xdto() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                constant_options: Some(Mode::DefinedBool),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let row = result
+            .params
+            .iter()
+            .find(|p| p.name == ibcmd_restructure::service_cache::rows::XDTO)
+            .unwrap();
+        let model = ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel::parse(
+            &inflate(&row.bytes).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            model
+                .xml
+                .contains("<property name=\"Value\" type=\"xs:boolean\"/>")
+        );
+        let group = result
+            .initial_rows
+            .iter()
+            .find(|g| g.table().starts_with("_Const"))
+            .unwrap();
+        assert_eq!(
+            group.rows()[0][0],
+            ibcmd_restructure::initial::InitialValue::Boolean(false)
+        );
+        let defined = descriptor_names(&input, "DefinedType").remove(0);
+        let type_id = ibcmd_metadata_model::metadata_model::export::object_names(
+            "DefinedType",
+            &ibcmd_metadata_model::metadata_model::brace::parse_row_strict(
+                &inflate(&input.staged_rows[&defined]).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .types[0]
+            .type_id
+            .clone();
+        let constant = descriptor_names(&input, "Constant").remove(0);
+        let help = result
+            .params
+            .iter()
+            .find(|p| p.name == ibcmd_restructure::service_cache::rows::HELP_PROPS)
+            .unwrap();
+        let props = ibcmd_restructure_engine::restructure::caches::help_props::HelpProps::parse(
+            &inflate(&help.bytes).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            props
+                .entries
+                .iter()
+                .map(|e| e.key.as_str())
+                .collect::<Vec<_>>(),
+            [
+                type_id.as_str(),
+                "00000000-0000-0000-0000-000000000000",
+                constant.as_str()
+            ]
+        );
+        assert_eq!(props.entries[0].props[0].0, "23");
+        assert_eq!(props.entries[2].props[0].0, "24");
+        assert!(format!("{:?}", props.entries[0].props[0].1).contains(&constant));
+        assert!(format!("{:?}", props.entries[2].props[0].1).contains(&type_id));
+    }
+}
+
+#[test]
+fn functional_option_preserves_non_visibility_descriptors_without_cache_entries() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                constant_options: Some(Mode::UnusualContent),
+                scheduled_jobs: Some(scheduled_jobs::Mode::Predefined),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let row = result
+            .params
+            .iter()
+            .find(|p| p.name == ibcmd_restructure::service_cache::CACHE_CF8B5E0F)
+            .unwrap();
+        let expected = format!(
+            "{{0,\r\n{{1,{},1,{}}}\r\n}}",
+            descriptor_names(&input, "Constant")[0],
+            descriptor_names(&input, "FunctionalOption")[0]
+        );
+        assert_eq!(
+            String::from_utf8(inflate(&row.bytes).unwrap())
+                .unwrap()
+                .trim_start_matches('\u{feff}'),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -290,6 +555,83 @@ fn constants_follow_distributed_registration_and_precede_scheduled_jobs() {
             .position(&format!("ScheduledJobs{job}"))
             .unwrap();
         assert!(registration_position < constant_position && constant_position < job_position);
+    }
+}
+
+#[test]
+fn initial_enum_node_constant_schema_and_type_class_traversals_are_distinct() {
+    use ibcmd_restructure::initial::InitialDateTime;
+    use ibcmd_restructure_engine::restructure::{
+        bootstrap::plan_with_clock,
+        caches::{facts::tabular_class, root::kind_of_class, type_index::TypeIndex},
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                exchange_plans: Some(true),
+                exchange_owned_fields: true,
+                own_attributes: true,
+                enumerations: true,
+                constant_options: Some(Mode::CatalogContent),
+                ..Default::default()
+            },
+        );
+        let plan = plan_with_clock(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+            Some(InitialDateTime::new([2026, 12, 3, 0, 0, 0]).unwrap()),
+        )
+        .unwrap();
+        let nodes = descriptor_names(&input, "ExchangePlan");
+        let enums = descriptor_names(&input, "Enum");
+        assert!(!nodes.is_empty() && !enums.is_empty());
+        let dist = plan.schema.position("ConfigChngR").unwrap();
+        for node in nodes {
+            let number = plan.names.number_of(&node, "Node").unwrap();
+            assert!(plan.schema.position(&format!("Node{number}")).unwrap() < dist);
+        }
+        let constant = descriptor_names(&input, "Constant").remove(0);
+        let constant_position = plan
+            .schema
+            .position(&format!(
+                "Const{}",
+                plan.names.number_of(&constant, "Const").unwrap()
+            ))
+            .unwrap();
+        for owner in enums {
+            let number = plan.names.number_of(&owner, "Enum").unwrap();
+            let at = plan.schema.position(&format!("Enum{number}")).unwrap();
+            assert!(dist < at && at < constant_position);
+        }
+        let row = plan
+            .params
+            .iter()
+            .find(|p| p.name == ibcmd_restructure::service_cache::rows::TYPE_INDEX)
+            .unwrap();
+        let index = TypeIndex::parse(&inflate(&row.bytes).unwrap()).unwrap();
+        let position = |class| {
+            index
+                .sections
+                .iter()
+                .position(|s| s.class == class)
+                .unwrap()
+        };
+        let root_position = |kind| {
+            index
+                .sections
+                .iter()
+                .position(|s| kind_of_class(&s.class) == Some(kind))
+                .unwrap()
+        };
+        assert!(root_position("ExchangePlan") < root_position("Enum"));
+        assert!(root_position("Constant") < position(tabular_class("ExchangePlan").unwrap()));
     }
 }
 

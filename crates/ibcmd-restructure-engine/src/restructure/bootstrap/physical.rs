@@ -548,21 +548,6 @@ pub(super) fn build(
         }
     }
     let mut initial_rows = Vec::new();
-    for enumeration in enumerations {
-        let number = running
-            .names_after
-            .number_of(&enumeration.facts.uuid, &enumeration.facts.kind)
-            .context("initial enum has no table number")?;
-        let ids = enumeration
-            .values
-            .iter()
-            .map(|value| Ok(*uuid::Uuid::parse_str(&value.uuid)?.as_bytes()))
-            .collect::<Result<Vec<_>>>()?;
-        let generated = ibcmd_restructure::initial::enumeration(number, &ids)?;
-        schema.insert_rebuilt(generated.schema_entry);
-        tables.push(generated.records.definition().clone());
-        initial_rows.push(generated.records);
-    }
     for exchange in exchange_plans {
         let number = running
             .names_after
@@ -587,7 +572,24 @@ pub(super) fn build(
         tables.extend(ibcmd_restructure::schema::physical_tables(
             &ibcmd_restructure::schema::TableView::new(&entry)?,
         )?);
-        schema.insert_rebuilt(entry);
+        schema.append_initial(entry)?;
+    }
+    // Native serializes the Node/distributed relations before enumerations
+    // even though their main numbers belong to the shared owner walk.
+    for enumeration in enumerations {
+        let number = running
+            .names_after
+            .number_of(&enumeration.facts.uuid, &enumeration.facts.kind)
+            .context("initial enum has no table number")?;
+        let ids = enumeration
+            .values
+            .iter()
+            .map(|value| Ok(*uuid::Uuid::parse_str(&value.uuid)?.as_bytes()))
+            .collect::<Result<Vec<_>>>()?;
+        let generated = ibcmd_restructure::initial::enumeration(number, &ids)?;
+        schema.append_initial(generated.schema_entry)?;
+        tables.push(generated.records.definition().clone());
+        initial_rows.push(generated.records);
     }
     super::constants::append_tables(
         constants,
@@ -882,34 +884,6 @@ pub(super) fn build(
             });
         }
     }
-    sections.extend(exchange_section);
-    let exchange_sections = exchange_plans
-        .iter()
-        .flat_map(|item| item.facts.sections.iter())
-        .collect::<Vec<_>>();
-    if !exchange_sections.is_empty() {
-        let order = iteration_order(
-            exchange_sections
-                .iter()
-                .map(|section| section.uuid.as_str()),
-        )?;
-        sections.push(Section {
-            class: tabular_class(super::exchange_plans::KIND)
-                .context("exchange plan tabular class missing")?
-                .to_owned(),
-            entries: order
-                .into_iter()
-                .map(|uuid| {
-                    section_entry(
-                        exchange_sections
-                            .iter()
-                            .find(|section| section.uuid == uuid)
-                            .expect("input exchange section"),
-                    )
-                })
-                .collect(),
-        });
-    }
     if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
         sections.push(Section {
@@ -937,6 +911,37 @@ pub(super) fn build(
                 .collect::<Result<Vec<_>>>()?,
         });
     }
+    // Native TypeIndex insertion puts the Enum class before the Node class,
+    // the Constant class before the exchange's owned tabular section class.
+    sections.extend(exchange_section);
+    super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
+    let exchange_sections = exchange_plans
+        .iter()
+        .flat_map(|item| item.facts.sections.iter())
+        .collect::<Vec<_>>();
+    if !exchange_sections.is_empty() {
+        let order = iteration_order(
+            exchange_sections
+                .iter()
+                .map(|section| section.uuid.as_str()),
+        )?;
+        sections.push(Section {
+            class: tabular_class(super::exchange_plans::KIND)
+                .context("exchange plan tabular class missing")?
+                .to_owned(),
+            entries: order
+                .into_iter()
+                .map(|uuid| {
+                    section_entry(
+                        exchange_sections
+                            .iter()
+                            .find(|section| section.uuid == uuid)
+                            .expect("input exchange section"),
+                    )
+                })
+                .collect(),
+        });
+    }
     for enumeration in enumerations {
         let facts = &enumeration.facts;
         sets.add_object(
@@ -958,7 +963,6 @@ pub(super) fn build(
             }
         }
     }
-    super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     if !filter_owners.is_empty() {
         super::filter_criteria::append(
             filter_owners,
@@ -1014,7 +1018,7 @@ pub(super) fn build(
         })
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
-    super::constants::append_xdto(constants, &refs, &mut model)?;
+    super::constants::append_xdto(constants, &context.refs, &refs, &mut model)?;
     service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {
         schema,
