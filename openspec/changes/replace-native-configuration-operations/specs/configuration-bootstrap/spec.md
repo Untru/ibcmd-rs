@@ -70,6 +70,25 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an unimplemented family fails before any writes and remains incomplete acceptance work
 - **AND** the executor cannot substitute configuration-row promotion for those changes
 
+#### Scenario: Initial common pictures and scalar templates coexist with forms
+
+- **GIVEN** a generated configuration mixing admitted languages, modules, common forms, physical owners and their managed forms with CommonPicture and TextDocument/BinaryData CommonTemplate objects
+- **WHEN** the first-configuration plan is built on either selected platform
+- **THEN** schema-owned descriptor facts validate identities, headers, flags and template types before service generation
+- **AND** each declared resource body is bound to its unique owner through the existing asset or template-body owner
+- **AND** the plan generates every required registry, schema, DBNames, FILES and derived cache change in the same publication
+- **AND** registry class first-use and root/member preorder remain correct when resource UUID order differs from traversal order
+- **AND** all sixteen SI bodies and complete resource payloads are compared against independently measured native mixed configurations
+
+#### Scenario: Resource payloads have complete framing and evidenced absence
+
+- **WHEN** an initial resource descriptor or body has malformed framing, an unsupported layout, an invalid identity, a mismatched type or an unclassified reference
+- **THEN** planning fails before any publication
+- **AND** missing, orphan, unlisted and case-aliased body identities cannot silently change resource ownership
+- **AND** legal empty or absent bodies follow the measured descriptor/body inventory contract rather than a blanket mandatory-body rule
+- **AND** scalar body decoding reuses the existing shared text/binary codec and preserves arbitrary body bytes without forced UTF8 conversion
+- **AND** unimplemented template kinds and resource variants remain explicit incomplete acceptance work rather than successful row promotion
+
 #### Scenario: Initial owned managed Catalog and Document forms
 
 - **GIVEN** an admitted Catalog or Document with declared managed Form descriptors and complete form bundles

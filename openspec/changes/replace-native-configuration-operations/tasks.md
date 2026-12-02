@@ -116,6 +116,14 @@ and `verify-change` / `review-change` to each integrated increment.
   Implemented member subset: [initial Catalog/Document members](evidence/initial-object-members.md).
   Managed owned-form subset: [initial forms](evidence/initial-owned-managed-forms.md),
   with complete descriptor/bundle framing and root/member preorder.
+- [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
+  generation in a mixed configuration with common and owned managed forms.
+  First observe permanent valid-family refusals, extract the existing scalar
+  payload codec into compiler-families with unchanged errors/bytes, then measure
+  complete native 27/85 schema/DBNames/16SI/FILES/resource consequences before
+  generating them. Prove owner binding, optional-body rules, corruption refusal,
+  order controls and native-free candidate cycles. Other resource/template
+  variants remain open; independent review is required.
 - [ ] 6c. Remove implementation size/count ceilings from normal CAS export and
   extension staging, including image materialization, manifest/identity,
   selected SQL capture, registry lookup and generated staging SQL. Reuse the

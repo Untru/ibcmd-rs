@@ -106,6 +106,32 @@ Document on both selected profiles, with forty-four complete matches and
 one explicitly refused native service-count anomaly; see
 [owned-form evidence](evidence/initial-owned-managed-forms.md).
 
+## Initial common resources
+
+CommonPicture and CommonTemplate descriptors already have shared metadata models.
+Their first-configuration admission must also account for resource bodies and
+every native service/cache consequence. Registry-only generation is not assumed.
+The mixed oracle includes admitted language/module/common-form objects and
+Catalog/Document managed owned forms, with unique resource UUIDs deliberately
+interleaved against traversal order. Empty-body controls establish which absence
+is legal independently from nonempty picture/text/binary resources.
+
+The existing CommonPicture SourceAssetRegistry route owns picture binding.
+CommonTemplate suffix and kind-dependent source files remain with the existing
+template-body owner; a fabricated fixed RawBinary route does not replace it.
+Pure text/binary payload helpers move from the compiler coordinator into a narrow
+compiler-families module used by both the compiler and bootstrap. TemplateKind,
+profile dispatch and TemplateBody stay with their current owner. Error variants,
+messages and byte output remain compatible. Named Rust schema facts own moved
+parser bounds and selectors; no generated schema JSON or new dependency is needed.
+
+Before service generation changes, permanent generated/public capability tests
+must fail for the actual unsupported resource family. Independent 27/85 native
+measurements then retain full schemas, DBNames, all sixteen SI rows, FILES,
+descriptor/body bytes and repeated-apply state. New resource cache consequences
+must use typed semantic builders. Candidate cycles exclude native executables.
+The initial text/binary subset does not complete all template kinds or #817.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed
