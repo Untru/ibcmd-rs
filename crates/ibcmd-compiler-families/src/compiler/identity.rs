@@ -7,7 +7,9 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter, Write as _};
 
 use ibcmd_core::identity::ObjectUuid;
-use ibcmd_core::model::{GeneratedType, MetadataKind};
+use ibcmd_core::model::{CanonicalObject, GeneratedType, MetadataKind};
+use ibcmd_core::source_policy::SourceOperationPolicy;
+use ibcmd_core::storage::StorageBuildError;
 use ibcmd_core::validate::ValidatedConfiguration;
 use sha2::{Digest, Sha256};
 
@@ -16,6 +18,8 @@ use super::artifact::{ArtifactScope, PackageIntent};
 /// Failure to project storage identities from an encode-ready model.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BootstrapIdentityError {
+    /// Source operation allocation or cancellation failure.
+    Storage(StorageBuildError),
     /// Selected package identities do not match the validated graph.
     ArtifactScope(String),
     /// No canonical object identifies the configuration root.
@@ -44,6 +48,7 @@ pub enum BootstrapIdentityError {
 impl Display for BootstrapIdentityError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Storage(error) => Display::fmt(error, formatter),
             Self::ArtifactScope(reason) => write!(formatter, "invalid artifact scope: {reason}"),
             Self::MissingConfiguration => {
                 formatter.write_str("bootstrap graph has no Configuration object")
@@ -63,7 +68,19 @@ impl Display for BootstrapIdentityError {
     }
 }
 
-impl Error for BootstrapIdentityError {}
+impl Error for BootstrapIdentityError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+impl From<StorageBuildError> for BootstrapIdentityError {
+    fn from(error: StorageBuildError) -> Self {
+        Self::Storage(error)
+    }
+}
 
 /// A deterministic generation identity used by the native `versions` map.
 ///
@@ -176,14 +193,27 @@ impl BootstrapIdentities {
 pub fn collect_bootstrap_identities(
     validated: &ValidatedConfiguration<'_>,
 ) -> Result<BootstrapIdentities, BootstrapIdentityError> {
-    let mut objects = Vec::with_capacity(validated.configuration().objects().len());
+    collect_bootstrap_identities_with_policy(validated, SourceOperationPolicy::Bounded, &mut || {
+        Ok(())
+    })
+}
+
+/// Projects the same identities using the explicitly selected operation policy.
+pub fn collect_bootstrap_identities_with_policy(
+    validated: &ValidatedConfiguration<'_>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapIdentities, BootstrapIdentityError> {
+    check()?;
+    let mut objects = identity_buffer(validated.configuration().objects().len(), policy)?;
     let mut configuration_uuid = None;
 
     for (source_index, object) in validated.configuration().objects().iter().enumerate() {
+        check()?;
         let uuid = object.identity().uuid();
         if is_nil(uuid) {
             return Err(BootstrapIdentityError::NilObjectUuid {
-                kind: object.kind().as_str().to_owned(),
+                kind: copy_text(object.kind().as_str(), policy, check)?,
             });
         }
         if object.kind().as_str() == "Configuration"
@@ -198,22 +228,17 @@ pub fn collect_bootstrap_identities(
             if is_nil(generated_type.uuid()) {
                 return Err(BootstrapIdentityError::NilGeneratedTypeUuid {
                     owner: uuid,
-                    kind: generated_type.kind().as_str().to_owned(),
+                    kind: copy_text(generated_type.kind().as_str(), policy, check)?,
                 });
             }
         }
-        objects.push(BootstrapObjectIdentity {
-            uuid,
-            kind: object.kind().clone(),
-            owner: object.owner(),
-            generated_types: object.generated_types().to_vec(),
-            source_index,
-        });
+        objects.push(project_object(object, source_index, policy, check)?);
     }
 
     let configuration_uuid =
         configuration_uuid.ok_or(BootstrapIdentityError::MissingConfiguration)?;
-    objects.sort_by_key(BootstrapObjectIdentity::uuid);
+    sort_identities(&mut objects, policy);
+    check()?;
     Ok(BootstrapIdentities {
         configuration_uuid,
         scope: ArtifactScope::configuration(configuration_uuid),
@@ -226,12 +251,28 @@ pub fn collect_artifact_identities(
     validated: &ValidatedConfiguration<'_>,
     scope: ArtifactScope,
 ) -> Result<BootstrapIdentities, BootstrapIdentityError> {
+    collect_artifact_identities_with_policy(
+        validated,
+        scope,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Uses the same artifact admission with checked Source identity ownership.
+pub fn collect_artifact_identities_with_policy(
+    validated: &ValidatedConfiguration<'_>,
+    scope: ArtifactScope,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapIdentities, BootstrapIdentityError> {
+    check()?;
     let invalid = |reason: String| BootstrapIdentityError::ArtifactScope(reason);
     if matches!(
         scope.intent(),
         PackageIntent::Configuration | PackageIntent::Extension
     ) {
-        let mut identities = collect_bootstrap_identities(validated)?;
+        let mut identities = collect_bootstrap_identities_with_policy(validated, policy, check)?;
         if identities.configuration_uuid != scope.root_uuid() {
             return Err(invalid(
                 "source root differs from canonical Configuration".into(),
@@ -257,12 +298,13 @@ pub fn collect_artifact_identities(
             "external contained root has a different kind/owner".into(),
         ));
     }
-    let mut objects = Vec::with_capacity(configuration.objects().len());
+    let mut objects = identity_buffer(configuration.objects().len(), policy)?;
     for (source_index, object) in configuration.objects().iter().enumerate() {
+        check()?;
         let uuid = object.identity().uuid();
         if is_nil(uuid) {
             return Err(BootstrapIdentityError::NilObjectUuid {
-                kind: object.kind().as_str().into(),
+                kind: copy_text(object.kind().as_str(), policy, check)?,
             });
         }
         if scope.main_uuid() != scope.root_uuid()
@@ -281,6 +323,7 @@ pub fn collect_artifact_identities(
         // selected root or owned transitively by it; context-only leaves cannot leak.
         let mut ancestor = object;
         while ancestor.identity().uuid() != scope.root_uuid() {
+            check()?;
             let owner = ancestor.owner().ok_or_else(|| {
                 invalid(format!(
                     "foreign top-level object {uuid} in external package"
@@ -295,24 +338,136 @@ pub fn collect_artifact_identities(
             if is_nil(t.uuid()) {
                 return Err(BootstrapIdentityError::NilGeneratedTypeUuid {
                     owner: uuid,
-                    kind: t.kind().as_str().into(),
+                    kind: copy_text(t.kind().as_str(), policy, check)?,
                 });
             }
         }
-        objects.push(BootstrapObjectIdentity {
-            uuid,
-            kind: object.kind().clone(),
-            owner: object.owner(),
-            generated_types: object.generated_types().to_vec(),
-            source_index,
-        });
+        objects.push(project_object(object, source_index, policy, check)?);
     }
-    objects.sort_by_key(BootstrapObjectIdentity::uuid);
+    sort_identities(&mut objects, policy);
+    check()?;
     Ok(BootstrapIdentities {
         configuration_uuid: scope.root_uuid(),
         scope,
         objects,
     })
+}
+
+fn allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> StorageBuildError {
+    StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    }
+}
+fn identity_buffer(
+    count: usize,
+    policy: SourceOperationPolicy,
+) -> Result<Vec<BootstrapObjectIdentity>, StorageBuildError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(Vec::with_capacity(count));
+    }
+    let mut objects = Vec::new();
+    objects
+        .try_reserve_exact(count)
+        .map_err(|error| allocation("bootstrap identity inventory", error))?;
+    Ok(objects)
+}
+fn project_object(
+    object: &CanonicalObject,
+    source_index: usize,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapObjectIdentity, StorageBuildError> {
+    let (kind, generated_types) = if policy == SourceOperationPolicy::Bounded {
+        (object.kind().clone(), object.generated_types().to_vec())
+    } else {
+        let kind = object.kind().try_clone_owned(check)?;
+        let mut generated = Vec::new();
+        generated
+            .try_reserve_exact(object.generated_types().len())
+            .map_err(|error| allocation("bootstrap generated identities", error))?;
+        for item in object.generated_types() {
+            check()?;
+            generated.push(item.try_clone_owned(check)?);
+        }
+        (kind, generated)
+    };
+    Ok(BootstrapObjectIdentity {
+        uuid: object.identity().uuid(),
+        kind,
+        owner: object.owner(),
+        generated_types,
+        source_index,
+    })
+}
+fn sort_identities(objects: &mut [BootstrapObjectIdentity], policy: SourceOperationPolicy) {
+    if policy == SourceOperationPolicy::Bounded {
+        objects.sort_by_key(BootstrapObjectIdentity::uuid);
+    }
+    // Core validation proved unique UUIDs, so equal-key ordering is immaterial.
+    else {
+        objects.sort_unstable_by_key(BootstrapObjectIdentity::uuid);
+    }
+}
+pub(crate) fn copy_text(
+    value: &str,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, StorageBuildError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(value.to_owned());
+    }
+    check()?;
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(value.len())
+        .map_err(|error| allocation("bootstrap identity text", error))?;
+    for character in value.chars() {
+        if owned.len().is_multiple_of(8192) {
+            check()?;
+        }
+        owned.push(character);
+    }
+    check()?;
+    Ok(owned)
+}
+
+/// Formats only the existing UUID Display into fixed canonical storage.
+pub(crate) struct UuidText {
+    bytes: [u8; 36],
+    len: usize,
+}
+impl UuidText {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 36],
+            len: 0,
+        }
+    }
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("UUID Display emits ASCII")
+    }
+    fn push(&mut self, value: char) {
+        self.write_char(value)
+            .expect("canonical UUID fits its fixed display");
+    }
+}
+impl fmt::Write for UuidText {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let end = self.len.checked_add(value.len()).ok_or(fmt::Error)?;
+        let target = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
+        target.copy_from_slice(value.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+pub(crate) fn uuid_text(uuid: ObjectUuid) -> UuidText {
+    let mut text = UuidText::new();
+    write!(&mut text, "{uuid}").expect("canonical UUID fits its fixed display");
+    text
 }
 
 fn is_nil(uuid: ObjectUuid) -> bool {
@@ -336,14 +491,14 @@ pub fn derive_generation_uuid_v8(domain: &[u8], fields: &[&[u8]]) -> GenerationU
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
 
-    let mut text = String::with_capacity(36);
+    let mut text = UuidText::new();
     for (index, byte) in bytes.iter().enumerate() {
         if matches!(index, 4 | 6 | 8 | 10) {
             text.push('-');
         }
         write!(&mut text, "{byte:02x}").expect("writing to String cannot fail");
     }
-    GenerationUuid(ObjectUuid::parse(&text).expect("derived UUID text is canonical"))
+    GenerationUuid(ObjectUuid::parse(text.as_str()).expect("derived UUID text is canonical"))
 }
 
 fn hash_field(hasher: &mut Sha256, field: &[u8]) {

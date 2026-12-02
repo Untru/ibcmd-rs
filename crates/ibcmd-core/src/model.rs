@@ -14,6 +14,7 @@ use crate::identity::{LogicalIdentity, ObjectUuid};
 use crate::opaque::{OpaqueFacet, OpaqueFacets};
 use crate::provenance::SourceProvenance;
 use crate::source_policy::SourceOperationPolicy;
+use crate::storage::StorageBuildError;
 use crate::value::{CanonicalField, CanonicalValue, CanonicalValueKind, FieldName};
 
 /// Maximum encoded length of an open graph kind token.
@@ -203,10 +204,10 @@ where
 }
 
 macro_rules! open_kind_type {
-    ($(#[$metadata:meta])* $name:ident, $field:literal) => {
+    ($(#[$metadata:meta])* $name:ident, $field:literal, $storage:ty, $retained:ident) => {
         $(#[$metadata])*
         #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-        pub struct $name(Box<str>);
+        pub struct $name($storage);
 
         impl $name {
             /// Validates borrowed text before retaining it exactly.
@@ -214,6 +215,8 @@ macro_rules! open_kind_type {
                 validate_kind($field, value)?;
                 Ok(Self(value.into()))
             }
+
+            pub(crate) fn retained_byte_len(&self) -> usize { self.0.$retained() }
 
             /// Returns the exact open token.
             pub fn as_str(&self) -> &str {
@@ -257,17 +260,52 @@ macro_rules! open_kind_type {
 
 open_kind_type! {
     /// Open metadata-object kind such as `Catalog` or a future family.
-    MetadataKind, "metadata kind"
+    MetadataKind, "metadata kind", String, capacity
 }
 
 open_kind_type! {
     /// Open semantic role of an object reference.
-    ReferenceKind, "reference kind"
+    ReferenceKind, "reference kind", Box<str>, len
 }
 
 open_kind_type! {
     /// Open generated-type role retained without a vendor registry.
-    GeneratedTypeKind, "generated type kind"
+    GeneratedTypeKind, "generated type kind", String, capacity
+}
+
+fn try_copy_kind(
+    value: &str,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, StorageBuildError> {
+    check()?;
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(value.len())
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "canonical kind",
+            reason: error.to_string(),
+        })?;
+    owned.push_str(value);
+    check()?;
+    Ok(owned)
+}
+impl MetadataKind {
+    /// Copies this already validated token with checked owned allocation.
+    pub fn try_clone_owned(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StorageBuildError> {
+        Ok(Self(try_copy_kind(self.as_str(), check)?))
+    }
+}
+impl GeneratedTypeKind {
+    /// Copies this already validated token with checked owned allocation.
+    pub fn try_clone_owned(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StorageBuildError> {
+        Ok(Self(try_copy_kind(self.as_str(), check)?))
+    }
 }
 
 /// A typed reference to an object or generated-type UUID.
@@ -323,6 +361,19 @@ impl GeneratedType {
             value_id: None,
             owner_identity_alias: false,
         }
+    }
+
+    /// Copies exact type/value identities and alias semantics with checked allocation.
+    pub fn try_clone_owned(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StorageBuildError> {
+        Ok(Self {
+            uuid: self.uuid,
+            kind: self.kind.try_clone_owned(check)?,
+            value_id: self.value_id,
+            owner_identity_alias: self.owner_identity_alias,
+        })
     }
 
     /// Attaches the exact generated ValueId required by native layouts that
@@ -667,17 +718,17 @@ fn enforce_retained_budget(
 
 fn measure_object_retained_bytes(object: &CanonicalObject) -> Result<usize, ModelBuildError> {
     let mut retained = object.identity.retained_byte_len();
-    retained = checked_add_retained(retained, object.kind.as_str().len())?;
+    retained = checked_add_retained(retained, object.kind.retained_byte_len())?;
     retained = checked_add_retained(retained, object.owner.map_or(0, |_| 16))?;
     for property in &object.properties {
         retained = checked_add_retained(retained, property.name().as_str().len())?;
         retained = checked_add_retained(retained, property.value().retained_byte_len())?;
     }
     for reference in &object.references {
-        retained = checked_add_retained(retained, reference.kind.as_str().len() + 16)?;
+        retained = checked_add_retained(retained, reference.kind.retained_byte_len() + 16)?;
     }
     for generated_type in &object.generated_types {
-        retained = checked_add_retained(retained, generated_type.kind.as_str().len() + 16)?;
+        retained = checked_add_retained(retained, generated_type.kind.retained_byte_len() + 16)?;
     }
     for asset in &object.assets {
         retained = checked_add_retained(retained, 40 + asset.media_kind().as_str().len())?;
@@ -1089,6 +1140,45 @@ mod tests {
             MetadataKind::new("Catalog").unwrap(),
             provenance(id, "one"),
         )
+    }
+
+    #[test]
+    fn checked_kind_clones_preserve_tokens_serde_flags_and_retained_capacities() {
+        use std::hash::{Hash, Hasher};
+        let kind = MetadataKind::new("future:Kind-9").unwrap();
+        let copied = kind.try_clone_owned(&mut || Ok(())).unwrap();
+        assert_eq!(kind, copied);
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            serde_json::to_string(&copied).unwrap()
+        );
+        let mut first = std::collections::hash_map::DefaultHasher::new();
+        kind.hash(&mut first);
+        let mut second = std::collections::hash_map::DefaultHasher::new();
+        kind.as_str().hash(&mut second);
+        assert_eq!(first.finish(), second.finish());
+        let mut padded = String::with_capacity(4096);
+        padded.push_str(kind.as_str());
+        let retained = MetadataKind(padded);
+        assert!(retained.retained_byte_len() >= 4096);
+        let generated = GeneratedType::new(
+            ObjectUuid::parse("00000000-0000-4000-8000-000000000001").unwrap(),
+            GeneratedTypeKind::new("List").unwrap(),
+        )
+        .with_value_id(ObjectUuid::parse("00000000-0000-4000-8000-000000000002").unwrap())
+        .with_owner_identity_alias();
+        let copied = generated.try_clone_owned(&mut || Ok(())).unwrap();
+        assert_eq!(generated, copied);
+        assert_eq!(
+            serde_json::to_string(&generated).unwrap(),
+            serde_json::to_string(&copied).unwrap()
+        );
+        assert!(matches!(
+            kind.try_clone_owned(&mut || Err(StorageBuildError::Interrupted("kind clone".into()))),
+            Err(StorageBuildError::Interrupted(_))
+        ));
+        assert!(MetadataKind::new(&"x".repeat(MAX_MODEL_KIND_BYTES + 1)).is_err());
+        assert!(GeneratedTypeKind::new("bad token").is_err());
     }
 
     #[test]

@@ -542,10 +542,11 @@ pub fn compile_prepacked(
 }
 
 fn source_error(family: &'static str, error: anyhow::Error) -> CompileError {
+    let error = match error.downcast::<StorageBuildError>() {
+        Ok(storage) => return CompileError::Patch(storage.into()),
+        Err(error) => error,
+    };
     for cause in error.chain() {
-        if let Some(storage) = cause.downcast_ref::<StorageBuildError>() {
-            return CompileError::Patch(storage.clone().into());
-        }
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::OutOfMemory
         {

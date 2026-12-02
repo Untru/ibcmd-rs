@@ -241,3 +241,32 @@ by this writer/resource increment. Large ModuleText output verification uses the
 existing StreamingReader and exact complete text, rather than that legacy reader.
 A replacement importer requires identical admission/error semantics, not a second
 parser or silently relaxed validation. These seams remain open alongside B.
+
+## Component A independent-review follow-up
+
+The follow-up retains the explicit A/B boundary. Source identity projection owns
+its vectors and kind strings through checked reservations; the validated XML
+envelope is moved rather than deeply cloned. Source child, route, form and
+membership inventories use checked borrowed indexes and allocation-free sorting
+where validation already proves unique keys. Their bounded paths retain the
+previous inventory semantics and diagnostics. UUID lookup formats the existing
+Display into fixed stack storage; it introduces no UUID grammar or decoder.
+
+MetadataKind and GeneratedTypeKind privately retain String storage so a checked
+clone does not require an infallible boxed-string shrink. Actual retained
+capacity is accounted for; ReferenceKind remains boxed. StorageSuffix uses the
+same private ownership seam without changing its existing 16-byte grammar.
+MetadataEnvelope::into_model_parts only moves already validated fields.
+
+A checked container writer latches its first cause and reports a nonretryable IO
+failure to write_all. Bootstrap adapters move the typed cause through the error
+chain and distinguish operation_interrupted from resource_exhausted. Empty
+checked patch operations check cancellation before and after their work.
+
+Permanent subprocess tests isolate persistent cancellation and one-shot
+allocation failures. Only the minimal System-forwarding integration allocator
+module permits unsafe; the entire production families library forbids unsafe.
+The test-only checkpoint and exact RED/GREEN logs precede the correction commit.
+No public intake selection, body grammar, source-validation bypass or implicit
+Source policy is introduced. Existing canonical model/intake validation and
+intermediate scalar/body encoders remain separate resource frontiers alongside B.

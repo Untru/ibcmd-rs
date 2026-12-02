@@ -1,5 +1,43 @@
 ## ADDED Requirements
 
+### Requirement: Checked compiler failures remain typed and terminal
+
+An explicit Source operation SHALL retain the original resource or interruption
+cause through identity, graph, asset, family, patch and bootstrap adapters. A
+latched interruption in a checked writer SHALL terminate the write instead of
+being represented as a retryable interruption. Empty checked operations SHALL
+check cancellation at entry and completion.
+
+#### Scenario: Persistent cancellation during a container write
+
+- **GIVEN** a valid ModuleText compile and a callback that remains cancelled
+  after the first container write begins
+- **WHEN** the checked writer invokes that callback
+- **THEN** compilation terminates promptly with the original typed cause
+- **AND** no partial outcome is published or retried indefinitely
+
+#### Scenario: Allocation failure during Source identity projection
+
+- **GIVEN** an already validated canonical graph and an allocation failure in
+  its identity, generated-type, kind or inventory ownership
+- **WHEN** an explicit Source compiler projects that graph
+- **THEN** it returns a typed resource error without aborting the process
+- **AND** UUIDs, lexical inventory order and bounded compatibility are preserved
+
+#### Scenario: External contained root resolves its physical main identity
+
+- **GIVEN** an EPF or ERF whose contained root UUID differs from its main UUID
+- **WHEN** either bounded or Source graph lookup requests the contained root
+- **THEN** it resolves the physical main entry and validates the original owner
+- **AND** owned form and suffixed entries keep their own existing identities
+
+#### Scenario: Empty patch cancellation
+
+- **GIVEN** an empty valid patch or empty owned-entry inventory
+- **WHEN** cancellation is reported at entry or at the final check
+- **THEN** construction, digest, preflight and consuming output return the
+  original interruption rather than success
+
 ### Requirement: Source compiler operations explicitly propagate resource policy
 
 Normal source compiler and overlay operations SHALL explicitly propagate the

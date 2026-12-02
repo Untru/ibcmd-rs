@@ -1284,10 +1284,11 @@ pub fn encode_source_module_with_policy(
 }
 
 fn checked_module_error(error: anyhow::Error) -> AssetCodecError {
+    let error = match error.downcast::<StorageBuildError>() {
+        Ok(storage) => return AssetCodecError::Storage(storage),
+        Err(error) => error,
+    };
     for cause in error.chain() {
-        if let Some(storage) = cause.downcast_ref::<StorageBuildError>() {
-            return AssetCodecError::Storage(storage.clone());
-        }
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::OutOfMemory
         {

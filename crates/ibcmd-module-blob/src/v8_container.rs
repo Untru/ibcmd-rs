@@ -107,10 +107,15 @@ struct CheckedSink<'a> {
 }
 impl std::io::Write for CheckedSink<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.failure.is_some() {
+            return Err(std::io::Error::other("checked container write stopped"));
+        }
         for chunk in bytes.chunks(8192) {
             if let Err(error) = (self.check)() {
                 self.failure = Some(error);
-                return Err(std::io::ErrorKind::Interrupted.into());
+                // write_all retries Interrupted. Cancellation is terminal and
+                // its original typed cause is returned by the outer adapter.
+                return Err(std::io::Error::other("checked container write stopped"));
             }
             self.bytes
                 .try_reserve(chunk.len())

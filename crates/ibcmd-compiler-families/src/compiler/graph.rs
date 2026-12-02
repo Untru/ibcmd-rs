@@ -12,7 +12,7 @@ use ibcmd_core::storage::{
 };
 
 use super::artifact::{ArtifactScope, PackageIntent};
-use super::identity::BootstrapIdentities;
+use super::identity::{BootstrapIdentities, copy_text, uuid_text};
 
 /// Maximum accepted byte length of a native object-entry suffix.
 pub const MAX_STORAGE_SUFFIX_BYTES: usize = 16;
@@ -47,28 +47,55 @@ impl SpecialEntryKind {
 
 /// A validated suffix such as `.0`, `.a`, `.10`, or `.1c`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct StorageSuffix(Box<str>);
+pub struct StorageSuffix(String);
 
 impl StorageSuffix {
     /// Validates an exact lower-hex native suffix.
     pub fn new(value: &str) -> Result<Self, BootstrapGraphError> {
-        let bytes = value.as_bytes();
-        if bytes.len() < 2
-            || bytes.len() > MAX_STORAGE_SUFFIX_BYTES
-            || bytes[0] != b'.'
-            || !bytes[1..]
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-        {
+        if !valid_suffix(value) {
             return Err(BootstrapGraphError::InvalidSuffix(value.to_owned()));
         }
         Ok(Self(value.into()))
+    }
+
+    /// Retains the same native suffix grammar under checked Source allocation.
+    pub fn new_with_policy(
+        value: &str,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, BootstrapGraphError> {
+        if policy == SourceOperationPolicy::Bounded {
+            return Self::new(value);
+        }
+        check()?;
+        if !valid_suffix(value) {
+            return Err(BootstrapGraphError::InvalidSuffix(copy_text(
+                value, policy, check,
+            )?));
+        }
+        Ok(Self(copy_text(value, policy, check)?))
+    }
+    pub fn try_clone_owned(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, BootstrapGraphError> {
+        Self::new_with_policy(self.as_str(), SourceOperationPolicy::Source, check)
     }
 
     /// Returns the exact suffix text including the leading dot.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn valid_suffix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2
+        && bytes.len() <= MAX_STORAGE_SUFFIX_BYTES
+        && bytes[0] == b'.'
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
 }
 
 /// Explicit physical entries emitted for one canonical object.
@@ -361,7 +388,12 @@ impl BootstrapGraph {
     /// Family compilers use this lookup instead of reconstructing storage keys
     /// from UUID text, so their targets cannot drift from the validated graph.
     pub fn primary_object_entry(&self, uuid: ObjectUuid) -> Option<&BootstrapStorageIdentity> {
-        let key = uuid.to_string();
+        let physical_uuid = if uuid == self.scope.root_uuid() {
+            self.scope.main_uuid()
+        } else {
+            uuid
+        };
+        let key = uuid_text(physical_uuid);
         let index = self
             .entries
             .binary_search_by(|entry| entry.key.as_str().cmp(key.as_str()))
@@ -380,10 +412,18 @@ impl BootstrapGraph {
         uuid: ObjectUuid,
         suffix: &StorageSuffix,
     ) -> Option<&BootstrapStorageIdentity> {
-        let key = format!("{uuid}{}", suffix.as_str());
+        let primary = uuid_text(uuid);
         let index = self
             .entries
-            .binary_search_by(|entry| entry.key.as_str().cmp(key.as_str()))
+            .binary_search_by(|entry| {
+                let key = entry.key.as_str();
+                let prefix = key.get(..primary.as_str().len()).unwrap_or(key);
+                prefix.cmp(primary.as_str()).then_with(|| {
+                    key.get(primary.as_str().len()..)
+                        .unwrap_or("")
+                        .cmp(suffix.as_str())
+                })
+            })
             .ok()?;
         let entry = &self.entries[index];
         matches!(entry.owner(), BootstrapStorageOwner::Object { uuid: owner, suffix: Some(owner_suffix) } if *owner == uuid && owner_suffix == suffix).then_some(entry)
@@ -586,7 +626,7 @@ pub fn build_artifact_graph_with_policy(
     for &kind in special_entries(identities.scope().intent()) {
         insert_entry(
             &mut entries,
-            kind.key().to_owned(),
+            copy_text(kind.key(), policy, check)?,
             BootstrapStorageOwner::Special(kind),
             policy,
             check,
@@ -603,11 +643,16 @@ pub fn build_artifact_graph_with_policy(
         if let Some(route) = route {
             insert_entry(
                 &mut entries,
-                if uuid == identities.scope().root_uuid() {
-                    identities.scope().main_uuid().to_string()
-                } else {
-                    uuid.to_string()
-                },
+                formatted_key(
+                    if uuid == identities.scope().root_uuid() {
+                        identities.scope().main_uuid()
+                    } else {
+                        uuid
+                    },
+                    None,
+                    policy,
+                    check,
+                )?,
                 BootstrapStorageOwner::Object { uuid, suffix: None },
                 policy,
                 check,
@@ -615,10 +660,14 @@ pub fn build_artifact_graph_with_policy(
             for suffix in route.suffixes() {
                 insert_entry(
                     &mut entries,
-                    format!("{uuid}{}", suffix.as_str()),
+                    formatted_key(uuid, Some(suffix.as_str()), policy, check)?,
                     BootstrapStorageOwner::Object {
                         uuid,
-                        suffix: Some(suffix.clone()),
+                        suffix: Some(if policy == SourceOperationPolicy::Source {
+                            suffix.try_clone_owned(check)?
+                        } else {
+                            suffix.clone()
+                        }),
                     },
                     policy,
                     check,
@@ -652,6 +701,35 @@ pub fn build_artifact_graph_with_policy(
     graph.validate_special_references()?;
     check()?;
     Ok(graph)
+}
+
+fn formatted_key(
+    uuid: ObjectUuid,
+    suffix: Option<&str>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, StorageBuildError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(format!("{uuid}{}", suffix.unwrap_or("")));
+    }
+    check()?;
+    let primary = uuid_text(uuid);
+    let suffix = suffix.unwrap_or("");
+    let count = primary
+        .as_str()
+        .len()
+        .checked_add(suffix.len())
+        .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+    let mut key = String::new();
+    key.try_reserve_exact(count)
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "bootstrap physical key",
+            reason: error.to_string(),
+        })?;
+    key.push_str(primary.as_str());
+    key.push_str(suffix);
+    check()?;
+    Ok(key)
 }
 
 fn graph_allocation(
@@ -783,24 +861,68 @@ mod tests {
         use super::super::identity::collect_artifact_identities;
         use ibcmd_xml::{XmlReader, metadata::inspect_package_identity};
         for (kind, internal, class) in [
-            ("ExternalDataProcessor", "DataProcessor", ibcmd_schema::external_artifact::ExternalArtifactKind::DataProcessor.class_id()),
-            ("ExternalReport", "Report", ibcmd_schema::external_artifact::ExternalArtifactKind::Report.class_id()),
+            (
+                "ExternalDataProcessor",
+                "DataProcessor",
+                ibcmd_schema::external_artifact::ExternalArtifactKind::DataProcessor.class_id(),
+            ),
+            (
+                "ExternalReport",
+                "Report",
+                ibcmd_schema::external_artifact::ExternalArtifactKind::Report.class_id(),
+            ),
         ] {
-            let xml = format!(r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:x="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><{kind} uuid="{}"><InternalInfo><x:ContainedObject><x:ClassId>{class}</x:ClassId><x:ObjectId>{}</x:ObjectId></x:ContainedObject></InternalInfo><Properties><Name>Own</Name></Properties></{kind}></MetaDataObject>"#, uuid(10), uuid(1));
-            let scope = ArtifactScope::from_source_identity(inspect_package_identity(&XmlReader::from_slice(xml.as_bytes()).unwrap()).unwrap().unwrap()).unwrap();
-            let model = CanonicalConfiguration::new(vec![object(1, internal, None, &[101]), object(2, "Form", Some(1), &[])]).unwrap();
+            let xml = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:x="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><{kind} uuid="{}"><InternalInfo><x:ContainedObject><x:ClassId>{class}</x:ClassId><x:ObjectId>{}</x:ObjectId></x:ContainedObject></InternalInfo><Properties><Name>Own</Name></Properties></{kind}></MetaDataObject>"#,
+                uuid(10),
+                uuid(1)
+            );
+            let scope = ArtifactScope::from_source_identity(
+                inspect_package_identity(&XmlReader::from_slice(xml.as_bytes()).unwrap())
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let model = CanonicalConfiguration::new(vec![
+                object(1, internal, None, &[101]),
+                object(2, "Form", Some(1), &[]),
+            ])
+            .unwrap();
             let validated = validate_configuration(&model).unwrap();
             let identities = collect_artifact_identities(&validated, scope).unwrap();
-            for policy in [SourceOperationPolicy::Bounded, SourceOperationPolicy::Source] {
-                let graph = build_artifact_graph_with_policy(&identities, ProfileId::parse("platform-test").unwrap(), vec![
-                    ObjectStorageRoute::new(uuid(1), vec![StorageSuffix::new(".0").unwrap()]).unwrap(), ObjectStorageRoute::new(uuid(2), Vec::new()).unwrap(),
-                ], policy, &mut || Ok(())).unwrap();
-                let primary = graph.primary_object_entry(uuid(1)).expect("contained root must resolve its physical main alias");
+            for policy in [
+                SourceOperationPolicy::Bounded,
+                SourceOperationPolicy::Source,
+            ] {
+                let graph = build_artifact_graph_with_policy(
+                    &identities,
+                    ProfileId::parse("platform-test").unwrap(),
+                    vec![
+                        ObjectStorageRoute::new(uuid(1), vec![StorageSuffix::new(".0").unwrap()])
+                            .unwrap(),
+                        ObjectStorageRoute::new(uuid(2), Vec::new()).unwrap(),
+                    ],
+                    policy,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+                let primary = graph
+                    .primary_object_entry(uuid(1))
+                    .expect("contained root must resolve its physical main alias");
                 assert_eq!(primary.key().as_str(), uuid(10).to_string());
-                assert!(matches!(primary.owner(), BootstrapStorageOwner::Object { uuid: owner, suffix: None } if *owner == uuid(1)));
+                assert!(
+                    matches!(primary.owner(), BootstrapStorageOwner::Object { uuid: owner, suffix: None } if *owner == uuid(1))
+                );
                 assert!(graph.primary_object_entry(uuid(10)).is_none());
-                assert_eq!(graph.primary_object_entry(uuid(2)).unwrap().key().as_str(), uuid(2).to_string());
-                assert!(graph.object_entry(uuid(1), &StorageSuffix::new(".0").unwrap()).is_some());
+                assert_eq!(
+                    graph.primary_object_entry(uuid(2)).unwrap().key().as_str(),
+                    uuid(2).to_string()
+                );
+                assert!(
+                    graph
+                        .object_entry(uuid(1), &StorageSuffix::new(".0").unwrap())
+                        .is_some()
+                );
             }
         }
     }

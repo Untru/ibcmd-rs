@@ -6,7 +6,7 @@
 //! unsupported or ambiguous input prevents construction of a `StoragePatch`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
     fmt::{self, Display, Formatter},
 };
@@ -21,8 +21,9 @@ use ibcmd_core::{
     profile::EffectiveProfile,
     source_policy::SourceOperationPolicy,
     storage::{
-        MultipartIdentity, StorageBuildError, StorageKey, StoragePatch, StoragePatchEntry,
-        StoragePatchOutcome, StoragePatchTarget, StorageProvenance,
+        MultipartIdentity, StorageBuildError, StorageKey, StoragePatch, StoragePatchBuildError,
+        StoragePatchEntry, StoragePatchOperationError, StoragePatchOutcome, StoragePatchTarget,
+        StorageProvenance,
     },
     validate::{ValidatedConfiguration, validate_configuration},
     value::CanonicalValueKind,
@@ -81,7 +82,7 @@ use super::{
         BootstrapGraph, InventoryScope, ObjectStorageRoute, StorageSuffix,
         build_bootstrap_graph_with_policy,
     },
-    identity::collect_bootstrap_identities,
+    identity::collect_bootstrap_identities_with_policy,
     root::{
         ConfigurationBodyProperties, ConfigurationLocalizedString, ConfigurationRunMode,
         ConfigurationScriptVariant, compile_configuration_body_with_policy,
@@ -220,6 +221,196 @@ impl FormBodySource {
     }
 }
 
+/// Source indexes own only checked membership storage; their enumeration never
+/// determines emitted row order. Bounded mode retains the old tree-set path.
+enum SourceIndexes {
+    Bounded(BTreeSet<usize>),
+    Source(HashSet<usize>),
+}
+impl SourceIndexes {
+    fn new(policy: SourceOperationPolicy) -> Self {
+        match policy {
+            SourceOperationPolicy::Bounded => Self::Bounded(BTreeSet::new()),
+            SourceOperationPolicy::Source => Self::Source(HashSet::new()),
+        }
+    }
+    fn insert(
+        &mut self,
+        index: usize,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), BootstrapCompileError> {
+        match self {
+            Self::Bounded(values) => {
+                values.insert(index);
+            }
+            Self::Source(values) => {
+                check().map_err(resource_error)?;
+                values.try_reserve(1).map_err(|error| {
+                    resource_error(super::root::allocation(
+                        "bootstrap source membership",
+                        error,
+                    ))
+                })?;
+                values.insert(index);
+            }
+        }
+        Ok(())
+    }
+    fn contains(&self, index: &usize) -> bool {
+        match self {
+            Self::Bounded(values) => values.contains(index),
+            Self::Source(values) => values.contains(index),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Bounded(values) => values.len(),
+            Self::Source(values) => values.len(),
+        }
+    }
+    fn extend_from(
+        &mut self,
+        other: &Self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), BootstrapCompileError> {
+        match other {
+            Self::Bounded(values) => {
+                for &index in values {
+                    self.insert(index, check)?;
+                }
+            }
+            Self::Source(values) => {
+                for &index in values {
+                    self.insert(index, check)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn reserve_source<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    resource: &'static str,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), BootstrapCompileError> {
+    if policy == SourceOperationPolicy::Source {
+        check().map_err(resource_error)?;
+        values
+            .try_reserve(additional)
+            .map_err(|error| resource_error(super::root::allocation(resource, error)))?;
+    }
+    Ok(())
+}
+fn source_text(
+    arguments: fmt::Arguments<'_>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, BootstrapCompileError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(arguments.to_string());
+    }
+    use std::fmt::Write as _;
+    let mut text = super::root::CheckedText::new(check);
+    text.write_fmt(arguments)
+        .expect("checked text retains its first error");
+    text.finish().map_err(resource_error)
+}
+fn source_copy(
+    value: &str,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, BootstrapCompileError> {
+    source_text(format_args!("{value}"), policy, check)
+}
+
+enum RouteSuffixes {
+    Bounded(BTreeMap<ObjectUuid, Vec<StorageSuffix>>),
+    Source(Vec<(ObjectUuid, &'static str)>),
+}
+impl RouteSuffixes {
+    fn new(policy: SourceOperationPolicy) -> Self {
+        match policy {
+            SourceOperationPolicy::Bounded => Self::Bounded(BTreeMap::new()),
+            SourceOperationPolicy::Source => Self::Source(Vec::new()),
+        }
+    }
+    fn push(
+        &mut self,
+        owner: ObjectUuid,
+        suffix: &'static str,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), BootstrapCompileError> {
+        match self {
+            Self::Bounded(values) => values.entry(owner).or_default().push(
+                StorageSuffix::new(suffix)
+                    .map_err(|error| graph_error(error, SourceOperationPolicy::Bounded))?,
+            ),
+            Self::Source(values) => {
+                reserve_source(
+                    values,
+                    1,
+                    "bootstrap suffix inventory",
+                    SourceOperationPolicy::Source,
+                    check,
+                )?;
+                values.push((owner, suffix));
+            }
+        }
+        Ok(())
+    }
+    fn prepare(
+        &mut self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), BootstrapCompileError> {
+        match self {
+            Self::Bounded(values) => {
+                for values in values.values_mut() {
+                    values.sort_unstable();
+                    values.dedup();
+                }
+            }
+            Self::Source(values) => {
+                check().map_err(resource_error)?;
+                values.sort_unstable();
+                values.dedup();
+                check().map_err(resource_error)?;
+            }
+        }
+        Ok(())
+    }
+    fn take(
+        &mut self,
+        owner: ObjectUuid,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<StorageSuffix>, BootstrapCompileError> {
+        match self {
+            Self::Bounded(values) => Ok(values.remove(&owner).unwrap_or_default()),
+            Self::Source(values) => {
+                check().map_err(resource_error)?;
+                let start = values.partition_point(|entry| entry.0 < owner);
+                let end = values.partition_point(|entry| entry.0 <= owner);
+                let mut suffixes = Vec::new();
+                reserve_source(
+                    &mut suffixes,
+                    end - start,
+                    "bootstrap object suffixes",
+                    SourceOperationPolicy::Source,
+                    check,
+                )?;
+                for (_, value) in &values[start..end] {
+                    suffixes.push(
+                        StorageSuffix::new_with_policy(value, SourceOperationPolicy::Source, check)
+                            .map_err(|error| graph_error(error, SourceOperationPolicy::Source))?,
+                    );
+                }
+                Ok(suffixes)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ConfigurationChildReference {
     family: String,
@@ -336,8 +527,8 @@ pub fn compile_extension_module_overlay_with_policy(
         ))?;
 
     let mut metadata_sources = Vec::<MetadataSource>::new();
-    let mut consumed_indexes = BTreeSet::<usize>::new();
-    let mut non_source_indexes = BTreeSet::<usize>::new();
+    let mut consumed_indexes = SourceIndexes::new(policy);
+    let mut non_source_indexes = SourceIndexes::new(policy);
     for (source_index, source) in tree.entries().iter().enumerate() {
         check().map_err(resource_error)?;
         let path = source.path().as_str();
@@ -351,8 +542,8 @@ pub fn compile_extension_module_overlay_with_policy(
             }
         })?;
         if classify_export_manifest(&document, path)? {
-            non_source_indexes.insert(source_index);
-            consumed_indexes.insert(source_index);
+            non_source_indexes.insert(source_index, check)?;
+            consumed_indexes.insert(source_index, check)?;
             continue;
         }
         if document.root().name().local() != "MetaDataObject" {
@@ -365,16 +556,23 @@ pub fn compile_extension_module_overlay_with_policy(
                     .to_owned(),
             }
         })?;
-        consumed_indexes.insert(source_index);
+        consumed_indexes.insert(source_index, check)?;
         // The root object is retained from the active image with the rest of
         // the metadata rows; it owns no module.
         if family == "Configuration" {
             continue;
         }
+        reserve_source(
+            &mut metadata_sources,
+            1,
+            "bootstrap metadata records",
+            policy,
+            check,
+        )?;
         metadata_sources.push(MetadataSource {
-            owner_directory: owner_directory(path, &family),
-            path: path.to_owned(),
-            family,
+            owner_directory: source_owner_directory(path, family, policy, check)?,
+            path: source_copy(path, policy, check)?,
+            family: source_copy(family, policy, check)?,
             uuid,
         });
     }
@@ -390,31 +588,31 @@ pub fn compile_extension_module_overlay_with_policy(
                 codec: asset.route.codec(),
             });
         }
-        let bytes =
-            encode_source_module_with_policy(source.bytes(), policy, check).map_err(|error| {
-                BootstrapCompileError::Asset {
-                    path: source.path().as_str().to_owned(),
-                    message: error.to_string(),
-                }
-            })?;
+        let bytes = encode_source_module_with_policy(source.bytes(), policy, check)
+            .map_err(|error| asset_error(error, source.path().as_str(), policy))?;
         // The row of an object's module is `<uuid><suffix>`; a caller that
         // overlays it checks the row exists in the image it overlays.
-        let key = StorageKey::new_with_policy(
-            &format!("{}{}", asset.owner_uuid, asset.route.suffix()),
+        let key_text = source_text(
+            format_args!("{}{}", asset.owner_uuid, asset.route.suffix()),
             policy,
             check,
-        )
-        .map_err(|error| BootstrapCompileError::Graph(error.to_string()))?;
-        let provenance = StorageProvenance::new(&format!(
-            "extension-overlay:module:{}:{}",
-            asset.route.owner_family(),
-            asset.route.relative_path()
-        ))
-        .map_err(|error| BootstrapCompileError::Patch(error.to_string()))?;
+        )?;
+        let key = StorageKey::new_with_policy(&key_text, policy, check).map_err(resource_error)?;
+        let provenance_text = source_text(
+            format_args!(
+                "extension-overlay:module:{}:{}",
+                asset.route.owner_family(),
+                asset.route.relative_path()
+            ),
+            policy,
+            check,
+        )?;
+        let provenance = StorageProvenance::new_with_policy(&provenance_text, policy, check)
+            .map_err(|error| patch_error(error, policy))?;
         let entry = StoragePatchEntry::new(
             StoragePatchTarget::new(key, MultipartIdentity::single(), provenance),
             StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)
-                .map_err(|error| BootstrapCompileError::Patch(error.to_string()))?,
+                .map_err(|error| patch_error(error, policy))?,
         );
         insert_compiled(&mut compiled, entry, check)?;
     }
@@ -426,10 +624,10 @@ pub fn compile_extension_module_overlay_with_policy(
         policy,
         check,
     )
-    .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
+    .map_err(|source| patch_error(source, policy))?;
     patch
         .preflight_checked(check)
-        .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
+        .map_err(|source| preflight_error(source, policy))?;
     Ok(BootstrapCompilation {
         target_profile: target_profile.id.clone(),
         storage_profile,
@@ -443,7 +641,7 @@ pub fn compile_extension_module_overlay_with_policy(
 
 /// The family and uuid a `MetaDataObject` document declares on its one
 /// metadata element, read without decoding the object.
-fn metadata_family_and_uuid(document: &XmlDocument) -> Option<(String, ObjectUuid)> {
+fn metadata_family_and_uuid(document: &XmlDocument) -> Option<(&str, ObjectUuid)> {
     let mut elements = document.root().children().iter().filter_map(|node| {
         if let XmlNode::Element(element) = node {
             Some(element)
@@ -464,10 +662,7 @@ fn metadata_family_and_uuid(document: &XmlDocument) -> Option<(String, ObjectUui
             }
             _ => None,
         })?;
-    Some((
-        element.name().local().to_owned(),
-        ObjectUuid::parse(uuid).ok()?,
-    ))
+    Some((element.name().local(), ObjectUuid::parse(uuid).ok()?))
 }
 
 fn compile_source_tree_mode(
@@ -510,8 +705,8 @@ fn compile_source_tree_mode(
 
     let mut objects = Vec::<CanonicalObject>::new();
     let mut metadata_sources = Vec::<MetadataSource>::new();
-    let mut metadata_indexes = BTreeSet::<usize>::new();
-    let mut non_source_indexes = BTreeSet::<usize>::new();
+    let mut metadata_indexes = SourceIndexes::new(policy);
+    let mut non_source_indexes = SourceIndexes::new(policy);
     let mut configuration = None::<ConfigurationProjection>;
     // Managed forms are decoded after this loop: a `Forms/<Name>.xml` document
     // never names its owning metadata object, so the ownership edge can only be
@@ -535,7 +730,7 @@ fn compile_source_tree_mode(
             }
         })?;
         if classify_export_manifest(&document, source.path().as_str())? {
-            non_source_indexes.insert(source_index);
+            non_source_indexes.insert(source_index, check)?;
             continue;
         }
         validate_source_dialect(
@@ -566,9 +761,16 @@ fn compile_source_tree_mode(
         .expect("bounded source-tree index makes a bounded canonical path");
 
         if family == FORM_FAMILY {
+            reserve_source(
+                &mut form_sources,
+                1,
+                "bootstrap pending forms",
+                policy,
+                check,
+            )?;
             form_sources.push(PendingFormSource {
                 source_index,
-                path: source.path().as_str().to_owned(),
+                path: source_copy(source.path().as_str(), policy, check)?,
                 object_path,
             });
             continue;
@@ -583,14 +785,25 @@ fn compile_source_tree_mode(
             if configuration.is_some() {
                 return Err(BootstrapCompileError::ConfigurationCount { actual: 2 });
             }
-            configuration = Some(project_configuration(
-                &document,
-                SpecialEntryProfile::from_effective(target_profile)
-                    .map_err(|error| profile_error("special entries", error))?
-                    .compatibility(),
-                extension_overlay,
-                &xml_dialect.to_string(),
-            )?);
+            let special = SpecialEntryProfile::from_effective(target_profile)
+                .map_err(|error| profile_error("special entries", error))?;
+            let projection = match policy {
+                SourceOperationPolicy::Bounded => project_configuration(
+                    &document,
+                    special.compatibility(),
+                    extension_overlay,
+                    &xml_dialect.to_string(),
+                ),
+                SourceOperationPolicy::Source => project_configuration_with_policy(
+                    &document,
+                    special.compatibility(),
+                    extension_overlay,
+                    &xml_dialect.to_string(),
+                    policy,
+                    check,
+                ),
+            };
+            configuration = Some(projection?);
             match policy {
                 SourceOperationPolicy::Bounded => {
                     decode_configuration_envelope(&document, source_profile.clone(), object_path)
@@ -603,7 +816,7 @@ fn compile_source_tree_mode(
                 ),
             }
         } else {
-            let family_id = FamilyId::parse(&family).map_err(|error| {
+            let family_id = FamilyId::parse(family).map_err(|error| {
                 BootstrapCompileError::InvalidMetadataEnvelope {
                     path: source.path().as_str().to_owned(),
                     message: error.to_string(),
@@ -612,7 +825,7 @@ fn compile_source_tree_mode(
             if !registry.contains(&family_id) {
                 return Err(BootstrapCompileError::UnsupportedMetadataFamily {
                     path: source.path().as_str().to_owned(),
-                    family,
+                    family: source_copy(family, policy, check)?,
                 });
             }
             registry.decode(&family_id, &document, source_profile.clone(), object_path)
@@ -622,17 +835,45 @@ fn compile_source_tree_mode(
             message: error.to_string(),
         })?;
         let uuid = envelope.root().identity().uuid();
-        let actual_family = envelope.root().kind().as_str().to_owned();
-        let path = source.path().as_str().to_owned();
+        let actual_family = source_copy(envelope.root().kind().as_str(), policy, check)?;
+        let path = source_copy(source.path().as_str(), policy, check)?;
+        reserve_source(
+            &mut metadata_sources,
+            1,
+            "bootstrap metadata records",
+            policy,
+            check,
+        )?;
         metadata_sources.push(MetadataSource {
-            owner_directory: owner_directory(&path, &actual_family),
+            owner_directory: source_owner_directory(&path, &actual_family, policy, check)?,
             path,
             family: actual_family,
             uuid,
         });
-        metadata_indexes.insert(source_index);
-        objects.push(envelope.root().clone());
-        objects.extend(envelope.descendants().iter().cloned());
+        metadata_indexes.insert(source_index, check)?;
+        if policy == SourceOperationPolicy::Source {
+            let additional = envelope
+                .descendants()
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| resource_error(StorageBuildError::RetainedByteCountOverflow))?;
+            reserve_source(
+                &mut objects,
+                additional,
+                "bootstrap canonical objects",
+                policy,
+                check,
+            )?;
+            let (root, descendants) = envelope.into_model_parts();
+            objects.push(root);
+            for object in descendants {
+                check().map_err(resource_error)?;
+                objects.push(object);
+            }
+        } else {
+            objects.push(envelope.root().clone());
+            objects.extend(envelope.descendants().iter().cloned());
+        }
     }
 
     // Managed-form metadata, resolved against the owners collected above.
@@ -668,13 +909,21 @@ fn compile_source_tree_mode(
                 actual: name.to_owned(),
             });
         }
+        reserve_source(
+            &mut metadata_sources,
+            1,
+            "bootstrap metadata records",
+            policy,
+            check,
+        )?;
         metadata_sources.push(MetadataSource {
-            owner_directory: owner_directory(&pending.path, FORM_FAMILY),
-            path: pending.path.clone(),
-            family: FORM_FAMILY.to_owned(),
+            owner_directory: source_owner_directory(&pending.path, FORM_FAMILY, policy, check)?,
+            path: source_copy(&pending.path, policy, check)?,
+            family: source_copy(FORM_FAMILY, policy, check)?,
             uuid: object.identity().uuid(),
         });
-        metadata_indexes.insert(pending.source_index);
+        metadata_indexes.insert(pending.source_index, check)?;
+        reserve_source(&mut objects, 1, "bootstrap form objects", policy, check)?;
         objects.push(object);
     }
 
@@ -690,7 +939,12 @@ fn compile_source_tree_mode(
     let mut configuration = configuration.expect("configuration count proved a decoded projection");
     let canonical = CanonicalConfiguration::new_with_policy(objects, policy)
         .map_err(|source| BootstrapCompileError::Canonical(source.to_string()))?;
-    validate_configuration_children(&canonical, &configuration.children)?;
+    validate_configuration_children_with_policy(
+        &canonical,
+        &configuration.children,
+        policy,
+        check,
+    )?;
     if let Some(reference) = configuration.default_language.as_deref() {
         configuration.properties.default_language = Some(resolve_configuration_default_language(
             &canonical, reference,
@@ -698,53 +952,51 @@ fn compile_source_tree_mode(
     }
     let validated = validate_configuration(&canonical)
         .map_err(|source| BootstrapCompileError::Canonical(format!("{source:?}")))?;
-    let identities = collect_bootstrap_identities(&validated)
-        .map_err(|source| BootstrapCompileError::Identity(source.to_string()))?;
+    let identities = collect_bootstrap_identities_with_policy(&validated, policy, check)
+        .map_err(|source| identity_error(source, policy))?;
 
     // Metadata documents and excluded non-source documents are both already
     // accounted for; only the remainder may claim a source-asset route.
     let mut consumed_indexes = metadata_indexes;
-    consumed_indexes.extend(non_source_indexes.iter().copied());
+    consumed_indexes.extend_from(&non_source_indexes, check)?;
     // A managed-form body is one storage row fed by two source files, so it
     // cannot be expressed as a one-file source-asset route.  Claim those files
     // before the router runs, so the router keeps refusing everything it does
     // not recognise instead of silently absorbing a form file.
-    let form_bodies = resolve_form_bodies(tree, &metadata_sources, &mut consumed_indexes)?;
+    let form_bodies = resolve_form_bodies(
+        tree,
+        &metadata_sources,
+        &mut consumed_indexes,
+        policy,
+        check,
+    )?;
     let assets = resolve_assets(tree, &metadata_sources, &consumed_indexes, check)?;
-    let mut suffixes = BTreeMap::<ObjectUuid, Vec<StorageSuffix>>::new();
+    let mut suffixes = RouteSuffixes::new(policy);
     for asset in &assets {
-        suffixes.entry(asset.owner_uuid).or_default().push(
-            StorageSuffix::new(asset.route.suffix())
-                .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?,
-        );
+        suffixes.push(asset.owner_uuid, asset.route.suffix(), check)?;
     }
     for body in &form_bodies {
-        suffixes.entry(body.form_uuid).or_default().push(
-            StorageSuffix::new(FORM_BODY_SUFFIX)
-                .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?,
-        );
+        suffixes.push(body.form_uuid, FORM_BODY_SUFFIX, check)?;
     }
-    for values in suffixes.values_mut() {
-        // Equal suffixes are identical and are immediately deduplicated.
-        values.sort_unstable();
-        values.dedup();
-    }
-    // Forms are the one owned family that still occupies its own storage rows,
-    // so ownership alone no longer decides who gets a route.
-    let routes = identities
+    suffixes.prepare(check)?;
+    // Forms are the evidenced owned family with independently routed rows.
+    let mut routes = Vec::new();
+    for identity in identities
         .objects()
         .iter()
         .filter(|identity| identity.owner().is_none() || identity.kind().as_str() == FORM_FAMILY)
-        .map(|identity| {
+    {
+        reserve_source(&mut routes, 1, "bootstrap object routes", policy, check)?;
+        routes.push(
             ObjectStorageRoute::with_source_policy(
                 identity.uuid(),
-                suffixes.remove(&identity.uuid()).unwrap_or_default(),
+                suffixes.take(identity.uuid(), check)?,
                 policy,
                 check,
             )
-            .map_err(|source| BootstrapCompileError::Graph(source.to_string()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            .map_err(|error| graph_error(error, policy))?,
+        );
+    }
     let graph = build_bootstrap_graph_with_policy(
         &identities,
         target_profile.id.clone(),
@@ -752,7 +1004,7 @@ fn compile_source_tree_mode(
         policy,
         check,
     )
-    .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
+    .map_err(|source| graph_error(source, policy))?;
 
     let special_profile = SpecialEntryProfile::from_effective(target_profile)
         .map_err(|error| profile_error("special entries", error))?;
@@ -760,7 +1012,7 @@ fn compile_source_tree_mode(
     insert_compiled(
         &mut compiled,
         compile_root_with_policy(&graph, &special_profile, policy, check)
-            .map_err(|error| compiler_error("root", None, error))?,
+            .map_err(|error| compiler_error("root", None, error, policy))?,
         check,
     )?;
     insert_compiled(
@@ -774,14 +1026,19 @@ fn compile_source_tree_mode(
             check,
         )
         .map_err(|error| {
-            compiler_error("Configuration", Some(graph.configuration_uuid()), error)
+            compiler_error(
+                "Configuration",
+                Some(graph.configuration_uuid()),
+                error,
+                policy,
+            )
         })?,
         check,
     )?;
     insert_compiled(
         &mut compiled,
         compile_version_with_policy(&graph, &special_profile, policy, check)
-            .map_err(|error| compiler_error("version", None, error))?,
+            .map_err(|error| compiler_error("version", None, error, policy))?,
         check,
     )?;
 
@@ -842,17 +1099,14 @@ fn compile_source_tree_mode(
                 });
             }
         }
-        .map_err(|error| BootstrapCompileError::Asset {
-            path: source.path().as_str().to_owned(),
-            message: error.to_string(),
-        })?;
+        .map_err(|error| asset_error(error, source.path().as_str(), policy))?;
         insert_compiled(&mut compiled, entry, check)?;
     }
     if !form_bodies.is_empty() {
         let selected = ManagedFormCodecProfile::from_effective(target_profile)
             .map_err(|error| profile_error("managed form body", error))?;
-        let suffix = StorageSuffix::new(FORM_BODY_SUFFIX)
-            .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
+        let suffix =
+            StorageSuffix::new(FORM_BODY_SUFFIX).map_err(|source| graph_error(source, policy))?;
         for body in &form_bodies {
             let entry = compile_form_body(tree, &graph, body, &suffix, &selected, policy, check)?;
             insert_compiled(&mut compiled, entry, check)?;
@@ -870,13 +1124,13 @@ fn compile_source_tree_mode(
         policy,
         check,
     )
-    .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
+    .map_err(|source| patch_error(source, policy))?;
     graph
         .validate_patch_inventory_checked(&without_versions, InventoryScope::BeforeVersions, check)
-        .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
+        .map_err(|source| graph_error(source, policy))?;
     let versions =
         compile_versions_with_policy(&graph, &without_versions, &special_profile, policy, check)
-            .map_err(|error| compiler_error("versions", None, error))?;
+            .map_err(|error| compiler_error("versions", None, error, policy))?;
     let mut final_entries = without_versions.into_entries();
     final_entries.try_reserve(1).map_err(|error| {
         resource_error(super::root::allocation("bootstrap final entries", error))
@@ -889,13 +1143,13 @@ fn compile_source_tree_mode(
             .cmp(right.target().key().as_str())
     });
     let patch = build_patch(final_entries, patch_retained_budget, policy, check)
-        .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
+        .map_err(|source| patch_error(source, policy))?;
     graph
         .validate_patch_inventory_checked(&patch, InventoryScope::Complete, check)
-        .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
+        .map_err(|source| graph_error(source, policy))?;
     patch
         .preflight_checked(check)
-        .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
+        .map_err(|source| preflight_error(source, policy))?;
 
     Ok(BootstrapCompilation {
         target_profile: target_profile.id.clone(),
@@ -1022,7 +1276,11 @@ fn validate_source_dialect(
 }
 
 fn resource_error(error: StorageBuildError) -> BootstrapCompileError {
-    BootstrapCompileError::Patch(error.to_string())
+    if is_resource(&error) {
+        BootstrapCompileError::Operation(error)
+    } else {
+        BootstrapCompileError::Patch(error.to_string())
+    }
 }
 
 fn source_retained_budget(tree: &SourceTree) -> Result<usize, BootstrapCompileError> {
@@ -1106,7 +1364,7 @@ fn compile_metadata(
             let selected = <$profile>::from_effective(effective)
                 .map_err(|error| profile_error(family, error))?;
             $compiler(validated, graph, uuid, axes, &selected, policy, check)
-                .map_err(|error| compiler_error(family, Some(uuid), error))
+                .map_err(|error| compiler_error(family, Some(uuid), error, policy))
         }};
     }
     match family {
@@ -1160,7 +1418,7 @@ fn compile_metadata(
                 return compile_simple_metadata_with_policy(
                     validated, graph, uuid, axes, &selected, policy, check,
                 )
-                .map_err(|error| compiler_error(family, Some(uuid), error));
+                .map_err(|error| compiler_error(family, Some(uuid), error, policy));
             }
             if let Some(service) = service_family(simple) {
                 let selected =
@@ -1169,7 +1427,7 @@ fn compile_metadata(
                 return compile_service_metadata_with_policy(
                     validated, graph, uuid, axes, &selected, policy, check,
                 )
-                .map_err(|error| compiler_error(family, Some(uuid), error));
+                .map_err(|error| compiler_error(family, Some(uuid), error, policy));
             }
             if let Some(register) = register_family(simple) {
                 let selected =
@@ -1178,7 +1436,7 @@ fn compile_metadata(
                 return compile_register_metadata_with_policy(
                     validated, graph, uuid, axes, &selected, policy, check,
                 )
-                .map_err(|error| compiler_error(family, Some(uuid), error));
+                .map_err(|error| compiler_error(family, Some(uuid), error, policy));
             }
             if let Some(chart) = chart_family(simple) {
                 let selected = ChartMetadataProfile::from_effective_for_family(effective, chart)
@@ -1186,7 +1444,7 @@ fn compile_metadata(
                 return compile_chart_metadata_with_policy(
                     validated, graph, uuid, axes, &selected, policy, check,
                 )
-                .map_err(|error| compiler_error(family, Some(uuid), error));
+                .map_err(|error| compiler_error(family, Some(uuid), error, policy));
             }
             if let Some(command) = command_family(simple) {
                 let selected =
@@ -1195,7 +1453,7 @@ fn compile_metadata(
                 return compile_command_metadata_with_policy(
                     validated, graph, uuid, axes, &selected, policy, check,
                 )
-                .map_err(|error| compiler_error(family, Some(uuid), error));
+                .map_err(|error| compiler_error(family, Some(uuid), error, policy));
             }
             Err(BootstrapCompileError::UnsupportedMetadataFamily {
                 path: source.path.clone(),
@@ -1261,7 +1519,7 @@ fn command_family(family: &str) -> Option<CommandMetadataFamily> {
 fn resolve_assets(
     tree: &SourceTree,
     metadata: &[MetadataSource],
-    consumed_indexes: &BTreeSet<usize>,
+    consumed_indexes: &SourceIndexes,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<AssetSource>, BootstrapCompileError> {
     let registry = SourceAssetRegistry;
@@ -1401,32 +1659,69 @@ fn resolve_form_owner(
 fn resolve_form_bodies(
     tree: &SourceTree,
     metadata: &[MetadataSource],
-    consumed_indexes: &mut BTreeSet<usize>,
+    consumed_indexes: &mut SourceIndexes,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<FormBodySource>, BootstrapCompileError> {
-    let index_by_path = tree
-        .entries()
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.path().as_str(), index))
-        .collect::<BTreeMap<_, _>>();
+    let bounded_index = if policy == SourceOperationPolicy::Bounded {
+        Some(
+            tree.entries()
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (entry.path().as_str(), index))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    } else {
+        None
+    };
+    let mut source_index = Vec::new();
+    if policy == SourceOperationPolicy::Source {
+        reserve_source(
+            &mut source_index,
+            tree.entries().len(),
+            "bootstrap form path index",
+            policy,
+            check,
+        )?;
+        for (index, entry) in tree.entries().iter().enumerate() {
+            check().map_err(resource_error)?;
+            source_index.push((entry.path().as_str(), index));
+        }
+        // The admitted SourceTree has unique paths; keys are borrowed, never cloned.
+        source_index.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    }
     let mut bodies = Vec::new();
     for owner in metadata
         .iter()
         .filter(|source| source.family == FORM_FAMILY)
     {
-        let form_xml_path = format!("{}/{FORM_BODY_XML}", owner.owner_directory);
-        let module_path = format!("{}/{FORM_BODY_MODULE}", owner.owner_directory);
-        let form_xml_index = index_by_path.get(form_xml_path.as_str()).copied().ok_or(
-            BootstrapCompileError::MissingFormBody {
-                path: owner.path.clone(),
-                expected: form_xml_path.clone(),
-            },
+        check().map_err(resource_error)?;
+        let form_xml_path = source_text(
+            format_args!("{}/{FORM_BODY_XML}", owner.owner_directory),
+            policy,
+            check,
         )?;
-        let module_index = index_by_path.get(module_path.as_str()).copied();
-        consumed_indexes.insert(form_xml_index);
+        let module_path = source_text(
+            format_args!("{}/{FORM_BODY_MODULE}", owner.owner_directory),
+            policy,
+            check,
+        )?;
+        let form_xml_index =
+            match find_source_path(&bounded_index, &source_index, form_xml_path.as_str()) {
+                Some(index) => index,
+                None => {
+                    return Err(BootstrapCompileError::MissingFormBody {
+                        path: source_copy(&owner.path, policy, check)?,
+                        expected: form_xml_path,
+                    });
+                }
+            };
+        let module_index = find_source_path(&bounded_index, &source_index, module_path.as_str());
+        consumed_indexes.insert(form_xml_index, check)?;
         if let Some(index) = module_index {
-            consumed_indexes.insert(index);
+            consumed_indexes.insert(index, check)?;
         }
+        reserve_source(&mut bodies, 1, "bootstrap form body records", policy, check)?;
         bodies.push(FormBodySource {
             form_uuid: owner.uuid,
             form_xml_path,
@@ -1435,6 +1730,21 @@ fn resolve_form_bodies(
         });
     }
     Ok(bodies)
+}
+
+fn find_source_path(
+    bounded: &Option<BTreeMap<&str, usize>>,
+    source: &[(&str, usize)],
+    path: &str,
+) -> Option<usize> {
+    if let Some(index) = bounded {
+        index.get(path).copied()
+    } else {
+        source
+            .binary_search_by(|entry| entry.0.cmp(path))
+            .ok()
+            .map(|index| source[index].1)
+    }
 }
 
 /// Compiles one managed-form body row through the existing base-free packer.
@@ -1477,9 +1787,19 @@ fn compile_form_body(
         message: error.to_string(),
     })?;
     let outcome = StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check).map_err(
-        |error| BootstrapCompileError::FormBody {
-            path: body.form_xml_path.clone(),
-            message: error.to_string(),
+        |error| {
+            let error = if policy == SourceOperationPolicy::Source {
+                match take_patch(error) {
+                    Ok(error) => return resource_error(error),
+                    Err(error) => error,
+                }
+            } else {
+                error
+            };
+            BootstrapCompileError::FormBody {
+                path: body.form_xml_path.clone(),
+                message: error.to_string(),
+            }
         },
     )?;
     Ok(StoragePatchEntry::new(
@@ -1493,6 +1813,21 @@ fn compile_form_body(
         ),
         outcome,
     ))
+}
+
+fn source_owner_directory(
+    path: &str,
+    family: &str,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, BootstrapCompileError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(owner_directory(path, family));
+    }
+    if family == "Configuration" {
+        return Ok(String::new());
+    }
+    source_copy(path.strip_suffix(".xml").unwrap_or(path), policy, check)
 }
 
 fn owner_directory(path: &str, family: &str) -> String {
@@ -1510,7 +1845,7 @@ fn relative_to_owner<'a>(path: &'a str, owner: &str) -> Option<&'a str> {
     path.strip_prefix(owner)?.strip_prefix('/')
 }
 
-fn metadata_family(document: &XmlDocument) -> Option<String> {
+fn metadata_family(document: &XmlDocument) -> Option<&str> {
     let mut elements = document.root().children().iter().filter_map(|node| {
         if let XmlNode::Element(element) = node {
             Some(element)
@@ -1518,7 +1853,7 @@ fn metadata_family(document: &XmlDocument) -> Option<String> {
             None
         }
     });
-    let family = elements.next()?.name().local().to_owned();
+    let family = elements.next()?.name().local();
     elements.next().is_none().then_some(family)
 }
 
@@ -1558,6 +1893,102 @@ fn validate_configuration_children(
     Ok(())
 }
 
+fn validate_configuration_children_with_policy(
+    canonical: &CanonicalConfiguration,
+    expected: &[ConfigurationChildReference],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), BootstrapCompileError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return validate_configuration_children(canonical, expected);
+    }
+    let mut wanted = Vec::new();
+    reserve_source(
+        &mut wanted,
+        expected.len(),
+        "bootstrap expected children",
+        policy,
+        check,
+    )?;
+    for child in expected {
+        check().map_err(resource_error)?;
+        wanted.push((child.family.as_str(), child.name.as_str()));
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut present = HashSet::new();
+    for object in canonical
+        .objects()
+        .iter()
+        .filter(|object| object.owner().is_none() && object.kind().as_str() != "Configuration")
+    {
+        check().map_err(resource_error)?;
+        let name = object_name(object).ok_or_else(|| {
+            BootstrapCompileError::InvalidConfiguration(
+                "top-level metadata object has no textual Name".to_owned(),
+            )
+        })?;
+        let reference = (object.kind().as_str(), name);
+        present.try_reserve(1).map_err(|error| {
+            resource_error(super::root::allocation(
+                "bootstrap actual child membership",
+                error,
+            ))
+        })?;
+        if !present.insert(reference) {
+            return Err(BootstrapCompileError::DuplicateConfigurationChild {
+                family: source_copy(reference.0, policy, check)?,
+                name: source_copy(reference.1, policy, check)?,
+            });
+        }
+    }
+    let mut actual = Vec::new();
+    reserve_source(
+        &mut actual,
+        present.len(),
+        "bootstrap actual children",
+        policy,
+        check,
+    )?;
+    for reference in present {
+        check().map_err(resource_error)?;
+        actual.push(reference);
+    }
+    actual.sort_unstable();
+    if wanted != actual {
+        return Err(BootstrapCompileError::ConfigurationInventoryMismatch {
+            missing: child_difference(&wanted, &actual, check)?,
+            extra: child_difference(&actual, &wanted, check)?,
+        });
+    }
+    check().map_err(resource_error)
+}
+fn child_difference(
+    left: &[(&str, &str)],
+    right: &[(&str, &str)],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<String>, BootstrapCompileError> {
+    let mut labels = Vec::new();
+    for &(family, name) in left {
+        check().map_err(resource_error)?;
+        if right.binary_search(&(family, name)).is_err() {
+            reserve_source(
+                &mut labels,
+                1,
+                "bootstrap child differences",
+                SourceOperationPolicy::Source,
+                check,
+            )?;
+            labels.push(source_text(
+                format_args!("{family}.{name}"),
+                SourceOperationPolicy::Source,
+                check,
+            )?);
+        }
+    }
+    Ok(labels)
+}
+
 fn object_name(object: &CanonicalObject) -> Option<&str> {
     object
         .properties()
@@ -1575,6 +2006,24 @@ fn project_configuration(
     extension_overlay: bool,
     source_dialect: &str,
 ) -> Result<ConfigurationProjection, BootstrapCompileError> {
+    project_configuration_with_policy(
+        document,
+        target_compatibility,
+        extension_overlay,
+        source_dialect,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+fn project_configuration_with_policy(
+    document: &XmlDocument,
+    target_compatibility: u32,
+    extension_overlay: bool,
+    source_dialect: &str,
+    operation_policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<ConfigurationProjection, BootstrapCompileError> {
+    check().map_err(resource_error)?;
     let configuration = only_child_element(document.root(), "MetaDataObject")?;
     if configuration.name().local() != "Configuration" {
         return Err(BootstrapCompileError::InvalidConfiguration(
@@ -1791,22 +2240,46 @@ fn project_configuration(
 
     let mut children = Vec::new();
     if let Some(child_objects) = named_child(configuration, "ChildObjects")? {
-        for child in child_elements(child_objects)? {
-            let name = simple_text(child)?;
+        for child in source_child_elements(child_objects, operation_policy, check)? {
+            let name = source_simple_text(child, operation_policy, check)?;
             if name.is_empty() {
                 return Err(BootstrapCompileError::InvalidConfiguration(format!(
                     "Configuration child `{}` has an empty name",
                     child.name().local()
                 )));
             }
+            reserve_source(
+                &mut children,
+                1,
+                "bootstrap declared children",
+                operation_policy,
+                check,
+            )?;
             children.push(ConfigurationChildReference {
-                family: child.name().local().to_owned(),
+                family: source_copy(child.name().local(), operation_policy, check)?,
                 name,
             });
         }
     }
-    let unique = children.iter().cloned().collect::<BTreeSet<_>>();
-    if unique.len() != children.len() {
+    let duplicate = if operation_policy == SourceOperationPolicy::Bounded {
+        children.iter().cloned().collect::<BTreeSet<_>>().len() != children.len()
+    } else {
+        let mut unique = Vec::new();
+        reserve_source(
+            &mut unique,
+            children.len(),
+            "bootstrap declared child uniqueness",
+            operation_policy,
+            check,
+        )?;
+        for child in &children {
+            check().map_err(resource_error)?;
+            unique.push((child.family.as_str(), child.name.as_str()));
+        }
+        unique.sort_unstable();
+        unique.windows(2).any(|pair| pair[0] == pair[1])
+    };
+    if duplicate {
         return Err(BootstrapCompileError::InvalidConfiguration(
             "Configuration ChildObjects contains a duplicate family/name reference".to_owned(),
         ));
@@ -2075,6 +2548,83 @@ fn child_elements(element: &XmlElement) -> Result<Vec<&XmlElement>, BootstrapCom
     Ok(elements)
 }
 
+fn source_child_elements<'a>(
+    element: &'a XmlElement,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<&'a XmlElement>, BootstrapCompileError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return child_elements(element);
+    }
+    let mut elements = Vec::new();
+    for node in element.children() {
+        check().map_err(resource_error)?;
+        match node {
+            XmlNode::Element(child) => {
+                reserve_source(
+                    &mut elements,
+                    1,
+                    "bootstrap XML child references",
+                    policy,
+                    check,
+                )?;
+                elements.push(child);
+            }
+            XmlNode::Text(text) if text.value().trim().is_empty() => {}
+            XmlNode::Comment(_) => {}
+            XmlNode::Text(_) | XmlNode::CData(_) => {
+                return Err(BootstrapCompileError::InvalidConfiguration(format!(
+                    "element `{}` contains mixed text",
+                    element.name().local()
+                )));
+            }
+            XmlNode::ProcessingInstruction(_) | XmlNode::DocType(_) => {
+                return Err(BootstrapCompileError::InvalidConfiguration(format!(
+                    "element `{}` contains unsupported markup",
+                    element.name().local()
+                )));
+            }
+        }
+    }
+    Ok(elements)
+}
+fn source_simple_text(
+    element: &XmlElement,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, BootstrapCompileError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return simple_text(element);
+    }
+    use std::fmt::Write as _;
+    let mut value = super::root::CheckedText::new(check);
+    for node in element.children() {
+        match node {
+            XmlNode::Text(text) => value
+                .write_str(text.value())
+                .expect("checked text retains its first error"),
+            XmlNode::CData(text) => value
+                .write_str(text.value())
+                .expect("checked text retains its first error"),
+            XmlNode::Comment(_) => {}
+            XmlNode::Element(child) => {
+                return Err(BootstrapCompileError::InvalidConfiguration(format!(
+                    "simple element `{}` contains nested `{}`",
+                    element.name().local(),
+                    child.name().local()
+                )));
+            }
+            XmlNode::ProcessingInstruction(_) | XmlNode::DocType(_) => {
+                return Err(BootstrapCompileError::InvalidConfiguration(format!(
+                    "simple element `{}` contains unsupported markup",
+                    element.name().local()
+                )));
+            }
+        }
+    }
+    value.finish().map_err(resource_error)
+}
+
 fn simple_text(element: &XmlElement) -> Result<String, BootstrapCompileError> {
     let mut value = String::new();
     for node in element.children() {
@@ -2107,11 +2657,169 @@ fn profile_error(scope: &str, error: impl Display) -> BootstrapCompileError {
     }
 }
 
+fn is_resource(error: &StorageBuildError) -> bool {
+    matches!(
+        error,
+        StorageBuildError::Interrupted(_)
+            | StorageBuildError::AllocationFailed { .. }
+            | StorageBuildError::RetainedByteCountOverflow
+    )
+}
+fn take_storage(error: StorageBuildError) -> Result<StorageBuildError, StorageBuildError> {
+    if is_resource(&error) {
+        Ok(error)
+    } else {
+        Err(error)
+    }
+}
+fn take_patch(error: StoragePatchBuildError) -> Result<StorageBuildError, StoragePatchBuildError> {
+    match error {
+        StoragePatchBuildError::Storage(error) => {
+            take_storage(error).map_err(StoragePatchBuildError::Storage)
+        }
+        StoragePatchBuildError::RetainedByteCountOverflow => {
+            Ok(StorageBuildError::RetainedByteCountOverflow)
+        }
+        error => Err(error),
+    }
+}
+trait ResourceCause: Display + Sized {
+    fn into_resource(self) -> Result<StorageBuildError, Self>;
+}
+macro_rules! family_resource_cause {
+    ($($error:ty),+ $(,)?) => {$ (
+        impl ResourceCause for $error {
+            fn into_resource(self) -> Result<StorageBuildError, Self> {
+                match self {
+                    Self::Storage(error) => take_storage(error).map_err(Self::Storage),
+                    Self::Patch(error) => take_patch(error).map_err(Self::Patch),
+                    error => Err(error),
+                }
+            }
+        }
+    )+};
+}
+family_resource_cause!(
+    super::families::assets::AssetCodecError,
+    super::families::catalog::BusinessObjectBuildError,
+    super::families::r#enum::UtilityBuildError,
+    super::families::commands::CommandMetadataBuildError,
+    super::families::form::FormMetadataBuildError,
+    super::families::modules::CommonModuleBuildError,
+    super::families::simple::SimpleMetadataBuildError,
+    super::families::services::ServiceMetadataBuildError,
+);
+impl ResourceCause for super::graph::BootstrapGraphError {
+    fn into_resource(self) -> Result<StorageBuildError, Self> {
+        match self {
+            Self::Storage(error) => take_storage(error).map_err(Self::Storage),
+            error => Err(error),
+        }
+    }
+}
+impl ResourceCause for super::identity::BootstrapIdentityError {
+    fn into_resource(self) -> Result<StorageBuildError, Self> {
+        match self {
+            Self::Storage(error) => take_storage(error).map_err(Self::Storage),
+            error => Err(error),
+        }
+    }
+}
+impl ResourceCause for super::root::SpecialEntryBuildError {
+    fn into_resource(self) -> Result<StorageBuildError, Self> {
+        match self {
+            Self::Storage(error) => take_storage(error).map_err(Self::Storage),
+            Self::Patch(error) => take_patch(error).map_err(Self::Patch),
+            Self::Graph(error) => error.into_resource().map_err(Self::Graph),
+            error => Err(error),
+        }
+    }
+}
+fn patch_error(
+    error: impl Into<StoragePatchBuildError>,
+    policy: SourceOperationPolicy,
+) -> BootstrapCompileError {
+    let error = error.into();
+    let error = if policy == SourceOperationPolicy::Source {
+        match take_patch(error) {
+            Ok(error) => return resource_error(error),
+            Err(error) => error,
+        }
+    } else {
+        error
+    };
+    BootstrapCompileError::Patch(error.to_string())
+}
+fn preflight_error(
+    error: StoragePatchOperationError,
+    policy: SourceOperationPolicy,
+) -> BootstrapCompileError {
+    match error {
+        StoragePatchOperationError::Build(error) => patch_error(error, policy),
+        error => BootstrapCompileError::Patch(error.to_string()),
+    }
+}
+fn asset_error(
+    error: super::families::assets::AssetCodecError,
+    path: &str,
+    policy: SourceOperationPolicy,
+) -> BootstrapCompileError {
+    let error = if policy == SourceOperationPolicy::Source {
+        match error.into_resource() {
+            Ok(error) => return resource_error(error),
+            Err(error) => error,
+        }
+    } else {
+        error
+    };
+    BootstrapCompileError::Asset {
+        path: path.to_owned(),
+        message: error.to_string(),
+    }
+}
+fn graph_error(
+    error: super::graph::BootstrapGraphError,
+    policy: SourceOperationPolicy,
+) -> BootstrapCompileError {
+    let error = if policy == SourceOperationPolicy::Source {
+        match error.into_resource() {
+            Ok(error) => return resource_error(error),
+            Err(error) => error,
+        }
+    } else {
+        error
+    };
+    BootstrapCompileError::Graph(error.to_string())
+}
+fn identity_error(
+    error: super::identity::BootstrapIdentityError,
+    policy: SourceOperationPolicy,
+) -> BootstrapCompileError {
+    let error = if policy == SourceOperationPolicy::Source {
+        match error.into_resource() {
+            Ok(error) => return resource_error(error),
+            Err(error) => error,
+        }
+    } else {
+        error
+    };
+    BootstrapCompileError::Identity(error.to_string())
+}
+
 fn compiler_error(
     family: &str,
     uuid: Option<ObjectUuid>,
-    error: impl Display,
+    error: impl ResourceCause,
+    policy: SourceOperationPolicy,
 ) -> BootstrapCompileError {
+    let error = if policy == SourceOperationPolicy::Source {
+        match error.into_resource() {
+            Ok(error) => return resource_error(error),
+            Err(error) => error,
+        }
+    } else {
+        error
+    };
     BootstrapCompileError::Compiler {
         family: family.to_owned(),
         uuid,
@@ -2121,6 +2829,8 @@ fn compiler_error(
 
 #[derive(Debug)]
 pub enum BootstrapCompileError {
+    /// A checked operation failed without classifying valid input as malformed.
+    Operation(StorageBuildError),
     SourceTree(String),
     SourceProfile(String),
     MissingTargetCoordinate(&'static str),
@@ -2231,6 +2941,8 @@ impl BootstrapCompileError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::Operation(StorageBuildError::Interrupted(_)) => "operation_interrupted",
+            Self::Operation(_) => "resource_exhausted",
             Self::SourceTree(_) => "source_tree_invalid",
             Self::SourceProfile(_) => "source_profile_invalid",
             Self::MissingTargetCoordinate(_) => "missing_target_coordinate",
@@ -2335,6 +3047,7 @@ impl BootstrapCompileError {
 impl Display for BootstrapCompileError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Operation(error) => write!(formatter, "source operation failed: {error}"),
             Self::SourceTree(message) => write!(formatter, "invalid source tree: {message}"),
             Self::SourceProfile(message) => write!(formatter, "invalid source profile: {message}"),
             Self::MissingTargetCoordinate(axis) => {
@@ -2466,7 +3179,14 @@ fn render_child(child: &ConfigurationChildReference) -> String {
     format!("{}.{}", child.family, child.name)
 }
 
-impl Error for BootstrapCompileError {}
+impl Error for BootstrapCompileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Operation(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2559,18 +3279,164 @@ mod tests {
     }
 
     #[test]
-    fn review_source_bootstrap_preserves_typed_resource_and_interruption_causes() {
-        fn cause(error: &(dyn std::error::Error + 'static)) -> Option<&StorageBuildError> {
+    fn review_every_source_checkpoint_preserves_resource_discriminator_and_cause() {
+        fn has_storage(error: &(dyn Error + 'static)) -> bool {
             let mut current = Some(error);
-            while let Some(error) = current { if let Some(storage) = error.downcast_ref::<StorageBuildError>() { return Some(storage); } current = error.source(); }
+            while let Some(error) = current {
+                if error.downcast_ref::<StorageBuildError>().is_some() {
+                    return true;
+                }
+                current = error.source();
+            }
+            false
+        }
+        let profile = target_profile();
+        for overlay in [false, true] {
+            let tree = if overlay {
+                adopted_module_tree(Vec::new())
+            } else {
+                full_tree()
+            };
+            let mut count = 0;
+            let run = |check: &mut dyn FnMut() -> Result<(), StorageBuildError>| {
+                if overlay {
+                    compile_extension_module_overlay_with_policy(
+                        &tree,
+                        &profile,
+                        SourceOperationPolicy::Source,
+                        check,
+                    )
+                } else {
+                    compile_bootstrap_source_tree_with_policy(
+                        &tree,
+                        XmlDialect::parse("2.20").unwrap(),
+                        &profile,
+                        SourceOperationPolicy::Source,
+                        check,
+                    )
+                }
+            };
+            run(&mut || {
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+            for stop in 1..=count {
+                let mut calls = 0;
+                let error = run(&mut || {
+                    calls += 1;
+                    if calls == stop {
+                        Err(StorageBuildError::Interrupted(
+                            "checkpoint cancellation".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .expect_err("a checked interruption cannot be discarded");
+                assert_eq!(
+                    error.code(),
+                    "operation_interrupted",
+                    "overlay={overlay}, checkpoint={stop}/{count}: {error}"
+                );
+                assert!(has_storage(&error), "lost typed cause at {stop}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn review_source_child_inventory_preserves_lexical_differences_and_duplicate_refusal() {
+        let profile = target_profile();
+        let changed = CONFIGURATION.replace(
+            "<CommonModule>Portable</CommonModule>",
+            "<CommonModule>Zed</CommonModule><CommonModule>Alpha</CommonModule>",
+        );
+        let tree = SourceTree::new(vec![
+            entry("Configuration.xml", changed.as_bytes()),
+            entry("CommonModules/Portable.xml", COMMON_MODULE.as_bytes()),
+        ])
+        .unwrap();
+        let bounded =
+            compile_bootstrap_source_tree(&tree, XmlDialect::parse("2.20").unwrap(), &profile)
+                .unwrap_err();
+        let source = compile_bootstrap_source_tree_with_policy(
+            &tree,
+            XmlDialect::parse("2.20").unwrap(),
+            &profile,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(source.code(), bounded.code());
+        assert_eq!(source.expected(), bounded.expected());
+        assert_eq!(source.actual(), bounded.actual());
+        assert_eq!(
+            source.expected().as_deref(),
+            Some("missing: CommonModule.Alpha, CommonModule.Zed")
+        );
+        let duplicate = CONFIGURATION.replace(
+            "<CommonModule>Portable</CommonModule>",
+            "<CommonModule>Portable</CommonModule><CommonModule>Portable</CommonModule>",
+        );
+        let document = XmlReader::from_slice(duplicate.as_bytes()).unwrap();
+        let bounded = project_configuration(&document, 80_327, false, "2.20").unwrap_err();
+        let source = project_configuration_with_policy(
+            &document,
+            80_327,
+            false,
+            "2.20",
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(source.code(), bounded.code());
+        assert_eq!(source.to_string(), bounded.to_string());
+    }
+
+    #[test]
+    fn review_source_bootstrap_preserves_typed_resource_and_interruption_causes() {
+        fn cause<'a>(
+            error: &'a (dyn std::error::Error + 'static),
+        ) -> Option<&'a StorageBuildError> {
+            let mut current = Some(error);
+            while let Some(error) = current {
+                if let Some(storage) = error.downcast_ref::<StorageBuildError>() {
+                    return Some(storage);
+                }
+                current = error.source();
+            }
             None
         }
         for interrupted in [true, false] {
-            let error = compile_bootstrap_source_tree_with_policy(&full_tree(), XmlDialect::parse("2.20").unwrap(), &target_profile(), SourceOperationPolicy::Source, &mut || {
-                Err(if interrupted { StorageBuildError::Interrupted("typed bootstrap cancellation".into()) } else { StorageBuildError::AllocationFailed { resource: "bootstrap probe", reason: "controlled allocation".into() } })
-            }).unwrap_err();
-            assert_eq!(error.code(), if interrupted { "operation_interrupted" } else { "resource_exhausted" });
-            assert!(cause(&error).is_some(), "resource cause was reduced to text: {error}");
+            let error = compile_bootstrap_source_tree_with_policy(
+                &full_tree(),
+                XmlDialect::parse("2.20").unwrap(),
+                &target_profile(),
+                SourceOperationPolicy::Source,
+                &mut || {
+                    Err(if interrupted {
+                        StorageBuildError::Interrupted("typed bootstrap cancellation".into())
+                    } else {
+                        StorageBuildError::AllocationFailed {
+                            resource: "bootstrap probe",
+                            reason: "controlled allocation".into(),
+                        }
+                    })
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.code(),
+                if interrupted {
+                    "operation_interrupted"
+                } else {
+                    "resource_exhausted"
+                }
+            );
+            assert!(
+                cause(&error).is_some(),
+                "resource cause was reduced to text: {error}"
+            );
         }
     }
 
@@ -3164,7 +4030,17 @@ EndProcedure",
 
     #[test]
     fn managed_form_occupies_its_own_metadata_and_body_rows() {
+        let source_tree = SourceTree::new(form_tree_entries()).unwrap();
+        let checked = compile_bootstrap_source_tree_with_policy(
+            &source_tree,
+            XmlDialect::parse("2.20").unwrap(),
+            &target_profile(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
         let compilation = compile_form_tree(form_tree_entries()).unwrap();
+        assert_eq!(checked, compilation);
         assert_eq!(compilation.source_files(), 5);
         assert_eq!(compilation.metadata_files(), 3);
         // `Ext/Form.xml` plus `Ext/Form/Module.bsl` feed the single body row.

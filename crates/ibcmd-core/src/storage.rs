@@ -1944,6 +1944,7 @@ impl StoragePatch {
         &self,
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Sha256Digest, StoragePatchBuildError> {
+        check()?;
         let mut hasher = Sha256::new();
         hasher.update(b"ibcmd-storage-patch-v1\0");
         let count = u64::try_from(self.entries.len())
@@ -1954,6 +1955,7 @@ impl StoragePatch {
             entry.target.hash_into_checked(&mut hasher, check)?;
             entry.outcome.hash_into_checked(&mut hasher, check)?;
         }
+        check()?;
         Ok(digest_from_hasher(hasher))
     }
 
@@ -1961,6 +1963,7 @@ impl StoragePatch {
         &self,
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<(), StoragePatchOperationError> {
+        check()?;
         let mut blockers = Vec::new();
         for entry in &self.entries {
             check()?;
@@ -1986,6 +1989,7 @@ impl StoragePatch {
                 })?;
             blockers.push(blocker);
         }
+        check()?;
         if blockers.is_empty() {
             Ok(())
         } else {
@@ -1999,6 +2003,7 @@ impl StoragePatch {
         self,
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Vec<CompiledStoragePatchEntry>, StoragePatchOperationError> {
+        check()?;
         self.preflight_checked(check)?;
         let mut entries = Vec::new();
         entries
@@ -2017,6 +2022,7 @@ impl StoragePatch {
                 payload,
             });
         }
+        check()?;
         Ok(entries)
     }
     /// Validates source-owned entries against the shared exact patch invariants.
@@ -2025,10 +2031,14 @@ impl StoragePatch {
         policy: SourceOperationPolicy,
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Self, StoragePatchBuildError> {
+        check()?;
         if policy == SourceOperationPolicy::Bounded {
-            return Self::new(entries);
+            let patch = Self::new(entries)?;
+            check()?;
+            return Ok(patch);
         }
         validate_patch_with_policy(&entries, None, None, check)?;
+        check()?;
         Ok(Self { entries })
     }
     /// Validates a patch without sorting or otherwise changing supplied order.
@@ -2180,6 +2190,7 @@ fn validate_patch_with_policy(
     maximum_retained_bytes: Option<usize>,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<(), StoragePatchBuildError> {
+    check()?;
     if let Some(maximum_entries) = maximum_entries
         && entries.len() > maximum_entries
     {
@@ -2241,6 +2252,7 @@ fn validate_patch_with_policy(
             maximum_retained_bytes.unwrap_or(usize::MAX),
         )?;
     }
+    check()?;
     Ok(())
 }
 
