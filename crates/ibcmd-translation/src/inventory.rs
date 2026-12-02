@@ -218,14 +218,7 @@ pub(crate) fn preview_selected(
         let Some(resource) = physical.remove(file.path()) else {
             let raw = file.path().as_str();
             let scope_path = raw.strip_prefix("src/").unwrap_or(raw);
-            let unsupported_asset = scope_path.rsplit('/').next().is_some_and(|name| {
-                name.starts_with("Template.") || name == "Help.xml" || name == "Help.help"
-            }) || scope_path.split('/').any(|part| part == "Help");
-            if (unsupported_asset
-                || matches!(
-                    file.kind(),
-                    SourceKind::Module | SourceKind::Form | SourceKind::Template
-                ))
+            if let Some(detail) = unmapped_resource_detail(options.format, scope_path, file.kind())
                 && in_scope(scope_path, options.scopes)
             {
                 entries.push(file_diagnostic(
@@ -233,7 +226,7 @@ pub(crate) fn preview_selected(
                     file.path(),
                     file.path().as_str(),
                     PreviewStatus::Unsupported,
-                    "resource layout has no dictionary address",
+                    detail,
                 ));
             }
             continue;
@@ -454,6 +447,39 @@ fn in_scope(context: &str, scopes: &[&str]) -> bool {
                     .strip_prefix(scope)
                     .is_some_and(|rest| rest.starts_with('/'))
         })
+}
+
+fn unmapped_resource_detail(
+    format: TranslationSourceFormat,
+    path: &str,
+    kind: SourceKind,
+) -> Option<&'static str> {
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let help = match format {
+        TranslationSourceFormat::Edt => {
+            let has_help_owner = |owner: &str| owner == "Configuration" || owner.contains('/');
+            name == "Help.help"
+                || (name.ends_with(".html") || name.ends_with(".xhtml"))
+                    && directory.strip_suffix("/Help").is_some_and(has_help_owner)
+                || path
+                    .split_once("/Help/_files/")
+                    .is_some_and(|(owner, _)| has_help_owner(owner))
+        }
+        TranslationSourceFormat::DesignerXml => {
+            (name == "Help.xml" && (directory == "Ext" || directory.ends_with("/Ext")))
+                || path.starts_with("Ext/Help/")
+                || path.contains("/Ext/Help/")
+        }
+    };
+    if help {
+        return Some("help content has no dictionary address");
+    }
+    let template_directory = path.starts_with("CommonTemplates/") || path.contains("/Templates/");
+    if kind == SourceKind::Template || template_directory && name.starts_with("Template.") {
+        return Some("template content has no dictionary address");
+    }
+    matches!(kind, SourceKind::Module | SourceKind::Form)
+        .then_some("resource layout has no dictionary address")
 }
 
 fn nested_metadata_directory(context: &str, collection: &str) -> String {
