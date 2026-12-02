@@ -503,7 +503,44 @@ fn scrub<T: Copy + Default>(buffer: &mut [T]) {
     }
 }
 
-fn checked(hr: HRESULT, operation: &str) -> Result<()> {
-    ensure!(hr == 0, "{operation}: HRESULT 0x{:08X}", hr as u32);
+#[derive(Debug)]
+pub(super) struct ComStatus {
+    operation: &'static str,
+    hresult: HRESULT,
+}
+
+impl std::fmt::Display for ComStatus {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "{}: HRESULT 0x{:08X}",
+            self.operation, self.hresult as u32
+        )
+    }
+}
+
+impl std::error::Error for ComStatus {}
+
+fn checked(hresult: HRESULT, operation: &'static str) -> Result<()> {
+    ensure!(hresult == 0, ComStatus { operation, hresult });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_authentication_hresult_exposes_only_protocol_label_and_status() {
+        let error = checked(
+            0x80004005_u32 as HRESULT,
+            "infobase administrative authentication refused",
+        )
+        .unwrap_err()
+        .context("password must not be visible");
+        assert_eq!(
+            super::super::retained_diagnostic(&error).as_deref(),
+            Some("infobase administrative authentication refused: HRESULT 0x80004005")
+        );
+    }
 }

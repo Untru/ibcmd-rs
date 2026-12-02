@@ -819,6 +819,13 @@ pub fn retained_diagnostic(error: &anyhow::Error) -> Option<String> {
     if let Some(listener) = listener_diagnostic(error) {
         return Some(listener);
     }
+    if let Some(census) = error.downcast_ref::<CensusCollectorFailure>() {
+        return Some(census.to_string());
+    }
+    #[cfg(windows)]
+    if let Some(com) = error.downcast_ref::<infobase_com::ComStatus>() {
+        return Some(com.to_string());
+    }
     const DEADLINE_LABELS: &[&str] = &[
         "managed child deadline; no signal sent",
         "managed startup deadline expired; no admission or next command",
@@ -846,6 +853,33 @@ pub fn retained_diagnostic(error: &anyhow::Error) -> Option<String> {
         (
             "managed infobase read confirmation",
             "infobase read confirmation",
+        ),
+        (
+            "owned infobase worker changed during administrative read",
+            "infobase read worker identity",
+        ),
+        ("original COM read response shape", "infobase COM receipt"),
+        (
+            "managed infobase authenticated physical readback",
+            "infobase physical target readback",
+        ),
+        ("managed load target drift", "load target identity"),
+        (
+            "managed load post-authentication census",
+            "load post-authentication census",
+        ),
+        (
+            "managed load post-authentication target inventory",
+            "load post-authentication target inventory",
+        ),
+        (
+            "managed load thin-client authority",
+            "load thin-client authority",
+        ),
+        ("managed load thin-client image", "load thin-client image"),
+        (
+            "managed load thin-client admission",
+            "load thin-client admission",
         ),
         ("owned shutdown attestation", "cold attestation"),
         (
@@ -1191,23 +1225,27 @@ impl OwnedRuntime for NativeRuntime {
             .as_ref()
             .is_some_and(|protected| protected.thin_client.is_some())
         {
-            let current = self.observe()?;
-            require_sole_target_inventory(&current, &self.binding, &self.admitted_load)?;
+            let current = self
+                .observe()
+                .context("managed load post-authentication census")?;
+            require_sole_target_inventory(&current, &self.binding, &self.admitted_load)
+                .context("managed load post-authentication target inventory")?;
             let protected = self
                 .protected
                 .as_mut()
-                .context("protected managed startup missing")?;
+                .context("managed load thin-client authority")?;
             let client = protected
                 .thin_client
                 .as_ref()
-                .context("pinned managed client missing")?;
-            client.check()?;
+                .context("managed load thin-client authority")?;
+            client.check().context("managed load thin-client image")?;
             let client_ports = [self.options.cluster_port]
                 .into_iter()
                 .chain(self.options.worker_first..=self.options.worker_last);
             protected
                 .network
-                .admit_thin_client(client_ports, &client.path)?;
+                .admit_thin_client(client_ports, &client.path)
+                .context("managed load thin-client admission")?;
         }
         Ok(())
     }
@@ -1843,7 +1881,9 @@ impl NativeRuntime {
         let infobase_com::Outcome::Read(receipt) = result? else {
             bail!("original COM read response shape");
         };
-        receipt.require_target(&self.options.database_server, &self.binding.database)?;
+        receipt
+            .require_target(&self.options.database_server, &self.binding.database)
+            .context("managed infobase authenticated physical readback")?;
         Ok(receipt)
     }
 
@@ -3799,6 +3839,38 @@ mod tests {
             retained_diagnostic(&error).as_deref(),
             Some("protected listener PID 73 port 19544 during second CIM: unproved birth")
         );
+    }
+
+    #[test]
+    fn retained_load_reasons_distinguish_boundaries_without_exposing_sources() {
+        for (boundary, expected) in [
+            (
+                "managed infobase authenticated physical readback",
+                "infobase physical target readback",
+            ),
+            (
+                "managed load post-authentication census",
+                "load post-authentication census",
+            ),
+            (
+                "managed load post-authentication target inventory",
+                "load post-authentication target inventory",
+            ),
+            ("managed load thin-client image", "load thin-client image"),
+            (
+                "managed load thin-client admission",
+                "load thin-client admission",
+            ),
+        ] {
+            let error =
+                anyhow::Error::msg(String::from("private SQL credential")).context(boundary);
+            assert_eq!(
+                retained_diagnostic(&error),
+                Some(format!("{expected} unproved"))
+            );
+        }
+        let unknown = anyhow::Error::msg(String::from("untrusted infobase load message"));
+        assert!(retained_diagnostic(&unknown).is_none());
     }
 
     #[test]
