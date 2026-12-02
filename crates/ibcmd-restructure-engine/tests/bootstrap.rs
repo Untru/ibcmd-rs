@@ -18,6 +18,8 @@ mod common_commands;
 mod common_resources;
 #[path = "bootstrap/enumerations.rs"]
 mod enumerations;
+#[path = "bootstrap/filter_criteria.rs"]
+mod filter_criteria;
 #[path = "bootstrap/generated_types.rs"]
 mod generated_types;
 #[path = "bootstrap/registry_identity.rs"]
@@ -323,6 +325,10 @@ fn member_source_input(
             &mut files,
             properties,
         );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.filter_criteria {
+        filter_criteria::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1731,6 +1737,7 @@ struct MemberSource {
     command_group_cohort: Option<bool>,
     common_command_cohort: Option<bool>,
     command_module: bool,
+    filter_criteria: Option<filter_criteria::Mode>,
 }
 
 #[test]

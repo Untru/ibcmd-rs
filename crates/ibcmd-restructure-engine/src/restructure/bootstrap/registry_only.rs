@@ -14,7 +14,7 @@ use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     common::{Header, validate_registry_identity},
     compile_descriptor,
-    export::{ExportContext, decode_object, object_names, write_document},
+    export::{ExportContext, ObjectNames, decode_object, object_names, write_document},
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
     xml::MetadataXml,
 };
@@ -22,6 +22,7 @@ use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::service_cache::{
     WebSocketClientLayout,
     command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
+    filter_service_cache,
 };
 
 use super::generated_types;
@@ -50,6 +51,7 @@ struct Candidate {
     path: PathBuf,
     xml: Arc<Vec<u8>>,
     generated: Option<generated_types::Generated>,
+    filter_names: Option<ObjectNames>,
 }
 
 pub(super) struct VerifiedDescriptor {
@@ -57,6 +59,7 @@ pub(super) struct VerifiedDescriptor {
     pub generated: Option<generated_types::Generated>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
+    pub filter: Option<super::filter_criteria::Filter>,
 }
 
 pub(super) fn verified_kind(kind: &str) -> bool {
@@ -64,6 +67,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || generated_types::Family::of_kind(kind).is_some()
         || kind == COMMAND_GROUP_KIND
         || kind == COMMON_COMMAND_KIND
+        || kind == filter_service_cache::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -158,17 +162,20 @@ pub(super) fn verify(
                     identities.uuid == *object,
                     "verified descriptor identity differs from owner"
                 );
-                let generated = if let Some(family) = generated_types::Family::of_kind(kind) {
-                    Some(generated_types::decode(family, identities)?)
-                } else {
-                    ensure!(
-                        identities.children.is_empty()
-                            && identities.types.is_empty()
-                            && identities.type_definition.is_none(),
-                        "registry-only descriptor has unrepresented children or generated types"
-                    );
-                    None
-                };
+                let (generated, filter_names) =
+                    if let Some(family) = generated_types::Family::of_kind(kind) {
+                        (Some(generated_types::decode(family, identities)?), None)
+                    } else if kind == filter_service_cache::KIND {
+                        (None, Some(identities))
+                    } else {
+                        ensure!(
+                            identities.children.is_empty()
+                                && identities.types.is_empty()
+                                && identities.type_definition.is_none(),
+                            "registry-only descriptor has unrepresented children or generated types"
+                        );
+                        (None, None)
+                    };
                 ensure!(
                     element
                         .child("ChildObjects")
@@ -182,6 +189,7 @@ pub(super) fn verify(
                     path,
                     xml,
                     generated,
+                    filter_names,
                 });
             }
         }
@@ -224,6 +232,10 @@ pub(super) fn verify(
         } else {
             None
         };
+        let filter = candidate
+            .filter_names
+            .map(|names| super::filter_criteria::decode(&candidate.xml, &header, names, &compiler))
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -233,6 +245,7 @@ pub(super) fn verify(
                         generated: candidate.generated,
                         command_group,
                         common_command,
+                        filter,
                     }
                 )
                 .is_none(),

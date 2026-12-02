@@ -7,6 +7,7 @@
 mod command_groups;
 mod common_commands;
 mod enumerations;
+mod filter_criteria;
 mod forms;
 mod generated_types;
 mod owned_forms;
@@ -290,6 +291,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut generated_owners = Vec::new();
+    let mut filter_owners = Vec::new();
     let mut command_group_owners = Vec::new();
     let mut common_command_owners = Vec::new();
     let mut physical_objects = Vec::new();
@@ -341,6 +343,11 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         flags.0 = u8::from(command.include_help_in_contents);
                         common_command_owners.try_reserve(1)?;
                         common_command_owners.push(command);
+                    }
+                    if let Some(filter) = verified.filter {
+                        flags.1 = u8::from(filter.use_standard_commands);
+                        filter_owners.try_reserve(1)?;
+                        filter_owners.push(filter);
                     }
                     (verified.header, flags)
                 }
@@ -496,6 +503,22 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             );
         }
     }
+    for filter in &filter_owners {
+        let owner = Uuid::parse_str(&filter.owner)?;
+        for slot in &filter.slots {
+            for id in [&slot.type_id, &slot.value_id] {
+                let id = Uuid::parse_str(id)?;
+                ensure!(
+                    !registry_identities.contains(&id)
+                        && !declared_identities.contains(&id)
+                        && initial_type_owners
+                            .get(&id)
+                            .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                    "initial filter generated identity aliases metadata or another owner"
+                );
+            }
+        }
+    }
     for record in &records {
         ibcmd_metadata_model::metadata_model::common::validate_registry_identity(
             &record.name,
@@ -599,6 +622,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
             generated_owners,
+            filter_owners: &filter_owners,
         },
         names.clone(),
         schema,

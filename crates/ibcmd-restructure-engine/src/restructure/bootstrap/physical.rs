@@ -44,6 +44,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
     pub generated_owners: Vec<super::generated_types::Generated>,
+    pub filter_owners: &'a [super::filter_criteria::Filter],
 }
 
 pub(super) fn build(
@@ -59,6 +60,7 @@ pub(super) fn build(
         root_row,
         enumerations,
         generated_owners,
+        filter_owners,
     } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -72,10 +74,11 @@ pub(super) fn build(
     let created = create::find_created(&image)?;
     let all = collections(root);
     if created.is_empty() && enumerations.is_empty() {
-        if !generated_owners.is_empty() {
-            if generated_owners
-                .iter()
-                .any(super::generated_types::Generated::needs_constants_name)
+        if !generated_owners.is_empty() || !filter_owners.is_empty() {
+            if !filter_owners.is_empty()
+                || generated_owners
+                    .iter()
+                    .any(super::generated_types::Generated::needs_constants_name)
             {
                 let next = names
                     .max
@@ -93,6 +96,20 @@ pub(super) fn build(
             }
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
+            if !filter_owners.is_empty() {
+                let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
+                let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
+                super::filter_criteria::append(
+                    filter_owners,
+                    &all,
+                    &mut sections,
+                    &mut table_names,
+                    &mut synonyms,
+                    service,
+                )?;
+                service.insert(rows::NAMES_TABLES, table_names.render());
+                service.insert(rows::SYNONYMS, synonyms.render());
+            }
             super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
@@ -461,6 +478,17 @@ pub(super) fn build(
                 synonyms.add_initial_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
             }
         }
+    }
+    if !filter_owners.is_empty() {
+        super::filter_criteria::append(
+            filter_owners,
+            &all,
+            &mut sections,
+            &mut table_names,
+            &mut synonyms,
+            service,
+        )?;
+        service.insert(rows::NAMES_TABLES, table_names.render());
     }
     super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     let index = ordered_type_index(sections)?;

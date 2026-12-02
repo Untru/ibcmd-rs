@@ -36,6 +36,9 @@ pub const PROPERTY_SECTIONS: &[(&str, usize)] = &[
 pub const CLASS_ORDER: &[&str] = &[
     "ExchangePlan",
     "Constant",
+    // Independent first-apply controls show filter presentations are
+    // inserted before catalog, document and enum presentations.
+    ibcmd_restructure::service_cache::filter_service_cache::KIND,
     "Catalog",
     "Document",
     "DocumentJournal",
