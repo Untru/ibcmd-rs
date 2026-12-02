@@ -1,6 +1,7 @@
 //! Storage formats and ordered lookup for 1C translation projects.
 
 mod bsl;
+mod bsl_model;
 mod inventory;
 mod properties;
 mod settings;
@@ -10,6 +11,10 @@ mod xml_apply;
 pub use bsl::{
     NstrError, NstrFinding, NstrOptions, NstrOrigin, NstrStatus, NstrTranslation, preview_nstr,
     translate_nstr,
+};
+pub use bsl_model::{
+    BslCommonModule, BslModelChange, BslModelDiagnostic, BslModelError, BslModelModule,
+    BslModelOptions, BslModelOutput, BslModelReference, translate_bsl_model,
 };
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
