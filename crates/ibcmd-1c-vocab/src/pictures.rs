@@ -317,6 +317,59 @@ pub(crate) const STANDARD_PICTURES: &[(&str, &str)] = &[
     ("270de5f0-f2df-4845-9fde-30b1ec486217", "StdPicture.QueryWizardShowChangesTables"), // 30
     ("c8a269ff-5b6d-4f42-9fa6-369d7b492aa7", "StdPicture.Rename"), // 36
     ("fafe4c1f-c265-4220-a0e1-8f82af26b72e", "StdPicture.SortList"), // 33
+    // Measured on the platform's own matrix probe (8.3.27.2214): each
+    // name is stored by this uuid and exported back by the same name.
+    ("7026a8e6-f973-4fab-88f3-1047734d787f", "StdPicture.AppearanceBoxesOneFilled"),
+    ("8c18ce73-0840-4f64-b76c-89d2356b1a41", "StdPicture.AppearanceBoxesThreeFilled"),
+    ("f164fa2a-0a20-48df-9816-e2d6cbe0aee9", "StdPicture.AppearanceBoxesTwoFilled"),
+    ("08a03482-420e-4faa-af9d-e0138c53bfff", "StdPicture.AppearanceCircleThreeFourthFilled"),
+    ("dc9b46a9-905b-4baa-9e53-4d824e291a5b", "StdPicture.AppearanceCircleTwoFourthFilled"),
+    ("e0ad5543-df7f-423c-8f59-8caf200cca0a", "StdPicture.AppearanceDashYellow"),
+    ("0880808c-5146-42b2-87a3-e5a9693ad256", "StdPicture.AppearanceDownArrowRed"),
+    ("80a31eac-8df6-49c0-ba84-b53c4631d09f", "StdPicture.AppearanceDownInclineArrowRed"),
+    ("ce1c3d6b-7825-4cac-a58c-58bac18cefc9", "StdPicture.AppearanceDownInclineArrowYellow"),
+    ("16e4a14a-f38b-453d-908a-41fb9479c3f6", "StdPicture.AppearanceFlagYellow"),
+    ("697e00c5-4a1d-4367-90e8-ddb734069ad5", "StdPicture.AppearanceRightArrowYellow"),
+    ("f8d11b3a-a72b-4ee3-ad44-d401472e4b7c", "StdPicture.AppearanceStarEmpty"),
+    ("a5d108f7-17d6-42dc-a789-45d71fb50ecd", "StdPicture.AppearanceUpArrowGray"),
+    ("0a688f53-2f13-4833-b340-c604cb1d3eb1", "StdPicture.AppearanceUpInclineArrowGreen"),
+    ("09547c21-3f15-4a6d-ba87-e5f289dc1a6d", "StdPicture.AppearanceUpInclineArrowYellow"),
+    ("80837aab-ad67-4811-9d83-88344439c721", "StdPicture.CalculationType"),
+    ("d971ec77-85e4-4e8d-a20a-8b130eedeb29", "StdPicture.CatalogObject"),
+    ("4781692b-60eb-47e4-acfb-2caf0f49e977", "StdPicture.Char"),
+    ("6d4277ee-b29b-4790-8c3c-c4f868311c96", "StdPicture.ChartOfAccountsObject"),
+    ("b58ea40e-819b-4d07-bd9f-5fbf42e01f55", "StdPicture.ChartOfCalculationTypes"),
+    ("64400154-ca4c-4a05-8028-83434fda5bef", "StdPicture.ChartOfCalculationTypesObject"),
+    ("2bfafd1e-6d07-4609-8010-6c1c605cefd2", "StdPicture.ChartOfCharacteristicTypes"),
+    ("45921467-71f2-4176-97e8-7df1d31d9e87", "StdPicture.ChartOfCharacteristicTypesObject"),
+    ("38a5a658-ec2b-4ddf-8088-c6d2169d3181", "StdPicture.ChooseTopLevel"),
+    ("66c18df5-d7a6-465e-92b5-bcc6c1032504", "StdPicture.CollaborationSystemExternalUser"),
+    ("05b8ccd1-f644-4e2e-87de-9683410c7038", "StdPicture.CollaborationSystemIntegrationUser"),
+    ("5ff5bf50-1f3c-46b6-b4ef-a4973dd610aa", "StdPicture.DataCompositionConditionalAppearanceDisabled"),
+    ("afbaed82-4b8e-4970-8ac6-97a3bff796d3", "StdPicture.DataCompositionGroupFieldsDisabled"),
+    ("c8923bc1-6ea9-456b-829f-3f979dc98420", "StdPicture.DataCompositionOrderDisabled"),
+    ("1522a72e-11d1-41e3-ba0e-e0780c4ba543", "StdPicture.DataCompositionOutputParametersDisabled"),
+    ("a0b879df-db58-4cba-b76e-9bbc4391f3d9", "StdPicture.DataCompositionSelectionDisabled"),
+    ("2209b937-6f41-4153-b1ac-ef7e170ad3a7", "StdPicture.DocumentObject"),
+    ("a55455d6-be06-4da3-9a4f-62fbefd1aded", "StdPicture.DontDisturb"),
+    ("517ed1af-55eb-42da-a1d4-a9960ef7c1f3", "StdPicture.DontNotify"),
+    ("80d1a756-13a8-4281-86cc-eaaf84da4cf9", "StdPicture.Enum"),
+    ("743cc773-12e6-4ee6-9c57-5f5800bac427", "StdPicture.ExchangePlanObject"),
+    ("32b63e58-c1fa-4f59-b874-bf4a077f816e", "StdPicture.ExternalDataSourceCubeDimensionTable"),
+    ("4eb938cb-7d69-4f3d-ac17-1f20f1212d49", "StdPicture.FindByNumber"),
+    ("4128e6b6-e4ef-48d4-a523-99dc6b613054", "StdPicture.InformationRegisterRecord"),
+    ("d08abfb8-44b6-4b0f-bad2-e235c6a718c3", "StdPicture.MessageHistory"),
+    ("ea3383df-7098-42f2-ba46-2fc891f799cb", "StdPicture.NewFolder"),
+    ("b4ea245b-70ce-4777-a321-c7eb09839643", "StdPicture.OpenFromMainServer"),
+    ("3bf7bd14-2232-4f53-b3b3-59a8c683f9b0", "StdPicture.OpenFromStandaloneServer"),
+    ("79bf535f-2256-4ebb-bb8d-c26f3dd1a3de", "StdPicture.PivotChart"),
+    ("c5501b77-0070-46e3-8ebd-f04a61eb9a73", "StdPicture.QueryWizardNestedQuery"),
+    ("49369551-39dc-4adb-8795-5ab619c6c2bd", "StdPicture.QueryWizardTempTablesGroup"),
+    ("bc61d1e7-2d40-4e93-8630-cce840bdcf99", "StdPicture.SpreadsheetShowComments"),
+    ("e7f605f9-53d4-4e07-b56a-4715dc3a3e50", "StdPicture.StartVideoconference"),
+    ("b9e2dae2-b205-4442-aee5-802cd82f5199", "StdPicture.TaskObject"),
+    ("683fc04f-e189-49b7-92a9-f835c36f5fb2", "StdPicture.ViewByOwner"),
+    ("b9cb1339-815d-4e11-84d3-aebfa5a58459", "StdPicture.Zoom"),
 ];
 
 static STANDARD_PICTURE_NAMES: LazyLock<HashMap<&'static str, &'static str>> =
@@ -339,9 +392,107 @@ pub fn standard_picture_uuid(reference: &str) -> Option<&'static str> {
         .find_map(|(uuid, name)| (*name == reference).then_some(*uuid))
 }
 
+/// The small negative codes a command record stores for the platform's own
+/// command icons. A command stores the same picture twice: once by name (the
+/// identifier table above) and once by code, so the two spaces sit together.
+pub const COMMAND_PICTURE_CODES: &[(&str, i32)] = &[
+    ("StdPicture.CheckAll", -10),
+    ("StdPicture.InputFieldClear", -2),
+    ("StdPicture.InputFieldOpen", -7),
+    ("StdPicture.MoveDown", -4),
+    ("StdPicture.MoveRight", -9),
+    ("StdPicture.MoveUp", -3),
+    ("StdPicture.UncheckAll", -11),
+];
+
+/// The standard pictures a descriptor or a form stores by a negative code
+/// rather than by uuid. None of them has a uuid in the table above: the two
+/// spaces are disjoint.
+pub const PICTURE_CODES: &[(&str, i64)] = &[
+    ("CheckAll", -10),
+    ("ChooseType", -1400),
+    ("Clear", -200),
+    ("GrayedAll", -12),
+    ("InputFieldCalculator", -6),
+    ("InputFieldCalendar", -5),
+    ("InputFieldChooseType", -14),
+    ("InputFieldClear", -2),
+    ("InputFieldOpen", -7),
+    ("InputFieldSelect", -1),
+    ("Magnifier", -700),
+    ("MoveDown", -4),
+    ("MoveLeft", -8),
+    ("MoveRight", -9),
+    ("MoveUp", -3),
+    ("Print", -13),
+    ("Select", -100),
+    ("UncheckAll", -11),
+    ("ZoomIn", -16),
+    ("ZoomOut", -15),
+];
+
+/// The code a `StdPicture.<Name>` is stored by, `None` when the picture is
+/// stored by uuid. A bare name is accepted.
+pub fn picture_code(name: &str) -> Option<i64> {
+    let bare = name.strip_prefix("StdPicture.").unwrap_or(name);
+    PICTURE_CODES
+        .iter()
+        .find_map(|(candidate, code)| (*candidate == bare).then_some(*code))
+}
+
+/// The name a stored negative picture code stands for, `None` for a code the
+/// table has not measured. The inverse of [`picture_code`].
+pub fn picture_name(code: i64) -> Option<&'static str> {
+    PICTURE_CODES
+        .iter()
+        .find_map(|(name, candidate)| (*candidate == code).then_some(*name))
+}
+
+/// The code a command group stores for its own icon.
+pub const COMMAND_GROUP_PICTURE_CODES: &[(&str, i32)] = &[("StdPicture.Print", -13)];
+
+/// The code a command record stores for a platform command icon.
+pub fn command_code(name: &str) -> Option<i32> {
+    COMMAND_PICTURE_CODES
+        .iter()
+        .find_map(|(candidate, code)| (candidate == &name).then_some(*code))
+}
+
+/// The code a command group stores for its own icon.
+pub fn command_group_code(name: &str) -> Option<i32> {
+    COMMAND_GROUP_PICTURE_CODES
+        .iter()
+        .find_map(|(candidate, code)| (candidate == &name).then_some(*code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command stores its platform icon as a small negative code, and that
+    /// code is not a standard-picture identity: none of the command icons the
+    /// codes name has a row in the uuid table (only the command *group* icon,
+    /// `InformationRegister`, appears in both). The two spaces are kept apart
+    /// so one cannot be read as the other.
+    #[test]
+    fn command_picture_codes_are_a_separate_space() {
+        for (name, _) in COMMAND_PICTURE_CODES {
+            assert!(
+                standard_picture_uuid(name).is_none(),
+                "{name} unexpectedly has a uuid"
+            );
+        }
+        for (name, _) in COMMAND_GROUP_PICTURE_CODES {
+            assert!(
+                standard_picture_uuid(name).is_none(),
+                "{name} unexpectedly has a uuid"
+            );
+        }
+        assert!(standard_picture_uuid("StdPicture.InformationRegister").is_some());
+        assert_eq!(command_code("StdPicture.CheckAll"), Some(-10));
+        assert_eq!(command_group_code("StdPicture.Print"), Some(-13));
+        assert_eq!(command_code("StdPicture.Print"), None);
+    }
 
     /// The twelve identities the form exporter named and the copy under
     /// `metadata_model` did not: the six ИТК query-wizard pictures the issue
@@ -420,9 +571,60 @@ mod tests {
             "3646acb9-a91e-4163-bbe1-2006041cd65d StdPicture.SpreadsheetShowGrid",
             "8729a534-9f88-47b0-8d6b-ec213689580d StdPicture.FilterHistory",
             "3a32aa35-c679-4c5b-91bd-72ae038e5bb4 StdPicture.ExternalDataSource",
+            "7026a8e6-f973-4fab-88f3-1047734d787f StdPicture.AppearanceBoxesOneFilled",
+            "8c18ce73-0840-4f64-b76c-89d2356b1a41 StdPicture.AppearanceBoxesThreeFilled",
+            "f164fa2a-0a20-48df-9816-e2d6cbe0aee9 StdPicture.AppearanceBoxesTwoFilled",
+            "08a03482-420e-4faa-af9d-e0138c53bfff StdPicture.AppearanceCircleThreeFourthFilled",
+            "dc9b46a9-905b-4baa-9e53-4d824e291a5b StdPicture.AppearanceCircleTwoFourthFilled",
+            "e0ad5543-df7f-423c-8f59-8caf200cca0a StdPicture.AppearanceDashYellow",
+            "0880808c-5146-42b2-87a3-e5a9693ad256 StdPicture.AppearanceDownArrowRed",
+            "80a31eac-8df6-49c0-ba84-b53c4631d09f StdPicture.AppearanceDownInclineArrowRed",
+            "ce1c3d6b-7825-4cac-a58c-58bac18cefc9 StdPicture.AppearanceDownInclineArrowYellow",
+            "16e4a14a-f38b-453d-908a-41fb9479c3f6 StdPicture.AppearanceFlagYellow",
+            "697e00c5-4a1d-4367-90e8-ddb734069ad5 StdPicture.AppearanceRightArrowYellow",
+            "f8d11b3a-a72b-4ee3-ad44-d401472e4b7c StdPicture.AppearanceStarEmpty",
+            "a5d108f7-17d6-42dc-a789-45d71fb50ecd StdPicture.AppearanceUpArrowGray",
+            "0a688f53-2f13-4833-b340-c604cb1d3eb1 StdPicture.AppearanceUpInclineArrowGreen",
+            "09547c21-3f15-4a6d-ba87-e5f289dc1a6d StdPicture.AppearanceUpInclineArrowYellow",
+            "80837aab-ad67-4811-9d83-88344439c721 StdPicture.CalculationType",
+            "d971ec77-85e4-4e8d-a20a-8b130eedeb29 StdPicture.CatalogObject",
+            "4781692b-60eb-47e4-acfb-2caf0f49e977 StdPicture.Char",
+            "6d4277ee-b29b-4790-8c3c-c4f868311c96 StdPicture.ChartOfAccountsObject",
+            "b58ea40e-819b-4d07-bd9f-5fbf42e01f55 StdPicture.ChartOfCalculationTypes",
+            "64400154-ca4c-4a05-8028-83434fda5bef StdPicture.ChartOfCalculationTypesObject",
+            "2bfafd1e-6d07-4609-8010-6c1c605cefd2 StdPicture.ChartOfCharacteristicTypes",
+            "45921467-71f2-4176-97e8-7df1d31d9e87 StdPicture.ChartOfCharacteristicTypesObject",
+            "38a5a658-ec2b-4ddf-8088-c6d2169d3181 StdPicture.ChooseTopLevel",
+            "66c18df5-d7a6-465e-92b5-bcc6c1032504 StdPicture.CollaborationSystemExternalUser",
+            "05b8ccd1-f644-4e2e-87de-9683410c7038 StdPicture.CollaborationSystemIntegrationUser",
+            "5ff5bf50-1f3c-46b6-b4ef-a4973dd610aa StdPicture.DataCompositionConditionalAppearanceDisabled",
+            "afbaed82-4b8e-4970-8ac6-97a3bff796d3 StdPicture.DataCompositionGroupFieldsDisabled",
+            "c8923bc1-6ea9-456b-829f-3f979dc98420 StdPicture.DataCompositionOrderDisabled",
+            "1522a72e-11d1-41e3-ba0e-e0780c4ba543 StdPicture.DataCompositionOutputParametersDisabled",
+            "a0b879df-db58-4cba-b76e-9bbc4391f3d9 StdPicture.DataCompositionSelectionDisabled",
+            "2209b937-6f41-4153-b1ac-ef7e170ad3a7 StdPicture.DocumentObject",
+            "a55455d6-be06-4da3-9a4f-62fbefd1aded StdPicture.DontDisturb",
+            "517ed1af-55eb-42da-a1d4-a9960ef7c1f3 StdPicture.DontNotify",
+            "80d1a756-13a8-4281-86cc-eaaf84da4cf9 StdPicture.Enum",
+            "743cc773-12e6-4ee6-9c57-5f5800bac427 StdPicture.ExchangePlanObject",
+            "32b63e58-c1fa-4f59-b874-bf4a077f816e StdPicture.ExternalDataSourceCubeDimensionTable",
+            "4eb938cb-7d69-4f3d-ac17-1f20f1212d49 StdPicture.FindByNumber",
+            "4128e6b6-e4ef-48d4-a523-99dc6b613054 StdPicture.InformationRegisterRecord",
+            "d08abfb8-44b6-4b0f-bad2-e235c6a718c3 StdPicture.MessageHistory",
+            "ea3383df-7098-42f2-ba46-2fc891f799cb StdPicture.NewFolder",
+            "b4ea245b-70ce-4777-a321-c7eb09839643 StdPicture.OpenFromMainServer",
+            "3bf7bd14-2232-4f53-b3b3-59a8c683f9b0 StdPicture.OpenFromStandaloneServer",
+            "79bf535f-2256-4ebb-bb8d-c26f3dd1a3de StdPicture.PivotChart",
+            "c5501b77-0070-46e3-8ebd-f04a61eb9a73 StdPicture.QueryWizardNestedQuery",
+            "49369551-39dc-4adb-8795-5ab619c6c2bd StdPicture.QueryWizardTempTablesGroup",
+            "bc61d1e7-2d40-4e93-8630-cce840bdcf99 StdPicture.SpreadsheetShowComments",
+            "e7f605f9-53d4-4e07-b56a-4715dc3a3e50 StdPicture.StartVideoconference",
+            "b9e2dae2-b205-4442-aee5-802cd82f5199 StdPicture.TaskObject",
+            "683fc04f-e189-49b7-92a9-f835c36f5fb2 StdPicture.ViewByOwner",
+            "b9cb1339-815d-4e11-84d3-aebfa5a58459 StdPicture.Zoom",
         ]);
         snapshot.sort_unstable();
-        assert_eq!(rows.len(), 228);
+        assert_eq!(rows.len(), 279);
         assert_eq!(rows, snapshot);
     }
 

@@ -1246,7 +1246,7 @@
     },
     {
       "path": "crates/core/src/spec/metadata/exchange_plan.rs",
-      "sha256": "c591b05ff55e69120e8549270a038e4937c71e1ed2545374d4cb5a5889728350"
+      "sha256": "4be0f89ac6ce09aa0f503afd8abebf82756db41aac0a8e31c0069b209e961ea4"
     },
     {
       "path": "crates/core/src/spec/metadata/exchange_plan_attribute.rs",
@@ -2650,7 +2650,7 @@
     },
     {
       "path": "crates/pipeline/src/ext_read/parent_distribution.rs",
-      "sha256": "531692403564616ad480953a7cb25ba541f2e92db142d48d4502ee43b274b762"
+      "sha256": "39896dbed7750f859360f0ea7d0a1d84ee9dbd0a7101b8220ae237ef6c76ca1c"
     },
     {
       "path": "crates/pipeline/src/flowchart_read.rs",

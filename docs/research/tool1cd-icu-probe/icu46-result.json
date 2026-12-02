@@ -1,0 +1,403 @@
+{
+  "manual_api": "ibcmd_filedb::index::config_key, real linked project rlib (not a formula port)",
+  "manual_probe_sha256": "ed1246452784ef0d14309a6df1dab57f230930b16c94ddef1034b17389d784cf",
+  "input_sha256": "9b370a591dd2b726e80c87b626078a4caf8fed5cc34a915a5f1a5c739ad2b2c4",
+  "source_base": "39eb9cc4bb5cc6a1427279e3ed8b6b4dd88f4c54",
+  "upstream_pin": "7c4b91cb7a7bb48a32be00b9f32afe740dada6e1",
+  "icu_api": "ucol_open_46 + ucol_setStrength_46(SECONDARY=1) + ucol_getSortKey_46",
+  "alphabet": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-./_",
+  "unique_allowed_names": 4839,
+  "case_count": 9788,
+  "metadata": {
+    "en_US_POSIX": {
+      "open_status": 0,
+      "strength": 1,
+      "collator_version": [
+        58,
+        0,
+        0,
+        48
+      ],
+      "uca_version": [
+        6,
+        0,
+        0,
+        0
+      ],
+      "actual_and_valid_locale": [
+        {
+          "kind": 0,
+          "locale": "en_US_POSIX",
+          "status": 0
+        },
+        {
+          "kind": 1,
+          "locale": "en_US_POSIX",
+          "status": 0
+        }
+      ]
+    },
+    "ru_RU": {
+      "open_status": -128,
+      "strength": 1,
+      "collator_version": [
+        58,
+        0,
+        0,
+        48
+      ],
+      "uca_version": [
+        6,
+        0,
+        0,
+        0
+      ],
+      "actual_and_valid_locale": [
+        {
+          "kind": 0,
+          "locale": "ru",
+          "status": 0
+        },
+        {
+          "kind": 1,
+          "locale": "ru_RU",
+          "status": 0
+        }
+      ]
+    },
+    "en_US": {
+      "open_status": -127,
+      "strength": 1,
+      "collator_version": [
+        58,
+        0,
+        6,
+        48
+      ],
+      "uca_version": [
+        6,
+        0,
+        0,
+        0
+      ],
+      "actual_and_valid_locale": [
+        {
+          "kind": 0,
+          "locale": "root",
+          "status": 0
+        },
+        {
+          "kind": 1,
+          "locale": "en_US",
+          "status": 0
+        }
+      ]
+    },
+    "de_DE": {
+      "open_status": -128,
+      "strength": 1,
+      "collator_version": [
+        58,
+        0,
+        6,
+        48
+      ],
+      "uca_version": [
+        6,
+        0,
+        0,
+        0
+      ],
+      "actual_and_valid_locale": [
+        {
+          "kind": 0,
+          "locale": "de",
+          "status": 0
+        },
+        {
+          "kind": 1,
+          "locale": "de_DE",
+          "status": 0
+        }
+      ]
+    },
+    "tr_TR": {
+      "open_status": -128,
+      "strength": 1,
+      "collator_version": [
+        58,
+        0,
+        0,
+        48
+      ],
+      "uca_version": [
+        6,
+        0,
+        0,
+        0
+      ],
+      "actual_and_valid_locale": [
+        {
+          "kind": 0,
+          "locale": "tr",
+          "status": 0
+        },
+        {
+          "kind": 1,
+          "locale": "tr_TR",
+          "status": 0
+        }
+      ]
+    },
+    "ru": {
+      "open_status": 0,
+      "strength": 1,
+      "collator_version": [
+        58,
+        0,
+        0,
+        48
+      ],
+      "uca_version": [
+        6,
+        0,
+        0,
+        0
+      ],
+      "actual_and_valid_locale": [
+        {
+          "kind": 0,
+          "locale": "ru",
+          "status": 0
+        },
+        {
+          "kind": 1,
+          "locale": "ru",
+          "status": 0
+        }
+      ]
+    },
+    "zz_ZZ": {
+      "open_status": -128,
+      "strength": 1,
+      "collator_version": [
+        58,
+        0,
+        0,
+        48
+      ],
+      "uca_version": [
+        6,
+        0,
+        0,
+        0
+      ],
+      "actual_and_valid_locale": [
+        {
+          "kind": 0,
+          "locale": "ru",
+          "status": 0
+        },
+        {
+          "kind": 1,
+          "locale": "ru_RU",
+          "status": 0
+        }
+      ]
+    }
+  },
+  "summary": {
+    "en_US_POSIX": {
+      "cases": 4859,
+      "manual_admitted": 4848,
+      "byte_equal": 4848,
+      "different": 0,
+      "manual_refused": 11,
+      "first_differences": []
+    },
+    "ru_RU": {
+      "cases": 4859,
+      "manual_admitted": 4848,
+      "byte_equal": 4848,
+      "different": 0,
+      "manual_refused": 11,
+      "first_differences": []
+    },
+    "en_US": {
+      "cases": 14,
+      "manual_admitted": 0,
+      "byte_equal": 0,
+      "different": 0,
+      "manual_refused": 14,
+      "first_differences": []
+    },
+    "de_DE": {
+      "cases": 14,
+      "manual_admitted": 0,
+      "byte_equal": 0,
+      "different": 0,
+      "manual_refused": 14,
+      "first_differences": []
+    },
+    "tr_TR": {
+      "cases": 14,
+      "manual_admitted": 0,
+      "byte_equal": 0,
+      "different": 0,
+      "manual_refused": 14,
+      "first_differences": []
+    },
+    "ru": {
+      "cases": 14,
+      "manual_admitted": 0,
+      "byte_equal": 0,
+      "different": 0,
+      "manual_refused": 14,
+      "first_differences": []
+    },
+    "zz_ZZ": {
+      "cases": 14,
+      "manual_admitted": 0,
+      "byte_equal": 0,
+      "different": 0,
+      "manual_refused": 14,
+      "first_differences": []
+    }
+  },
+  "not_run": {
+    "ICU3.4": "no runtime found in scoped preinstalled software/PATH inventory; headers/import files are not runtime evidence",
+    "ICU4.0": "same blocker; no download/install or modern substitution"
+  },
+  "scope": "ICU name-sort-key component including terminal00; no claim of complete tool1cd composite index, B-tree writer or native apply parity",
+  "date": "2026-12-01",
+  "runtime": {
+    "libraries": [
+      {
+        "name": "icudt46.dll",
+        "bytes": 15443768,
+        "sha256": "3482e79b3f048eac70b6b77ff20b3c86b67966351ae328913e49ddfcd421d22c",
+        "pe_machine": "0x8664"
+      },
+      {
+        "name": "icuuc46.dll",
+        "bytes": 1306936,
+        "sha256": "1c0ee84e13a45ef034c475291465e9dbba0044dd1967b553a730a0b5c94143b7",
+        "pe_machine": "0x8664"
+      },
+      {
+        "name": "icuin46.dll",
+        "bytes": 1508664,
+        "sha256": "fc77a39d08b2df6d36752d9cc583ad9c2976467f6eded45e51c136e57067189a",
+        "pe_machine": "0x8664"
+      }
+    ],
+    "u_getVersion": [
+      4,
+      6,
+      1,
+      0
+    ],
+    "exports": [
+      "ucol_open_46",
+      "ucol_setStrength_46",
+      "ucol_getStrength_46",
+      "ucol_getSortKey_46",
+      "ucol_close_46",
+      "ucol_getVersion_46",
+      "ucol_getUCAVersion_46",
+      "ucol_getLocaleByType_46"
+    ]
+  },
+  "toolchain": {
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-pc-windows-msvc\nrelease: 1.95.0\nLLVM version: 22.1.2\n",
+    "python": "3.13.2 (tags/v3.13.2:4f8bb39, Feb  4 2025, 15:23:48) [MSC v.1942 64 bit (AMD64)]",
+    "platform": "Windows x64; existing ICU from platform 8.5.1.1150"
+  },
+  "formula_blobs": {
+    "crates/ibcmd-filedb/src/index.rs": "e27c7bf6f4fae613fb3617b901c676810e8b15d5",
+    "crates/ibcmd-filedb/src/record.rs": "bb91b35e5084aa737188cdf050656dfda1ca406c",
+    "crates/ibcmd-filedb/src/lib.rs": "f09cebe7574eafa2cf2d721abe7d99544331440e"
+  },
+  "rlib": {
+    "sha256": "3ef44b26c70dfeef2d44270a5d4121cc98d1f8c654ae12fed439bfe55a0e713a",
+    "bytes": 3973956
+  },
+  "evidence_sha256": {
+    "ISSUE525-key-inputs.json": "9b370a591dd2b726e80c87b626078a4caf8fed5cc34a915a5f1a5c739ad2b2c4",
+    "ISSUE525-manual-key-output.tsv": "26cd4d604f3a77ace9118e996712bce25a1f99e7483942960e2f8a51ed398971",
+    "ISSUE525-icu-key-results.json": "53336396c5c5c033c3d04fe56b81912f4ca4a72e865e94d5938ac29f34bc02be"
+  },
+  "reproducer_sha256": {
+    "manual_key.rs": "4df35ba2da4ec4afc3fb328a4712f90d9f389e7ce5bf63702aeccfab426fd17a",
+    "compare_icu46.py": "6f6f9eec6fe3283916d275cb1e160bb6bec48d9b3c6d1a612da8eb1d6d612b03"
+  },
+  "full_result_reproduced_byte_for_byte": true,
+  "samples": [
+    {
+      "locale": "en_US_POSIX",
+      "name": "root",
+      "part_no": 0,
+      "id": 4832,
+      "manual_status": "KEY",
+      "icu_sort_key_hex": "283f1b283f18283f18283f1d010800",
+      "manual_sort_key_hex": "283f1b283f18283f18283f1d010800",
+      "equal": true,
+      "manual_full_key_sha256": "bda74276a8d9d329581e2f63ba5fd97a56588069d346aeecf6b1471ee7fc17a0",
+      "manual_key_bytes": 392
+    },
+    {
+      "locale": "ru_RU",
+      "name": "root",
+      "part_no": 0,
+      "id": 9691,
+      "manual_status": "KEY",
+      "icu_sort_key_hex": "4943434d010800",
+      "manual_sort_key_hex": "4943434d010800",
+      "equal": true,
+      "manual_full_key_sha256": "799602497749194d27d471ca0dcddb8be483c93449792a6bfc585d1198fdee04",
+      "manual_key_bytes": 392
+    },
+    {
+      "locale": "de_DE",
+      "name": "root",
+      "part_no": 0,
+      "id": 9732,
+      "manual_status": "REFUSED_LOCALE",
+      "icu_sort_key_hex": "4943434d010800",
+      "equal": null
+    },
+    {
+      "locale": "tr_TR",
+      "name": "I",
+      "part_no": 0,
+      "id": 9749,
+      "manual_status": "REFUSED_LOCALE",
+      "icu_sort_key_hex": "3651010500",
+      "equal": null
+    },
+    {
+      "locale": "tr_TR",
+      "name": "i",
+      "part_no": 0,
+      "id": 9750,
+      "manual_status": "REFUSED_LOCALE",
+      "icu_sort_key_hex": "37010500",
+      "equal": null
+    },
+    {
+      "locale": "zz_ZZ",
+      "name": "root",
+      "part_no": 0,
+      "id": 9774,
+      "manual_status": "REFUSED_LOCALE",
+      "icu_sort_key_hex": "4943434d010800",
+      "equal": null
+    }
+  ],
+  "rebuilt_adapter": {
+    "sha256": "01d8a589205a9885f9b7088d1cb23fea324de0219d983a2fa38a40391e6dc32e",
+    "source": "manual_key.rs",
+    "compiler_exit_code": 0,
+    "result": "all inputs, outputs, metadata and counts equal; executable hash is the only differing result field"
+  }
+}

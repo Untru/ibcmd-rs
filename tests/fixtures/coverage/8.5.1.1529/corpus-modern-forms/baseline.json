@@ -8,6 +8,7 @@
     "CovModernParentButton",
     "CovModernReducedText",
     "CovModernSheetFormattedString",
-    "configuration"
+    "configuration",
+    "CovModernPictureChar"
   ]
 }

@@ -748,6 +748,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "ibcmd-1c-text",
+ "ibcmd-1c-vocab",
  "ibcmd-cf",
  "ibcmd-core",
  "ibcmd-module-blob",
@@ -917,6 +918,7 @@ name = "ibcmd-form-native"
 version = "0.1.0"
 dependencies = [
  "ibcmd-1c-text",
+ "ibcmd-1c-vocab",
 ]
 
 [[package]]
@@ -1018,6 +1020,7 @@ name = "ibcmd-moxel"
 version = "0.1.0"
 dependencies = [
  "ibcmd-1c-text",
+ "ibcmd-1c-vocab",
  "ibcmd-schema",
  "serde",
 ]
@@ -1170,6 +1173,7 @@ dependencies = [
  "ibcmd-restructure-engine",
  "ibcmd-schema",
  "ibcmd-sql",
+ "ibcmd-translation",
  "ibcmd-v8",
  "ibcmd-xml",
  "memchr",
@@ -1213,6 +1217,20 @@ dependencies = [
  "tiberius",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "ibcmd-translation"
+version = "0.1.0"
+dependencies = [
+ "ibcmd-core",
+ "ibcmd-edt",
+ "ibcmd-xml",
+ "quick-xml 0.38.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "yaml_serde",
 ]
 
 [[package]]

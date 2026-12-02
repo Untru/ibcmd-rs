@@ -72,8 +72,9 @@
 | Собрать новый `.cf`/`.cfe`/`.epf`/`.erf` из отредактированного XML | `ibcmd-rs cf load` | ERP УХ: правки модуля, описаний объектов и формы; штатная платформа загружает файл |
 | Сравнить два дерева XML | `ibcmd-rs source-diff` | — |
 
-Все команды, параметры, настройки и переменные окружения — в справочнике
-[docs/COMMANDS.md](docs/COMMANDS.md).
+[Справочник команд](docs/COMMANDS.md) описывает запуск, настройки и переменные
+окружения. В [таблицах параметров](docs/CLI-PARAMETERS.md) по каждой команде
+отмечены штатный синтаксис 1С и дополнения ibcmd-rs.
 
 Скорость на одной машине, ERP УХ (около 140 тысяч файлов):
 
@@ -425,8 +426,15 @@ platform = "8.5.1.1150"
   укажите `--sqlcmd`.
 - **Вход:** по умолчанию Windows. Для логина SQL Server укажите `--db-user`, а
   пароль передайте `--db-pwd`, через `-W` или в переменной `IBCMD_DB_PSW`.
-- **Шифрование** включено; сертификат сервера принимается без проверки, как у
-  `sqlcmd -C`.
+- **Шифрование** встроенного клиента обязательно, автоматического downgrade нет.
+  При прямом импорте XML сертификат проверяется по умолчанию; для выбранного
+  самоподписанного сертификата нужен явный `--trust-server-certificate`.
+- **Прямой импорт XML:** SQL Server 2019 (15.x) и новее, уровень совместимости
+  базы не ниже 110, встроенный TDS-клиент. Внешний backend `--sqlcmd`/bcp
+  отклоняется до запуска процесса и запроса к базе. Старые серверы отклоняются
+  до записи. Подготовленное состояние
+  и полные BinaryData проверяются перед атомарной заменой ConfigSave:
+  [границы поддержки и проверки](docs/import/sql-server-support.md).
 - **Соединения:** выгрузка читает базу по нескольким соединениям, их число
   задаёт `IBCMD_RS_SQL_CONNECTIONS` (по умолчанию 4).
 
@@ -473,6 +481,37 @@ ibcmd-rs cf load F:\src\MyExtension-edit F:\cf\MyExtension-new.cfe --base F:\cf\
 `IBCMD_DB_PSW`. `mssql-dump-config --rows-dir` выгружает XML без сервера, из
 сохранённых строк таблицы Config. В `diff.json` будут итоги (`unchanged`,
 `different`, `left_only`, `right_only`) и список расхождений по файлам.
+
+## Автономный перевод конфигураций
+
+`translate` применяет внешние словари к проекту EDT или XML-выгрузке
+Конфигуратора. В режиме `interface` он добавляет выбранные варианты строк,
+подписей и поддерживаемых ресурсов. В режиме `model` он переводит модель
+RU→EN и обновляет связанные имена. Для обеих операций достаточно `ibcmd-rs`
+и словарей. Для `--build` передайте профиль целевой платформы.
+
+```sh
+ibcmd-rs translate designer --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project dictionaries --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project dictionaries --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate designer --source-format xml --source-profile xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-dictionary --output english-xml
+ibcmd-rs translate project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-dictionary --output english-edt
+```
+
+| Исходники | Профили `--source-profile` |
+| --- | --- |
+| XML Конфигуратора | `xml-2.20`, `xml-2.21` |
+| Проект EDT | `edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21` |
+
+`--dry-run --json` возвращает предпросмотр с адресом строки и записью
+словаря. `--strict` останавливает публикацию при пропусках и явно
+неподдерживаемых ресурсах. Для связанного расширения передайте `--base` с
+проектом базы в том же формате и укажите `.cfe` в `--build`.
+Режим `model` читает `--base` без изменений. Если перевод затрагивает базу,
+переведите её отдельной командой. Для сборки модели расширения зарегистрируйте
+целевой язык в расширении или явно заимствуйте его из базы.
+Команды сборки, словари и общие настройки описаны в [справочнике перевода](docs/COMMANDS.md#перевод-исходников-и-сборка).
+Выбор частей по каждому языку задаётся в [профилях перевода](docs/COMMANDS.md#профиль-перевода).
+Нативные проверки CF/CFE и сравнение с Language Tool описаны в [отчёте о проверке](docs/evidence/translation-acceptance-20261201.md).
 
 ## Ограничения
 
@@ -541,6 +580,14 @@ Import только создаёт CONFIGSAVE; штатный apply выполн
 закрывает доступ до перезапуска и нового закрепления identity. SQL и запись в
 rows-dir через MCP закрыты. Подробности policy, ограничения и evidence —
 [OpenSpec MCP](openspec/changes/add-mcp-adapter/design.md).
+
+Чтобы включить `translation_preview`, добавьте `translation-profile = "sales"`
+в `[mcp]` и задайте профиль `[[translation]]` с таким `id` в основном файле
+настроек. Его `source-root` должен совпадать с корнем из `[mcp]`. Проекты
+словарей и указанный для расширения `base-root` привязываются к сессии при запуске.
+Клиент передаёт только настроенный
+`targetLanguage`, например `ro`, и получает отчёт предпросмотра в памяти.
+[Пример профиля для EDT и XML Конфигуратора](editors/vscode/README.md#предпросмотр-перевода).
 
 ## Расширение VS Code и Cursor
 

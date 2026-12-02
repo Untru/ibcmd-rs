@@ -1,0 +1,398 @@
+use ibcmd_edt::TranslationSourceFormat::{self, DesignerXml, Edt};
+use ibcmd_translation::{
+    DictionaryProject, Domain, KeyCase, PreviewOptions, PreviewStatus, Storage,
+    apply_xml_translations, preview,
+};
+use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
+use std::{collections::BTreeMap, fs, path::Path};
+
+const CELL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+ <languageSettings><currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage>
+  <languageInfo><id>en</id><code>English</code><description>English</description></languageInfo>
+ </languageSettings>
+ <rowsItem><index>4</index><row>
+  <c><i>3</i><c><f>1</f><tl><v8:item><v8:lang>en</v8:lang><v8:content>Static</v8:content></v8:item></tl></c></c>
+  <c><c><f>2</f><parameter>SameName</parameter></c></c>
+ </row></rowsItem>
+</document>"#;
+const COMPOSITION: &str = r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings">
+ <dataSet><name>Rows</name><field><dataPath>NameAlias</dataPath><field>Name</field><title><v8:item><v8:lang>en</v8:lang><v8:content>SameName</v8:content></v8:item></title></field><query><![CDATA[SELECT Name FROM Catalog.Items]]></query></dataSet>
+ <parameter><name>Caption</name><title><v8:item><v8:lang>en</v8:lang><v8:content>SameName</v8:content></v8:item><v8:item><v8:lang>ru</v8:lang><v8:content>Подпись</v8:content></v8:item></title><expression>Sum(Amount)</expression></parameter>
+ <settingsVariant><dcsset:name>Main</dcsset:name><dcsset:presentation><v8:item><v8:lang>en</v8:lang><v8:content>Main</v8:content></v8:item></dcsset:presentation></settingsVariant>
+</DataCompositionSchema>"#;
+
+fn entry(path: &str, text: &str) -> SourceEntry {
+    SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec()).unwrap()
+}
+
+fn source(format: TranslationSourceFormat, cell: &str) -> SourceTree {
+    source_with_templates(format, cell, COMPOSITION)
+}
+
+fn source_with_templates(
+    format: TranslationSourceFormat,
+    cell: &str,
+    composition: &str,
+) -> SourceTree {
+    let files = match format {
+        Edt => vec![
+            entry(
+                "src/Configuration/Configuration.mdo",
+                "<Configuration><languages><name>Romanian</name><languageCode>ro</languageCode></languages></Configuration>",
+            ),
+            entry("src/CommonTemplates/Sheet/Template.mxlx", cell),
+            entry(
+                "src/Reports/Report/Report.mdo",
+                "<Report><name>Report</name><templates><name>Schema</name><synonym><key>en</key><value>Schema</value></synonym></templates></Report>",
+            ),
+            entry(
+                "src/Reports/Report/Templates/Schema/Template.dcs",
+                composition,
+            ),
+            entry(
+                "src/CommonTemplates/Notes/Template.html",
+                "<html>Unchanged</html>",
+            ),
+        ],
+        DesignerXml => vec![
+            entry(
+                "Configuration.xml",
+                "<MetaDataObject><Configuration><Properties/><ChildObjects><Language>Romanian</Language></ChildObjects></Configuration></MetaDataObject>",
+            ),
+            entry(
+                "Languages/Romanian.xml",
+                "<MetaDataObject><Language><Properties><LanguageCode>ro</LanguageCode></Properties></Language></MetaDataObject>",
+            ),
+            entry("CommonTemplates/Sheet/Ext/Template.xml", cell),
+            entry(
+                "Reports/Report/Templates/Schema.xml",
+                r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><Template><Properties><Name>Schema</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Schema</v8:content></v8:item></Synonym></Properties></Template></MetaDataObject>"#,
+            ),
+            entry(
+                "Reports/Report/Templates/Schema/Ext/Template.xml",
+                composition,
+            ),
+            entry(
+                "CommonTemplates/Notes/Ext/Template.html",
+                "<html>Unchanged</html>",
+            ),
+        ],
+    };
+    SourceTree::new(files).unwrap()
+}
+
+fn dictionary(root: &Path) -> DictionaryProject {
+    for (path, contents) in [
+        (
+            "src/CommonTemplates/Sheet/Template_ro.lstr",
+            "Row.4.Cell.3.Content=Text fix\n",
+        ),
+        (
+            "src/Reports/Report/Templates/Schema/Template_ro.lstr",
+            "DataSet.Rows.Field.Name.Title.Content=Nume\nParameter.Caption.Title.Content=Legendă\nVariant.Main.Presentation.Content=Principal\n",
+        ),
+        (
+            "src/Reports/Report/Report_ro.lstr",
+            "Template.Schema.Synonym=Schemă\n",
+        ),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    DictionaryProject::read(root, "Main").unwrap()
+}
+
+fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
+    PreviewOptions {
+        format,
+        owners: &["Main"],
+        domain: Domain::Interface,
+        source_language: "en",
+        target_languages: &["ro"],
+        storages: &[Storage::Context],
+        key_case: KeyCase::Exact,
+        scopes: &[],
+    }
+}
+
+#[test]
+fn malformed_localized_template_pairs_block_preview_and_apply() {
+    let cell = CELL.replace(
+        "<v8:content>Static</v8:content>",
+        "<v8:content>Static</v8:content><v8:content>Duplicate</v8:content>",
+    );
+    let composition = COMPOSITION.replacen(
+        "<v8:lang>en</v8:lang>",
+        "<foreign:lang xmlns:foreign=\"urn:foreign\">en</foreign:lang>",
+        1,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, &cell, &composition);
+        let before = tree.clone();
+        let options = options(format);
+        let report = preview(&tree, &dictionaries, &options).unwrap();
+        let template_entries: Vec<_> = report
+            .entries
+            .iter()
+            .filter(|item| {
+                let path = &item.location.source_path;
+                path.contains("Sheet/") || path.contains("Templates/Schema/")
+            })
+            .map(|item| &item.status)
+            .collect();
+        assert_eq!(
+            template_entries,
+            [&PreviewStatus::ReadError, &PreviewStatus::ReadError],
+            "{format:?}"
+        );
+        let error = apply_xml_translations(&tree, None, &dictionaries, &options)
+            .err()
+            .expect("malformed template pairs must block apply");
+        assert!(error.contains("ReadError"), "{format:?}: {error}");
+        assert_eq!(tree, before);
+    }
+}
+
+#[test]
+fn templates_resolve_inherited_prefixes_and_leave_foreign_fields_alone() {
+    const FOREIGN_CELL: &str = r#"<foreign:tl xmlns:foreign="urn:foreign"><loc:item><loc:lang>en</loc:lang><loc:content>Foreign cell</loc:content></loc:item></foreign:tl>"#;
+    const FOREIGN_TITLE: &str = r#"<foreign:title xmlns:foreign="urn:foreign"><loc:item><loc:lang>en</loc:lang><loc:content>Foreign title</loc:content></loc:item></foreign:title>"#;
+    const FOREIGN_SETTINGS: &str = r#"<foreign:languageSettings xmlns:foreign="urn:foreign"/>"#;
+    let cell = CELL
+        .replace(
+            "<languageSettings>",
+            &format!("{FOREIGN_SETTINGS}<languageSettings>"),
+        )
+        .replace("<row>", "<row xmlns:loc=\"http://v8.1c.ru/8.1/data/core\">")
+        .replace("<tl>", &format!("{FOREIGN_CELL}<tl>"))
+        .replace("v8:", "loc:");
+    let composition = COMPOSITION
+        .replace("<dataSet>", "<dataSet xmlns:loc=\"http://v8.1c.ru/8.1/data/core\">")
+        .replacen(
+            "<title><v8:item><v8:lang>en</v8:lang><v8:content>SameName</v8:content></v8:item></title>",
+            &format!("{FOREIGN_TITLE}<title><loc:item><loc:lang>en</loc:lang><loc:content>SameName</loc:content></loc:item></title>"),
+            1,
+        );
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    for format in [Edt, DesignerXml] {
+        let tree = source_with_templates(format, &cell, &composition);
+        let result = apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        let mut template_count = 0;
+        for file in result.tree.entries() {
+            let path = file.path().as_str();
+            let text = std::str::from_utf8(file.bytes()).unwrap();
+            if path.contains("Sheet/") {
+                assert!(text.contains(FOREIGN_CELL), "{text}");
+                assert!(text.contains(FOREIGN_SETTINGS), "{text}");
+                assert!(
+                    text.contains("<loc:content>Text fix</loc:content>"),
+                    "{text}"
+                );
+                template_count += 1;
+            } else if path.contains("Templates/Schema/") {
+                assert!(text.contains(FOREIGN_TITLE), "{text}");
+                assert!(text.contains("<loc:content>Nume</loc:content>"), "{text}");
+                template_count += 1;
+            }
+        }
+        assert_eq!(template_count, 2);
+    }
+}
+
+#[test]
+fn sparse_mxl_and_dcs_use_the_same_dictionary_in_both_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    for format in [Edt, DesignerXml] {
+        let options = options(format);
+        let original = source(format, CELL);
+        let translated = apply_xml_translations(&original, None, &dictionaries, &options).unwrap();
+        assert_eq!(translated.changed.len(), 3);
+        for (before, after) in original.entries().iter().zip(translated.tree.entries()) {
+            assert_eq!(before.path(), after.path());
+            let path = after.path().as_str();
+            let bytes = std::str::from_utf8(after.bytes()).unwrap();
+            if path.contains("/Sheet/") {
+                assert!(bytes.contains("<id>ro</id><code>Romanian</code>"));
+                assert!(bytes.contains("<defaultLanguage>en</defaultLanguage>"));
+                assert!(bytes.contains("<f>2</f><parameter>SameName</parameter>"));
+            } else if path.contains("/Schema/") {
+                assert!(bytes.contains("<![CDATA[SELECT Name FROM Catalog.Items]]>"));
+                assert!(bytes.contains("<expression>Sum(Amount)</expression>"));
+                assert!(bytes.contains("<dataPath>NameAlias</dataPath><field>Name</field>"));
+                assert!(bytes.contains("<v8:lang>ru</v8:lang><v8:content>Подпись"));
+            } else if path.ends_with("Schema.xml") || path.ends_with("Report.mdo") {
+                assert!(bytes.contains("Schemă"));
+            } else {
+                assert_eq!(after, before);
+            }
+        }
+        let report = preview(&translated.tree, &dictionaries, &options).unwrap();
+        let values = report
+            .entries
+            .iter()
+            .filter(|entry| entry.status == PreviewStatus::Unchanged)
+            .map(|entry| {
+                (
+                    entry.location.key.as_deref().unwrap(),
+                    entry.previous.as_deref().unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            values,
+            BTreeMap::from([
+                ("DataSet.Rows.Field.Name.Title.Content", "Nume"),
+                ("Parameter.Caption.Title.Content", "Legendă"),
+                ("Row.4.Cell.3.Content", "Text fix"),
+                ("Template.Schema.Synonym", "Schemă"),
+                ("Variant.Main.Presentation.Content", "Principal"),
+            ])
+        );
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|entry| entry.status == PreviewStatus::Unsupported
+                    && entry.location.source_path.ends_with("Template.html"))
+        );
+        let repeated =
+            apply_xml_translations(&translated.tree, None, &dictionaries, &options).unwrap();
+        assert!(repeated.changed.is_empty());
+        assert_eq!(repeated.tree, translated.tree);
+    }
+}
+
+#[test]
+fn nested_template_scope_includes_its_descriptor_and_body_in_both_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    for format in [Edt, DesignerXml] {
+        let mut options = options(format);
+        options.scopes = &["Reports/Report/Templates/Schema"];
+        let original = source(format, CELL);
+        let translated = apply_xml_translations(&original, None, &dictionaries, &options).unwrap();
+        let values = translated
+            .inventory
+            .entries
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry.status, PreviewStatus::Translated);
+                (
+                    entry.location.key.as_deref().unwrap(),
+                    entry.value.as_deref().unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            values,
+            BTreeMap::from([
+                ("DataSet.Rows.Field.Name.Title.Content", "Nume"),
+                ("Parameter.Caption.Title.Content", "Legendă"),
+                ("Template.Schema.Synonym", "Schemă"),
+                ("Variant.Main.Presentation.Content", "Principal"),
+            ])
+        );
+        let paths = translated
+            .changed
+            .iter()
+            .map(SourcePath::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            match format {
+                Edt => [
+                    "src/Reports/Report/Report.mdo",
+                    "src/Reports/Report/Templates/Schema/Template.dcs",
+                ],
+                DesignerXml => [
+                    "Reports/Report/Templates/Schema.xml",
+                    "Reports/Report/Templates/Schema/Ext/Template.xml",
+                ],
+            },
+        );
+    }
+}
+
+#[test]
+fn repeated_spreadsheet_rows_are_reported_without_partial_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    let repeated = CELL.replace("<index>4</index>", "<index>4</index><indexTo>6</indexTo>");
+    let tree = source(Edt, &repeated);
+    let result = apply_xml_translations(&tree, None, &dictionaries, &options(Edt)).unwrap();
+    assert_eq!(result.changed.len(), 2);
+    assert!(result.inventory.entries.iter().any(|entry| {
+        entry.status == PreviewStatus::Unsupported
+            && entry.location.source_path.ends_with("Template.mxlx")
+    }));
+    assert_eq!(
+        result
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str().ends_with("Template.mxlx"))
+            .unwrap()
+            .bytes(),
+        repeated.as_bytes()
+    );
+}
+
+#[test]
+fn nested_union_titles_are_reported_without_partially_editing_the_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    let schema = |title: &str| {
+        let union = format!(
+            r#"<dataSet xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="DataSetUnion">
+                <name>UnionRows</name><item xsi:type="DataSetUnion"><name>NestedUnion</name>
+                    <item xsi:type="DataSetQuery"><name>Member</name>
+                        <field xsi:type="DataSetFieldField"><dataPath>MemberLabel</dataPath>
+                            <field>MemberName</field>{title}
+                        </field><query>SELECT 1 AS MemberName</query>
+                    </item>
+                </item>
+            </dataSet>"#
+        );
+        COMPOSITION.replace(
+            "</DataCompositionSchema>",
+            &format!("{union}</DataCompositionSchema>"),
+        )
+    };
+
+    for format in [Edt, DesignerXml] {
+        let mut opts = options(format);
+        opts.scopes = &["Reports/Report/Templates/Schema/Template"];
+        let with_title = schema(
+            "<title><v8:item><v8:lang>en</v8:lang><v8:content>Member label</v8:content></v8:item></title>",
+        );
+        let tree = source_with_templates(format, CELL, &with_title);
+        let report = preview(&tree, &dictionaries, &opts).unwrap();
+        assert_eq!(report.entries.len(), 1, "{format:?}: {report:?}");
+        let entry = &report.entries[0];
+        assert_eq!(entry.status, PreviewStatus::Unsupported);
+        assert!(entry.detail.as_deref().unwrap().contains("union member"));
+
+        let result = apply_xml_translations(&tree, None, &dictionaries, &opts).unwrap();
+        assert!(result.changed.is_empty());
+        assert_eq!(result.tree, tree);
+
+        let without_title = source_with_templates(format, CELL, &schema(""));
+        let result = apply_xml_translations(&without_title, None, &dictionaries, &opts).unwrap();
+        assert_eq!(result.changed.len(), 1);
+        assert_eq!(
+            result
+                .inventory
+                .entries
+                .iter()
+                .filter(|entry| entry.status == PreviewStatus::Translated)
+                .count(),
+            3
+        );
+    }
+}

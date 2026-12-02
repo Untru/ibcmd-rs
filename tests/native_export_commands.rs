@@ -30,7 +30,15 @@ fn lab(tag: &str) -> (crate::common::Scratch, PathBuf) {
     (root, db)
 }
 fn run(db: &Path, words: &[&str], options: &[OsString]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A hidden console still has a code page. Detach to test the
+        // no-console UTF-8 path independently of the test runner's locale.
+        command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
+    }
+    command
         .args(["infobase", "config", "export"])
         .args(words)
         .arg(format!("--db-path={}", db.display()))
@@ -38,6 +46,16 @@ fn run(db: &Path, words: &[&str], options: &[OsString]) -> Output {
         .args(options)
         .output()
         .unwrap()
+}
+fn redirected_text(expected: &str) -> String {
+    if cfg!(windows) {
+        expected.replace('\n', "\r\n")
+    } else {
+        expected.to_owned()
+    }
+}
+fn redirected_inventory(file: &[u8]) -> String {
+    redirected_text(std::str::from_utf8(file.strip_prefix(b"\xef\xbb\xbf").unwrap()).unwrap())
 }
 fn opt(name: &str, value: &Path) -> OsString {
     let mut s = OsString::from(format!("--{name}="));
@@ -81,10 +99,7 @@ fn info_stdout_and_directory_match_native_bytes_without_database_changes() {
     let expected = fs::read(fixture().join("tiny-xml/ConfigDumpInfo.xml")).unwrap();
     let stdout = run(&db, &["info"], &[]);
     ok(&stdout);
-    assert_eq!(
-        stdout.stdout,
-        expected.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&expected)
-    );
+    assert_eq!(stdout.stdout, redirected_inventory(&expected).as_bytes());
     let out = root.join("info");
     fs::create_dir(&out).unwrap();
     let output = run(&db, &["info"], &[opt("out", &out)]);
@@ -128,7 +143,13 @@ fn status_protocol_and_reference_changes_match_native() {
         args.extend(extra);
         let output = run(&db, &["status"], &args);
         ok(&output);
-        assert_eq!(output.stdout, expected.as_bytes());
+        assert_eq!(output.stdout, redirected_text(expected).as_bytes());
+        args.push(opt("out", &target));
+        ok(&run(&db, &["status"], &args));
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            format!("\u{feff}{}", redirected_text(expected)).into_bytes()
+        );
     }
     fs::write(
         &reference,
@@ -140,7 +161,10 @@ fn status_protocol_and_reference_changes_match_native() {
     .unwrap();
     let renamed = run(&db, &["status"], &[opt("base", &reference)]);
     ok(&renamed);
-    assert_eq!(renamed.stdout, b"modified: all\n");
+    assert_eq!(
+        renamed.stdout,
+        redirected_text("modified: all\n").as_bytes()
+    );
 }
 #[test]
 fn objects_select_only_native_files_and_fail_before_writing_unknown_objects() {
@@ -375,6 +399,82 @@ fn recorded_lab(case: &str) -> (crate::common::Scratch, PathBuf, PathBuf) {
     fs::write(db.join("1Cv8.1CD"), bytes).unwrap();
     (root, db, fixture)
 }
+
+#[cfg(windows)]
+#[test]
+fn redirected_payloads_match_windows_native_console_bytes() {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let (root, db, _) = recorded_lab("change");
+    // cmd creates a fresh console so chcp does not change the test runner.
+    // The payload is redirected by cmd, never decoded by PowerShell or Rust.
+    let script = concat!(
+        "@echo off\r\n",
+        "chcp %1 >code-page.txt || exit /b 127\r\n",
+        "\"%IBCMD_RS_CONSOLE_TEST_EXE%\" infobase config export info ",
+        "--platform=8.5.1.1529 --db-path=\"%IBCMD_RS_CONSOLE_TEST_DB%\" >info.bin\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "\"%IBCMD_RS_CONSOLE_TEST_EXE%\" infobase config export status ",
+        "--platform=8.5.1.1529 --db-path=\"%IBCMD_RS_CONSOLE_TEST_DB%\" ",
+        "--base=\"%IBCMD_RS_CONSOLE_TEST_BASE%\" >status.bin\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "\"%IBCMD_RS_CONSOLE_TEST_EXE%\" infobase config export status ",
+        "--platform=8.5.1.1529 --db-path=\"%IBCMD_RS_CONSOLE_TEST_DB%\" ",
+        "--base=\"%IBCMD_RS_CONSOLE_TEST_BASE%\" --out=status.txt\r\n",
+        "exit /b %errorlevel%\r\n",
+    );
+    fs::write(root.join("probe.cmd"), script).unwrap();
+    for (page, info_expected, status_expected) in [
+        (
+            "866",
+            "f666bcf0964810251b5c1fd06922acc93e7807bb823d3123e65d004464fbf331",
+            "0a2590629fb757522f9c2760379710c98a5e5f81be70fa121cdd839d6f1dc41f",
+        ),
+        (
+            "65001",
+            "b6c3307cec55aad6fbc6ff46fd5131cb466a1b05b1a20392b935fd5d9b0b41e0",
+            "926fc64fffbdc671856d7dbc2968b5a7bebf645e506204d2fd8d5ed7178b268c",
+        ),
+    ] {
+        let output = Command::new("cmd.exe")
+            .current_dir(&*root)
+            .args(["/D", "/C", "probe.cmd", page])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .env("IBCMD_RS_CONSOLE_TEST_EXE", env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env("IBCMD_RS_CONSOLE_TEST_DB", &db)
+            .env(
+                "IBCMD_RS_CONSOLE_TEST_BASE",
+                fixture().join("tiny-xml/ConfigDumpInfo.xml"),
+            )
+            .status()
+            .unwrap();
+        assert!(output.success(), "console probe {page}: {output}");
+        let actual_page = fs::read(root.join("code-page.txt")).unwrap();
+        assert!(
+            String::from_utf8_lossy(&actual_page)
+                .trim_end()
+                .ends_with(page)
+        );
+        for (name, expected) in [
+            ("info.bin", info_expected),
+            ("status.bin", status_expected),
+            (
+                "status.txt",
+                "c77308aec54303f879445d2645daafcbc2e989c496234dfd2e3c829f079709b4",
+            ),
+        ] {
+            let bytes = fs::read(root.join(name)).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&bytes)),
+                expected,
+                "{page} {name}"
+            );
+        }
+    }
+}
+
 #[test]
 fn real_native_change_add_delete_rename_matrix_is_byte_exact() {
     for case in ["change", "add", "delete", "rename"] {
@@ -384,7 +484,7 @@ fn real_native_change_add_delete_rename_matrix_is_byte_exact() {
         let expected = fs::read(recorded.join("full/ConfigDumpInfo.xml")).unwrap();
         assert_eq!(
             info.stdout,
-            expected.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&expected),
+            redirected_inventory(&expected).as_bytes(),
             "{case} info"
         );
         let base = fixture().join("tiny-xml/ConfigDumpInfo.xml");
@@ -392,7 +492,7 @@ fn real_native_change_add_delete_rename_matrix_is_byte_exact() {
         ok(&status);
         assert_eq!(
             status.stdout,
-            fs::read(recorded.join("status.txt")).unwrap(),
+            redirected_text(&fs::read_to_string(recorded.join("status.txt")).unwrap()).as_bytes(),
             "{case} status"
         );
         let out = root.join("base");
@@ -580,10 +680,7 @@ fn empty_published_inventory_matches_native_and_malformed_nonempty_stays_closed(
             "tests/fixtures/native-export-commands/empty-info-{version}.xml"
         )))
         .unwrap();
-        assert_eq!(
-            output.stdout,
-            expected.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&expected)
-        );
+        assert_eq!(output.stdout, redirected_inventory(&expected).as_bytes());
     }
     // Default platform resolution must also tolerate a genuinely empty table.
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
@@ -595,13 +692,14 @@ fn empty_published_inventory_matches_native_and_malformed_nonempty_stays_closed(
     assert!(output.status.success());
     assert_eq!(
         output.stdout,
-        fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/native-export-commands/empty-info-2.20.xml")
+        redirected_inventory(
+            &fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/native-export-commands/empty-info-2.20.xml")
+            )
+            .unwrap()
         )
-        .unwrap()
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap()
+        .as_bytes()
     );
     let warning = format!(
         "warning: no platform is configured for {}; assuming 8.3.27 (XML 2.20). Name it with --platform, a [[database]] entry or `platform` in ibcmd-rs.toml, or IBCMD_RS_PLATFORM.\n",
