@@ -6,6 +6,9 @@ pub(super) enum Case {
     Text,
     Binary,
     Mixed,
+    Spreadsheet,
+    Schema,
+    AddIn,
 }
 
 impl Case {
@@ -28,6 +31,30 @@ impl Case {
                 "CovTemplateType_BinaryData",
                 "ResourceBinary",
                 0x10,
+            ));
+        }
+        if matches!(self, Self::Spreadsheet) {
+            result.push((
+                "CommonTemplates",
+                "CovTemplate",
+                "ResourceSpreadsheet",
+                0x10000a,
+            ));
+        }
+        if matches!(self, Self::Schema) {
+            result.push((
+                "CommonTemplates",
+                "CovTemplateType_DataCompositionSchema",
+                "ResourceSchema",
+                0x10000b,
+            ));
+        }
+        if matches!(self, Self::AddIn) {
+            result.push((
+                "CommonTemplates",
+                "CovTemplateType_AddIn",
+                "ResourceAddIn",
+                0x10000c,
             ));
         }
         result
@@ -150,6 +177,159 @@ fn initial_empty_text_template_keeps_the_existing_mixed_configuration() {
 #[test]
 fn initial_empty_binary_template_keeps_the_existing_mixed_configuration() {
     require_resources(Case::Binary);
+}
+
+#[test]
+fn initial_empty_spreadsheet_template_keeps_the_existing_mixed_configuration() {
+    require_resources(Case::Spreadsheet);
+}
+
+#[test]
+fn initial_empty_schema_template_keeps_the_existing_mixed_configuration() {
+    require_resources(Case::Schema);
+}
+
+#[test]
+fn initial_addin_uses_the_exact_binary_template_envelope() {
+    use ibcmd_compiler_families::compiler::families::template_payload;
+
+    require_resources(Case::AddIn);
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = mixed_input(profile, Some(Case::AddIn));
+        let baseline = plan(&input, &opts).unwrap();
+        let name = format!("{}.0", Uuid::from_u128(0x10000c));
+        let body = template_payload::encode_binary(b"\0\x80\xffaddin").unwrap();
+        input.staged_rows.insert(name.clone(), body);
+        regenerate_versions(&mut input);
+        let result = plan(&input, &opts).unwrap();
+        assert!(result.asset_rows.contains(&name));
+        for row in result.params.iter().filter(|row| row.name.ends_with(".si")) {
+            let expected = baseline
+                .params
+                .iter()
+                .find(|expected| expected.name == row.name)
+                .unwrap();
+            assert_eq!(
+                inflate(&row.bytes).unwrap(),
+                inflate(&expected.bytes).unwrap()
+            );
+        }
+        input
+            .staged_rows
+            .insert(name, deflate(b"not a binary template envelope").unwrap());
+        regenerate_versions(&mut input);
+        assert!(plan(&input, &opts).is_err());
+    }
+}
+
+fn coverage_body(profile: BootstrapProfile, set: &str, name: &str) -> Vec<u8> {
+    use ibcmd_cf::archive::decode_packed_archive;
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+
+    let version = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1150",
+    };
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage")
+        .join(version)
+        .join(set);
+    let source = std::fs::read(
+        path.join("native/CommonTemplates")
+            .join(format!("{name}.xml")),
+    )
+    .unwrap();
+    let document = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&source).unwrap();
+    let body_name = format!("{}.0", document.object().unwrap().attr("uuid").unwrap());
+    let cf = ibcmd_1c_text::decode_base64_mime_lenient(
+        &std::fs::read_to_string(path.join("configuration.cf.b64")).unwrap(),
+    )
+    .unwrap();
+    let archive = decode_packed_archive(
+        std::io::Cursor::new(&cf),
+        ResourceLimits::for_input_bytes(cf.len() as u64),
+        StorageProfileId::parse("storage:test").unwrap(),
+    )
+    .unwrap();
+    archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name() == body_name)
+        .unwrap_or_else(|| panic!("missing {name} body"))
+        .payload()
+        .to_vec()
+}
+
+#[test]
+fn common_spreadsheet_and_schema_native_bodies_are_promoted_without_cache_changes() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for (case, id, set, fixture) in [
+            (
+                Case::Spreadsheet,
+                0x10000a,
+                "corpus-mxl-font-merge-values",
+                "CovMxlFontValue06",
+            ),
+            (
+                Case::Schema,
+                0x10000b,
+                "corpus-english-composition",
+                "CovEnglishComposition",
+            ),
+        ] {
+            let empty = mixed_input(profile, Some(case));
+            let baseline = plan(&empty, &opts).unwrap();
+            let mut input = empty;
+            let name = format!("{}.0", Uuid::from_u128(id));
+            let body = coverage_body(profile, set, fixture);
+            input.staged_rows.insert(name.clone(), body.clone());
+            regenerate_versions(&mut input);
+            let original = input.staged_rows.clone();
+            let result = plan(&input, &opts).unwrap();
+            assert_eq!(input.staged_rows, original);
+            assert_eq!(result.schema, baseline.schema);
+            assert_eq!(result.names, baseline.names);
+            for row in result.params.iter().filter(|row| row.name.ends_with(".si")) {
+                let expected = baseline
+                    .params
+                    .iter()
+                    .find(|expected| expected.name == row.name)
+                    .unwrap();
+                assert_eq!(
+                    inflate(&row.bytes).unwrap(),
+                    inflate(&expected.bytes).unwrap()
+                );
+            }
+            assert!(result.asset_rows.contains(&name));
+
+            let mut plain = inflate(&body).unwrap();
+            plain[0] ^= 1;
+            input
+                .staged_rows
+                .insert(name.clone(), deflate(&plain).unwrap());
+            regenerate_versions(&mut input);
+            assert!(
+                plan(&input, &opts).is_err(),
+                "{profile:?}/{fixture}: malformed header"
+            );
+            let mut trailing = body;
+            trailing.push(42);
+            input.staged_rows.insert(name, trailing);
+            regenerate_versions(&mut input);
+            assert!(
+                plan(&input, &opts).is_err(),
+                "{profile:?}/{fixture}: trailing compressed bytes"
+            );
+        }
+    }
 }
 
 #[test]
