@@ -3,6 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
+#[derive(Debug)]
+pub(super) struct UnclassifiedNilConnection;
+
+impl std::fmt::Display for UnclassifiedNilConnection {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("managed connection inventory contains an unclassified nil infobase")
+    }
+}
+
+impl std::error::Error for UnclassifiedNilConnection {}
+
 pub(super) fn record_loaded(
     loaded: &mut BTreeSet<Uuid>,
     sessions: &[BTreeMap<String, String>],
@@ -33,7 +44,7 @@ pub(super) fn record_loaded(
             || !is_canonical_zero(connection_number)
             || !is_canonical_zero(session_number)
         {
-            bail!("managed connection inventory contains an unclassified nil infobase");
+            return Err(UnclassifiedNilConnection.into());
         }
         let connection = Uuid::parse_str(
             field(row, "connection").context("management connection UUID missing")?,

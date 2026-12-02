@@ -3494,7 +3494,15 @@ fn await_replacement(
     let mut candidate = None;
     loop {
         remaining()?;
-        let (mut observed, original_exited) = observe()?;
+        let (mut observed, original_exited) = match observe() {
+            Err(error) if error.is::<inventory::UnclassifiedNilConnection>() => {
+                // RAC can briefly report an incomplete connection during the
+                // handoff. Discard the whole sample without admitting it.
+                std::thread::sleep(Duration::from_millis(100).min(remaining()?));
+                continue;
+            }
+            result => result?,
+        };
         remaining()?;
         if replacement_confirmed(original, &observed.workers, original_exited, &mut candidate)?
             && observed.stable_census
@@ -3930,7 +3938,7 @@ mod tests {
     fn replacement_wait_rereads_after_an_attributed_census_transition() {
         let old = handoff_worker(2);
         let new = handoff_worker(3);
-        let mut stable = [false, true].into_iter();
+        let mut samples = [Some(false), None, Some(true)].into_iter();
         let binding = LifetimeBinding {
             nonce: Uuid::new_v4(),
             root: std::env::temp_dir(),
@@ -3941,6 +3949,9 @@ mod tests {
             ras: handoff_worker(11).1,
         };
         let observed = await_replacement(Instant::now() + Duration::from_secs(5), &old, || {
+            let Some(stable_census) = samples.next().expect("at most three observations") else {
+                return Err(inventory::UnclassifiedNilConnection.into());
+            };
             Ok((
                 WorkerObservation {
                     observation: Observation {
@@ -3954,7 +3965,7 @@ mod tests {
                         unknown_administration: false,
                     },
                     workers: vec![new.clone()],
-                    stable_census: stable.next().expect("at most two observations"),
+                    stable_census,
                     #[cfg(windows)]
                     registration_rows: Vec::new(),
                     #[cfg(windows)]
@@ -3965,7 +3976,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(observed.worker, Some(new));
-        assert_eq!(stable.next(), None);
+        assert_eq!(samples.next(), None);
+        assert!(
+            await_replacement(Instant::now() + Duration::from_millis(20), &old, || {
+                Err(inventory::UnclassifiedNilConnection.into())
+            })
+            .is_err()
+        );
     }
 
     #[test]

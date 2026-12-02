@@ -513,8 +513,11 @@ sentinel 2 reads. An independent SQL comparison verified the exact
 promotion of all four staged rows into the expected 11 active rows, and
 the stage was empty. The CLI retained PID 59544 with
 `phase=publication/handoff; last_event=publication_retained_unproved`.
-The graceful completion signal was absent. The protected journal remained
-locked by its original owner. This proves SQL publication and new reads by
-the same client process. It leaves continuous RAC session identity and
-cold shutdown unproved. The original owner and committed lab database were
-preserved for diagnosis.
+The graceful completion signal was absent. The protected journal's original
+handle showed `commit_confirmed` and `handoff_command_confirmed`, followed
+by the refusal `managed connection inventory contains an unclassified nil
+infobase`. There was no replacement or post-handoff observer receipt. The
+replacement wait now discards that incomplete sample and repeats the whole
+authenticated observation within its original deadline. This leaves an
+unclassified connection ineligible for admission. The original owner and
+committed lab database were preserved for diagnosis.
