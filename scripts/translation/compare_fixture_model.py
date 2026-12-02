@@ -13,6 +13,10 @@ MODULES = {
     "ShipmentLabels": ("ShipmentMessages", "ShipmentCaption"),
 }
 EDGE = ("ShipmentMessages.ShipmentCaption", "OrderMessages.OrderCaption")
+LINE_END = r"[ \t]*(?://[^\n]*)?\n"
+GAP = rf"(?:{LINE_END})*[ \t]*"
+NSTR = r'NStr[ \t]*\([ \t]*"(?P<literal>(?:[^"\n]|\n[ \t]*\|)*)"[ \t]*\)'
+CALL = r"(?P<owner>\w+)[ \t]*\.[ \t]*(?P<member>\w+)[ \t]*\([ \t]*\)"
 
 
 def local_name(element):
@@ -20,7 +24,10 @@ def local_name(element):
 
 
 def child(element, name):
-    return next(node for node in element if local_name(node) == name)
+    children = [node for node in element if local_name(node) == name]
+    if len(children) != 1:
+        raise ValueError(f"{local_name(element)}: expected one {name}, got {len(children)}")
+    return children[0]
 
 
 def configuration(root):
@@ -30,22 +37,35 @@ def configuration(root):
 def module_descriptor(root, name):
     path = root / "CommonModules" / f"{name}.xml"
     descriptor = child(ElementTree.parse(path).getroot(), "CommonModule")
-    assert child(child(descriptor, "Properties"), "Name").text == name
+    if child(child(descriptor, "Properties"), "Name").text != name:
+        raise ValueError(f"{path}: expected module name {name}")
     return descriptor
 
 
-def exported_methods(module):
-    return re.findall(r"^[ \t]*Function (\w+)\(\) Export[ \t]*$", module, re.MULTILINE)
+def return_statement(source, method, expression):
+    pattern = (
+        rf"{GAP}Function[ \t]+{re.escape(method)}[ \t]*\([ \t]*\)[ \t]+Export{LINE_END}"
+        rf"{GAP}Return[ \t]+{expression}[ \t]*;{LINE_END}"
+        rf"{GAP}EndFunction{LINE_END}{GAP}"
+    )
+    match = re.fullmatch(pattern, source + "\n")
+    if match is None:
+        raise ValueError(f"{method}: expected exactly one function with the fixture's return statement")
+    return match
 
 
-def returned_calls(module):
-    return re.findall(r"^[ \t]*Return (\w+\.\w+)\(\);[ \t]*$", module, re.MULTILINE)
-
-
-def variants(module):
-    literal = re.search(r'NStr\("([^"]*)"\)', module).group(1)
+def variants(literal):
     literal = re.sub(r"\n[ \t]*\|", "", literal)
-    return dict(re.findall(r"\b(\w+)\s*=\s*'([^']*)'", literal))
+    values = {}
+    for clause in literal.split(";"):
+        match = re.fullmatch(r"\s*(\w+)\s*=\s*'([^']*)'\s*", clause)
+        if match is None:
+            raise ValueError(f"invalid NStr variant {clause!r}")
+        language, value = match.groups()
+        if language in values:
+            raise ValueError(f"duplicate NStr variant for {language!r}")
+        values[language] = value
+    return values
 
 
 def model(root, original_ids):
@@ -53,7 +73,8 @@ def model(root, original_ids):
     properties = child(config, "Properties")
     script = child(properties, "ScriptVariant").text
     language = child(properties, "DefaultLanguage").text
-    assert (script, language) == ("English", "Language.English"), root
+    if (script, language) != ("English", "Language.English"):
+        raise ValueError(f"{root}: expected English script and default language, got {script}, {language}")
 
     registered = sorted(
         element.text
@@ -61,23 +82,29 @@ def model(root, original_ids):
         if local_name(element) == "CommonModule"
     )
     expected = sorted(name for name, _ in MODULES.values())
-    assert registered == expected, (root, registered)
+    if registered != expected:
+        raise ValueError(f"{root}: unexpected registered modules {registered}")
 
     symbols = {}
     edges = []
     for original, (name, method) in MODULES.items():
         uuid = module_descriptor(root, name).attrib["uuid"]
-        assert uuid == original_ids[original], (root, name)
+        if uuid != original_ids[original]:
+            raise ValueError(f"{root}: identity changed for {name}")
         source = (root / "CommonModules" / name / "Ext/Module.bsl").read_text(encoding="utf-8-sig")
-        assert exported_methods(source) == [method], (root, name)
         symbol = f"{name}.{method}"
         symbols[symbol] = uuid
-        edges.extend((symbol, target) for target in returned_calls(source))
         if original == "OrderLabels":
-            strings = variants(source)
-            assert strings == {"en": "Order %1", "ru": "Заказ %1"}, (root, strings)
+            statement = return_statement(source, method, NSTR)
+            strings = variants(statement["literal"])
+            if strings != {"en": "Order %1", "ru": "Заказ %1"}:
+                raise ValueError(f"{root}: unexpected NStr variants {strings}")
+        else:
+            statement = return_statement(source, method, CALL)
+            edges.append((symbol, f'{statement["owner"]}.{statement["member"]}'))
 
-    assert edges == [EDGE], (root, edges)
+    if edges != [EDGE]:
+        raise ValueError(f"{root}: unexpected call edges {edges}")
     return {"script_variant": script, "default_language": language,
             "symbols": symbols, "edges": edges, "nstr": strings}
 
@@ -95,12 +122,16 @@ def main():
         for name in MODULES
     }
     reference = model(args.language_tool, original_ids)
-    assert reference == model(args.designer_roundtrip, original_ids)
-    assert reference == model(args.edt_roundtrip, original_ids)
+    for roundtrip in (args.designer_roundtrip, args.edt_roundtrip):
+        if reference != model(roundtrip, original_ids):
+            raise ValueError(f"{roundtrip}: model differs from Language Tool")
     encoded = json.dumps(reference, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
     print("Model parity: 2 module identities, 2 exported methods, 1 call edge, 2 NStr variants")
     print(f"Semantic SHA-256: {hashlib.sha256(encoded).hexdigest()}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
