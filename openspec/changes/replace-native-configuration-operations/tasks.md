@@ -83,6 +83,12 @@ and `verify-change` / `review-change` to each integrated increment.
   Both-profile defaults and per-table RV ordering are now measured and
   independently approved: [matrix](evidence/file-rv-default-matrix.md).
   Production integration and CLI acceptance remain separate open work.
+- [ ] 3b2b2. Resolve measured direct reference attribute additions from the
+  existing generated-type metadata graph, binding native NamesTables,
+  root/descriptor and DBNames/schema identities. Reuse existing typed
+  reference and XDTO lowering; prove zero default, populated preservation,
+  repeat and exact recovery on all three backends. See
+  [incremental reference design](design-incremental-reference-types.md).
 - [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported
