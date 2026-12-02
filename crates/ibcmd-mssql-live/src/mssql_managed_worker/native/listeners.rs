@@ -47,6 +47,55 @@ pub(super) fn selected(ports: &[u16]) -> Result<Vec<Listener>> {
     Ok(listeners)
 }
 
+/// Readiness hint only. The caller still proves both full endpoint censuses
+/// and retains the original worker handle before accepting its identity.
+pub(super) fn has_job_image(
+    ports: &[u16],
+    job: &super::quarantine::BootstrapJob,
+    image: &std::path::Path,
+) -> Result<bool> {
+    use std::collections::BTreeSet;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let pids: BTreeSet<_> = selected(ports)?.into_iter().map(|row| row.pid).collect();
+    let mut ready = false;
+    for pid in pids {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            // The listener observation is already obsolete if its PID exited.
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+            {
+                continue;
+            }
+            return Err(error).context("open private startup listener for query");
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        ensure!(
+            job.contains(handle.as_raw_handle())?,
+            "startup listener outside original Job"
+        );
+        let mut path = vec![0u16; 32768];
+        let mut length = path.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(handle.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("query private startup listener image");
+        }
+        let actual = String::from_utf16(&path[..length as usize])?;
+        ready |= image
+            .as_os_str()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new(&actual));
+    }
+    Ok(ready)
+}
+
 fn owner_table(family: u32) -> Result<Vec<u32>> {
     let mut size = 16 * 1024u32;
     for _ in 0..4 {

@@ -1938,6 +1938,22 @@ impl NativeRuntime {
             .context("spawned RAS census absent")?;
         self.binding.ras = anchor.bind_census(row)?;
         journal.append("ras_spawn_confirmed", &self.binding.ras)?;
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            // 2342 starts its default worker asynchronously. Wait for its own
+            // socket before the first full census: its PID can otherwise be
+            // born between the CIM sample and the kernel listener sample.
+            // This read-only wait gives no authority for a RAC command.
+            let ports: Vec<_> = (self.options.worker_first..=self.options.worker_last).collect();
+            let image = self.options.platform_bin.join("rphost.exe");
+            loop {
+                self.startup_remaining()?;
+                if listeners::has_job_image(&ports, &protected.job, &image)? {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         // Bounded startup only retries read-only version probes, never writes.
         loop {
             match self.rac(vec!["agent".into(), "version".into()], false, false) {
