@@ -9,6 +9,7 @@ use ibcmd_metadata_model::metadata_model::{
     DescriptorContext, ObjectXml,
     common::{Subsystem, validate_registry_identity},
     export::{ExportContext, object_names, owned_object_names},
+    native_text,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -131,7 +132,7 @@ pub(super) fn decode(xml: &[u8], path: &Path, context: &DescriptorContext) -> Re
     let properties = element
         .child("Properties")
         .context("subsystem properties")?;
-    let subsystem = Subsystem::from_xml(
+    let mut subsystem = Subsystem::from_xml(
         &ObjectXml {
             element,
             kind: SUBSYSTEM_KIND,
@@ -145,6 +146,17 @@ pub(super) fn decode(xml: &[u8], path: &Path, context: &DescriptorContext) -> Re
         context,
     )?;
     super::command_groups::validate_picture_identity(&subsystem.picture)?;
+    // Closed XML decoding removes the storage line-break representation;
+    // derive the registry and explanation from the same native text domain
+    // as the verified descriptor. Preserve explicit CR and CRLF sequences.
+    for (_, text) in subsystem
+        .header
+        .synonym
+        .iter_mut()
+        .chain(subsystem.explanation.iter_mut())
+    {
+        *text = native_text(text);
+    }
     ensure!(
         subsystem.content.iter().collect::<BTreeSet<_>>().len() == subsystem.content.len(),
         "duplicate subsystem content member"

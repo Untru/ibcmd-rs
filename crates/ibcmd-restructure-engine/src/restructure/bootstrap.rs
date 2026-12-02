@@ -506,6 +506,19 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             "metadata registry identities are invalid or duplicated"
         );
     }
+    // Subsystem membership may refer to inline metadata children as well as
+    // root descriptors. The platform rejects nil and unresolved content, so
+    // prove the closed, actually published identity graph, not just spelling.
+    for subsystem in &subsystem_owners {
+        for member in &subsystem.content {
+            ensure!(
+                crate::text::is_uuid_text(member)
+                    && registry_identities.contains(&Uuid::parse_str(member)?),
+                "subsystem {} content has no registered metadata identity {member}",
+                subsystem.header.uuid
+            );
+        }
+    }
     let declared_identities = declared
         .iter()
         .map(|id| {
