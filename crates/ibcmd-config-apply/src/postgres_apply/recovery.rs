@@ -567,4 +567,16 @@ mod tests {
         assert!(require_record_proof(&expected, &[], false).is_err());
         assert!(require_record_proof(&expected, &[], true).is_err());
     }
+
+    #[test]
+    #[ignore = "requires a retained, explicitly selected PostgreSQL recovery artifact"]
+    fn read_only_historical_recovery_artifact_validation() -> Result<()> {
+        let path = std::env::var_os("IBCMD_RS_PG_RECOVERY_READ_ONLY_ARTIFACT")
+            .context("provide the retained recovery artifact directory")?;
+        // Intentionally no connection or recovery executor. This exercises
+        // the complete immutable pack, format and typed initial-plan checks.
+        let artifact = load(Path::new(&path))?;
+        artifact.source.validate()?;
+        Ok(())
+    }
 }
