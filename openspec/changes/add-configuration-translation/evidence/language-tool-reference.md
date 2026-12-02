@@ -192,7 +192,7 @@ the Designer export is measured separately from the reader preference.
 The isolated storage-reader probe exercises the installed Language Tool
 `ProjectTranslationReader` with the bundle's YAML loader and actual
 eligibility checks. The two store entries explicitly declare the context and
-common dictionary profiles. Only the Eclipse workspace services and storage
+common dictionary profiles. The Eclipse workspace services, key and storage
 responses are test doubles. The single context key is an interface `NStr`
 with source `Order %1`.
 
