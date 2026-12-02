@@ -36,6 +36,54 @@ fn interface_options(format: TranslationSourceFormat) -> PreviewOptions<'static>
 }
 
 #[test]
+fn text_preview_shows_source_target_diff_and_dictionary_provenance() {
+    let temp = tempfile::tempdir().unwrap();
+    let module_key = "Method.Caption.NStr.Order %1.Lines";
+    write(
+        temp.path(),
+        "src/CommonModules/Orders/Module_ro.lstr",
+        "Method.Caption.NStr.Order\\ %1.Lines=Comanda %1\n",
+    );
+    write(
+        temp.path(),
+        "src/common_ro.lsdict",
+        "#Translations for: common-interface\nOrder\\ labels=Comenzi\n",
+    );
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    let tree = SourceTree::new(vec![
+        entry(
+            "CommonModules/Orders.xml",
+            r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><CommonModule><Properties><Name>Orders</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Order labels</v8:content></v8:item></Synonym></Properties></CommonModule></MetaDataObject>"#,
+        ),
+        entry(
+            "CommonModules/Orders/Ext/Module.bsl",
+            "Function Caption()\n Return NStr(\"en='Order %1'; ro='Vechi %1'\");\nEndFunction\n",
+        ),
+    ])
+    .unwrap();
+    let mut options = interface_options(TranslationSourceFormat::DesignerXml);
+    options.target_languages = &["ro"];
+    let report = preview(&tree, &dictionaries, &options).unwrap();
+    let module_dictionary = &report.entries[0].dictionary[0].path;
+    let descriptor_dictionary = &report.entries[1].dictionary[0].path;
+
+    assert_eq!(
+        report.to_string(),
+        format!(
+            concat!(
+                "Translated Main CommonModules/Orders/Module {0} ",
+                "(CommonModules/Orders/Ext/Module.bsl:2) [ro] source \"Order %1\" ",
+                "target \"Vechi %1\" -> \"Comanda %1\" [dictionary {1:?}:1 \"{0}\"]\n",
+                "Translated Main CommonModules/Orders/Orders Synonym ",
+                "(CommonModules/Orders.xml) [ro] source \"Order labels\" ",
+                "target <missing> -> \"Comenzi\" [dictionary {2:?}:2 \"Order labels\"]\n",
+            ),
+            module_key, module_dictionary, descriptor_dictionary,
+        ),
+    );
+}
+
+#[test]
 fn duplicate_source_text_has_the_same_distinct_addresses_on_both_formats() {
     let module_id = "70254fa6-f489-4be2-b536-5635fbfc7c50";
     let second_id = "e88e30cd-16f4-4f75-a26e-d40c2c040166";

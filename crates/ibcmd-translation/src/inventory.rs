@@ -113,14 +113,31 @@ impl fmt::Display for Inventory {
             if let Some(key) = &entry.location.key {
                 write!(f, " {key}")?;
             }
+            write!(f, " ({}", entry.location.source_path)?;
             if let Some(line) = &entry.location.line {
-                write!(f, " ({}:{line})", entry.location.source_path)?;
+                write!(f, ":{line}")?;
             }
+            write!(f, ")")?;
             if let Some(lang) = &entry.target_language {
                 write!(f, " [{lang}]")?;
             }
+            if let Some(source) = &entry.source {
+                write!(f, " source {source:?}")?;
+            }
+            if let Some(previous) = &entry.previous {
+                write!(f, " target {previous:?}")?;
+            } else if entry.target_language.is_some() || entry.value.is_some() {
+                write!(f, " target <missing>")?;
+            }
             if let Some(value) = &entry.value {
                 write!(f, " -> {value:?}")?;
+            }
+            for origin in &entry.dictionary {
+                write!(
+                    f,
+                    " [dictionary {:?}:{} {:?}]",
+                    origin.path, origin.line, origin.key
+                )?;
             }
             if let Some(detail) = &entry.detail {
                 write!(f, " ({detail})")?;
