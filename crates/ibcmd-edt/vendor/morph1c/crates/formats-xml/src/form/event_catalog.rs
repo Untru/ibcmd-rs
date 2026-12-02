@@ -94,6 +94,21 @@ pub(super) fn field_extension_events(kind: &str, modern: bool) -> &'static [&'st
             "Selection",
         ],
         ("PDFDocumentField", _) => &["URLClick"],
+        ("PlannerField", _) => &[
+            "BeforeCreate",
+            "BeforeDelete",
+            "BeforeStartQuickEdit",
+            "CommandGenerateProcessing",
+            "Drag",
+            "DragCheck",
+            "DragEnd",
+            "DragStart",
+            "OnActivate",
+            "OnActivateItem",
+            "OnCurrentRepresentationPeriodChange",
+            "OnEditEnd",
+            "Selection",
+        ],
         _ => &[],
     }
 }

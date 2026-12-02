@@ -12,6 +12,8 @@ pub mod dcs_template;
 mod dialect;
 pub mod extension_root;
 mod form_choice_parameters;
+pub mod import_forms;
+pub mod import_synonyms;
 pub mod metadata;
 mod node;
 pub mod palette;

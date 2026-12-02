@@ -34,8 +34,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          submodules: true
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -54,11 +52,17 @@ jobs:
           npx --yes @fission-ai/openspec@1.6.0 validate add-fast-parity-evidence --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-selected-cf-extract --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate implement-edt-project-conversion --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate add-edt-import --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate select-dcs-empty-picture-profile --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate select-chart-series-name-profile --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-issue-self-service --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate enable-extension-apply-851150 --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-extension-restructuring --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-standalone-apply-oracle --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate enforce-mssql-import-2019 --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate capture-scoped-native-sql --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate add-pr-round-trip-gate --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate add-configuration-translation --strict --no-interactive
 
   quality:
     name: Quality
@@ -81,13 +85,18 @@ jobs:
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot .
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot . -SelfTest
 
+      - name: Test Windows temporary-volume selection
+        shell: pwsh
+        run: ./scripts/select-ci-temp.ps1 -SelfTest
+
       - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
+          components: ${{ github.event_name == 'pull_request' && 'rustfmt' || 'rustfmt, clippy' }}
 
       - name: Cache Cargo artifacts
+        if: github.event_name != 'pull_request'
         uses: Swatinem/rust-cache@v2
         with:
           # Only master writes caches: pull requests restore master's, and
@@ -95,6 +104,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Fetch locked dependencies
+        if: github.event_name != 'pull_request'
         run: cargo fetch --locked
 
       - name: Check formatting
@@ -103,54 +113,342 @@ jobs:
       - name: Test the lane selection of the offline matrix
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 tests/scripts/test_ci_scope.py
+        run: |
+          python3 tests/scripts/test_ci_scope.py
+          python3 tests/scripts/test_pr_round_trip_gate.py
 
       - name: Lint standalone workspace crates offline
+        if: github.event_name != 'pull_request'
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo clippy --locked --workspace --exclude ibcmd-rs --all-targets -- -D warnings
 
   offline-matrix:
-    name: Offline matrix (${{ matrix.name }})
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    name: ${{ github.event_name == 'pull_request' && format('Offline matrix ({0})', matrix.name) || 'Focused cache seed (Windows)' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # An opt-in benchmark adds a second job; the required Windows job
+        # always runs with the normal cache policy, even on labelled PRs.
+        name: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:cold-cache') && fromJSON('["Windows", "Windows cold-cache"]') || fromJSON('["Windows"]') }}
+        os: [windows-latest]
+        target: [x86_64-pc-windows-msvc]
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+      - name: Select a physical temporary directory
+        shell: pwsh
+        run: ./scripts/select-ci-temp.ps1
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Install pinned sccache
+        shell: pwsh
+        env:
+          CACHE_MODE: ${{ matrix.name }}
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'ibcmd-pr-sccache-tool-v0.20.1'
+          $asset = 'sccache-v0.20.1-x86_64-pc-windows-msvc.zip'
+          if (Test-Path -LiteralPath $directory) { throw 'Compiler cache tool path already exists' }
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          $archive = Join-Path $directory $asset
+          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v0.20.1/$asset" -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'ca500a01139e9af8d5f5a5e69b6a0dd941ed79ed3399a91cc35bba484fe732fa') { throw 'sccache checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          $exe = Join-Path $directory 'sccache-v0.20.1-x86_64-pc-windows-msvc/sccache.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Pinned sccache executable missing' }
+          $cold = $env:CACHE_MODE -eq 'Windows cold-cache'
+          $trusted = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/master'
+          $cacheName = if ($cold) { 'ibcmd-pr-cold-sccache-v1' } else { 'ibcmd-pr-sccache-v1' }
+          $cache = Join-Path $env:RUNNER_TEMP $cacheName
+          if (Test-Path -LiteralPath $cache) { throw 'Compiler cache path already exists' }
+          New-Item -ItemType Directory -Path $cache | Out-Null
+          $mode = if ($cold -or $trusted) { 'READ_WRITE' } else { 'READ_ONLY' }
+          "RUSTC_WRAPPER=$exe" >> $env:GITHUB_ENV
+          "SCCACHE_DIR=$cache" >> $env:GITHUB_ENV
+          "SCCACHE_LOCAL_RW_MODE=$mode" >> $env:GITHUB_ENV
+          'SCCACHE_GHA_ENABLED=off' >> $env:GITHUB_ENV
+          'SCCACHE_CACHE_SIZE=1G' >> $env:GITHUB_ENV
+          (Split-Path -Parent $exe) >> $env:GITHUB_PATH
+      - name: Restore trusted compiler cache
+        if: matrix.name == 'Windows'
+        id: compiler-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: pr-sccache-v1-windows-x64-0.20.1-${{ env.RUST_VERSION }}-${{ github.event.pull_request.base.sha || github.sha }}
+          restore-keys: pr-sccache-v1-windows-x64-0.20.1-${{ env.RUST_VERSION }}-
+      - name: Start compiler cache and record configuration
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/pr-round-trip | Out-Null
+          sccache --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sccache --zero-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats = sccache --show-stats --stats-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats | Set-Content -Encoding utf8 target/pr-round-trip/compiler-cache-initial.json
+          $actual = ($stats | ConvertFrom-Json).effective_cache_mode
+          $expected = if ($env:SCCACHE_LOCAL_RW_MODE -eq 'READ_ONLY') { 'ReadOnly' } else { 'ReadWrite' }
+          if ($actual -ne $expected) { throw "Unexpected compiler cache mode: $actual" }
+      - name: Restore trusted Cargo cache
+        if: matrix.name == 'Windows'
+        id: cargo-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The focused COFF linker/profile has its own cache namespace;
+          # restoring the full-matrix MSVC link artifacts proved slower
+          # than a cold build. Only a successful trusted master seed saves.
+          shared-key: pr-round-trip-lld-v1-${{ matrix.os }}-${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Isolate cold Cargo paths
+        if: matrix.name == 'Windows cold-cache'
+        shell: pwsh
+        run: |
+          $cargoHome = Join-Path $env:RUNNER_TEMP 'pr-round-trip-cold-home'
+          $cargoTarget = Join-Path $env:RUNNER_TEMP 'pr-round-trip-cold-target'
+          foreach ($path in @($cargoHome, $cargoTarget)) {
+            if (Test-Path -LiteralPath $path) { throw "Cold benchmark path already exists: $path" }
+            New-Item -ItemType Directory -Path $path | Out-Null
+          }
+          "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$cargoTarget" >> $env:GITHUB_ENV
+          'Cold benchmark: no restored Cargo registry or build artifacts.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Build just the round-trip target and prepare pinned coverage
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+          CACHE_MODE: ${{ matrix.name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path target/pr-round-trip | Out-Null
+          $fixtures = Start-Job -ArgumentList (Get-Location).Path -ScriptBlock {
+            param($workspace)
+            $ErrorActionPreference = 'Stop'
+            Set-Location -LiteralPath $workspace
+            $env:GIT_TERMINAL_PROMPT = '0'
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            git submodule update --init --checkout --depth 1 -- tests/fixtures/1c-fixtures 2>&1 |
+              Tee-Object -FilePath target/pr-round-trip/fixtures.log
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned coverage checkout failed' }
+            $timing = "Fixture checkout: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+            Write-Host $timing
+            $timing >> $env:GITHUB_STEP_SUMMARY
+            $timing | Set-Content -Encoding utf8 target/pr-round-trip/fixture-timing.txt
+          }
+          $trace = Start-Job -ArgumentList (Get-Location).Path -ScriptBlock {
+            param($workspace)
+            $ErrorActionPreference = 'Stop'
+            Set-Location -LiteralPath $workspace
+            $env:PYTHONDONTWRITEBYTECODE = '1'
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py' 2>&1 |
+              Tee-Object -FilePath target/pr-round-trip/sql-trace.log
+            if ($LASTEXITCODE -ne 0) { throw 'Strict SQL trace tests failed' }
+            $timing = "SQL trace tests: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+            Write-Host $timing
+            $timing | Set-Content -Encoding utf8 target/pr-round-trip/sql-trace-timing.txt
+          }
+          try {
+            $fetch = [Diagnostics.Stopwatch]::StartNew()
+            cargo fetch --locked --target '${{ matrix.target }}'
+            $code = $LASTEXITCODE
+            $timing = "Dependency fetch: $([math]::Round($fetch.Elapsed.TotalSeconds, 1)) s"
+            Write-Host $timing
+            $timing >> $env:GITHUB_STEP_SUMMARY
+            $timing | Set-Content -Encoding utf8 target/pr-round-trip/dependency-timing.txt
+            if ($code -eq 0) {
+              $env:CARGO_NET_OFFLINE = 'true'
+              # Only local workspace crates omit debug info; assertions and
+              # all runtime checks remain enabled. The focused profile is
+              # distinct from the full-matrix cache.
+              $metadata = cargo metadata --locked --offline --no-deps --format-version 1
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate workspace packages' }
+              $workspace = $metadata | ConvertFrom-Json
+              $profile = foreach ($package in $workspace.packages) {
+                if ($workspace.workspace_members -contains $package.id) {
+                  "[profile.dev.package.'$($package.name)']"
+                  'debug = 0'
+                  'debug-assertions = true'
+                  'overflow-checks = true'
+                }
+              }
+              if (-not $profile) { throw 'No workspace packages found' }
+              # Compression and hashing are hot during the round trip, and
+              # these small locked dependencies can be optimized cheaply.
+              foreach ($package in @('miniz_oxide', 'sha2', 'crc32fast')) {
+                $profile += @("[profile.dev.package.'$package']", 'opt-level = 2', 'debug-assertions = true', 'overflow-checks = true')
+              }
+              # Use the COFF linker shipped with the pinned Rust toolchain.
+              # Neither the target ABI nor the release linker is changed.
+              $sysroot = rustc --print sysroot
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the pinned Rust toolchain' }
+              $linker = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe'
+              if (-not (Test-Path -LiteralPath $linker -PathType Leaf)) { throw 'Pinned Rust COFF linker not found' }
+              $profile += @('[target.x86_64-pc-windows-msvc]', "linker = '$($linker.Replace('\', '/'))'")
+              $profile | Set-Content -Encoding utf8 target/pr-round-trip/profile.toml
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
+                Tee-Object -FilePath target/pr-round-trip/build.log
+              $code = $LASTEXITCODE
+              $timing = "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; mode: $env:CACHE_MODE; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')"
+              Write-Host $timing
+              $timing >> $env:GITHUB_STEP_SUMMARY
+              $timing | Set-Content -Encoding utf8 target/pr-round-trip/build-timing.txt
+            }
+          } finally {
+            Wait-Job -Job @($fixtures, $trace) | Out-Null
+            Receive-Job -Job @($fixtures, $trace)
+          }
+          if ($fixtures.State -ne 'Completed') { throw 'Pinned coverage was not prepared' }
+          if ($trace.State -ne 'Completed') { throw 'Strict SQL trace tests failed' }
+          exit $code
+      - name: Measure combined round trips and collect discrepancies
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: "true"
+          IBCMD_ROUND_TRIP_REPORT: target/pr-round-trip/report.json
+        run: |
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features -- --nocapture 2>&1 |
+            Tee-Object -FilePath target/pr-round-trip/test.log
+          $code = $LASTEXITCODE
+          $timing = "Round trip: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing | Set-Content -Encoding utf8 target/pr-round-trip/test-timing.txt
+          exit $code
+      - name: Publish the round-trip verdict
+        if: always()
+        run: python tools/coverage/publish_round_trip.py target/pr-round-trip/report.json
+      - name: Record compiler cache statistics
+        if: always()
+        id: compiler-stats
+        shell: pwsh
+        run: |
+          if (-not $env:RUSTC_WRAPPER) { return }
+          $stats = sccache --show-stats --stats-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats | Set-Content -Encoding utf8 target/pr-round-trip/compiler-cache-build.json
+          $parsed = $stats | ConvertFrom-Json
+          if ($env:SCCACHE_LOCAL_RW_MODE -eq 'READ_ONLY' -and ($parsed.effective_cache_mode -ne 'ReadOnly' -or $parsed.stats.cache_writes -ne 0)) { throw 'PR compiler cache was not read-only' }
+          "writes=$($parsed.stats.cache_writes)" >> $env:GITHUB_OUTPUT
+          sccache --show-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Replay with warm compiler cache
+        if: matrix.name == 'Windows cold-cache'
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          IBCMD_ROUND_TRIP_REPORT: target/pr-round-trip/replay-report.json
+        run: |
+          # Cargo must rebuild local packages. The isolated sccache retains
+          # content-addressed compiler outputs, modelling a warm compiler
+          # cache on the same machine. No ordinary PR or master replay.
+          $target = Get-Item -LiteralPath $env:CARGO_TARGET_DIR
+          $expected = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'pr-round-trip-cold-target'))
+          if (-not $target.PSIsContainer -or $target.FullName -ne $expected -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refuse to clean a non-benchmark target' }
+          $metadata = cargo metadata --locked --offline --format-version 1 --filter-platform '${{ matrix.target }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate local packages for replay' }
+          $localPackages = @(($metadata | ConvertFrom-Json).packages | Where-Object { $_.source -eq $null })
+          if ($localPackages.name -notcontains 'ibcmd-rs') { throw 'Replay must clean the candidate' }
+          $cleanArgs = foreach ($package in $localPackages) { '-p'; "$($package.name)@$($package.version)" }
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          cargo --config target/pr-round-trip/profile.toml clean --locked @cleanArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency-only replay clean failed' }
+          if (Test-Path -LiteralPath (Join-Path $target.FullName 'debug/ibcmd-rs.exe')) { throw 'Candidate executable survived the clean' }
+          $timing = "Replay clean (not build): $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing | Set-Content -Encoding utf8 target/pr-round-trip/replay-timing.txt
+          sccache --zero-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $watch.Restart()
+          cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
+            Tee-Object -FilePath target/pr-round-trip/replay-build.log
+          $code = $LASTEXITCODE
+          $timing = "Replay build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing >> target/pr-round-trip/replay-timing.txt
+          if ($code -ne 0) { exit $code }
+          $watch.Restart()
+          cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features -- --nocapture 2>&1 |
+            Tee-Object -FilePath target/pr-round-trip/replay-test.log
+          $code = $LASTEXITCODE
+          $timing = "Replay round trip: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          Write-Host $timing
+          $timing >> $env:GITHUB_STEP_SUMMARY
+          $timing >> target/pr-round-trip/replay-timing.txt
+          if ($code -ne 0) { exit $code }
+          python tools/coverage/publish_round_trip.py target/pr-round-trip/replay-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath target/pr-round-trip/report.json).Hash -ne (Get-FileHash -LiteralPath target/pr-round-trip/replay-report.json).Hash) { throw 'Warm replay differs from the cold result' }
+          $stats = sccache --show-stats --stats-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats | Set-Content -Encoding utf8 target/pr-round-trip/compiler-cache-replay.json
+          $hits = (($stats | ConvertFrom-Json).stats.cache_hits.counts.PSObject.Properties.Value | Measure-Object -Sum).Sum
+          if ($hits -lt 1) { throw 'Warm compiler replay did not demonstrate any cache hits' }
+          sccache --show-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stop compiler cache server
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:RUSTC_WRAPPER) { sccache --stop-server; exit $LASTEXITCODE }
+      - name: Upload round-trip report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-round-trip-${{ matrix.name }}
+          path: target/pr-round-trip/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Save trusted compiler cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.name == 'Windows' && steps.compiler-cache.outputs.cache-hit != 'true' && fromJSON(steps.compiler-stats.outputs.writes || '0') > 0
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: pr-sccache-v1-windows-x64-0.20.1-${{ env.RUST_VERSION }}-${{ github.sha }}
+
+  offline-full:
+    if: github.event_name != 'pull_request'
+    name: Full offline matrix (${{ matrix.name }})
     needs: [spec, quality]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # pr_release: builds and audits the release binary on pull
-          # requests too; the other entries do so on pushes and manual runs.
           - name: Linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: target/release/ibcmd-rs
-            debug_binary: target/debug/ibcmd-rs
-            pr_release: true
           - name: Windows
             os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: target/release/ibcmd-rs.exe
-            debug_binary: target/debug/ibcmd-rs.exe
-            pr_release: false
           - name: Linux ARM64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             binary: target/release/ibcmd-rs
-            debug_binary: target/debug/ibcmd-rs
-            pr_release: false
           - name: macOS ARM64
             os: macos-15
             target: aarch64-apple-darwin
             binary: target/release/ibcmd-rs
-            debug_binary: target/debug/ibcmd-rs
-            pr_release: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
-          # The base of a pull request, for the lane selection below.
-          fetch-depth: 0
 
       # Runner speed differs by host: the same job takes ~23 or ~40 min on
       # windows-latest. The hardware line explains a slow run.
@@ -176,30 +474,24 @@ jobs:
 
       - name: Select a physical temporary directory
         shell: pwsh
-        run: |
-          $physicalTemp = Join-Path $env:RUNNER_TEMP 'ibcmd-physical-tmp'
-          New-Item -ItemType Directory -Force -Path $physicalTemp | Out-Null
-          foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) {
-            "$name=$physicalTemp" >> $env:GITHUB_ENV
-          }
+        run: ./scripts/select-ci-temp.ps1
 
       - name: Install Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # A pull request runs only the lanes its changed files can affect
-      # (scripts/ci_scope.py); pushes and manual runs run every lane. The
-      # job itself always runs, so the required checks always report.
-      - name: Select the lanes this change needs
+      - name: Test strict SQL trace tools without a database
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
+
+      - name: Enable all full-matrix lanes
         id: scope
         shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            python scripts/ci_scope.py --base "origin/${{ github.base_ref }}" ${{ matrix.pr_release && '--pr-release' || '' }} | tee -a "$GITHUB_OUTPUT"
-          else
-            python scripts/ci_scope.py --all | tee -a "$GITHUB_OUTPUT"
-          fi
+        run: python scripts/ci_scope.py --all | tee -a "$GITHUB_OUTPUT"
 
       - name: Enforce EDT-derived corpus governance
         shell: pwsh
@@ -207,11 +499,7 @@ jobs:
           ./tools/validate-edt-corpus.ps1 -RepositoryRoot . -SelfTest
           ./tools/validate-edt-corpus.ps1 -RepositoryRoot .
 
-      # PowerShell 7 above runs the same validator on every target. Windows
-      # PowerShell 5.1 takes ~4 min on a slow runner, so a pull request runs
-      # it when the validator, its Pester test, its self-test fixtures, the
-      # corpus or this workflow change (the `powershell` lane); every push to
-      # master runs it.
+      # Compare both PowerShell editions in the full Windows lane.
       - name: Test EDT corpus governance under Windows PowerShell
         if: runner.os == 'Windows' && steps.scope.outputs.powershell == 'true'
         shell: powershell
@@ -268,7 +556,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # Native dependency objects must not cross runner ABI boundaries.
-          key: abi-v1-${{ matrix.os }}-${{ matrix.target }}
+          shared-key: abi-v1-${{ matrix.os }}-${{ matrix.target }}-offline-matrix
           # Only master writes caches: pull requests restore master's (an
           # exact key unless they change a manifest), and their own copies
           # would push master's out of the 10 GB quota.
@@ -346,9 +634,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      # The release binary and the checks below that need it: on a pull
-      # request only where the matrix entry sets pr_release (Linux), on
-      # pushes and manual runs everywhere (the `release` lane).
+      # Full runs audit the release-shaped binary on every target.
       - name: Build the release-shaped binary offline
         if: steps.scope.outputs.release == 'true'
         env:
@@ -359,13 +645,10 @@ jobs:
         if: steps.scope.outputs.release == 'true' && runner.os == 'Linux'
         run: python scripts/audit_linux_abi.py --binary ${{ matrix.binary }} --target ${{ matrix.target }} --output target/offline-evidence/${{ matrix.target }}.abi.json
 
-      # Without the release build, on the debug binary the root integration
-      # suites built: the same sources with --no-default-features, plus the
-      # dev-dependencies' `test-fixtures` hooks, inert unless a test sets them.
       - name: Verify native micro-corpus parity offline
         if: steps.scope.outputs.rust == 'true'
         shell: pwsh
-        run: ./tools/verify-native-evidence.ps1 -RepositoryRoot . -BinaryPath ${{ steps.scope.outputs.release == 'true' && matrix.binary || matrix.debug_binary }}
+        run: ./tools/verify-native-evidence.ps1 -RepositoryRoot . -BinaryPath ${{ matrix.binary }}
 
       - name: Generate deterministic runtime SBOM
         if: steps.scope.outputs.release == 'true'

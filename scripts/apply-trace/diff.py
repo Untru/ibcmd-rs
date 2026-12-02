@@ -14,21 +14,26 @@ Only the Python standard library is used.
 
 import argparse
 import collections
+import csv
 import difflib
 import json
 import os
+from pathlib import Path
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from apply_trace_common import (  # noqa: E402
     FILE_TABLES, decode_payload, load_blob, name_shape, one_line, parse_v8_container, parse_versions,
-    read_tsv, sha256_hex, v8_lines, v8_tokens,
+    read_tsv, sha256_hex, tsv_unescape, v8_lines, v8_tokens,
 )
+from verify_physical import HEADER as PHYSICAL_HEADER, bounded_lines, file_table_inventory  # noqa: E402
 
 IGNORED_SETTINGS = {"option:name", "file:"}
 # database-level values that change with any run
 VOLATILE_SETTING_PREFIXES = ("file:",)
+FILE_ROW_HEADER = ['FileName', 'parts', 'size', 'stored', 'sha256', 'attributes', 'creation', 'modified',
+                   'enc', 'decoded_size', 'decoded_sha256', 'kind', 'blob', 'preview', 'gaps']
 
 
 def load_snapshot(path):
@@ -54,15 +59,101 @@ def load_snapshot(path):
     return snap
 
 
-def load_rows(snap, table):
+def load_rows(snap, table, strict_file=False):
     p = os.path.join(snap["path"], "rows", table + ".tsv")
     if not os.path.isfile(p):
+        if strict_file and table in snap['meta']['physical_tables']:
+            raise ValueError('missing required physical file logical view')
         return None
     rows = collections.OrderedDict()
+    if strict_file:
+        with open(p, encoding='utf-8-sig', newline='') as stream:
+            reader = csv.DictReader(bounded_lines(stream), delimiter='\t', quoting=csv.QUOTE_NONE)
+            if reader.fieldnames != FILE_ROW_HEADER:
+                raise ValueError('incompatible strict file logical row header')
+            for row in reader:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError('incomplete strict file logical row')
+                row = {key: tsv_unescape(value) for key, value in row.items()}
+                if row['FileName'] in rows:
+                    raise ValueError('duplicate strict file logical identity')
+                rows[row['FileName']] = row
+        if len(rows) != snap['meta']['physical_tables'][table]['files']:
+            raise ValueError('incomplete strict file logical inventory')
+        return rows
     for r in read_tsv(p):
         key = r.get("FileName", r.get("key"))
         rows[key] = r
     return rows
+
+
+def strict_file_dispatch(a, b):
+    """Use admitted layouts for strict snapshots; keep legacy named dispatch."""
+    flags = [snap['meta'].get('strict_physical', False) for snap in (a, b)]
+    if any(type(flag) is not bool for flag in flags):
+        raise ValueError('invalid strict physical snapshot marker')
+    if not any(flags):
+        return None
+    if not all(flags):
+        raise ValueError('physical comparison requires two strict snapshots')
+    inventories = []
+    for snap in (a, b):
+        root = Path(snap['path']).resolve()
+        if (root/'incomplete.json').exists():
+            raise ValueError('physical snapshot is incomplete')
+        files = file_table_inventory(snap['meta'], root/'columns.tsv')
+        service = snap['meta'].get('service_tables')
+        counts = snap['meta'].get('service_rows')
+        if (not isinstance(service, list) or any(not isinstance(table, str) for table in service)
+                or len(service) != len(set(service)) or not isinstance(counts, dict) or set(service) != set(counts)):
+            raise ValueError('incompatible strict physical service inventory')
+        for table, counters in files.items():
+            if table not in service or type(counts[table]) is not int or counts[table] != counters['files']:
+                raise ValueError('incompatible strict physical file inventory')
+            if not (root/'physical'/f'{table}.tsv').resolve().is_relative_to(root):
+                raise ValueError('physical table path escapes snapshot')
+        inventories.append(set(files))
+    existing_both = {row['table'] for row in a['tables'].values()} & {row['table'] for row in b['tables'].values()}
+    if (inventories[0] ^ inventories[1]) & existing_both:
+        raise ValueError('incompatible strict file-table layout between snapshots')
+    return inventories[0] | inventories[1]
+
+
+def physical_rows_diff(a, b, table):
+    """Compare physical witnesses independently of the compatible joined view."""
+    def load(snap):
+        expected = snap['meta'].get('physical_tables', {}).get(table)
+        if expected is None:
+            return {}
+        path = os.path.join(snap['path'], 'physical', table + '.tsv')
+        rows = {}
+        with open(path, encoding='utf-8-sig', newline='') as stream:
+            reader = csv.DictReader(bounded_lines(stream), delimiter='\t')
+            if reader.fieldnames != PHYSICAL_HEADER:
+                raise ValueError('unexpected physical column inventory')
+            for row in reader:
+                key = (row['FileName_utf16'], row['PartNo'])
+                if key in rows:
+                    raise ValueError('duplicate physical row identity')
+                rows[key] = row
+                if len(rows) > expected['rows']:
+                    raise ValueError('physical row count exceeds inventory')
+        if len(rows) != expected['rows']:
+            raise ValueError('incomplete physical row inventory')
+        return rows
+
+    before, after = load(a), load(b)
+    updated = []
+    for key in sorted(before.keys() & after.keys()):
+        left, right = before[key], after[key]
+        fields = {name: [left[name], right[name]] for name in left
+                  if name != 'row_sha256' and left[name] != right[name]}
+        if fields or left['row_sha256'] != right['row_sha256']:
+            updated.append(dict(FileName_utf16=key[0], PartNo=key[1], fields=fields))
+    identity = lambda key: dict(FileName_utf16=key[0], PartNo=key[1])
+    return dict(inserted=[identity(k) for k in sorted(after.keys()-before.keys())],
+                deleted=[identity(k) for k in sorted(before.keys()-after.keys())],
+                updated=updated, unchanged=len(before.keys() & after.keys())-len(updated))
 
 
 COLUMN_FIELDS = ("ord", "column", "type", "nullable", "identity", "computed", "computed_def", "default_def", "collation")
@@ -376,6 +467,7 @@ def main(argv=None):
     out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.after)), "diff")
     os.makedirs(out, exist_ok=True)
     a, b = load_snapshot(args.before), load_snapshot(args.after)
+    strict_files = strict_file_dispatch(a, b)
     blobs = args.blobs or b["meta"].get("blob_store") or a["meta"].get("blob_store") or ""
     L = []
     add = L.append
@@ -420,17 +512,30 @@ def main(argv=None):
     add("")
 
     # ---- service tables
+    if strict_files is not None:
+        js['physical'] = {}
+        add('## Physical file parts')
+        add('')
+        names = strict_files
+        for table in sorted(names):
+            parts = physical_rows_diff(a, b, table)
+            js['physical'][table] = parts
+            add(f"- {table}: +{len(parts['inserted'])} -{len(parts['deleted'])} changed {len(parts['updated'])}, unchanged {parts['unchanged']}")
+        add('')
     add("## Service tables")
     add("")
     js["service"] = {}
-    service_tables = [t for t in b["meta"].get("service_tables", []) if os.path.isfile(os.path.join(b["path"], "rows", t + ".tsv"))]
-    for t in sorted(set(service_tables) | set(a["meta"].get("service_tables", [])), key=lambda x: (x not in FILE_TABLES, x)):
-        ra, rb = load_rows(a, t), load_rows(b, t)
+    service_tables = [t for t in b["meta"].get("service_tables", [])
+                      if strict_files is not None or os.path.isfile(os.path.join(b["path"], "rows", t + ".tsv"))]
+    file_tables = strict_files if strict_files is not None else FILE_TABLES
+    for t in sorted(set(service_tables) | set(a["meta"].get("service_tables", [])), key=lambda x: (x not in file_tables, x)):
+        is_file = t in file_tables
+        strict_file = strict_files is not None and is_file
+        ra, rb = load_rows(a, t, strict_file=strict_file), load_rows(b, t, strict_file=strict_file)
         if ra is None and rb is None:
             continue
         ra = ra or {}
         rb = rb or {}
-        is_file = t in FILE_TABLES
         if is_file:
             ins, dele, upd, meta_only, unchanged = file_rows_diff(t, ra, rb, blobs, args.max_lines, 0)
             if not (ins or dele or upd or meta_only):

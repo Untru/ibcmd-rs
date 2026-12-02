@@ -770,6 +770,30 @@ pub(crate) static TABLE_BODY: &[FieldProj] = &[
         Codec::Bool,
         Policy::Symmetric,
     ),
+    fp(
+        tb::F_HIERARCHY_PANEL_LOCATION,
+        "hierarchyPanelLocation",
+        "HierarchyPanelLocation",
+        Region::Body,
+        Codec::EnumTok,
+        Policy::Symmetric,
+    ),
+    fp(
+        tb::F_TABLE_ALLOW_ROOT_CHOICE,
+        "allowRootChoice",
+        "AllowRootChoice",
+        Region::Body,
+        Codec::Bool,
+        Policy::Symmetric,
+    ),
+    fp(
+        tb::F_TABLE_CHOICE_FOLDERS_AND_ITEMS,
+        "choiceFoldersAndItems",
+        "ChoiceFoldersAndItems",
+        Region::Body,
+        Codec::EnumTok,
+        Policy::Symmetric,
+    ),
 ];
 
 /// Число HEAD_A-полей Таблицы (эмитятся ДО excludedCommands): по `shortcut` вкл.
@@ -927,6 +951,9 @@ pub(crate) static DES_TABLE_ORDER: &[DesSlot] = &[
     // ShowCommandBar→AutoMaxCardHeight×2, AutoMaxCardHeight→RowFilter×1). Прежняя позиция (после
     // DynamicList) роняла порядок в списковых формах (напр. Подписанты/Настройки.ФормаСписка).
     DesSlot::F(tb::F_AUTO_MAX_CARD_HEIGHT),
+    DesSlot::F(tb::F_HIERARCHY_PANEL_LOCATION),
+    DesSlot::F(tb::F_TABLE_CHOICE_FOLDERS_AND_ITEMS),
+    DesSlot::F(tb::F_TABLE_ALLOW_ROOT_CHOICE),
     DesSlot::TableDynamicList,
     DesSlot::F(tb::F_ROW_FILTER),
     DesSlot::ContextMenu,

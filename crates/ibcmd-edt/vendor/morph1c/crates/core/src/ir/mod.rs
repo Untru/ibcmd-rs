@@ -757,6 +757,13 @@ pub struct CaiPanel {
     /// ИМЯ стандартной панели (`ToolsPanel`/`OpenedPanel`/`SectionPanel`/… — EDT-имя;
     /// Designer-`<uuid>` выводится по [`STANDARD_CLIENT_PANELS`]).
     pub name: String,
+    /// Явная недефолтная высота панели (`> 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u64>,
+    /// Наблюдённый Designer-фрейминг `<height>1</height>` (EDT опускает дефолт `1`);
+    /// исключён из семантического дайджеста, как `edt_lf`.
+    #[serde(skip)]
+    pub designer_default_height: bool,
 }
 
 /// Витнессированная таблица СТАНДАРТНЫХ ПАНЕЛЕЙ клиентского приложения
@@ -845,6 +852,9 @@ pub struct MetadataObject {
     /// сайдкара (witnessed: платформа тогда НЕ эмитит `.7` вовсе).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flowchart: Option<Vec<u8>>,
+    /// Referenced item pictures of `flowchart` (`<ItemName>/<FileName>` → raw bytes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flowchart_resources: Vec<(String, Vec<u8>)>,
     /// Командный интерфейс подсистемы (`Subsystem`) — канонический IR спутника
     /// `CommandInterface.cmi` (EDT) / `Ext/CommandInterface.xml` (Designer). Носится
     /// ОТДЕЛЬНО от `properties` (как `rights`/`xdto_schema` — это спутник, не спек-свойство):
@@ -1011,6 +1021,7 @@ impl MetadataObject {
             xdto_schema: None,
             ws_definition: None,
             flowchart: None,
+            flowchart_resources: Vec::new(),
             command_interface: None,
             picture: None,
             config_pictures: Vec::new(),

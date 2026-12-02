@@ -1472,17 +1472,6 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let picture_size = required_text(drawing, "pictureSize", "drawing")?;
         let head = format!("{{{mask},{format}{members}}}");
         let record = match kind {
-            "Line" | "Rectangle" | "Text" => {
-                if picture_size != "Stretch" || drawing.child("pictureIndex").is_some() {
-                    bail!("a {kind} drawing spells a picture");
-                }
-                let code = match kind {
-                    "Line" => 1,
-                    "Rectangle" => 2,
-                    _ => 3,
-                };
-                format!("{{{head},{code},{geometry},{id},{auto_size}}}")
-            }
             "Picture" => {
                 let picture = required_usize(drawing, "pictureIndex", "drawing")?;
                 let picture = if picture == 0 {
@@ -1514,7 +1503,15 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 let (type_uuid, chart) = self.chart(object, kind == "GanttChart")?;
                 format!("{{{head},10,{geometry},{id},{type_uuid},{chart},0}}")
             }
-            other => bail!("a {other} drawing has no writer"),
+            other => {
+                let Some(code) = ibcmd_moxel::moxel_shape_code(other) else {
+                    bail!("a {other} drawing has no writer");
+                };
+                if picture_size != "Stretch" || drawing.child("pictureIndex").is_some() {
+                    bail!("a {kind} drawing spells a picture");
+                }
+                format!("{{{head},{code},{geometry},{id},{auto_size}}}")
+            }
         };
         if kind != "Chart" && kind != "GanttChart" && drawing.child("object").is_some() {
             bail!("a {kind} drawing carries an <object>");
@@ -1632,7 +1629,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 .ok_or_else(|| anyhow!("a chart colour is not closed"))?;
             let name = &tail["style:".len()..end];
             match source.resolve_style_item_uuid(&format!("StyleItem.{name}")) {
-                Ok(uuid) if platform_style_color(name).is_none() => {
+                Ok(uuid) if ibcmd_1c_vocab::style_item::color_by_name(name).is_none() => {
                     out.push_str(&format!("0:{}", uuid.to_ascii_lowercase()));
                 }
                 _ => out.push_str(&tail[..end]),
@@ -2414,8 +2411,8 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     Some(format!("{{3,3,{{{code}}}}}")),
                 ));
             }
-            if let Some(code) = platform_style_color(name) {
-                return Ok((format!("{{3,3,{{{code}}}}}"), None));
+            if let Some(item) = ibcmd_1c_vocab::style_item::color_by_name(name) {
+                return Ok((format!("{{3,3,{{{}}}}}", item.code), None));
             }
             let source = self
                 .source
@@ -2430,7 +2427,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             Some(PALETTE_COLORS_NS) => {
                 let record = ibcmd_moxel::moxel_palette_color_record(name)
                     .ok_or_else(|| anyhow!("palette colour {name} has no stored code"))?;
-                Ok((record.to_owned(), None))
+                Ok((record, None))
             }
             Some(WEB_COLORS_NS) => {
                 let code = ibcmd_moxel::moxel_web_color_code(name)
@@ -2438,7 +2435,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 Ok((format!("{{3,2,{{{code}}}}}"), None))
             }
             Some(WINDOWS_COLORS_NS) => {
-                let code = windows_color_code(name)
+                let code = ibcmd_1c_vocab::windows_color::by_name(name)
                     .ok_or_else(|| anyhow!("windows colour {name} has no stored code"))?;
                 Ok((format!("{{3,1,{{{code}}}}}"), None))
             }
@@ -2591,14 +2588,11 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     let name = reference
                         .strip_prefix("style:")
                         .ok_or_else(|| anyhow!("style font {reference} has no writer"))?;
-                    let stored = match name {
-                        "TextFont" => "{-20}".to_string(),
-                        "SmallTextFont" => "{-30}".to_string(),
-                        "NormalTextFont" => "{-31}".to_string(),
-                        "LargeTextFont" => "{-32}".to_string(),
-                        "ExtraLargeTextFont" => "{-33}".to_string(),
-                        _ => self.named_style_font(name, reference)?,
-                    };
+                    let stored =
+                        match ibcmd_1c_vocab::style_item::FontDomain::MoxelBase.by_name(name) {
+                            Some(item) => format!("{{{}}}", item.code),
+                            None => self.named_style_font(name, reference)?,
+                        };
                     (2, stored)
                 };
                 let mut mask = 0u32;
@@ -2641,7 +2635,9 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
     }
 
     fn named_style_font(&self, name: &str, reference: &str) -> Result<String> {
-        let built_in = ibcmd_moxel::moxel_builtin_style_font_code(name);
+        let built_in = ibcmd_1c_vocab::style_item::FontDomain::MoxelV85
+            .by_name(name)
+            .map(|item| item.code);
         if let Some(source) = self.source {
             match source.resolve_style_item_uuid(&format!("StyleItem.{name}")) {
                 Ok(uuid) => return Ok(format!("{{0,{}}}", uuid.to_ascii_lowercase())),
@@ -2773,19 +2769,20 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
     }
 
     /// A picture reference as the record stores it.
+    ///
+    /// `v8ui:` is shared by the platform's own pictures and a configuration's
+    /// common pictures, so a declared common picture wins; a platform icon is
+    /// stored by its negative code, everything else by a uuid.
     fn picture_reference(&self, reference: &str) -> Result<String> {
         let name = reference
             .strip_prefix("v8ui:")
             .ok_or_else(|| anyhow!("picture ref {reference} has no writer"))?;
-        match name {
-            "Print" => return Ok("{-13}".to_string()),
-            "InputFieldCalculator" => return Ok("{-6}".to_string()),
-            "Information" => return Ok("{0,4b54770b-d069-4c0e-9b17-5cc2a01134d9}".to_string()),
-            "SaveFile" => return Ok("{0,818ab7d0-4654-4542-bd5e-fd9d1352b5a1}".to_string()),
-            _ => {}
+        match ibcmd_metadata_blob::resolve_mxl_picture(name, self.source)? {
+            ibcmd_metadata_blob::MxlPictureReference::Code(code) => Ok(format!("{{{code}}}")),
+            ibcmd_metadata_blob::MxlPictureReference::Uuid(uuid) => {
+                Ok(format!("{{0,{}}}", uuid.to_ascii_lowercase()))
+            }
         }
-        let uuid = ibcmd_metadata_blob::resolve_mxl_picture_uuid(name, self.source)?;
-        Ok(format!("{{0,{}}}", uuid.to_ascii_lowercase()))
     }
 }
 
@@ -3169,36 +3166,6 @@ fn pattern_code(text: &str, what: &str) -> Result<usize> {
     }
 }
 
-/// The platform style colours a palette slot names by code.
-fn platform_style_color(name: &str) -> Option<i32> {
-    Some(match name {
-        "FormBackColor" => -1,
-        "FormTextColor" => -3,
-        "ButtonBackColor" => -7,
-        "FieldBackColor" => -10,
-        "FieldTextColor" => -11,
-        "FieldAlternativeBackColor" => -13,
-        "FieldSelectionBackColor" => -14,
-        "FieldSelectedTextColor" => -15,
-        "SpecialTextColor" => -16,
-        "NegativeTextColor" => -17,
-        "ButtonTextColor" => -21,
-        "BorderColor" => -22,
-        "ToolTipBackColor" => -23,
-        "ToolTipTextColor" => -24,
-        "ButtonBorderColor" => -34,
-        "TableHeaderBackColor" => -35,
-        "TableHeaderTextColor" => -36,
-        "TableFooterBackColor" => -37,
-        "TableFooterTextColor" => -38,
-        "NavigationColor" => -42,
-        "AuxiliaryNavigationColor" => -43,
-        "ActivityColor" => -44,
-        "AccentColor" => -46,
-        _ => return None,
-    })
-}
-
 /// The report colours: the slot stores the colour's own value and an
 /// override names the style. Every override of both corpora pairs each code
 /// with exactly this value.
@@ -3208,18 +3175,6 @@ fn report_style_color(name: &str) -> Option<(i32, u32)> {
         "ReportGroup1BackColor" => (-26, 14_217_976),
         "ReportGroup2BackColor" => (-27, 15_530_491),
         "ReportLineColor" => (-28, 8_765_644),
-        _ => return None,
-    })
-}
-
-fn windows_color_code(name: &str) -> Option<u32> {
-    Some(match name {
-        "ActiveTitleBar" => 2,
-        "InactiveTitleBar" => 3,
-        "MenuBar" => 4,
-        "InactiveBorder" => 11,
-        "ButtonFace" => 15,
-        "ButtonShadow" => 16,
         _ => return None,
     })
 }
@@ -3284,6 +3239,45 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("web colour UnknownCoverageColor has no stored code")
+        );
+    }
+
+    /// An `Ellipse` drawing writes the tail-less record's kind 7 and the reader
+    /// names it back, so an exported template recompiles.
+    #[test]
+    fn an_ellipse_drawing_writes_kind_seven_and_reads_back() {
+        let native = String::from_utf8(sandy_brown_native_xml("8.3.27.2214")).unwrap();
+        let drawing = "\t<drawing>\n\
+\t\t<drawingType>Ellipse</drawingType>\n\
+\t\t<id>1</id>\n\
+\t\t<formatIndex>1</formatIndex>\n\
+\t\t<beginRow>0</beginRow>\n\
+\t\t<beginRowOffset>0</beginRowOffset>\n\
+\t\t<endRow>0</endRow>\n\
+\t\t<endRowOffset>100</endRowOffset>\n\
+\t\t<beginColumn>0</beginColumn>\n\
+\t\t<beginColumnOffset>0</beginColumnOffset>\n\
+\t\t<endColumn>0</endColumn>\n\
+\t\t<endColumnOffset>100</endColumnOffset>\n\
+\t\t<autoSize>false</autoSize>\n\
+\t\t<pictureSize>Stretch</pictureSize>\n\
+\t\t<zOrder>1</zOrder>\n\
+\t</drawing>\n";
+        let xml = native.replace("\t<font faceName=", &format!("{drawing}\t<font faceName="));
+        let body = write_native_moxel_body(xml.as_bytes(), None).expect("ellipse body");
+        assert!(body.replace(['\r', '\n'], "").contains(",7,"), "{body}");
+        let back = ibcmd_moxel::extract_moxel_body_xml(
+            &body,
+            &Default::default(),
+            &Default::default(),
+            |_| None,
+            |_| None,
+            None,
+        )
+        .expect("ellipse xml");
+        assert!(
+            back.contains("<drawingType>Ellipse</drawingType>"),
+            "{back}"
         );
     }
 
@@ -3511,6 +3505,122 @@ mod native_font_tests {
     #[test]
     fn oem_fixed_font_native_source_round_trips_completely() {
         round_trip("CovSheetOEMFixedFont", "{7,1,3,{1},120,\"Arial\",1,100}");
+    }
+
+    #[test]
+    fn style_font_domains_round_trip_complete_spreadsheets() {
+        let canonical = String::from_utf8(source("8.3.27.2214", "CovSheetAutoFontHeight")).unwrap();
+        for platform in ["8.3.27.2214", "8.5.1.1150"] {
+            let native = String::from_utf8(source(platform, "CovSheetAutoFontHeight")).unwrap();
+            for (name, code) in [
+                ("TextFont", -20),
+                ("SmallTextFont", -30),
+                ("NormalTextFont", -31),
+                ("LargeTextFont", -32),
+                ("ExtraLargeTextFont", -33),
+                ("TitleLevel2", -59),
+                ("TitleLevel3", -50),
+                ("TitleLevel4", -51),
+                ("TitleLevel5", -52),
+                ("TextLevel1", -53),
+                ("TextLevel2", -54),
+                ("TextLevel3", -55),
+                ("SubtitleLevel1", -56),
+            ] {
+                let attributes = format!("ref=\"style:{name}\" kind=\"StyleItem\"");
+                let input = native.replace("height=\"9\" kind=\"AutoFont\"", &attributes);
+                let expected = canonical.replace("height=\"9\" kind=\"AutoFont\"", &attributes);
+                assert_ne!(input, native);
+                let body = write_native_moxel_body(input.as_bytes(), None).unwrap();
+                assert!(
+                    body.replace(['\r', '\n'], "")
+                        .contains(&format!("{{7,2,0,{{{code}}},1,100}}")),
+                    "{platform}/{name}: {body}"
+                );
+                let actual = ibcmd_moxel::extract_moxel_body_xml(
+                    &body,
+                    &Default::default(),
+                    &Default::default(),
+                    |_| None,
+                    |_| None,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(actual.as_bytes(), expected.as_bytes(), "{platform}/{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn style_font_domains_preserve_configuration_reference_precedence() {
+        let native = String::from_utf8(source("8.3.27.2214", "CovSheetAutoFontHeight")).unwrap();
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let root = std::env::temp_dir().join("moxel-font-domains-preloaded");
+        for (name, reference) in [
+            ("TextFont", "-20".to_owned()),
+            ("TitleLevel2", format!("0,{uuid}")),
+            ("TitleLevel1", format!("0,{uuid}")),
+            ("SubtitleLevel2", format!("0,{uuid}")),
+            ("CustomFont", format!("0,{uuid}")),
+        ] {
+            let xml = format!(
+                "<MetaDataObject><StyleItem uuid=\"{uuid}\"><Properties><Name>{name}</Name></Properties></StyleItem></MetaDataObject>"
+            );
+            let context = MetadataSourceContext::with_preloaded(
+                root.clone(),
+                std::sync::Arc::new(HashMap::from([(
+                    root.join("StyleItems").join(format!("{name}.xml")),
+                    std::sync::Arc::new(xml.into_bytes()),
+                )])),
+            );
+            let expected = native.replace(
+                "height=\"9\" kind=\"AutoFont\"",
+                &format!("ref=\"style:{name}\" kind=\"StyleItem\""),
+            );
+            let body = write_native_moxel_body(expected.as_bytes(), Some(&context)).unwrap();
+            assert!(
+                body.replace(['\r', '\n'], "")
+                    .contains(&format!("{{7,2,0,{{{reference}}},1,100}}")),
+                "{name}: {body}"
+            );
+            let refs =
+                std::collections::BTreeMap::from([(uuid.to_owned(), format!("StyleItem.{name}"))]);
+            let actual = ibcmd_moxel::extract_moxel_body_xml(
+                &body,
+                &refs,
+                &Default::default(),
+                |_| None,
+                |_| None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(actual.as_bytes(), expected.as_bytes(), "{name}");
+        }
+    }
+
+    #[test]
+    fn style_font_domains_refuse_names_without_writer_admission() {
+        let native = String::from_utf8(source("8.3.27.2214", "CovSheetAutoFontHeight")).unwrap();
+        for reference in [
+            "style:TitleLevel1",
+            "style:SubtitleLevel2",
+            "style:CustomFont",
+            "style:ControlBorder",
+            "style:FormBackColor",
+            "style:titlelevel2",
+            "TitleLevel2",
+            "-59",
+            "+59",
+        ] {
+            let xml = native.replace(
+                "height=\"9\" kind=\"AutoFont\"",
+                &format!("ref=\"{reference}\" kind=\"StyleItem\""),
+            );
+            assert!(
+                write_native_moxel_body(xml.as_bytes(), None).is_err(),
+                "{reference}"
+            );
+        }
     }
 
     #[test]

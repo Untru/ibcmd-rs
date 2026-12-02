@@ -46,6 +46,8 @@ pub const CONSTANT_FEATURE_PREFIX: &str = "platform.feature.";
 /// on a default button whose record holds the code of no importance of its
 /// own (8.5.1.1529; 8.5.1.1150 writes nothing there).
 pub const CONSTANT_DEFAULT_BUTTON_IMPORTANCE: &str = "platform.form.default_button_importance";
+/// Profile constant: `stored` or `readable` for an empty DCS settings picture.
+pub const CONSTANT_DCS_EMPTY_PICTURE: &str = "platform.dcs.empty_picture";
 /// The palette-colours feature (since 8.5.1): every `PaletteColor` object a
 /// configuration holds reports it, and its `version` row lists it.
 pub const FEATURE_PALETTE_COLORS: &str = "palette-colors";
@@ -120,6 +122,7 @@ struct Entry {
     /// stands for the builds that agree on the XML format, the form layout and
     /// the features, and keeps the behavior of the oldest of them.
     default_button_importance: bool,
+    readable_empty_dcs_picture: bool,
 }
 
 #[derive(Debug)]
@@ -191,6 +194,7 @@ fn build_registry() -> Result<Registry> {
             features: first.features.clone(),
             profile: None,
             default_button_importance: false,
+            readable_empty_dcs_picture: first.readable_empty_dcs_picture,
         });
     }
     let mut entries = builds;
@@ -259,6 +263,18 @@ fn build_entry(
             profile.id
         ),
     };
+    let readable_empty_dcs_picture = match constant(CONSTANT_DCS_EMPTY_PICTURE) {
+        None if xml == XmlFormat::V2_21 => bail!(
+            "platform profile `{}` must declare {CONSTANT_DCS_EMPTY_PICTURE} for XML 2.21",
+            profile.id
+        ),
+        None | Some("stored") => false,
+        Some("readable") => true,
+        Some(other) => bail!(
+            "platform profile `{}` declares an unknown {CONSTANT_DCS_EMPTY_PICTURE} `{other}`",
+            profile.id
+        ),
+    };
     Ok(Some(Entry {
         name,
         release,
@@ -268,6 +284,7 @@ fn build_entry(
         features,
         profile: Some(profile.clone()),
         default_button_importance,
+        readable_empty_dcs_picture,
     }))
 }
 
@@ -383,6 +400,12 @@ impl Platform {
     /// [`CONSTANT_DEFAULT_BUTTON_IMPORTANCE`]).
     pub fn writes_default_button_importance(&self) -> bool {
         self.entry.default_button_importance
+    }
+
+    /// Whether this build writes a readable empty DCS picture. A release
+    /// keeps the spelling of its oldest registered build.
+    pub fn writes_readable_empty_dcs_picture(&self) -> bool {
+        self.entry.readable_empty_dcs_picture
     }
 
     /// The bundled profile of an exact build; `None` for a release.
