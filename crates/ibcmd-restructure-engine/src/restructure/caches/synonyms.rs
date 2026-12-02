@@ -54,6 +54,16 @@ pub const CLASS_ORDER: &[&str] = &[
     "ExternalDataSource",
 ];
 
+// Only these first-apply owner families contribute presentation entries.
+// Native controls establish the filter class's order specifically in this
+// complete initial inventory; existing cache sections may have other kinds.
+const INITIAL_CLASS_ORDER: &[&str] = &[
+    ibcmd_restructure::service_cache::filter_service_cache::KIND,
+    "Catalog",
+    "Document",
+    "Enum",
+];
+
 /// One section: key and the value's node, in row order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
@@ -72,9 +82,28 @@ pub fn insertion_order<'a>(
     collections: &'a [Collection],
     kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
 ) -> Result<Vec<&'a str>> {
+    insertion_order_for(keys, collections, kind_of_class, CLASS_ORDER)
+}
+
+/// First-publication presentation insertion for the completely known initial
+/// family inventory. It does not widen the historical incremental contract.
+pub fn initial_insertion_order<'a>(
+    keys: &'a std::collections::BTreeSet<String>,
+    collections: &'a [Collection],
+    kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+) -> Result<Vec<&'a str>> {
+    insertion_order_for(keys, collections, kind_of_class, INITIAL_CLASS_ORDER)
+}
+
+fn insertion_order_for<'a>(
+    keys: &'a std::collections::BTreeSet<String>,
+    collections: &'a [Collection],
+    kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    class_order: &[&str],
+) -> Result<Vec<&'a str>> {
     let mut insertion: Vec<&str> = Vec::new();
     let mut placed = std::collections::BTreeSet::new();
-    for kind in CLASS_ORDER {
+    for kind in class_order {
         for collection in collections {
             if kind_of_class(&collection.class) != Some(kind) {
                 continue;
@@ -184,7 +213,14 @@ impl Synonyms {
                 "facbfffe section 7 (Explanation) mixes kinds and keys that the root does not list; its order is not decoded"
             );
         }
-        self.insert_object(property, object, pairs, collections, kind_of_class)
+        self.insert_object(
+            property,
+            object,
+            pairs,
+            collections,
+            kind_of_class,
+            CLASS_ORDER,
+        )
     }
 
     /// First publication contains only completely known root-owned entries.
@@ -197,7 +233,14 @@ impl Synonyms {
         collections: &[Collection],
         kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
     ) -> Result<()> {
-        self.insert_object(property, object, pairs, collections, kind_of_class)
+        self.insert_object(
+            property,
+            object,
+            pairs,
+            collections,
+            kind_of_class,
+            INITIAL_CLASS_ORDER,
+        )
     }
 
     fn insert_object(
@@ -207,6 +250,7 @@ impl Synonyms {
         pairs: &[(String, String)],
         collections: &[Collection],
         kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+        class_order: &[&str],
     ) -> Result<()> {
         let &(_, index) = PROPERTY_SECTIONS
             .iter()
@@ -225,7 +269,7 @@ impl Synonyms {
             section.entries.iter().cloned().collect();
         values.insert(object.to_owned(), Self::value(pairs));
 
-        let insertion = insertion_order(&keys, collections, kind_of_class)
+        let insertion = insertion_order_for(&keys, collections, kind_of_class, class_order)
             .with_context(|| format!("facbfffe section {index}"))?;
         let order = iteration_order(insertion.iter().copied())?;
         self.sections[index].entries = order

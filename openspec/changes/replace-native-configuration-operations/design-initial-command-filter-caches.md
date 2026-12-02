@@ -34,3 +34,28 @@ Additional owned commands/forms, external data-source children, applicable
 data source tables and other cache families remain separate unadmitted
 envelopes until independently measured. This design does not claim that a
 single mixed cohort completes any family or #817.
+
+## Empty-content FilterCriterion publication
+
+Independent controls cover standalone string patterns, reference patterns,
+four owners with colliding UUID hash buckets and localized presentations,
+and composition with other generated roots and enumerations. A complete
+empty-content filter has two generated identities (Manager index 0, List
+index 2), a registry UseStandardCommands flag, a virtual NamesTables row
+without SQL table (`1,1`), and the native singleton Consts allocation even
+when no physical objects exist. The filter-cache header vectors and final
+patterns follow the root collection order; TypeIndex and presentation maps
+follow the measured hash iteration order. The filter's type-index section
+is inserted after physical roots and before WSReference/SettingsStorage/
+DefinedType. NamesTables follows reference objects and enum roots. These
+values come from the complete closed descriptor, not owner-specific
+heuristics. Explicit raw type UUIDs must be validated in any admitted
+pattern. Independent non-default cross-family presentation controls establish
+that the filter properties enter the presentation maps before Catalog,
+Document and Enum (different from TypeIndex and NamesTables traversal).
+
+Nonempty Content is a different physical consequence, not merely another
+filter cache value. Its independently measured controls reserve ByField
+names and introduce physical secondary indexes in addition to owner/member
+and tabular-section mappings. This envelope requires its own typed index
+planning and executor evidence; do not publish only a descriptive cache.
