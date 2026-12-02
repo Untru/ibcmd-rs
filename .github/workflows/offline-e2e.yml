@@ -63,6 +63,7 @@ jobs:
           npx --yes @fission-ai/openspec@1.6.0 validate enforce-mssql-import-2019 --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate capture-scoped-native-sql --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-pr-round-trip-gate --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate add-configuration-translation --strict --no-interactive
 
   quality:
     name: Quality

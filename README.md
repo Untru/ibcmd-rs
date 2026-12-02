@@ -482,6 +482,37 @@ ibcmd-rs cf load F:\src\MyExtension-edit F:\cf\MyExtension-new.cfe --base F:\cf\
 сохранённых строк таблицы Config. В `diff.json` будут итоги (`unchanged`,
 `different`, `left_only`, `right_only`) и список расхождений по файлам.
 
+## Автономный перевод конфигураций
+
+`translate` применяет внешние словари к проекту EDT или XML-выгрузке
+Конфигуратора. В режиме `interface` он добавляет выбранные варианты строк,
+подписей и поддерживаемых ресурсов. В режиме `model` он переводит модель
+RU→EN и обновляет связанные имена. Для обеих операций достаточно `ibcmd-rs`
+и словарей. Для `--build` передайте профиль целевой платформы.
+
+```sh
+ibcmd-rs translate designer --source-format xml --source-profile xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project dictionaries --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode interface --source-language en --target-language ro --dictionary-project dictionaries --build localized.cf --platform 8.5.1.1150
+ibcmd-rs translate designer --source-format xml --source-profile xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-dictionary --output english-xml
+ibcmd-rs translate project --source-format edt --source-profile edt-2025.2.3-xml-2.21 --mode model --source-language ru --target-language en --dictionary-project model-dictionary --output english-edt
+```
+
+| Исходники | Профили `--source-profile` |
+| --- | --- |
+| XML Конфигуратора | `xml-2.20`, `xml-2.21` |
+| Проект EDT | `edt-2025.2.3-xml-2.20`, `edt-2025.2.3-xml-2.21` |
+
+`--dry-run --json` возвращает предпросмотр с адресом строки и записью
+словаря. `--strict` останавливает публикацию при пропусках и явно
+неподдерживаемых ресурсах. Для связанного расширения передайте `--base` с
+проектом базы в том же формате и укажите `.cfe` в `--build`.
+Режим `model` читает `--base` без изменений. Если перевод затрагивает базу,
+переведите её отдельной командой. Для сборки модели расширения зарегистрируйте
+целевой язык в расширении или явно заимствуйте его из базы.
+Команды сборки, словари и общие настройки описаны в [справочнике перевода](docs/COMMANDS.md#перевод-исходников-и-сборка).
+Выбор частей по каждому языку задаётся в [профилях перевода](docs/COMMANDS.md#профиль-перевода).
+Нативные проверки CF/CFE и сравнение с Language Tool описаны в [отчёте о проверке](docs/evidence/translation-acceptance-20261201.md).
+
 ## Ограничения
 
 - Для PostgreSQL поддержаны чтение и подготовка конфигурации; применяет её
