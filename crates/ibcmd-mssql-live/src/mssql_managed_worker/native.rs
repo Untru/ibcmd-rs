@@ -2658,8 +2658,23 @@ impl NativeRuntime {
             .iter()
             .map(|tool| tool.path.as_path())
             .collect::<Vec<_>>();
-        listeners::Snapshot::capture(ports, &protected.job, &pinned, phase)
-            .with_context(|| format!("protected listener capture {phase}"))
+        for attempt in 0..=2 {
+            self.startup_remaining()?;
+            match listeners::Snapshot::capture(ports, &protected.job, &pinned, phase) {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(error)
+                    if attempt < 2 && listeners::abandoned_listener_sample(&error, ports)? =>
+                {
+                    // This sample has no retained owner identity and grants
+                    // no authority. All returned rows come from a fresh sample.
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("protected listener capture {phase}"));
+                }
+            }
+        }
+        unreachable!("the last listener sample returns a result")
     }
 
     #[cfg(windows)]

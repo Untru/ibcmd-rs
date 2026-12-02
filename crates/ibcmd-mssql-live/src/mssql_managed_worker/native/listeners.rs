@@ -110,6 +110,30 @@ struct Owner {
     handle: std::os::windows::io::OwnedHandle,
 }
 
+#[derive(Debug)]
+struct ListenerOwnerExited(u32);
+
+impl std::fmt::Display for ListenerOwnerExited {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "listener PID {} vanished before its handle could be opened",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ListenerOwnerExited {}
+
+pub(super) fn abandoned_listener_sample(error: &anyhow::Error, ports: &[u16]) -> Result<bool> {
+    let Some(gone) = error.downcast_ref::<ListenerOwnerExited>() else {
+        return Ok(false);
+    };
+    Ok(selected(ports)?
+        .iter()
+        .all(|listener| listener.pid != gone.0))
+}
+
 // A query-only, birth-checked diagnosis. Never grants authority to a PID.
 pub(super) fn job_pid_diagnostic(
     pid: u32,
@@ -376,7 +400,13 @@ impl Owner {
             )
         };
         if raw.is_null() {
-            return Err(std::io::Error::last_os_error()).context("retain selected listener owner");
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+            {
+                return Err(ListenerOwnerExited(pid).into());
+            }
+            return Err(error).context("retain selected listener owner");
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let raw = handle.as_raw_handle();
@@ -524,6 +554,19 @@ mod tests {
         let diagnostic = format!("{failure:#}");
         ensure!(diagnostic.contains("outside the original Job"));
         ensure!(diagnostic.contains(&format!("port {port}")));
+        assert!(!abandoned_listener_sample(&failure, &[port])?);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_sample_is_discarded_only_after_its_listener_disappears() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let failure = anyhow::Error::from(ListenerOwnerExited(std::process::id()))
+            .context("interrupted listener sample");
+        assert!(!abandoned_listener_sample(&failure, &[port])?);
+        drop(listener);
+        assert!(abandoned_listener_sample(&failure, &[port])?);
         Ok(())
     }
 

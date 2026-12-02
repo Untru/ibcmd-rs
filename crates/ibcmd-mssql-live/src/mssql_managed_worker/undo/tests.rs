@@ -788,6 +788,46 @@ fn actual_builtin_capture_uses_one_locked_full_query_and_refuses_unknown_or_dupl
 }
 
 #[test]
+fn guarded_online_capture_uses_the_measured_layout_without_config_apply_admission() {
+    let (artifact, before, _) = fixture();
+    let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+    assert!(profile.require_config_apply_supported().is_err());
+    let rows = before
+        .tables
+        .iter()
+        .enumerate()
+        .flat_map(|(index, table)| {
+            table
+                .values()
+                .map(move |row| captured_row(index as i64, row))
+        })
+        .collect::<Vec<_>>();
+    let calls = std::sync::Arc::new(Mutex::new(vec![]));
+    let sql = SqlExec::with_client(
+        crate::sql::SqlTarget {
+            server: "LOCAL".into(),
+            database: None,
+            login: crate::sql::SqlLogin::Integrated,
+            trust_server_certificate: false,
+        },
+        Box::new(CaptureBackend {
+            replies: Mutex::new([probe_rows(), rows].into()),
+            calls: calls.clone(),
+        }),
+    );
+    assert!(
+        CapturedImage::capture_for(&sql, &artifact.identity, profile, LIVE_SQL_VERSION).is_err()
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    let captured =
+        CapturedImage::capture_for(&sql, &artifact.identity, profile, ONLINE_SQL_VERSION).unwrap();
+    assert_eq!(captured.tables, before.tables);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].contains(ONLINE_SQL_VERSION));
+}
+
+#[test]
 fn effective_session_visibility_is_required_on_each_actual_transaction_census() {
     let (a, before, after) = fixture();
     let plan = GuardedUndoPlan::from_live(&a, before, after).unwrap();

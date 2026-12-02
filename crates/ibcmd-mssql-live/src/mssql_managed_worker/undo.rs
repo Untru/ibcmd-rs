@@ -162,11 +162,26 @@ impl CapturedImage {
             .client()
             .context("guarded undo requires the built-in SQL backend")?;
         validate_identity(identity)?;
-        let verified = crate::mssql_platform_profile::verify_mssql_storage_profile(
-            profile,
-            client,
-            &identity.database,
-        )?;
+        // The managed ONLINE path has its own admission and uses script
+        // publication. It shares the layout probe with Config Apply without
+        // depending on the Config Apply capability of the platform.
+        let verified = match (profile, version) {
+            (MssqlNativePlatformProfile::Platform8_3_27_2342, ONLINE_SQL_VERSION) => {
+                crate::mssql_platform_profile::observe_mssql_storage_profile(
+                    profile,
+                    client,
+                    &identity.database,
+                )?
+            }
+            (MssqlNativePlatformProfile::Platform8_3_27_2214, LIVE_SQL_VERSION) => {
+                crate::mssql_platform_profile::verify_mssql_storage_profile(
+                    profile,
+                    client,
+                    &identity.database,
+                )?
+            }
+            _ => bail!("guarded undo capture profile and SQL build differ from measured pair"),
+        };
         let mut result = Self {
             identity: identity.clone(),
             schema: verified.storage_schema_sha256,
