@@ -157,10 +157,10 @@ impl Snapshot {
         let Some(new) = self.owners.get(&pid) else {
             return Ok(false);
         };
-        if let Some(old) = before.owners.get(&pid) {
-            if old.birth == new.birth || !old.exited_in(before.started, self.completed)? {
-                return Ok(false);
-            }
+        if let Some(old) = before.owners.get(&pid)
+            && (old.birth == new.birth || !old.exited_in(before.started, self.completed)?)
+        {
+            return Ok(false);
         }
         Ok(new.birth > before.started)
     }
