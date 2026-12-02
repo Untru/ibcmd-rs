@@ -2353,7 +2353,9 @@ fn planner_service_ids_include_native_reserved_actions_panel() {
         );
         compared += 1;
     }
-    assert_eq!(compared, 12);
+    // The pinned corpus now includes the separately proven ClearTableMarks case.
+    assert!(native.contains_key("CommonForms/CovTableClearMarksWithMainTable/Ext/Form.xml"));
+    assert_eq!(compared, 13);
 }
 
 /// English-script configurations serialize built-in DCS setting names in
