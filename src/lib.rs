@@ -102,6 +102,7 @@ pub mod storage_map;
 pub mod stored_objects;
 pub mod templates;
 pub mod trace;
+mod translation_preview;
 pub mod update;
 // The anyhow wrapper over `ibcmd-v8`'s format-15 reader and writer, moved to
 // the module blob codec's crate; callers keep `crate::v8_container::…`.

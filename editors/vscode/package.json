@@ -39,6 +39,10 @@
   "contributes": {
     "commands": [
       {
+        "command": "ibcmd.translationPreview",
+        "title": "ibcmd-rs: Предпросмотр перевода"
+      },
+      {
         "command": "ibcmd.add",
         "title": "ibcmd-rs: Add Connection"
       },

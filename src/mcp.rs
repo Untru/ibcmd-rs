@@ -48,6 +48,10 @@ const TOOLS: &[(&str, &str)] = &[
         "compare",
         "Compare selected objects with the fixed source root, including local-only files and objects; same result schema as status.",
     ),
+    (
+        "translation_preview",
+        "Preview the operator-bound translation profile for one configured target language without writing files or opening a database session.",
+    ),
 ];
 
 #[derive(Debug, clap::Args)]
@@ -65,6 +69,8 @@ pub struct McpArgs {
 struct Policy {
     database: String,
     source_root: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    translation_profile: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +91,164 @@ struct Bound {
     entry: Entry,
     root: PathBuf,
     root_handle: fs::File,
+    #[cfg(unix)]
+    translation: Option<BoundTranslation>,
+}
+
+#[cfg(unix)]
+struct BoundTranslation {
+    profile: crate::translation_preview::Profile,
+    base: Option<PinnedTranslationInput>,
+    dictionaries: Vec<PinnedTranslationInput>,
+}
+
+#[cfg(unix)]
+struct PinnedTranslationInput {
+    path: PathBuf,
+    handle: fs::File,
+}
+
+#[cfg(unix)]
+struct TranslationSnapshot<'a> {
+    input: &'a PinnedTranslationInput,
+    stamp: FileStamp,
+    snapshot: SourceSnapshot,
+}
+
+#[cfg(unix)]
+impl PinnedTranslationInput {
+    fn open(path: &Path) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+        let path = fs::canonicalize(path)?;
+        let handle = fs::File::from(open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        Ok(Self { path, handle })
+    }
+
+    fn check_identity(&self, stamp: &FileStamp) -> Result<()> {
+        ensure!(
+            fs::canonicalize(&self.path)? == self.path
+                && FileStamp::of(&fs::symlink_metadata(&self.path)?) == *stamp,
+            "MCP translation input changed, restart or retry"
+        );
+        Ok(())
+    }
+
+    fn capture(&self, scope: SnapshotScope) -> Result<TranslationSnapshot<'_>> {
+        let stamp = FileStamp::of(&self.handle.metadata()?);
+        self.check_identity(&stamp)?;
+        Ok(TranslationSnapshot {
+            input: self,
+            stamp,
+            snapshot: SourceSnapshot::capture_scoped(&self.handle, scope)?,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl TranslationSnapshot<'_> {
+    fn validate(&self) -> Result<()> {
+        self.snapshot.validate(&self.input.handle)?;
+        self.input.check_identity(&self.stamp)
+    }
+}
+
+#[cfg(unix)]
+impl BoundTranslation {
+    fn open(id: &str, raw: &str, settings_path: &Path, source_root: &Path) -> Result<Self> {
+        let mut profiles = crate::translation_preview::profiles(raw, settings_path)?;
+        let profile = profiles
+            .remove(id)
+            .context("unknown MCP translation profile")?;
+        ensure!(
+            fs::canonicalize(&profile.source_root)? == source_root,
+            "MCP translation profile must use the fixed source root"
+        );
+        let base = profile
+            .base_root
+            .as_deref()
+            .map(PinnedTranslationInput::open)
+            .transpose()?;
+        let dictionaries = profile
+            .dictionary_projects
+            .iter()
+            .map(|path| PinnedTranslationInput::open(path))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            profile,
+            base,
+            dictionaries,
+        })
+    }
+
+    fn preview(&self, source: &fs::File, language: &str) -> Result<Value> {
+        use ibcmd_translation::{DictionaryProject, StoragePreferences};
+
+        self.profile.target(language)?;
+        let mut snapshot = SourceSnapshot::capture_scoped(source, SnapshotScope::Translation)?;
+        let key = crate::translation_preview::STORAGE_SETTINGS;
+        ensure!(
+            !snapshot.files.contains_key(".settings") && !snapshot.listings.contains_key(key),
+            "invalid translation settings path"
+        );
+        let preferences = snapshot
+            .files
+            .get(key)
+            .map(|bytes| StoragePreferences::from_bytes(&self.profile.source_root.join(key), bytes))
+            .transpose()?
+            .flatten();
+        let tree = snapshot.take_tree()?;
+        self.profile.validate_base_source(&tree)?;
+        let mut base_snapshot = self
+            .base
+            .as_ref()
+            .map(|input| input.capture(SnapshotScope::Translation))
+            .transpose()?;
+        let base = base_snapshot
+            .as_mut()
+            .map(|evidence| evidence.snapshot.take_tree())
+            .transpose()?;
+        let (owner, base_owner) = self.profile.owners(&tree, base.as_ref())?;
+        let mut evidence = Vec::with_capacity(self.dictionaries.len());
+        let dictionaries = self
+            .dictionaries
+            .iter()
+            .map(|input| {
+                let mut captured = input.capture(SnapshotScope::Dictionary)?;
+                let snapshot = &mut captured.snapshot;
+                ensure!(
+                    snapshot.listings.contains_key("src"),
+                    "dictionary src directory required"
+                );
+                ensure!(
+                    !snapshot.files.contains_key("DT-INF")
+                        && !snapshot.listings.contains_key("DT-INF/DEPENDENT.PMF"),
+                    "invalid dictionary manifest path"
+                );
+                let dictionary =
+                    DictionaryProject::read_snapshot(&input.path, &snapshot.files, &owner)?;
+                snapshot.files.clear();
+                evidence.push(captured);
+                Ok(dictionary)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let inventory = self.profile.preview_tree(
+            &tree,
+            &owner,
+            base_owner.as_deref().zip(base.as_ref()),
+            &dictionaries,
+            language,
+            preferences.as_ref(),
+        )?;
+        snapshot.validate(source)?;
+        for evidence in base_snapshot.into_iter().chain(evidence) {
+            evidence.validate()?;
+        }
+        Ok(json!({"inventory": inventory}))
+    }
 }
 
 impl Bound {
@@ -178,6 +342,20 @@ impl Bound {
         let root = fs::canonicalize(requested).context("MCP source root unavailable")?;
         ensure!(root.is_dir(), "MCP source root must be a directory");
         let root_handle = fs::File::open(&root)?;
+        #[cfg(unix)]
+        let translation = document
+            .mcp
+            .translation_profile
+            .as_deref()
+            .map(|id| {
+                BoundTranslation::open(
+                    id,
+                    std::str::from_utf8(&settings_bytes)?,
+                    &settings_path,
+                    &root,
+                )
+            })
+            .transpose()?;
         let rows_handle = entry.rows_dir.as_ref().map(fs::File::open).transpose()?;
         let file_path = entry
             .db_path
@@ -199,6 +377,8 @@ impl Bound {
             entry,
             root,
             root_handle,
+            #[cfg(unix)]
+            translation,
         })
     }
 
@@ -259,6 +439,13 @@ impl Bound {
     fn execute(&self, name: &str, args: Args) -> Result<Value> {
         self.authorize()?;
         crate::cancel::check()?;
+        if name == "translation_preview" {
+            return self.translation_preview(
+                args.target_language
+                    .as_deref()
+                    .context("targetLanguage is required")?,
+            );
+        }
         if name == "import" {
             let plan = self.prepare_import(&args.objects)?;
             return self.publish_import(plan);
@@ -327,6 +514,39 @@ impl Bound {
             "output_limit: select fewer objects"
         );
         Ok(result)
+    }
+
+    fn translation_enabled(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.translation.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn translation_preview(&self, language: &str) -> Result<Value> {
+        #[cfg(unix)]
+        {
+            let translation = self
+                .translation
+                .as_ref()
+                .context("MCP translation profile is not configured")?;
+            let result = translation.preview(&self.root_handle, language)?;
+            self.authorize()?;
+            ensure!(
+                serde_json::to_vec(&result)?.len() <= MAX_RESULT,
+                "translation output_limit"
+            );
+            Ok(result)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = language;
+            bail!("secure source snapshots require Unix")
+        }
     }
 
     fn authorize_write(&self, consumed: &fs::Metadata) -> Result<()> {
@@ -625,14 +845,65 @@ impl FileStamp {
     }
 }
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+enum SnapshotScope {
+    Designer,
+    Translation,
+    Dictionary,
+}
+
+#[cfg(unix)]
+impl SnapshotScope {
+    fn includes(self, prefix: &str, path: &str, name: &str) -> Result<bool> {
+        match self {
+            Self::Designer => {
+                ensure!(
+                    !name.starts_with('.'),
+                    "hidden source entries are not allowed"
+                );
+                Ok(true)
+            }
+            Self::Translation => Ok(
+                if prefix == ".settings" || prefix.starts_with(".settings/") {
+                    path == crate::translation_preview::STORAGE_SETTINGS
+                } else {
+                    !name.starts_with('.') || matches!(path, ".project" | ".settings")
+                },
+            ),
+            Self::Dictionary => Ok(match prefix {
+                "" => matches!(name, "src" | "DT-INF"),
+                "DT-INF" => name == "DEPENDENT.PMF",
+                _ => path.starts_with("src/"),
+            }),
+        }
+    }
+}
+
+#[cfg(unix)]
 impl SourceSnapshot {
+    fn take_tree(&mut self) -> Result<ibcmd_xml::source_tree::SourceTree> {
+        use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
+
+        let tree = SourceTree::new(
+            std::mem::take(&mut self.files)
+                .into_iter()
+                .map(|(path, bytes)| SourceEntry::from_bytes(SourcePath::new(path)?, bytes))
+                .collect::<Result<Vec<_>, _>>()?,
+        )?;
+        ibcmd_edt::validate_xml_source_tree(&tree)?;
+        Ok(tree)
+    }
+
     fn capture(root: &fs::File) -> Result<Self> {
+        Self::capture_scoped(root, SnapshotScope::Designer)
+    }
+    fn capture_scoped(root: &fs::File, scope: SnapshotScope) -> Result<Self> {
         let mut snapshot = Self {
             files: BTreeMap::new(),
             stamps: BTreeMap::new(),
             listings: BTreeMap::new(),
         };
-        walk_source(root, "", 0, &mut snapshot, &mut 0, &mut 0)?;
+        walk_source(root, "", 0, &mut snapshot, &mut 0, &mut 0, scope)?;
         snapshot.validate(root)?;
         Ok(snapshot)
     }
@@ -673,12 +944,12 @@ fn walk_source(
     snapshot: &mut SourceSnapshot,
     entries: &mut usize,
     used: &mut usize,
+    scope: SnapshotScope,
 ) -> Result<()> {
     use rustix::fs::{Dir, Mode, OFlags, openat};
     ensure!(depth <= 64, "source directory depth limit");
     let before = FileStamp::of(&directory.metadata()?);
-    // The names this walk visits, so the stored listing never names an entry
-    // the snapshot holds no file or stamp for.
+    // Compare all names for race detection, including entries outside the read scope.
     let mut names = Vec::new();
     for entry in Dir::read_from(directory)? {
         crate::cancel::check()?;
@@ -692,15 +963,14 @@ fn walk_source(
         names.push(name.to_string());
         *entries += 1;
         ensure!(*entries <= 100_000, "source entry count limit");
-        ensure!(
-            !name.starts_with('.'),
-            "hidden source entries are not allowed"
-        );
         let path = if prefix.is_empty() {
             name.to_string()
         } else {
             format!("{prefix}/{name}")
         };
+        if !scope.includes(prefix, &path, name)? {
+            continue;
+        }
         validate_relative(&path)?;
         let fd = openat(
             directory,
@@ -711,7 +981,7 @@ fn walk_source(
         let file = fs::File::from(fd);
         let metadata = file.metadata()?;
         if metadata.is_dir() {
-            walk_source(&file, &path, depth + 1, snapshot, entries, used)?;
+            walk_source(&file, &path, depth + 1, snapshot, entries, used, scope)?;
         } else {
             ensure!(
                 metadata.is_file(),
@@ -880,6 +1150,8 @@ struct Args {
     objects: Vec<String>,
     path: Option<String>,
     node: Option<String>,
+    #[serde(rename = "targetLanguage")]
+    target_language: Option<String>,
 }
 
 #[derive(Clone)]
@@ -890,11 +1162,12 @@ impl Drop for CancelOnDrop {
         self.0.store(true, Ordering::SeqCst);
     }
 }
-fn definitions() -> Vec<Tool> {
-    TOOLS.iter().map(|(name, description)| {
+fn definitions(translation_enabled: bool) -> Vec<Tool> {
+    TOOLS.iter().filter(|(name, _)| *name != "translation_preview" || translation_enabled).map(|(name, description)| {
         let (properties, required) = match *name {
             "tree" => (json!({"node":{"type":"string", "maxLength":4096}}), json!([])),
             "read" => (json!({"path":{"type":"string", "maxLength":4096}}), json!(["path"])),
+            "translation_preview" => (json!({"targetLanguage":{"type":"string","maxLength":24}}), json!(["targetLanguage"])),
             _ => (json!({"objects":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","maxLength":512}}}), json!(["objects"])),
         };
         let mut tool = Tool::new(*name, *description, json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}).as_object().unwrap().clone());
@@ -909,7 +1182,9 @@ impl ServerHandler for Adapter {
             .with_instructions("Fixed operator-bound database tools. Import stages fixed-root objects only with operator agent-write=true; it does not apply. After publication restart MCP. status/compare include local-only files. status/compare/import reject hidden source entries, including .git; use a dedicated XML source root.")
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        definitions().into_iter().find(|tool| tool.name == name)
+        definitions(self.0.translation_enabled())
+            .into_iter()
+            .find(|tool| tool.name == name)
     }
     async fn list_tools(
         &self,
@@ -917,7 +1192,7 @@ impl ServerHandler for Adapter {
         _: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult {
-            tools: definitions(),
+            tools: definitions(self.0.translation_enabled()),
             ..Default::default()
         })
     }
@@ -926,7 +1201,10 @@ impl ServerHandler for Adapter {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
-        if !TOOLS.iter().any(|(name, _)| *name == request.name) {
+        if !TOOLS.iter().any(|(name, _)| {
+            *name == request.name
+                && (*name != "translation_preview" || self.0.translation_enabled())
+        }) {
             return Err(ErrorData::new(
                 ErrorCode::INVALID_PARAMS,
                 "unknown tool",
@@ -937,6 +1215,7 @@ impl ServerHandler for Adapter {
         let permitted = match request.name.as_ref() {
             "tree" => "node",
             "read" => "path",
+            "translation_preview" => "targetLanguage",
             _ => "objects",
         };
         if raw
@@ -971,6 +1250,7 @@ impl ServerHandler for Adapter {
         };
         if args.node.as_ref().is_some_and(|s| s.len() > 4096)
             || args.path.as_ref().is_some_and(|s| s.len() > 4096)
+            || args.target_language.as_ref().is_some_and(|s| s.len() > 24)
             || args.objects.len() > MAX_OBJECTS
             || args.objects.iter().any(|s| s.len() > 512)
         {
