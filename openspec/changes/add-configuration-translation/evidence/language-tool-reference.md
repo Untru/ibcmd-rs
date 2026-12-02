@@ -182,6 +182,13 @@ Run the standard Designer export into a fresh directory for this order and
 again with the list reversed. Use `verify-priority <export-dir>
 --explicit-read-only` for each result.
 
+The two orders were also tried in a fresh EDT 2026.1.2.2 workspace with
+both store definitions present. The definitions matched the
+`context` and `dictionary` blocks in `StorageOrderProbe.java`, including
+the file extensions and common filename. Both Designer exports exited 0
+and left the two `NStr` calls in English, although the separate contextual
+entries and common entry contained nonempty Romanian strings. Therefore
+the Designer export is measured separately from the reader preference.
 The isolated storage-reader probe exercises the installed Language Tool
 `ProjectTranslationReader` with the bundle's YAML loader and actual
 eligibility checks. The two store entries explicitly declare the context and
