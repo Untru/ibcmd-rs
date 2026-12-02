@@ -82,3 +82,23 @@ matched all 11 active and four staged SQL rows against the snapshot
 taken before launch. The retained CLI PID was 55716. The 24-read
 check above exercised the stable cluster; it did not cover this
 earlier RAS spawn census.
+
+## Initial agent and RAS census
+
+A later public refusal reported missing listener PID 68196 on port 19860
+after `ras_spawn_intent`. The process was still alive and identified as
+`rphost.exe`. The original snapshots were unavailable for retrospective
+attribution. Protected 2342 now uses the retained TCP/CIM/TCP bracket
+when binding the original agent, original RAS and initial worker.
+Only the pinned `rmngr.exe` on the cluster port, or pinned `rphost.exe`
+and `dbda.exe` on worker ports, can qualify as in-interval transitions.
+The anchor PIDs still require complete CIM identities and direct
+original-handle binding.
+
+Four fresh private 2342 attempts reached `ras_spawn_confirmed` before
+any RAC command, administrator operation, registration or SQL access.
+The controlled second attempt paused between CIM and TCP. It discarded
+two interrupted samples and bound the original RAS from the third.
+The four attempts took 39.287, 67.465, 63.263 and 52.958 seconds. Each
+released its original Job and left the selected ports free. The local
+receipt is `C:/oc-work/issue409-f12/early-anchor.out`.
