@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use crate::metadata_model::brace::Brace;
 use crate::restructure::caches::facts::{localized_pairs, tabular_class};
 use ibcmd_restructure::descriptor::{Coll, LineNumberLength, layout};
+use ibcmd_restructure::service_cache::{ATTRIBUTE_KIND, EXCHANGE_PLAN_KIND};
 
 /// The attribute collection of a catalog.
 pub const CATALOG_ATTRIBUTES: &str = "cf4abea7-37b2-11d4-940f-008048da11f9";
@@ -26,6 +27,12 @@ pub fn attribute_class(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(CATALOG_ATTRIBUTES),
         "Document" => Some(DOCUMENT_ATTRIBUTES),
+        EXCHANGE_PLAN_KIND => layout(kind)?
+            .collections
+            .iter()
+            .find_map(|(class, collection)| {
+                matches!(collection, Coll::Children(ATTRIBUTE_KIND, _)).then_some(*class)
+            }),
         _ => None,
     }
 }

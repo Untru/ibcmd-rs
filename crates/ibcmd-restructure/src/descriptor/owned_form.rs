@@ -79,6 +79,51 @@ pub(crate) fn owner_collections<'a>(
     Ok(result)
 }
 
+/// Validate the complete direct collection framing, including the one
+/// schema-declared child collection of each tabular section. Unlike tolerant
+/// export readers, first publication must not ignore extra or missing data.
+pub fn validate_complete_member_collections(kind: &str, row: &Brace) -> Result<()> {
+    let collections = owner_collections(kind, row)?;
+    let schema = layout(kind).context("unknown member owner schema")?;
+    ensure!(
+        collections.len() == schema.collections.len(),
+        "owner is missing a declared collection"
+    );
+    for (_, collection, members) in collections {
+        let Coll::TabularSections {
+            attribute_class, ..
+        } = collection
+        else {
+            continue;
+        };
+        for member in members {
+            let Some([wrapper, count, attrs]) = member.as_list() else {
+                anyhow::bail!("invalid tabular section collection envelope");
+            };
+            ensure!(
+                wrapper.as_list().is_some()
+                    && count.as_atom().and_then(|atom| atom.parse::<usize>().ok()) == Some(1),
+                "tabular section must declare its one attribute collection"
+            );
+            let attrs = attrs
+                .as_list()
+                .context("tabular section attribute collection is not a list")?;
+            let [class, count, entries @ ..] = attrs else {
+                anyhow::bail!("tabular section attribute collection has no header");
+            };
+            ensure!(
+                class
+                    .as_atom()
+                    .is_some_and(|class| class.eq_ignore_ascii_case(attribute_class))
+                    && count.as_atom().and_then(|atom| atom.parse::<usize>().ok())
+                        == Some(entries.len()),
+                "tabular section attribute class or count differs from its payload"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
     let collections = owner_collections(kind, row)?;
     let (class, _, values) = collections

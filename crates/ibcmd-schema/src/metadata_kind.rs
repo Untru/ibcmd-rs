@@ -10,6 +10,10 @@ pub const COMMON_PICTURE_KIND: &str = "CommonPicture";
 pub const COMMON_FORM_KIND: &str = "CommonForm";
 pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
+/// Exchange plan configuration-root collection and metadata kind.
+pub const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
+pub const EXCHANGE_PLAN_CLASS: &str = "857c4a91-e5f4-4fac-86ec-787626f1c108";
+pub const ATTRIBUTE_KIND: &str = "Attribute";
 pub const ENUM_KIND: &str = "Enum";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";

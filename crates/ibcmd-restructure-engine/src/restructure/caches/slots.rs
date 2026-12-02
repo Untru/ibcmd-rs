@@ -377,6 +377,9 @@ impl RecordMap {
                         map.header = range.start;
                     }
                 }
+                OwnerSlotRole::ThisNode => {
+                    map.names.insert("ThisNode", range.start);
+                }
                 role => {
                     if let Some(name) = role.name() {
                         map.names.insert(name, range.start);

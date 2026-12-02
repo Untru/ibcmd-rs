@@ -25,6 +25,7 @@ mod error;
 mod extensions;
 mod general;
 pub mod index;
+mod local_clock;
 mod lock;
 mod object;
 mod pager;

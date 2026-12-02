@@ -7,6 +7,7 @@
 mod command_groups;
 mod common_commands;
 mod enumerations;
+mod exchange_plans;
 mod filter_criteria;
 mod forms;
 mod generated_types;
@@ -34,7 +35,7 @@ use ibcmd_metadata_model::metadata_model::{
     root::export::configuration_service_facts,
     xml::MetadataXml,
 };
-use ibcmd_restructure::initial::InitialTableRows;
+use ibcmd_restructure::initial::{InitialDateTime, InitialTableRows};
 use ibcmd_restructure::service_cache::{
     self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
     COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, LANGUAGE_KIND, SUBSYSTEM_KIND,
@@ -154,6 +155,17 @@ fn normalized<'a>(
 /// physical schema or caches are not implemented is refused before a plan is
 /// returned; callers must not substitute promotion-only success for that error.
 pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<BootstrapPlan> {
+    plan_with_clock(input, options, None)
+}
+
+/// A storage adapter supplies a single calendar clock for generated records.
+/// Descriptor-only plans do not need a clock. A seeded Node plan never
+/// substitutes an invented or zero date when the caller omits it.
+pub fn plan_with_clock(
+    input: &BootstrapInput,
+    options: &BootstrapOptions,
+    clock: Option<InitialDateTime>,
+) -> Result<BootstrapPlan> {
     ensure!(
         input.active_rows.is_empty(),
         "bootstrap requires an empty Config"
@@ -228,6 +240,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 .get(object)
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let tree = parse_row(&row_bytes(blob))?;
+            if kind == exchange_plans::KIND {
+                exchange_plans::validate_wire(&tree)?;
+            }
             let names = object_names(kind, &tree)?;
             ensure!(
                 names.uuid == *object,
@@ -302,6 +317,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut classes = vec![seeds::CONFIGURATION_CLASS.to_owned()];
     let mut common_forms = Vec::new();
     let mut enumerations = Vec::new();
+    let mut exchange_plans = Vec::new();
+    let mut exchange_plan_names = BTreeSet::new();
+    let mut exchange_node_ids = BTreeSet::new();
     let mut enumeration_names = BTreeSet::new();
     let mut common_resources = BTreeMap::new();
     let mut common_resource_names = BTreeSet::new();
@@ -448,6 +466,37 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     enumerations.push(enumeration);
                     continue;
                 }
+                exchange_plans::KIND => {
+                    let content_name = format!("{object}.{}", exchange_plans::CONTENT_SUFFIX);
+                    let exchange = exchange_plans::decode(
+                        blob,
+                        staged.get(&content_name).map(|row| row.as_slice()),
+                        &context,
+                    )?;
+                    ensure!(
+                        exchange.facts.uuid == object,
+                        "ExchangePlan descriptor identity differs from staged row"
+                    );
+                    ensure!(
+                        exchange_plan_names.insert(exchange.facts.name.to_lowercase()),
+                        "exchange plan name is ambiguous"
+                    );
+                    ensure!(
+                        exchange_node_ids.insert(exchange.this_node),
+                        "exchange plans share a ThisNode identity"
+                    );
+                    records.extend(
+                        crate::restructure::caches::registry::initial_object_records(
+                            &mut classes,
+                            &kind,
+                            &exchange.facts,
+                            &exchange.members,
+                            &uuid,
+                        )?,
+                    );
+                    exchange_plans.push(exchange);
+                    continue;
+                }
                 CATALOG_KIND | DOCUMENT_KIND => {
                     let tree = parse_row(&row_bytes(blob))?;
                     decode_object(&kind, &tree, &context)
@@ -553,6 +602,25 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             }
         }
     }
+    for exchange in &exchange_plans {
+        let owner = Uuid::parse_str(&exchange.facts.uuid)?;
+        ensure!(
+            !registry_identities.contains(&exchange.this_node)
+                && !declared_identities.contains(&exchange.this_node)
+                && !initial_type_owners.contains_key(&exchange.this_node),
+            "ExchangePlan ThisNode aliases a metadata or generated identity"
+        );
+        for id in &exchange.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "exchange plan generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for generated in &generated_owners {
         let owner = Uuid::parse_str(&generated.owner)?;
         for id in [&generated.slot.type_id, &generated.slot.value_id] {
@@ -624,6 +692,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let kind = kinds
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
+            if kind == exchange_plans::KIND && suffix == exchange_plans::CONTENT_SUFFIX {
+                ensure!(
+                    exchange_plans.iter().any(|plan| plan.facts.uuid == owner),
+                    "unrepresented exchange plan content body"
+                );
+                // The strict content decoder already validated all members;
+                // physical lowering binds them to the created relations.
+                asset_rows.push(name.clone());
+                continue;
+            }
             if let Some(resource) = common_resources.get(owner) {
                 resources::validate(kind, resource, suffix, staged[name], &style_reference_types)
                     .with_context(|| format!("invalid common resource body {name}"))?;
@@ -712,6 +790,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
+            exchange_plans: &exchange_plans,
+            node_clock: clock,
+            publication_identity: options.mobile_generation,
             generated_owners,
             filter_owners: &filter_owners,
         },
@@ -728,6 +809,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             .iter()
             .map(|(_, facts, _)| facts.uuid.as_str())
             .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+            .collect(),
+        &exchange_plans
+            .iter()
+            .map(|item| item.facts.uuid.as_str())
             .collect(),
         &subsystem_owners
             .iter()

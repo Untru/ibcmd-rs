@@ -678,6 +678,7 @@ pub(super) fn insert_initial_records(
     renderer: &Renderer,
     suffix: &str,
 ) -> Result<()> {
+    group.validate(group.definition())?;
     let relation = format!(
         "public.{}",
         renderer.identifier(&format!("{}{suffix}", group.table()))?
@@ -693,8 +694,16 @@ pub(super) fn insert_initial_records(
         .enumerate()
         .map(|(index, column)| -> Result<String> {
             let cast = match column.sql_type {
-                SqlType::Reference => "bytea",
-                SqlType::Numeric(_, 0) => "numeric",
+                SqlType::Reference
+                | SqlType::Binary(1 | 4 | 16)
+                | SqlType::VarBinaryMax
+                | SqlType::Numeric(_, _)
+                | SqlType::Boolean
+                | SqlType::NVarChar(_)
+                | SqlType::NVarCharMax
+                | SqlType::NChar(_)
+                | SqlType::DateTime2
+                | SqlType::Timestamp => renderer.column_type(column)?,
                 _ => anyhow::bail!(
                     "unmeasured PostgreSQL initial record column {}",
                     column.name
@@ -710,24 +719,37 @@ pub(super) fn insert_initial_records(
     );
     for row in group.rows() {
         crate::cancel::check()?;
-        let mut numbers = Vec::new();
-        numbers.try_reserve_exact(row.len())?;
+        let mut text_values = Vec::new();
+        text_values.try_reserve_exact(row.len())?;
         for value in row {
-            numbers.push(match value {
+            text_values.push(match value {
                 InitialValue::UnsignedDecimal(number) => Some(number.to_string()),
-                InitialValue::Reference(_) => None,
+                InitialValue::Reference(_)
+                | InitialValue::Binary16(_)
+                | InitialValue::UndefinedType
+                | InitialValue::ZeroReferenceType
+                | InitialValue::UndefinedValueStorage => None,
+                InitialValue::ZeroDecimal => Some("0".to_owned()),
+                InitialValue::Boolean(value) => Some(value.to_string()),
+                InitialValue::EmptyString | InitialValue::EmptyFixedString => Some(String::new()),
+                InitialValue::DateTime(value) => Some(value.sql_text()),
+                InitialValue::EmptyDateTime => Some("0001-01-01T00:00:00".to_owned()),
+                InitialValue::InitialRowVersion => Some("0".to_owned()),
             });
         }
         let mut params = Vec::new();
         params.try_reserve_exact(row.len())?;
-        for (value, number) in row.iter().zip(&numbers) {
+        for (value, text) in row.iter().zip(&text_values) {
             params.push(match value {
-                InitialValue::Reference(bytes) => SqlParam::Binary(bytes),
-                InitialValue::UnsignedDecimal(_) => SqlParam::Text(
-                    number
-                        .as_deref()
-                        .context("missing initial numeric parameter")?,
-                ),
+                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+                    SqlParam::Binary(bytes)
+                }
+                InitialValue::UndefinedType => SqlParam::Binary(&[1]),
+                InitialValue::ZeroReferenceType => SqlParam::Binary(&[0; 4]),
+                InitialValue::UndefinedValueStorage => {
+                    SqlParam::Binary(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES)
+                }
+                _ => SqlParam::Text(text.as_deref().context("missing initial text parameter")?),
             });
         }
         query_on(connection, &statement, &params, &mut |_| Ok(()))?;
@@ -736,13 +758,14 @@ pub(super) fn insert_initial_records(
 }
 
 /// Compare the actual full multiset without depending on row layout/ctid or
-/// hash equality. The two measured types have PostgreSQL's same bytewise
-/// or numeric sort order as InitialValue. Exact duplicates count as rows.
+/// hash equality. Ordered reference/numeric values have the same sort order
+/// as InitialValue; the measured current-node relation has exactly one row.
 pub(super) fn verify_initial_records(
     connection: &mut PgConnection,
     group: &InitialTableRows,
     renderer: &Renderer,
 ) -> Result<()> {
+    group.validate(group.definition())?;
     let relation = qualified(&group.table().to_ascii_lowercase())?;
     let columns = group
         .columns()
@@ -753,8 +776,18 @@ pub(super) fn verify_initial_records(
         .iter()
         .zip(group.columns())
         .map(|(name, column)| match column.sql_type {
-            SqlType::Reference => Ok(name.clone()),
-            SqlType::Numeric(_, 0) => Ok(format!("{name}::text")),
+            SqlType::Reference | SqlType::Binary(1 | 4 | 16) | SqlType::VarBinaryMax => {
+                Ok(name.clone())
+            }
+            SqlType::Numeric(_, _)
+            | SqlType::Boolean
+            | SqlType::NVarChar(_)
+            | SqlType::NVarCharMax
+            | SqlType::NChar(_)
+            | SqlType::Timestamp => Ok(format!("{name}::text")),
+            SqlType::DateTime2 => Ok(format!(
+                "to_char({name}, 'YYYY-MM-DD\"T\"HH24:MI:SS.US AD')"
+            )),
             _ => anyhow::bail!(
                 "unmeasured PostgreSQL initial record column {}",
                 column.name
@@ -782,10 +815,50 @@ pub(super) fn verify_initial_records(
         );
         for (index, value) in target.iter().enumerate() {
             let matches = match value {
-                InitialValue::Reference(bytes) => row.take_binary(index)?.as_slice() == bytes,
+                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+                    row.take_binary(index)?.as_slice() == bytes
+                }
                 InitialValue::UnsignedDecimal(number) => {
                     row.take_text(index)?.parse::<u64>()? == *number
                 }
+                InitialValue::ZeroDecimal => {
+                    let text = row.take_text(index)?;
+                    let mut parts = text.split('.');
+                    let whole = parts.next().context("missing numeric initial zero")?;
+                    !whole.is_empty()
+                        && whole.bytes().all(|byte| byte == b'0')
+                        && parts.next().is_none_or(|fraction| {
+                            !fraction.is_empty() && fraction.bytes().all(|byte| byte == b'0')
+                        })
+                        && parts.next().is_none()
+                }
+                InitialValue::Boolean(value) => row.take_text(index)? == value.to_string(),
+                InitialValue::EmptyString => row.take_text(index)?.is_empty(),
+                InitialValue::EmptyFixedString => {
+                    let text = row.take_text(index)?;
+                    let SqlType::NChar(width) = group.columns()[index].sql_type else {
+                        anyhow::bail!("fixed string seed shape changed");
+                    };
+                    (text.is_empty() || text.len() == width as usize)
+                        && text.bytes().all(|byte| byte == b' ')
+                }
+                InitialValue::ZeroReferenceType => row.take_binary(index)?.as_slice() == [0; 4],
+                InitialValue::UndefinedValueStorage => {
+                    row.take_binary(index)?.as_slice()
+                        == ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES
+                }
+                InitialValue::DateTime(value) => {
+                    ibcmd_restructure::initial::InitialDateTime::from_sql_clock(
+                        &row.take_text(index)?,
+                    )? == *value
+                }
+                InitialValue::EmptyDateTime => {
+                    ibcmd_restructure::initial::InitialDateTime::from_sql_clock(
+                        &row.take_text(index)?,
+                    )? == ibcmd_restructure::initial::InitialDateTime::new([1, 1, 1, 0, 0, 0])?
+                }
+                InitialValue::UndefinedType => row.take_binary(index)?.as_slice() == [1],
+                InitialValue::InitialRowVersion => row.take_text(index)?.parse::<u32>()? == 0,
             };
             ensure!(
                 matches,

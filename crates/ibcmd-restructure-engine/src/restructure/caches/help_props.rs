@@ -215,6 +215,31 @@ impl HelpProps {
         })
     }
 
+    /// Physical exchange plan owners expose Ref first, then optional quick
+    /// choice and the editor type; measured on both complete Coverage cohorts.
+    pub fn exchange_plan_entry(facts: &ObjectFacts) -> Result<Entry> {
+        let mut props = vec![ref_type_property(facts)?];
+        let quick = facts.number("QuickChoice")?;
+        anyhow::ensure!(
+            quick == 0 || quick == 1,
+            "invalid exchange plan quick-choice flag"
+        );
+        if quick == 1 {
+            props.push((
+                "10".to_owned(),
+                Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+            ));
+        }
+        props.push((
+            "2".to_owned(),
+            Brace::List(vec![Brace::str("N"), Brace::num(facts.number("EditType")?)]),
+        ));
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
     /// Native enum entries without an owned help body: the QuickChoice
     /// flag contributes property 10 only when enabled, followed by Ref.
     /// Measured on the complete public Coverage enum family on both profiles.

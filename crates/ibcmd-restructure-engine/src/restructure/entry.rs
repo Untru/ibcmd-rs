@@ -712,7 +712,7 @@ pub(crate) fn main_entry_with_filter_indexes(
         subtables.push(subtable_with_filter_indexes(
             input.names,
             input.refs,
-            kind,
+            kind == Kind::Document,
             &table,
             section,
             filter_indexes,
@@ -745,13 +745,20 @@ pub fn subtable(
     owner: &str,
     section: &SectionMember,
 ) -> Result<Brace> {
-    subtable_with_filter_indexes(names, refs, kind, owner, section, &BTreeSet::new())
+    subtable_with_filter_indexes(
+        names,
+        refs,
+        kind == Kind::Document,
+        owner,
+        section,
+        &BTreeSet::new(),
+    )
 }
 
 fn subtable_with_filter_indexes(
     names: &DbNames,
     refs: &RefTables,
-    kind: Kind,
+    document_owner: bool,
     owner: &str,
     section: &SectionMember,
     filter_indexes: &BTreeSet<String>,
@@ -787,7 +794,7 @@ fn subtable_with_filter_indexes(
         if types
             .iter()
             .any(|entry| entry.tag == "R" && entry.reference.starts_with("Document"))
-            && kind == Kind::Document
+            && document_owner
             && attribute.indexing != Some(1)
         {
             bail!(
@@ -799,6 +806,8 @@ fn subtable_with_filter_indexes(
         let entry = FieldEntry::new(&name, false, types);
         if filter_indexes.contains(&attribute.uuid) {
             verify_filter_key(&entry, &name)?;
+        } else if attribute.indexing.unwrap_or(0) != 0 {
+            verify_index_key(&entry, &name, "indexed section attribute")?;
         }
         fields.push(entry.to_brace());
         match attribute.indexing.unwrap_or(0) {
@@ -837,6 +846,87 @@ fn subtable_with_filter_indexes(
         Brace::num(0),
         Brace::num(0),
     ]))
+}
+
+/// Complete the independently measured initial exchange-node entry with
+/// its own and applying common fields, then ordinary tabular sections.
+/// The measured Node indexes share the ordinary reference-field rules; a
+/// common field uses its separately allocated ByField identity.
+pub(crate) fn node_entry(
+    base: &Brace,
+    facts: &ObjectFacts,
+    members: &Members,
+    names: &DbNames,
+    common: &CommonAttributes,
+    refs: &RefTables,
+) -> Result<Brace> {
+    use crate::restructure::schema::{
+        TableView, append_declared_indexes, insert_field, push_subtable,
+    };
+    let mut entry = base.clone();
+    let view = TableView::new(base)?;
+    let table = view.name().to_owned();
+    let mut at = view.fields()?.len();
+    let layout = Layout {
+        owner: false,
+        hierarchical: false,
+        folders: false,
+        order_field: Some("Description"),
+    };
+    let additional = members
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.indexing == Some(2))
+        .map(|attribute| fld(names, &attribute.uuid, &attribute.name))
+        .collect::<Result<Vec<_>>>()?;
+    let mut declared = Vec::new();
+    for attribute in &members.attributes {
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        let mode = attribute.indexing.unwrap_or(0);
+        let field = FieldEntry::new(&name, false, attribute_types(attribute, refs)?);
+        if mode != 0 {
+            verify_index_key(&field, &name, "indexed exchange attribute")?;
+        }
+        let others = additional
+            .iter()
+            .filter(|other| **other != name)
+            .cloned()
+            .collect::<Vec<_>>();
+        layout.field_indexes(&name, mode, &others, None, &mut declared)?;
+        insert_field(&mut entry, at, &field)?;
+        at += 1;
+    }
+    for attribute in common.applying(&facts.uuid) {
+        ensure!(
+            !attribute.separates_data,
+            "unmeasured separating exchange plan common field"
+        );
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        let field = FieldEntry::new(&name, false, attribute.types.clone());
+        if attribute.indexing != 0 {
+            verify_index_key(&field, &name, "indexed exchange common field")?;
+            let number = names
+                .number_of(&attribute.uuid, BY_FIELD_KIND)
+                .context("indexed exchange common field has no ByField identity")?;
+            layout.field_indexes(
+                &name,
+                attribute.indexing,
+                &additional,
+                Some(&format!("{BY_FIELD_KIND}{number}")),
+                &mut declared,
+            )?;
+        }
+        insert_field(&mut entry, at, &field)?;
+        at += 1;
+    }
+    append_declared_indexes(&mut entry, declared)?;
+    for section in &members.sections {
+        push_subtable(
+            &mut entry,
+            subtable_with_filter_indexes(names, refs, false, &table, section, &BTreeSet::new())?,
+        )?;
+    }
+    Ok(entry)
 }
 
 #[cfg(test)]

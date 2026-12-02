@@ -7,13 +7,13 @@ mod catalog;
 mod layout;
 mod recovery;
 
-use std::{fmt::Write as _, fs, io::Write as _, path::Path};
+use std::{collections::BTreeMap, fmt::Write as _, fs, io::Write as _, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
     initial::{InitialTableRows, InitialValue},
-    schema::{PhysicalTable, create_index_sql, create_table_sql},
+    schema::{PhysicalTable, SqlType, create_index_sql, create_table_sql},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use sha2::{Digest, Sha256};
@@ -156,18 +156,58 @@ fn identifier(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn initial_value(sql: &mut String, value: &InitialValue) -> Result<()> {
+fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Result<()> {
     match value {
-        InitialValue::Reference(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+            write!(sql, "0x{}", hex_upper(bytes))?
+        }
         InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
+        InitialValue::ZeroDecimal => sql.push('0'),
+        InitialValue::Boolean(value) => sql.push_str(if *value { "0x01" } else { "0x00" }),
+        InitialValue::EmptyString | InitialValue::EmptyFixedString => sql.push_str("N''"),
+        InitialValue::ZeroReferenceType => sql.push_str("0x00000000"),
+        InitialValue::UndefinedValueStorage => write!(
+            sql,
+            "0x{}",
+            hex_upper(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES)
+        )?,
+        InitialValue::DateTime(value) => {
+            write!(sql, "CONVERT(datetime2(0),N'{}',126)", value.sql_text())?
+        }
+        InitialValue::EmptyDateTime => {
+            let year = year_offset
+                .checked_add(1)
+                .filter(|year| (1..=9999).contains(year))
+                .context("empty date is outside SQL Server calendar")?;
+            write!(sql, "CONVERT(datetime2(0),N'{year:04}-01-01T00:00:00',126)")?;
+        }
+        InitialValue::UndefinedType => sql.push_str("0x01"),
+        InitialValue::InitialRowVersion => {
+            anyhow::bail!("SQL Server initial rowversion must be assigned by the server")
+        }
     }
     Ok(())
 }
 
-fn insert_initial_records(sql: &mut String, group: &InitialTableRows) -> Result<()> {
+fn insert_initial_records(
+    sql: &mut String,
+    group: &InitialTableRows,
+    year_offset: i64,
+) -> Result<()> {
+    group.validate(group.definition())?;
     identifier(group.table())?;
+    let explicit = group
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.sql_type != SqlType::Timestamp)
+        .collect::<Vec<_>>();
+    ensure!(
+        !explicit.is_empty(),
+        "initial record has no explicit columns"
+    );
     let mut prefix = format!("INSERT INTO dbo.{} (", group.table());
-    for (index, column) in group.columns().iter().enumerate() {
+    for (index, (_, column)) in explicit.iter().enumerate() {
         identifier(&column.name)?;
         if index != 0 {
             prefix.push(',');
@@ -178,11 +218,11 @@ fn insert_initial_records(sql: &mut String, group: &InitialTableRows) -> Result<
     for row in group.rows() {
         crate::cancel::check()?;
         sql.push_str(&prefix);
-        for (index, value) in row.iter().enumerate() {
+        for (index, (position, _)) in explicit.iter().enumerate() {
             if index != 0 {
                 sql.push(',');
             }
-            initial_value(sql, value)?;
+            initial_value(sql, &row[*position], year_offset)?;
         }
         sql.push_str(");\n");
     }
@@ -196,11 +236,23 @@ fn assert_initial_records(
     table: &PhysicalTable,
     group: Option<&InitialTableRows>,
     recovery: bool,
+    captured_version: Option<&[u8; 8]>,
+    year_offset: i64,
 ) -> Result<()> {
     identifier(&table.name)?;
     if let Some(group) = group {
         group.validate(table)?;
     }
+    let expects_version = group.is_some_and(|group| {
+        group
+            .columns()
+            .iter()
+            .any(|column| column.sql_type == SqlType::Timestamp)
+    });
+    ensure!(
+        captured_version.is_some() == (recovery && expects_version),
+        "initial rowversion recovery proof is missing or unexpected"
+    );
     let count = group.map_or(0, |group| group.rows().len());
     let mismatch = if recovery {
         "recovery would discard changed application records"
@@ -233,13 +285,88 @@ fn assert_initial_records(
                 if index != 0 {
                     sql.push_str(" AND ");
                 }
-                write!(sql, "{}=", column.name)?;
-                initial_value(sql, value)?;
+                match value {
+                    InitialValue::InitialRowVersion if recovery => {
+                        write!(
+                            sql,
+                            "{}=0x{}",
+                            column.name,
+                            hex_upper(
+                                captured_version.context("missing exact initial rowversion")?
+                            )
+                        )?;
+                    }
+                    InitialValue::InitialRowVersion => {
+                        // The assigned token is captured by the transaction's
+                        // precommit callback; executable recovery uses it exactly.
+                        write!(sql, "{}<>0x0000000000000000", column.name)?;
+                    }
+                    InitialValue::EmptyString => {
+                        // SQL Server pads comparison operands; an all-space
+                        // string must not pass the empty-string postcondition.
+                        write!(sql, "DATALENGTH({})=0", column.name)?;
+                    }
+                    InitialValue::EmptyFixedString => {
+                        let SqlType::NChar(width) = column.sql_type else {
+                            anyhow::bail!("fixed string seed shape changed");
+                        };
+                        write!(
+                            sql,
+                            "CONVERT(varbinary(max),{})=CONVERT(varbinary(max),REPLICATE(CONVERT(nvarchar(max),N' '),{width}))",
+                            column.name
+                        )?;
+                    }
+                    _ => {
+                        write!(sql, "{}=", column.name)?;
+                        initial_value(sql, value, year_offset)?;
+                    }
+                }
             }
             writeln!(sql, ")<>{} THROW 57304,'{mismatch}',1;", identical.len())?;
         }
     }
     Ok(())
+}
+
+/// Capture the assigned database token after the complete row postcondition
+/// has acquired the relation lock, on the same precommit SQL session.
+fn capture_initial_versions(
+    session: &mut dyn crate::sql::SqlSession,
+    plan: &PublicationPlan,
+) -> Result<BTreeMap<String, [u8; 8]>> {
+    let mut versions = BTreeMap::new();
+    for group in plan.initial_rows() {
+        group.validate(group.definition())?;
+        let Some(column) = group
+            .columns()
+            .iter()
+            .find(|column| column.sql_type == SqlType::Timestamp)
+        else {
+            continue;
+        };
+        let rows = session.query_rows(
+            &format!(
+                "SELECT CONVERT(binary(8),{}) FROM dbo.{} WITH(TABLOCKX,HOLDLOCK)",
+                quote_ident(&column.name)?,
+                quote_ident(group.table())?
+            ),
+            &[],
+        )?;
+        ensure!(
+            rows.len() == 1,
+            "initial rowversion proof has wrong cardinality"
+        );
+        let token: [u8; 8] = rows[0]
+            .binary(0)?
+            .try_into()
+            .context("initial rowversion proof has wrong width")?;
+        ensure!(token != [0; 8], "empty initial rowversion token");
+        ensure!(
+            versions.insert(group.table().to_owned(), token).is_none(),
+            "duplicate initial rowversion proof"
+        );
+    }
+    Ok(versions)
 }
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
@@ -402,7 +529,7 @@ fn render_mode(
         }
         if let Some(group) = plan.initial_rows_for(&table.name) {
             group.validate(table)?;
-            insert_initial_records(&mut sql, group)?;
+            insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
         }
     }
     let output = plan.output();
@@ -415,7 +542,14 @@ fn render_mode(
     services(&mut sql, "Files", &source.files, &output.files)?;
     schema(&mut sql, output);
     for table in plan.created_tables() {
-        assert_initial_records(&mut sql, table, plan.initial_rows_for(&table.name), false)?;
+        assert_initial_records(
+            &mut sql,
+            table,
+            plan.initial_rows_for(&table.name),
+            false,
+            None,
+            offset.unwrap_or(0),
+        )?;
     }
     assert_snapshot(&mut sql, output)?;
     if await_proof {
@@ -461,7 +595,8 @@ impl FirstPublication {
                 .map(|t| t.name.clone())
                 .collect();
             let proof = catalog::GeneratedProof::capture(session, names)?;
-            recovery::seal(self, options, dir, token, &proof)?;
+            let versions = capture_initial_versions(session, &self.publication)?;
+            recovery::seal(self, options, dir, token, &proof, &versions)?;
             crate::cancel::check()?;
             Ok(())
         };
@@ -593,7 +728,15 @@ mod tests {
                     .collect(),
                 query: "SELECT REPLICATE('a',64),0".into(),
             };
-            recovery::seal(&first, &options, &dir, "row-state-contract", &proof).unwrap();
+            recovery::seal(
+                &first,
+                &options,
+                &dir,
+                "row-state-contract",
+                &proof,
+                &BTreeMap::new(),
+            )
+            .unwrap();
             let restore = fs::read_to_string(dir.join("restore.sql")).unwrap();
             let first_write = restore.find("DELETE FROM dbo.Config;").unwrap();
             let check = restore.find(expected).expect(
@@ -622,7 +765,7 @@ mod tests {
             .unwrap()
             .records;
         let mut insert = String::new();
-        insert_initial_records(&mut insert, &rows).unwrap();
+        insert_initial_records(&mut insert, &rows, 0).unwrap();
         assert_eq!(
             insert,
             concat!(
@@ -631,7 +774,8 @@ mod tests {
             )
         );
         let mut restore = String::new();
-        assert_initial_records(&mut restore, rows.definition(), Some(&rows), true).unwrap();
+        assert_initial_records(&mut restore, rows.definition(), Some(&rows), true, None, 0)
+            .unwrap();
         assert!(
             restore.starts_with(
                 "IF (SELECT COUNT_BIG(*) FROM dbo._Enum53 WITH(TABLOCKX,HOLDLOCK))<>2"
@@ -646,7 +790,7 @@ mod tests {
                 .contains("WHERE _IDRRef=0x11111111111111111111111111111111 AND _EnumOrder=1)<>1")
         );
         let mut empty = String::new();
-        assert_initial_records(&mut empty, rows.definition(), None, true).unwrap();
+        assert_initial_records(&mut empty, rows.definition(), None, true, None, 0).unwrap();
         assert!(
             empty.starts_with(
                 "IF (SELECT COUNT_BIG(*) FROM dbo._Enum53 WITH(TABLOCKX,HOLDLOCK))<>0"
@@ -655,7 +799,9 @@ mod tests {
         assert!(!empty.contains("WHERE _IDRRef="));
         let mut drift = rows.definition().clone();
         drift.name.push_str("NG");
-        assert!(assert_initial_records(&mut String::new(), &drift, Some(&rows), true).is_err());
+        assert!(
+            assert_initial_records(&mut String::new(), &drift, Some(&rows), true, None, 0).is_err()
+        );
     }
 
     #[test]
@@ -712,7 +858,15 @@ mod tests {
                 .collect(),
             query: "SELECT REPLICATE('a',64),0".into(),
         };
-        recovery::seal(&first, &options, &directory, "first-test", &proof).unwrap();
+        recovery::seal(
+            &first,
+            &options,
+            &directory,
+            "first-test",
+            &proof,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let restore = fs::read(directory.join("restore.sql")).unwrap();
         let manifest = fs::read(directory.join("manifest.json")).unwrap();
         assert!(
@@ -735,8 +889,59 @@ mod tests {
             .unwrap();
         assert!(!manifest_only.join("restore.sql").exists());
         assert!(manifest_only.join("pending.json").is_file());
-        recovery::seal(&first, &options, &manifest_only, "no-bytes", &proof).unwrap();
+        recovery::seal(
+            &first,
+            &options,
+            &manifest_only,
+            "no-bytes",
+            &proof,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert!(manifest_only.join("manifest.json").is_file());
         assert!(!manifest_only.join("restore.sql").exists());
+    }
+
+    #[test]
+    fn current_node_insert_omits_server_version_and_recovery_requires_exact_postimage() {
+        let group = ibcmd_restructure::initial::exchange_node(
+            53,
+            9,
+            25,
+            &[1; 16],
+            &[2; 16],
+            ibcmd_restructure::initial::InitialDateTime::new([4026, 12, 2, 10, 30, 0]).unwrap(),
+        )
+        .unwrap()
+        .records;
+        let mut sql = String::new();
+        insert_initial_records(&mut sql, &group, 2000).unwrap();
+        assert!(!sql.contains("_Version"));
+        assert!(sql.contains("_Marked,_Code,_Description"));
+        assert!(sql.contains("0x00,N'',N'',0,0,0x02020202020202020202020202020202,CONVERT(datetime2(0),N'4026-12-02T10:30:00',126)"));
+        assert!(
+            assert_initial_records(
+                &mut String::new(),
+                group.definition(),
+                Some(&group),
+                true,
+                None,
+                2000
+            )
+            .is_err()
+        );
+        let mut restore = String::new();
+        assert_initial_records(
+            &mut restore,
+            group.definition(),
+            Some(&group),
+            true,
+            Some(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            2000,
+        )
+        .unwrap();
+        assert!(restore.contains("_Version=0x0102030405060708"));
+        assert!(restore.contains("DATALENGTH(_Code)=0 AND DATALENGTH(_Description)=0"));
+        assert!(!restore.contains("_Version<>0x0000000000000000"));
     }
 }

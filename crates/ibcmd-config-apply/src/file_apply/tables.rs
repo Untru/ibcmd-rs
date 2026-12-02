@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Cell, Field, FieldKind, IndexDefinition, IndexField, Row, TableDefinition};
-use ibcmd_restructure::initial::{InitialTableRows, InitialValue};
+use ibcmd_restructure::initial::{
+    FIRST_FILE_ROW_VERSION, InitialTableRows, InitialValue, UNDEFINED_VALUE_STORAGE_BYTES,
+};
 
 use crate::restructure::schema::{
     Column, DbSchema, FieldEntry, IndexDef, PhysicalTable, SqlType, TableView,
@@ -28,15 +30,31 @@ pub(super) fn initial_records(
     let Some(group) = group else {
         return Ok(Vec::new());
     };
+    group.validate(group.definition())?;
     ensure!(
         group.table() == definition.name && group.columns().len() == definition.fields.len(),
         "File initial record relation differs from its definition"
     );
     for (column, field) in group.columns().iter().zip(&definition.fields) {
         let shape = match &column.sql_type {
-            SqlType::Reference => field.kind == FieldKind::Binary && field.length == 16,
-            SqlType::Numeric(width, 0) => {
-                field.kind == FieldKind::Numeric && field.length == *width && field.precision == 0
+            SqlType::Reference | SqlType::Binary(16) => {
+                field.kind == FieldKind::Binary && field.length == 16
+            }
+            SqlType::Binary(1) => field.kind == FieldKind::Binary && field.length == 1,
+            SqlType::Binary(4) => field.kind == FieldKind::Binary && field.length == 4,
+            SqlType::VarBinaryMax => field.kind == FieldKind::Image,
+            SqlType::Boolean => field.kind == FieldKind::Bool,
+            SqlType::NVarChar(width) => {
+                field.kind == FieldKind::VarString && field.length == *width
+            }
+            SqlType::NVarCharMax => field.kind == FieldKind::Text,
+            SqlType::NChar(width) => field.kind == FieldKind::FixedString && field.length == *width,
+            SqlType::DateTime2 => field.kind == FieldKind::DateTime,
+            SqlType::Timestamp => field.kind == FieldKind::RowVersion,
+            SqlType::Numeric(width, scale) => {
+                field.kind == FieldKind::Numeric
+                    && field.length == *width
+                    && field.precision == *scale
             }
             _ => false,
         };
@@ -56,7 +74,7 @@ pub(super) fn initial_records(
         record.try_reserve_exact(row.len())?;
         for cell in row {
             record.push(match cell {
-                InitialValue::Reference(bytes) => {
+                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
                     let mut binary = Vec::new();
                     binary.try_reserve_exact(bytes.len())?;
                     binary.extend_from_slice(bytes);
@@ -70,6 +88,21 @@ pub(super) fn initial_records(
                     write!(number, "{value}")?;
                     Cell::Number(number)
                 }
+                InitialValue::ZeroDecimal => Cell::Number("0".to_owned()),
+                InitialValue::Boolean(value) => Cell::Bool(*value),
+                InitialValue::EmptyString | InitialValue::EmptyFixedString => {
+                    Cell::String(String::new())
+                }
+                InitialValue::ZeroReferenceType => Cell::Binary(vec![0; 4]),
+                InitialValue::UndefinedValueStorage => {
+                    Cell::Binary(UNDEFINED_VALUE_STORAGE_BYTES.to_vec())
+                }
+                InitialValue::DateTime(value) => {
+                    Cell::DateTime(ibcmd_filedb::Timestamp(value.bcd()))
+                }
+                InitialValue::EmptyDateTime => Cell::DateTime(ibcmd_filedb::Timestamp([0; 7])),
+                InitialValue::UndefinedType => Cell::Binary(vec![1]),
+                InitialValue::InitialRowVersion => Cell::RowVersion(FIRST_FILE_ROW_VERSION),
             });
         }
         records.push(record);

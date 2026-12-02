@@ -215,6 +215,42 @@ native apply rejects names which may be legal in the ordinary registry but
 invalid in an XDTO type. Escape attribute values in the shared serializer;
 do not narrow every metadata name to a BSL identifier.
 
+## Exchange-plan initial nodes and registration relations
+
+Native first application allocates the Node tables ahead of Catalog and
+Document tables, and creates the "this node" record from the descriptor's
+declared ThisNode identity plus a newly generated record identity, current
+operation timestamp and backend-specific row-version state. The complete
+physical definition and typed seed values must be part of the same
+snapshot/transaction publication. Neither a native oracle's random IDs
+nor its timestamps are embedded as fixture-dependent production values.
+The File row-version representation, PostgreSQL integer semantics and
+MSSQL server-generated timestamp handling require independent matching
+observations and a recovery-safe typed model.
+
+The Node schema, all generated reference/object types, service rows,
+synonyms, help properties and any content-selected registration tables
+are produced together. An empty plan and a plan with populated content
+are distinct measured controls. No successful partial publication may
+skip the current-node record or the registration state.
+
+The generated current-node identity is derived from a fresh publication
+generation and its declared ThisNode identity, allowing exact replanning of
+recovery without reusing an oracle's identity. File publication uses the
+native local calendar (not UTC) and first-record version token. PostgreSQL
+uses integer version zero and binds generation and clock in a versioned
+recovery artifact to the exact live configuration postimage. SQL Server's
+assigned rowversion is captured under the original precommit relation lock;
+recovery compares those exact bytes, including after a no-op UPDATE. The
+measured ordinary own/common field defaults, fixed code, scale, empty-date
+sentinel, UUID/reference components and undefined ValueStorage are typed
+values, not backend-specific SQL strings. Tabular sections and selected
+change-registration relations start empty. The SQL Server empty date uses
+the database's existing YearOffset, and padded fixed strings are verified
+without collation-based equality. Native acceptance of the input source does
+not excuse a malformed versions inventory; that separate failure remains
+explicitly reported rather than silently accepting a truncated dump.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

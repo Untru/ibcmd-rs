@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 use ibcmd_restructure::configuration_service::inflate_complete_row;
-use ibcmd_restructure::initial::{InitialTableRows, validate_initial_tables};
+use ibcmd_restructure::initial::{InitialDateTime, InitialTableRows, validate_initial_tables};
 use ibcmd_restructure::service_cache::configuration_rows;
 use ibcmd_restructure_engine::restructure::{
     bootstrap::{self, BootstrapInput, BootstrapOptions, ServiceRow},
@@ -149,7 +149,14 @@ pub fn plan_first(
     // The engine consumes logical rows. Drop that temporary materialization
     // before cloning the physical output, so staged bodies aren't held in
     // three simultaneous copies while the plan is assembled.
-    let bootstrap = bootstrap::plan(
+    let clock = match now {
+        StoredTimestamp::File(bytes) => InitialDateTime::from_bcd(*bytes),
+        StoredTimestamp::PostgreSql(text) | StoredTimestamp::SqlServer(text) => {
+            InitialDateTime::from_sql_clock(text)
+        }
+    }
+    .ok();
+    let bootstrap = bootstrap::plan_with_clock(
         &BootstrapInput {
             active_rows: logical_rows(&source.active),
             staged_rows,
@@ -158,6 +165,7 @@ pub fn plan_first(
             schema: source.published_schema.clone(),
         },
         options,
+        clock,
     )?;
     validate_initial_tables(&bootstrap.created_tables, &bootstrap.initial_rows)?;
     let mut output = source.clone();

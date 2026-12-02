@@ -32,6 +32,7 @@ pub(super) fn seal(
     dir: &Path,
     token: &str,
     proof: &catalog::GeneratedProof,
+    versions: &BTreeMap<String, [u8; 8]>,
 ) -> Result<()> {
     ensure!(
         !options.rehearse,
@@ -46,6 +47,27 @@ pub(super) fn seal(
     ensure!(
         proof.names == names,
         "catalog proof is not bound to the complete generated inventory"
+    );
+    let expected_versions = first
+        .publication
+        .initial_rows()
+        .iter()
+        .filter(|group| {
+            group
+                .columns()
+                .iter()
+                .any(|column| column.sql_type == SqlType::Timestamp)
+        })
+        .map(|group| group.table())
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(
+        versions
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            == expected_versions
+            && versions.values().all(|value| *value != [0; 8]),
+        "assigned rowversion proof is not bound to the complete seed inventory"
     );
     let mut restore = transaction(&options.database)?;
     assert_snapshot(&mut restore, first.publication.output())?;
@@ -72,6 +94,8 @@ pub(super) fn seal(
             table,
             first.publication.initial_rows_for(&table.name),
             true,
+            versions.get(&table.name),
+            first.offset.unwrap_or(0),
         )?;
     }
     for (table, rows) in [
@@ -90,7 +114,7 @@ pub(super) fn seal(
     assert_snapshot(&mut restore, &first.source)?;
     finish(&mut restore, false);
     let keeps_blobs = options.recovery_blobs == RecoveryBlobs::Changed;
-    let manifest = serde_json::json!({"schema_version":2,"kind":"sqlserver_first_publication","state":"sealed_before_commit","database":options.database,"token":token,"source_sha256":hex_lower(&first.source.fingerprint()?),"output_sha256":hex_lower(&first.publication.output().fingerprint()?),"restore_sql_sha256":keeps_blobs.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"generated_catalog_sha256":proof.digest,"created_tables":proof.names,"includes_preimage_bytes":keeps_blobs});
+    let manifest = serde_json::json!({"schema_version":2,"kind":"sqlserver_first_publication","state":"sealed_before_commit","database":options.database,"token":token,"source_sha256":hex_lower(&first.source.fingerprint()?),"output_sha256":hex_lower(&first.publication.output().fingerprint()?),"restore_sql_sha256":keeps_blobs.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"generated_catalog_sha256":proof.digest,"generated_rowversions":versions,"created_tables":proof.names,"includes_preimage_bytes":keeps_blobs});
     // Manifest and script use create_new; a repeated callback cannot overwrite
     // preimages from an earlier transaction or a prior operator artifact.
     write_new(dir, "manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;

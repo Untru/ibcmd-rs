@@ -2,6 +2,7 @@
 //! few slots that end up in a cache.
 
 use anyhow::{Context, Result, bail};
+use ibcmd_restructure::service_cache::EXCHANGE_PLAN_KIND;
 
 use crate::metadata_model::brace::Brace;
 use crate::restructure::caches::root::is_uuid;
@@ -47,6 +48,16 @@ pub fn tabular_class(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(TABULAR_SECTIONS),
         "Document" => Some(DOCUMENT_TABULAR_SECTIONS),
+        EXCHANGE_PLAN_KIND => ibcmd_restructure::descriptor::layout(kind)?
+            .collections
+            .iter()
+            .find_map(|(class, collection)| {
+                matches!(
+                    collection,
+                    ibcmd_restructure::descriptor::Coll::TabularSections { .. }
+                )
+                .then_some(*class)
+            }),
         _ => None,
     }
 }

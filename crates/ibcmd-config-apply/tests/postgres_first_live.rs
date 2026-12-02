@@ -225,6 +225,146 @@ fn seeded_first_apply_rehearsal_drift_exact_recovery() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires an explicitly selected disposable own-created PostgreSQL first ExchangePlan stage"]
+fn exchange_node_first_apply_rehearsal_seed_parameters_drift_and_recovery() -> Result<()> {
+    use anyhow::Context;
+    let database = std::env::var("IBCMD_RS_PG_TEST_DATABASE")?;
+    let suffix = database
+        .strip_prefix("ibcmd817_node_")
+        .context("owned node lab database required")?;
+    ensure!(
+        suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid owned node lab database name"
+    );
+    let target = PgTarget::new(
+        &std::env::var("IBCMD_RS_PG_TEST_SERVER")?,
+        &database,
+        Some(&std::env::var("IBCMD_RS_PG_TEST_USER")?),
+        None,
+    )?;
+    let client = PgClient::new(target);
+    let source = client.with_session(read)?;
+    ensure!(source.validate()?.is_first_application());
+    let before = source.fingerprint()?;
+    let profile = if std::env::var("IBCMD_RS_PG_TEST_PROFILE")? == "83" {
+        BootstrapProfile::Platform83
+    } else {
+        BootstrapProfile::Platform85
+    };
+    let mut options = Options {
+        bootstrap: BootstrapOptions {
+            profile,
+            ..Default::default()
+        },
+        recovery_root: std::env::var_os("IBCMD_RS_PG_TEST_RECOVERY")
+            .context("explicit recovery directory")?
+            .into(),
+        rehearse: true,
+    };
+    let plan = portable::plan_first(
+        &source,
+        &options.bootstrap,
+        &StoredTimestamp::PostgreSql("2026-01-01T00:00:00.000000 AD".into()),
+    )?;
+    let group = plan
+        .initial_rows()
+        .iter()
+        .find(|group| {
+            group
+                .columns()
+                .iter()
+                .any(|column| column.sql_type == SqlType::Timestamp)
+        })
+        .context("ExchangePlan node seed required")?;
+    let table = format!("public.{}", Renderer::new(63)?.identifier(group.table())?);
+    let run = |statement: &str| -> Result<()> {
+        client.with_session(|connection| {
+            query_on(connection, statement, &[], &mut |_| Ok(()))?;
+            Ok(())
+        })
+    };
+    let row = || -> Result<String> {
+        client.with_session(|connection| {
+            let mut values = Vec::new();
+            query_on(
+                connection,
+                &format!("SELECT row_to_json(n)::text FROM {table} n"),
+                &[],
+                &mut |mut row| {
+                    values.push(row.take_text(0)?);
+                    Ok(())
+                },
+            )?;
+            ensure!(values.len() == 1, "current node cardinality differs");
+            Ok(values.remove(0))
+        })
+    };
+    let rehearsal = postgres_apply::apply(&client, &options)?;
+    ensure!(!rehearsal.executed && client.with_session(read)?.fingerprint()? == before);
+    ensure!(postgres_apply::recover(&client, rehearsal.recovery_dir.as_ref().unwrap()).is_err());
+    options.rehearse = false;
+    let applied = postgres_apply::apply(&client, &options)?;
+    ensure!(applied.executed);
+    let artifact = applied.recovery_dir.as_ref().unwrap();
+    let manifest_path = artifact.join("manifest.json");
+    let manifest_bytes = std::fs::read(&manifest_path)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    ensure!(manifest["format"] == "ibcmd-postgres-seeded-first-recovery-v2");
+    let actual = row()?;
+    let actual_values: serde_json::Value = serde_json::from_str(&actual)?;
+    ensure!(
+        actual_values["_version"] == 0
+            && actual_values["_marked"] == false
+            && actual_values["_code"] == ""
+            && actual_values["_description"] == ""
+            && actual_values["_sentno"] == 0
+            && actual_values["_receivedno"] == 0
+    );
+    let after = client.with_session(read)?.fingerprint()?;
+    ensure!(
+        postgres_apply::apply(&client, &options)?.nothing_to_apply
+            && row()? == actual
+            && client.with_session(read)?.fingerprint()? == after
+    );
+    for field in ["generation", "clock"] {
+        let mut altered = manifest.clone();
+        let value = altered["node_seed_parameters"][field][0]
+            .as_u64()
+            .context("seed parameter array")?;
+        altered["node_seed_parameters"][field][0] = serde_json::json!(value ^ 1);
+        std::fs::write(&manifest_path, serde_json::to_vec(&altered)?)?;
+        let refused = postgres_apply::recover(&client, artifact);
+        std::fs::write(&manifest_path, &manifest_bytes)?;
+        ensure!(
+            refused.is_err()
+                && row()? == actual
+                && client.with_session(read)?.fingerprint()? == after
+        );
+    }
+    for (change, reset) in [
+        ("_version=1", "_version=0"),
+        ("_code='changed'", "_code=''"),
+    ] {
+        run(&format!("UPDATE {table} SET {change}"))?;
+        let drift = row()?;
+        ensure!(drift != actual);
+        ensure!(
+            postgres_apply::recover(&client, artifact).is_err()
+                && row()? == drift
+                && client.with_session(read)?.fingerprint()? == after
+        );
+        run(&format!("UPDATE {table} SET {reset}"))?;
+        ensure!(row()? == actual);
+    }
+    postgres_apply::recover(&client, artifact)?;
+    ensure!(client.with_session(read)?.fingerprint()? == before);
+    eprintln!(
+        "PostgreSQL Node seed, rehearsal, repeat, parameter/row drift refusal, exact recovery passed"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a disposable own-created PostgreSQL database with an unapplied stage"]
 fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
     let target = PgTarget::new(

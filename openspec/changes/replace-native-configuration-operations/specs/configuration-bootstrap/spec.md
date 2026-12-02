@@ -128,6 +128,25 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** undeclared, shared, missing, corrupt or ordinary-form children fail before any publication
 - **AND** all sixteen SI bodies, complete DBNames and metadata entries are compared with retained native references where available
 
+#### Scenario: Initial exchange plans have complete Node and registration state
+
+- **GIVEN** a declared ExchangePlan with a valid ThisNode identity and a complete descriptor and content graph
+- **WHEN** an initial application is planned and executed independently of the platform
+- **THEN** the measured Node table and any content-selected registration relations are allocated in native traversal order
+- **AND** native reference/object types and all service caches are generated
+- **AND** a new current-node record with the descriptor-bound predefined identity, operation values and backend-correct row-version semantics is initialized atomically on each supported backend
+- **AND** failed or unrepresented descriptor/content/seed coordinates refuse publication without skipping metadata or records
+
+#### Scenario: Initial ExchangePlan generated records and recovery preserve typed defaults
+
+- **GIVEN** a measured Node table with ordinary own or applying common attributes, fixed or variable strings, references and composite types, and an optional tabular section
+- **WHEN** the first configuration is published
+- **THEN** the current-node row contains every physical field with its measured native initial value and the tabular section remains empty
+- **AND** File, PostgreSQL and SQL Server use their measured clock and row-version representations, including the SQL Server database year offset
+- **WHEN** recovery is requested for the published generation
+- **THEN** PostgreSQL replans the bound generation and clock, and SQL Server compares the transaction-captured server rowversion
+- **AND** changes to generated rows or the recovery proof refuse mutation, even a no-op SQL Server UPDATE that changes only its rowversion
+
 #### Scenario: Malformed configuration service row
 
 - **WHEN** version or versions is malformed, compressed framing is incomplete, counts or UUIDs are invalid, or the version conflicts with the descriptor or selected platform
