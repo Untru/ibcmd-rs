@@ -307,10 +307,21 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
     Ok(())
 }
 
-fn shutdown_census_script(root: &str, seeds: &str, ports: &str) -> String {
+fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool) -> String {
+    let (processes, listeners) = if native_tcp {
+        (
+            "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine -OperationTimeoutSec 10",
+            "@()",
+        )
+    } else {
+        (
+            "Get-CimInstance Win32_Process -OperationTimeoutSec 10",
+            "@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(__PORTS__)} | Select-Object -First 513)",
+        )
+    };
     r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$all=@(Get-CimInstance Win32_Process -OperationTimeoutSec 10 | Select-Object -First 4097); if($all.Count -gt 4096){throw 'cold census bound'}
-$listeners=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(__PORTS__)} | Select-Object -First 513); if($listeners.Count -gt 512){throw 'cold listener bound'}
+$all=@(__PROCESS_QUERY__ | Select-Object -First 4097); if($all.Count -gt 4096){throw 'cold census bound'}
+$listeners=__LISTENER_QUERY__; if($listeners.Count -gt 512){throw 'cold listener bound'}
 $ids=[Collections.Generic.HashSet[uint32]]::new(); foreach($id in @(__SEEDS__)){[void]$ids.Add([uint32]$id)}
 do{$n=$ids.Count; foreach($p in $all){if($ids.Contains([uint32]$p.ParentProcessId)){[void]$ids.Add([uint32]$p.ProcessId)}}}while($n -ne $ids.Count)
 $sha=[Security.Cryptography.SHA256]::Create()
@@ -334,6 +345,8 @@ $sha.Dispose()
 $ls=@($listeners|ForEach-Object{@{port=[uint16]$_.LocalPort;pid=[uint32]$_.OwningProcess}})
 if(!$observer){throw 'cold original observer missing'}
 ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress"#
+    .replace("__PROCESS_QUERY__", processes)
+    .replace("__LISTENER_QUERY__", listeners)
     .replace("__ROOT__", root).replace("__SEEDS__", seeds).replace("__PORTS__", ports)
 }
 
@@ -1182,6 +1195,10 @@ impl NativeRuntime {
     }
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
+        self.collect_census(None)
+    }
+
+    fn collect_census(&mut self, native_ports: Option<&[u16]>) -> Result<Vec<CensusIdentity>> {
         let root = self.binding.root.to_string_lossy().replace('\'', "''");
         let seeds: BTreeSet<_> = self
             .agent
@@ -1196,7 +1213,8 @@ impl NativeRuntime {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let script = shutdown_census_script(&root, &text, &self.selected_ports());
+        let script =
+            shutdown_census_script(&root, &text, &self.selected_ports(), native_ports.is_some());
         let original_index = self.collectors.len();
         if self.census_observers.len() >= 1024 {
             self.failed = true;
@@ -1215,7 +1233,7 @@ impl NativeRuntime {
             {
                 bail!("same dispatched census collector slot required");
             }
-            let census: ShutdownCensus = serde_json::from_str(&raw)
+            let mut census: ShutdownCensus = serde_json::from_str(&raw)
                 .context("bounded observer/owned/opaque-foreign census shape")?;
             self.census_observers[slot].row = Some(census.observer.identity.clone());
             let original = self
@@ -1233,6 +1251,12 @@ impl NativeRuntime {
                     .as_ref()
                     .context("original observer binding absent")?,
             )?;
+            if let Some(ports) = native_ports {
+                if !census.listeners.is_empty() {
+                    bail!("unexpected shell listeners alongside native TCP census");
+                }
+                census.listeners = self.endpoint_listeners(ports)?;
+            }
             require_shutdown_census(&census, &seeds)?;
             self.collectors
                 .get_mut(original_index)
@@ -1545,7 +1569,6 @@ impl NativeRuntime {
         for tool in &self.anchor_tools {
             tool.check()?;
         }
-        let first = self.census()?;
         let ports: Vec<_> = [
             self.options.agent_port,
             self.options.cluster_port,
@@ -1554,8 +1577,16 @@ impl NativeRuntime {
         .into_iter()
         .chain(self.options.worker_first..=self.options.worker_last)
         .collect();
+        #[cfg(windows)]
+        let native_tcp = self.protected.as_ref().map(|_| ports.as_slice());
+        #[cfg(not(windows))]
+        let native_tcp = None;
+        // Each process observation retains its original PowerShell receipt.
+        // On 2342, query both TCP families immediately after each independent
+        // process snapshot. Any listener absent from that owned snapshot fails.
+        let first = self.collect_census(native_tcp)?;
         let listeners = self.endpoint_listeners(&ports)?;
-        let second = self.census()?;
+        let second = self.collect_census(native_tcp)?;
         let result = (|| -> Result<bool> {
             for (anchor, expected) in [
                 (&mut self.agent, &self.binding.agent),
@@ -2612,10 +2643,15 @@ mod tests {
         census.owned.pop();
         census.owned[2].command.clear();
         assert!(require_shutdown_census(&census, &seeds).is_err());
-        let script = shutdown_census_script("C:\\owned", "10,11", "7540,7545");
+        let script = shutdown_census_script("C:\\owned", "10,11", "7540,7545", false);
         assert!(script.contains("if($selected)"));
         assert!(script.contains("command_sha256="));
         assert!(!script.contains("Name -in"));
+        let native_tcp = shutdown_census_script("C:\\owned", "10,11", "7540,7545", true);
+        assert!(native_tcp.contains("$listeners=@()"));
+        assert!(!native_tcp.contains("Get-NetTCPConnection"));
+        assert!(native_tcp.contains("CreationDate,ExecutablePath,CommandLine"));
+        assert!(native_tcp.contains("command_sha256="));
         assert!(!script.contains("__ROOT__"));
     }
 
