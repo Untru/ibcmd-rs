@@ -102,6 +102,11 @@ maintenance counters.
 
 ## Validation boundary
 
+The following records the original checkpoint. The later
+[final-binary verification](postgres-catalog-final-verification.md) closes
+its successful structural recovery and pre-box/live-binary gaps without
+changing production code.
+
 The final live matrix passed all 18 selected cases on the two profiles.
 `cargo test --locked -p ibcmd-config-apply --all-targets` passed 271 ordinary
 tests; 13 database opt-ins were excluded from that ordinary invocation.
