@@ -61,6 +61,7 @@ def create_pair(destination):
         (EXT, "PairExtension_Labels", "Comandă extensie", True),
     ]
     expected = []
+    profiles = []
     for owner, module, target, extension in source_cases:
         designer = destination / "designer" / owner
         edt = destination / "edt" / owner
@@ -125,6 +126,25 @@ def create_pair(destination):
         write(dictionary_resource / f"{module}_ro.lstr", f"#Translations for: interface\nSynonym={target}\n")
         bsl_key = r"Method.Heading.NStr.Order\ %1.Lines"
         write(dictionary_resource / "Module_ro.lstr", f"#Translations for: interface\n{bsl_key}={target} %1\n")
+        for wire, source_format, profile in (
+            ("designer", "xml", "xml-2.21"),
+            ("edt", "edt", "edt-2025.2.3-xml-2.21"),
+        ):
+            base_root = f'base-root = "{wire}/{BASE}"\n' if extension else ""
+            profiles.append(
+                '[[translation]]\n'
+                f'id = "{wire}-{owner}"\n'
+                f'source-root = "{wire}/{owner}"\n'
+                f'source-format = "{source_format}"\n'
+                f'source-profile = "{profile}"\n'
+                'mode = "interface"\n'
+                'source-language = "en"\n'
+                'target-languages = ["ro"]\n'
+                'dictionary-projects = ["dictionary"]\n'
+                'scopes = ["CommonModules"]\n'
+                'interface-parts = { ro = ["captions", "nstr"] }\n'
+                + base_root
+            )
         expected.append({
             "owner": owner, "dictionary_owner": BASE,
             "resource": f"CommonModules/{module}", "languages": ["en", "ro"],
@@ -134,6 +154,7 @@ def create_pair(destination):
         })
     write(destination / "dictionary/DT-INF/DEPENDENT.PMF", f"Manifest-Version: 1.0\nParent-Project: {BASE}\n")
     write(destination / "expected.json", json.dumps(expected, ensure_ascii=False, indent=2) + "\n")
+    write(destination / "ibcmd-rs.toml", "\n".join(profiles))
 
 
 def verify_pair(destination, translated):

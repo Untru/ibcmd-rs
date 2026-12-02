@@ -19,13 +19,53 @@ does not invalidate a context in the same operation. An ambiguous mapping
 produces a diagnostic with both candidates. Preserve original UUIDs, ownership
 and extension borrowing relations.
 
+### Source-to-dictionary addresses
+
+The examples below show interface keys for target `ro`. Dictionary paths
+are relative to the external project's `src/`. Metadata and form keys
+use the canonical field spelling for both formats: for example EDT
+`synonym` and Designer `Synonym` both select `Synonym`. The form body
+uses its own dictionary. A nested form declaration uses the parent
+metadata dictionary.
+
+| Resource or property | EDT source path and location | Designer XML source path and location | Logical path and example contextual key |
+| --- | --- | --- | --- |
+| Configuration synonym | `src/Configuration/Configuration.mdo`, `synonym` | `Configuration.xml`, `Configuration/Properties/Synonym` | `Configuration/Configuration`, `Synonym` in `Configuration/Configuration_ro.lstr` |
+| Catalog synonym | `src/Catalogs/Orders/Orders.mdo`, `synonym` | `Catalogs/Orders.xml`, `Catalog/Properties/Synonym` | `Catalogs/Orders/Orders`, `Synonym` in `Catalogs/Orders/Orders_ro.lstr` |
+| Nested form synonym | `src/Catalogs/Orders/Orders.mdo`, `forms` named `Details` | `Catalogs/Orders/Forms/Details.xml`, `Form/Properties/Synonym` | `Catalogs/Orders/Orders`, `Form.Details.Synonym` in `Catalogs/Orders/Orders_ro.lstr` |
+| Managed form item or attribute title | `src/Catalogs/Orders/Forms/Details/Form.form`, `items` or `attributes` named `Memo` | `Catalogs/Orders/Forms/Details/Ext/Form.xml`, `ChildItems/*` or `Attributes/Attribute` named `Memo` | `Catalogs/Orders/Forms/Details/Form`, `Item.Memo.Title` or `Attribute.Memo.Title` in `Catalogs/Orders/Forms/Details/Form_ro.lstr` |
+| Managed form command title | `src/Catalogs/Orders/Forms/Details/Form.form`, `commands` named `Print` | `Catalogs/Orders/Forms/Details/Ext/Form.xml`, `Commands/Command` named `Print` | `Catalogs/Orders/Forms/Details/Form`, `Command.Print.Title` in `Catalogs/Orders/Forms/Details/Form_ro.lstr` |
+| Common command synonym | `src/CommonCommands/Print/Print.mdo`, `synonym` | `CommonCommands/Print.xml`, `CommonCommand/Properties/Synonym` | `CommonCommands/Print/Print`, `Synonym` in `CommonCommands/Print/Print_ro.lstr` |
+| Catalog command module | `src/Catalogs/Orders/Commands/Print/CommandModule.bsl` | `Catalogs/Orders/Commands/Print/Ext/CommandModule.bsl` | `Catalogs/Orders/Commands/Print/CommandModule`, literal NStr keys in `Catalogs/Orders/Commands/Print/CommandModule_ro.lstr` |
+| Common module NStr | `src/CommonModules/OrderLabels/Module.bsl` | `CommonModules/OrderLabels/Ext/Module.bsl` | `CommonModules/OrderLabels/Module`, `Method.Heading.NStr.Order\ %1.Lines` in `CommonModules/OrderLabels/Module_ro.lstr` |
+| Managed form module | `src/Catalogs/Orders/Forms/Details/Module.bsl` | `Catalogs/Orders/Forms/Details/Ext/Form/Module.bsl` | `Catalogs/Orders/Forms/Details/Module`, literal NStr keys in `Catalogs/Orders/Forms/Details/Module_ro.lstr` |
+
+The complete address includes the owner. For example, an extension and
+its base may both contain `Catalogs/Orders/Forms/Details/Form`. Each
+retains its own owner and reported source path. Lookup tries the extension
+owner first, followed by an explicitly supplied base owner. EDT verifies
+the base project's Eclipse name against the extension's declared
+`Base-Project` when present. The dictionary project can name its owner
+with `Parent-Project` in `DT-INF/DEPENDENT.PMF`. The table covers
+examples from the [paired address tests](../../../crates/ibcmd-edt/tests/translation_context.rs)
+and the [inventory rules](../../../crates/ibcmd-translation/src/inventory.rs).
+
+Model mode reuses the same logical metadata and module paths. For example,
+`Catalogs/Orders/Orders_en.trans` can contain `Name` and
+`Attribute.SortKey.Name`. A scoped method name uses a key such as
+`Method.Заголовок.Name` in `CommonModules/OrderLabels/Module_en.trans`.
+See the [paired model tests](../../../crates/ibcmd-translation/tests/model_tree.rs).
+
 The first profile pairs use `xml-2.20` and `edt-2025.2.3-xml-2.20` for
 runtime `8.3.27`, and `xml-2.21` and `edt-2025.2.3-xml-2.21` for runtime
 `8.5.1`. The installed reference EDT is 2026.1.2.2. Its version identifies
 the oracle and does not change the source profile selector. A build takes
-the platform selector of the existing CF/CFE compiler. Rebuilding an EDT
-extension with borrowed metadata additionally requires a typed conversion
-of that metadata to Designer XML.
+the platform selector of the existing CF/CFE compiler. An EDT extension
+with a declared `Base-Project` requires an explicit `--base` for archive
+building. The build converts supported borrowed metadata to Designer XML.
+The translation CLI accepts Designer XML extension inputs directly.
+Standalone conversion of a Designer extension to an EDT project is
+unsupported.
 
 ## Dictionaries and language modes
 
@@ -84,6 +124,16 @@ the base of a bound extension. Use `--owner` and `--base-owner` to match
 explicit dictionary owner names when necessary and repeat `--scope` to
 limit logical paths.
 
+Alternatively, `ibcmd-rs translate --translation-profile <id>` resolves
+the source, format, language mode, dictionaries, owners and scopes from
+a `[[translation]]` section in `ibcmd-rs.toml`. Use repeatable
+`--target-language` to select configured targets. Interface mode defaults
+to captions and BSL NStr for each target. To select parts explicitly, use
+`--interface-parts ro=nstr` with direct arguments or
+`interface-parts = { ro = ["nstr"] }` in a saved profile. Model mode has
+its own RU-to-EN profile. The CLI, VS Code and MCP reuse saved interface
+selections. See the [interface selection requirements](../select-interface-translation-parts/specs/translation-profiles/spec.md).
+
 Choose exactly one action: `--dry-run`, `--output <new-dir>`, or
 `--build <new.cf|new.cfe> --platform <version>`. `--json` writes a report
 to stdout on success or failure. Failed validation or publication returns
@@ -91,9 +141,12 @@ exit code 2. `--strict` treats missing and empty entries and unsupported
 resources as blocking. The first CLI action edits one input tree. A base
 used for language or reference resolution is read-only. If the model plan
 requires editing that base or another project not supplied as writable,
-the CLI refuses publication. The downstream model planner may evaluate
-several related writable trees together. Any future CLI mode exposing
-that aggregate must publish all of its outputs as one transaction.
+the shared plan reports `publication_blocked` for CLI dry-run and apply
+and exposes the same diagnostic to editor and MCP preview. A required
+out-of-scope edit also blocks publication. The model planner can evaluate
+a configuration and related extensions together in memory. A future CLI
+mode exposing several writable trees would need one transaction for
+those outputs.
 
 Preview reports addressed edits, skipped resources, missing values and
 blocking problems without changing any input or output tree. A missing

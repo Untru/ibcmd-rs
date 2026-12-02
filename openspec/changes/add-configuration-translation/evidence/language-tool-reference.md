@@ -165,9 +165,12 @@ The same project was then exported separately with each order in
 `.settings/translation_storages.yml`. The settings file contained the `read`
 list only. Both orders produced English-only `NStr` values for both modules.
 The result differs from the implicit profile, and store eligibility under
-that explicit configuration is unverified. The Rust lookup order is
-independently covered by the ordered-storage fixture in
-`crates/ibcmd-translation/tests/lookup.rs`.
+that explicit configuration is unverified. The Rust test
+`storage_preferences_preserve_domain_order_and_common_segments` in
+`crates/ibcmd-translation/tests/lookup.rs` verifies model storage order and
+interface-domain filtering. `resource_for_the_call_site_wins_over_identical_source_text`
+in the same file verifies contextual and common interface lookup. These
+exercise the Rust resolver independently of the default EDT export.
 
 ```yaml
 read:
@@ -245,7 +248,8 @@ and base binding, ahead of extension translation and rebuilt CFE checks.
 
 `offline_pair.py` generates an English-source configuration and bound
 extension in both formats, a single RO dictionary project owned by the
-base, and `expected.json`. Both modules start with the same English
+base, `expected.json`, and `ibcmd-rs.toml` with one saved interface
+profile per format and owner. Both modules start with the same English
 synonym and literal `NStr`, then resolve to different Romanian values by
 context. The extension inherits the dictionary and Romanian language from
 its base. The fixture verifies both UUIDs and the reference to its borrowed
@@ -257,13 +261,11 @@ run from this evidence directory in PowerShell:
 
 ```powershell
 python offline_pair.py input-pair
+$env:IBCMD_RS_CONFIG = (Resolve-Path input-pair/ibcmd-rs.toml).Path
 foreach ($wire in @('designer', 'edt')) {
-    $format = if ($wire -eq 'edt') { 'edt' } else { 'xml' }
-    $profile = if ($wire -eq 'edt') { 'edt-2025.2.3-xml-2.21' } else { 'xml-2.21' }
     New-Item -ItemType Directory -Path "translated-pair/$wire" -Force | Out-Null
     foreach ($owner in @('PairBase', 'PairExtension')) {
-        $base = if ($owner -eq 'PairExtension') { @('--base', "input-pair/$wire/PairBase") } else { @() }
-        ibcmd-rs translate "input-pair/$wire/$owner" --source-format $format --source-profile $profile --mode interface --source-language en --target-language ro --dictionary-project input-pair/dictionary --scope CommonModules --strict --output "translated-pair/$wire/$owner" @base
+        ibcmd-rs translate --translation-profile "$wire-$owner" --target-language ro --strict --output "translated-pair/$wire/$owner"
         if ($LASTEXITCODE) { throw "translation failed for $wire/$owner" }
     }
 }
@@ -334,11 +336,11 @@ each mode and retain only minimal synthetic evidence.
 | Surface | Measured on EDT 2026.1.2.2 |
 | --- | --- |
 | Designer import and EDT project | Imported a synthetic multilingual configuration and generated a separate external language project. Designer fixture generation and the comparison script are included. |
-| BSL interface resources | Export reconstructed contextual RU/RO `NStr` variants. The order and empty-entry experiment covered the default export path. |
+| BSL interface resources | Export reconstructed contextual RU/RO `NStr` variants. The context/common conflict and empty-entry experiments concern the default export path. The explicit storage-order comparison remains open. |
 | Metadata UI | Common-module and common-form synonyms externalized, as did separate item and attribute titles on the common form. A nested form synonym was stored in its parent catalog dictionary. Default Designer export kept English for the common modules and common form. Further element types need field-specific probes. |
 | Model names and BSL | `.trans` updated two module names, two method declarations and a bound call. A repeated-target experiment exposed a lossy oracle result, which ibcmd-rs must refuse. |
 | Extension identity | Imported with the base project, checked the adopted language UUID and version, and listed available storages. Translating a bound configuration/extension pair and loading the rebuilt CFE are part of #790 and #793. |
-| MXL, data composition and additional resources | A static spreadsheet cell and three data composition properties have measured dictionary keys. The corresponding Designer assets and default export were checked. The round trips in #787 and #793 and other resource classes still need verification. |
+| MXL, data composition and additional resources | A static spreadsheet cell and three data composition properties have measured dictionary keys. The corresponding Designer assets and default export were checked. [PR #805](https://github.com/Untru/ibcmd-rs/pull/805) records paired Rust apply and re-apply. Native acceptance of the full translated archive is tracked in #793. |
 
 [Language Tool scenarios](https://its.1c.ru/db/content/edtplugins/src/topics/t000004.html) ·
 [EDT CLI script and command reference](https://edt.1c.ru/dev/ru/docs/plugins/dev/cli-script/)

@@ -20,29 +20,32 @@
 - [x] Capture reference results for interface localization and RU→EN model
   conversion. Record the observed coverage and the resource and platform
   probes required for release acceptance.
+- [ ] Measure configured Language Tool order with two individually proven
+  eligible providers and reverse the order on the same input.
+- [x] Include this change in the pinned strict OpenSpec check in offline CI.
 
 ## 2. Inputs and preview
 
-- [ ] Implement Rust parsing and lookup for the measured dictionary formats
+- [x] Implement Rust parsing and lookup for the measured dictionary formats
   and storage settings (#784).
-- [ ] Resolve common logical addresses from both input formats and check that
+- [x] Resolve common logical addresses from both input formats and check that
   equivalent resources select the same entries (#794).
-- [ ] Implement read-only inventory and an ordered coverage report (#785).
+- [x] Implement read-only inventory and an ordered coverage report (#785).
 
 ## 3. Interface localization
 
-- [ ] Apply typed changes to metadata and managed forms (#788).
-- [ ] Apply resource-bound translations in BSL and validate placeholders (#786).
-- [ ] Support the measured MXL and data composition resources (#787).
+- [x] Apply typed changes to metadata and managed forms (#788).
+- [x] Apply resource-bound translations in BSL and validate placeholders (#786).
+- [x] Support the measured MXL and data composition resources (#787).
 
 ## 4. Model-language conversion
 
-- [ ] Resolve and translate supported BSL tokens and scoped symbols (#789).
-- [ ] Update metadata and extension references with the shared rename plan (#790).
+- [x] Resolve and translate supported BSL tokens and scoped symbols (#789).
+- [x] Update metadata and extension references with the shared rename plan (#790).
 
 ## 5. Workflows and acceptance
 
-- [ ] Expose preview, apply and CF/CFE build routes through the CLI (#791).
-- [ ] Expose shared read-only preview through the editor and MCP (#792).
+- [x] Expose preview, apply and CF/CFE build routes through the CLI (#791).
+- [x] Expose shared read-only preview through the editor and MCP (#792).
 - [ ] Run both modes on both source formats with the same dictionaries in
   offline CI, and verify native round trips and runtime behavior (#793).

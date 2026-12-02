@@ -81,9 +81,15 @@ reference before publication.
 
 #### Scenario: Rename a referenced object in a configuration and extension
 
-- **GIVEN** a configuration object is referenced by BSL, metadata and an extension
-- **WHEN** a supported model conversion renames that object
-- **THEN** the new name appears in supported references in both trees, and the object identity and extension borrowing relationship are preserved
+- **GIVEN** the engine receives a configuration and an extension containing supported references to a configuration object
+- **WHEN** the model planner resolves a rename across the supplied inputs
+- **THEN** the new name appears in supported references in both planned trees, and the object identity and extension borrowing relationship are preserved
+
+#### Scenario: Report a blocked single-tree publication
+
+- **GIVEN** a CLI model translation needs to edit its read-only base or an out-of-scope resource
+- **WHEN** the operator previews, applies or builds the translation
+- **THEN** the shared plan identifies the blocking source path and the CLI publishes no output
 
 #### Scenario: Two model names collide
 
@@ -121,7 +127,10 @@ output has passed validation.
 
 `translate <tree>` SHALL accept `--source-format`, `--source-profile`,
 `--mode`, `--source-language`, `--target-language` and repeatable
-`--dictionary-project`. It SHALL require exactly one of `--dry-run`,
+`--dictionary-project`. The runner SHALL also resolve saved settings with
+`translate --translation-profile <id>`. Per-target interface selection
+follows the requirements in `select-interface-translation-parts`.
+The command SHALL require exactly one of `--dry-run`,
 `--output` and `--build`, with `--platform` required for an archive.
 With `--json`, stdout SHALL contain the report on success and on operation
 failure. An operation failure SHALL return exit code 2.
