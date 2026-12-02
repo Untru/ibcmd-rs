@@ -31,4 +31,10 @@ was never loaded into an infobase. It is not acceptance evidence.
 
 This increment fixes preparation for the apply cycle. It does not establish
 backend migration, native parity on every metadata family, or completion of
-#817. Current combined CI and independent review remain required.
+#817. Current combined CI remains required.
+
+Fresh independent review approved this component after repeating all 88
+model tests, 21 CF CLI tests and clippy, and reproducing the old-binary RED
+and current-source GREEN. The reviewer separately approved the four new
+policy occurrences for Properties/Name/Synonym/Comment routing. Only those
+count-one records were added; every prior occurrence was retained.
