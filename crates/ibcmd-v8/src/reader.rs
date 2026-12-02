@@ -11,6 +11,7 @@ use std::{
 };
 
 use ibcmd_core::limits::{ResourceLimitError, ResourceLimits};
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 
 use crate::{format::Revision, format15, format16};
 
@@ -72,6 +73,30 @@ pub struct StreamingReader<R> {
 }
 
 impl<R: Read + Seek> StreamingReader<R> {
+    /// Opens with an explicitly selected operation policy and cooperative checks.
+    pub fn open_with_policy(
+        source: R,
+        limits: ResourceLimits,
+        _policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, ReaderError> {
+        check().map_err(ReaderError::Storage)?;
+        let reader = Self::open(source, limits)?;
+        check().map_err(ReaderError::Storage)?;
+        Ok(reader)
+    }
+
+    pub fn read_entry_data_checked(
+        &mut self,
+        index: usize,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Option<Vec<u8>>, ReaderError> {
+        check().map_err(ReaderError::Storage)?;
+        let data = self.read_entry_data(index)?;
+        check().map_err(ReaderError::Storage)?;
+        Ok(data)
+    }
+
     pub fn open(mut source: R, limits: ResourceLimits) -> Result<Self, ReaderError> {
         let index = build_index(&mut source, limits)?;
         Ok(Self {
@@ -144,6 +169,7 @@ impl<R: Read + Seek> StreamingReader<R> {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ReaderError {
+    Storage(StorageBuildError),
     Io {
         operation: &'static str,
         position: u64,
@@ -236,6 +262,7 @@ pub enum ReaderError {
 impl fmt::Display for ReaderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Storage(source) => fmt::Display::fmt(source, formatter),
             Self::Io {
                 operation,
                 position,
@@ -352,6 +379,7 @@ impl fmt::Display for ReaderError {
 impl Error for ReaderError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Storage(error) => Some(error),
             Self::Limit(error) => Some(error),
             _ => None,
         }
@@ -1056,6 +1084,52 @@ mod tests {
 
     use super::{ClaimIndex, ClaimedRange, ReaderError, StreamingReader};
     use crate::format15;
+
+    #[test]
+    fn source_reader_uses_actual_container_instead_of_compatibility_shape_quotas() {
+        use crate::writer::{Format15Document, Format15Element, write_format15_to_vec};
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+        let document = Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("first", Some(b"first".to_vec())),
+                Format15Element::named("second", Some(b"second".to_vec())),
+            ],
+        );
+        let bytes = write_format15_to_vec(&document).unwrap();
+        let limits = ResourceLimits::new(1, 1, 1024, 1024, 2).unwrap();
+        assert!(StreamingReader::open(Cursor::new(&bytes), limits).is_err());
+        let mut source = StreamingReader::open_with_policy(
+            Cursor::new(&bytes),
+            limits,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(source.index().entries.len(), 2);
+        assert_eq!(
+            source
+                .read_entry_data_checked(1, &mut || Ok(()))
+                .unwrap()
+                .unwrap(),
+            b"second"
+        );
+        let tiny = ResourceLimits::new(1, 1, 1, 1, 1).unwrap();
+        let mut source = StreamingReader::open_with_policy(
+            Cursor::new(&bytes),
+            tiny,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .read_entry_data_checked(0, &mut || Ok(()))
+                .unwrap()
+                .unwrap(),
+            b"first"
+        );
+    }
 
     fn legacy_ensure_unclaimed(
         address: u64,

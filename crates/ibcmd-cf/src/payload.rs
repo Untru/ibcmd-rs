@@ -11,6 +11,7 @@ use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, 
 use ibcmd_core::limits::{
     ResourceBudget, ResourceLimitError, ResourceLimits, ensure_compression_ratio,
 };
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 
 const CODEC_BUFFER_BYTES: usize = 16 * 1024;
 
@@ -51,6 +52,34 @@ pub struct PayloadDecoder {
 }
 
 impl PayloadDecoder {
+    /// Explicitly selects the source operation policy without inferring it.
+    pub const fn with_policy(limits: ResourceLimits, _policy: SourceOperationPolicy) -> Self {
+        Self::new(limits)
+    }
+
+    /// Checks cooperative cancellation while validating a complete payload.
+    pub fn decode_with_check(
+        &mut self,
+        encoding: PayloadEncoding,
+        input: &[u8],
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<DecodedPayload, PayloadDecodeError> {
+        check().map_err(PayloadDecodeError::Storage)?;
+        let decoded = self.decode(encoding, input)?;
+        check().map_err(PayloadDecodeError::Storage)?;
+        Ok(decoded)
+    }
+
+    /// Verifies a complete stream without publishing a decoded payload.
+    pub fn verify_with_check(
+        &mut self,
+        encoding: PayloadEncoding,
+        input: &[u8],
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), PayloadDecodeError> {
+        self.decode_with_check(encoding, input, check).map(|_| ())
+    }
+
     pub const fn new(limits: ResourceLimits) -> Self {
         Self {
             budget: ResourceBudget::new(limits),
@@ -276,6 +305,7 @@ fn encode_raw_deflate(input: &[u8], maximum_encoded: u64) -> Result<Vec<u8>, Pay
 
 #[derive(Debug)]
 pub enum PayloadDecodeError {
+    Storage(StorageBuildError),
     Limit(ResourceLimitError),
     InvalidDeflate(String),
     TruncatedDeflate,
@@ -286,6 +316,7 @@ pub enum PayloadDecodeError {
 impl Display for PayloadDecodeError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Storage(source) => Display::fmt(source, formatter),
             Self::Limit(source) => {
                 write!(formatter, "payload resource limit rejected input: {source}")
             }
@@ -307,6 +338,7 @@ impl Display for PayloadDecodeError {
 impl Error for PayloadDecodeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Storage(source) => Some(source),
             Self::Limit(source) => Some(source),
             _ => None,
         }
@@ -361,6 +393,33 @@ mod tests {
     use ibcmd_core::limits::DEFAULT_MAX_COMPRESSION_RATIO;
 
     use super::*;
+
+    #[test]
+    fn source_verification_accepts_complete_stream_above_implicit_ratio_quota() {
+        let plain = vec![b'x'; 2 * 1024 * 1024];
+        let packed = encode_payload(
+            PayloadEncoding::RawDeflate,
+            &plain,
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        assert!(plain.len() > packed.len() * 200);
+        let mut bounded = PayloadDecoder::new(ResourceLimits::default());
+        assert!(matches!(
+            bounded.decode(PayloadEncoding::RawDeflate, &packed),
+            Err(PayloadDecodeError::Limit(
+                ResourceLimitError::CompressionRatioExceeded { .. }
+            ))
+        ));
+        let mut source =
+            PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source);
+        source
+            .verify_with_check(PayloadEncoding::RawDeflate, &packed, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(source.budget().decoded_bytes(), plain.len() as u64);
+        assert_eq!(source.budget().encoded_bytes(), packed.len() as u64);
+        assert_eq!(source.budget().entries(), 1);
+    }
 
     fn limits(decoded: u64, ratio: u64) -> ResourceLimits {
         ResourceLimits::new(2, 2, 1_048_576, decoded, ratio).unwrap()

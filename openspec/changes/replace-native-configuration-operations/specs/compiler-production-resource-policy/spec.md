@@ -55,6 +55,31 @@ materialization boundaries. They SHALL NOT silently select compatibility byte,
 entry-count or expansion quotas. Explicitly selected bounded library and serde
 contracts SHALL remain separate and retain their declared behavior.
 
+#### Scenario: Public File or SQL CF load accepts a strongly compressible module
+
+- **GIVEN** a valid complete configuration container whose valid module exceeds
+  the former implicit compression ratio and an owned disposable File or SQL target
+- **WHEN** the normal public configuration load validates and stages that container
+- **THEN** it preserves every packed row and complete source binding with checked
+  actual resource accounting
+- **AND** it does not silently reconstruct a bounded image or invoke a native tool
+
+#### Scenario: Public XML import crosses the previous reader file quota
+
+- **GIVEN** supported metadata and a complete valid source module larger than the
+  former normal reader quota
+- **WHEN** the normal public XML import or CF bootstrap reads and compiles it
+- **THEN** Source policy reaches intake, compilation, materialization and readback
+- **AND** complete content and atomic publication are verified with the same codecs
+
+#### Scenario: Corrupt or cancelled public load preserves the previous stage
+
+- **GIVEN** an existing target and previous stage or output
+- **WHEN** a Source operation finds a truncated/trailing stream, invalid container,
+  stale source binding or typed cancellation/resource failure
+- **THEN** it refuses before publication and preserves the source and previous state
+- **AND** no fallback changes compiler, profile or executable to conceal the refusal
+
 #### Scenario: A supported byte-only source exceeds a former dispatcher quota
 
 - **GIVEN** supported compiler axes, a valid target and a complete source whose

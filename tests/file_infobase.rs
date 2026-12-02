@@ -1430,6 +1430,99 @@ fn a_cf_loaded_into_a_file_infobase_is_staged_whole() {
 }
 
 #[test]
+fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
+    use ibcmd_cf::archive::decode_packed_archive;
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    let dir = scratch("load-cf-source-policy");
+    let source = fs::File::open(fixtures().join("tiny.cf")).unwrap();
+    let limits = ResourceLimits::for_input_bytes(source.metadata().unwrap().len());
+    let archive = decode_packed_archive(
+        source,
+        limits,
+        StorageProfileId::parse("storage:test").unwrap(),
+    )
+    .unwrap();
+    let (metadata, _, packed) = archive.into_parts();
+    let mut entries = packed
+        .into_iter()
+        .map(|entry| entry.into_parts())
+        .collect::<BTreeMap<_, _>>();
+    // The retained clean-room fixture's CommonModule owns this module row.
+    let module_key = "6d1c2a0e-1cd0-4f00-9a00-000000000001.0";
+    // BOM-prefixed direct module text is an existing native CommonModule body
+    // layout (module-blob's retained plain-text-module-body evidence).
+    let small = "\u{feff}// control\r\n";
+    let small_blob = ibcmd_module_blob::pack_raw_deflated_blob_from_bytes(small.as_bytes())
+        .unwrap()
+        .blob;
+    let mut small_entries = entries.clone();
+    small_entries.insert(module_key.to_owned(), small_blob);
+    let small_doc = Format15Document::new(
+        metadata.storage_version(),
+        small_entries
+            .iter()
+            .map(|(name, bytes)| Format15Element::named(name, Some(bytes.clone())))
+            .collect(),
+    );
+    let small_input = dir.join("control.cf");
+    fs::write(&small_input, write_format15_to_vec(&small_doc).unwrap()).unwrap();
+    let db = infobase(&dir, "empty");
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "load".into(),
+        db_path(&db),
+        small_input.into_os_string(),
+    ]));
+    let text = format!("\u{feff}{}", "// source resource policy\r\n".repeat(90_000));
+    let module = ibcmd_module_blob::pack_raw_deflated_blob_from_bytes(text.as_bytes()).unwrap();
+    assert!(
+        text.len() > module.blob.len() * 200,
+        "ratio {}/{}",
+        text.len(),
+        module.blob.len()
+    );
+    entries.insert(module_key.to_owned(), module.blob);
+    let versions = ibcmd_module_blob::patch_versions_blob_bytes(
+        &entries["versions"],
+        &[module_key.to_owned()],
+        true,
+    )
+    .unwrap();
+    entries.insert("versions".to_owned(), versions.blob);
+    let document = Format15Document::new(
+        metadata.storage_version(),
+        entries
+            .iter()
+            .map(|(name, bytes)| Format15Element::named(name, Some(bytes.clone())))
+            .collect(),
+    );
+    let input = dir.join("source.cf");
+    fs::write(&input, write_format15_to_vec(&document).unwrap()).unwrap();
+    let output = run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "load".into(),
+        db_path(&db),
+        input.into_os_string(),
+    ]);
+    ok(&output);
+    assert!(ibcmd_filedb::backup_file(&db).is_file());
+    let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = stored.config_rows("CONFIGSAVE").unwrap();
+    for (name, expected) in &entries {
+        let actual = rows.iter().find(|row| &row.file_name == name).unwrap();
+        assert_eq!(actual.part_no, 0);
+        assert_eq!(actual.data_size, expected.len() as u64);
+        assert_eq!(&actual.binary, expected);
+    }
+    let module = rows.iter().find(|row| row.file_name == module_key).unwrap();
+    let plain = ibcmd_module_blob::unpack_plain_text_module_body(&module.binary).unwrap();
+    assert_eq!(plain, text.as_bytes());
+}
+
+#[test]
 fn a_cf_with_an_archived_deleted_row_loads_with_its_own_list() {
     // A platform's `config save` of an unapplied import writes the stage's
     // `deleted` into the file; the load replaces it by the list for this

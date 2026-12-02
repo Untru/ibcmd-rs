@@ -43,6 +43,7 @@
 //! answer is streaming traversal that never holds a whole container at once,
 //! which is deliberately out of scope for this module; naming the wall is not.
 
+use crate::source_policy::SourceOperationPolicy;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -248,6 +249,11 @@ pub struct ResourceBudget {
 }
 
 impl ResourceBudget {
+    /// Selects explicit source-operation accounting; never inferred from data.
+    pub const fn with_policy(limits: ResourceLimits, _policy: SourceOperationPolicy) -> Self {
+        Self::new(limits)
+    }
+
     pub const fn new(limits: ResourceLimits) -> Self {
         Self {
             limits,
@@ -468,6 +474,37 @@ mod tests {
 
     fn tiny() -> ResourceLimits {
         ResourceLimits::new(2, 2, 10, 20, 3).unwrap()
+    }
+
+    #[test]
+    fn source_accounting_preserves_actual_totals_without_compatibility_quotas() {
+        let mut source = ResourceBudget::with_policy(tiny(), SourceOperationPolicy::Source);
+        for _ in 0..3 {
+            source.enter_container().unwrap();
+        }
+        source.record_payload(2, 10_000, true).unwrap();
+        source.record_payload(20, 30_000, true).unwrap();
+        source.record_payload(30, 50_000, true).unwrap();
+        assert_eq!(
+            (
+                source.entries(),
+                source.encoded_bytes(),
+                source.decoded_bytes()
+            ),
+            (3, 52, 90_000)
+        );
+        for _ in 0..3 {
+            source.leave_container().unwrap();
+        }
+        assert_eq!(
+            source.leave_container(),
+            Err(ResourceLimitError::DepthUnderflow)
+        );
+        assert!(
+            ResourceBudget::new(tiny())
+                .record_payload(2, 10_000, true)
+                .is_err()
+        );
     }
 
     #[test]

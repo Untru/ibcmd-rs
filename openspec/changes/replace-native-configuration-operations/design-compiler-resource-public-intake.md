@@ -1,0 +1,151 @@
+# Compiler resource policy B: public intake and publication
+
+Status: scoped implementation proposal. Component A and its reviewed correction
+are immutable dependencies. No production change or completed acceptance is
+claimed by this document.
+
+## Contract and smallest public slices
+
+Reuse SourceOperationPolicy and the existing complete codecs. Library defaults,
+explicit ResourceLimits/ReaderLimits and serde remain bounded compatibility
+contracts. Normal source operations select Source explicitly at their adapter;
+payload data, native profiles and failed quota checks never select that policy.
+There is no retry through a different compiler when resources or cancellation
+fail. Existing semantic module-versus-whole-tree selection stays unchanged.
+
+The work is split into complete public slices so an owner-only foundation is not
+presented as a working unrestricted command:
+
+1. **B1: shared public CF configuration load, File and SQL.** Remove implicit
+   payload ratio/aggregate/count ceilings from the actual common CF-to-stage
+   route, retaining complete stream and container validation. The common
+   cf_stage_rows/cf_load_rows route is used by File plan_cf_stage and SQL load.
+   Prove a valid small, strongly compressible module through those public routes
+   before any broader XML/compiler selection claim.
+2. **B2: public XML import and CF bootstrap/load.** Propagate Source through XML
+   inventory, already-reviewed A compilation, CF assembly/overlay, readback and
+   atomic publication. This includes normal base-free, existing-base and SQL
+   extension module/tree compiler adapters. Prove a valid source module beyond
+   the old 32 MiB reader limit with exact complete content. B1 alone leaves this
+   XML/public-compiler frontier open.
+
+Each slice needs scoped owner approval, actual public-route RED/GREEN and fresh
+review before integration. No >512 MiB repeat, native process, database write or
+broad build is authorized merely by this proposal.
+
+## B1 proposed source and API ownership
+
+* `crates/ibcmd-core/src/limits.rs`: additive explicit-policy ResourceBudget
+  accounting. Bounded retains all present checks. Source retains checked actual
+  counters without ratio, aggregate-factor, entry-count or depth quotas. Do not
+  manufacture ResourceLimits with larger constants or silently reinterpret a
+  caller's bounded budget. SourceOperationPolicy is neither serialized nor
+  inferred. Existing physical-address/file-extent checks remain independent.
+* `crates/ibcmd-v8/src/reader.rs`: additive explicit-policy/checked index and
+  entry-read APIs over the same Format15/16 parser. Existing open/read APIs keep
+  bounded behavior. Source replaces quota-derived page counts with the actual
+  file/header representation bound; overlap, free-page claims, cycles, markers,
+  extents, addresses and TOC divisibility remain mandatory. Source output and
+  vector buffers use checked reservations and cancellation. Per-chain membership
+  can use a checked HashSet because it is never enumerated for diagnostics.
+  The canonical ClaimIndex BTreeMap remains an explicit allocation frontier;
+  do not replace it by a quadratic ordered vector or invent a new tree in B1.
+  Efficient fallible interval indexing is a separate owner task. No new parser.
+* `crates/ibcmd-cf/src/payload.rs`: additive Source decoder/verification API over
+  the same low-level DEFLATE loop. Preserve StreamEnd, complete input consumption,
+  zero-progress/truncation, UTF-8 where required by the caller, and atomic
+  accounting. Source uses checked allocation/counters/callbacks, without a fixed
+  expansion ratio. Where callers only need verification, reuse a visitor of the
+  same loop rather than retaining decoded bytes or constructing StorageImage.
+* `crates/ibcmd-cf/src/archive.rs`: checked Source packed-archive entrypoint using
+  that reader and the same header/name decoding. Default decode APIs are bounded.
+* `src/mssql/cf_load_stage.rs`: normal cf_stage_rows/cf_load_rows explicitly select
+  Source container and full-stream validation; retain required service rows,
+  archived-deleted handling, physical filename rules and exact packed bytes.
+  Bridge the existing cancellation callback. No changes to stage activation.
+* `src/file_infobase.rs` and `src/mssql.rs`/its existing load dispatcher are read
+  for complete caller coverage. Edit only if a second bounded reconstruction is
+  actually reached by this shared CF-load path; report that exact seam first.
+
+Public natural bounds remain owned by the backend/codec: SQL FileName128 UTF-16,
+ExtName255, File field/index widths, CF15/16 addresses and host usize/u64 checked
+representation. No native/profile guard is relaxed.
+
+## B2 traced paths, requiring its next exact scope checkpoint
+
+* XML `source_tree/{mod,reader,writer}.rs`: SourcePath/SourceEntry/SourceTree owned
+  and validation variants, safe filesystem intake and atomic verified output.
+  The present reader limits are 65536 files/directories, 32 MiB per file and
+  1 GiB total; model constructors add 524288 files/directories, 256 MiB per entry
+  and 32 GiB. Path depth64/component255 UTF-8/path4096 are implementation policy,
+  not proof of universal host or native representation. Source preserves safe
+  relative paths, control/reserved names, strict/ordinary operational-directory
+  rules, non-UTF8 refusal, case-fold conflicts and UUID provenance scopes. Actual
+  host path errors remain real errors. No symlink/reparse relaxation.
+* CF `{bootstrap,overlay,archive,payload,writer,tree}.rs`: complete Source
+  materialization, owned StoragePayloads/StorageImage, unchanged native layout,
+  existing atomic publication plus full reopen/stream comparison. Writer and
+  reader selection must agree; removing only the first decoder quota is not
+  sufficient. Retain explicit bounded wrappers.
+* Root `src/{load.rs,load/compiled.rs,commands/cf.rs,extension/build.rs,
+  mssql/base_free_cf.rs,mssql_extension_load.rs,mssql_extension_tree_load.rs}`:
+  explicit forwarding into A and Source CF publication, including sanitization,
+  filtering and reconstruction of SourceEntry/SourceTree. Keep source/base
+  identities, native profile selection, exact namespaces and transactions.
+* `src/mssql/{empty_stage,offline_compile}.rs` and File `plan_stage`/
+  `load_onto_target` need caller coverage: base-free staging uses the existing
+  stage compiler, not A's limited legacy bootstrap. Its successful output must
+  not be rebuilt through bounded patch/outcome constructors. Do not fabricate
+  a SqlClient, base or metadata graph to make this route run.
+* Newly found public authored external intake
+  `crates/ibcmd-compiler/src/compiler/external_intake.rs` calls strict bounded
+  source intake. It needs a separately reviewed Source forwarding seam for the
+  same grammar; no EPF/ERF/package capability expansion.
+* Newly found `src/conversion.rs` invokes bounded source-tree readers for EDT
+  conversion. This is a separate public frontier until explicitly scoped; it is
+  not silently made unlimited by a CF-load change.
+
+## Permanent RED/GREEN and refusal design
+
+* Construct a clean-room valid tiny configuration and module with existing
+  writer/packer APIs. A highly compressible complete module body exceeds the
+  current 200:1 ratio with a small decoded buffer. The actual public CF-load
+  refusal must be that ratio, not missing service rows, a malformed frame,
+  unknown profile or a fake database. Preserve the RED command and exact code.
+* Use a generated comments-only valid UTF-8 BSL module of 32 MiB+1 for the actual
+  public XML/CF bootstrap/import route. First verify its small control. The
+  RED must identify the current reader's per-file quota. Do not bypass intake
+  with an invented canonical graph. Generate the large bytes at runtime and
+  keep no large assets in Git.
+* Validate every stored module byte/digest after public loading and independent
+  own readback; preserve row order, untouched rows, stage/previous backup and
+  source identities. Candidate PATH excludes platform tools.
+* Prove File and SQL through disposable owned targets. No mock SqlClient or
+  substituted baseline. Coordinate exact SQL target/connection and allocation
+  before actual database execution. A shared-function test alone is not a SQL
+  publication claim.
+* Small explicit bounded controls still reject their declared quotas. Source
+  loops cross those accounting boundaries without giant allocations. This does
+  not stand in for an unrun million-entry public corpus.
+* Reject trailing/truncated DEFLATE, invalid header/marker/address/overlap/cycle,
+  duplicate names/destinations, missing references, source collisions and stale
+  bindings. Cancellation and checked allocation/overflow remain typed and must
+  not publish output, stage or replace a previous backup. No resource failure
+  falls back to another compiler or native tool.
+
+## Explicit remaining frontiers and non-claims
+
+Adjacent semantic XML/model, DCS/form/template/asset/body encoder quotas and the
+legacy ModuleContainer importer remain separate until their exact normal callers
+are reviewed. Existing SourceEntry Arc metadata and canonical-model/intake
+allocations also require honest accounting; this work does not promise that
+every existing small metadata allocation is fallible merely because payload
+quotas are removed. Compression/profile identifiers and the unclassified
+16-byte storage suffix rule are unchanged. No source-verification override,
+vendor adaptation, generated schema JSON, dependency, native fallback, new
+resource cap or speculative replacement solver is part of B.
+
+Follow-up owner task: implement an efficient fallible ordered interval index for
+V8 ClaimIndex with the same predecessor/successor overlap and first-claim
+diagnostics, supported fragmented-page measurements and no asymptotic regression.
+Until that task is proven, B1 is not an all-allocation-safe Source reader claim.

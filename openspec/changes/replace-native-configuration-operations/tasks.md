@@ -166,6 +166,11 @@ and `verify-change` / `review-change` to each integrated increment.
   seams before production work. Prove real dispatcher, payload, count and
   per-value boundaries plus collision/corruption/cancel/overflow refusals.
   Proposal: [compiler resource policy](design-compiler-resource-policy.md).
+  Public slices: [intake/publication B](design-compiler-resource-public-intake.md).
+- [ ] 6e. Implement an efficient fallible ordered V8 interval index preserving
+  existing claim/overlap diagnostics and fragmented-container performance.
+  Keep the current ClaimIndex allocation frontier explicit until verified;
+  do not substitute a quadratic vector index in Source reader routing.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
