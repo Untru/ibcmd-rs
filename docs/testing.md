@@ -38,12 +38,15 @@ and saves its separate cache; PRs may restore it but never save it. For a
 controlled benchmark, add the `ci:cold-cache` label before opening the PR
 or pushing its next commit. The required Windows job is unchanged, and an
 additional Windows cold-cache job runs the same target with fresh Cargo
-registry and build directories and no cache restoration or save. Remove
-the label before ordinary follow-up pushes. After reporting the cold result,
-the opt-in job cleans every local package from its isolated target directory
-and rebuilds/tests with only the dependency artifacts retained. It requires
-identical reports and records this same-runner warm replay separately, not
-as the duration of the cold check. Compare runner-start duration,
+registry, build and compiler-cache directories and no cache restoration or
+save. Remove the label before ordinary follow-up pushes. The focused Windows
+job uses checksum-pinned sccache 0.20.1 as the Rust compiler wrapper only in
+CI; the local cache is read-only on normal PRs and saved only by a successful
+master push. After reporting the cold result, the opt-in job cleans every
+local package from its isolated target directory and rebuilds/tests with the
+dependency artifacts and its disposable compiler cache retained. It requires
+compiler cache hits and identical reports, and records this same-runner warm
+replay separately, not as the duration of the cold check. Compare runner-start duration,
 dependency fetch, pinned fixture checkout, compilation and comparison;
 record queue time separately.
 

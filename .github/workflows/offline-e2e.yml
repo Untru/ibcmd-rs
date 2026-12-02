@@ -148,6 +148,56 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
+      - name: Install pinned sccache
+        shell: pwsh
+        env:
+          CACHE_MODE: ${{ matrix.name }}
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'ibcmd-pr-sccache-tool-v0.20.1'
+          $asset = 'sccache-v0.20.1-x86_64-pc-windows-msvc.zip'
+          if (Test-Path -LiteralPath $directory) { throw 'Compiler cache tool path already exists' }
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          $archive = Join-Path $directory $asset
+          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v0.20.1/$asset" -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'ca500a01139e9af8d5f5a5e69b6a0dd941ed79ed3399a91cc35bba484fe732fa') { throw 'sccache checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          $exe = Join-Path $directory 'sccache-v0.20.1-x86_64-pc-windows-msvc/sccache.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Pinned sccache executable missing' }
+          $cold = $env:CACHE_MODE -eq 'Windows cold-cache'
+          $trusted = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/master'
+          $cacheName = if ($cold) { 'ibcmd-pr-cold-sccache-v1' } else { 'ibcmd-pr-sccache-v1' }
+          $cache = Join-Path $env:RUNNER_TEMP $cacheName
+          if (Test-Path -LiteralPath $cache) { throw 'Compiler cache path already exists' }
+          New-Item -ItemType Directory -Path $cache | Out-Null
+          $mode = if ($cold -or $trusted) { 'READ_WRITE' } else { 'READ_ONLY' }
+          "RUSTC_WRAPPER=$exe" >> $env:GITHUB_ENV
+          "SCCACHE_DIR=$cache" >> $env:GITHUB_ENV
+          "SCCACHE_LOCAL_RW_MODE=$mode" >> $env:GITHUB_ENV
+          'SCCACHE_GHA_ENABLED=off' >> $env:GITHUB_ENV
+          'SCCACHE_CACHE_SIZE=1G' >> $env:GITHUB_ENV
+          (Split-Path -Parent $exe) >> $env:GITHUB_PATH
+      - name: Restore trusted compiler cache
+        if: matrix.name == 'Windows'
+        id: compiler-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: pr-sccache-v1-windows-x64-0.20.1-${{ env.RUST_VERSION }}-${{ github.event.pull_request.base.sha || github.sha }}
+          restore-keys: pr-sccache-v1-windows-x64-0.20.1-${{ env.RUST_VERSION }}-
+      - name: Start compiler cache and record configuration
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/pr-round-trip | Out-Null
+          sccache --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sccache --zero-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats = sccache --show-stats --stats-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats | Set-Content -Encoding utf8 target/pr-round-trip/compiler-cache-initial.json
+          $actual = ($stats | ConvertFrom-Json).effective_cache_mode
+          $expected = if ($env:SCCACHE_LOCAL_RW_MODE -eq 'READ_ONLY') { 'ReadOnly' } else { 'ReadWrite' }
+          if ($actual -ne $expected) { throw "Unexpected compiler cache mode: $actual" }
       - name: Restore trusted Cargo cache
         if: matrix.name == 'Windows'
         id: cargo-cache
@@ -263,16 +313,28 @@ jobs:
       - name: Publish the round-trip verdict
         if: always()
         run: python tools/coverage/publish_round_trip.py target/pr-round-trip/report.json
-      - name: Replay with only dependency artifacts
+      - name: Record compiler cache statistics
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not $env:RUSTC_WRAPPER) { return }
+          $stats = sccache --show-stats --stats-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats | Set-Content -Encoding utf8 target/pr-round-trip/compiler-cache-build.json
+          $parsed = $stats | ConvertFrom-Json
+          if ($env:SCCACHE_LOCAL_RW_MODE -eq 'READ_ONLY' -and ($parsed.effective_cache_mode -ne 'ReadOnly' -or $parsed.stats.cache_writes -ne 0)) { throw 'PR compiler cache was not read-only' }
+          sccache --show-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Replay with warm compiler cache
         if: matrix.name == 'Windows cold-cache'
         shell: pwsh
         env:
           CARGO_NET_OFFLINE: 'true'
           IBCMD_ROUND_TRIP_REPORT: target/pr-round-trip/replay-report.json
         run: |
-          # The new candidate must be compiled again; retain only the locked
-          # registry dependency artifacts, approximating the master cache on
-          # the same machine. This never runs on an ordinary PR or master.
+          # Cargo must rebuild local packages. The isolated sccache retains
+          # content-addressed compiler outputs, modelling a warm compiler
+          # cache on the same machine. No ordinary PR or master replay.
           $target = Get-Item -LiteralPath $env:CARGO_TARGET_DIR
           $expected = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'pr-round-trip-cold-target'))
           if (-not $target.PSIsContainer -or $target.FullName -ne $expected -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refuse to clean a non-benchmark target' }
@@ -289,6 +351,8 @@ jobs:
           Write-Host $timing
           $timing >> $env:GITHUB_STEP_SUMMARY
           $timing | Set-Content -Encoding utf8 target/pr-round-trip/replay-timing.txt
+          sccache --zero-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $watch.Restart()
           cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
             Tee-Object -FilePath target/pr-round-trip/replay-build.log
@@ -310,6 +374,18 @@ jobs:
           python tools/coverage/publish_round_trip.py target/pr-round-trip/replay-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((Get-FileHash -LiteralPath target/pr-round-trip/report.json).Hash -ne (Get-FileHash -LiteralPath target/pr-round-trip/replay-report.json).Hash) { throw 'Warm replay differs from the cold result' }
+          $stats = sccache --show-stats --stats-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stats | Set-Content -Encoding utf8 target/pr-round-trip/compiler-cache-replay.json
+          $hits = (($stats | ConvertFrom-Json).stats.cache_hits.counts.PSObject.Properties.Value | Measure-Object -Sum).Sum
+          if ($hits -lt 1) { throw 'Warm compiler replay did not demonstrate any cache hits' }
+          sccache --show-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stop compiler cache server
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:RUSTC_WRAPPER) { sccache --stop-server; exit $LASTEXITCODE }
       - name: Upload round-trip report and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -324,6 +400,12 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
+      - name: Save trusted compiler cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.name == 'Windows' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: pr-sccache-v1-windows-x64-0.20.1-${{ env.RUST_VERSION }}-${{ github.sha }}
 
   offline-full:
     if: github.event_name != 'pull_request'

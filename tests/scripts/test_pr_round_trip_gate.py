@@ -94,12 +94,26 @@ class EventRoutingTests(unittest.TestCase):
     def test_warm_replay_cannot_reuse_candidate_binaries(self):
         workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
         focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
-        self.assertRegex(focused, r"- name: Replay with only dependency artifacts\s+if: matrix\.name == 'Windows cold-cache'")
+        self.assertRegex(focused, r"- name: Replay with warm compiler cache\s+if: matrix\.name == 'Windows cold-cache'")
         self.assertIn("$_.source -eq $null", focused)
         self.assertIn("clean --locked @cleanArgs", focused)
         self.assertIn("Candidate executable survived the clean", focused)
         self.assertIn("replay-report.json", focused)
         self.assertIn("Warm replay differs from the cold result", focused)
+
+    def test_compiler_cache_is_pinned_and_only_master_persists_it(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertIn("sccache-v0.20.1-x86_64-pc-windows-msvc.zip", focused)
+        self.assertIn("ca500a01139e9af8d5f5a5e69b6a0dd941ed79ed3399a91cc35bba484fe732fa", focused)
+        self.assertRegex(focused, r"- name: Restore trusted compiler cache\s+if: matrix\.name == 'Windows'")
+        self.assertIn("SCCACHE_LOCAL_RW_MODE=", focused)
+        self.assertIn("READ_ONLY", focused)
+        self.assertIn("ibcmd-pr-cold-sccache-v1", focused)
+        self.assertIn("RUSTC_WRAPPER=", focused)
+        self.assertIn("sccache --show-stats --stats-format=json", focused)
+        self.assertRegex(focused, r"- name: Save trusted compiler cache\s+if: github\.event_name == 'push' && github\.ref == 'refs/heads/master' && matrix\.name == 'Windows'")
+        self.assertNotIn("pull_request_target", workflow)
 
 
 if __name__ == "__main__":
