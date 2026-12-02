@@ -1222,8 +1222,11 @@ dependencies = [
 name = "ibcmd-translation"
 version = "0.1.0"
 dependencies = [
+ "ibcmd-edt",
+ "ibcmd-xml",
  "quick-xml 0.38.4",
  "serde",
+ "serde_json",
  "tempfile",
  "yaml_serde",
 ]
