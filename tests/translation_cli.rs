@@ -489,6 +489,122 @@ fn edt_base_admission_uses_the_effective_extension_control_namespace() {
 }
 
 #[test]
+fn edt_project_controls_block_inconsistent_preview_and_output() {
+    let scratch = crate::common::temp_dir("translation-cli-edt-project-intent");
+    let input = scratch.join("input");
+    let dict = scratch.join("dictionary");
+    let output = scratch.join("output");
+    let module = source(&input, "edt");
+    dictionary(&dict, DICTIONARY);
+    let module_bytes = fs::read(input.join(&module)).unwrap();
+    let manifest_path = "DT-INF/PROJECT.PMF";
+    let manifest = fs::read_to_string(input.join(manifest_path)).unwrap();
+    let main = "<nature>com._1c.g5.v8.dt.core.V8ConfigurationNature</nature>";
+    let extension = "<nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature>";
+
+    for (bindings, natures, diagnostic) in [
+        (
+            "",
+            extension.to_owned(),
+            "V8ExtensionNature requires an extension configuration root",
+        ),
+        (
+            "Base-Project: Base\n",
+            main.to_owned(),
+            "Base-Project requires an extension configuration root",
+        ),
+        ("Base-Project: \n", main.to_owned(), "empty Base-Project"),
+        (
+            "Base-Project: Base\nBase-Project: Other\n",
+            main.to_owned(),
+            "duplicate Base-Project",
+        ),
+        (
+            "",
+            format!("{main}{extension}"),
+            "unsupported Eclipse project natures",
+        ),
+    ] {
+        write(&input, manifest_path, &format!("{manifest}{bindings}"));
+        write(
+            &input,
+            ".project",
+            &format!(
+                "<projectDescription><name>PortableConfig</name><natures>{natures}<nature>org.eclipse.xtext.ui.shared.xtextNature</nature></natures></projectDescription>"
+            ),
+        );
+        let preview = report(
+            interface_command(&input, &dict, "edt")
+                .arg("--dry-run")
+                .output()
+                .unwrap(),
+            false,
+        );
+        let apply = report(
+            interface_command(&input, &dict, "edt")
+                .arg("--output")
+                .arg(&output)
+                .output()
+                .unwrap(),
+            false,
+        );
+        assert_eq!(preview["errors"], apply["errors"]);
+        assert!(preview["errors"][0].as_str().unwrap().contains(diagnostic));
+        assert!(preview["inventory"].is_null());
+        assert!(!output.exists());
+    }
+
+    write(&input, manifest_path, &manifest);
+    mark_extension(&input, "edt");
+    write(
+        &input,
+        ".project",
+        &format!(
+            "<projectDescription><name>PortableConfig</name><natures>{extension}<nature>org.eclipse.xtext.ui.shared.xtextNature</nature></natures></projectDescription>"
+        ),
+    );
+    let preview = report(
+        interface_command(&input, &dict, "edt")
+            .arg("--dry-run")
+            .output()
+            .unwrap(),
+        true,
+    );
+    let apply = report(
+        interface_command(&input, &dict, "edt")
+            .arg("--output")
+            .arg(&output)
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(preview["inventory"], apply["inventory"]);
+    assert_eq!(fs::read(input.join(module)).unwrap(), module_bytes);
+
+    write(
+        &input,
+        manifest_path,
+        &format!("{manifest}Base-Project: ExpectedBase\n"),
+    );
+    let artifact = scratch.join("extension.cfe");
+    let failure = report(
+        interface_command(&input, &dict, "edt")
+            .args(["--platform", "8.3.27.1989", "--build"])
+            .arg(&artifact)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(
+        failure["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("EDT archive build requires --base for the declared Base-Project")
+    );
+    assert!(!artifact.exists());
+}
+
+#[test]
 fn rejects_the_wrong_edt_base_before_applying_inherited_translations() {
     let scratch = crate::common::temp_dir("translation-cli-wrong-base");
     let dict = scratch.join("dictionary");
@@ -676,8 +792,23 @@ fn model_preview_and_apply_rewrite_paired_metadata_and_bsl_offline() {
     }
 }
 
+fn assert_model_publication_blocked(preview: Value, apply: Value, detail: &str, path: &str) {
+    assert_eq!(preview["errors"], apply["errors"]);
+    assert!(preview["errors"][0].as_str().unwrap().contains(detail));
+    assert_eq!(preview["inventory"], apply["inventory"]);
+    let blocked = preview["inventory"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["status"] == "publication_blocked")
+        .collect::<Vec<_>>();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["location"]["source_path"], path);
+    assert_eq!(blocked[0]["detail"], preview["errors"][0]);
+}
+
 #[test]
-fn model_apply_rejects_a_plan_that_modifies_the_read_only_base() {
+fn model_preview_and_apply_reject_changes_to_the_read_only_base() {
     let scratch = crate::common::temp_dir("translation-cli-model-base");
     let dictionary = scratch.join("dictionary");
     model_dictionary(&dictionary);
@@ -685,26 +816,71 @@ fn model_apply_rejects_a_plan_that_modifies_the_read_only_base() {
     let base = scratch.join("base");
     model_source(&input, "xml");
     mark_extension(&input, "xml");
-    let (_, _, configuration) = model_source(&base, "xml");
+    let (module, _, configuration) = model_source(&base, "xml");
     let original = fs::read(base.join(&configuration)).unwrap();
+    let base_module = fs::read(base.join(&module)).unwrap();
     let output = scratch.join("translated");
-    let failure = report(
-        model_command(&input, &dictionary, "xml")
+    let command = || {
+        let mut command = model_command(&input, &dictionary, "xml");
+        command
             .args(["--owner", "Extension", "--base-owner", "Base", "--base"])
-            .arg(&base)
-            .arg("--output")
-            .arg(&output)
-            .output()
-            .unwrap(),
+            .arg(&base);
+        command
+    };
+    let preview = report(command().arg("--dry-run").output().unwrap(), false);
+    let apply = report(
+        command().arg("--output").arg(&output).output().unwrap(),
         false,
     );
-    assert!(
-        failure["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("--base, which is read-only")
+    assert_model_publication_blocked(
+        preview,
+        apply,
+        "--base, which is read-only",
+        module.to_str().unwrap(),
     );
-    assert!(failure["inventory"]["entries"].is_array());
     assert!(!output.exists());
     assert_eq!(fs::read(base.join(configuration)).unwrap(), original);
+    assert_eq!(fs::read(base.join(module)).unwrap(), base_module);
+}
+
+#[test]
+fn model_preview_and_apply_reject_transitive_changes_outside_scope() {
+    let scratch = crate::common::temp_dir("translation-cli-model-scope");
+    let dictionary = scratch.join("dictionary");
+    model_dictionary(&dictionary);
+    let input = scratch.join("input");
+    let (_, _, configuration) = model_source(&input, "xml");
+    write(
+        &input,
+        configuration.to_str().unwrap(),
+        &fs::read_to_string(input.join(&configuration))
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<CommonModule>Caller</CommonModule></ChildObjects>",
+            ),
+    );
+    write(
+        &input,
+        "CommonModules/Caller.xml",
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><CommonModule uuid="10000000-0000-4000-8000-000000000005"><Properties><Name>Caller</Name></Properties></CommonModule></MetaDataObject>"#,
+    );
+    let caller = "CommonModules/Caller/Ext/Module.bsl";
+    let original = "Function ReadCaption() Export\n    Return Portable.Заголовок();\nEndFunction\n";
+    write(&input, caller, original);
+    let before = fs::read(input.join(caller)).unwrap();
+    let output = scratch.join("translated");
+    let command = || {
+        let mut command = model_command(&input, &dictionary, "xml");
+        command.args(["--scope", "CommonModules/Portable"]);
+        command
+    };
+    let preview = report(command().arg("--dry-run").output().unwrap(), false);
+    let apply = report(
+        command().arg("--output").arg(&output).output().unwrap(),
+        false,
+    );
+    assert_model_publication_blocked(preview, apply, "outside --scope", caller);
+    assert!(!output.exists());
+    assert_eq!(fs::read(input.join(caller)).unwrap(), before);
 }

@@ -134,7 +134,7 @@ pub fn prepare_bound(root: &Path, settings: &Path) {
 pub fn set_bound_source_extension(root: &Path, extension: bool) {
     let (purpose, binding) = if extension {
         (
-            "<configurationExtensionPurpose>Customization</configurationExtensionPurpose>",
+            "<objectBelonging>Adopted</objectBelonging><configurationExtensionPurpose>Customization</configurationExtensionPurpose>",
             "Base-Project: PortableBase\n",
         )
     } else {

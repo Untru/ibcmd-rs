@@ -9,11 +9,12 @@ use ibcmd_xml::{
     Attribute, AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter,
     source_tree::{SourceEntry, SourcePath},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DESIGNER_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
 const DESIGNER_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
 const DESIGNER_CONFIG_TYPE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+const DESIGNER_FORM_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/logform";
 
 pub(super) struct MetadataNode<'a> {
     pub qualified: String,
@@ -349,7 +350,8 @@ pub(super) fn rewrite_file(
     file: &SourceEntry,
     english: &str,
     renames: &FileRenames<'_>,
-    methods: Option<&[BslModelChange]>,
+    methods: &[BslModelChange],
+    base_methods: &[&[BslModelChange]],
 ) -> Result<Option<Vec<u8>>, String> {
     let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
     let root = document.root();
@@ -372,6 +374,7 @@ pub(super) fn rewrite_file(
     let form_bindings = form
         .as_ref()
         .map_or_else(BTreeMap::new, |_| data_bindings(root, input.format));
+    let base_events = designer_base_events(root, input.format);
     // EDT also uses defaultLanguage for a Checked flag inside the extension block.
     let configuration_scope = match (input.format, file.path().as_str()) {
         (TranslationSourceFormat::Edt, "src/Configuration/Configuration.mdo")
@@ -434,13 +437,12 @@ pub(super) fn rewrite_file(
             } else if matches!(tag, "Event" | "event" | "Action" | "action" | "handler")
                 && form.is_some()
             {
-                methods
-                    .and_then(|methods| {
-                        methods
-                            .iter()
-                            .find(|binding| binding.source.to_lowercase() == text.to_lowercase())
-                    })
-                    .map(|binding| binding.target.clone())
+                form_handler(
+                    text,
+                    methods,
+                    base_methods,
+                    base_events.contains(&(original as *const XmlElement)),
+                )?
             } else if let Some(name) = registration_path(original, parent, root, input.format, text)
             {
                 renames.member(&name).map(str::to_owned)
@@ -512,6 +514,64 @@ pub(super) fn rewrite_file(
     )
     .map(Some)
     .map_err(|error| error.to_string())
+}
+
+fn designer_base_events(
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+) -> BTreeSet<*const XmlElement> {
+    let mut nodes = BTreeSet::new();
+    if format != TranslationSourceFormat::DesignerXml
+        || root.name().local() != "Form"
+        || !uses_namespace(root, &[], DESIGNER_FORM_NAMESPACE)
+    {
+        return nodes;
+    }
+    // Native Designer exports the inherited form as a separate BaseForm snapshot.
+    for base in children(root).filter(|node| {
+        node.name().local() == "BaseForm" && uses_namespace(node, &[root], DESIGNER_FORM_NAMESPACE)
+    }) {
+        for events in children(base).filter(|node| {
+            node.name().local() == "Events"
+                && uses_namespace(node, &[base, root], DESIGNER_FORM_NAMESPACE)
+        }) {
+            nodes.extend(children(events).filter_map(|node| {
+                (node.name().local() == "Event"
+                    && uses_namespace(node, &[events, base, root], DESIGNER_FORM_NAMESPACE))
+                .then_some(node as *const XmlElement)
+            }));
+        }
+    }
+    nodes
+}
+
+fn form_handler(
+    text: &str,
+    methods: &[BslModelChange],
+    base_methods: &[&[BslModelChange]],
+    base_event: bool,
+) -> Result<Option<String>, String> {
+    let source = text.to_lowercase();
+    let find = |methods: &[BslModelChange]| {
+        methods
+            .iter()
+            .position(|binding| binding.source.to_lowercase() == source)
+    };
+    let base = base_methods
+        .iter()
+        .find_map(|methods| find(methods).map(|index| &methods[index]));
+    if base_event {
+        return Ok(base.map(|binding| binding.target.clone()));
+    }
+    let local = find(methods).map(|index| &methods[index]);
+    if let Some(base) = base
+        && (base.source != base.target
+            || local.is_some_and(|method| method.source != method.target))
+        && local.is_none_or(|method| method.target != base.target)
+    {
+        return Err(format!("cannot verify inherited form handler {text:?}"));
+    }
+    Ok(local.map(|binding| binding.target.clone()))
 }
 
 fn uses_namespace(element: &XmlElement, ancestors: &[&XmlElement], expected: &str) -> bool {
@@ -642,7 +702,7 @@ fn update_data_path(
     Ok(conventional.and_then(|owner| rename_data_member(root, suffix, owner, renames)))
 }
 
-fn rename_data_member(
+pub(super) fn rename_data_member(
     root: &str,
     suffix: &str,
     owner: &str,
@@ -676,14 +736,8 @@ fn data_bindings(
     root: &XmlElement,
     format: TranslationSourceFormat,
 ) -> BTreeMap<String, FormBinding> {
-    let (attributes, entry, type_container) = match format {
-        TranslationSourceFormat::Edt => (root, "attributes", "valueType"),
-        TranslationSourceFormat::DesignerXml => {
-            let Some(attributes) = child(root, "Attributes") else {
-                return BTreeMap::new();
-            };
-            (attributes, "Attribute", "Type")
-        }
+    let Some((attributes, entry, type_container)) = form_attributes(root, format) else {
+        return BTreeMap::new();
     };
     let mut bindings = BTreeMap::<String, FormBinding>::new();
     for node in children(attributes).filter(|node| node.name().local() == entry) {
@@ -722,6 +776,46 @@ fn data_bindings(
         }
     }
     bindings
+}
+
+fn form_attributes(
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+) -> Option<(&XmlElement, &'static str, &'static str)> {
+    match format {
+        TranslationSourceFormat::Edt => Some((root, "attributes", "valueType")),
+        TranslationSourceFormat::DesignerXml => {
+            Some((child(root, "Attributes")?, "Attribute", "Type"))
+        }
+    }
+}
+
+pub(super) fn form_object_bindings(
+    file: &SourceEntry,
+    format: TranslationSourceFormat,
+) -> Result<BTreeMap<String, Option<String>>, String> {
+    let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
+    let root = document.root();
+    let Some((attributes, entry, type_container)) = form_attributes(root, format) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut bindings = BTreeMap::new();
+    for node in children(attributes).filter(|node| node.name().local() == entry) {
+        let Some(name) =
+            attribute(node, "name").or_else(|| child(node, "name").and_then(single_text))
+        else {
+            continue;
+        };
+        let typed = child(node, type_container)
+            .and_then(|host| typed_form_binding(host, &[host, node, attributes, root], format))
+            .filter(|binding| binding.resolved)
+            .and_then(|binding| binding.owners.into_iter().next());
+        bindings
+            .entry(name.to_lowercase())
+            .and_modify(|existing| *existing = None)
+            .or_insert(typed);
+    }
+    Ok(bindings)
 }
 
 fn typed_form_binding(

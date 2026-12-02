@@ -281,6 +281,65 @@ fn writes_equivalent_values_and_keeps_unrelated_source_bytes() {
 }
 
 #[test]
+fn empty_automatic_title_is_missing_source_and_stays_byte_identical() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("src/CommonForms/Details/Form_ro.lstr");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "Title=Do not materialize\n").unwrap();
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+
+    for (format, path, original, from, to) in [
+        (
+            Edt,
+            "src/CommonForms/Details/Form.form",
+            FORM_EDT,
+            "<autoTitle>true</autoTitle>",
+            "<autoTitle>true</autoTitle><title><key>en</key><value/></title><title><key>ro</key><value>Vechi</value></title>",
+        ),
+        (
+            DesignerXml,
+            "CommonForms/Details/Ext/Form.xml",
+            FORM_NATIVE,
+            "<Title/>",
+            "<Title><v8:item><v8:lang>en</v8:lang><v8:content/></v8:item><v8:item><v8:lang>ro</v8:lang><v8:content>Vechi</v8:content></v8:item></Title>",
+        ),
+    ] {
+        let with_empty_title = original.replacen(from, to, 1);
+        assert_ne!(with_empty_title, original);
+        let tree = SourceTree::new(
+            source(format, true)
+                .entries()
+                .iter()
+                .map(|file| {
+                    if file.path().as_str() == path {
+                        entry(path, &with_empty_title)
+                    } else {
+                        file.clone()
+                    }
+                })
+                .collect(),
+        )
+        .unwrap();
+        let report = preview(&tree, &dictionaries, &options(format)).unwrap();
+        let title = report
+            .entries
+            .iter()
+            .find(|item| {
+                item.location.source_path == path && item.location.key.as_deref() == Some("Title")
+            })
+            .unwrap();
+        assert_eq!(title.status, PreviewStatus::MissingSource);
+        assert_eq!(title.source, None);
+        assert_eq!(title.previous.as_deref(), Some("Vechi"));
+        assert_eq!(title.value, None);
+
+        let applied = apply_xml_translations(&tree, None, &dictionaries, &options(format)).unwrap();
+        assert!(applied.changed.is_empty(), "{format:?}");
+        assert_eq!(applied.tree, tree);
+    }
+}
+
+#[test]
 fn requires_registration_and_blocks_conflicts_before_returning_any_edits() {
     let temp = tempfile::tempdir().unwrap();
     let dictionaries = [dictionary(temp.path(), "a", "Comandă")];
