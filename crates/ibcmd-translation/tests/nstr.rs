@@ -99,6 +99,45 @@ fn russian_nstr_and_multiline_values_preserve_quotes_and_placeholders() {
 }
 
 #[test]
+fn comments_between_continuations_are_kept_without_changing_lookup_values() {
+    let query = concat!(
+        "\tQuery = \"SELECT\r\n",
+        "\t\t// Query details: \"%Ignore%\"\r\n",
+        "\t\t|Field\";\r\n",
+    );
+    let literal = concat!(
+        "\tReturn NStr(\"en = 'First\r\n",
+        "\t\t// Keep this source comment with its continuation.\r\n",
+        "\t\t// The text containing \"quote\" and %Marker% is not part of the key.\r\n",
+        "\t\t|Second'; ro = 'Vechi\r\n",
+        "\t\t// Keep the old translation comment too.\r\n",
+        "\t\t|Rând'\");\r\n",
+    );
+    let source = format!("Function Heading()\r\n{query}{literal}EndFunction\r\n");
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(
+        temp.path(),
+        "Method.Heading.NStr.First\\nSecond.Lines=Nou\n",
+    )];
+
+    let result = translate_nstr(&source, &dictionaries, &options()).unwrap();
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].line, 5);
+    assert_eq!(result.findings[0].source.as_deref(), Some("First\nSecond"));
+    assert_eq!(result.findings[0].status, NstrStatus::Translated);
+    assert!(result.text.contains(query));
+    assert!(result.text.contains(concat!(
+        "\t\t// The text containing \"quote\" and %Marker% is not part of the key.\r\n",
+        "\t\t|Second'; ro = 'Nou'\"",
+        "\r\n\t\t// Keep the old translation comment too.\r\n",
+        "\t\t);",
+    )));
+    let second = translate_nstr(&result.text, &dictionaries, &options()).unwrap();
+    assert_eq!(second.findings[0].status, NstrStatus::Unchanged);
+    assert_eq!(second.text, result.text);
+}
+
+#[test]
 fn comments_qualified_calls_and_computed_arguments_do_not_change() {
     let source = concat!(
         "Procedure ShowText() Export\n",
@@ -173,6 +212,36 @@ fn percent_escape_is_literal_and_placeholder_order_can_change() {
     )];
     let result = translate_nstr(source, &dictionaries, &options()).unwrap();
     assert!(result.text.contains("ro = '%2 procent %%3 %1'"));
+}
+
+#[test]
+fn named_placeholders_preserve_delimiters_unicode_identity_and_count() {
+    let source = concat!(
+        "Function Heading()\n",
+        "\tReturn NStr(\"en = 'Order %User% [Документ] %User% %1 %%Text%%'\");\n",
+        "EndFunction\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let key = "Method.Heading.NStr.Order\\ %User%\\ [Документ]\\ %User%\\ %1\\ %%Text%%.Lines";
+    for value in [
+        "Comanda %1 [Документ] %User%",
+        "Comanda %1 [Документ] %User% %Utilizator%",
+        "Comanda %1 %Документ% %User% %User%",
+        "Comanda %1 [Документ] %user% %user%",
+        "Comanda %1 [Документ] %User% %User% %Text%",
+    ] {
+        let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
+        let report = preview_nstr(source, &dictionaries, &options()).unwrap();
+        assert_eq!(report[0].status, NstrStatus::InvalidTranslation, "{value}");
+        let error = translate_nstr(source, &dictionaries, &options()).unwrap_err();
+        assert!(error.message.contains("changed placeholders"), "{error}");
+    }
+
+    let value = "Comanda %(1)0 %User% [Документ] %%Text tradus%% %User%";
+    let dictionaries = [dictionary(temp.path(), &format!("{key}={value}\n"))];
+    let result = translate_nstr(source, &dictionaries, &options()).unwrap();
+    assert!(result.text.contains(&format!("ro = '{value}'")));
+    assert_eq!(result.findings[0].status, NstrStatus::Translated);
 }
 
 #[test]
