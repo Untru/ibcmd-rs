@@ -326,6 +326,22 @@ impl XdtoModel {
         Ok(model)
     }
 
+    /// Native emits constant value-manager and empty value-key object types
+    /// after the physical object blocks, in the declared constant order.
+    pub(crate) fn append_initial_constant(&mut self, name: &str, value: &str) -> Result<()> {
+        ensure!(is_ncname(name), "invalid constant XDTO name");
+        let at = self
+            .xml
+            .find("\t</package>")
+            .context("initial XDTO model has no package end")?;
+        let name = escape_xml_text(name);
+        let types = format!(
+            "\t\t<objectType name=\"ConstantValueManager.{name}\">\r\n{value}\t\t</objectType>\r\n\t\t<objectType name=\"ConstantValueKey.{name}\"/>\r\n"
+        );
+        self.xml.insert_str(at, &types);
+        Ok(())
+    }
+
     /// Reads an inflated row.
     pub fn parse(row_text: &[u8]) -> Result<Self> {
         let (bom, text) = match row_text.strip_prefix(&[0xEF, 0xBB, 0xBF]) {

@@ -78,7 +78,9 @@ impl RefTables {
     pub fn build(names: &NamesTables) -> Self {
         let mut tables = Self::default();
         for entry in &names.entries {
-            if let Some(table) = &entry.table {
+            if let Some(table) = &entry.table
+                && table.type_id != crate::metadata_model::brace::NIL_UUID
+            {
                 tables
                     .by_type
                     .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());

@@ -50,6 +50,9 @@ pub enum InitialValue {
     EmptyDateTime,
     /// The undefined discriminator of a composite field (E).
     UndefinedType,
+    /// Native singleton constant record key is ASCII '1', not the
+    /// composite type discriminator byte 01.
+    ConstantRecordKey,
     /// File stores the initial 16-byte token; PostgreSQL stores integer 0.
     /// SQL Server assigns the token and must capture it before committing.
     InitialRowVersion,
@@ -152,6 +155,9 @@ impl InitialDateTime {
 /// version components set to one. Never use it for a pre-existing relation.
 pub const FIRST_FILE_ROW_VERSION: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
 
+/// The singleton RecordKey shared by all storage adapters.
+pub const CONSTANT_RECORD_KEY_BYTES: &[u8] = b"1";
+
 /// Platform value storage containing the undefined value. The same payload
 /// is used by structural migrations and configuration-generated rows.
 pub const UNDEFINED_VALUE_STORAGE_BYTES: &[u8] = &[
@@ -188,6 +194,7 @@ impl InitialValue {
             (Self::DateTime(value), SqlType::DateTime2) => value.is_valid(),
             (Self::EmptyDateTime, SqlType::DateTime2) => true,
             (Self::UndefinedType, SqlType::Binary(1)) => true,
+            (Self::ConstantRecordKey, SqlType::Binary(1)) => true,
             (Self::InitialRowVersion, SqlType::Timestamp) => true,
             _ => false,
         }
@@ -510,24 +517,62 @@ pub fn exchange_node_records(
         "exchange node standard field count differs"
     );
     for column in &definition.columns[base_definition.columns.len()..] {
-        values.push(match column.sql_type {
-            SqlType::NVarChar(_) | SqlType::NVarCharMax => InitialValue::EmptyString,
-            SqlType::NChar(_) => InitialValue::EmptyFixedString,
-            SqlType::Boolean => InitialValue::Boolean(false),
-            SqlType::Numeric(_, 0) => InitialValue::UnsignedDecimal(0),
-            SqlType::Numeric(_, _) => InitialValue::ZeroDecimal,
-            SqlType::DateTime2 => InitialValue::EmptyDateTime,
-            SqlType::Reference => InitialValue::Reference([0; 16]),
-            SqlType::Binary(16) => InitialValue::Binary16([0; 16]),
-            SqlType::Binary(4) if column.name.ends_with("_RTRef") => {
-                InitialValue::ZeroReferenceType
-            }
-            SqlType::VarBinaryMax => InitialValue::UndefinedValueStorage,
-            SqlType::Binary(1) if column.name.ends_with("_TYPE") => InitialValue::UndefinedType,
-            _ => anyhow::bail!("unmeasured exchange node default for {}", column.name),
-        });
+        values.push(default_attribute_value(column)?);
     }
     InitialTableRows::new(definition, vec![values])
+}
+
+/// The measured empty components of a lowered ordinary metadata attribute.
+/// Reference, scalar and composite fields have identical initial defaults in
+/// Node rows and the native Constant singleton relation.
+fn default_attribute_value(column: &Column) -> Result<InitialValue> {
+    Ok(match column.sql_type {
+        SqlType::NVarChar(_) | SqlType::NVarCharMax => InitialValue::EmptyString,
+        SqlType::NChar(_) => InitialValue::EmptyFixedString,
+        SqlType::Boolean => InitialValue::Boolean(false),
+        SqlType::Numeric(_, 0) => InitialValue::UnsignedDecimal(0),
+        SqlType::Numeric(_, _) => InitialValue::ZeroDecimal,
+        SqlType::DateTime2 => InitialValue::EmptyDateTime,
+        SqlType::Reference => InitialValue::Reference([0; 16]),
+        SqlType::Binary(16) => InitialValue::Binary16([0; 16]),
+        SqlType::Binary(4) if column.name.ends_with("_RTRef") => InitialValue::ZeroReferenceType,
+        SqlType::VarBinaryMax => InitialValue::UndefinedValueStorage,
+        SqlType::Binary(1) if column.name.ends_with("_TYPE") => InitialValue::UndefinedType,
+        _ => anyhow::bail!("unmeasured initial attribute default for {}", column.name),
+    })
+}
+
+/// Native singleton constant table and exactly one typed default record.
+pub fn constant(
+    number: u64,
+    field_number: u64,
+    types: Vec<crate::schema::TypeEntry>,
+) -> Result<InitialRelation> {
+    use crate::schema::{TableView, physical_tables};
+    let schema_entry = crate::schema::constant_main_entry(number, field_number, types)?;
+    let tables = physical_tables(&TableView::new(&schema_entry)?)?;
+    let [definition] = tables.as_slice() else {
+        anyhow::bail!("constant schema must lower to one singleton relation");
+    };
+    let (key, columns) = definition
+        .columns
+        .split_last()
+        .context("constant has no record key")?;
+    ensure!(
+        key.name == format!("_{}", crate::service_cache::CONSTANT_RECORD_KEY_FIELD)
+            && key.sql_type == SqlType::Binary(1)
+            && !columns.is_empty(),
+        "constant singleton key or value shape differs"
+    );
+    let mut values = columns
+        .iter()
+        .map(default_attribute_value)
+        .collect::<Result<Vec<_>>>()?;
+    values.push(InitialValue::ConstantRecordKey);
+    Ok(InitialRelation {
+        schema_entry,
+        records: InitialTableRows::new(definition, vec![values])?,
+    })
 }
 
 #[cfg(test)]

@@ -146,6 +146,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** no uninitialized oracle padding or generated native identity is copied
 - **AND** recovery verifies the exact generated postimage before writing, and an unrepresented descriptor or schedule layout is rejected before publication
 
+#### Scenario: Initial constants and functional options are physically and logically bound
+
+- **GIVEN** complete admitted Constant descriptors and FunctionalOption content referencing declared metadata
+- **WHEN** the first publication is planned
+- **THEN** native typed singleton tables and records, names, generated type caches and presentation entries are allocated in measured order
+- **AND** functional-option locations resolve to a published boolean store and content bindings generate the complete inverse service cache
+- **AND** an unrepresented store, malformed descriptor or unidentified target fails before any write
+- **AND** execution and recovery verify the exact singleton record and owned metadata state across the three supported backends
+
 #### Scenario: Initial ExchangePlan generated records and recovery preserve typed defaults
 
 - **GIVEN** a measured Node table with ordinary own or applying common attributes, fixed or variable strings, references and composite types, and an optional tabular section

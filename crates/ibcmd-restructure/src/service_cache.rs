@@ -13,8 +13,9 @@ pub use ibcmd_schema::command_service_cache;
 pub use ibcmd_schema::filter_service_cache;
 pub use ibcmd_schema::metadata_kind::{
     ATTRIBUTE_KIND, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
-    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND,
-    LANGUAGE_KIND, SCHEDULED_JOB_KIND, SUBSYSTEM_KIND,
+    COMMON_TEMPLATE_KIND, CONSTANT_CLASS, CONSTANT_KIND, DOCUMENT_KIND, ENUM_KIND,
+    EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND,
+    SCHEDULED_JOB_KIND, SUBSYSTEM_KIND,
 };
 pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 
@@ -32,6 +33,11 @@ pub const DB_NAMES_EXTENSION_PREFIX: &str = "DBNames-Ext-";
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";
 pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
+/// First-publication constant identity and physical singleton field.
+pub const CONSTANT_TABLE_KIND: &str = "Const";
+pub const CONSTANT_VALUE_KIND: &str = "Fld";
+pub const CONSTANTS_GROUP_KIND: &str = "Consts";
+pub const CONSTANT_RECORD_KEY_FIELD: &str = "RecordKey";
 
 /// The empty configuration's XDTO model, before any family contributes
 /// generated types. Its imports are platform vocabulary, not application data.

@@ -190,6 +190,10 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
             write!(sql, "CONVERT(datetime2(0),N'{year:04}-01-01T00:00:00',126)")?;
         }
         InitialValue::UndefinedType => sql.push_str("0x01"),
+        InitialValue::ConstantRecordKey => sql.push_str(&format!(
+            "0x{}",
+            hex_upper(ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES)
+        )),
         InitialValue::InitialRowVersion => {
             anyhow::bail!("SQL Server initial rowversion must be assigned by the server")
         }

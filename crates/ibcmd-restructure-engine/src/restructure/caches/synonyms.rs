@@ -21,6 +21,7 @@ use crate::restructure::caches::root::Collection;
 
 /// The property a section holds, for the reference objects.
 pub const PROPERTY_SECTIONS: &[(&str, usize)] = &[
+    ("ExtendedPresentation", 0),
     ("ListPresentation", 1),
     ("ExtendedListPresentation", 2),
     ("ObjectPresentation", 3),
@@ -61,6 +62,7 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     ibcmd_restructure::service_cache::SUBSYSTEM_KIND,
     ibcmd_restructure::service_cache::filter_service_cache::KIND,
     "ExchangePlan",
+    ibcmd_restructure::service_cache::CONSTANT_KIND,
     "Catalog",
     "Document",
     "Enum",

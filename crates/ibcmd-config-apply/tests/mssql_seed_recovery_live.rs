@@ -327,6 +327,114 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a prepared disposable Constant first-publication database"]
+fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
+    use anyhow::{Context, ensure};
+    use ibcmd_restructure::initial::InitialValue;
+    let database = std::env::var("IBCMD_TEST_SQL_SEED_DATABASE")?;
+    let suffix = database
+        .strip_prefix("ibcmd_rs_autonomy_817_")
+        .context("owned Constant lab required")?;
+    ensure!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    let directory = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_SQL_SEED_DIRECTORY").context("explicit recovery directory")?,
+    );
+    ensure!(directory.file_name().and_then(|s| s.to_str()) == Some(suffix));
+    let (native, profile) = match std::env::var("IBCMD_TEST_SQL_SEED_PROFILE")?.as_str() {
+        "27" => (
+            MssqlNativePlatformProfile::Platform8_3_27_2214,
+            BootstrapProfile::Platform83,
+        ),
+        "85" => (
+            MssqlNativePlatformProfile::Platform8_5_1_1150,
+            BootstrapProfile::Platform85,
+        ),
+        _ => anyhow::bail!("unknown measured profile"),
+    };
+    let sql = SqlExec::from_options(SqlOptions {
+        trust_server_certificate: true,
+        ..SqlOptions::integrated("localhost", None)
+    })?;
+    let client = sql.client().context("SQL client unavailable")?;
+    let source = snapshot::mssql::read(client, &database)?;
+    let before = source.fingerprint()?;
+    let plan = portable::plan_first(
+        &source,
+        &BootstrapOptions {
+            profile,
+            ..Default::default()
+        },
+        &snapshot::StoredTimestamp::SqlServer("4026-12-02T10:00:00".into()),
+    )?;
+    let groups = plan
+        .initial_rows()
+        .iter()
+        .filter(|g| g.rows()[0].last() == Some(&InitialValue::ConstantRecordKey))
+        .collect::<Vec<_>>();
+    ensure!(!groups.is_empty());
+    let prefix = format!("USE [{database}];");
+    let tables = groups
+        .iter()
+        .map(|g| {
+            ensure!(g.table().strip_prefix("_Const").is_some_and(
+                |suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            ));
+            Ok(format!("dbo.[{}]", g.table()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let rows = || -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for table in &tables {
+            let result=client.query_rows(&format!("{prefix}SELECT CONVERT(varchar(2),_RecordKey,2),CONVERT(nvarchar(max),(SELECT n.* FOR XML PATH('row'),ELEMENTS XSINIL,BINARY BASE64,TYPE)) FROM {table} n"),&[])?;
+            ensure!(result.len() == 1 && result[0].text(0)? == "31");
+            out.push(result[0].text(1)?.to_owned());
+        }
+        Ok(out)
+    };
+    let mut options = ConfigApplyOptions::new(
+        &database,
+        native,
+        |_, _| anyhow::bail!("first publication has no extension adoption"),
+        &UnusedActivation,
+    );
+    options.rehearse = true;
+    options.recovery_dir = Some(directory.join("constant-rehearsal"));
+    mssql_config_apply::apply_staged_configuration(&sql, &options)?;
+    ensure!(snapshot::mssql::read(client, &database)?.fingerprint()? == before);
+    options.rehearse = false;
+    options.recovery_dir = Some(directory.join("constant-recovery"));
+    let apply = mssql_config_apply::apply_staged_configuration(&sql, &options)?;
+    ensure!(apply.executed);
+    let artifact = apply
+        .recovery_dir
+        .context("sealed constant recovery artifact")?;
+    let restore = fs::read_to_string(artifact.join("restore.sql"))?;
+    let initial = rows()?;
+    let after = snapshot::mssql::read(client, &database)?.fingerprint()?;
+    ensure!(
+        mssql_config_apply::apply_staged_configuration(&sql, &options)?.nothing_to_apply
+            && rows()? == initial
+    );
+    let table = &tables[0];
+    client.execute(&format!("{prefix}UPDATE {table} SET _RecordKey=0x32"), &[])?;
+    ensure!(
+        client
+            .run_script(&restore, ScriptVariables::Refuse)
+            .is_err()
+            && snapshot::mssql::read(client, &database)?.fingerprint()? == after
+    );
+    client.execute(&format!("{prefix}UPDATE {table} SET _RecordKey=0x31"), &[])?;
+    ensure!(rows()? == initial);
+    client.run_script(&restore, ScriptVariables::Refuse)?;
+    ensure!(snapshot::mssql::read(client, &database)?.fingerprint()? == before);
+    eprintln!(
+        "MSSQL constants: {} populated singleton relations, repeat and guarded exact recovery",
+        groups.len()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires externally prepared own disposable enum stage and exact F lab environment"]
 fn genuine_seed_first_rehearsal_apply_repeat_metadata_refusal_and_exact_recovery() {
     let database =

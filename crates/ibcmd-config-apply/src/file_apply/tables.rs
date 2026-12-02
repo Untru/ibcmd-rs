@@ -106,6 +106,9 @@ pub(super) fn initial_records(
                 }
                 InitialValue::EmptyDateTime => Cell::DateTime(ibcmd_filedb::Timestamp([0; 7])),
                 InitialValue::UndefinedType => Cell::Binary(vec![1]),
+                InitialValue::ConstantRecordKey => {
+                    Cell::Binary(ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES.to_vec())
+                }
                 InitialValue::InitialRowVersion => Cell::RowVersion(FIRST_FILE_ROW_VERSION),
             });
         }

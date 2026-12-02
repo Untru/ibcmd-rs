@@ -270,6 +270,27 @@ agree on the same schedule content. Bind generated seeds to the publication
 identity during recovery and compare the stored bytes and text exactly,
 including trailing whitespace, independent of backend collation.
 
+### Initial Constant singleton and FunctionalOption content
+
+Every measured ordinary Constant allocates adjacent `Const` and value `Fld`
+identities after reference-owner field allocations but before catalog
+reservation and ScheduledJob numbers. The table contains the lowered value
+field and the one-byte native singleton record key `0x31`, with the declared
+clustered ByKey index. Reuse measured attribute lowering and typed empty
+defaults for scalar/reference/composite values. The native names cache lists
+constants and its synthetic `Constants` root entry ahead of reference owners;
+the nil reference-type member is not a real reference type. Generate registry,
+three type-index pairs (Manager/ValueManager/ValueKey), type set membership,
+ExtendedPresentation and Explanation from the verified descriptor.
+
+A FunctionalOption binds its location to a published boolean store, and
+each content target to a registered metadata identity. The native inverse
+cache maps each content identity to its option IDs in the measured traversal
+order; empty content adds no map entries. Closed descriptor roundtrip must
+validate the whole content list before publication. An unmodeled location
+family or non-boolean storage is not silently dropped. InformationRegister
+resource stores need their independently measured physical contract.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

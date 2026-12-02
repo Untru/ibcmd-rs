@@ -32,7 +32,11 @@ use crate::restructure::{
 };
 use anyhow::{Context as _, Result, ensure};
 use ibcmd_restructure::{
-    initial::InitialDateTime, service_cache::filter_service_cache::BY_FIELD_KIND,
+    initial::InitialDateTime,
+    service_cache::{
+        CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
+        filter_service_cache::BY_FIELD_KIND,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -50,6 +54,9 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub enumerations: &'a [super::enumerations::Enumeration],
     pub exchange_plans: &'a [ExchangePlan],
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
+    pub constants: &'a [super::constants::Constant],
+    pub functional_options: &'a [super::functional_options::FunctionalOption],
+    pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
     pub publication_identity: uuid::Uuid,
     pub generated_owners: Vec<super::generated_types::Generated>,
@@ -70,6 +77,9 @@ pub(super) fn build(
         enumerations,
         exchange_plans,
         scheduled_jobs,
+        constants,
+        functional_options,
+        configuration_uuid,
         node_clock,
         publication_identity,
         generated_owners,
@@ -110,7 +120,15 @@ pub(super) fn build(
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
-    if created.is_empty() && enumerations.is_empty() && exchange_plans.is_empty() {
+    if created.is_empty()
+        && enumerations.is_empty()
+        && exchange_plans.is_empty()
+        && constants.is_empty()
+    {
+        ensure!(
+            functional_options.is_empty(),
+            "functional option location has no represented physical store"
+        );
         let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
         if !scheduled_jobs.is_empty()
             || !filter_owners.is_empty()
@@ -280,6 +298,7 @@ pub(super) fn build(
         })
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(scheduled_jobs.len()))
+        .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -386,6 +405,10 @@ pub(super) fn build(
         .any(|item| item.distributed)
         .then(|| running.allocate(NIL_UUID, DISTRIBUTED_REGISTER_KIND))
         .transpose()?;
+    for constant in constants {
+        running.allocate(&constant.uuid, CONSTANT_TABLE_KIND)?;
+        running.allocate(&constant.uuid, CONSTANT_VALUE_KIND)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -468,6 +491,12 @@ pub(super) fn build(
         })
         .collect::<Result<Vec<_>>>()?;
     table_names.add_initial_changes(&change_names)?;
+    super::constants::append_names(
+        constants,
+        &running.names_after,
+        configuration_uuid,
+        &mut table_names,
+    )?;
     service.insert(rows::NAMES_TABLES, table_names.render());
     let inputs = Inputs {
         root_row: root_row.to_vec(),
@@ -476,6 +505,16 @@ pub(super) fn build(
         ..Default::default()
     };
     let context = create::context(&inputs)?;
+    for option in functional_options {
+        let constant = constants
+            .iter()
+            .find(|item| item.uuid == option.location)
+            .context("functional option location has no represented physical store")?;
+        ensure!(
+            super::constants::boolean_store(constant, &context.refs)?,
+            "functional option requires a boolean store"
+        );
+    }
     let mut tables = vec![];
     for item in &created {
         let (object, entry) = create::plan_initial_created(
@@ -550,6 +589,14 @@ pub(super) fn build(
         )?);
         schema.insert_rebuilt(entry);
     }
+    super::constants::append_tables(
+        constants,
+        &running.names_after,
+        &context.refs,
+        &mut schema,
+        &mut tables,
+        &mut initial_rows,
+    )?;
     super::scheduled_jobs::append_tables(
         scheduled_jobs,
         &running.names_after,
@@ -911,6 +958,7 @@ pub(super) fn build(
             }
         }
     }
+    super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     if !filter_owners.is_empty() {
         super::filter_criteria::append(
             filter_owners,
@@ -965,10 +1013,9 @@ pub(super) fn build(
             values,
         })
         .collect::<Vec<_>>();
-    service.insert(
-        rows::XDTO,
-        XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?.render(),
-    );
+    let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    super::constants::append_xdto(constants, &refs, &mut model)?;
+    service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {
         schema,
         names: running.names_after,
@@ -994,6 +1041,6 @@ fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
 }
 
 fn allocate_constants_name(running: &mut Running) -> Result<()> {
-    running.allocate(NIL_UUID, "Consts")?;
+    running.allocate(NIL_UUID, CONSTANTS_GROUP_KIND)?;
     Ok(())
 }
