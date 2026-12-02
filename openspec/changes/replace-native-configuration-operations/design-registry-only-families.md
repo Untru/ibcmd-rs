@@ -13,6 +13,17 @@ They contain no owned child objects and no separately stored assets for
 these root owners. Four EventSubscription source/handler combinations that
 require further dependencies are not covered by this measurement.
 
+The immutable descriptor context must also bind the actual stored
+configuration shape. In the 2.21 XML dialect, an 8.5 database can retain the
+8.3 layout (including legacy color and font records); that differs from a
+modern-layout database even when their StyleItem XML looks identical. The
+initial verifier reads the already decoded stored root's `ConfigurationShape`
+and passes that exact layout to the closed compiler. It does not derive this
+value from a fixed virtual path, a global path-keyed cache, host files, or
+compatibility alone. The regular on-disk source compiler retains its existing
+layout-selection behavior. Two independently bound contexts may share a
+virtual path without sharing their layout decision.
+
 Admit only the measured descriptor-only envelope through the portable
 initial planner. Decode through the existing schema/model readers, build
 the typed configuration descriptor context from the actual staged root and

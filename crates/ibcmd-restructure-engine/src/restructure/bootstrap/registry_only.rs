@@ -156,7 +156,8 @@ pub(super) fn verify(
             }
         }
     }
-    let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files)?;
+    let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(root)?;
+    let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
     let mut headers = HashMap::new();
     headers.try_reserve(candidate_count)?;
     for candidate in candidates {
