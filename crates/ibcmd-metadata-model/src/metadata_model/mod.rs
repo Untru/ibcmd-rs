@@ -71,6 +71,68 @@ pub struct DescriptorContext {
     pub version: String,
 }
 
+/// An immutable generated descriptor tree. Unlike the ordinary preloaded
+/// reader it never consults the host filesystem for a missing member.
+struct ClosedDescriptorSource {
+    root: PathBuf,
+    files: std::collections::HashMap<PathBuf, std::sync::Arc<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for ClosedDescriptorSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClosedDescriptorSource")
+            .field("root", &self.root)
+            .field("file_count", &self.files.len())
+            .finish()
+    }
+}
+
+impl ibcmd_metadata_blob::OriginalSourceTree for ClosedDescriptorSource {
+    fn canonical_root(&self) -> &Path {
+        &self.root
+    }
+    fn read_original_path(&self, path: &Path) -> Result<std::sync::Arc<Vec<u8>>> {
+        self.files.get(path).cloned().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "descriptor is not part of the closed source tree",
+            )
+            .into()
+        })
+    }
+    fn require_unchanged(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closed_descriptor_source_has_no_filesystem_fallback() {
+    use ibcmd_metadata_blob::OriginalSourceTree;
+    let root = PathBuf::from("virtual-descriptor-context");
+    let member = root.join("Configuration.xml");
+    let bytes = std::sync::Arc::new(b"captured descriptor".to_vec());
+    let source = ClosedDescriptorSource {
+        root: root.clone(),
+        files: std::collections::HashMap::from([(member.clone(), bytes.clone())]),
+    };
+    assert!(std::sync::Arc::ptr_eq(
+        &source.read_original_path(&member).unwrap(),
+        &bytes
+    ));
+    assert!(
+        source
+            .read_original_path(&root.join("missing.xml"))
+            .is_err()
+    );
+    assert!(source.read_original_path(Path::new("Cargo.toml")).is_err());
+    let invalid = [(root.join("../outside.xml"), bytes.clone())];
+    assert!(DescriptorContext::with_closed_files(&root, "2.20", &invalid).is_err());
+    let duplicate = [(member.clone(), bytes.clone()), (member, bytes)];
+    assert!(DescriptorContext::with_closed_files(&root, "2.20", &duplicate).is_err());
+}
+
 impl DescriptorContext {
     pub fn new(root: &Path, version: &str) -> Result<Self> {
         Ok(Self {
@@ -102,6 +164,45 @@ impl DescriptorContext {
                 .context("failed to index the source tree")?,
             source: MetadataSourceContext::with_preloaded(root.to_path_buf(), preloaded),
             version: version.to_string(),
+        })
+    }
+
+    /// Build the same compiler context from a complete immutable generated
+    /// descriptor inventory. Missing members are errors, never disk reads.
+    pub fn with_closed_files(
+        root: &Path,
+        version: &str,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+    ) -> Result<Self> {
+        let mut preloaded = std::collections::HashMap::new();
+        preloaded.try_reserve(files.len())?;
+        for (path, bytes) in files {
+            let relative = path
+                .strip_prefix(root)
+                .context("descriptor outside closed root")?;
+            anyhow::ensure!(
+                !relative.as_os_str().is_empty()
+                    && relative
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "invalid closed descriptor relative path"
+            );
+            anyhow::ensure!(
+                preloaded.insert(path.clone(), bytes.clone()).is_none(),
+                "duplicate closed descriptor path"
+            );
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            index: ConfigIndex::build_from_files(root, files)
+                .context("failed to index closed descriptor tree")?,
+            source: MetadataSourceContext::with_original_source(std::sync::Arc::new(
+                ClosedDescriptorSource {
+                    root: root.to_path_buf(),
+                    files: preloaded,
+                },
+            )),
+            version: version.to_owned(),
         })
     }
 

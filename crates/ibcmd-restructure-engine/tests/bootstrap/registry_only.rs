@@ -1,0 +1,271 @@
+use super::*;
+use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
+use ibcmd_restructure::service_cache::{DB_NAMES, rows};
+use std::collections::BTreeSet;
+
+const COLLECTIONS: &[(&str, &str)] = &[
+    ("DocumentNumerators", "DocumentNumerator"),
+    ("EventSubscriptions", "EventSubscription"),
+    ("FunctionalOptionsParameters", "FunctionalOptionsParameter"),
+    ("HTTPServices", "HTTPService"),
+    ("Interfaces", "Interface"),
+    ("SessionParameters", "SessionParameter"),
+    ("StyleItems", "StyleItem"),
+    ("WebServices", "WebService"),
+    ("WebSocketClients", "WebSocketClient"),
+    ("XDTOPackages", "XDTOPackage"),
+];
+
+fn append(configuration: &mut Vec<u8>, kind: &str, name: &str) {
+    *configuration = String::from_utf8(configuration.clone())
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            &format!("<{kind}>{name}</{kind}></ChildObjects>"),
+        )
+        .into_bytes();
+}
+
+pub(super) fn extend_source(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    mixed: bool,
+) {
+    let platform = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
+    ));
+    let mut document = std::fs::read_to_string(public.join("Documents/CovTemplate.xml")).unwrap();
+    let model = MetadataXml::parse(document.as_bytes()).unwrap();
+    let object = model.object().unwrap();
+    document = document.replace("CovTemplate", "CovRecorder").replace(
+        object.attr("uuid").unwrap(),
+        &Uuid::from_u128(0xfed000).to_string(),
+    );
+    for (index, child) in object
+        .child("InternalInfo")
+        .unwrap()
+        .children
+        .iter()
+        .flat_map(|generated| &generated.children)
+        .enumerate()
+    {
+        document = document.replace(
+            &child.text,
+            &Uuid::from_u128(0xfed100 + index as u128).to_string(),
+        );
+    }
+    files.push((
+        source.join("Documents/CovRecorder.xml"),
+        Arc::new(document.into_bytes()),
+    ));
+    append(configuration, "Document", "CovRecorder");
+    let (_, module) = files
+        .iter()
+        .find(|(path, _)| path.ends_with("CommonModules/ФайловаяБазаПроверка.xml"))
+        .unwrap();
+    let mut module = String::from_utf8(module.as_ref().clone()).unwrap();
+    let model = MetadataXml::parse(module.as_bytes()).unwrap();
+    module = module
+        .replace("ФайловаяБазаПроверка", "CovHandlers")
+        .replace(
+            model.object().unwrap().attr("uuid").unwrap(),
+            &Uuid::from_u128(0xfed001).to_string(),
+        )
+        .replace("<Server>false</Server>", "<Server>true</Server>");
+    files.push((
+        source.join("CommonModules/CovHandlers.xml"),
+        Arc::new(module.into_bytes()),
+    ));
+    append(configuration, "CommonModule", "CovHandlers");
+    if !mixed {
+        return;
+    }
+    let mut collections = COLLECTIONS.to_vec();
+    if profile == BootstrapProfile::Platform85 {
+        collections.push(("PaletteColors", "PaletteColor"));
+    }
+    for (folder, kind) in collections {
+        let mut entries = std::fs::read_dir(public.join(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "xml"))
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            let bytes = std::fs::read(&path).unwrap();
+            let model = MetadataXml::parse(&bytes).unwrap();
+            let object = model.object().unwrap();
+            let properties = object.child("Properties").unwrap();
+            if kind == "EventSubscription"
+                && (properties.child_text("Handler")
+                    != Some("CommonModule.CovHandlers.CovSubscription")
+                    || !properties.child("Source").is_some_and(|node| {
+                        node.children.len() == 1
+                            && node.children[0].text == "cfg:DocumentObject.CovRecorder"
+                    }))
+            {
+                continue;
+            }
+            let name = properties.child_text("Name").unwrap();
+            assert_eq!(path.file_stem().unwrap().to_str().unwrap(), name);
+            append(configuration, kind, name);
+            files.push((
+                source.join(folder).join(path.file_name().unwrap()),
+                Arc::new(bytes),
+            ));
+        }
+    }
+}
+
+fn cohort(profile: BootstrapProfile, mixed: bool) -> BootstrapInput {
+    member_source_input(
+        profile,
+        false,
+        Some(1),
+        true,
+        MemberSource {
+            registry_cohort: Some(mixed),
+            common_form: true,
+            common_resources: Some(common_resources::Case::Mixed),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn measured_descriptor_only_roots_change_registry_and_no_other_native_cache() {
+    let mut refused = Vec::new();
+    for (profile, count) in [
+        (BootstrapProfile::Platform83, 35),
+        (BootstrapProfile::Platform85, 38),
+    ] {
+        let control = cohort(profile, false);
+        let mixed = cohort(profile, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let control = plan(&control, &options).unwrap();
+        let mixed = match plan(&mixed, &options) {
+            Ok(plan) => plan,
+            Err(error) => {
+                refused.push(format!("{profile:?}: {error:#}"));
+                continue;
+            }
+        };
+        assert_eq!(mixed.schema.to_text(), control.schema.to_text());
+        assert_eq!(mixed.names.to_text(), control.names.to_text());
+        assert_eq!(mixed.created_tables, control.created_tables);
+        assert_eq!(mixed.initial_rows, control.initial_rows);
+        let payloads = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| -> BTreeMap<String,Vec<u8>> { plan.params.iter().filter(|row| row.name.ends_with(".si") || row.name.eq_ignore_ascii_case(DB_NAMES)).map(|row| (row.name.clone(), inflate(&row.bytes).unwrap())).collect() };
+        let mut first = payloads(&control);
+        let mut second = payloads(&mixed);
+        let before =
+            ibcmd_restructure_engine::si::parse(&first.remove(rows::REGISTRY).unwrap()).unwrap();
+        let after =
+            ibcmd_restructure_engine::si::parse(&second.remove(rows::REGISTRY).unwrap()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(after.records.len(), before.records.len() + count);
+        let starting = before
+            .records
+            .iter()
+            .map(|record| record.uuid.as_str())
+            .collect::<BTreeSet<_>>();
+        let added = after
+            .records
+            .iter()
+            .filter(|record| !starting.contains(record.uuid.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(added.len(), count);
+        assert!(
+            added
+                .iter()
+                .all(|record| record.parent == after.records[0].uuid)
+        );
+        let a = before
+            .records
+            .iter()
+            .map(|record| (&record.uuid, &record.name, &before.classes[record.kind]))
+            .collect::<Vec<_>>();
+        let b = after
+            .records
+            .iter()
+            .filter(|record| starting.contains(record.uuid.as_str()))
+            .map(|record| (&record.uuid, &record.name, &after.classes[record.kind]))
+            .collect::<Vec<_>>();
+        assert_eq!(a, b);
+    }
+    assert!(
+        refused.is_empty(),
+        "measured descriptor-only roots refused: {refused:?}"
+    );
+}
+
+#[test]
+fn registry_only_owners_refuse_extra_fields_assets_and_competing_names() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = cohort(profile, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&original, &options).unwrap();
+        let numerators = descriptor_names(&original, "DocumentNumerator");
+        assert_eq!(numerators.len(), 5);
+        for owner in numerators.iter().take(2) {
+            let mut input = original.clone();
+            let mut tree = parse_row_strict(&inflate(&input.staged_rows[owner]).unwrap()).unwrap();
+            let Brace::List(items) = &mut tree else {
+                panic!("expected descriptor tuple")
+            };
+            items.push(Brace::num(123));
+            input
+                .staged_rows
+                .insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+            let before = input.staged_rows.clone();
+            assert!(
+                plan(&input, &options).is_err(),
+                "{profile:?}: extra field accepted"
+            );
+            assert_eq!(input.staged_rows, before);
+        }
+        let mut input = original.clone();
+        let owner = descriptor_names(&input, "HTTPService").remove(0);
+        let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(
+            b"Procedure Probe()\nEndProcedure\n",
+            None,
+        )
+        .unwrap()
+        .blob;
+        input.staged_rows.insert(format!("{owner}.0"), module);
+        regenerate_versions(&mut input);
+        let error = plan(&input, &options).unwrap_err();
+        assert!(format!("{error:#}").contains("unmeasured auxiliary asset"));
+        let mut input = original.clone();
+        let (to, from) = (&numerators[0], &numerators[1]);
+        let name = |owner: &str| {
+            let tree = parse_row_strict(&inflate(&original.staged_rows[owner]).unwrap()).unwrap();
+            ibcmd_metadata_model::metadata_model::export::object_names("DocumentNumerator", &tree)
+                .unwrap()
+                .full_name
+                .strip_prefix("DocumentNumerator.")
+                .unwrap()
+                .to_owned()
+        };
+        let duplicate = String::from_utf8(inflate(&input.staged_rows[from]).unwrap())
+            .unwrap()
+            .replace(&format!("\"{}\"", name(from)), &format!("\"{}\"", name(to)));
+        input
+            .staged_rows
+            .insert(from.clone(), deflate(duplicate.as_bytes()).unwrap());
+        let error = plan(&input, &options).unwrap_err();
+        assert!(format!("{error:#}").contains("another owner in its metadata family"));
+    }
+}

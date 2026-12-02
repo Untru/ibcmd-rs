@@ -1,0 +1,194 @@
+//! Root families whose complete first-publication consequence is a registry
+//! record in the measured descriptor-only envelope.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_metadata_model::metadata_model::{
+    DescriptorContext,
+    brace::{Brace, parse_row_strict},
+    common::{Header, validate_registry_identity},
+    compile_descriptor,
+    export::{ExportContext, decode_object, object_names, write_document},
+    index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
+    xml::MetadataXml,
+};
+use ibcmd_restructure::configuration_service::inflate_complete_row;
+use ibcmd_restructure::service_cache::WebSocketClientLayout;
+
+pub(super) fn admitted(kind: &str) -> bool {
+    matches!(
+        kind,
+        "DocumentNumerator"
+            | "EventSubscription"
+            | "FunctionalOptionsParameter"
+            | "HTTPService"
+            | "Interface"
+            | "SessionParameter"
+            | "StyleItem"
+            | "WebService"
+            | WebSocketClientLayout::KIND
+            | "XDTOPackage"
+            | "PaletteColor"
+    )
+}
+
+struct Candidate {
+    kind: String,
+    header: Header,
+    tree: Brace,
+    path: PathBuf,
+    xml: Arc<Vec<u8>>,
+}
+
+/// Prove the complete AST through the existing metadata compiler and its
+/// actual reference graph, not just the fields a tolerant exporter displays.
+/// This revision is intentionally limited to the measured descriptor-only
+/// owners: a body, child collection or generated-type consequence needs its
+/// own complete service evidence.
+pub(super) fn verify(
+    root: &Brace,
+    children: &[(String, Vec<String>)],
+    staged: &BTreeMap<String, &Vec<u8>>,
+    context: &ExportContext,
+) -> Result<HashMap<String, Header>> {
+    let mut total = 0usize;
+    let mut candidate_count = 0usize;
+    for (kind, objects) in children {
+        total = total
+            .checked_add(objects.len())
+            .context("registry descriptor count is not representable")?;
+        if admitted(kind) {
+            candidate_count = candidate_count
+                .checked_add(objects.len())
+                .context("registry-only descriptor count is not representable")?;
+        }
+    }
+    if candidate_count == 0 {
+        return Ok(HashMap::new());
+    }
+    // The context has no backing directory: all reference resolution is
+    // confined to the exact staged descriptor inventory.
+    let anchor = PathBuf::from("ibcmd-closed-registry-descriptors");
+    let xml = write_document(
+        &decode_object("Configuration", root, context)?,
+        &context.version,
+    );
+    let mut files = Vec::new();
+    files.try_reserve_exact(
+        total
+            .checked_add(1)
+            .context("descriptor inventory count is not representable")?,
+    )?;
+    files.push((anchor.join("Configuration.xml"), Arc::new(xml.into_bytes())));
+    let mut candidates = Vec::new();
+    candidates.try_reserve_exact(candidate_count)?;
+    let mut names = HashSet::new();
+    names.try_reserve(total)?;
+    for (kind, objects) in children {
+        if objects.is_empty() {
+            continue;
+        }
+        let folder = ROOT_COLLECTIONS
+            .iter()
+            .chain(NESTED_COLLECTIONS)
+            .find_map(|(folder, name)| (*name == kind).then_some(*folder))
+            .with_context(|| format!("no descriptor source collection for {kind}"))?;
+        for object in objects {
+            let blob = staged
+                .get(object)
+                .with_context(|| format!("missing descriptor {object}"))?;
+            let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+            let model = decode_object(kind, &tree, context)
+                .with_context(|| format!("invalid {kind} descriptor {object}"))?;
+            let xml = Arc::new(write_document(&model, &context.version).into_bytes());
+            let document = MetadataXml::parse(&xml)?;
+            let element = document.object()?;
+            let header = Header::from_properties(
+                element.attr("uuid").context("descriptor has no UUID")?,
+                element
+                    .child("Properties")
+                    .context("descriptor has no properties")?,
+            );
+            ensure!(
+                header.uuid == *object,
+                "descriptor identity differs from staged owner"
+            );
+            validate_registry_identity(&header.name, &header.synonym)?;
+            ensure!(
+                names.insert((kind, header.name.to_lowercase())),
+                "descriptor name has another owner in its metadata family"
+            );
+            let path = anchor.join(folder).join(format!("{}.xml", header.name));
+            files.push((path.clone(), xml.clone()));
+            if admitted(kind) {
+                if kind == "PaletteColor" {
+                    ensure!(
+                        context.compat.since_8_5_1(),
+                        "PaletteColor requires its measured 8.5 descriptor profile"
+                    );
+                }
+                let identities = object_names(kind, &tree)?;
+                ensure!(
+                    identities.uuid == *object
+                        && identities.children.is_empty()
+                        && identities.types.is_empty()
+                        && identities.type_definition.is_none(),
+                    "registry-only descriptor has unrepresented children or generated types"
+                );
+                ensure!(
+                    element
+                        .child("ChildObjects")
+                        .is_none_or(|node| node.children.is_empty()),
+                    "registry-only descriptor has unrepresented child objects"
+                );
+                candidates.push(Candidate {
+                    kind: kind.clone(),
+                    header,
+                    tree,
+                    path,
+                    xml,
+                });
+            }
+        }
+    }
+    let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files)?;
+    let mut headers = HashMap::new();
+    headers.try_reserve(candidate_count)?;
+    for candidate in candidates {
+        let header = candidate.header;
+        let encoded =
+            compile_descriptor(&candidate.kind, &candidate.path, &candidate.xml, &compiler)
+                .with_context(|| {
+                    format!(
+                        "registry-only {} descriptor cannot be reconstructed",
+                        candidate.kind
+                    )
+                })?;
+        ensure!(
+            parse_row_strict(&encoded)? == candidate.tree,
+            "registry-only {} has an unrepresented stored descriptor field or layout",
+            candidate.kind
+        );
+        ensure!(
+            headers.insert(header.uuid.clone(), header).is_none(),
+            "duplicate registry-only owner"
+        );
+    }
+    // Asset coverage belongs to the measured family, not merely to a generic
+    // codec capable of reading a row. No separate assets were present in the
+    // native cohort.
+    for name in staged.keys() {
+        if let Some((owner, _)) = name.rsplit_once('.') {
+            ensure!(
+                !headers.contains_key(owner),
+                "registry-only owner has an unmeasured auxiliary asset"
+            );
+        }
+    }
+    Ok(headers)
+}

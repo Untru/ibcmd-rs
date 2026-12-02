@@ -8,6 +8,7 @@ mod enumerations;
 mod forms;
 mod owned_forms;
 mod physical;
+mod registry_only;
 mod resources;
 mod root_assets;
 mod seeds;
@@ -283,6 +284,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut enumeration_names = BTreeSet::new();
     let mut common_resources = BTreeMap::new();
     let mut common_resource_names = BTreeSet::new();
+    let mut registry_only_headers =
+        registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -315,6 +318,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 LANGUAGE_KIND | COMMON_MODULE_KIND => {
                     (decoded_header(&kind, blob, &context)?, (0, 0))
                 }
+                kind if registry_only::admitted(kind) => (
+                    registry_only_headers
+                        .remove(&object)
+                        .context("registry-only owner lacks its verified descriptor")?,
+                    (0, 0),
+                ),
                 COMMON_FORM_KIND => {
                     let form = forms::decode(blob, &context)?;
                     let result = (
@@ -411,6 +420,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             });
         }
     }
+    ensure!(
+        registry_only_headers.is_empty(),
+        "unused verified registry-only descriptor"
+    );
     let mut registry_identities = BTreeSet::new();
     for record in &records {
         ensure!(
