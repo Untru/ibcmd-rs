@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 use std::io::Write;
 
 fn packed(bytes: &[u8]) -> Vec<u8> {
@@ -52,6 +53,142 @@ fn complete_cas_images_keep_file_origin_and_exact_payload() {
 }
 
 #[test]
+fn normal_owned_materialization_exceeds_the_former_payload_and_image_ceiling() {
+    use crate::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_configinfo_manifest,
+    };
+    let id = uuid::Uuid::from_u128(21);
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    let block = [b'x'; 8192];
+    let blocks = MAX_STORAGE_PAYLOAD_BYTES / block.len() + 1;
+    for _ in 0..blocks {
+        encoder.write_all(&block).unwrap();
+    }
+    let body = encoder.finish().unwrap();
+    let configuration = packed(b"{0}");
+    let name = format!("{id}.0");
+    let manifest = generate_configinfo_manifest(
+        &ConfigInfoIdentity {
+            storage_format: 80327,
+            configuration_id: id,
+            descriptor: Vec::new(),
+        },
+        &[
+            ExtensionStageRow::new(id.to_string(), configuration.clone()),
+            ExtensionStageRow::new(name.clone(), body.clone()),
+        ],
+    )
+    .unwrap();
+    let root = packed(&manifest);
+    let hash = CasHash::for_packed_bytes(&root);
+    let image = resolve_cas_storage_image(
+        hash,
+        vec![
+            CasStorageRow::new(hash, root),
+            CasStorageRow::new(CasHash::for_packed_bytes(&configuration), configuration),
+            CasStorageRow::new(CasHash::for_packed_bytes(&body), body),
+        ],
+    )
+    .unwrap();
+    let entry = image
+        .entries()
+        .iter()
+        .find(|entry| entry.logical_name().as_str() == name)
+        .unwrap();
+    assert_eq!(entry.unpacked_payload().len(), blocks * block.len());
+    assert!(entry.unpacked_payload().len() > MAX_STORAGE_PAYLOAD_BYTES);
+    assert!(entry.unpacked_payload().iter().all(|&byte| byte == b'x'));
+}
+
+#[test]
+fn normal_owned_materialization_exceeds_the_former_image_entry_count() {
+    use crate::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_configinfo_manifest,
+    };
+    let id = uuid::Uuid::from_u128(21);
+    let configuration = packed(b"{0}");
+    let body = packed(b"body");
+    let mut content = vec![ExtensionStageRow::new(
+        id.to_string(),
+        configuration.clone(),
+    )];
+    content.extend((1..=MAX_STORAGE_ENTRIES).map(|n| {
+        ExtensionStageRow::new(
+            format!("{}.0", uuid::Uuid::from_u128(n as u128)),
+            body.clone(),
+        )
+    }));
+    let manifest = generate_configinfo_manifest(
+        &ConfigInfoIdentity {
+            storage_format: 80327,
+            configuration_id: id,
+            descriptor: Vec::new(),
+        },
+        &content,
+    )
+    .unwrap();
+    drop(content);
+    let root = packed(&manifest);
+    let hash = CasHash::for_packed_bytes(&root);
+    let image = resolve_cas_storage_image(
+        hash,
+        vec![
+            CasStorageRow::new(hash, root),
+            CasStorageRow::new(CasHash::for_packed_bytes(&configuration), configuration),
+            CasStorageRow::new(CasHash::for_packed_bytes(&body), body),
+        ],
+    )
+    .unwrap();
+    assert_eq!(image.entries().len(), MAX_STORAGE_ENTRIES + 1);
+    assert_eq!(
+        image
+            .entries()
+            .iter()
+            .filter(|entry| entry.unpacked_payload() == b"body")
+            .count(),
+        MAX_STORAGE_ENTRIES
+    );
+    assert_eq!(
+        image
+            .entries()
+            .iter()
+            .find(|entry| entry.logical_name().as_str() == id.to_string())
+            .unwrap()
+            .unpacked_payload(),
+        b"{0}"
+    );
+}
+
+#[test]
+fn unbounded_sql_materialization_does_not_expand_the_file_profile_cohort() {
+    use crate::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_configinfo_manifest,
+    };
+    let id = uuid::Uuid::from_u128(21);
+    let body = packed(b"{0}");
+    let manifest = generate_configinfo_manifest(
+        &ConfigInfoIdentity {
+            storage_format: 80501,
+            configuration_id: id,
+            descriptor: Vec::new(),
+        },
+        &[ExtensionStageRow::new(id.to_string(), body.clone())],
+    )
+    .unwrap();
+    let root = packed(&manifest);
+    let hash = CasHash::for_packed_bytes(&root);
+    let rows = vec![
+        CasStorageRow::new(hash, root),
+        CasStorageRow::new(CasHash::for_packed_bytes(&body), body),
+    ];
+    assert!(resolve_cas_storage_image(hash, rows.clone()).is_ok());
+    assert!(
+        matches!(resolve_file_cas_storage_image(hash, rows), Err(CasGraphError::InvalidManifest(reason)) if reason.contains("80327"))
+    );
+}
+
+#[test]
 fn trailing_compressed_root_or_content_is_not_a_complete_cas_graph() {
     for (root_tail, content_tail) in [(true, false), (false, true)] {
         let (root, rows) = graph(root_tail, content_tail);
@@ -89,7 +226,10 @@ fn admission_manifest_does_not_inherit_the_staging_descriptor_ceiling() {
     let digest = ibcmd_1c_text::encode_base64(&[3; 20]);
     let text =
         format!("{{0,{{216,0,{{80327,0}}}}}},{{2,{id},{descriptor}}},{{1,\"{id}\",{digest}}}");
-    assert!(crate::mssql_extension_stage::validate_configinfo_manifest(text.as_bytes()).is_err());
+    assert!(
+        crate::mssql_extension_stage::validate_configinfo_manifest_bounded(text.as_bytes())
+            .is_err()
+    );
     let read = crate::mssql_extension_stage::validate_configinfo_manifest_for_admission(
         text.as_bytes(),
         &mut || Ok(()),
@@ -193,7 +333,10 @@ fn borrowed_admission_cardinality_is_bound_to_actual_manifest_fields_not_storage
         write!(text, ",\"{id}.{ordinal:06}\",{digest}").unwrap();
     }
     text.push('}');
-    assert!(crate::mssql_extension_stage::validate_configinfo_manifest(text.as_bytes()).is_err());
+    assert!(
+        crate::mssql_extension_stage::validate_configinfo_manifest_bounded(text.as_bytes())
+            .is_err()
+    );
     let bytes = packed(text.as_bytes());
     let root = CasHash::for_packed_bytes(&bytes);
     let mut seen = 0;
@@ -246,7 +389,10 @@ fn borrowed_admission_manifest_has_no_legacy_plaintext_byte_ceiling() {
         ' ',
         MAX_CAS_MANIFEST_BYTES + 1 - text.len(),
     ));
-    assert!(crate::mssql_extension_stage::validate_configinfo_manifest(text.as_bytes()).is_err());
+    assert!(
+        crate::mssql_extension_stage::validate_configinfo_manifest_bounded(text.as_bytes())
+            .is_err()
+    );
     let root_bytes = packed(text.as_bytes());
     let root = CasHash::for_packed_bytes(&root_bytes);
     let mut seen = 0;

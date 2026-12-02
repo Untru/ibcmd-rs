@@ -7,7 +7,6 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail};
-use ibcmd_core::storage::{MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES};
 use ibcmd_filedb::{ConfigRow, FileDb};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,11 +31,7 @@ impl Drop for Stage {
 }
 
 fn read_rows(db: &mut FileDb, table: &str) -> Result<Vec<ConfigRow>> {
-    Ok(db.config_rows_bounded(
-        table,
-        MAX_STORAGE_IMAGE_RETAINED_BYTES as u64,
-        MAX_STORAGE_ENTRIES,
-    )?)
+    Ok(db.config_rows(table)?)
 }
 fn validate_part(row: &ConfigRow) -> Result<()> {
     if row.attributes != 0 || row.part_no != 0 || row.data_size != row.binary.len() as u64 {
@@ -124,7 +119,12 @@ pub(crate) fn export(
             .collect();
         for (logical, _, packed) in &staged {
             if logical != "configinfo"
-                && expected.get(logical.as_str()) != Some(&CasHash::for_packed_bytes(packed))
+                && expected.get(logical.as_str())
+                    != Some(&CasHash::for_packed_bytes_checked(packed, &mut || {
+                        crate::cancel::check().map_err(|error| {
+                            crate::mssql_dump::cas::CasGraphError::Interrupted(error.to_string())
+                        })
+                    })?)
             {
                 bail!("staged extension row {logical:?} is not classified by configinfo");
             }

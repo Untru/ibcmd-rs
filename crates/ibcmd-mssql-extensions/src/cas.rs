@@ -2,19 +2,25 @@
 use flate2::{Decompress, FlushDecompress, Status};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::storage::{
-    CompressionKind, MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES,
-    MAX_STORAGE_PAYLOAD_BYTES, MultipartIdentity, OpaqueStorageMetadata, StorageBuildError,
-    StorageEntry, StorageImage, StorageKey, StorageName, StorageOrigin, StoragePayloads,
-    StorageProvenance,
+    CompressionKind, MAX_STORAGE_IMAGE_RETAINED_BYTES, MultipartIdentity, OpaqueStorageMetadata,
+    StorageBuildError, StorageEntry, StorageImage, StorageKey, StorageName, StorageOrigin,
+    StoragePayloads, StorageProvenance,
 };
+#[cfg(test)]
+use ibcmd_core::storage::{MAX_STORAGE_ENTRIES, MAX_STORAGE_PAYLOAD_BYTES};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 const CAS_HASH_BYTES: usize = 20;
 const CAS_HASH_HEX_CHARS: usize = CAS_HASH_BYTES * 2;
 pub const MAX_CAS_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CAS_FETCH_PACKED_BYTES: usize = MAX_STORAGE_IMAGE_RETAINED_BYTES / 2;
+mod materialize;
+
+pub(crate) fn cancellation() -> Result<(), CasGraphError> {
+    ibcmd_cancel::check().map_err(|error| CasGraphError::Interrupted(error.to_string()))
+}
 /// Exact SHA-1 identity used as a `ConfigCAS.FileName`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CasHash([u8; CAS_HASH_BYTES]);
@@ -49,6 +55,19 @@ impl CasHash {
 
     pub fn for_packed_bytes(bytes: &[u8]) -> Self {
         Self(Sha1::digest(bytes).into())
+    }
+
+    pub fn for_packed_bytes_checked(
+        bytes: &[u8],
+        check: &mut dyn FnMut() -> Result<(), CasGraphError>,
+    ) -> Result<Self, CasGraphError> {
+        let mut digest = Sha1::new();
+        for chunk in bytes.chunks(8192) {
+            check()?;
+            digest.update(chunk);
+        }
+        check()?;
+        Ok(Self(digest.finalize().into()))
     }
 
     pub fn to_hex(self) -> String {
@@ -99,13 +118,19 @@ pub struct CasManifest {
 
 impl CasManifest {
     pub fn decode(packed_root: &[u8]) -> std::result::Result<Self, CasGraphError> {
+        Self::decode_for_admission(packed_root, &mut cancellation)
+    }
+
+    /// Explicit legacy resource policy; normal export/staging uses `decode`.
+    pub fn decode_bounded(packed_root: &[u8]) -> Result<Self, CasGraphError> {
         let plain = inflate_bounded(packed_root, MAX_CAS_MANIFEST_BYTES)
             .map_err(CasGraphError::InvalidRootCompression)?;
         let text = std::str::from_utf8(&plain).map_err(|error| {
             CasGraphError::InvalidManifest(format!("manifest is not UTF-8: {error}"))
         })?;
-        let decoded = crate::mssql_extension_stage::validate_configinfo_manifest(text.as_bytes())
-            .map_err(|error| CasGraphError::InvalidManifest(error.to_string()))?;
+        let decoded =
+            crate::mssql_extension_stage::validate_configinfo_manifest_bounded(text.as_bytes())
+                .map_err(|error| CasGraphError::InvalidManifest(error.to_string()))?;
         Self::from_decoded(decoded)
     }
 
@@ -135,11 +160,19 @@ impl CasManifest {
     fn from_decoded(
         decoded: crate::mssql_extension_stage::ConfigInfoManifest,
     ) -> Result<Self, CasGraphError> {
-        let mut names = BTreeSet::new();
-        let mut entries = Vec::with_capacity(decoded.entries.len());
+        let mut entries: Vec<CasManifestEntry> = Vec::new();
+        entries
+            .try_reserve_exact(decoded.entries.len())
+            .map_err(|error| CasGraphError::AllocationFailed {
+                resource: "CAS manifest entries",
+                reason: error.to_string(),
+            })?;
         for item in decoded.entries {
             let logical_name = item.logical_name;
-            if !names.insert(logical_name.clone()) {
+            if entries
+                .last()
+                .is_some_and(|entry| entry.logical_name >= logical_name)
+            {
                 return Err(CasGraphError::DuplicateLogicalName(logical_name));
             }
             let content_hash = CasHash(item.packed_sha1);
@@ -184,13 +217,7 @@ pub fn validate_content_bytes(
     bytes: &[u8],
     check: &mut dyn FnMut() -> Result<(), CasGraphError>,
 ) -> Result<(), CasGraphError> {
-    let mut digest = Sha1::new();
-    for chunk in bytes.chunks(8192) {
-        check()?;
-        digest.update(chunk);
-    }
-    check()?;
-    let actual = CasHash(digest.finalize().into());
+    let actual = CasHash::for_packed_bytes_checked(bytes, check)?;
     if actual != expected {
         return Err(CasGraphError::HashMismatch {
             declared: expected,
@@ -206,22 +233,57 @@ pub fn validate_content_bytes(
 pub fn visit_file_cas<'a>(
     root: CasHash,
     lookup: impl Fn(CasHash) -> Option<&'a [u8]>,
-    mut retain: impl FnMut(&str) -> Result<bool, CasGraphError>,
+    retain: impl FnMut(&str) -> Result<bool, CasGraphError>,
     check: &mut dyn FnMut() -> Result<(), CasGraphError>,
     mut visit: impl FnMut(CasReadRecord<'_>) -> Result<(), CasGraphError>,
+) -> Result<(), CasGraphError> {
+    walk_cas(root, lookup, retain, check, true, |record, _| {
+        visit(CasReadRecord {
+            name: record.name,
+            packed: record.packed,
+            plain: record.plain.as_deref(),
+            configuration_root: record.configuration_root,
+        })
+    })
+}
+
+struct OwnedCasRecord<'a> {
+    name: &'a str,
+    packed: &'a [u8],
+    plain: Option<Vec<u8>>,
+    configuration_root: bool,
+    content_hash: CasHash,
+}
+
+fn walk_cas<'a>(
+    root: CasHash,
+    lookup: impl Fn(CasHash) -> Option<&'a [u8]>,
+    mut retain: impl FnMut(&str) -> Result<bool, CasGraphError>,
+    check: &mut dyn FnMut() -> Result<(), CasGraphError>,
+    file_profile: bool,
+    mut visit: impl FnMut(
+        OwnedCasRecord<'_>,
+        &mut dyn FnMut() -> Result<(), CasGraphError>,
+    ) -> Result<(), CasGraphError>,
 ) -> Result<(), CasGraphError> {
     check()?;
     let packed = lookup(root).ok_or(CasGraphError::MissingRoot(root))?;
     validate_content_bytes(root, packed, check)?;
     let manifest = CasManifest::decode_for_admission(packed, check)?;
-    if manifest.identity().storage_format != 80327 {
+    if file_profile && manifest.identity().storage_format != 80327 {
         return Err(CasGraphError::InvalidManifest(format!(
             "file extension storage format {} is not the measured 80327 profile",
             manifest.identity().storage_format
         )));
     }
     let configuration = manifest.identity().configuration_id.to_string();
-    let mut verified = BTreeSet::new();
+    let mut verified = std::collections::HashSet::new();
+    verified
+        .try_reserve(manifest.entries().len())
+        .map_err(|error| CasGraphError::AllocationFailed {
+            resource: "CAS stream verification index",
+            reason: error.to_string(),
+        })?;
     for reference in manifest.entries() {
         check()?;
         if reference.content_hash == root {
@@ -251,12 +313,16 @@ pub fn visit_file_cas<'a>(
         } else {
             Vec::new()
         };
-        visit(CasReadRecord {
-            name: &reference.logical_name,
-            packed: bytes,
-            plain: selected.then_some(plain.as_slice()),
-            configuration_root: reference.logical_name == configuration,
-        })?;
+        visit(
+            OwnedCasRecord {
+                name: &reference.logical_name,
+                packed: bytes,
+                plain: selected.then_some(plain),
+                configuration_root: reference.logical_name == configuration,
+                content_hash: reference.content_hash,
+            },
+            check,
+        )?;
     }
     check()?;
     Ok(())
@@ -282,24 +348,12 @@ pub fn resolve_file_cas_storage_image(
     root_hash: CasHash,
     rows: impl IntoIterator<Item = CasStorageRow>,
 ) -> std::result::Result<StorageImage, CasGraphError> {
-    let rows = rows.into_iter().collect::<Vec<_>>();
-    let root = rows
-        .iter()
-        .find(|r| r.hash == root_hash)
-        .ok_or(CasGraphError::MissingRoot(root_hash))?;
-    let manifest = CasManifest::decode(&root.packed)?;
-    if manifest.identity().storage_format != 80327 {
-        return Err(CasGraphError::InvalidManifest(format!(
-            "file extension storage format {} is not the measured 80327 profile",
-            manifest.identity().storage_format
-        )));
-    }
     let origin = StorageOrigin::new(
         StorageProfileId::parse("storage:file-configcas").expect("static File CAS profile"),
         StorageProvenance::new(&format!("file:configcas-root:{root_hash}"))
             .expect("fixed-width File CAS identity"),
     );
-    resolve_cas_storage_image_with_origin(root_hash, rows, origin)
+    materialize::resolve(root_hash, rows, origin, true)
 }
 
 /// Shared graph validation; each container adapter supplies its own provenance.
@@ -309,121 +363,7 @@ pub fn resolve_cas_storage_image_with_origin(
     rows: impl IntoIterator<Item = CasStorageRow>,
     origin: StorageOrigin,
 ) -> std::result::Result<StorageImage, CasGraphError> {
-    let mut by_hash = BTreeMap::new();
-    let mut row_count = 0_usize;
-    let mut packed_bytes = 0_usize;
-    for row in rows {
-        row_count = checked_budget_add(
-            row_count,
-            1,
-            MAX_STORAGE_ENTRIES.saturating_add(1),
-            "assembled CAS rows",
-        )?;
-        packed_bytes = checked_budget_add(
-            packed_bytes,
-            row.packed.len(),
-            MAX_CAS_FETCH_PACKED_BYTES.saturating_add(MAX_CAS_MANIFEST_BYTES),
-            "CAS packed bytes",
-        )?;
-        let row_hash = row.hash;
-        if by_hash.insert(row_hash, row).is_some() {
-            return Err(CasGraphError::DuplicateRow(row_hash));
-        }
-    }
-    let root = by_hash
-        .get(&root_hash)
-        .ok_or(CasGraphError::MissingRoot(root_hash))?;
-    if root.packed.len() > MAX_CAS_MANIFEST_BYTES {
-        return Err(CasGraphError::ResourceBudgetExceeded {
-            resource: "packed CAS root",
-            maximum: MAX_CAS_MANIFEST_BYTES,
-            actual: root.packed.len(),
-        });
-    }
-    validate_content_hash(root)?;
-    let manifest = CasManifest::decode(&root.packed)?;
-
-    let mut entries = Vec::with_capacity(manifest.entries.len());
-    let mut retained_bytes = 0_usize;
-    for reference in manifest.entries {
-        if reference.content_hash == root_hash {
-            return Err(CasGraphError::RootSelfReference {
-                logical_name: reference.logical_name,
-                hash: root_hash,
-            });
-        }
-        let row =
-            by_hash
-                .get(&reference.content_hash)
-                .ok_or_else(|| CasGraphError::MissingContent {
-                    logical_name: reference.logical_name.clone(),
-                    hash: reference.content_hash,
-                })?;
-        validate_content_hash(row)?;
-        let fixed_retained_bytes =
-            entry_fixed_retained_bytes(&reference.logical_name, row.packed.len(), &origin)?;
-        let retained_before_unpack = checked_budget_add(
-            retained_bytes,
-            fixed_retained_bytes,
-            MAX_STORAGE_IMAGE_RETAINED_BYTES,
-            "CAS storage image retained bytes",
-        )?;
-        let maximum_unpacked_bytes = MAX_STORAGE_IMAGE_RETAINED_BYTES
-            .saturating_sub(retained_before_unpack)
-            .min(MAX_STORAGE_PAYLOAD_BYTES);
-        let unpacked = inflate_bounded(&row.packed, maximum_unpacked_bytes).map_err(|reason| {
-            CasGraphError::InvalidContentCompression {
-                logical_name: reference.logical_name.clone(),
-                hash: reference.content_hash,
-                reason,
-            }
-        })?;
-        let entry = StorageEntry::new(
-            StorageName::new(&reference.logical_name)?,
-            // A digest can be shared by several logical files. StorageImage
-            // keys describe logical identity, while the physical CAS address
-            // is retained verbatim in opaque metadata.
-            StorageKey::new(&reference.logical_name)?,
-            MultipartIdentity::single(),
-            OpaqueStorageMetadata::new(reference.content_hash.as_bytes().to_vec(), Vec::new())?,
-            StoragePayloads::new(row.packed.clone(), unpacked)?,
-            CompressionKind::raw_deflate(),
-            origin.clone(),
-        )?;
-        retained_bytes = checked_budget_add(
-            retained_bytes,
-            entry.retained_byte_len()?,
-            MAX_STORAGE_IMAGE_RETAINED_BYTES,
-            "CAS storage image retained bytes",
-        )?;
-        entries.push(entry);
-    }
-    StorageImage::new(entries).map_err(Into::into)
-}
-
-fn entry_fixed_retained_bytes(
-    logical_name: &str,
-    packed_bytes: usize,
-    origin: &StorageOrigin,
-) -> std::result::Result<usize, CasGraphError> {
-    [
-        logical_name.len(),
-        logical_name.len(),
-        CAS_HASH_BYTES,
-        packed_bytes,
-        CompressionKind::raw_deflate().as_str().len(),
-        origin.source_profile().as_str().len(),
-        origin.provenance().as_str().len(),
-    ]
-    .into_iter()
-    .try_fold(0_usize, |total, increment| {
-        checked_budget_add(
-            total,
-            increment,
-            MAX_STORAGE_IMAGE_RETAINED_BYTES,
-            "CAS entry fixed retained bytes",
-        )
-    })
+    materialize::resolve(root_hash, rows, origin, false)
 }
 
 #[doc(hidden)]
@@ -452,6 +392,10 @@ pub fn checked_budget_add(
 
 #[derive(Debug)]
 pub enum CasGraphError {
+    AllocationFailed {
+        resource: &'static str,
+        reason: String,
+    },
     InvalidHash(String),
     Interrupted(String),
     Visitor(String),
@@ -497,6 +441,9 @@ pub enum CasGraphError {
 impl Display for CasGraphError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AllocationFailed { resource, reason } => {
+                write!(formatter, "cannot allocate {resource}: {reason}")
+            }
             Self::Interrupted(reason) => {
                 write!(formatter, "extension image read interrupted: {reason}")
             }
@@ -579,14 +526,7 @@ impl From<StorageBuildError> for CasGraphError {
 
 #[doc(hidden)]
 pub fn validate_content_hash(row: &CasStorageRow) -> std::result::Result<(), CasGraphError> {
-    let actual = CasHash::for_packed_bytes(&row.packed);
-    if actual != row.hash {
-        return Err(CasGraphError::HashMismatch {
-            declared: row.hash,
-            actual,
-        });
-    }
-    Ok(())
+    validate_content_bytes(row.hash, &row.packed, &mut cancellation)
 }
 
 enum StreamError {
@@ -621,6 +561,12 @@ fn inflate_stream(
             )));
         }
         if retain {
+            output.try_reserve(produced).map_err(|error| {
+                StreamError::Interrupted(CasGraphError::AllocationFailed {
+                    resource: "inflated CAS payload",
+                    reason: error.to_string(),
+                })
+            })?;
             output.extend_from_slice(&buffer[..produced]);
         }
         if status == Status::StreamEnd {
@@ -635,6 +581,17 @@ fn inflate_stream(
             return Err(StreamError::Invalid("incomplete raw-deflate stream".into()));
         }
     }
+}
+
+#[doc(hidden)]
+pub fn inflate_complete_bytes(
+    input: &[u8],
+    check: &mut dyn FnMut() -> Result<(), CasGraphError>,
+) -> Result<Vec<u8>, CasGraphError> {
+    inflate_stream(input, None, true, check).map_err(|error| match error {
+        StreamError::Interrupted(error) => error,
+        StreamError::Invalid(reason) => CasGraphError::InvalidRootCompression(reason),
+    })
 }
 
 fn inflate_bounded(input: &[u8], maximum: usize) -> Result<Vec<u8>, String> {

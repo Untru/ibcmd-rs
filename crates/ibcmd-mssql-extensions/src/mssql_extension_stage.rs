@@ -15,11 +15,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use ibcmd_core::storage::{MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES};
-use sha1::{Digest, Sha1};
+use ibcmd_core::storage::MAX_STORAGE_ENTRIES;
 use uuid::Uuid;
 
+use crate::resources;
 use crate::sql::{ScriptVariables, SqlBackend, SqlExec};
+use ibcmd_schema::extension_registry::SqlExtensionStorageLayout;
 
 const EVIDENCED_CONFIGINFO_STORAGE_FORMATS_8327: [u32; 5] =
     [80_310, 80_314, 80_321, 80_324, 80_327];
@@ -34,9 +35,6 @@ const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 2] = [80_327, 80_501];
 const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_318, 80_319, 80_322];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONFIGINFO_DESCRIPTOR_BYTES: usize = 64 * 1024;
-const MAX_EXTENSION_ZIPPED_INFO_BYTES: usize = 4_000;
-const MAX_AGGREGATE_LOGICAL_NAME_UNITS: usize = 16 * 1024 * 1024;
-const MAX_STAGE_SQL_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
 const STAGE_SQL_FIXED_OVERHEAD_BYTES: usize = 64 * 1024;
 static TEMP_SCRIPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -128,8 +126,12 @@ impl ExtensionStagePlan {
                 "complete extension stage is empty".to_owned(),
             ));
         }
-        let mut names = std::collections::BTreeSet::new();
+        let mut names = std::collections::HashSet::new();
+        names.try_reserve(rows.len()).map_err(|error| {
+            ExtensionStageError::Resource(format!("cannot allocate complete stage names: {error}"))
+        })?;
         for row in &rows {
+            resources::check()?;
             validate_logical_name(&row.logical_name)?;
             if row.attributes != 0 || row.part_no != 0 {
                 return Err(ExtensionStageError::InvalidRow(format!(
@@ -137,7 +139,7 @@ impl ExtensionStagePlan {
                     row.logical_name
                 )));
             }
-            if !names.insert(row.logical_name.clone()) {
+            if !names.insert(row.logical_name.as_str()) {
                 return Err(ExtensionStageError::InvalidRow(format!(
                     "duplicate logical name {}",
                     row.logical_name
@@ -149,6 +151,7 @@ impl ExtensionStagePlan {
                 "complete extension stage has no configinfo".to_owned(),
             ));
         }
+        drop(names);
         Ok(Self {
             namespace_prefix: extension_namespace_prefix(extension_id),
             rows,
@@ -177,6 +180,7 @@ pub enum ExtensionStageError {
     InvalidRow(String),
     InvalidConfigInfo(String),
     LimitExceeded(String),
+    Resource(String),
     Interrupted(String),
     SafetyGate(String),
     Io(String),
@@ -197,6 +201,9 @@ impl Display for ExtensionStageError {
             }
             Self::LimitExceeded(reason) => {
                 write!(formatter, "extension stage limit exceeded: {reason}")
+            }
+            Self::Resource(reason) => {
+                write!(formatter, "extension stage resource failure: {reason}")
             }
             Self::Interrupted(reason) => {
                 write!(formatter, "extension image read interrupted: {reason}")
@@ -242,16 +249,16 @@ pub fn generate_container_configinfo_manifest(
     rows: &[ExtensionStageRow],
 ) -> Result<Vec<u8>, ExtensionStageError> {
     validate_readable_storage_format(identity.storage_format)?;
-    validate_descriptor(&identity.descriptor)?;
     validate_content_rows(rows)?;
     if rows.iter().any(|row| row.logical_name == "configinfo") {
         return Err(ExtensionStageError::InvalidRow(
             "configinfo is generated and must not be supplied as a content row".to_owned(),
         ));
     }
+    let configuration_name = identity.configuration_id.hyphenated().to_string();
     if !rows
         .iter()
-        .any(|row| row.logical_name == identity.configuration_id.hyphenated().to_string())
+        .any(|row| row.logical_name == configuration_name)
     {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
             "configuration root row `{}` is missing",
@@ -259,42 +266,42 @@ pub fn generate_container_configinfo_manifest(
         )));
     }
 
-    let mut entries = rows
-        .iter()
-        .map(|row| ConfigInfoEntry {
-            logical_name: row.logical_name.clone(),
-            packed_sha1: Sha1::digest(&row.binary_data).into(),
-        })
-        .collect::<Vec<_>>();
+    let mut entries = Vec::new();
+    resources::reserve(&mut entries, rows.len(), "manifest row order")?;
+    entries.extend(rows.iter());
     entries.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
 
     let mut text = String::new();
+    resources::reserve_text(&mut text, 256, "manifest header")?;
     text.push('\u{feff}');
     write!(
         text,
-        "{{0,\r\n{{216,0,\r\n{{{},0}}\r\n}}\r\n}},\r\n{{2,{},{}}},\r\n{{{}",
+        "{{0,\r\n{{216,0,\r\n{{{},0}}\r\n}}\r\n}},\r\n{{2,{},",
         identity.storage_format,
         identity.configuration_id.hyphenated(),
-        encode_base64(&identity.descriptor),
-        entries.len()
     )
     .expect("writing to String cannot fail");
+    resources::append_base64(&mut text, &identity.descriptor)?;
+    resources::reserve_text(&mut text, 64, "manifest count")?;
+    write!(text, "}},\r\n{{{}", entries.len()).expect("reserved String write");
     for entry in &entries {
+        resources::check()?;
+        let quoted_bytes = resources::mul(entry.logical_name.len(), 2)?;
+        resources::reserve_text(
+            &mut text,
+            resources::add(quoted_bytes, 64)?,
+            "manifest mapping",
+        )?;
+        let digest = resources::sha1(&entry.binary_data)?;
         write!(
             text,
             ",\"{}\",{}",
             entry.logical_name.replace('"', "\"\""),
-            encode_base64(&entry.packed_sha1)
+            encode_base64(&digest)
         )
         .expect("writing to String cannot fail");
     }
     text.push('}');
-    if text.len() > MAX_CONFIGINFO_BYTES {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "configinfo plaintext is {} bytes; maximum is {MAX_CONFIGINFO_BYTES}",
-            text.len()
-        )));
-    }
     let bytes = text.into_bytes();
     // Keep generation and validation coupled so malformed future formatting
     // changes fail before any SQL can be produced.
@@ -304,6 +311,15 @@ pub fn generate_container_configinfo_manifest(
 
 /// Parses and validates the evidenced three-record 8.3.27 configinfo shape.
 pub fn validate_configinfo_manifest(
+    bytes: &[u8],
+) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    validate_manifest_with_format_gate(bytes, validate_readable_storage_format, false, &mut || {
+        resources::check().map_err(|error| error.to_string())
+    })
+}
+
+/// Explicit caller-selected legacy read quota, separate from normal routes.
+pub fn validate_configinfo_manifest_bounded(
     bytes: &[u8],
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
     validate_manifest_with_format_gate(
@@ -338,8 +354,8 @@ pub fn validate_container_configinfo_manifest(
                 validate_readable_storage_format(storage_format)
             }
         },
-        true,
-        &mut || Ok(()),
+        false,
+        &mut || resources::check().map_err(|error| error.to_string()),
     )
 }
 
@@ -359,7 +375,7 @@ fn validate_manifest_with_format_gate(
     let text = std::str::from_utf8(bytes).map_err(|error| {
         ExtensionStageError::InvalidConfigInfo(format!("manifest is not UTF-8: {error}"))
     })?;
-    let records = split_top_level_records(text.trim_start_matches('\u{feff}'))?;
+    let records = split_top_level_records(text.trim_start_matches('\u{feff}'), check)?;
     if records.len() != 3 {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
             "expected three top-level records, got {}",
@@ -367,19 +383,19 @@ fn validate_manifest_with_format_gate(
         )));
     }
 
-    let header = split_braced_fields(records[0])?;
+    let header = split_braced_fields(records[0], check)?;
     if header.len() != 2 || header[0].trim() != "0" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "header must be `{0,{216,0,{80321,0}}}`".to_owned(),
         ));
     }
-    let header_body = split_braced_fields(header[1])?;
+    let header_body = split_braced_fields(header[1], check)?;
     if header_body.len() != 3 || header_body[0].trim() != "216" || header_body[1].trim() != "0" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "unsupported configinfo header".to_owned(),
         ));
     }
-    let format = split_braced_fields(header_body[2])?;
+    let format = split_braced_fields(header_body[2], check)?;
     if format.len() != 2 || format[1].trim() != "0" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "invalid storage-format record".to_owned(),
@@ -390,7 +406,7 @@ fn validate_manifest_with_format_gate(
     })?;
     validate_format(storage_format)?;
 
-    let identity = split_braced_fields(records[1])?;
+    let identity = split_braced_fields(records[1], check)?;
     if identity.len() != 3 || identity[0].trim() != "2" {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "invalid configuration identity record".to_owned(),
@@ -409,14 +425,14 @@ fn validate_manifest_with_format_gate(
             "configinfo descriptor base64 has {descriptor_encoded_len} characters; maximum is {maximum_descriptor_base64}"
         )));
     }
-    let descriptor = decode_base64_mime(identity[2]).ok_or_else(|| {
+    let descriptor = resources::decode_base64(identity[2], check)?.ok_or_else(|| {
         ExtensionStageError::InvalidConfigInfo("identity descriptor is not base64".to_owned())
     })?;
     if bounded {
         validate_descriptor(&descriptor)?;
     }
 
-    let mapping = split_braced_fields(records[2])?;
+    let mapping = split_braced_fields(records[2], check)?;
     let count = parse_count(mapping.first().copied().unwrap_or_default())?;
     if bounded && count > MAX_STORAGE_ENTRIES {
         return Err(ExtensionStageError::LimitExceeded(format!(
@@ -437,11 +453,12 @@ fn validate_manifest_with_format_gate(
             mapping.len()
         )));
     }
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::new();
+    resources::reserve(&mut entries, count, "decoded manifest entries")?;
     let mut previous: Option<&str> = None;
     for index in 0..count {
         check().map_err(ExtensionStageError::Interrupted)?;
-        let logical_name = parse_quoted(mapping[index * 2 + 1]).ok_or_else(|| {
+        let logical_name = parse_quoted(mapping[index * 2 + 1])?.ok_or_else(|| {
             ExtensionStageError::InvalidConfigInfo(format!(
                 "mapping entry {index} has an invalid logical name"
             ))
@@ -452,7 +469,7 @@ fn validate_manifest_with_format_gate(
                 "mapping logical names must be unique and sorted".to_owned(),
             ));
         }
-        let digest = decode_base64_mime(mapping[index * 2 + 2]).ok_or_else(|| {
+        let digest = resources::decode_base64(mapping[index * 2 + 2], check)?.ok_or_else(|| {
             ExtensionStageError::InvalidConfigInfo(format!(
                 "mapping entry {index} digest is not base64"
             ))
@@ -469,9 +486,10 @@ fn validate_manifest_with_format_gate(
         });
         previous = entries.last().map(|entry| entry.logical_name.as_str());
     }
+    let configuration_name = configuration_id.hyphenated().to_string();
     if !entries
         .iter()
-        .any(|entry| entry.logical_name == configuration_id.hyphenated().to_string())
+        .any(|entry| entry.logical_name == configuration_name)
     {
         return Err(ExtensionStageError::InvalidConfigInfo(
             "mapping does not contain its configuration root UUID".to_owned(),
@@ -494,12 +512,14 @@ pub fn prepare_extension_stage(
     identity: &ConfigInfoIdentity,
     mut content_rows: Vec<ExtensionStageRow>,
 ) -> Result<ExtensionStagePlan, ExtensionStageError> {
+    let namespace_prefix = extension_namespace_prefix(extension_id);
+    validate_namespaced_lengths(&namespace_prefix, &content_rows)?;
     let configinfo_plain = generate_configinfo_manifest(identity, &content_rows)?;
     let configinfo_packed = deflate_raw(&configinfo_plain)?;
     content_rows.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
+    resources::reserve(&mut content_rows, 1, "staging configinfo row")?;
     content_rows.push(ExtensionStageRow::new("configinfo", configinfo_packed));
     validate_content_rows(&content_rows)?;
-    let namespace_prefix = extension_namespace_prefix(extension_id);
     validate_namespaced_lengths(&namespace_prefix, &content_rows)?;
     Ok(ExtensionStagePlan {
         namespace_prefix,
@@ -522,12 +542,7 @@ pub fn build_configcassave_stage_sql(
     allow_non_lab: bool,
 ) -> Result<ExtensionStageScript, ExtensionStageError> {
     require_write_confirmation(allow_non_lab)?;
-    if snapshot.zipped_info.len() > MAX_EXTENSION_ZIPPED_INFO_BYTES {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "_ExtensionZippedInfo has {} bytes; maximum is {MAX_EXTENSION_ZIPPED_INFO_BYTES}",
-            snapshot.zipped_info.len()
-        )));
-    }
+    let quoted_database = quote_ident(database)?;
     validate_stage_plan(snapshot, plan)?;
     let rows = plan.rows();
     validate_content_rows(rows)?;
@@ -536,12 +551,13 @@ pub fn build_configcassave_stage_sql(
     let expected_rows = rows.len();
     let expected_bytes = rows.iter().try_fold(0_u64, |total, row| {
         total.checked_add(row.data_size()).ok_or_else(|| {
-            ExtensionStageError::LimitExceeded("total staged byte count overflows u64".to_owned())
+            ExtensionStageError::Resource("total staged byte count overflows u64".to_owned())
         })
     })?;
     let script_capacity = estimate_stage_sql_bytes(database, snapshot, &prefix, rows)?;
     let pattern = format!("{}~_~_%", prefix);
-    let mut sql = String::with_capacity(script_capacity);
+    let mut sql = String::new();
+    resources::reserve_text(&mut sql, script_capacity, "staging SQL")?;
     write!(
         sql,
         "SET NOCOUNT ON;\n\
@@ -551,7 +567,16 @@ pub fn build_configcassave_stage_sql(
          BEGIN TRANSACTION;\n\
          DECLARE @ExtensionId binary(16) = 0x{extension_id};\n\
          DECLARE @ExpectedVersion binary(8) = 0x{version};\n\
-         DECLARE @ExpectedZippedInfo varbinary(max) = 0x{zipped_info};\n\
+         DECLARE @ExpectedZippedInfo varbinary(max) = 0x",
+        database = quoted_database,
+        extension_id = encode_hex(&snapshot.extension_id),
+        version = encode_hex(&snapshot.version),
+    )
+    .expect("reserved String write");
+    resources::append_hex(&mut sql, &snapshot.zipped_info)?;
+    write!(
+        sql,
+        ";\n\
          IF NOT EXISTS (\n\
              SELECT 1 FROM dbo._ExtensionsInfo WITH (UPDLOCK, HOLDLOCK)\n\
              WHERE _IDRRef = @ExtensionId\n\
@@ -563,10 +588,6 @@ pub fn build_configcassave_stage_sql(
              SELECT COUNT_BIG(*) FROM dbo.ConfigCASSave WITH (UPDLOCK, HOLDLOCK)\n\
              WHERE FileName LIKE N'{pattern}' ESCAPE N'~'\n\
          );\n",
-        database = quote_ident(database)?,
-        extension_id = encode_hex(&snapshot.extension_id),
-        version = encode_hex(&snapshot.version),
-        zipped_info = encode_hex(&snapshot.zipped_info),
         pattern = quote_string(&pattern),
     )
     .expect("writing to String cannot fail");
@@ -583,17 +604,19 @@ pub fn build_configcassave_stage_sql(
     }
 
     for row in rows {
+        resources::check()?;
         let file_name = format!("{}__{}", prefix, row.logical_name);
-        writeln!(
+        write!(
             sql,
-            "INSERT INTO dbo.ConfigCASSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo) VALUES (N'{}', DATEADD(year,2000,SYSUTCDATETIME()), DATEADD(year,2000,SYSUTCDATETIME()), {}, {}, 0x{}, {});",
+            "INSERT INTO dbo.ConfigCASSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo) VALUES (N'{}', DATEADD(year,2000,SYSUTCDATETIME()), DATEADD(year,2000,SYSUTCDATETIME()), {}, {}, 0x",
             quote_string(&file_name),
             row.attributes,
             row.binary_data.len(),
-            encode_hex(&row.binary_data),
-            row.part_no
         )
         .expect("writing to String cannot fail");
+        // No second whole-payload hexadecimal String is retained.
+        resources::append_hex(&mut sql, &row.binary_data)?;
+        writeln!(sql, ", {});", row.part_no).expect("reserved String write");
         sql.push_str("IF @@ROWCOUNT <> 1 THROW 57103, 'ConfigCASSave row insert failed', 1;\n");
     }
     write!(
@@ -605,12 +628,6 @@ pub fn build_configcassave_stage_sql(
         pattern = quote_string(&pattern),
     )
     .expect("writing to String cannot fail");
-    if sql.len() > MAX_STAGE_SQL_SCRIPT_BYTES {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "generated SQL script is {} bytes; maximum is {MAX_STAGE_SQL_SCRIPT_BYTES}",
-            sql.len()
-        )));
-    }
     Ok(ExtensionStageScript {
         namespace_prefix: prefix,
         expected_rows,
@@ -648,13 +665,15 @@ fn validate_stage_plan(
             "configinfo must use Attributes=0 and PartNo=0".to_owned(),
         ));
     }
-    let plain = inflate_raw_bounded(&configinfo.binary_data, MAX_CONFIGINFO_BYTES)?;
+    let plain = inflate_raw_complete(&configinfo.binary_data)?;
     let manifest = validate_configinfo_manifest(&plain)?;
-    let mut content = plan
-        .rows
-        .iter()
-        .filter(|row| row.logical_name != "configinfo")
-        .collect::<Vec<_>>();
+    let mut content = Vec::new();
+    resources::reserve(&mut content, plan.rows.len(), "staged content order")?;
+    content.extend(
+        plan.rows
+            .iter()
+            .filter(|row| row.logical_name != "configinfo"),
+    );
     content.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
     if manifest.entries.len() != content.len() {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
@@ -664,7 +683,7 @@ fn validate_stage_plan(
         )));
     }
     for (entry, row) in manifest.entries.iter().zip(content) {
-        let actual_sha1: [u8; 20] = Sha1::digest(&row.binary_data).into();
+        let actual_sha1 = resources::sha1(&row.binary_data)?;
         if entry.logical_name != row.logical_name || entry.packed_sha1 != actual_sha1 {
             return Err(ExtensionStageError::InvalidConfigInfo(format!(
                 "configinfo mapping for `{}` does not match staged packed content",
@@ -682,20 +701,20 @@ fn estimate_stage_sql_bytes(
     rows: &[ExtensionStageRow],
 ) -> Result<usize, ExtensionStageError> {
     let zipped_hex = snapshot.zipped_info.len().checked_mul(2).ok_or_else(|| {
-        ExtensionStageError::LimitExceeded("SQL script size estimate overflow".to_owned())
+        ExtensionStageError::Resource("SQL script size estimate overflow".to_owned())
     })?;
     let mut estimated = STAGE_SQL_FIXED_OVERHEAD_BYTES
         .checked_add(database.len())
         .and_then(|value| value.checked_add(zipped_hex))
         .ok_or_else(|| {
-            ExtensionStageError::LimitExceeded("SQL script size estimate overflow".to_owned())
+            ExtensionStageError::Resource("SQL script size estimate overflow".to_owned())
         })?;
     for row in rows {
         let quoted_name = row.logical_name.len().checked_mul(2).ok_or_else(|| {
-            ExtensionStageError::LimitExceeded("SQL script size estimate overflow".to_owned())
+            ExtensionStageError::Resource("SQL script size estimate overflow".to_owned())
         })?;
         let binary_hex = row.binary_data.len().checked_mul(2).ok_or_else(|| {
-            ExtensionStageError::LimitExceeded("SQL script size estimate overflow".to_owned())
+            ExtensionStageError::Resource("SQL script size estimate overflow".to_owned())
         })?;
         estimated = estimated
             .checked_add(prefix.len())
@@ -703,13 +722,8 @@ fn estimate_stage_sql_bytes(
             .and_then(|value| value.checked_add(binary_hex))
             .and_then(|value| value.checked_add(512))
             .ok_or_else(|| {
-                ExtensionStageError::LimitExceeded("SQL script size estimate overflow".to_owned())
+                ExtensionStageError::Resource("SQL script size estimate overflow".to_owned())
             })?;
-        if estimated > MAX_STAGE_SQL_SCRIPT_BYTES {
-            return Err(ExtensionStageError::LimitExceeded(format!(
-                "estimated SQL script is {estimated} bytes; maximum is {MAX_STAGE_SQL_SCRIPT_BYTES}"
-            )));
-        }
     }
     Ok(estimated)
 }
@@ -720,29 +734,22 @@ fn validate_content_rows(rows: &[ExtensionStageRow]) -> Result<(), ExtensionStag
             "at least one row is required".to_owned(),
         ));
     }
-    if rows.len() > MAX_STORAGE_ENTRIES {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "{} rows supplied; maximum is {MAX_STORAGE_ENTRIES}",
-            rows.len()
-        )));
-    }
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = std::collections::HashSet::new();
+    names.try_reserve(rows.len()).map_err(|error| {
+        ExtensionStageError::Resource(format!("cannot allocate staging names: {error}"))
+    })?;
     let mut retained_bytes = 0_usize;
     let mut logical_name_units = 0_usize;
     for row in rows {
+        resources::check()?;
         validate_logical_name(&row.logical_name)?;
         logical_name_units = logical_name_units
             .checked_add(row.logical_name.encode_utf16().count())
             .ok_or_else(|| {
-                ExtensionStageError::LimitExceeded(
+                ExtensionStageError::Resource(
                     "aggregate logical-name length overflows usize".to_owned(),
                 )
             })?;
-        if logical_name_units > MAX_AGGREGATE_LOGICAL_NAME_UNITS {
-            return Err(ExtensionStageError::LimitExceeded(format!(
-                "aggregate logical names use {logical_name_units} UTF-16 units; maximum is {MAX_AGGREGATE_LOGICAL_NAME_UNITS}"
-            )));
-        }
         if row.part_no != 0 {
             return Err(ExtensionStageError::InvalidRow(format!(
                 "`{}` has PartNo {}; only evidenced PartNo 0 is supported",
@@ -758,15 +765,8 @@ fn validate_content_rows(rows: &[ExtensionStageRow]) -> Result<(), ExtensionStag
         retained_bytes = retained_bytes
             .checked_add(row.binary_data.len())
             .ok_or_else(|| {
-                ExtensionStageError::LimitExceeded(
-                    "aggregate staged bytes overflow usize".to_owned(),
-                )
+                ExtensionStageError::Resource("aggregate staged bytes overflow usize".to_owned())
             })?;
-        if retained_bytes > MAX_STORAGE_IMAGE_RETAINED_BYTES {
-            return Err(ExtensionStageError::LimitExceeded(format!(
-                "aggregate staged bytes are {retained_bytes}; maximum is {MAX_STORAGE_IMAGE_RETAINED_BYTES}"
-            )));
-        }
     }
     Ok(())
 }
@@ -828,11 +828,15 @@ fn validate_namespaced_lengths(
     rows: &[ExtensionStageRow],
 ) -> Result<(), ExtensionStageError> {
     for row in rows {
-        let file_name = format!("{prefix}__{}", row.logical_name);
-        let units = file_name.encode_utf16().count();
-        if units > 256 {
+        resources::check()?;
+        let units = resources::add(
+            resources::add(prefix.encode_utf16().count(), 2)?,
+            row.logical_name.encode_utf16().count(),
+        )?;
+        if units > SqlExtensionStorageLayout::FILE_NAME_UTF16_UNITS {
             return Err(ExtensionStageError::InvalidRow(format!(
-                "namespaced FileName `{file_name}` uses {units} UTF-16 units; maximum is 256"
+                "namespaced FileName uses {units} UTF-16 units; SQL column maximum is {}",
+                SqlExtensionStorageLayout::FILE_NAME_UTF16_UNITS,
             )));
         }
     }
@@ -840,31 +844,36 @@ fn validate_namespaced_lengths(
 }
 
 fn deflate_raw(bytes: &[u8]) -> Result<Vec<u8>, ExtensionStageError> {
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(bytes).map_err(|error| {
-        ExtensionStageError::InvalidConfigInfo(format!("failed to deflate configinfo: {error}"))
-    })?;
-    encoder.finish().map_err(|error| {
-        ExtensionStageError::InvalidConfigInfo(format!("failed to finish configinfo: {error}"))
-    })
+    fn error(error: io::Error) -> ExtensionStageError {
+        if error.kind() == io::ErrorKind::OutOfMemory {
+            ExtensionStageError::Resource(error.to_string())
+        } else {
+            ExtensionStageError::InvalidConfigInfo(format!(
+                "configinfo compression failed: {error}"
+            ))
+        }
+    }
+    let mut encoder =
+        DeflateEncoder::new(resources::FallibleBytes(Vec::new()), Compression::default());
+    for chunk in bytes.chunks(8192) {
+        resources::check()?;
+        encoder.write_all(chunk).map_err(error)?;
+    }
+    Ok(encoder.finish().map_err(error)?.0)
 }
 
-fn inflate_raw_bounded(bytes: &[u8], maximum: usize) -> Result<Vec<u8>, ExtensionStageError> {
-    use std::io::Read as _;
-
-    let mut decoder = flate2::read::DeflateDecoder::new(bytes).take((maximum as u64) + 1);
-    let mut output = Vec::new();
-    decoder.read_to_end(&mut output).map_err(|error| {
-        ExtensionStageError::InvalidConfigInfo(format!(
-            "configinfo raw-deflate is invalid: {error}"
-        ))
-    })?;
-    if output.len() > maximum {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "inflated configinfo exceeds {maximum} bytes"
-        )));
-    }
-    Ok(output)
+fn inflate_raw_complete(bytes: &[u8]) -> Result<Vec<u8>, ExtensionStageError> {
+    crate::cas::inflate_complete_bytes(bytes, &mut crate::cas::cancellation).map_err(|error| {
+        match error {
+            crate::cas::CasGraphError::Interrupted(reason) => {
+                ExtensionStageError::Interrupted(reason)
+            }
+            crate::cas::CasGraphError::AllocationFailed { resource, reason } => {
+                ExtensionStageError::Resource(format!("cannot allocate {resource}: {reason}"))
+            }
+            other => ExtensionStageError::InvalidConfigInfo(other.to_string()),
+        }
+    })
 }
 
 /// Executes a previously validated stage script: through the built-in
@@ -878,12 +887,7 @@ pub fn execute_configcassave_stage_script(
     allow_non_lab: bool,
 ) -> Result<(), ExtensionStageError> {
     require_write_confirmation(allow_non_lab)?;
-    if script.sql.len() > MAX_STAGE_SQL_SCRIPT_BYTES {
-        return Err(ExtensionStageError::LimitExceeded(format!(
-            "SQL script is {} bytes; maximum is {MAX_STAGE_SQL_SCRIPT_BYTES}",
-            script.sql.len()
-        )));
-    }
+    resources::check()?;
     if sql.user().is_some() != sql.password().is_some() {
         return Err(ExtensionStageError::SafetyGate(
             "SQL user and password must be supplied together".to_owned(),
@@ -1017,13 +1021,26 @@ impl TempSqlScript {
             ));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
-                    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    let write_result = (|| -> Result<(), ExtensionStageError> {
+                        for chunk in bytes.chunks(8192) {
+                            resources::check()?;
+                            file.write_all(chunk)
+                                .map_err(|error| ExtensionStageError::Io(error.to_string()))?;
+                        }
+                        file.sync_all()
+                            .map_err(|error| ExtensionStageError::Io(error.to_string()))
+                    })();
+                    if let Err(error) = write_result {
                         drop(file);
                         let _ = fs::remove_file(&path);
-                        return Err(ExtensionStageError::Io(format!(
-                            "failed to write temporary SQL script {}: {error}",
-                            path.display()
-                        )));
+                        return Err(match error {
+                            ExtensionStageError::Interrupted(_)
+                            | ExtensionStageError::Resource(_) => error,
+                            other => ExtensionStageError::Io(format!(
+                                "failed to write temporary SQL script {}: {other}",
+                                path.display()
+                            )),
+                        });
                     }
                     return Ok(Self { path });
                 }
@@ -1052,12 +1069,21 @@ impl Drop for TempSqlScript {
     }
 }
 
-fn split_top_level_records(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
+fn split_top_level_records<'a>(
+    value: &'a str,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<&'a str>, ExtensionStageError> {
     let mut records = Vec::new();
     let bytes = value.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
+        if index.is_multiple_of(8192) {
+            check().map_err(ExtensionStageError::Interrupted)?;
+        }
         while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b',') {
+            if index.is_multiple_of(8192) {
+                check().map_err(ExtensionStageError::Interrupted)?;
+            }
             index += 1;
         }
         if index == bytes.len() {
@@ -1072,16 +1098,20 @@ fn split_top_level_records(value: &str) -> Result<Vec<&str>, ExtensionStageError
         let mut depth = 0_usize;
         let mut quoted = false;
         while index < bytes.len() {
+            if index.is_multiple_of(8192) {
+                check().map_err(ExtensionStageError::Interrupted)?;
+            }
             match bytes[index] {
                 b'"' if quoted && bytes.get(index + 1) == Some(&b'"') => index += 1,
                 b'"' => quoted = !quoted,
-                b'{' if !quoted => depth += 1,
+                b'{' if !quoted => depth = resources::add(depth, 1)?,
                 b'}' if !quoted => {
                     depth = depth.checked_sub(1).ok_or_else(|| {
                         ExtensionStageError::InvalidConfigInfo("unbalanced braces".to_owned())
                     })?;
                     if depth == 0 {
                         index += 1;
+                        resources::reserve(&mut records, 1, "manifest record fields")?;
                         records.push(&value[start..index]);
                         break;
                     }
@@ -1099,7 +1129,10 @@ fn split_top_level_records(value: &str) -> Result<Vec<&str>, ExtensionStageError
     Ok(records)
 }
 
-fn split_braced_fields(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
+fn split_braced_fields<'a>(
+    value: &'a str,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<&'a str>, ExtensionStageError> {
     let value = value.trim();
     let inner = value
         .strip_prefix('{')
@@ -1112,16 +1145,20 @@ fn split_braced_fields(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
     let mut quoted = false;
     let mut index = 0;
     while index < bytes.len() {
+        if index.is_multiple_of(8192) {
+            check().map_err(ExtensionStageError::Interrupted)?;
+        }
         match bytes[index] {
             b'"' if quoted && bytes.get(index + 1) == Some(&b'"') => index += 1,
             b'"' => quoted = !quoted,
-            b'{' if !quoted => depth += 1,
+            b'{' if !quoted => depth = resources::add(depth, 1)?,
             b'}' if !quoted => {
                 depth = depth.checked_sub(1).ok_or_else(|| {
                     ExtensionStageError::InvalidConfigInfo("unbalanced braces".to_owned())
                 })?
             }
             b',' if !quoted && depth == 0 => {
+                resources::reserve(&mut fields, 1, "manifest fields")?;
                 fields.push(&inner[start..index]);
                 start = index + 1;
             }
@@ -1134,6 +1171,7 @@ fn split_braced_fields(value: &str) -> Result<Vec<&str>, ExtensionStageError> {
             "unterminated nested value".to_owned(),
         ));
     }
+    resources::reserve(&mut fields, 1, "manifest fields")?;
     fields.push(&inner[start..]);
     Ok(fields)
 }
@@ -1150,17 +1188,24 @@ fn parse_count(value: &str) -> Result<usize, ExtensionStageError> {
     })
 }
 
-fn parse_quoted(value: &str) -> Option<String> {
-    let inner = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+fn parse_quoted(value: &str) -> Result<Option<String>, ExtensionStageError> {
+    let Some(inner) = value
+        .trim()
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return Ok(None);
+    };
     let mut output = String::new();
+    resources::reserve_text(&mut output, inner.len(), "manifest logical name")?;
     let mut chars = inner.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '"' && chars.next_if_eq(&'"').is_none() {
-            return None;
+            return Ok(None);
         }
         output.push(ch);
     }
-    Some(output)
+    Ok(Some(output))
 }
 
 fn quote_ident(value: &str) -> Result<String, ExtensionStageError> {
@@ -1182,7 +1227,7 @@ fn quote_string(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         write!(output, "{byte:02X}").expect("writing to String cannot fail");
@@ -1194,20 +1239,20 @@ fn encode_base64(bytes: &[u8]) -> String {
     ibcmd_1c_text::encode_base64(bytes)
 }
 
-fn decode_base64_mime(value: &str) -> Option<Vec<u8>> {
-    ibcmd_1c_text::decode_base64_mime_lenient(value.trim())
-}
+#[cfg(test)]
+mod size_policy_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha1::{Digest, Sha1};
 
-    const EXTENSION_ID: [u8; 16] = [
+    pub(super) const EXTENSION_ID: [u8; 16] = [
         0x87, 0x80, 0x10, 0x7b, 0x44, 0xa2, 0x85, 0x8a, 0x11, 0xe8, 0x07, 0x73, 0x34, 0x7e, 0xea,
         0x01,
     ];
 
-    fn identity() -> ConfigInfoIdentity {
+    pub(super) fn identity() -> ConfigInfoIdentity {
         ConfigInfoIdentity {
             storage_format: 80_321,
             configuration_id: Uuid::parse_str("6a5f6dac-3040-4142-b853-482f745e1e4b").unwrap(),
@@ -1215,7 +1260,7 @@ mod tests {
         }
     }
 
-    fn content_rows() -> Vec<ExtensionStageRow> {
+    pub(super) fn content_rows() -> Vec<ExtensionStageRow> {
         vec![
             ExtensionStageRow::new("efc14f05-e4ab-4235-8c63-9082143c3ca9", vec![2, 3]),
             ExtensionStageRow::new("6a5f6dac-3040-4142-b853-482f745e1e4b", vec![1]),
@@ -1475,41 +1520,30 @@ mod tests {
     }
 
     #[test]
-    fn bounds_descriptor_registry_blob_and_sql_script_before_encoding() {
-        let mut too_large_identity = identity();
-        too_large_identity.descriptor = vec![0; MAX_CONFIGINFO_DESCRIPTOR_BYTES + 1];
-        assert!(matches!(
-            generate_configinfo_manifest(&too_large_identity, &content_rows()),
-            Err(ExtensionStageError::LimitExceeded(reason)) if reason.contains("descriptor")
-        ));
-
+    fn explicit_manifest_quota_is_separate_from_normal_output_sizing() {
+        let mut large_identity = identity();
+        large_identity.descriptor = vec![0; MAX_CONFIGINFO_DESCRIPTOR_BYTES + 1];
+        let plain = generate_configinfo_manifest(&large_identity, &content_rows()).unwrap();
+        assert!(matches!(validate_configinfo_manifest_bounded(&plain),
+            Err(ExtensionStageError::LimitExceeded(reason)) if reason.contains("descriptor")));
         let snapshot = ExtensionRegistrySnapshot {
             extension_id: EXTENSION_ID,
             version: [0; 8],
-            zipped_info: vec![0; MAX_EXTENSION_ZIPPED_INFO_BYTES + 1],
+            zipped_info: vec![0; 4001],
         };
         let plan = prepare_extension_stage(EXTENSION_ID, &identity(), content_rows()).unwrap();
-        assert!(matches!(
-            build_configcassave_stage_sql("lab", &snapshot, &plan, false, true),
-            Err(ExtensionStageError::LimitExceeded(reason)) if reason.contains("_ExtensionZippedInfo")
-        ));
-
-        let large_row =
-            ExtensionStageRow::new("large", vec![0; MAX_STAGE_SQL_SCRIPT_BYTES / 2 + 1]);
-        let bounded_snapshot = ExtensionRegistrySnapshot {
-            extension_id: EXTENSION_ID,
-            version: [0; 8],
-            zipped_info: vec![],
-        };
-        assert!(matches!(
+        assert!(build_configcassave_stage_sql("lab", &snapshot, &plan, false, true).is_ok());
+        let large_row = ExtensionStageRow::new("large", vec![0; 32 * 1024 * 1024 / 2 + 1]);
+        assert!(
             estimate_stage_sql_bytes(
                 "lab",
-                &bounded_snapshot,
+                &snapshot,
                 &extension_namespace_prefix(EXTENSION_ID),
                 &[large_row]
-            ),
-            Err(ExtensionStageError::LimitExceeded(reason)) if reason.contains("estimated SQL script")
-        ));
+            )
+            .unwrap()
+                > 32 * 1024 * 1024
+        );
     }
 
     #[test]

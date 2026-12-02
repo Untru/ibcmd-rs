@@ -3,6 +3,16 @@
 
 pub struct ExtensionRegistryLayout;
 
+/// SQL column widths read from three existing native catalogs. `max_length`
+/// is bytes for NVARCHAR: FileName256bytes=128UTF16, ExtName510bytes=255UTF16.
+/// ExtensionZippedInfo is VARBINARY(MAX), not a 4000-byte field.
+pub struct SqlExtensionStorageLayout;
+
+impl SqlExtensionStorageLayout {
+    pub const FILE_NAME_UTF16_UNITS: usize = 128;
+    pub const EXTENSION_NAME_UTF16_UNITS: usize = 255;
+}
+
 pub struct ExtensionServiceIndex {
     pub name: &'static str,
     pub unique: bool,

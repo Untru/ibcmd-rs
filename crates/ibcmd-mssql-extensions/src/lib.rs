@@ -12,6 +12,7 @@
 pub mod cas;
 pub mod mssql_extension_stage;
 pub mod registry;
+mod resources;
 
 // The crate behind the root facade the moved code names by its root path
 // (`crate::sql::…`); the root re-exports it, so the path names the same

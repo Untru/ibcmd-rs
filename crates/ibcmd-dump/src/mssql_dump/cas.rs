@@ -9,9 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use ibcmd_core::storage::{
-    MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES, StorageImage, StorageKey, StorageName,
-};
+use ibcmd_core::storage::{StorageImage, StorageKey, StorageName};
 
 use super::config_rows::BinaryConfigRow;
 use super::fetch::{
@@ -19,8 +17,8 @@ use super::fetch::{
     split_selected_file_names_for_bcp_query,
 };
 use crate::sql::{SqlBackend, SqlExec};
-
-const MAX_CAS_FETCH_PHYSICAL_ROWS: usize = MAX_STORAGE_ENTRIES;
+#[cfg(test)]
+use ibcmd_core::storage::MAX_STORAGE_ENTRIES;
 
 /// A supported physical MSSQL configuration storage table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,12 +44,12 @@ impl MssqlStorageTable {
     }
 }
 
+#[cfg(test)]
+use ibcmd_mssql_extensions::cas::checked_budget_add;
+use ibcmd_mssql_extensions::cas::validate_content_hash;
 pub use ibcmd_mssql_extensions::cas::{
     CasGraphError, CasHash, CasManifest, CasManifestEntry, CasStorageRow,
     resolve_cas_storage_image, resolve_cas_storage_image_with_origin,
-};
-use ibcmd_mssql_extensions::cas::{
-    MAX_CAS_FETCH_PACKED_BYTES, MAX_CAS_MANIFEST_BYTES, checked_budget_add, validate_content_hash,
 };
 
 fn cas_row_from_binary(row: BinaryConfigRow) -> std::result::Result<CasStorageRow, CasGraphError> {
@@ -124,7 +122,7 @@ pub fn fetch_cas_storage_image_layered(
         Some(row) => row,
         None => {
             let root_names = BTreeSet::from([root_hash.to_hex()]);
-            preflight_cas_fetch(sql, database, table, &root_names, MAX_CAS_MANIFEST_BYTES)?;
+            preflight_cas_fetch(sql, database, table, &root_names)?;
             let root_rows = fetch_binary_rows(sql, database, table.sql_name(), &root_names, false)?;
             let root_rows = root_rows
                 .into_iter()
@@ -151,13 +149,7 @@ pub fn fetch_cas_storage_image_layered(
     let child_rows = if child_names.is_empty() {
         Vec::new()
     } else {
-        preflight_cas_fetch(
-            sql,
-            database,
-            table,
-            &child_names,
-            MAX_CAS_FETCH_PACKED_BYTES,
-        )?;
+        preflight_cas_fetch(sql, database, table, &child_names)?;
         fetch_binary_rows(sql, database, table.sql_name(), &child_names, false)?
     };
     let mut rows = vec![root_row];
@@ -189,7 +181,6 @@ fn preflight_cas_fetch(
     database: &str,
     table: MssqlStorageTable,
     selected_hashes: &BTreeSet<String>,
-    maximum_packed_bytes: usize,
 ) -> Result<()> {
     if selected_hashes.is_empty() {
         return Ok(());
@@ -235,24 +226,18 @@ fn preflight_cas_fetch(
                 parse_cas_fetch_stats(&stdout)?
             }
         };
-        total.physical_rows = checked_budget_add(
-            total.physical_rows,
-            batch.physical_rows,
-            MAX_CAS_FETCH_PHYSICAL_ROWS,
-            "CAS physical rows",
-        )?;
-        total.logical_rows = checked_budget_add(
-            total.logical_rows,
-            batch.logical_rows,
-            MAX_STORAGE_ENTRIES,
-            "CAS logical rows",
-        )?;
-        total.packed_bytes = checked_budget_add(
-            total.packed_bytes,
-            batch.packed_bytes,
-            maximum_packed_bytes,
-            "CAS BCP packed bytes",
-        )?;
+        total.physical_rows = total
+            .physical_rows
+            .checked_add(batch.physical_rows)
+            .context("actual CAS physical row count overflows usize")?;
+        total.logical_rows = total
+            .logical_rows
+            .checked_add(batch.logical_rows)
+            .context("actual CAS logical row count overflows usize")?;
+        total.packed_bytes = total
+            .packed_bytes
+            .checked_add(batch.packed_bytes)
+            .context("actual CAS packed byte count overflows usize")?;
     }
     if total.logical_rows != selected_hashes.len() {
         return Err(CasGraphError::MissingPreflightRows {
@@ -325,12 +310,12 @@ fn preflight_manifest_names(manifest: &CasManifest) -> std::result::Result<(), C
     for entry in manifest.entries() {
         StorageName::new(&entry.logical_name)?;
         StorageKey::new(&entry.logical_name)?;
-        retained_name_bytes = checked_budget_add(
-            retained_name_bytes,
-            entry.logical_name.len().saturating_mul(2),
-            MAX_STORAGE_IMAGE_RETAINED_BYTES,
-            "CAS manifest logical-name bytes",
-        )?;
+        retained_name_bytes = entry
+            .logical_name
+            .len()
+            .checked_mul(2)
+            .and_then(|increment| retained_name_bytes.checked_add(increment))
+            .ok_or(ibcmd_core::storage::StorageBuildError::RetainedByteCountOverflow)?;
     }
     Ok(())
 }
@@ -396,8 +381,7 @@ mod tests {
                 begin_subprocess_journal("<password-source:none>", "fake", "db", None).unwrap();
             let hashes = BTreeSet::from(["e1a4957cd700e47cea9ad20e66d489f9e5b0bac2".to_owned()]);
             assert!(
-                preflight_cas_fetch(&sql, "db", MssqlStorageTable::ConfigCas, &hashes, 1024)
-                    .is_err()
+                preflight_cas_fetch(&sql, "db", MssqlStorageTable::ConfigCas, &hashes).is_err()
             );
             let calls = current_subprocess_calls();
             assert_eq!(calls.len(), 1);
@@ -565,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_manifest_above_core_entry_limit_before_mapping_allocation() {
+    fn rejects_incomplete_manifest_by_actual_fields_before_mapping_allocation() {
         let root = row(format!(
             "{{0,{{216,0,{{80324,0}}}}}},{{2,00000000-0000-0000-0000-000000000000,}},{{{}}}",
             MAX_STORAGE_ENTRIES + 1
@@ -574,7 +558,7 @@ mod tests {
         assert!(matches!(
             resolve_cas_storage_image(root.hash, vec![root.clone()]),
             Err(CasGraphError::InvalidManifest(reason))
-                if reason.contains("maximum")
+                if reason.contains("mapping fields")
         ));
     }
 

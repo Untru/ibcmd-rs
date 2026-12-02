@@ -1146,22 +1146,51 @@ pub fn fetch_extension_activation_rows(
     max_rows: usize,
     max_total_bytes: u64,
 ) -> Result<Vec<ibcmd_mssql_live::mssql_main_activation::MainStorageRow>> {
-    fetch::fetch_exact_prefix_rows(sql, database, table, prefix, max_rows, max_total_bytes)?
-        .into_iter()
-        .map(|row| {
-            let data_size = u64::try_from(row.data_size)
-                .with_context(|| format!("negative DataSize for {table}.{}", row.file_name))?;
-            Ok(ibcmd_mssql_live::mssql_main_activation::MainStorageRow {
-                file_name: row.file_name,
-                part_no: row.part_no,
-                creation: row.creation,
-                modified: row.modified,
-                attributes: row.attributes,
-                data_size,
-                binary_data: row.binary,
-            })
-        })
-        .collect()
+    activation_storage_rows(fetch::fetch_exact_prefix_rows(
+        sql,
+        database,
+        table,
+        prefix,
+        max_rows,
+        max_total_bytes,
+    )?)
+}
+
+/// Complete selected-prefix capture without an implicit caller resource quota.
+/// The same header/binary/header binding and checked physical facts are used.
+#[doc(hidden)]
+pub fn fetch_extension_activation_rows_unbounded(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    prefix: &str,
+) -> Result<Vec<ibcmd_mssql_live::mssql_main_activation::MainStorageRow>> {
+    activation_storage_rows(fetch::fetch_exact_prefix_rows_unbounded(
+        sql, database, table, prefix,
+    )?)
+}
+
+fn activation_storage_rows(
+    rows: Vec<fetch::ExactStorageRow>,
+) -> Result<Vec<ibcmd_mssql_live::mssql_main_activation::MainStorageRow>> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(rows.len())
+        .context("cannot allocate exact extension capture")?;
+    for row in rows {
+        let data_size = u64::try_from(row.data_size)
+            .with_context(|| format!("negative DataSize for {}", row.file_name))?;
+        output.push(ibcmd_mssql_live::mssql_main_activation::MainStorageRow {
+            file_name: row.file_name,
+            part_no: row.part_no,
+            creation: row.creation,
+            modified: row.modified,
+            attributes: row.attributes,
+            data_size,
+            binary_data: row.binary,
+        });
+    }
+    Ok(output)
 }
 
 #[doc(hidden)]

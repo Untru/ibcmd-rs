@@ -1033,6 +1033,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "ibcmd-1c-text",
+ "ibcmd-cancel",
  "ibcmd-core",
  "ibcmd-schema",
  "ibcmd-sql",

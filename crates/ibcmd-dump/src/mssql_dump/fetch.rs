@@ -360,6 +360,10 @@ fn finish_client_request(entry: usize, passed: bool) -> Result<()> {
 fn read_row_parts(client: &dyn SqlClient, query: &str) -> Result<Vec<BinaryConfigRow>> {
     let mut parts = Vec::new();
     client.read_rows(query, &[], &mut |mut row| {
+        ibcmd_cancel::check()?;
+        parts
+            .try_reserve(1)
+            .context("cannot allocate binary row parts")?;
         let part_no = row.i64(1)?;
         parts.push(BinaryConfigRow {
             file_name: row.take_text(0)?,
@@ -1493,7 +1497,9 @@ pub(super) fn assemble_config_rows(chunks: Vec<ConfigChunkRow>) -> Result<Vec<Co
                 chunk.chunk_index
             );
         }
-        *expected += 1;
+        *expected = expected
+            .checked_add(1)
+            .context("physical PartNo exceeds its i32 representation")?;
 
         parts
             .entry(key)
@@ -1522,7 +1528,9 @@ pub(super) fn assemble_config_rows(chunks: Vec<ConfigChunkRow>) -> Result<Vec<Co
                 part.part_no
             );
         }
-        *expected += 1;
+        *expected = expected
+            .checked_add(1)
+            .context("physical PartNo exceeds its i32 representation")?;
 
         rows.entry(part.file_name.clone())
             .and_modify(|row| {
@@ -1579,7 +1587,19 @@ pub(super) fn parse_bcp_native_config_rows(bytes: &[u8]) -> Result<Vec<BinaryCon
         if binary_len < 0 {
             bail!("unexpected NULL BinaryData in bcp row {file_name}");
         }
-        let binary = read_bytes(bytes, &mut offset, binary_len as usize)?.to_vec();
+        let binary_len =
+            usize::try_from(binary_len).context("BCP binary length is not addressable")?;
+        let source = read_bytes(bytes, &mut offset, binary_len)?;
+        let mut binary = Vec::new();
+        binary
+            .try_reserve_exact(binary_len)
+            .context("cannot allocate BCP binary payload")?;
+        for chunk in source.chunks(8192) {
+            ibcmd_cancel::check()?;
+            binary.extend_from_slice(chunk);
+        }
+        rows.try_reserve(1)
+            .context("cannot allocate BCP binary rows")?;
         rows.push(BinaryConfigRow {
             file_name,
             part_no,
@@ -1605,21 +1625,31 @@ pub(super) fn assemble_binary_config_rows(
                 part.part_no
             );
         }
-        *expected += 1;
+        *expected = expected
+            .checked_add(1)
+            .context("physical PartNo exceeds its i32 representation")?;
 
-        rows.entry(part.file_name.clone())
-            .and_modify(|row| {
+        ibcmd_cancel::check()?;
+        match rows.entry(part.file_name.clone()) {
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let row = slot.get_mut();
                 if row.data_size != part.data_size {
                     row.data_size = part.data_size;
                 }
+                row.binary
+                    .try_reserve(part.binary.len())
+                    .context("cannot allocate assembled binary row")?;
                 row.binary.extend_from_slice(&part.binary);
-            })
-            .or_insert_with(|| BinaryConfigRow {
-                file_name: part.file_name,
-                part_no: 0,
-                data_size: part.data_size,
-                binary: part.binary,
-            });
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(BinaryConfigRow {
+                    file_name: part.file_name,
+                    part_no: 0,
+                    data_size: part.data_size,
+                    binary: part.binary,
+                });
+            }
+        }
     }
 
     for row in rows.values() {
@@ -1633,7 +1663,12 @@ pub(super) fn assemble_binary_config_rows(
         }
     }
 
-    Ok(rows.into_values().collect())
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(rows.len())
+        .context("cannot allocate assembled row order")?;
+    output.extend(rows.into_values());
+    Ok(output)
 }
 
 pub(super) fn read_bytes<'a>(bytes: &'a [u8], offset: &mut usize, len: usize) -> Result<&'a [u8]> {
@@ -1887,6 +1922,91 @@ mod activation_capture_tests {
             assert!(!query.contains("_dynupdate_"));
         }
     }
+
+    #[test]
+    fn unbounded_prefix_capture_exceeds_the_former_row_quota_with_exact_guards() {
+        let headers = (0..100_001)
+            .map(|n| {
+                let mut row = header(b"ABC", 17, "4026-10-01 01:02:04.007");
+                row.values[0] = SqlValue::Text(format!("cas_{n:06}"));
+                row
+            })
+            .collect::<Vec<_>>();
+        let mut replies = vec![headers.clone()];
+        for chunk in headers.chunks(64) {
+            replies.push(
+                chunk
+                    .iter()
+                    .map(|h| {
+                        let mut row = binary(b"ABC");
+                        row.values[0] = h.values[0].clone();
+                        row
+                    })
+                    .collect(),
+            );
+        }
+        replies.push(headers);
+        let (sql, calls) = capture(replies);
+        let rows = fetch_exact_prefix_rows_unbounded(&sql, "db", "ConfigCASSave", "cas_").unwrap();
+        assert_eq!(rows.len(), 100_001);
+        assert!(
+            rows.iter()
+                .all(|row| row.binary == b"ABC" && row.attributes == 17)
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2 + 100_001_usize.div_ceil(64));
+        assert!(
+            calls
+                .iter()
+                .filter(|query| query.contains("AS file_name"))
+                .all(|query| !query.contains("TOP ("))
+        );
+    }
+
+    #[test]
+    fn unbounded_prefix_capture_keeps_aba_header_drift_and_prefix_refusals() {
+        let mut h = header(b"ABC", 17, "4026-10-01 01:02:04.007");
+        h.values[0] = SqlValue::Text("cas_root".into());
+        let mut b = binary(b"XYZ");
+        b.values[0] = h.values[0].clone();
+        let (sql, _) = capture(vec![vec![h.clone()], vec![b], vec![h.clone()]]);
+        assert!(fetch_exact_prefix_rows_unbounded(&sql, "db", "ConfigCASSave", "cas_").is_err());
+        let mut after = h.clone();
+        after.values[4] = SqlValue::Text("4026-10-01 01:02:05.007".into());
+        let mut b = binary(b"ABC");
+        b.values[0] = h.values[0].clone();
+        let (sql, _) = capture(vec![vec![h], vec![b], vec![after]]);
+        assert!(fetch_exact_prefix_rows_unbounded(&sql, "db", "ConfigCASSave", "cas_").is_err());
+        let h = header(b"ABC", 17, "4026-10-01 01:02:04.007");
+        let (sql, _) = capture(vec![vec![h.clone()], vec![binary(b"ABC")], vec![h]]);
+        assert!(
+            fetch_exact_prefix_rows_unbounded(&sql, "db", "ConfigCASSave", "cas_")
+                .unwrap_err()
+                .to_string()
+                .contains("unrelated row")
+        );
+    }
+
+    #[test]
+    fn unbounded_capture_refuses_actual_byte_sum_overflow_before_binary_reads() {
+        let headers = (0..3)
+            .map(|n| {
+                let mut h = header(b"ABC", 17, "4026-10-01 01:02:04.007");
+                h.values[0] = SqlValue::Text(format!("cas_{n}"));
+                h.values[5] = SqlValue::Int(i64::MAX);
+                h.values[6] = SqlValue::Int(i64::MAX);
+                h
+            })
+            .collect();
+        let (sql, calls) = capture(vec![headers]);
+        assert!(
+            fetch_exact_prefix_rows_unbounded(&sql, "db", "ConfigCASSave", "cas_")
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1912,14 +2032,21 @@ fn read_activation_headers(
     database: &str,
     table: &str,
     filter: &str,
-    budget: ActivationCaptureBudget,
+    budget: impl Into<Option<ActivationCaptureBudget>>,
 ) -> Result<Vec<ActivationHeader>> {
+    let budget = budget.into();
+    let top = match budget {
+        Some(budget) => format!(
+            "TOP ({}) ",
+            budget
+                .rows
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("activation row budget overflow"))?
+        ),
+        None => String::new(),
+    };
     let query = format!(
-        "SET NOCOUNT ON; SELECT TOP ({}) FileName AS file_name,PartNo,CONVERT(int,Attributes),CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),CONVERT(varchar(64),HASHBYTES('SHA2_256',BinaryData),2) FROM {} {filter} ORDER BY FileName,PartNo;",
-        budget
-            .rows
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("activation row budget overflow"))?,
+        "SET NOCOUNT ON; SELECT {top}FileName AS file_name,PartNo,CONVERT(int,Attributes),CONVERT(varchar(27),Creation,121),CONVERT(varchar(27),Modified,121),CONVERT(bigint,DataSize),CONVERT(bigint,DATALENGTH(BinaryData)),CONVERT(varchar(64),HASHBYTES('SHA2_256',BinaryData),2) FROM {} {filter} ORDER BY FileName,PartNo;",
         qualified_storage_table(database, table),
     );
     if offline_rows::active().is_some() {
@@ -1930,22 +2057,25 @@ fn read_activation_headers(
     }
     let fields: Vec<Vec<String>> = match sql.backend() {
         SqlBackend::Client(client) => journal_client_request(sql, &query, || {
-            client
-                .query_rows(&query, &[])?
-                .into_iter()
-                .map(|mut row| {
-                    Ok(vec![
-                        row.take_text(0)?,
-                        row.i64(1)?.to_string(),
-                        row.i64(2)?.to_string(),
-                        row.take_text(3)?,
-                        row.take_text(4)?,
-                        row.i64(5)?.to_string(),
-                        row.i64(6)?.to_string(),
-                        row.take_text(7)?,
-                    ])
-                })
-                .collect::<Result<Vec<_>>>()
+            let mut fields = Vec::new();
+            client.read_rows(&query, &[], &mut |mut row| {
+                ibcmd_cancel::check()?;
+                fields
+                    .try_reserve(1)
+                    .context("cannot allocate captured header fields")?;
+                fields.push(vec![
+                    row.take_text(0)?,
+                    row.i64(1)?.to_string(),
+                    row.i64(2)?.to_string(),
+                    row.take_text(3)?,
+                    row.take_text(4)?,
+                    row.i64(5)?.to_string(),
+                    row.i64(6)?.to_string(),
+                    row.take_text(7)?,
+                ]);
+                Ok(())
+            })?;
+            Ok(fields)
         })?,
         SqlBackend::Tools(tools) => {
             let text = run_sql_capture_tsv_with_policy(
@@ -1971,15 +2101,24 @@ fn read_activation_headers(
 
 fn parse_activation_headers(
     fields: Vec<Vec<String>>,
-    budget: ActivationCaptureBudget,
+    budget: impl Into<Option<ActivationCaptureBudget>>,
 ) -> Result<Vec<ActivationHeader>> {
-    if fields.len() > budget.rows {
+    let budget = budget.into();
+    if let Some(budget) = budget
+        && fields.len() > budget.rows
+    {
         bail!("activation row count exceeds {}", budget.rows);
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.try_reserve(fields.len())
+        .context("cannot allocate captured header identities")?;
     let mut total = 0_u64;
-    let mut headers = Vec::with_capacity(fields.len());
+    let mut headers = Vec::new();
+    headers
+        .try_reserve_exact(fields.len())
+        .context("cannot allocate captured headers")?;
     for fields in fields {
+        ibcmd_cancel::check()?;
         if fields.len() != 8 {
             bail!("unexpected activation header shape");
         }
@@ -1994,13 +2133,16 @@ fn parse_activation_headers(
         if !seen.insert(name.to_lowercase()) {
             bail!("duplicate activation row {name}");
         }
-        if size < 0 || size != length || size as u64 > budget.row_bytes {
+        if size < 0 || size != length || budget.is_some_and(|budget| size as u64 > budget.row_bytes)
+        {
             bail!("activation row {name} has an invalid or oversized binary length");
         }
         total = total
             .checked_add(size as u64)
             .ok_or_else(|| anyhow!("activation byte budget overflow"))?;
-        if total > budget.total_bytes {
+        if let Some(budget) = budget
+            && total > budget.total_bytes
+        {
             bail!("activation data exceeds {} bytes", budget.total_bytes);
         }
         if fields[3].is_empty() || fields[4].is_empty() {
@@ -2042,15 +2184,24 @@ fn bind_activation_binary(
         .iter()
         .map(|row| (row.name.clone(), row))
         .collect::<BTreeMap<_, _>>();
-    let mut output = Vec::with_capacity(headers.len());
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(headers.len())
+        .context("cannot allocate exact captured rows")?;
     for row in rows {
+        ibcmd_cancel::check()?;
         let header = expected
             .remove(&row.file_name)
             .ok_or_else(|| anyhow!("unexpected activation binary row"))?;
+        let mut digest = Sha256::new();
+        for chunk in row.binary.chunks(8192) {
+            ibcmd_cancel::check()?;
+            digest.update(chunk);
+        }
         if row.part_no != header.part
             || row.data_size != header.size
             || row.binary.len() as i64 != header.size
-            || Sha256::digest(&row.binary).as_slice() != header.digest
+            || digest.finalize().as_slice() != header.digest
         {
             bail!("activation row {} changed during capture", row.file_name);
         }
@@ -2075,15 +2226,20 @@ fn fetch_bound_activation_rows(
     database: &str,
     table: &str,
     filter: &str,
-    budget: ActivationCaptureBudget,
+    budget: impl Into<Option<ActivationCaptureBudget>>,
 ) -> Result<Vec<ExactStorageRow>> {
+    let budget = budget.into();
     let headers = read_activation_headers(sql, database, table, filter, budget)?;
     if headers.is_empty() {
         return Ok(Vec::new());
     }
-    let mut all_rows = Vec::with_capacity(headers.len());
+    let mut all_rows = Vec::new();
+    all_rows
+        .try_reserve_exact(headers.len())
+        .context("cannot allocate captured binary rows")?;
     // Bound SQL expression size even for larger extension namespace budgets.
     for chunk in headers.chunks(64) {
+        ibcmd_cancel::check()?;
         let selected = chunk
             .iter()
             .map(|row| row.name.clone())
@@ -2194,6 +2350,35 @@ pub(super) fn fetch_exact_prefix_rows(
     max_rows: usize,
     max_total_bytes: u64,
 ) -> Result<Vec<ExactStorageRow>> {
+    fetch_prefix_rows_with_policy(
+        sql,
+        database,
+        table,
+        prefix,
+        Some(ActivationCaptureBudget {
+            rows: max_rows,
+            row_bytes: max_total_bytes,
+            total_bytes: max_total_bytes,
+        }),
+    )
+}
+
+pub(super) fn fetch_exact_prefix_rows_unbounded(
+    sql: &SqlExec,
+    database: &str,
+    table: &str,
+    prefix: &str,
+) -> Result<Vec<ExactStorageRow>> {
+    fetch_prefix_rows_with_policy(sql, database, table, prefix, None)
+}
+
+fn fetch_prefix_rows_with_policy(
+    sql: &SqlExec,
+    database: &str,
+    table: &str,
+    prefix: &str,
+    budget: Option<ActivationCaptureBudget>,
+) -> Result<Vec<ExactStorageRow>> {
     let escaped = prefix
         .replace('~', "~~")
         .replace('%', "~%")
@@ -2202,17 +2387,7 @@ pub(super) fn fetch_exact_prefix_rows(
         "WHERE FileName LIKE N'{}%' ESCAPE N'~'",
         quote_string(&escaped)
     );
-    let rows = fetch_bound_activation_rows(
-        sql,
-        database,
-        table,
-        &filter,
-        ActivationCaptureBudget {
-            rows: max_rows,
-            row_bytes: max_total_bytes,
-            total_bytes: max_total_bytes,
-        },
-    )?;
+    let rows = fetch_bound_activation_rows(sql, database, table, &filter, budget)?;
     if rows.iter().any(|row| !row.file_name.starts_with(prefix)) {
         bail!("exact-prefix query returned an unrelated row");
     }

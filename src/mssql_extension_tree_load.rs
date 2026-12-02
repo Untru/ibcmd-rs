@@ -17,11 +17,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(test)]
 use ibcmd_core::limits::ResourceLimits;
-use ibcmd_core::storage::{StorageEntry, StorageImage};
+use ibcmd_core::storage::StorageImage;
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
-use crate::load::compiled::{compile_edit, is_dropped, new_entry, with_payload};
+use crate::load::compiled::{
+    compile_edit, is_dropped, new_owned_entry as new_entry, with_owned_payload as with_payload,
+};
 use crate::load::{TreeDiff, keys_by_output, relative_files};
 use crate::mssql_extension_stage::ExtensionStageRow;
 use crate::sql::SqlExec;
@@ -671,8 +674,22 @@ fn proposed_image(
     dropped: &BTreeSet<String>,
 ) -> Result<StorageImage> {
     let base = active.entries();
-    let mut entries: Vec<StorageEntry> = Vec::with_capacity(base.len() + rows.len());
-    let mut placed = BTreeSet::new();
+    let mut entries = Vec::new();
+    let capacity = base
+        .len()
+        .checked_add(rows.len())
+        .context("proposed entry count overflows usize")?;
+    entries
+        .try_reserve_exact(capacity)
+        .context("cannot allocate proposed extension entries")?;
+    let mut storage_check = || {
+        crate::cancel::check()
+            .map_err(|error| ibcmd_core::storage::StorageBuildError::Interrupted(error.to_string()))
+    };
+    let mut placed = std::collections::HashSet::new();
+    placed
+        .try_reserve(rows.len())
+        .context("cannot allocate proposed entry identities")?;
     for entry in base {
         let key = entry.logical_key().as_str();
         if is_dropped(dropped, key) {
@@ -681,28 +698,21 @@ fn proposed_image(
         match rows.get(key) {
             Some(packed) => {
                 entries.push(with_payload(entry, packed)?);
-                placed.insert(key.to_owned());
+                placed.insert(key);
             }
-            None => entries.push(entry.clone()),
+            None => entries.push(entry.try_clone_owned(&mut storage_check)?),
         }
     }
     let template = base
         .first()
         .context("the active image has no entries to take an element header from")?;
     for (key, packed) in rows {
-        if !placed.contains(key) && !is_dropped(dropped, key) {
+        if !placed.contains(key.as_str()) && !is_dropped(dropped, key) {
             entries.push(new_entry(template, key, packed)?);
         }
     }
-    let total = entries
-        .iter()
-        .map(|entry| entry.packed_payload().len() as u64)
-        .sum::<u64>();
-    StorageImage::with_retained_byte_limit(
-        entries,
-        ResourceLimits::for_input_bytes(total).max_retained_bytes_usize(),
-    )
-    .context("the proposed extension image is not valid")
+    StorageImage::from_owned_entries(entries, &mut storage_check)
+        .context("the proposed extension image is not valid")
 }
 
 /// What the proposed image must export to: the tree, and -- for a load

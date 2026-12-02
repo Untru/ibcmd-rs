@@ -655,18 +655,46 @@ fn without_versions_entries(packed: &[u8], gone: impl Fn(&str) -> bool) -> Resul
     crate::module_blob::deflate_raw(rewritten.as_bytes())
 }
 
-fn payloads(packed: &[u8]) -> Result<StoragePayloads> {
-    let unpacked = inflate_raw(packed).context("a compiled row is not raw deflate")?;
-    StoragePayloads::new(packed.to_vec(), unpacked).context("compiled row payloads")
+fn payloads(packed: &[u8], owned: bool) -> Result<StoragePayloads> {
+    if !owned {
+        let unpacked = inflate_raw(packed).context("a compiled row is not raw deflate")?;
+        return StoragePayloads::new(packed.to_vec(), unpacked).context("compiled row payloads");
+    }
+    let unpacked = ibcmd_mssql_extensions::cas::inflate_complete_bytes(packed, &mut || {
+        crate::cancel::check().map_err(|error| {
+            ibcmd_mssql_extensions::cas::CasGraphError::Interrupted(error.to_string())
+        })
+    })?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(packed.len())
+        .context("cannot allocate compiled packed payload")?;
+    for chunk in packed.chunks(8192) {
+        crate::cancel::check()?;
+        bytes.extend_from_slice(chunk);
+    }
+    StoragePayloads::from_owned_bytes(bytes, unpacked, &mut || {
+        crate::cancel::check()
+            .map_err(|error| ibcmd_core::storage::StorageBuildError::Interrupted(error.to_string()))
+    })
+    .context("compiled owned row payloads")
 }
 
 pub(crate) fn with_payload(entry: &StorageEntry, packed: &[u8]) -> Result<StorageEntry> {
+    entry_with_payload(entry, packed, false)
+}
+
+pub(crate) fn with_owned_payload(entry: &StorageEntry, packed: &[u8]) -> Result<StorageEntry> {
+    entry_with_payload(entry, packed, true)
+}
+
+fn entry_with_payload(entry: &StorageEntry, packed: &[u8], owned: bool) -> Result<StorageEntry> {
     StorageEntry::new(
         entry.logical_name().clone(),
         entry.logical_key().clone(),
         entry.multipart(),
         entry.opaque_metadata().clone(),
-        payloads(packed)?,
+        payloads(packed, owned)?,
         CompressionKind::raw_deflate(),
         entry.origin().clone(),
     )
@@ -676,6 +704,23 @@ pub(crate) fn with_payload(entry: &StorageEntry, packed: &[u8]) -> Result<Storag
 /// A new entry named `key`: the template's attributes and element-header
 /// prefix (its timestamps) with the new name.
 pub(crate) fn new_entry(template: &StorageEntry, key: &str, packed: &[u8]) -> Result<StorageEntry> {
+    entry_new(template, key, packed, false)
+}
+
+pub(crate) fn new_owned_entry(
+    template: &StorageEntry,
+    key: &str,
+    packed: &[u8],
+) -> Result<StorageEntry> {
+    entry_new(template, key, packed, true)
+}
+
+fn entry_new(
+    template: &StorageEntry,
+    key: &str,
+    packed: &[u8],
+    owned: bool,
+) -> Result<StorageEntry> {
     let header = template.raw_header();
     let prefix = ibcmd_v8::format15::ELEMENT_HEADER_PREFIX_SIZE.min(header.len());
     let mut raw_header = header[..prefix].to_vec();
@@ -687,7 +732,7 @@ pub(crate) fn new_entry(template: &StorageEntry, key: &str, packed: &[u8]) -> Re
         MultipartIdentity::single(),
         OpaqueStorageMetadata::new(template.attributes().to_vec(), raw_header)
             .context("new entry metadata")?,
-        payloads(packed)?,
+        payloads(packed, owned)?,
         CompressionKind::raw_deflate(),
         StorageOrigin::new(
             template.source_profile().clone(),

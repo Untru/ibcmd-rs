@@ -5,7 +5,7 @@
 //! their native records into this model and explicitly choose the source
 //! order carried by [`StorageImage`] and [`StoragePatch`].
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::marker::PhantomData;
@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
 use crate::artifact::StorageProfileId;
+
+mod owned;
 
 /// Maximum UTF-8 size of a logical storage-entry name.
 pub const MAX_STORAGE_NAME_BYTES: usize = 1_024;
@@ -63,6 +65,13 @@ pub const MAX_STORAGE_PATCH_RETAINED_BYTES: usize = 536_870_912;
 /// Error returned while constructing or deserializing neutral storage data.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StorageBuildError {
+    /// The host could not allocate an addressable owned buffer.
+    AllocationFailed {
+        resource: &'static str,
+        reason: String,
+    },
+    /// The caller cancelled a streaming owned operation.
+    Interrupted(String),
     /// A required text value is empty.
     EmptyText { field: &'static str },
     /// A text value exceeds its public UTF-8 bound.
@@ -135,6 +144,8 @@ pub enum StorageBuildError {
 impl Display for StorageBuildError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AllocationFailed { resource, reason } => write!(formatter, "cannot allocate {resource}: {reason}"),
+            Self::Interrupted(reason) => write!(formatter, "storage operation interrupted: {reason}"),
             Self::EmptyText { field } => write!(formatter, "{field} is empty"),
             Self::TextTooLong {
                 field,
@@ -744,7 +755,7 @@ impl<'de> Deserialize<'de> for OpaqueStorageMetadata {
 pub struct StoragePayload {
     byte_len: u64,
     sha256: Sha256Digest,
-    bytes: Box<[u8]>,
+    bytes: Vec<u8>,
 }
 
 impl StoragePayload {
@@ -765,7 +776,8 @@ impl StoragePayload {
         Ok(Self {
             byte_len,
             sha256,
-            bytes: bytes.into_boxed_slice(),
+            // Preserve the legacy constructor's exact retained capacity.
+            bytes: bytes.into_boxed_slice().into_vec(),
         })
     }
 
@@ -795,7 +807,7 @@ impl StoragePayload {
         Ok(Self {
             byte_len,
             sha256,
-            bytes,
+            bytes: bytes.into_vec(),
         })
     }
 
@@ -1002,8 +1014,8 @@ impl StorageEntry {
             self.origin.provenance.as_str().len(),
             self.opaque_metadata.attributes.len(),
             self.opaque_metadata.raw_header.len(),
-            self.payloads.packed.bytes.len(),
-            self.payloads.unpacked.bytes.len(),
+            self.payloads.packed.bytes.capacity(),
+            self.payloads.unpacked.bytes.capacity(),
         ]
         .into_iter()
         .try_fold(0_usize, |total, length| {
@@ -1262,7 +1274,6 @@ struct MultipartState<'a> {
     logical_name: &'a StorageName,
     part_count: u32,
     origin: &'a StorageOrigin,
-    seen_parts: BTreeSet<u32>,
     next_part_index: u32,
 }
 
@@ -1274,19 +1285,45 @@ fn validate_image_with_retained_byte_limit(
     entries: &[StorageEntry],
     maximum_retained_bytes: usize,
 ) -> Result<(), StorageBuildError> {
-    if entries.len() > MAX_STORAGE_ENTRIES {
+    validate_image_with_policy(
+        entries,
+        Some(MAX_STORAGE_ENTRIES),
+        Some(maximum_retained_bytes),
+        &mut || Ok(()),
+    )
+}
+
+fn validate_image_with_policy(
+    entries: &[StorageEntry],
+    maximum_entries: Option<usize>,
+    maximum_retained_bytes: Option<usize>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), StorageBuildError> {
+    if let Some(maximum) = maximum_entries
+        && entries.len() > maximum
+    {
         return Err(StorageBuildError::TooManyEntries {
-            maximum: MAX_STORAGE_ENTRIES,
+            maximum,
             actual: entries.len(),
         });
     }
 
     let mut source_profile = None::<&StorageProfileId>;
-    let mut groups = BTreeMap::<&StorageKey, MultipartState<'_>>::new();
+    let mut groups = HashMap::<&StorageKey, MultipartState<'_>>::new();
+    groups
+        .try_reserve(entries.len())
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "storage image identity index",
+            reason: error.to_string(),
+        })?;
     let mut retained_bytes = 0_usize;
     for entry in entries {
-        retained_bytes =
-            checked_image_retained_bytes(retained_bytes, entry, maximum_retained_bytes)?;
+        check()?;
+        retained_bytes = checked_image_retained_bytes(
+            retained_bytes,
+            entry,
+            maximum_retained_bytes.unwrap_or(usize::MAX),
+        )?;
         match source_profile {
             Some(expected) if expected != entry.origin.source_profile() => {
                 return Err(StorageBuildError::MixedSourceProfiles {
@@ -1299,7 +1336,7 @@ fn validate_image_with_retained_byte_limit(
         }
 
         match groups.entry(&entry.logical_key) {
-            Entry::Vacant(slot) => {
+            std::collections::hash_map::Entry::Vacant(slot) => {
                 if entry.multipart.part_index != 0 {
                     return Err(StorageBuildError::UnexpectedMultipartOrder {
                         key: entry.logical_key.as_str().to_owned(),
@@ -1311,13 +1348,12 @@ fn validate_image_with_retained_byte_limit(
                     logical_name: &entry.logical_name,
                     part_count: entry.multipart.part_count,
                     origin: &entry.origin,
-                    seen_parts: BTreeSet::from([entry.multipart.part_index]),
                     next_part_index: 1,
                 });
             }
-            Entry::Occupied(mut slot) => {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
                 let state = slot.get_mut();
-                if state.seen_parts.contains(&entry.multipart.part_index) {
+                if entry.multipart.part_index < state.next_part_index {
                     return Err(StorageBuildError::DuplicateEntryPart {
                         key: entry.logical_key.as_str().to_owned(),
                         part_index: entry.multipart.part_index,
@@ -1347,18 +1383,30 @@ fn validate_image_with_retained_byte_limit(
                         actual: entry.multipart.part_index,
                     });
                 }
-                state.seen_parts.insert(entry.multipart.part_index);
-                state.next_part_index += 1;
+                state.next_part_index = state
+                    .next_part_index
+                    .checked_add(1)
+                    .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
             }
         }
     }
 
-    for (key, state) in groups {
-        if state.seen_parts.len() != state.part_count as usize {
+    let mut ordered = Vec::new();
+    ordered.try_reserve_exact(groups.len()).map_err(|error| {
+        StorageBuildError::AllocationFailed {
+            resource: "storage image validation order",
+            reason: error.to_string(),
+        }
+    })?;
+    ordered.extend(groups);
+    ordered.sort_unstable_by_key(|(key, _)| *key);
+    for (key, state) in ordered {
+        check()?;
+        if state.next_part_index != state.part_count {
             return Err(StorageBuildError::IncompleteMultipart {
                 key: key.as_str().to_owned(),
                 expected: state.part_count,
-                actual: state.seen_parts.len(),
+                actual: state.next_part_index as usize,
             });
         }
     }

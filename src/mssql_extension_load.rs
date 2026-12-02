@@ -29,9 +29,6 @@ use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
 use crate::profile_registry::load_bundled_profile_registry;
 use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions};
 
-const MAX_ACTIVATION_STAGE_ROWS: usize = 100_000;
-const MAX_ACTIVATION_STAGE_BYTES: u64 = 512 * 1024 * 1024;
-
 #[derive(Debug, Serialize)]
 pub struct MssqlExtensionLoadReport {
     pub schema_version: u32,
@@ -493,13 +490,11 @@ pub(crate) fn activate_staged_extension_verified(
     };
     let namespace = extension_namespace_prefix(extension.physical_registry_id);
     let prefix = format!("{namespace}__");
-    let selected_stage = crate::mssql_dump::fetch_extension_activation_rows(
+    let selected_stage = crate::mssql_dump::fetch_extension_activation_rows_unbounded(
         &sql,
         &args.database,
         "ConfigCASSave",
         &prefix,
-        MAX_ACTIVATION_STAGE_ROWS,
-        MAX_ACTIVATION_STAGE_BYTES,
     )?;
     if selected_stage.is_empty() {
         return Ok(MssqlExtensionActivationReport {

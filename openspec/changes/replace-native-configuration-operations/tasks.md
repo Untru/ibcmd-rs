@@ -100,6 +100,14 @@ and `verify-change` / `review-change` to each integrated increment.
   Implemented member subset: [initial Catalog/Document members](evidence/initial-object-members.md).
   Managed owned-form subset: [initial forms](evidence/initial-owned-managed-forms.md),
   with complete descriptor/bundle framing and root/member preorder.
+- [ ] 6c. Remove implementation size/count ceilings from normal CAS export and
+  extension staging, including image materialization, manifest/identity,
+  selected SQL capture, registry lookup and generated staging SQL. Reuse the
+  shared complete stream/manifest validation, preserve cancellation, actual
+  field/wire bounds, source guards and transactions, and report allocation or
+  representability failure explicitly. Keep separately selected caller-bounded
+  compatibility policies out of normal routes. Prove former boundaries and
+  unchanged corruption/refusal behavior; obtain independent review.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
