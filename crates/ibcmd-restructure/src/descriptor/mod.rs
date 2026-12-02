@@ -3,6 +3,8 @@
 pub mod adoption;
 mod tabular_section;
 pub use tabular_section::LineNumberLength;
+mod owned_form;
+pub use owned_form::{OwnedFormRecord, OwnedForms, owned_form_record, owned_forms};
 
 /// How a family wraps a tabular section record `{11,...}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

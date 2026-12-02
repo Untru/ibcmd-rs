@@ -42,6 +42,7 @@ pub(super) fn build(
     names: DbNames,
     mut schema: DbSchema,
     service: &mut BTreeMap<&'static str, Vec<u8>>,
+    consumed: &super::owned_forms::ConsumedForms<'_>,
 ) -> Result<PhysicalBootstrap> {
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -63,7 +64,8 @@ pub(super) fn build(
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
     let all = collections(root);
     let mut keyed = Vec::new();
-    for item in created {
+    for mut item in created {
+        consumed.account_for_physical(&mut item)?;
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
         let collection = all
             .iter()

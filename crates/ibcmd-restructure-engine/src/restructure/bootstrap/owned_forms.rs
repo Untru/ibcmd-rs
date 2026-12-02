@@ -1,0 +1,211 @@
+//! Separately declared managed forms, bound to one checked physical owner.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use ibcmd_metadata_model::metadata_model::{
+    brace::parse_row_strict as parse_row,
+    common::{FormServiceFacts, owned_form_service_facts},
+    export::{ExportContext, owned_object_names},
+};
+use ibcmd_restructure::{configuration_service::inflate_complete_row, descriptor::owned_forms};
+
+use crate::{
+    restructure::{
+        caches::{facts::ObjectFacts, registry::initial_class},
+        create::Created,
+    },
+    si::NewRecord,
+};
+
+pub(super) struct OwnedForm {
+    pub owner: String,
+    pub class: &'static str,
+    pub facts: FormServiceFacts,
+}
+
+#[derive(Default)]
+pub(super) struct InitialOwnedForms {
+    pub forms: Vec<OwnedForm>,
+    names: BTreeSet<String>,
+}
+
+impl InitialOwnedForms {
+    pub fn bind_owner(
+        &mut self,
+        kind: &str,
+        owner: &str,
+        tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
+        staged: &BTreeMap<String, &Vec<u8>>,
+        context: &mut ExportContext,
+        declared: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let collection = owned_forms(kind, tree)?;
+        let owner_name = context
+            .names
+            .name(owner)
+            .context("owned form parent has no name")?
+            .to_owned();
+        for id in collection.identities {
+            ensure!(
+                declared.insert(id.clone()),
+                "owned form {id} has more than one metadata owner"
+            );
+            let row = staged
+                .get(&id)
+                .with_context(|| format!("owner {owner} lists missing Form descriptor {id}"))?;
+            let tree = parse_row(&inflate_complete_row(row)?)?;
+            let mut facts = owned_form_service_facts(&tree, context)?;
+            ensure!(
+                facts.header.uuid.eq_ignore_ascii_case(&id),
+                "owned Form descriptor identity differs from owner declaration"
+            );
+            ensure!(
+                facts.is_managed,
+                "initial ordinary owned Form generation is not implemented"
+            );
+            facts.header.uuid = id.clone();
+            let names = owned_object_names("Form", &tree, &owner_name)?;
+            ensure!(names.uuid == id, "owned Form names identity differs");
+            ensure!(
+                self.names.insert(names.full_name.to_lowercase()),
+                "owned Form name is ambiguous"
+            );
+            context.names.add(&names);
+            self.forms.push(OwnedForm {
+                owner: owner.to_owned(),
+                class: collection.class,
+                facts,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn records(&self, owner: &str, classes: &mut Vec<String>) -> Result<Vec<NewRecord>> {
+        self.forms
+            .iter()
+            .filter(|form| form.owner == owner)
+            .map(|form| {
+                Ok(NewRecord {
+                    uuid: form.facts.header.uuid.clone(),
+                    parent: owner.to_owned(),
+                    kind: initial_class(classes, form.class)?,
+                    name: form.facts.header.name.clone(),
+                    synonyms: super::escaped_synonyms(form.facts.header.synonym.clone()),
+                    flags: (u8::from(form.facts.include_help_in_contents), 0),
+                })
+            })
+            .collect()
+    }
+
+    pub fn add_service<'a>(
+        &self,
+        service: &mut BTreeMap<&'static str, Vec<u8>>,
+        owners: impl Iterator<Item = &'a ObjectFacts>,
+    ) -> Result<()> {
+        use crate::restructure::caches::help_props::HelpProps;
+        use ibcmd_restructure::service_cache::{OWNED_FORM_REFERENCES, rows};
+        let mut roles = BTreeMap::new();
+        for owner in owners {
+            let properties = owner.names().collect::<BTreeSet<_>>();
+            for (property, role) in OWNED_FORM_REFERENCES {
+                if !properties.contains(property) {
+                    continue;
+                }
+                let Some(id) = referenced_role(owner, property)? else {
+                    continue;
+                };
+                ensure!(
+                    self.forms
+                        .iter()
+                        .any(|form| form.owner == owner.uuid && form.facts.header.uuid == id),
+                    "owner form reference has no admitted owned Form service plan"
+                );
+                roles.entry(id.to_owned()).or_insert(*role);
+            }
+        }
+        let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
+        for form in &self.forms {
+            if let Some(role) = roles.get(&form.facts.header.uuid) {
+                help.entries
+                    .push(HelpProps::owned_form_entry(&form.facts.header.uuid, *role));
+            }
+        }
+        service.insert(rows::HELP_PROPS, help.render());
+        Ok(())
+    }
+
+    /// The physical planner may consume Forms only after every declared
+    /// descriptor/bundle has passed the common service-owner checks.
+    pub fn complete<'a>(
+        &'a self,
+        staged: &BTreeMap<String, &Vec<u8>>,
+        context: &ExportContext,
+    ) -> Result<ConsumedForms<'a>> {
+        let route = SourceAssetRegistry
+            .route("Form", SourceAssetRole::FormModule)
+            .context("owned Form bundle route is absent")?;
+        for form in &self.forms {
+            let name = format!("{}{}", form.facts.header.uuid, route.suffix());
+            let body = staged.get(&name).with_context(|| {
+                format!(
+                    "owned Form {} has no declared bundle",
+                    form.facts.header.uuid
+                )
+            })?;
+            super::forms::validate_body(body, context)?;
+        }
+        Ok(ConsumedForms(self))
+    }
+}
+
+pub(super) struct ConsumedForms<'a>(&'a InitialOwnedForms);
+impl ConsumedForms<'_> {
+    pub fn account_for_physical(&self, item: &mut Created) -> Result<()> {
+        let declared = owned_forms(&item.facts.kind, &item.row)?;
+        let accounted = self
+            .0
+            .forms
+            .iter()
+            .filter(|form| form.owner == item.uuid)
+            .map(|form| form.facts.header.uuid.clone())
+            .collect::<Vec<_>>();
+        ensure!(
+            declared.identities == accounted,
+            "physical owner has unaccounted Form descriptors"
+        );
+        if declared.identities.is_empty() {
+            return Ok(());
+        }
+        let mut matched = 0;
+        item.members.others.retain(|(class, count)| {
+            if class == declared.class && *count == declared.identities.len() {
+                matched += 1;
+                false
+            } else {
+                true
+            }
+        });
+        ensure!(
+            matched == 1,
+            "physical owner Forms collection differs from consumed service plan"
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn referenced_role<'a>(
+    facts: &'a ObjectFacts,
+    property: &str,
+) -> Result<Option<&'a str>> {
+    let uuid = facts
+        .slot(property)?
+        .as_atom()
+        .context("owner form reference is not an identity")?;
+    if uuid == ibcmd_restructure::brace::NIL_UUID {
+        Ok(None)
+    } else {
+        Ok(Some(uuid))
+    }
+}

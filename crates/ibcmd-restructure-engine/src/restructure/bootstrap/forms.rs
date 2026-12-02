@@ -3,7 +3,7 @@ use crate::restructure::caches::{help_props::HelpProps, order::iteration_order};
 use crate::si::NewRecord;
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
-    brace::parse_row,
+    brace::parse_row_strict as parse_row,
     common::{CommonFormServiceFacts, common_form_service_facts},
     export::{ExportContext, decode_object, write_document},
     xml::MetadataXml,
@@ -71,6 +71,7 @@ pub fn add(
 pub fn order_properties(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     records: &[NewRecord],
+    deferred_owned: &std::collections::BTreeSet<&str>,
 ) -> Result<()> {
     let help = HelpProps::parse(&service[rows::HELP_PROPS])?;
     let mut by_key = BTreeMap::new();
@@ -81,7 +82,21 @@ pub fn order_properties(
         );
     }
     let mut insertion = Vec::new();
-    for record in records {
+    // Owned-role properties are bound after the physical owners' properties,
+    // even though registry records keep their normal metadata preorder.
+    // The paired native first-apply oracle includes colliding owner/form keys.
+    for record in records
+        .iter()
+        .filter(|record| !deferred_owned.contains(record.uuid.as_str()))
+    {
+        if let Some(entry) = by_key.remove(&record.uuid) {
+            insertion.push(entry);
+        }
+    }
+    for record in records
+        .iter()
+        .filter(|record| deferred_owned.contains(record.uuid.as_str()))
+    {
         if let Some(entry) = by_key.remove(&record.uuid) {
             insertion.push(entry);
         }

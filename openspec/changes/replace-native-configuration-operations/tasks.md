@@ -92,6 +92,8 @@ and `verify-change` / `review-change` to each integrated increment.
   originating in typical configurations. Preserve fail-closed validation
   for corrupt input; a supported valid input must be implemented.
   Implemented member subset: [initial Catalog/Document members](evidence/initial-object-members.md).
+  Managed owned-form subset: [initial forms](evidence/initial-owned-managed-forms.md),
+  with complete descriptor/bundle framing and root/member preorder.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod forms;
+mod owned_forms;
 mod physical;
 mod root_assets;
 mod seeds;
@@ -27,7 +28,7 @@ use ibcmd_restructure::service_cache::{
 };
 use uuid::Uuid;
 
-use crate::metadata_model::brace::parse_row;
+use crate::metadata_model::brace::parse_row_strict as parse_row;
 use crate::restructure::caches::{
     facts::localized_pairs,
     root::{collections, kind_of_class},
@@ -218,6 +219,25 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             context.names.add(&names);
         }
     }
+    let mut owned = owned_forms::InitialOwnedForms::default();
+    let mut declared = BTreeSet::from([uuid.clone(), root_facts.module_group_uuid.clone()]);
+    for (_, objects) in &root_facts.children {
+        for object in objects {
+            ensure!(
+                declared.insert(object.clone()),
+                "root descriptor identity is duplicated"
+            );
+        }
+    }
+    for (kind, objects) in &root_facts.children {
+        if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
+            continue;
+        }
+        for object in objects {
+            let tree = parse_row(&row_bytes(staged[object]))?;
+            owned.bind_owner(kind, object, &tree, &staged, &mut context, &mut declared)?;
+        }
+    }
     let version =
         inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
     ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
@@ -245,6 +265,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         root_facts.module_group_uuid.clone(),
         "Configuration".to_owned(),
     )]);
+    for form in &owned.forms {
+        descriptors.insert(form.facts.header.uuid.clone());
+        kinds.insert(form.facts.header.uuid.clone(), "Form".to_owned());
+    }
     let class_by_kind = collections(&root)
         .into_iter()
         .map(|collection| {
@@ -300,6 +324,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                             &uuid,
                         )?,
                     );
+                    records.extend(owned.records(&object, &mut classes)?);
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -410,6 +435,11 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut service = seeds::cache_rows();
     service.insert(seeds::REGISTRY, registry_text(&classes, &records));
     forms::add(&mut service, &common_forms)?;
+    owned.add_service(
+        &mut service,
+        physical_objects.iter().map(|(_, facts, _)| facts),
+    )?;
+    let consumed = owned.complete(&staged, &context)?;
     let physical = physical::build(
         &staged,
         &root,
@@ -417,8 +447,17 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         names,
         schema,
         &mut service,
+        &consumed,
     )?;
-    forms::order_properties(&mut service, &records)?;
+    forms::order_properties(
+        &mut service,
+        &records,
+        &owned
+            .forms
+            .iter()
+            .map(|form| form.facts.header.uuid.as_str())
+            .collect(),
+    )?;
     for (kind, facts, _) in &physical_objects {
         let object_kind = match kind.as_str() {
             CATALOG_KIND => crate::restructure::object::ObjectKind::Catalog,

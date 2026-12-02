@@ -193,9 +193,13 @@ fn member_source_input(
                 native.clone()
             };
             let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
-            if members.own_attributes {
+            if members.own_attributes || members.owned_forms {
                 let id = Uuid::from_u128(1001 + object_index as u128 * 1000);
-                let mut attr = attribute_xml(&id.to_string(), "OwnText", kind == "Catalogs");
+                let mut attr = if members.own_attributes {
+                    attribute_xml(&id.to_string(), "OwnText", kind == "Catalogs")
+                } else {
+                    String::new()
+                };
                 if members.full_types {
                     attr.push_str(&builtin_attributes(
                         100000 * (object_index as u128 + 1),
@@ -210,6 +214,43 @@ fn member_source_input(
                         length,
                         members.full_types,
                     ));
+                }
+                if members.owned_forms {
+                    let form_id = Uuid::from_u128(900000 + object_index as u128);
+                    let form_name = "OwnedManaged";
+                    attr.push_str(&format!("<Form>{form_name}</Form>"));
+                    let template = fixtures.join("../native-evidence/8.3.27.2214/form-usual-group-options/seed-plain/Catalogs/CorpusList/Forms/ListForm.xml");
+                    let form_xml = std::fs::read_to_string(template)
+                        .unwrap()
+                        .replace("c099c30b-8a08-45b0-be7d-9594366e78a5", &form_id.to_string())
+                        .replace("ListForm", form_name)
+                        .replace("version=\"2.20\"", &format!("version=\"{version}\""));
+                    let form_xml = if members.owned_form_help {
+                        form_xml.replace(
+                            "<IncludeHelpInContents>false",
+                            "<IncludeHelpInContents>true",
+                        )
+                    } else {
+                        form_xml
+                    };
+                    files.push((
+                        source.join(format!("{kind}/{name}/Forms/{form_name}.xml")),
+                        Arc::new(form_xml.into_bytes()),
+                    ));
+                    xml = String::from_utf8(xml)
+                        .unwrap()
+                        .replace(
+                            "<DefaultListForm/>",
+                            &format!(
+                                "<DefaultListForm>{}.{name}.Form.{form_name}</DefaultListForm>",
+                                if kind == "Catalogs" {
+                                    "Catalog"
+                                } else {
+                                    "Document"
+                                }
+                            ),
+                        )
+                        .into_bytes();
                 }
                 let text = String::from_utf8(xml).unwrap();
                 xml = if text.contains("<ChildObjects/>") {
@@ -245,12 +286,13 @@ fn member_source_input(
             .unwrap();
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
-        } else if entry.kind == "CommonForm" {
+        } else if entry.kind == "CommonForm" || entry.kind == "Form" {
             let body =
                 format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
             let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
                 body.as_bytes(),
-                None,
+                (entry.kind == "Form")
+                    .then_some(b"Procedure BootstrapProbe()\nEndProcedure\n".as_slice()),
                 None,
             )
             .unwrap();
@@ -1604,6 +1646,484 @@ struct MemberSource {
     line_length: Option<u32>,
     common_form: bool,
     full_types: bool,
+    owned_forms: bool,
+    owned_form_help: bool,
+}
+
+#[test]
+fn initial_owned_managed_forms_are_bound_to_their_physical_owners() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                line_length: Some(9),
+                owned_forms: true,
+                ..Default::default()
+            },
+        );
+        let mut opts = options();
+        opts.profile = profile;
+        let result = plan(&input, &opts)
+            .expect("declared owned managed forms need complete first service state");
+        assert_eq!(result.created_tables.len(), 4);
+        let properties =
+            ibcmd_restructure_engine::restructure::caches::help_props::HelpProps::parse(
+                &inflate(
+                    &result
+                        .params
+                        .iter()
+                        .find(|row| row.name == ibcmd_restructure::service_cache::rows::HELP_PROPS)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let registry = ibcmd_restructure_engine::si::parse(
+            &inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let owner_order = [
+            descriptor_names(&input, "Catalog").remove(0),
+            descriptor_names(&input, "Document").remove(0),
+            Uuid::from_u128(900000).to_string(),
+            Uuid::from_u128(900001).to_string(),
+            ibcmd_restructure::brace::NIL_UUID.to_owned(),
+        ];
+        let expected = ibcmd_restructure_engine::restructure::caches::order::iteration_order(
+            owner_order.iter().map(String::as_str),
+        )
+        .unwrap();
+        assert_eq!(
+            properties
+                .entries
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "owned role keys follow the complete physical-owner pass, independently from registry preorder"
+        );
+        for id in [900000, 900001] {
+            let uuid = Uuid::from_u128(id).to_string();
+            let name = format!("{uuid}.0");
+            assert!(result.asset_rows.contains(&name));
+            assert_eq!(
+                properties
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == uuid)
+                    .unwrap()
+                    .props,
+                vec![
+                    (
+                        ibcmd_restructure::service_cache::OWNED_FORM_REFERENCED_PROPERTY.to_owned(),
+                        ibcmd_metadata_model::metadata_model::brace::Brace::List(vec![
+                            ibcmd_metadata_model::metadata_model::brace::Brace::str("B"),
+                            ibcmd_metadata_model::metadata_model::brace::Brace::num(1)
+                        ])
+                    ),
+                    (
+                        ibcmd_restructure::service_cache::OWNED_FORM_ROLE_PROPERTY.to_owned(),
+                        ibcmd_metadata_model::metadata_model::brace::Brace::List(vec![
+                            ibcmd_metadata_model::metadata_model::brace::Brace::str("N"),
+                            ibcmd_metadata_model::metadata_model::brace::Brace::num(4)
+                        ])
+                    ),
+                ]
+            );
+            let record = registry
+                .records
+                .iter()
+                .find(|record| record.uuid == uuid)
+                .unwrap();
+            let parent = registry
+                .records
+                .iter()
+                .find(|parent| parent.uuid == record.parent)
+                .unwrap();
+            let kind = if id == 900000 { "Catalog" } else { "Document" };
+            let collection = ibcmd_restructure::descriptor::owned_forms(
+                kind,
+                &ibcmd_metadata_model::metadata_model::brace::parse_row(
+                    &inflate(&input.staged_rows[&parent.uuid]).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(registry.classes[record.kind], collection.class);
+        }
+    }
+}
+
+fn set_owned_form_roles(input: &mut BootstrapInput, kind: &str, roles: &[&str]) {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    use ibcmd_restructure_engine::restructure::caches::slots::{RecordMap, owner_record};
+    let key = descriptor_names(input, kind).into_iter().next().unwrap();
+    let mut tree = parse_row(&inflate(&input.staged_rows[&key]).unwrap()).unwrap();
+    let (_, tag) = owner_record(&tree).unwrap();
+    let map = RecordMap::new(kind, tag).unwrap();
+    let Brace::List(fields) = &mut tree else {
+        unreachable!()
+    };
+    let Brace::List(record) = &mut fields[1] else {
+        unreachable!()
+    };
+    for (property, _) in ibcmd_restructure::service_cache::OWNED_FORM_REFERENCES {
+        if let Some(slot) = map.names.get(property) {
+            record[*slot] = Brace::atom(ibcmd_restructure::brace::NIL_UUID);
+        }
+    }
+    let form = Uuid::from_u128(if kind == "Catalog" { 900000 } else { 900001 }).to_string();
+    for property in roles {
+        if let Some(slot) = map.names.get(property) {
+            record[*slot] = Brace::atom(&form);
+        }
+    }
+    input
+        .staged_rows
+        .insert(key, deflate(&serialize_row(&tree)).unwrap());
+}
+
+#[test]
+fn owned_form_roles_follow_native_wire_values_and_collision_priority() {
+    use ibcmd_restructure::service_cache::{OWNED_FORM_ROLE_PROPERTY, rows};
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    // Independent native27 isolated assignments and all ten role collisions.
+    let cases: &[(&[&str], i64, Option<i64>)] = &[
+        (&["DefaultObjectForm"], 0, Some(0)),
+        (&["AuxiliaryObjectForm"], 0, Some(0)),
+        (&["DefaultListForm"], 4, Some(4)),
+        (&["AuxiliaryListForm"], 4, Some(4)),
+        (&["DefaultChoiceForm"], 5, Some(5)),
+        (&["AuxiliaryChoiceForm"], 5, Some(5)),
+        (&["DefaultFolderForm"], 1, None),
+        (&["AuxiliaryFolderForm"], 1, None),
+        (&["DefaultFolderChoiceForm"], 6, None),
+        (&["AuxiliaryFolderChoiceForm"], 6, None),
+        (&["DefaultFolderForm", "AuxiliaryObjectForm"], 0, Some(0)),
+        (&["DefaultListForm", "AuxiliaryObjectForm"], 0, Some(0)),
+        (&["DefaultChoiceForm", "AuxiliaryObjectForm"], 0, Some(0)),
+        (
+            &["DefaultFolderChoiceForm", "AuxiliaryObjectForm"],
+            0,
+            Some(0),
+        ),
+        (&["DefaultListForm", "AuxiliaryFolderForm"], 4, Some(4)),
+        (&["DefaultChoiceForm", "AuxiliaryFolderForm"], 5, Some(5)),
+        (&["DefaultFolderChoiceForm", "AuxiliaryFolderForm"], 1, None),
+        (&["DefaultChoiceForm", "AuxiliaryListForm"], 4, Some(4)),
+        (
+            &["DefaultFolderChoiceForm", "AuxiliaryListForm"],
+            4,
+            Some(4),
+        ),
+        (
+            &["DefaultFolderChoiceForm", "AuxiliaryChoiceForm"],
+            5,
+            Some(5),
+        ),
+    ];
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                owned_forms: true,
+                ..Default::default()
+            },
+        );
+        let mut unreferenced = original.clone();
+        for kind in ["Catalog", "Document"] {
+            set_owned_form_roles(&mut unreferenced, kind, &[]);
+        }
+        let result = plan(
+            &unreferenced,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let absent = HelpProps::parse(
+            &inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|row| row.name == rows::HELP_PROPS)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for id in [900000, 900001] {
+            assert!(
+                !absent
+                    .entries
+                    .iter()
+                    .any(|entry| entry.key == Uuid::from_u128(id).to_string())
+            );
+        }
+        for (roles, catalog, document) in cases {
+            let mut input = original.clone();
+            for kind in ["Catalog", "Document"] {
+                set_owned_form_roles(&mut input, kind, roles);
+            }
+            let result = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let props = HelpProps::parse(
+                &inflate(
+                    &result
+                        .params
+                        .iter()
+                        .find(|row| row.name == rows::HELP_PROPS)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            for (id, expected) in [(900000, Some(*catalog)), (900001, *document)] {
+                let uuid = Uuid::from_u128(id).to_string();
+                let actual = props
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == uuid)
+                    .map(|entry| {
+                        let value = &entry
+                            .props
+                            .iter()
+                            .find(|(key, _)| key == OWNED_FORM_ROLE_PROPERTY)
+                            .unwrap()
+                            .1;
+                        value.as_list().unwrap()[1]
+                            .as_atom()
+                            .unwrap()
+                            .parse::<i64>()
+                            .unwrap()
+                    });
+                assert_eq!(actual, expected, "{profile:?} {roles:?} {id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn owned_forms_refuse_missing_unbound_shared_and_corrupt_payloads() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                owned_forms: true,
+                ..Default::default()
+            },
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let form = Uuid::from_u128(900000).to_string();
+        let body = format!("{form}.0");
+        for key in [&form, &body] {
+            let mut missing = original.clone();
+            missing.staged_rows.remove(key);
+            regenerate_versions(&mut missing);
+            assert!(plan(&missing, &opts).is_err(), "missing {key}");
+            let mut corrupt = original.clone();
+            corrupt.staged_rows.insert(key.clone(), vec![42]);
+            assert!(plan(&corrupt, &opts).is_err(), "corrupt {key}");
+        }
+        let mut extra = original.clone();
+        let unbound = Uuid::from_u128(999999).to_string();
+        extra
+            .staged_rows
+            .insert(unbound, extra.staged_rows[&form].clone());
+        regenerate_versions(&mut extra);
+        assert!(plan(&extra, &opts).is_err());
+        let doc = descriptor_names(&original, "Document").remove(0);
+        let doc_form = Uuid::from_u128(900001).to_string();
+        let mut shared = original.clone();
+        shared.staged_rows.insert(
+            doc.clone(),
+            deflate(
+                &String::from_utf8(inflate(&shared.staged_rows[&doc]).unwrap())
+                    .unwrap()
+                    .replace(&doc_form, &form)
+                    .into_bytes(),
+            )
+            .unwrap(),
+        );
+        assert!(
+            format!("{:#}", plan(&shared, &opts).unwrap_err())
+                .contains("more than one metadata owner")
+        );
+        let mut unknown = original.clone();
+        let mut text = String::from_utf8(inflate(&unknown.staged_rows[&form]).unwrap()).unwrap();
+        text = text.replacen("{1,", "{999,", 1);
+        unknown
+            .staged_rows
+            .insert(form.clone(), deflate(text.as_bytes()).unwrap());
+        assert!(
+            format!("{:#}", plan(&unknown, &opts).unwrap_err())
+                .contains("owned form descriptor envelope")
+        );
+        let mut group_alias = original.clone();
+        let group = configuration_module_group(profile);
+        let catalog = descriptor_names(&group_alias, "Catalog").remove(0);
+        group_alias.staged_rows.insert(
+            catalog.clone(),
+            deflate(
+                &String::from_utf8(inflate(&group_alias.staged_rows[&catalog]).unwrap())
+                    .unwrap()
+                    .replace(&form, &group)
+                    .into_bytes(),
+            )
+            .unwrap(),
+        );
+        let descriptor =
+            String::from_utf8(inflate(&group_alias.staged_rows.remove(&form).unwrap()).unwrap())
+                .unwrap()
+                .replace(&form, &group);
+        group_alias
+            .staged_rows
+            .insert(group.clone(), deflate(descriptor.as_bytes()).unwrap());
+        let body_bytes = group_alias.staged_rows.remove(&body).unwrap();
+        group_alias
+            .staged_rows
+            .insert(format!("{group}.0"), body_bytes);
+        regenerate_versions(&mut group_alias);
+        assert!(
+            format!("{:#}", plan(&group_alias, &opts).unwrap_err())
+                .contains("more than one metadata owner")
+        );
+    }
+}
+
+#[test]
+fn owned_and_owner_descriptors_reject_missing_separators_and_trailing_data() {
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                owned_forms: true,
+                ..Default::default()
+            },
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for key in [
+            descriptor_names(&original, "Catalog").remove(0),
+            Uuid::from_u128(900000).to_string(),
+        ] {
+            let text = String::from_utf8(inflate(&original.staged_rows[&key]).unwrap()).unwrap();
+            let variants = [
+                ("missing-structured-comma", text.replacen("},\"", "}\"", 1)),
+                ("missing-comma", text.replacen("{1,", "{1 ", 1)),
+                ("empty-field", text.replacen("{1,", "{1,,", 1)),
+                ("trailing-token", format!("{text} 999")),
+                ("trailing-record", format!("{text} {{999}}")),
+            ];
+            for (label, plain) in variants {
+                assert_ne!(plain, text);
+                let mut bad = original.clone();
+                bad.staged_rows
+                    .insert(key.clone(), deflate(plain.as_bytes()).unwrap());
+                if plan(&bad, &opts).is_ok() {
+                    accepted.push(format!("{profile:?}:{key}:{label}"));
+                }
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "lexically corrupt descriptors were accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn owned_form_help_flag_does_not_create_an_unreferenced_role_entry() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                owned_forms: true,
+                owned_form_help: true,
+                ..Default::default()
+            },
+        );
+        for kind in ["Catalog", "Document"] {
+            set_owned_form_roles(&mut input, kind, &[]);
+        }
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let registry = inflate(
+            &result
+                .params
+                .iter()
+                .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        let parsed = ibcmd_restructure_engine::si::parse(&registry).unwrap();
+        let properties =
+            ibcmd_restructure_engine::restructure::caches::help_props::HelpProps::parse(
+                &inflate(
+                    &result
+                        .params
+                        .iter()
+                        .find(|row| row.name == ibcmd_restructure::service_cache::rows::HELP_PROPS)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        for id in [900000, 900001] {
+            let uuid = Uuid::from_u128(id).to_string();
+            let record = parsed.records.iter().find(|r| r.uuid == uuid).unwrap();
+            assert!(registry[record.start..record.end].ends_with(b",1,0"));
+            assert!(!properties.entries.iter().any(|entry| entry.key == uuid));
+        }
+    }
 }
 
 fn builtin_attributes(base: u128, catalog: bool) -> String {

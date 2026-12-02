@@ -70,6 +70,17 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an unimplemented family fails before any writes and remains incomplete acceptance work
 - **AND** the executor cannot substitute configuration-row promotion for those changes
 
+#### Scenario: Initial owned managed Catalog and Document forms
+
+- **GIVEN** an admitted Catalog or Document with declared managed Form descriptors and complete form bundles
+- **WHEN** the first-configuration plan is built
+- **THEN** schema-owned owner collections bind every unique child identity before resolving owner form references
+- **AND** each descriptor identity, supported owner wrapper, source asset binding and complete form/module framing is validated
+- **AND** registry parent/class/preorder and required form service entries are generated in the same publication plan
+- **AND** original descriptor and bundle payloads remain byte-identical
+- **AND** undeclared, shared, missing, corrupt or ordinary-form children fail before any publication
+- **AND** all sixteen SI bodies, complete DBNames and metadata entries are compared with retained native references where available
+
 #### Scenario: Malformed configuration service row
 
 - **WHEN** version or versions is malformed, compressed framing is incomplete, counts or UUIDs are invalid, or the version conflicts with the descriptor or selected platform

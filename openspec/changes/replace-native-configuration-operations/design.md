@@ -85,6 +85,24 @@ attribute references are read-only inputs. Missing authentic 85 section
 evidence remains explicit. No new native process, backend interface or
 application-row payload is introduced by this component.
 
+## Initial owned managed forms
+
+Catalog and Document forms are separate descriptors declared by their
+owner's schema-owned Forms collection. Initial admission first binds each
+declared child identity and full name, then checks the owner references,
+complete child descriptor and managed-form bundle with existing model and
+form readers. A child cannot be shared between owners or appear unlisted.
+The existing SourceAssetRegistry defines its bundle route; bytes remain
+unchanged. Unknown and ordinary-form cohorts remain explicit open work.
+
+Form registry records, parent relationships and required service properties
+are generated in the same initial traversal as their owner and members.
+The physical object planner may consume an owned Forms collection only
+after every declared child has its validated service plan; this does not
+relax the ordinary incremental create contract. Native retained 27/85
+references are compared across all sixteen SI rows, DBNames and complete
+metadata entries. Missing native Document-form evidence remains explicit.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

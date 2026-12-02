@@ -1993,6 +1993,44 @@ impl Form {
 /// Checked logical properties used by initial service generation. Numeric
 /// form codes come from the same schema-owned table the descriptor writer uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormServiceFacts {
+    pub header: Header,
+    pub include_help_in_contents: bool,
+    pub form_type: i64,
+    pub is_managed: bool,
+}
+
+pub fn owned_form_service_facts(
+    row: &Brace,
+    context: &super::export::ExportContext,
+) -> Result<FormServiceFacts> {
+    let framing = ibcmd_restructure::descriptor::owned_form_record(row)?;
+    anyhow::ensure!(
+        context.is_xml_2_21() || framing.interface_compatibility_mode.is_none(),
+        "owned Form interface mode requires the modern descriptor profile"
+    );
+    let decoded = forms_export::decode("Form", row, context)?;
+    let document = super::export::write_document(&decoded, &context.version);
+    let document = MetadataXml::parse(document.as_bytes())?;
+    let object = document.object()?;
+    let properties = object
+        .child("Properties")
+        .ok_or_else(|| anyhow!("owned Form has no properties"))?;
+    let form_type = form_type_code(properties)?;
+    Ok(FormServiceFacts {
+        header: Header::from_properties(
+            object
+                .attr("uuid")
+                .ok_or_else(|| anyhow!("owned Form has no UUID"))?,
+            properties,
+        ),
+        include_help_in_contents: flag(properties, "IncludeHelpInContents")?,
+        form_type,
+        is_managed: form_type == code("Managed", FORM_TYPES, "FormType")?,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommonFormServiceFacts {
     pub header: Header,
     pub include_help_in_contents: bool,
