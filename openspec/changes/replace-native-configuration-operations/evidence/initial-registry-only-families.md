@@ -42,3 +42,28 @@ data. Independent review and actual CLI acceptance on all three backends
 remain required. Four EventSubscription variants with extra dependencies,
 owned children, module/package assets and remaining metadata families still
 need complete measured publication; task 6b4 and #817 remain open.
+
+### Closed context layout binding
+
+The initial verifier now supplies the actual decoded native Configuration
+shape to the immutable compiler context. StyleItem's color/font storage
+layout comes from that context rather than a host-path lookup or the global
+path cache. Regular on-disk source compiler behavior is unchanged.
+
+- The same virtual root with independent legacy and modern 2.21 contexts
+  reproduced the legacy layout misclassification on the predecessor (RED
+  `de32da62ef3e276a92ac2b22034964af864be1fed9aec00be43c5895b96c9d70`),
+  then passed with different exact stored color descriptors. A modern stored
+  shape with the same legacy XML compatibility text still chooses the modern
+  layout. A modern stored shape on 2.20 is rejected.
+- Independent fresh native 8.5.1.1529 legacy/modern databases, each with
+  public Color/Font StyleItems (manifest `9f8b9043ce4b940d70a1f49e77922ee839c1bb67e4353174c8b331e57f12da74`):
+  both complete initial plan replays exact for all 16 SI payloads, promoted
+  CONFIG, DBSchema and DBNames (`e5047081f5ebb6c7a4d854c4e593270431baaee65e5ea11dffe818bbc6d275d0`).
+- Recompiled original 27/85 four-case native replay produced the identical
+  previously sealed manifest SHA `4193ee9c6df3e7dfe3d88633d34b55b7ce049c51394fc91fa191e14afa5d7075`.
+- 323 affected library tests and 65 bootstrap tests passed on revalidated
+  source fingerprints (`5d33e4caae8720cf60165dc3e7c3e2acc08a5e81362113b1d3e98d1f9a3c62ba`,
+  `7de26f6a300059db398808815c53c8903d2c383403d327df221b779a5743ca43`);
+  all-target Clippy `40209cbcf0df5fce2c6fe9abc9c240585c5fd1c2306bfa1e3606ad44a0bdbed0`,
+  policy PASS with zero additional baseline changes.
