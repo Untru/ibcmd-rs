@@ -931,6 +931,7 @@ fn metadata_manager_fallback_preserves_source_bindings_and_accepts_vacated_names
         ),
     );
     let references = [BslModelReference {
+        owner: None,
         source: &["Catalogs", "CorpusList"],
         target: &["Catalogs", "OrderLedger"],
     }];
@@ -971,6 +972,7 @@ fn applies_a_typed_metadata_reference_and_reports_a_dynamic_query() {
         "КонецФункции\n",
     );
     let references = [BslModelReference {
+        owner: None,
         source: &["Catalogs", "CorpusList"],
         target: &["Catalogs", "OrderLedger"],
     }];

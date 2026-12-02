@@ -334,10 +334,7 @@ fn translate_query(
             i.checked_sub(2).and_then(|at| {
                 let category = query_category(words[at].text)?;
                 lookup
-                    .options
-                    .references
-                    .iter()
-                    .find(|reference| {
+                    .reference(|reference| {
                         reference.source.len() == 2
                             && reference.target.len() == 2
                             && reference.source[0] == category

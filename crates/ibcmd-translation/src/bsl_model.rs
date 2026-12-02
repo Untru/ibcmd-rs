@@ -23,6 +23,7 @@ pub struct BslCommonModule<'a> {
 
 /// A typed configuration reference with canonical BSL manager names.
 pub struct BslModelReference<'a> {
+    pub owner: Option<&'a str>,
     pub source: &'a [&'a str],
     pub target: &'a [&'a str],
 }
@@ -49,6 +50,7 @@ pub struct BslModelDiagnostic {
 #[derive(Debug, Eq, PartialEq)]
 pub struct BslModelOutput {
     pub text: String,
+    /// All resolved method declarations, including unchanged bindings.
     pub methods: Vec<BslModelChange>,
     pub diagnostics: Vec<BslModelDiagnostic>,
 }
@@ -69,6 +71,72 @@ impl fmt::Display for BslModelError {
 impl std::error::Error for BslModelError {}
 
 type Names = BTreeMap<String, String>;
+
+pub(crate) fn affected_bsl_member(
+    text: &str,
+    mut affected: impl FnMut(&str, &str, &str) -> Option<String>,
+) -> Result<Option<(usize, String)>, (usize, String)> {
+    let syntax = Parsed::new(text)?;
+    let mut index_starts = Vec::new();
+    let mut index_ends = BTreeMap::new();
+    for index in 0..syntax.tokens.len() {
+        if syntax.is(index, '[') {
+            index_starts.push(index);
+        } else if syntax.is(index, ']')
+            && let Some(start) = index_starts.pop()
+        {
+            index_ends.insert(start, index + 1);
+        }
+    }
+    for index in 0..syntax.tokens.len() {
+        let Some(root) = syntax.word(index) else {
+            continue;
+        };
+        if !syntax.is(index + 1, '.')
+            || syntax.prefixed(index, '.')
+            || syntax.prefixed(index, '~')
+            || syntax.directive_at(index).is_some()
+        {
+            continue;
+        }
+        let folded = root.to_lowercase();
+        if syntax.module.symbols.contains_key(&folded)
+            || syntax
+                .method_at(index)
+                .is_some_and(|method| syntax.methods[method].scope.symbols.contains_key(&folded))
+        {
+            continue;
+        }
+        let (receiver, mut dot) = match folded.as_str() {
+            "thisform" | "этаформа"
+                if syntax.is(index + 3, '.')
+                    && let Some(attribute) = syntax.word(index + 2) =>
+            {
+                (attribute, index + 3)
+            }
+            _ => (root, index + 1),
+        };
+        let mut members = Vec::new();
+        while syntax.is(dot, '.')
+            && let Some(word) = syntax.word(dot + 1)
+            && !syntax.is(dot + 2, '(')
+        {
+            members.push(word);
+            dot += 2;
+            while let Some(after_index) = index_ends.get(&dot) {
+                dot = *after_index;
+            }
+        }
+        if members.is_empty() {
+            continue;
+        }
+        let access = &text[syntax.tokens[index].span.start..syntax.tokens[dot - 1].span.end];
+        if let Some(message) = affected(receiver, &members.join("."), access) {
+            return Ok(Some((syntax.line(index), message)));
+        }
+    }
+    Ok(None)
+}
 
 struct ModulePlan {
     methods: Names,
@@ -187,7 +255,6 @@ pub fn translate_bsl_model(
                         source: method.name.to_owned(),
                         target: plan.methods[&method.name.to_lowercase()].clone(),
                     })
-                    .filter(|change| change.source != change.target)
                     .collect(),
                 diagnostics,
             })
@@ -269,6 +336,27 @@ fn check_global_export_collisions(
 }
 
 impl ModelLookup<'_, '_> {
+    fn reference(
+        &self,
+        matches: impl Fn(&BslModelReference<'_>) -> bool,
+    ) -> Option<&BslModelReference<'_>> {
+        self.module
+            .owners
+            .iter()
+            .find_map(|owner| {
+                self.options
+                    .references
+                    .iter()
+                    .find(|reference| reference.owner == Some(owner) && matches(reference))
+            })
+            .or_else(|| {
+                self.options
+                    .references
+                    .iter()
+                    .find(|reference| reference.owner.is_none() && matches(reference))
+            })
+    }
+
     fn plan(&self, syntax: &Parsed<'_>) -> Result<ModulePlan, BslModelError> {
         let mut diagnostics = Vec::new();
         let mut methods = Names::new();
@@ -606,7 +694,7 @@ fn rewrite_token(
                     "cannot resolve exported method {receiver}.{word}"
                 )));
             }
-            if let Some(reference) = lookup.options.references.iter().find(|reference| {
+            if let Some(reference) = lookup.reference(|reference| {
                 reference.source.len() == reference.target.len()
                     && reference.source.len() >= 2
                     && reference.source[0].to_lowercase()

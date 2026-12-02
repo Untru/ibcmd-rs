@@ -102,7 +102,7 @@ pub fn apply_xml_translations(
     })
 }
 
-fn registered_languages(
+pub(crate) fn registered_languages(
     tree: &SourceTree,
     format: TranslationSourceFormat,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -327,7 +327,7 @@ fn apply_template(
     })
 }
 
-fn rewrite(
+pub(crate) fn rewrite(
     root: &XmlElement,
     mut transform: impl FnMut(&XmlElement, Option<&XmlElement>, &mut Vec<XmlNode>) -> Result<(), String>,
 ) -> Result<XmlElement, String> {
