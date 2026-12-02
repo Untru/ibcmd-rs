@@ -58,9 +58,12 @@ class EventRoutingTests(unittest.TestCase):
         jobs = dict(zip(blocks[1::2], blocks[2::2]))
         focused = jobs["offline-matrix"]
         full = jobs["offline-full"]
-        self.assertIn("if: github.event_name == 'pull_request'", focused)
-        self.assertIn("name: Offline matrix (${{ matrix.name }})", focused)
-        self.assertEqual(re.findall(r"(?m)^          - name: (.+)$", focused), ["Windows"])
+        self.assertIn("if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')", focused)
+        self.assertIn("name: ${{ github.event_name == 'pull_request' && format('Offline matrix ({0})', matrix.name) || 'Focused cache seed (Windows)' }}", focused)
+        modes = re.search(r"name: \$\{\{ github\.event_name == 'pull_request' && contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:cold-cache'\) && fromJSON\('([^']+)'\) \|\| fromJSON\('([^']+)'\) \}\}", focused)
+        self.assertIsNotNone(modes, "only explicitly labelled PRs may add a cold-cache run")
+        self.assertEqual(json.loads(modes[2]), ["Windows"])
+        self.assertEqual(json.loads(modes[1]), ["Windows", "Windows cold-cache"])
         self.assertEqual(
             re.findall(r"(?m)^          - name: (.+)$", full),
             ["Linux", "Windows", "Linux ARM64", "macOS ARM64"],
@@ -69,7 +72,7 @@ class EventRoutingTests(unittest.TestCase):
         self.assertIn("--test coverage_round_trip", focused)
         self.assertIn("submodule update --init --checkout --depth 1", focused)
         self.assertIn("cargo fetch --locked --target", focused)
-        self.assertIn("Wait-Job -Job $fixtures", focused)
+        self.assertIn("Wait-Job -Job @($fixtures, $trace)", focused)
         self.assertIn("if: always()", focused)
         self.assertNotIn("continue-on-error:", focused)
         self.assertNotIn("--workspace", focused)
@@ -77,6 +80,50 @@ class EventRoutingTests(unittest.TestCase):
         self.assertIn("if: github.event_name != 'pull_request'", full)
         self.assertIn("cargo test --locked --workspace", full)
         self.assertIn("cargo build --locked --release", full)
+
+    def test_cold_cache_is_isolated_and_never_restores_or_saves(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertRegex(focused, r"- name: Restore trusted Cargo cache\s+if: matrix\.name == 'Windows'")
+        self.assertRegex(focused, r"- name: Isolate cold Cargo paths\s+if: matrix\.name == 'Windows cold-cache'")
+        self.assertIn("CARGO_HOME=", focused)
+        self.assertIn("CARGO_TARGET_DIR=", focused)
+        self.assertIn("save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}", focused)
+        self.assertIn("shared-key: pr-round-trip-lld-v1-${{ matrix.os }}-${{ matrix.target }}", focused)
+
+    def test_warm_replay_cannot_reuse_candidate_binaries(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertRegex(focused, r"- name: Replay with warm compiler cache\s+if: matrix\.name == 'Windows cold-cache'")
+        self.assertIn("$_.source -eq $null", focused)
+        self.assertIn("clean --locked @cleanArgs", focused)
+        self.assertIn("Candidate executable survived the clean", focused)
+        self.assertIn("replay-report.json", focused)
+        self.assertIn("Warm replay differs from the cold result", focused)
+
+    def test_compiler_cache_is_pinned_and_only_master_persists_it(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertIn("sccache-v0.20.1-x86_64-pc-windows-msvc.zip", focused)
+        self.assertIn("ca500a01139e9af8d5f5a5e69b6a0dd941ed79ed3399a91cc35bba484fe732fa", focused)
+        self.assertRegex(focused, r"- name: Restore trusted compiler cache\s+if: matrix\.name == 'Windows'")
+        self.assertIn("SCCACHE_LOCAL_RW_MODE=", focused)
+        self.assertIn("READ_ONLY", focused)
+        self.assertIn("ibcmd-pr-cold-sccache-v1", focused)
+        self.assertIn("RUSTC_WRAPPER=", focused)
+        self.assertIn("sccache --show-stats --stats-format=json", focused)
+        self.assertRegex(focused, r"- name: Save trusted compiler cache\s+if: github\.event_name == 'push' && github\.ref == 'refs/heads/master' && matrix\.name == 'Windows'")
+        self.assertIn("fromJSON(steps.compiler-stats.outputs.writes || '0') > 0", focused)
+        self.assertNotIn("pull_request_target", workflow)
+
+    def test_trace_suite_overlaps_build_but_remains_blocking(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertIn("$trace = Start-Job", focused)
+        self.assertIn("python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'", focused)
+        self.assertIn("Wait-Job -Job @($fixtures, $trace)", focused)
+        self.assertIn("if ($trace.State -ne 'Completed')", focused)
+        self.assertIn("sql-trace.log", focused)
 
 
 if __name__ == "__main__":
