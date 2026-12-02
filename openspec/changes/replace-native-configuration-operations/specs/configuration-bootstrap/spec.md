@@ -103,6 +103,7 @@ changes as one verified operation without invoking native ibcmd.
 - **THEN** unused descriptors contribute only registry records
 - **AND** fields and shared indexes are allocated in the measured native owner traversal order rather than once per applying table
 - **AND** applicable physical entries and XDTO properties use the declared type and use-map
+- **AND** an indexed key is representable by its lowered physical columns; XDTO property and reference-type names follow the native XML NCName domain with escaped XML attribute serialization
 - **AND** unknown use-map effects or unsupported service consequences fail before publication
 - **AND** incremental creation guards are not relaxed
 

@@ -11,6 +11,10 @@ pub(super) enum Mode {
     Reference,
     Composite,
     Separation,
+    UnlimitedIndex,
+    StorageIndex,
+    EscapedName,
+    ValidName,
 }
 
 pub(super) fn extend_source(
@@ -34,7 +38,11 @@ pub(super) fn extend_source(
         | Mode::PlainIndex
         | Mode::Reference
         | Mode::Composite
-        | Mode::Separation => &[("CovTemplate", 0x820001)],
+        | Mode::Separation
+        | Mode::UnlimitedIndex
+        | Mode::StorageIndex
+        | Mode::EscapedName
+        | Mode::ValidName => &[("CovTemplate", 0x820001)],
         Mode::Automatic => &[("CovAutoUse_Use", 0x820002)],
         Mode::Indexed => &[
             ("CovAutoUse_Use", 0x820002),
@@ -95,16 +103,123 @@ pub(super) fn extend_source(
                 "<DataSeparation>Separate</DataSeparation>",
             );
         }
+        if matches!(mode, Mode::UnlimitedIndex | Mode::StorageIndex) {
+            xml = xml
+                .replace("<AutoUse>DontUse</AutoUse>", "<AutoUse>Use</AutoUse>")
+                .replace(
+                    "<Indexing>DontIndex</Indexing>",
+                    "<Indexing>Index</Indexing>",
+                );
+            if matches!(mode, Mode::UnlimitedIndex) {
+                xml = xml.replace("<v8:Length>10</v8:Length>", "<v8:Length>0</v8:Length>");
+            } else {
+                let start = xml.find("<Type>").unwrap();
+                let end = start + xml[start..].find("</Type>").unwrap() + "</Type>".len();
+                xml.replace_range(
+                    start..end,
+                    "<Type><v8:Type>v8:ValueStorage</v8:Type></Type>",
+                );
+                xml = xml.replace(
+                    "<FillValue xsi:type=\"xs:string\"/>",
+                    "<FillValue xsi:nil=\"true\"/>",
+                );
+            }
+        }
+        let (stored_name, xml_name) = if matches!(mode, Mode::EscapedName) {
+            xml = xml
+                .replace(
+                    "<Name>CovTemplate</Name>",
+                    "<Name>Sales &amp; Service</Name>",
+                )
+                .replace("<AutoUse>DontUse</AutoUse>", "<AutoUse>Use</AutoUse>");
+            ("Sales & Service", "Sales &amp; Service")
+        } else if matches!(mode, Mode::ValidName) {
+            xml = xml
+                .replace(
+                    "<Name>CovTemplate</Name>",
+                    "<Name>Продажи-Сервис.2026</Name>",
+                )
+                .replace("<AutoUse>DontUse</AutoUse>", "<AutoUse>Use</AutoUse>");
+            ("Продажи-Сервис.2026", "Продажи-Сервис.2026")
+        } else {
+            (name, name)
+        };
         files.push((
-            source.join(format!("CommonAttributes/{name}.xml")),
+            source.join(format!("CommonAttributes/{stored_name}.xml")),
             Arc::new(xml.into_bytes()),
         ));
-        children.push_str(&format!("<CommonAttribute>{name}</CommonAttribute>"));
+        children.push_str(&format!("<CommonAttribute>{xml_name}</CommonAttribute>"));
     }
     *configuration = String::from_utf8(configuration.clone())
         .unwrap()
         .replace("</ChildObjects>", &(children + "</ChildObjects>"))
         .into_bytes();
+}
+
+#[test]
+fn initial_common_attributes_require_native_xdto_property_names() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                common_attributes: Some(Mode::EscapedName),
+                ..Default::default()
+            },
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = input.staged_rows.clone();
+        assert!(
+            format!("{:#}", plan(&input, &opts).unwrap_err()).contains("not an XML NCName"),
+            "native rejects non-NCName XDTO property at apply"
+        );
+        assert_eq!(input.staged_rows, original);
+        let valid = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                common_attributes: Some(Mode::ValidName),
+                ..Default::default()
+            },
+        );
+        plan(&valid, &opts)
+            .expect("native accepts Unicode NCNames with hyphens and interior periods");
+    }
+}
+
+#[test]
+fn initial_common_attributes_refuse_unindexable_physical_key_components() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mode in [Mode::UnlimitedIndex, Mode::StorageIndex] {
+            let input = member_source_input(
+                profile,
+                false,
+                Some(1),
+                true,
+                MemberSource {
+                    common_attributes: Some(mode),
+                    ..Default::default()
+                },
+            );
+            let before = input.staged_rows.clone();
+            let opts = BootstrapOptions {
+                profile,
+                ..options()
+            };
+            assert!(
+                plan(&input, &opts).is_err(),
+                "native rejects indexed LOB common attributes"
+            );
+            assert_eq!(input.staged_rows, before);
+        }
+    }
 }
 
 #[test]

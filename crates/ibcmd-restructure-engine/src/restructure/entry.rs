@@ -224,6 +224,10 @@ fn field(name: &str, nullable: bool, types: Vec<TypeEntry>) -> Brace {
 /// unlimited strings and storage values as filter members; reject every LOB
 /// component after lowering the logical field, including composite fields.
 fn verify_filter_key(entry: &FieldEntry, name: &str) -> Result<()> {
+    verify_index_key(entry, name, "filter content")
+}
+
+fn verify_index_key(entry: &FieldEntry, name: &str, role: &str) -> Result<()> {
     let indexable = field_columns(entry)?.iter().all(|column| {
         !matches!(
             column.sql_type,
@@ -232,7 +236,7 @@ fn verify_filter_key(entry: &FieldEntry, name: &str) -> Result<()> {
     });
     ensure!(
         indexable,
-        "filter content physical key {name} contains an unindexable unlimited field"
+        "{role} physical key {name} contains an unindexable unlimited field"
     );
     Ok(())
 }
@@ -621,6 +625,9 @@ pub(crate) fn main_entry_with_filter_indexes(
         if filter_indexes.contains(&attribute.uuid) {
             verify_filter_key(&entry, &name)?;
         }
+        if mode != 0 {
+            verify_index_key(&entry, &name, "indexed attribute")?;
+        }
         fields.push(entry.to_brace());
         let others: Vec<String> = additional
             .iter()
@@ -657,7 +664,11 @@ pub(crate) fn main_entry_with_filter_indexes(
             &attribute.uuid,
             &format!("common attribute {}", attribute.name),
         )?;
-        fields.push(field(&name, false, attribute.types.clone()));
+        let entry = FieldEntry::new(&name, false, attribute.types.clone());
+        if attribute.indexing != 0 {
+            verify_index_key(&entry, &name, "indexed common attribute")?;
+        }
+        fields.push(entry.to_brace());
         let by_field = (kind == Kind::Document && attribute.indexing != 0)
             .then(|| input.names.number_of(&attribute.uuid, BY_FIELD_KIND))
             .flatten()

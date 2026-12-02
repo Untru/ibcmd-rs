@@ -208,6 +208,12 @@ and XDTO properties through the existing physical-entry and type-model
 builders. Initial creation has verified the complete staged descriptor
 inventory; the incremental creation contract and its guard against
 changed common attributes remain separate.
+The lowered physical field-key guard rejects the unlimited/string-storage
+index combinations that native import rejects. The XDTO property and
+reference-type local names use the complete shared XML NCName domain:
+native apply rejects names which may be legal in the ordinary registry but
+invalid in an XDTO type. Escape attribute values in the shared serializer;
+do not narrow every metadata name to a BSL identifier.
 
 ## Exchange-plan initial nodes and registration relations
 
