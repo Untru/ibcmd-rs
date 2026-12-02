@@ -38,3 +38,18 @@ unimplemented physical mutation SHALL fail before publication.
 - **WHEN** a typed migration requires an unmeasured physical value or row-version transition
 - **THEN** it is recorded as unfinished implementation and refused before writing
 - **AND** the executor does not substitute another backend's SQL literal
+
+### Requirement: Defined type expansion has no invented nesting ceiling
+
+The common typed pattern lowerer SHALL traverse declared defined-type
+references without an implementation-selected depth limit. It SHALL preserve
+type item order and multiplicity, reject a cyclic dependency explicitly and
+report fallible resource/allocation or representation failure before issuing
+an incomplete plan. Unrepresented type syntax is not admitted by this rule.
+
+#### Scenario: Nested and shared defined types
+
+- **GIVEN** an acyclic defined-type graph containing more than eight declared reference edges and shared descendants
+- **WHEN** the common lowerer expands that measured pattern grammar
+- **THEN** it SHALL return the complete ordered expansion, including repeated occurrences
+- **AND** a cyclic path SHALL be refused rather than recursively growing or emitting a partial pattern.

@@ -118,21 +118,67 @@ impl RefTables {
     }
 
     /// The items of a pattern with the defined types replaced by their own items.
-    fn expand(&self, items: &[Brace], depth: usize) -> Result<Vec<Brace>> {
-        if depth > 8 {
-            bail!("defined types nest deeper than 8 levels");
+    /// Use the active path, not a global visited set: a shared descendant must
+    /// be expanded on each occurrence, in the same order as its parent pattern.
+    fn expand<'a>(&'a self, items: &'a [Brace]) -> Result<Vec<&'a Brace>> {
+        struct Frame<'a> {
+            items: std::slice::Iter<'a, Brace>,
+            defined: Option<&'a str>,
         }
+
+        let mut stack = Vec::new();
+        stack.try_reserve(1).context("defined type work storage")?;
+        stack.push(Frame {
+            items: items.iter(),
+            defined: None,
+        });
+        let mut active = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for item in items {
-            let defined = item
+        while let Some(frame) = stack.last_mut() {
+            let Some(item) = frame.items.next() else {
+                if let Some(key) = frame.defined {
+                    active.remove(key);
+                }
+                stack.pop();
+                continue;
+            };
+            let reference = item
                 .as_list()
                 .filter(|fields| fields.first().and_then(Brace::as_str) == Some("#"))
                 .and_then(|fields| fields.get(1))
-                .and_then(Brace::as_atom)
-                .and_then(|id| self.defined.get(&id.to_ascii_lowercase()));
-            match defined {
-                Some(inner) => out.extend(self.expand(inner, depth + 1)?),
-                None => out.push(item.clone()),
+                .and_then(Brace::as_atom);
+            let defined = if let Some(id) = reference {
+                if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    let mut key = String::new();
+                    key.try_reserve_exact(id.len())
+                        .context("defined type identity storage")?;
+                    key.push_str(id);
+                    key.make_ascii_lowercase();
+                    self.defined.get_key_value(&key)
+                } else {
+                    self.defined.get_key_value(id)
+                }
+            } else {
+                None
+            };
+            if let Some((key, inner)) = defined {
+                let key = key.as_str();
+                if active.contains(key) {
+                    bail!("cyclic defined type dependency at {key}");
+                }
+                active
+                    .try_reserve(1)
+                    .context("defined type active path storage")?;
+                stack.try_reserve(1).context("defined type work storage")?;
+                active.insert(key);
+                stack.push(Frame {
+                    items: inner.iter(),
+                    defined: Some(key),
+                });
+            } else {
+                out.try_reserve(1)
+                    .context("defined type expansion storage")?;
+                out.push(item);
             }
         }
         Ok(out)
@@ -233,7 +279,7 @@ pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntr
         .pattern
         .as_list()
         .with_context(|| format!("attribute {} has no pattern", member.name))?;
-    let items = refs.expand(&items[1..], 0)?;
+    let items = refs.expand(&items[1..])?;
     let items = items.as_slice();
     let reference = |item: &Brace| -> Option<String> {
         let fields = item.as_list()?;
@@ -681,3 +727,6 @@ pub fn subtable(
         Brace::num(0),
     ]))
 }
+
+#[cfg(test)]
+mod defined_graph_tests;
