@@ -814,3 +814,313 @@ fn conditional_tooltip_prefix_is_typed_without_changing_the_payload() {
         );
     }
 }
+
+#[test]
+fn required_root_records_cannot_be_replaced_by_unknown_braced_values() {
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let native = ibcmd_1c_text::split_1c_braced_fields(envelope[1], 0).unwrap();
+    let body = ibcmd_form_body::parse_form_body_plain(text).unwrap();
+    let classic = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&body)
+        .unwrap()
+        .0;
+    let root = ibcmd_1c_text::split_1c_braced_fields(&classic.layout, 0).unwrap();
+    let prefix = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&root, |slot| {
+        let value = root[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    for (role, slot) in [
+        ("events", prefix.events_slot()),
+        ("command set", prefix.command_set_slot()),
+        ("title", ibcmd_form_schema::FormRootPrefixSchema::TITLE_SLOT),
+    ] {
+        let mut changed = native.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        changed[slot] = "{999}".to_owned();
+        let mut env = envelope.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        env[1] = format!("{{{}}}", changed.join(","));
+        let broken = format!("{{{}}}", env.join(","));
+        reference
+            .input
+            .staged_rows
+            .insert(reference.body.clone(), deflate(broken.as_bytes()).unwrap());
+        let reader =
+            ibcmd_form_body::FormBodyContainer::parse_complete(&broken, &BTreeMap::new()).is_ok();
+        let planner = plan(&reference.input, &BootstrapOptions::default()).is_ok();
+        assert!(
+            !reader && !planner,
+            "required {role} accepted: reader={reader}, planner={planner}"
+        );
+    }
+}
+
+fn classic_root_parts(reference: &Reference) -> (Vec<String>, Vec<String>) {
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0)
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let body = ibcmd_form_body::parse_form_body_plain(text).unwrap();
+    let classic = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&body)
+        .unwrap()
+        .0;
+    let root = ibcmd_1c_text::split_1c_braced_fields(&classic.layout, 0)
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    (envelope, root)
+}
+fn root_candidate(envelope: &[String], root: &[String]) -> String {
+    let mut envelope = envelope.to_vec();
+    envelope[1] = format!("{{{}}}", root.join(","));
+    format!("{{{}}}", envelope.join(","))
+}
+fn assert_root_admission(reference: &mut Reference, text: &str, valid: bool) {
+    reference
+        .input
+        .staged_rows
+        .insert(reference.body.clone(), deflate(text.as_bytes()).unwrap());
+    assert_eq!(
+        ibcmd_form_body::FormBodyContainer::parse_complete(text, &BTreeMap::new()).is_ok(),
+        valid,
+        "reader"
+    );
+    assert_eq!(
+        plan(&reference.input, &BootstrapOptions::default()).is_ok(),
+        valid,
+        "planner"
+    );
+}
+#[test]
+fn root_property_keys_and_variant_types_are_checked_before_publication() {
+    let mut reference = reference();
+    let (envelope, root) = classic_root_parts(&reference);
+    let baseline = [
+        ("0", r##"{"#",59ef2b80-c86b-11d5-a3c1-0050bae0a776,0}"##),
+        ("1", r##"{"N",0}"##),
+        ("2", r##"{"#",adeb08a0-415c-11d6-b9d1-0050bae0a95d,3}"##),
+        ("3", r##"{"#",20d89b09-bd04-4304-a8c7-4d07fac6338a,3}"##),
+        ("4", r##"{"B",1}"##),
+        (
+            "5",
+            r##"{"#",11cfd3e0-86f8-4480-aaa5-dc6a6ccac689,{0,""}}"##,
+        ),
+        (
+            "6",
+            r##"{"#",11cfd3e0-86f8-4480-aaa5-dc6a6ccac689,{1,{9},""}}"##,
+        ),
+        ("7", r##"{"#",acbc2eeb-2efb-48e4-b78a-661fd09fcf80,0}"##),
+        ("8", r##"{"S",""}"##),
+        ("9", r##"{"S",""}"##),
+        ("10", r##"{"S",""}"##),
+        ("11", r##"{"S",""}"##),
+        ("12", r##"{"S",""}"##),
+        ("13", r##"{"S",""}"##),
+        ("14", r##"{"B",0}"##),
+        ("15", r##"{"U"}"##),
+        ("16", r##"{"B",0}"##),
+        (
+            "17",
+            r##"{"#",4772b3b4-f4a3-49c0-a1a5-8cb5961511a3,{6,1e512aab-1b41-4ef6-9375-f0137be9dd91,0,0,{0},{"Pattern"},0,0}}"##,
+        ),
+        ("18", r##"{"S",""}"##),
+        ("19", r##"{"S",""}"##),
+        (
+            "20",
+            r##"{"#",11cfd3e0-86f8-4480-aaa5-dc6a6ccac689,{0,""}}"##,
+        ),
+        ("21", r##"{"#",f26c3706-a6ca-45cb-869a-e6ad38cd5f78,0}"##),
+        ("22", r##"{"S",""}"##),
+        ("23", r##"{"N",1}"##),
+        ("24", r##"{"B",0}"##),
+        ("25", r##"{"U"}"##),
+        ("26", r##"{"B",1}"##),
+        ("27", r##"{"#",b9311bea-b26b-4ae0-8b5d-7b64048fd2df,0}"##),
+        ("28", r##"{"B",0}"##),
+        ("29", r##"{"#",874260df-7e23-4f02-9e10-5794914b5adf,0}"##),
+    ];
+    let with_bag = |entries: &[(&str, &str)]| {
+        let mut changed = root.clone();
+        assert_eq!(
+            changed[ibcmd_form_schema::FormRootPropertyBagSchema::COUNT_SLOT],
+            "0"
+        );
+        changed[ibcmd_form_schema::FormRootPropertyBagSchema::COUNT_SLOT] =
+            entries.len().to_string();
+        let values = entries
+            .iter()
+            .flat_map(|(key, value)| [key.to_string(), value.to_string()])
+            .collect::<Vec<_>>();
+        changed.splice(
+            ibcmd_form_schema::FormRootPropertyBagSchema::FIRST_ENTRY_SLOT
+                ..ibcmd_form_schema::FormRootPropertyBagSchema::FIRST_ENTRY_SLOT,
+            values,
+        );
+        root_candidate(&envelope, &changed)
+    };
+    assert_root_admission(&mut reference, &with_bag(&baseline), true);
+    for entry in baseline {
+        assert_root_admission(&mut reference, &with_bag(&[(entry.0, "{999}")]), false);
+    }
+    for invalid in [
+        vec![("999", r##"{"B",1}"##)],
+        vec![("4", r##"{"S","wrong"}"##)],
+        vec![("4", r##"{"B",1}"##), ("4", r##"{"B",0}"##)],
+        vec![(
+            "6",
+            r##"{"#",11cfd3e0-86f8-4480-aaa5-dc6a6ccac689,{1,{9}}}"##,
+        )],
+        vec![(
+            "17",
+            r##"{"#",4772b3b4-f4a3-49c0-a1a5-8cb5961511a3,{999}}"##,
+        )],
+    ] {
+        assert_root_admission(&mut reference, &with_bag(&invalid), false);
+    }
+}
+#[test]
+fn source_root_events_and_localized_titles_keep_their_complete_grammars() {
+    for events in [
+        r#"<Event name="OnOpen">Open</Event><Event name="BeforeClose">Close</Event>"#,
+        r#"<Event name="OnOpen">Open</Event><Event name="BeforeClose">Close</Event><Event name="OnClose">Closed</Event>"#,
+    ] {
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events>{events}</Events><ChildItems><UsualGroup name="Group" id="1"/></ChildItems></Form>"#
+        );
+        let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
+            xml.as_bytes(),
+            None,
+            None,
+        )
+        .unwrap();
+        let plain = inflate_complete_row(&packed.blob).unwrap();
+        let text = std::str::from_utf8(&plain).unwrap();
+        ibcmd_form_body::FormBodyContainer::parse_complete(text, &BTreeMap::new()).unwrap();
+    }
+}
+
+#[test]
+fn appended_root_records_cannot_be_replaced_by_unknown_braced_values() {
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let root = ibcmd_1c_text::split_1c_braced_fields(envelope[1], 0).unwrap();
+    let schema = ibcmd_form_schema::FormRootV85TrailerSchema::from_raw_layout(
+        root.first().copied(),
+        root.len(),
+        |slot| {
+            let raw = root[slot].trim();
+            if raw.starts_with('{') {
+                ibcmd_form_schema::FormRootV85TrailerMember::record(
+                    &ibcmd_1c_text::split_1c_braced_fields(raw, 0).unwrap(),
+                )
+            } else {
+                ibcmd_form_schema::FormRootV85TrailerMember::scalar(raw)
+            }
+        },
+    )
+    .unwrap();
+    for logical in schema.logical_members() {
+        let slot = schema.appended_start() + logical;
+        let mut changed = root.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        changed[slot] = "{999}".to_owned();
+        let mut candidate = envelope.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        candidate[1] = format!("{{{}}}", changed.join(","));
+        assert_root_admission(
+            &mut reference,
+            &format!("{{{}}}", candidate.join(",")),
+            false,
+        );
+    }
+}
+
+#[test]
+fn required_root_trailer_members_cannot_hide_unknown_records() {
+    let mut reference = reference();
+    let (envelope, root) = classic_root_parts(&reference);
+    let borrowed = root.iter().map(String::as_str).collect::<Vec<_>>();
+    let prefix = ibcmd_form_schema::FormRootPrefixSchema::from_raw_layout(&borrowed, |slot| {
+        let value = borrowed[slot].trim();
+        if value.starts_with('{') {
+            ibcmd_form_schema::FormRootMemberKind::Record
+        } else if Uuid::parse_str(value).is_ok() {
+            ibcmd_form_schema::FormRootMemberKind::Uuid
+        } else {
+            ibcmd_form_schema::FormRootMemberKind::Integer
+        }
+    })
+    .unwrap();
+    let trailer = &borrowed[prefix.trailer_start()..];
+    let schema = ibcmd_form_schema::FormRootTrailerRecords::from_raw_layout(
+        borrowed.first().copied(),
+        trailer,
+    )
+    .unwrap();
+    for (slot, _) in schema.members() {
+        let mut broken = root.clone();
+        broken[prefix.trailer_start() + slot] = "{999}".to_owned();
+        assert_root_admission(&mut reference, &root_candidate(&envelope, &broken), false);
+    }
+}
+
+#[test]
+fn modern_root_picture_references_do_not_require_an_export_name_lookup() {
+    use ibcmd_form_schema::{
+        FormRootV85AppendedRole, FormRootV85TrailerMember, FormRootV85TrailerSchema,
+    };
+    let mut reference = reference();
+    let plain = inflate_complete_row(&reference.input.staged_rows[&reference.body]).unwrap();
+    let text = std::str::from_utf8(&plain)
+        .unwrap()
+        .trim_start_matches('\u{feff}');
+    let envelope = ibcmd_1c_text::split_1c_braced_fields(text, 0).unwrap();
+    let root = ibcmd_1c_text::split_1c_braced_fields(envelope[1], 0).unwrap();
+    let schema =
+        FormRootV85TrailerSchema::from_raw_layout(root.first().copied(), root.len(), |slot| {
+            let raw = root[slot].trim();
+            if raw.starts_with('{') {
+                FormRootV85TrailerMember::record(
+                    &ibcmd_1c_text::split_1c_braced_fields(raw, 0).unwrap(),
+                )
+            } else {
+                FormRootV85TrailerMember::scalar(raw)
+            }
+        })
+        .unwrap();
+    let slot = schema
+        .appended_members()
+        .find(|(_, role)| *role == FormRootV85AppendedRole::Picture)
+        .unwrap()
+        .0;
+    let uuid = Uuid::from_u128(100);
+    for (identity, valid) in [
+        (format!("{{0,{uuid}}}"), true),
+        ("{0}".to_owned(), true),
+        (format!("{{0,{uuid},0}}"), false),
+        ("{0,not-a-uuid}".to_owned(), false),
+    ] {
+        let mut changed = root.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        changed[slot] = format!(r#"{{4,1,{identity},"",-1,-1,1,0,""}}"#);
+        let mut env = envelope.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        env[1] = format!("{{{}}}", changed.join(","));
+        assert_root_admission(&mut reference, &format!("{{{}}}", env.join(",")), valid);
+    }
+}

@@ -199,3 +199,35 @@ impl FormRootV85TrailerSchema {
         &self.panels
     }
 }
+
+/// Types of the twelve logical root members from the paired 8.5 root writer.
+/// Generated panel presence has already been checked by the physical schema.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FormRootV85AppendedRole {
+    LocalizedText,
+    Picture,
+    Scalar,
+}
+impl FormRootV85TrailerSchema {
+    pub fn appended_members(&self) -> impl Iterator<Item = (usize, FormRootV85AppendedRole)> + '_ {
+        use FormRootV85AppendedRole::*;
+        const ROLES: [FormRootV85AppendedRole; FormRootV85TrailerSchema::LOGICAL_MEMBERS] = [
+            LocalizedText,
+            Picture,
+            Scalar,
+            Scalar,
+            Scalar,
+            Scalar,
+            Scalar,
+            Scalar,
+            Scalar,
+            Scalar,
+            Scalar,
+            Scalar,
+        ];
+        self.logical
+            .iter()
+            .zip(ROLES)
+            .map(|(offset, role)| (self.appended_start + offset, role))
+    }
+}

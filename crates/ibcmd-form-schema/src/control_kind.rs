@@ -58,6 +58,7 @@ impl FormControlKind {
     }
     pub fn matches_embedded(self, role: FormEmbeddedControlKind) -> bool {
         match role {
+            FormEmbeddedControlKind::Navigator => self == Self::UsualGroup,
             FormEmbeddedControlKind::ContextMenu => self == Self::ContextMenu,
             FormEmbeddedControlKind::AutoCommandBar => self == Self::AutoCommandBar,
             FormEmbeddedControlKind::ExtendedTooltip => self == Self::ExtendedTooltip,
@@ -86,6 +87,7 @@ mod tests {
             assert_eq!(FormControlKind::from_xml_tag(tag).unwrap().xml_tag(), tag);
         }
         assert!(FormControlKind::from_xml_tag("ConfigurationSpecificItem").is_none());
+        assert!(FormControlKind::from_xml_tag("Navigator").is_none());
         assert!(!FormControlKind::Button.matches_embedded(FormEmbeddedControlKind::ContextMenu));
         assert!(
             FormControlKind::ContextMenu.matches_embedded(FormEmbeddedControlKind::ContextMenu)

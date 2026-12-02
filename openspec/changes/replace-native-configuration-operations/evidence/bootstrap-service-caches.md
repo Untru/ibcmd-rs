@@ -394,3 +394,48 @@ not claim that every possible UI-property value, adoption/extension
 semantic, backend transition or application-startup scenario is implemented.
 No native process or new native export/raw fixture is needed for this
 increment, and no stored form body is re-encoded by admission.
+
+## Required root records before publication
+
+The permanent native default-button regression preserves the complete
+envelope, required prefix and control graph, and replaces the root event
+collection with `{999}` at its computed schema slot. It was accepted by both
+the complete reader and bootstrap planner before the fix. Events, command
+sets and localized titles now use their complete shared typed grammars.
+Checked counts bind each native event head to its tail and extra handlers;
+the explicit source envelope selects its paired compact event grammar.
+
+The same audit covers each required root property-bag key/value and trailer
+member. Unknown keys, duplicate keys, mismatched serialized types, broken
+references and impossible counts fail before publication. Known report
+strings remain quoted serialized strings; this admission does not interpret
+their application-specific contents. Report ValueLists reuse the SDK-owned class IDs and the data header with
+`lastId=0`, whereas empty choice lists use a distinct `lastId=-1` profile.
+Counted report-variant items follow the existing paired report-state writer:
+class-bound item, quoted presentation, typed string value, complete picture
+and exact reserved state. Unknown list/item profiles fail before publication.
+Navigator groups use the existing revision-22 group framing, absent options
+and a declared tooltip. Mobile command entries reuse the existing counted
+content schema and typed item IDs.
+
+Modern root conversion previously discarded twelve appended members before
+admission. A separate permanent regression observed acceptance after
+replacing an appended title with `{999}`. The original modern layout is now
+checked first: localized title, picture (including its owned reference or
+embedded payload), scalar members and the already typed generated panels.
+Neither native nor compact source form bodies are rewritten by validation.
+
+This increment checks required record framing and declared types. It does
+not claim every UI-property semantic, unclassified report-list profile,
+adoption transition or application-startup scenario.
+
+
+The completed read-only required-record audit preserves the same 89 input
+SHA-256 records: 88 archives plus the metadata-selected File input. All 538
+declared File forms and all 759 recognized native roots pass (755 root 50,
+four root 59). This includes 308 navigators and five populated report-variant
+lists. No additional root 49 or platform runtime measurement is claimed.
+The permanent regression suite also checks valid UUID picture references
+without requiring an export-name lookup, and rejects malformed references.
+All prior policy baseline records remain unchanged; the new helper adds
+only the four reviewed diagnostic fingerprints.

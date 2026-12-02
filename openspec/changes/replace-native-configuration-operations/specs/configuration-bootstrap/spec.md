@@ -164,3 +164,20 @@ preserved without re-encoding, including protected modules.
 
 - **WHEN** a row is neither an admitted descriptor, a required service row nor a declared asset of an admitted owner
 - **THEN** bootstrap fails before publication instead of silently promoting that row
+
+### Requirement: Validate required form root records before publication
+
+Admission SHALL validate the complete typed grammar of required root
+localized titles, event collections, command sets, property-bag entries and
+trailer records. Modern appended root members SHALL be validated before a
+temporary compatibility conversion discards them. Original bytes SHALL
+remain unchanged.
+
+#### Scenario: A valid envelope contains an unknown required root record
+
+- **GIVEN** a valid native or explicit compact source form envelope
+- **WHEN** a required root record is replaced by `{999}`, a declared count is inconsistent, or a property key and serialized value disagree
+- **THEN** the complete reader and bootstrap planner fail before publication
+- **AND** event head/tail identities, handler framing, command UUIDs, localized strings, navigator groups and mobile content use their shared typed schemas
+- **AND** the retained valid native graph corpus and paired source writer grammars remain admitted
+- **AND** unknown report-list profiles fail explicitly rather than being accepted as opaque braces

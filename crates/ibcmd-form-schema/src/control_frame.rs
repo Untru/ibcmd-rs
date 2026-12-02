@@ -23,6 +23,7 @@ pub enum FormEmbeddedControlKind {
     ExtendedTooltip,
     Addition,
     Table,
+    Navigator,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -31,6 +32,7 @@ pub struct FormControlFramingSchema {
     options: Option<usize>,
     offset: usize,
     source: bool,
+    navigator: bool,
     children: Range<usize>,
     embedded: Vec<(usize, FormEmbeddedControlKind)>,
 }
@@ -47,6 +49,7 @@ impl FormControlFramingSchema {
     }
     pub const GROUP_CHILD_COUNT_SLOT: usize = 21;
     const CONDITIONAL_MEMBER_SLOT: usize = 5;
+    const GROUP_KIND_SLOT: usize = 5;
 
     pub fn from_raw_layout(
         fields: &[&str],
@@ -71,6 +74,8 @@ impl FormControlFramingSchema {
         debug_assert_eq!(c.slot, flag);
         let prefix = c.optional_record(None)?;
         let offset = usize::from(prefix.is_some());
+        let navigator = family == 22
+            && fields.get(Self::GROUP_KIND_SLOT + offset).map(|v| v.trim()) == Some("7");
         let options;
         let children;
         match family {
@@ -84,6 +89,9 @@ impl FormControlFramingSchema {
                 c.members(&[Number, Number])?;
                 c.optional_record(Some(ExtendedTooltip))?;
                 c.numbers(4)?;
+                if navigator && options.is_some() {
+                    return None;
+                }
             }
             37 => {
                 c.members(&[
@@ -179,6 +187,7 @@ impl FormControlFramingSchema {
             options,
             offset,
             source: false,
+            navigator,
             children,
             embedded: c.embedded,
         })
@@ -330,6 +339,7 @@ impl FormControlFramingSchema {
             options,
             offset: 0,
             source: true,
+            navigator: false,
             children,
             embedded: c.embedded,
         })
@@ -375,6 +385,9 @@ impl FormControlFramingSchema {
             AutoCommandBar => lead == Some("1") && options.len() == 4,
             _ => false,
         }
+    }
+    pub const fn is_navigator(&self) -> bool {
+        self.navigator
     }
     pub const fn is_source(&self) -> bool {
         self.source

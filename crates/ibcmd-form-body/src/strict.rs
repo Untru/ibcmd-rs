@@ -16,7 +16,7 @@ use ibcmd_form_schema::{
 
 use crate::{form_body, record_text::parse_1c_quoted_string};
 
-fn fields(text: &str) -> Result<Vec<&str>> {
+pub(crate) fn fields(text: &str) -> Result<Vec<&str>> {
     let text = text.trim();
     ensure!(
         scan_1c_braced_value(text, 0) == Some(text.len()),
@@ -39,6 +39,7 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
     let layout = match kind {
         FormBodyRootKind::Classic => body.layout.as_str(),
         FormBodyRootKind::Modern => {
+            form_body::validate_modern_root_records(&body.layout)?;
             converted = crate::layout_8_5_1::down_convert_form_body_8_5_1(&body)?.0;
             converted.layout.as_str()
         }
@@ -115,11 +116,12 @@ pub(crate) fn validate_root_framing(layout: &str, source_controls: bool) -> Resu
         form_root_trailer_optional_blocks(root.first().copied(), trailer).is_some(),
         "managed-form root has an unknown child/trailer layout"
     );
-    controls::validate(&root, &prefix, source_controls)?;
+    let navigators = form_body::validate_required_root_records(&root, &prefix, source_controls)?;
+    controls::validate(&root, &prefix, source_controls, &navigators)?;
     Ok(())
 }
 
-fn is_integer(value: &str) -> bool {
+pub(crate) fn is_integer(value: &str) -> bool {
     let digits = value.strip_prefix('-').unwrap_or(value);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }

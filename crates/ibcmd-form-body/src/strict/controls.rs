@@ -18,6 +18,7 @@ pub(super) fn validate(
     root: &[&str],
     prefix: &FormRootPrefixSchema,
     source_controls: bool,
+    navigators: &[&str],
 ) -> Result<()> {
     let mut pending = Vec::new();
     for pair in root[prefix.child_pairs()].chunks_exact(2) {
@@ -30,6 +31,12 @@ pub(super) fn validate(
         pending.push((
             *record,
             Expected::Embedded(FormEmbeddedControlKind::AutoCommandBar),
+        ));
+    }
+    for navigator in navigators {
+        pending.push((
+            *navigator,
+            Expected::Embedded(FormEmbeddedControlKind::Navigator),
         ));
     }
     while let Some((record, expected)) = pending.pop() {
@@ -87,7 +94,17 @@ pub(super) fn validate(
             expected,
             Expected::Embedded(FormEmbeddedControlKind::ExtendedTooltip)
         );
-        let kind = if is_tooltip {
+        let is_navigator = matches!(
+            expected,
+            Expected::Embedded(FormEmbeddedControlKind::Navigator)
+        );
+        ensure!(
+            schema.is_navigator() == is_navigator,
+            "navigator framing must match its declared root service role"
+        );
+        let kind = if is_navigator {
+            FormControlKind::UsualGroup
+        } else if is_tooltip {
             FormControlKind::ExtendedTooltip
         } else {
             FormControlKind::from_xml_tag(
@@ -224,6 +241,11 @@ pub(super) fn validate(
             ensure!(
                 form_body::parse_form_special_field_layout(wrapper, properties).is_some(),
                 "special field record revision is unknown"
+            );
+        } else if is_navigator {
+            ensure!(
+                schema.options_slot().is_none(),
+                "root navigator has unknown options"
             );
         } else if !schema.is_source() && kind == FormControlKind::AutoCommandBar {
             ensure!(

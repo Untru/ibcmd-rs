@@ -1,3 +1,6 @@
+mod root_records;
+pub(super) use root_records::{validate_modern_root_records, validate_required_root_records};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -3681,15 +3684,12 @@ pub(super) fn extract_form_mobile_device_command_bar_content(
         .unwrap_or_default()
         .chunks_exact(2)
         .filter_map(|pair| {
-            if pair.first()?.trim() != "\"\"" {
+            let [presentation, value] = pair else {
                 return None;
-            }
-            let value = split_1c_braced_fields(pair.get(1)?.trim(), 0)?;
-            if value.len() != 2 || value.first()?.trim() != "\"N\"" {
-                return None;
-            }
-            let id = value.get(1)?.trim();
-            id.parse::<u64>().ok().map(|_| id.to_string())
+            };
+            let value = split_1c_braced_fields(value.trim(), 0)?;
+            FormRootMobileDeviceCommandBarContentSchema::item_id(presentation, &value)
+                .map(str::to_owned)
         })
         .collect::<Vec<_>>();
     let Some(schema) = FormRootMobileDeviceCommandBarContentSchema::from_raw_layout(
@@ -11134,7 +11134,7 @@ fn parse_form_warning_on_edit_localized_strings(field: &str) -> Option<Vec<(Stri
         return None;
     }
     let count = fields.get(1)?.parse::<usize>().ok()?;
-    if fields.len() != 2 + count {
+    if Some(fields.len()) != count.checked_add(2) {
         return None;
     }
     fields
