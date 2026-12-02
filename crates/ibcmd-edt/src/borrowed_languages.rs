@@ -281,7 +281,7 @@ fn require_unqualified_element(
     Ok(())
 }
 
-fn namespace<'a>(frames: &[&'a XmlElement], prefix: Option<&str>) -> Option<&'a str> {
+pub(super) fn namespace<'a>(frames: &[&'a XmlElement], prefix: Option<&str>) -> Option<&'a str> {
     frames.iter().rev().find_map(|element| {
         element.attributes().iter().find_map(|attr| {
             matches!(attr.kind(), AttributeKind::Namespace(name) if name.as_deref() == prefix)

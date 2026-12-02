@@ -8,7 +8,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgGroup, Args, ValueEnum};
 use ibcmd_core::artifact::ProfileId;
-use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
+use ibcmd_edt::{
+    TranslationResourceKind, TranslationSourceFormat, edt_project_intent, translation_resource,
+};
 use ibcmd_translation::{
     DictionaryLocation, DictionaryProject, Domain, Inventory, KeyCase, Lookup, ModelTreeInput,
     ModelTreeOptions, NstrOptions, Outcome, PreviewEntry, PreviewOptions, PreviewStatus, Storage,
@@ -205,7 +207,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     let profile = SourceProfile::read(args.source_format, &args.source_profile)?;
     let tree = read_tree(args.source_format, &args.input)?;
     profile.validate(args.source_format, &tree)?;
-    if args.base.is_some() {
+    if args.base.is_some() && args.source_format == SourceFormat::Xml {
         ensure!(
             is_extension_source(args.source_format, &tree)?,
             "--base requires a configuration extension source"
@@ -361,6 +363,11 @@ fn check_inventory(
     inventory: Inventory,
     writable_owner: Option<&str>,
 ) -> Result<()> {
+    let publication_blocker = inventory
+        .entries
+        .iter()
+        .find(|entry| entry.status == PreviewStatus::PublicationBlocked)
+        .and_then(|entry| entry.detail.clone());
     let blocked = inventory
         .entries
         .iter()
@@ -386,6 +393,9 @@ fn check_inventory(
         })
         .count();
     report.inventory = Some(inventory);
+    if let Some(detail) = publication_blocker {
+        bail!("{detail}");
+    }
     ensure!(
         blocked == 0,
         "translation blocked by {blocked} report entries"
@@ -401,6 +411,20 @@ fn translate_model(
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
 ) -> Result<SourceTree> {
+    let (inventory, trees) = plan_model(tree, base, projects, options)?;
+    check_inventory(args, report, inventory, Some(options.owners[0]))?;
+    trees
+        .into_iter()
+        .next()
+        .context("model translation produced no source tree")
+}
+
+pub(crate) fn plan_model(
+    tree: &SourceTree,
+    base: Option<(&str, &SourceTree)>,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Result<(Inventory, Vec<SourceTree>)> {
     let owner = options.owners[0];
     let mut inputs = vec![ModelTreeInput {
         owner,
@@ -499,6 +523,80 @@ fn translate_model(
             detail: Some(diagnostic.message),
         });
     }
+    let translated = result
+        .trees
+        .first()
+        .context("model translation produced no source tree")?;
+    let mut blocker = if let Some((owner, base)) = base {
+        let translated_base = result
+            .trees
+            .get(1)
+            .context("model translation produced no base tree")?;
+        if base == translated_base {
+            None
+        } else {
+            let path = base
+                .entries()
+                .iter()
+                .find(|entry| !contains_model_entry(translated_base, entry))
+                .or_else(|| {
+                    translated_base
+                        .entries()
+                        .iter()
+                        .find(|entry| !contains_model_entry(base, entry))
+                })
+                .context("model translation produced an unidentifiable base tree change")?
+                .path();
+            Some((
+                owner,
+                model_resource(options.format, owner, path)?,
+                path,
+                "model translation needs to modify --base, which is read-only".to_owned(),
+            ))
+        }
+    } else {
+        None
+    };
+    if blocker.is_none() && !options.scopes.is_empty() {
+        let root = match options.format {
+            TranslationSourceFormat::DesignerXml => SourceFormat::Xml.root_descriptor(),
+            TranslationSourceFormat::Edt => SourceFormat::Edt.root_descriptor(),
+        };
+        for entry in tree.entries() {
+            let path = entry.path();
+            if path.as_str() == root || contains_model_entry(translated, entry) {
+                continue;
+            }
+            let resource = model_resource(options.format, owner, path)?;
+            if !in_scope(&resource, options.scopes) {
+                blocker = Some((
+                    owner,
+                    resource,
+                    path,
+                    format!("model translation needs to modify {path} outside --scope"),
+                ));
+                break;
+            }
+        }
+    }
+    if let Some((owner, resource, path, detail)) = blocker {
+        inventory.entries.push(PreviewEntry {
+            location: TranslationLocation {
+                owner: owner.to_owned(),
+                resource,
+                key: None,
+                source_path: path.to_string(),
+                line: None,
+            },
+            target_language: Some("en".to_owned()),
+            source: None,
+            previous: None,
+            value: None,
+            status: PreviewStatus::PublicationBlocked,
+            dictionary: Vec::new(),
+            detail: Some(detail),
+        });
+    }
     inventory.entries.sort_by(|a, b| {
         let a = &a.location;
         let b = &b.location;
@@ -510,41 +608,14 @@ fn translate_model(
             &b.key,
         ))
     });
-    check_inventory(args, report, inventory, Some(owner))?;
-    let mut outputs = result.trees.into_iter();
-    let translated = outputs
-        .next()
-        .context("model translation produced no source tree")?;
-    if !args.dry_run {
-        if let Some((_, base)) = base {
-            ensure!(
-                outputs.next().as_ref() == Some(base),
-                "model translation needs to modify --base, which is read-only"
-            );
-        }
-        if !options.scopes.is_empty() {
-            for entry in tree.entries() {
-                if entry.path().as_str() == args.source_format.root_descriptor() {
-                    continue;
-                }
-                let unchanged = translated
-                    .entries()
-                    .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
-                    .ok()
-                    .is_some_and(|i| translated.entries()[i] == *entry);
-                ensure!(
-                    unchanged
-                        || in_scope(
-                            &model_resource(options.format, owner, entry.path())?,
-                            options.scopes
-                        ),
-                    "model translation needs to modify {} outside --scope",
-                    entry.path(),
-                );
-            }
-        }
-    }
-    Ok(translated)
+    Ok((inventory, result.trees))
+}
+
+fn contains_model_entry(tree: &SourceTree, entry: &SourceEntry) -> bool {
+    tree.entries()
+        .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
+        .ok()
+        .is_some_and(|index| tree.entries()[index] == *entry)
 }
 
 fn model_resource(
@@ -659,7 +730,7 @@ pub(crate) fn owner_name(
         return Ok(name.to_owned());
     }
     if format == SourceFormat::Edt
-        && let Some(name) = eclipse_project_name(tree)?
+        && let Some(name) = edt_project_intent(tree)?.project_name
     {
         return Ok(name);
     }
@@ -691,91 +762,48 @@ fn element_text(element: &XmlElement) -> String {
         .collect::<String>()
 }
 
-fn eclipse_project_name(tree: &SourceTree) -> Result<Option<String>> {
-    let Some(project) = tree
-        .entries()
-        .iter()
-        .find(|entry| entry.path().as_str() == ".project")
-    else {
-        return Ok(None);
-    };
-    let document = XmlReader::from_slice(project.bytes())?;
-    let root = document.root();
-    ensure!(
-        root.name().local() == "projectDescription",
-        "invalid Eclipse project descriptor"
-    );
-    let name = element_text(child(root, "name").context("missing Eclipse project name")?);
-    ensure!(!name.trim().is_empty(), "Eclipse project name is empty");
-    Ok(Some(name))
-}
-
 pub(crate) fn is_extension_source(format: SourceFormat, tree: &SourceTree) -> Result<bool> {
-    let document = XmlReader::from_slice(entry(tree, format.root_descriptor())?.bytes())?;
     match format {
         SourceFormat::Xml => {
+            let document = XmlReader::from_slice(entry(tree, format.root_descriptor())?.bytes())?;
             Ok(inspect_package_intent(&document)? == Some(PackageIntent::Extension))
         }
         SourceFormat::Edt => {
-            let root = document.root();
-            let property = |name| {
-                root.children().iter().find_map(|node| match node {
-                    XmlNode::Element(field)
-                        if field.name().raw() == name
-                            && [field, root]
-                                .into_iter()
-                                .flat_map(XmlElement::attributes)
-                                .find(|attribute| {
-                                    matches!(attribute.kind(), AttributeKind::Namespace(None))
-                                })
-                                .is_none_or(|attribute| attribute.value().is_empty()) =>
-                    {
-                        Some(element_text(field))
-                    }
-                    _ => None,
-                })
-            };
-            Ok(
-                property("objectBelonging").is_some_and(|value| value.trim() == "Adopted")
-                    || property("configurationExtensionPurpose").is_some_and(|value| {
-                        matches!(value.trim(), "Patch" | "Customization" | "AddOn")
-                    }),
-            )
+            let project = edt_project_intent(tree)?;
+            Ok(project.extension || project.extension_purpose)
         }
     }
 }
 
-// Bind the extension to the operator's explicit base before using inherited
-// dictionary values or letting the codec consume the original Eclipse controls.
-fn validate_edt_base(tree: &SourceTree, base: Option<&SourceTree>, building: bool) -> Result<()> {
-    const MANIFEST: &str = "DT-INF/PROJECT.PMF";
-    const PREFIX: &str = "Base-Project:";
-    let manifest = std::str::from_utf8(entry(tree, MANIFEST)?.bytes())?;
-    let mut bindings = manifest
-        .lines()
-        .filter_map(|line| line.strip_prefix(PREFIX))
-        .map(str::trim);
-    let binding = bindings.next();
-    if let Some(binding) = binding {
+// Check the explicit tree before resolving inherited dictionary values. The
+// Eclipse identity is a comparison key and never determines which files to open.
+pub(crate) fn validate_edt_base(
+    tree: &SourceTree,
+    base: Option<&SourceTree>,
+    building: bool,
+) -> Result<()> {
+    let project = edt_project_intent(tree)?;
+    if let Some(base) = base {
         ensure!(
-            !binding.is_empty() && bindings.next().is_none(),
-            "expected one EDT base project binding"
+            project.extension || project.extension_purpose,
+            "--base requires a configuration extension source"
         );
-        if let Some(base) = base {
+        let supplied = edt_project_intent(base)?;
+        ensure!(
+            !supplied.extension,
+            "--base must be a main EDT configuration"
+        );
+        if let Some(binding) = project.base_project {
             ensure!(
-                eclipse_project_name(base)?.as_deref() == Some(binding),
+                supplied.project_name.as_deref() == Some(binding),
                 "--base does not match EDT Base-Project `{binding}`"
             );
-        } else {
-            ensure!(
-                is_extension_source(SourceFormat::Edt, tree)?,
-                "EDT base project binding belongs to a configuration extension"
-            );
-            ensure!(
-                !building,
-                "EDT archive build requires --base for the declared Base-Project"
-            );
         }
+    } else {
+        ensure!(
+            !building || project.base_project.is_none(),
+            "EDT archive build requires --base for the declared Base-Project"
+        );
     }
     Ok(())
 }
