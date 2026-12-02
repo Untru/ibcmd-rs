@@ -96,60 +96,228 @@ pub(super) fn has_job_image(
     Ok(ready)
 }
 
-/// A query-only kernel proof to discard an asynchronous sample, not to
-/// authorize a listener. The caller must take a wholly fresh census pair.
-pub(super) fn is_new_job_image(
-    pid: u32,
-    census_completed: u64,
-    job: &super::quarantine::BootstrapJob,
-    image: &std::path::Path,
-) -> Result<bool> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::{FILETIME, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-    use windows_sys::Win32::System::Threading::{
-        GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
-    };
+/// Retain the query-only identity behind every selected kernel listener.
+pub(super) struct Snapshot {
+    started: u64,
+    completed: u64,
+    pub listeners: Vec<Listener>,
+    owners: std::collections::BTreeMap<u32, Owner>,
+}
 
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    if handle.is_null() {
-        return Ok(false);
+struct Owner {
+    birth: u64,
+    image: std::path::PathBuf,
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+impl Snapshot {
+    pub fn capture(
+        ports: &[u16],
+        job: &super::quarantine::BootstrapJob,
+        pinned: &[&std::path::Path],
+        phase: &'static str,
+    ) -> Result<Self> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let started = filetime_now();
+        let listeners = selected(ports)?;
+        let pids: BTreeSet<_> = listeners.iter().map(|listener| listener.pid).collect();
+        let owners = pids
+            .into_iter()
+            .map(|pid| {
+                let listener = listeners
+                    .iter()
+                    .find(|row| row.pid == pid)
+                    .context("selected port missing")?;
+                let owner = Owner::bind(pid, job, pinned).with_context(|| {
+                    super::listener_failure(
+                        listener,
+                        phase,
+                        "original handle, exact image or Job unproved",
+                    )
+                })?;
+                Ok((pid, owner))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let completed = filetime_now();
+        ensure!(started <= completed, "listener capture clock reversed");
+        Ok(Self {
+            started,
+            completed,
+            listeners,
+            owners,
+        })
     }
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let raw = handle.as_raw_handle();
-    if unsafe { GetProcessId(raw) } != pid
-        || unsafe { WaitForSingleObject(raw, 0) } != WAIT_TIMEOUT
-        || !job.contains(raw)?
-    {
-        return Ok(false);
+
+    pub fn born_since(&self, before: &Self, pid: u32) -> Result<bool> {
+        ensure!(
+            before.started <= self.started,
+            "listener observation clock reversed"
+        );
+        let Some(new) = self.owners.get(&pid) else {
+            return Ok(false);
+        };
+        if let Some(old) = before.owners.get(&pid) {
+            if old.birth == new.birth || !old.exited_in(before.started, self.completed)? {
+                return Ok(false);
+            }
+        }
+        Ok(new.birth > before.started)
     }
-    let [mut birth, mut end, mut kernel, mut user, mut observed] = [FILETIME::default(); 5];
-    if unsafe { GetProcessTimes(raw, &mut birth, &mut end, &mut kernel, &mut user) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("query new listener birth");
+
+    pub fn exited_before(&self, after: &Self, pid: u32) -> Result<bool> {
+        ensure!(
+            self.started <= after.started,
+            "listener observation clock reversed"
+        );
+        let Some(old) = self.owners.get(&pid) else {
+            return Ok(false);
+        };
+        if after
+            .owners
+            .get(&pid)
+            .is_some_and(|new| new.birth == old.birth)
+        {
+            return Ok(false);
+        }
+        old.exited_in(self.started, after.completed)
     }
-    unsafe { GetSystemTimePreciseAsFileTime(&mut observed) };
-    let ticks =
-        |value: FILETIME| (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime);
-    if !(census_completed < ticks(birth) && ticks(birth) <= ticks(observed)) {
-        return Ok(false);
+
+    pub fn require_identity(&self, row: &super::CensusIdentity) -> Result<()> {
+        let owner = self
+            .owners
+            .get(&row.pid)
+            .context("selected listener original handle missing")?;
+        ensure!(
+            (row.birth_filetime..=row.birth_filetime.saturating_add(9)).contains(&owner.birth)
+                && owner
+                    .image
+                    .as_os_str()
+                    .eq_ignore_ascii_case(row.executable.as_os_str()),
+            "selected listener original birth or image changed"
+        );
+        Ok(())
     }
-    let mut path = vec![0u16; 32768];
-    let mut length = path.len() as u32;
-    if unsafe { QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &mut length) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("query new listener image");
+
+    pub fn require_live(&self, phase: &'static str) -> Result<()> {
+        for listener in &self.listeners {
+            if self.owners[&listener.pid].exited()? {
+                return Err(super::listener_failure(
+                    listener,
+                    phase,
+                    "original owner exited before dispatch",
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
-    let path = String::from_utf16(&path[..length as usize])?;
-    Ok(image
-        .as_os_str()
-        .eq_ignore_ascii_case(std::ffi::OsStr::new(&path))
-        && unsafe { WaitForSingleObject(raw, 0) } == WAIT_TIMEOUT)
+}
+
+impl Owner {
+    fn bind(
+        pid: u32,
+        job: &super::quarantine::BootstrapJob,
+        pinned: &[&std::path::Path],
+    ) -> Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{
+            GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        };
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error()).context("retain selected listener owner");
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let raw = handle.as_raw_handle();
+        ensure!(
+            unsafe { GetProcessId(raw) } == pid && job.contains(raw)?,
+            "selected listener is outside the original Job"
+        );
+        let [mut birth, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        if unsafe { GetProcessTimes(raw, &mut birth, &mut end, &mut kernel, &mut user) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("query selected listener original birth");
+        }
+        let birth = filetime_ticks(birth);
+        ensure!(
+            birth > 0 && birth <= filetime_now(),
+            "selected listener birth unavailable"
+        );
+        let mut path = vec![0u16; 32768];
+        let mut length = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &mut length) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("query selected listener image");
+        }
+        let path = String::from_utf16(&path[..length as usize])?;
+        ensure!(
+            pinned.iter().any(|image| image
+                .as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(&path))),
+            "selected listener image is outside the exact platform cohort"
+        );
+        Ok(Self {
+            birth,
+            image: path.into(),
+            handle,
+        })
+    }
+
+    fn exited_in(&self, lower: u64, upper: u64) -> Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        if !self.exited()? {
+            return Ok(false);
+        }
+        let [mut birth, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        if unsafe {
+            GetProcessTimes(
+                self.handle.as_raw_handle(),
+                &mut birth,
+                &mut end,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("query selected listener original exit");
+        }
+        let exit = filetime_ticks(end);
+        Ok(lower < exit && exit <= upper)
+    }
+
+    fn exited(&self) -> Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error()).context("observe original listener exit"),
+        }
+    }
+}
+
+fn filetime_now() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    let mut time = FILETIME::default();
+    unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
+    filetime_ticks(time)
+}
+
+fn filetime_ticks(time: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
 }
 
 fn owner_table(family: u32) -> Result<Vec<u32>> {
@@ -199,6 +367,21 @@ mod tests {
         let job = super::super::quarantine::BootstrapJob::new()?;
         let error = has_job_image(&[port], &job, &std::env::current_exe()?).unwrap_err();
         assert_eq!(error.to_string(), "startup listener outside original Job");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_listener_snapshot_refuses_live_owner_outside_job() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let image = std::env::current_exe()?;
+        let other_job = super::super::quarantine::BootstrapJob::new()?;
+        let failure = Snapshot::capture(&[port], &other_job, &[image.as_path()], "unit test")
+            .err()
+            .context("live foreign owner was accepted")?;
+        let diagnostic = format!("{failure:#}");
+        ensure!(diagnostic.contains("outside the original Job"));
+        ensure!(diagnostic.contains(&format!("port {port}")));
         Ok(())
     }
 

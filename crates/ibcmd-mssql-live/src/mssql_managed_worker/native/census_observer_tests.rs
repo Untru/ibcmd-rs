@@ -25,7 +25,6 @@ fn fixture() -> (ShutdownCensus, ProcessIdentity, BTreeSet<u32>) {
     };
     (
         ShutdownCensus {
-            cim_completed: None,
             observer: CensusObserverRow { identity: row },
             owned: vec![owned],
             foreign: vec![],

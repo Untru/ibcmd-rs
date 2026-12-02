@@ -213,8 +213,6 @@ struct ShutdownCensus {
     owned: Vec<CensusIdentity>,
     foreign: Vec<ForeignProcessFact>,
     listeners: Vec<Listener>,
-    #[serde(default)]
-    cim_completed: Option<u64>,
 }
 
 fn require_census_observer(
@@ -317,7 +315,12 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
     }
     for listener in &census.listeners {
         if !all.contains(&listener.pid) {
-            bail!("listener process absent from the process snapshot; no signal");
+            return Err(listener_failure(
+                listener,
+                "CIM/TCP census",
+                "absent from the process snapshot",
+            )
+            .into());
         }
         if !owned.contains(&listener.pid) || !census.owned.iter().any(|row| row.pid == listener.pid)
         {
@@ -328,24 +331,19 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
 }
 
 fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool) -> String {
-    let (processes, listeners, timestamp, receipt) = if native_tcp {
+    let (processes, listeners) = if native_tcp {
         (
             "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine -OperationTimeoutSec 10",
             "@()",
-            "$cimCompleted=[DateTime]::UtcNow.ToFileTimeUtc();",
-            "cim_completed=$cimCompleted;",
         )
     } else {
         (
             "Get-CimInstance Win32_Process -OperationTimeoutSec 10",
             "@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(__PORTS__)} | Select-Object -First 513)",
-            "",
-            "",
         )
     };
     r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $all=@(__PROCESS_QUERY__ | Select-Object -First 4097); if($all.Count -gt 4096){throw 'cold census bound'}
-__CIM_TIMESTAMP__
 $listeners=__LISTENER_QUERY__; if($listeners.Count -gt 512){throw 'cold listener bound'}
 $ids=[Collections.Generic.HashSet[uint32]]::new(); foreach($id in @(__SEEDS__)){[void]$ids.Add([uint32]$id)}
 do{$n=$ids.Count; foreach($p in $all){if($ids.Contains([uint32]$p.ParentProcessId)){[void]$ids.Add([uint32]$p.ProcessId)}}}while($n -ne $ids.Count)
@@ -369,9 +367,7 @@ foreach($p in $all){
 $sha.Dispose()
 $ls=@($listeners|ForEach-Object{@{port=[uint16]$_.LocalPort;pid=[uint32]$_.OwningProcess}})
 if(!$observer){throw 'cold original observer missing'}
-ConvertTo-Json -InputObject @{__CIM_RECEIPT__observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress"#
-    .replace("__CIM_TIMESTAMP__", timestamp)
-    .replace("__CIM_RECEIPT__", receipt)
+ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress"#
     .replace("__PROCESS_QUERY__", processes)
     .replace("__LISTENER_QUERY__", listeners)
     .replace("__ROOT__", root).replace("__SEEDS__", seeds).replace("__PORTS__", ports)
@@ -668,6 +664,9 @@ pub fn create_with_startup_budget(
 fn creator_diagnostic(error: &anyhow::Error) -> String {
     // A native command may handle credentials. Only program literals and
     // numeric OS error codes are suitable for the public error stream.
+    if let Some(listener) = error.downcast_ref::<ListenerFailure>() {
+        return listener.to_string();
+    }
     if let Some(message) = error.downcast_ref::<&'static str>() {
         return (*message).to_owned();
     }
@@ -1236,14 +1235,14 @@ impl NativeRuntime {
     }
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
-        self.collect_census(None)?
-            .context("missing original shutdown census")
+        Ok(self.collect_census(None, false)?.owned)
     }
 
     fn collect_census(
         &mut self,
         native_ports: Option<&[u16]>,
-    ) -> Result<Option<Vec<CensusIdentity>>> {
+        externally_bracketed: bool,
+    ) -> Result<ShutdownCensus> {
         let root = self.binding.root.to_string_lossy().replace('\'', "''");
         let seeds: BTreeSet<_> = self
             .agent
@@ -1297,79 +1296,24 @@ impl NativeRuntime {
                     .context("original observer binding absent")?,
             )?;
             if let Some(ports) = native_ports {
-                if !census.listeners.is_empty()
-                    || !census
-                        .cim_completed
-                        .is_some_and(|time| time > census.observer.identity.birth_filetime)
-                {
-                    bail!("invalid original native CIM/TCP census receipt");
+                if !census.listeners.is_empty() {
+                    bail!("unexpected shell listeners alongside native TCP census");
                 }
-                census.listeners = self.endpoint_listeners(ports)?;
-            } else if census.cim_completed.is_some() {
-                bail!("unexpected native CIM timestamp in shutdown census receipt");
+                if !externally_bracketed {
+                    census.listeners = self.endpoint_listeners(ports)?;
+                }
             }
             self.collectors
                 .get_mut(original_index)
                 .context("original census collector lost")?
                 .require_command_current()?;
-            #[cfg(windows)]
-            if native_ports.is_some()
-                && !self.authenticated_boundary
-                && self.startup_deadline.is_some()
-                && self.startup_tcp_observation_raced(&mut census, &seeds)?
-            {
-                return Ok(None);
-            }
             require_shutdown_census(&census, &seeds)?;
-            Ok(Some(census.owned))
+            Ok(census)
         })();
         if result.is_err() {
             self.failed = true;
         }
         result
-    }
-    #[cfg(windows)]
-    fn startup_tcp_observation_raced(
-        &self,
-        census: &mut ShutdownCensus,
-        seeds: &BTreeSet<u32>,
-    ) -> Result<bool> {
-        let missing: BTreeSet<_> = census
-            .listeners
-            .iter()
-            .filter(|listener| {
-                listener.pid != census.observer.identity.pid
-                    && !census.owned.iter().any(|row| row.pid == listener.pid)
-                    && !census.foreign.iter().any(|row| row.pid == listener.pid)
-            })
-            .map(|listener| listener.pid)
-            .collect();
-        let [pid] = missing.iter().copied().collect::<Vec<_>>()[..] else {
-            return Ok(false);
-        };
-        let protected = self.protected.as_ref().context("protected owner absent")?;
-        let completed = census.cim_completed.context("native CIM receipt missing")?;
-        if census
-            .listeners
-            .iter()
-            .filter(|listener| listener.pid == pid)
-            .any(|listener| {
-                !(self.options.worker_first..=self.options.worker_last).contains(&listener.port)
-            })
-            || !listeners::is_new_job_image(
-                pid,
-                completed,
-                &protected.job,
-                &self.options.platform_bin.join("dbda.exe"),
-            )?
-        {
-            return Ok(false);
-        }
-        // Only a born-after-CIM helper is absent. Any independent refusal
-        // in the original census still taints the lifetime.
-        census.listeners.retain(|listener| listener.pid != pid);
-        require_shutdown_census(census, seeds)?;
-        Ok(true)
     }
 
     fn is_shutdown_member(&self, row: &CensusIdentity) -> bool {
@@ -1798,22 +1742,35 @@ impl NativeRuntime {
         // Each process observation retains its original PowerShell receipt.
         // On 2342, query both TCP families immediately after each independent
         // process snapshot. Any listener absent from that owned snapshot fails.
-        let mut observations = None;
-        for _ in 0..2 {
-            let Some(first) = self.collect_census(native_tcp)? else {
-                continue;
+        #[cfg(windows)]
+        if self.protected.is_some()
+            && !self.authenticated_boundary
+            && self.startup_deadline.is_some()
+        {
+            return match self.require_startup_endpoint(&ports) {
+                Ok(true) => Ok(()),
+                Ok(false) => bail!("managed private endpoint is not ready"),
+                Err(error) => {
+                    self.failed = true;
+                    Err(error)
+                }
             };
-            let listeners = self.endpoint_listeners(&ports)?;
-            let Some(second) = self.collect_census(native_tcp)? else {
-                continue;
-            };
-            observations = Some((first, listeners, second));
-            break;
         }
-        let Some((first, listeners, second)) = observations else {
-            self.failed = true;
-            bail!("protected startup listener crossed both original CIM attempts; no RAC command");
-        };
+        let first = self.collect_census(native_tcp, false)?;
+        let listeners = self.endpoint_listeners(&ports)?;
+        let second = self.collect_census(native_tcp, false)?;
+        if !self.require_endpoint_pair(&first.owned, &listeners, &second.owned)? {
+            bail!("managed private endpoint is not ready");
+        }
+        Ok(())
+    }
+
+    fn require_endpoint_pair(
+        &mut self,
+        first: &[CensusIdentity],
+        listeners: &[Listener],
+        second: &[CensusIdentity],
+    ) -> Result<bool> {
         let result = (|| -> Result<bool> {
             for (anchor, expected) in [
                 (&mut self.agent, &self.binding.agent),
@@ -1825,7 +1782,7 @@ impl NativeRuntime {
                 if !anchor.alive()? {
                     bail!("original endpoint anchor exited");
                 }
-                for rows in [&first, &second] {
+                for rows in [first, second] {
                     let row = rows
                         .iter()
                         .find(|r| r.pid == anchor.pid())
@@ -1835,16 +1792,16 @@ impl NativeRuntime {
                     }
                 }
             }
-            let a = self.descendants(&first)?;
-            let b = self.descendants(&second)?;
+            let a = self.descendants(first)?;
+            let b = self.descendants(second)?;
             let listeners_owned = listener_authority(
-                &listeners,
+                listeners,
                 &a,
                 &b,
                 &self.options.platform_bin,
                 &self.binding.root,
-                &first,
-                &second,
+                first,
+                second,
                 (self.options.agent_port, self.binding.agent.pid),
                 (self.options.ras_port, self.binding.ras.pid),
             )?;
@@ -1865,13 +1822,123 @@ impl NativeRuntime {
             Ok(listeners_owned)
         })();
         match result {
-            Ok(true) => Ok(()),
-            Ok(false) => bail!("managed private endpoint is not ready"),
+            Ok(ready) => Ok(ready),
             Err(error) => {
                 self.failed = true;
                 Err(error)
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn require_startup_endpoint(&mut self, ports: &[u16]) -> Result<bool> {
+        loop {
+            self.startup_remaining()?;
+            let before = self.startup_listener_snapshot(ports, "before first CIM")?;
+            let first = self.collect_census(Some(ports), true)?;
+            let middle = self.startup_listener_snapshot(ports, "central bracket")?;
+            let second = self.collect_census(Some(ports), true)?;
+            let after = self.startup_listener_snapshot(ports, "after second CIM")?;
+
+            let mut transient = BTreeSet::new();
+            for (phase, census, earlier, later) in [
+                ("first CIM", &first, &before, &middle),
+                ("second CIM", &second, &middle, &after),
+            ] {
+                for listener in &later.listeners {
+                    if let Some(row) = owned_listener_row(census, listener, phase)? {
+                        later.require_identity(row).with_context(|| {
+                            listener_failure(listener, phase, "retained image or birth mismatch")
+                        })?;
+                    } else if self.worker_listener(listener)
+                        && later.born_since(earlier, listener.pid).with_context(|| {
+                            listener_failure(listener, phase, "birth interval query failed")
+                        })?
+                    {
+                        transient.insert(listener.pid);
+                    } else {
+                        return Err(listener_failure(
+                            listener,
+                            phase,
+                            "absent and no exact birth in observation interval",
+                        )
+                        .into());
+                    }
+                }
+                for listener in &earlier.listeners {
+                    if self.worker_listener(listener)
+                        && earlier
+                            .exited_before(later, listener.pid)
+                            .with_context(|| {
+                                listener_failure(listener, phase, "exit interval query failed")
+                            })?
+                    {
+                        owned_listener_row(census, listener, phase)?;
+                        transient.insert(listener.pid);
+                    }
+                }
+            }
+            for listener in &middle.listeners {
+                if owned_listener_row(&second, listener, "central bracket")?.is_none() {
+                    if self.worker_listener(listener)
+                        && middle
+                            .exited_before(&after, listener.pid)
+                            .with_context(|| {
+                                listener_failure(
+                                    listener,
+                                    "central bracket",
+                                    "exit interval query failed",
+                                )
+                            })?
+                    {
+                        transient.insert(listener.pid);
+                    } else {
+                        return Err(listener_failure(
+                            listener,
+                            "central bracket",
+                            "absent and no proved original exit",
+                        )
+                        .into());
+                    }
+                }
+            }
+            let stable = middle
+                .listeners
+                .iter()
+                .filter(|listener| !transient.contains(&listener.pid))
+                .cloned()
+                .collect::<Vec<_>>();
+            let ready = self.require_endpoint_pair(&first.owned, &stable, &second.owned)?;
+            if transient.is_empty() {
+                middle.require_live("central bracket")?;
+                after.require_live("second CIM")?;
+                self.startup_remaining()?;
+                return Ok(ready);
+            }
+            // No listener from either interrupted observation can authorize RAC.
+            std::thread::sleep(Duration::from_millis(25).min(self.startup_remaining()?));
+        }
+    }
+
+    #[cfg(windows)]
+    fn startup_listener_snapshot(
+        &self,
+        ports: &[u16],
+        phase: &'static str,
+    ) -> Result<listeners::Snapshot> {
+        let protected = self.protected.as_ref().context("protected owner missing")?;
+        let pinned = self
+            .anchor_tools
+            .iter()
+            .map(|tool| tool.path.as_path())
+            .collect::<Vec<_>>();
+        listeners::Snapshot::capture(ports, &protected.job, &pinned, phase)
+            .with_context(|| format!("protected listener capture {phase}"))
+    }
+
+    #[cfg(windows)]
+    fn worker_listener(&self, listener: &Listener) -> bool {
+        (self.options.worker_first..=self.options.worker_last).contains(&listener.port)
     }
 
     fn rac(
@@ -2537,11 +2604,58 @@ fn require_working_image(row: &CensusIdentity, expected: &Path, barrier: u64) ->
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Listener {
     port: u16,
     pid: u32,
+}
+
+#[derive(Debug)]
+struct ListenerFailure {
+    pid: u32,
+    port: u16,
+    phase: &'static str,
+    reason: &'static str,
+}
+
+impl std::fmt::Display for ListenerFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "protected listener PID {} port {} during {}: {}",
+            self.pid, self.port, self.phase, self.reason
+        )
+    }
+}
+
+impl std::error::Error for ListenerFailure {}
+
+fn listener_failure(
+    listener: &Listener,
+    phase: &'static str,
+    reason: &'static str,
+) -> ListenerFailure {
+    ListenerFailure {
+        pid: listener.pid,
+        port: listener.port,
+        phase,
+        reason,
+    }
+}
+
+#[cfg(windows)]
+fn owned_listener_row<'a>(
+    census: &'a ShutdownCensus,
+    listener: &Listener,
+    phase: &'static str,
+) -> Result<Option<&'a CensusIdentity>> {
+    if listener.pid == census.observer.identity.pid
+        || census.foreign.iter().any(|row| row.pid == listener.pid)
+    {
+        return Err(listener_failure(listener, phase, "observer or foreign process").into());
+    }
+    Ok(census.owned.iter().find(|row| row.pid == listener.pid))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2573,11 +2687,15 @@ fn listener_authority(
         let a = first
             .iter()
             .find(|r| r.pid == listener.pid)
-            .context("foreign or missing listener in first census")?;
+            .with_context(|| {
+                listener_failure(listener, "central first CIM", "foreign or missing process")
+            })?;
         let b = second
             .iter()
             .find(|r| r.pid == listener.pid)
-            .context("foreign or missing listener in second census")?;
+            .with_context(|| {
+                listener_failure(listener, "central second CIM", "foreign or missing process")
+            })?;
         if a.parent != b.parent
             || a.birth_filetime != b.birth_filetime
             || a.executable != b.executable
@@ -2679,6 +2797,7 @@ fn blocks(text: &str) -> Result<Vec<BTreeMap<String, String>>> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -2844,7 +2963,6 @@ mod tests {
             command: format!("{name} original"),
         };
         let mut census = ShutdownCensus {
-            cim_completed: None,
             observer: CensusObserverRow {
                 identity: full(20, 1, "pwsh.exe"),
             },
@@ -2892,8 +3010,6 @@ mod tests {
         assert!(script.contains("command_sha256="));
         assert!(!script.contains("Name -in"));
         let native_tcp = shutdown_census_script("C:\\owned", "10,11", "7540,7545", true);
-        assert!(native_tcp.contains("cim_completed=$cimCompleted"));
-        assert!(!script.contains("cim_completed"));
         assert!(native_tcp.contains("$listeners=@()"));
         assert!(!native_tcp.contains("Get-NetTCPConnection"));
         assert!(native_tcp.contains("CreationDate,ExecutablePath,CommandLine"));
@@ -3190,6 +3306,18 @@ mod tests {
         let native_error =
             anyhow::Error::msg(String::from("registration password in native output"));
         assert_eq!(creator_diagnostic(&native_error), "native creation failed");
+        let error = native_error.context(listener_failure(
+            &Listener {
+                pid: 73,
+                port: 19544,
+            },
+            "second CIM",
+            "unproved birth",
+        ));
+        assert_eq!(
+            creator_diagnostic(&error),
+            "protected listener PID 73 port 19544 during second CIM: unproved birth"
+        );
     }
 
     #[test]
