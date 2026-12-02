@@ -63,11 +63,15 @@ and `verify-change` / `review-change` to each integrated increment.
   / `src/dropin/apply.rs`. Read and write on one connection, lock/check
   preimages before mutations, run typed DDL/data/service changes and
   postconditions before commit. Depends on 3b and 5a.
-- [ ] 6a. Bootstrap real MSSQL first apply from an empty own-created base
+- [x] 6a. Bootstrap real MSSQL first apply from an empty own-created base
   in `crates/ibcmd-config-apply/src/`, including schema, names, service
   caches and initial registrations. Reproduce the saved seven-row failing
   case first, then prove first apply and repeat without native tools.
   Depends on 3a; share semantics with 3b rather than inventing SQL-only rules.
+  Evidence: [first publication](evidence/mssql-first-publication.md),
+  [physical preimages](evidence/mssql-physical-first-preimages.md), and
+  [integrated CI](evidence/integrated-ci-af4061.md). This closes the original
+  first-load case for implemented families, not task 6b or the complete cycle.
 - [ ] 6b. Replace the remaining measured-class admission gaps required by
   the complete cycle. Add coverage variants before fixes for mismatches
   originating in typical configurations. Preserve fail-closed validation
