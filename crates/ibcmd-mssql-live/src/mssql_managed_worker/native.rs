@@ -254,6 +254,36 @@ fn require_census_observer(
     require_shutdown_identity(row, bound)
 }
 
+fn census_birth_can_follow(child: Option<u64>, parent: Option<u64>) -> bool {
+    let child_latest = child
+        .filter(|&birth| birth != 0)
+        .and_then(|birth| birth.checked_add(9));
+    !matches!((child_latest, parent), (Some(child), Some(parent)) if child < parent)
+}
+
+fn census_descendant_pids(rows: &[CensusIdentity], mut admitted: BTreeSet<u32>) -> BTreeSet<u32> {
+    let births: BTreeMap<_, _> = rows
+        .iter()
+        .map(|row| (row.pid, row.birth_filetime))
+        .collect();
+    loop {
+        let previous = admitted.len();
+        for row in rows {
+            if admitted.contains(&row.parent)
+                && census_birth_can_follow(
+                    Some(row.birth_filetime),
+                    births.get(&row.parent).copied(),
+                )
+            {
+                admitted.insert(row.pid);
+            }
+        }
+        if admitted.len() == previous {
+            return admitted;
+        }
+    }
+}
+
 fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Result<()> {
     let mut all = BTreeSet::new();
     if census.owned.len() + census.foreign.len() + 1 > 4096 || census.listeners.len() > 512 {
@@ -270,6 +300,14 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
             bail!("complete relevant shutdown identity required");
         }
     }
+    let births: BTreeMap<_, _> = census
+        .owned
+        .iter()
+        .map(|row| (row.pid, row.birth_filetime))
+        .collect();
+    let foreign_child = |row: &ForeignProcessFact| {
+        census_birth_can_follow(row.birth_filetime, births.get(&row.parent).copied())
+    };
     for row in &census.foreign {
         let digest = |present: bool, value: &Option<String>| match value {
             Some(hash) => {
@@ -283,24 +321,13 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
             || !digest(row.command_present, &row.command_sha256)
             || !digest(row.executable_present, &row.executable_path_sha256)
             || seeds.contains(&row.pid)
-            || seeds.contains(&row.parent)
+            || (seeds.contains(&row.parent) && foreign_child(row))
             || (row.pid != 0 && row.birth_filetime == Some(0))
         {
             bail!("foreign observation cannot confer owned authority");
         }
     }
-    let mut owned = seeds.clone();
-    loop {
-        let previous = owned.len();
-        for row in &census.owned {
-            if owned.contains(&row.parent) {
-                owned.insert(row.pid);
-            }
-        }
-        if previous == owned.len() {
-            break;
-        }
-    }
+    let owned = census_descendant_pids(&census.owned, seeds.clone());
     if census.owned.iter().any(|row| !owned.contains(&row.pid)) {
         bail!(
             "private root or listener belongs to a process outside the original ancestry; no signal"
@@ -309,7 +336,7 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
     if census
         .foreign
         .iter()
-        .any(|row| owned.contains(&row.pid) || owned.contains(&row.parent))
+        .any(|row| owned.contains(&row.pid) || (owned.contains(&row.parent) && foreign_child(row)))
     {
         bail!("incomplete owned descendant in the opaque process census; no signal");
     }
@@ -3085,18 +3112,10 @@ impl NativeRuntime {
     }
 
     fn descendants<'a>(&self, rows: &'a [CensusIdentity]) -> Result<Vec<&'a CensusIdentity>> {
-        let mut admitted = BTreeSet::from([self.binding.agent.pid, self.binding.ras.pid]);
-        loop {
-            let old = admitted.len();
-            for p in rows {
-                if admitted.contains(&p.parent) {
-                    admitted.insert(p.pid);
-                }
-            }
-            if old == admitted.len() {
-                break;
-            }
-        }
+        let admitted = census_descendant_pids(
+            rows,
+            BTreeSet::from([self.binding.agent.pid, self.binding.ras.pid]),
+        );
         let result: Vec<_> = rows.iter().filter(|p| admitted.contains(&p.pid)).collect();
         if result.len() > 64 {
             bail!("managed descendant bound");
@@ -3855,6 +3874,19 @@ mod tests {
         census.listeners.pop();
         census.foreign[0].parent = 12;
         assert!(require_shutdown_census(&census, &seeds).is_err());
+        for parent in [10, 12] {
+            census.foreign[0].parent = parent;
+            census.foreign[0].birth_filetime = Some(90);
+            assert!(require_shutdown_census(&census, &seeds).is_ok());
+            census.foreign[0].birth_filetime = Some(91);
+            assert!(require_shutdown_census(&census, &seeds).is_err());
+        }
+        let mut old_root_process = full(901, 10, "older-root-marker.exe");
+        old_root_process.birth_filetime = 90;
+        census.owned.push(old_root_process);
+        assert!(require_shutdown_census(&census, &seeds).is_err());
+        census.owned.pop();
+        census.foreign[0].birth_filetime = None;
         census.foreign[0].parent = 800;
         census.foreign[0].private_root_marker = Some(true);
         assert!(require_shutdown_census(&census, &seeds).is_err());

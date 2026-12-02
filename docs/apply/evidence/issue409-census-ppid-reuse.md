@@ -29,3 +29,18 @@ The guard now rejects an opaque foreign row with the observer's PPID unless
 the entire known child birth interval precedes the observer's earliest birth.
 Unknown, zero, overflowing, overlapping and later times, a duplicate PID, an
 owned ancestry edge and a selected observer listener still refuse the census.
+
+## Reuse of the managed agent PID
+
+The public 8.3.27.2342 ONLINE drift control on `b3ca5617` stopped at
+`agent_spawn_intent` on 2026-12-02. CIM reported `ragent.exe` PID 25680
+created at 17:52:16 Moscow time. Two unrelated service processes still
+recorded 25680 as their parent and had been created at 15:48:17 and
+15:48:20 on 2026-12-01. The independent before/after SQL snapshots matched
+all five tables and found no rollback witness.
+
+The Rust ancestry verifier now follows the same creation-time ordering
+as the collector. A foreign record can retain a reused numeric PPID
+when its entire creation interval predates the new parent. Incomplete
+and overlapping intervals still refuse, and an older record claimed as
+an owned descendant cannot acquire authority through that PPID.
