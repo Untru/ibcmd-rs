@@ -35,3 +35,29 @@ review and actual PostgreSQL/MSSQL publication, recovery and native comparison
 are still required. Composite, new-target-in-the-same-stage, section attribute
 and unmeasured target family variants remain open. This evidence does not
 complete task 3b2b2 or issue #817.
+
+### Graph-wide identity recheck
+
+The complete active and staged descriptor inventories are indexed once by
+parsed native-wire UUID. The traversal uses the existing root and owned-object
+name routes, including embedded children and separately stored owned rows;
+unclassified descriptor rows and duplicated ownership are not silently
+discarded. The target's full generated Ref type/value pair must be unique
+against every metadata identity and every generated type/value occurrence
+in both images, and the two pairs must be identical. The independent physical
+NamesTables/DBNames/DBSchema and ObjectFacts checks are still required.
+
+The actual File regression adds a direct attribute while another valid test
+catalog's unrelated generated identity is inconsistent in both images, with
+the physical cache unchanged. The previous planner returned a successful
+restructure. The new test covers both type/value identity conflicts across
+both profiles and verifies the original complete file and previous backup
+remain byte-identical on refusal. Existing positive direct-reference cases
+still pass.
+
+| Focused verification | Result | Log SHA-256 |
+| --- | --- | --- |
+| Actual File regression on the predecessor | RED, incorrectly admitted | `75d3c9cd579fa170d38e94c54025b0c662cba3d7efe4ad1ac8faea9e4ba2ad33` |
+| Both affected crate libraries | 445 passed, 10 existing opt-ins ignored | `928b8535ba27d123a0d5a161e00ae861ea3153ae53b213f93976dc7067a34fb0` |
+| Both crates' all-target Clippy | PASS | `1f232f9b897ca1d4f4125aa72cd257656968c60beb518917c8502f9aa5abc6c6` |
+| Physical-adapter policy | PASS, zero additional baseline changes | `b40fcc951a5cd09672416afd034906ff4743c8939439c8b6071ca166f47e6d07` |
