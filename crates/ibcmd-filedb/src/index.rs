@@ -28,9 +28,12 @@ pub(crate) const CONFIG_KEY_LEN: usize = 392;
 const LEAF_HEADER: usize = 30;
 const BRANCH_HEADER: usize = 12;
 const NONE: u32 = 0xFFFF_FFFF;
-/// Longest file name whose secondary weight byte is evidenced (`0x04 + n`
-/// measured for n ≤ 43 on native 8.5.1.1150 indexes).
-pub const MAX_KEY_NAME: usize = 43;
+/// The actual filename field capacity, in UTF-16 units.
+pub const MAX_KEY_NAME: usize = crate::config::FILE_NAME_UNITS;
+// ICU 4.6 common secondary-weight compression, also checked against complete
+// native keys (including the continuation in 74/76-character CAS names).
+const SECONDARY_COMMON: u8 = 0x05;
+const SECONDARY_RUN: usize = 64;
 
 const FLAG_ROOT: u16 = 1;
 const FLAG_LEAF: u16 = 2;
@@ -118,12 +121,12 @@ fn verified_char(c: char) -> bool {
 }
 
 /// The 392-byte key of a CONFIG-family row: the name's primary weights, `01`,
-/// the secondary weights compressed to `0x04 + length`, `00`, `PARTNO`.
+/// the run-compressed common secondary weights, `00`, `PARTNO`.
 pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result<Vec<u8>> {
-    let count = file_name.chars().count();
+    let count = file_name.encode_utf16().count();
     if count == 0 || count > MAX_KEY_NAME {
         return Err(Error::Refused(format!(
-            "Имя строки «{file_name}»: длина {count} вне проверенного диапазона ключа индекса (1…{MAX_KEY_NAME})"
+            "Имя строки «{file_name}»: длина {count} вне размера поля FILENAME (1…{MAX_KEY_NAME})"
         )));
     }
     let mut key = Vec::with_capacity(CONFIG_KEY_LEN);
@@ -135,9 +138,20 @@ pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result
         }
     }
     key.push(0x01);
-    key.push(0x04 + count as u8);
+    let mut remaining = count;
+    while remaining > SECONDARY_RUN {
+        key.push(SECONDARY_COMMON + SECONDARY_RUN as u8);
+        remaining -= SECONDARY_RUN;
+    }
+    key.push(SECONDARY_COMMON + (remaining - 1) as u8);
     key.push(0x00);
     key.extend_from_slice(&crate::record::pack_decimal(part_no as u64, 10));
+    if key.len() > CONFIG_KEY_LEN {
+        return Err(Error::Refused(format!(
+            "Имя строки «{file_name}»: ключ занимает {} байт при физическом размере {CONFIG_KEY_LEN}",
+            key.len()
+        )));
+    }
     key.resize(CONFIG_KEY_LEN, 0);
     Ok(key)
 }
@@ -565,6 +579,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn complete_keys_of_native_extension_images_match() {
+        use std::{fs, io::Read, path::Path};
+        let root = crate::test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+            "ibcmd-file-native-extension-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        fs::create_dir_all(&*root).unwrap();
+        for case in ["applied", "staged", "mixed"] {
+            let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../tests/fixtures/file-infobase/extensions-8327/{case}.1CD.gz"
+            ));
+            let mut bytes = Vec::new();
+            flate2::read::GzDecoder::new(fs::File::open(packed).unwrap())
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let file = root.join(format!("{case}.1CD"));
+            fs::write(&file, bytes).unwrap();
+            let mut db = crate::FileDb::open(&file).unwrap();
+            let collation = db.collation().unwrap();
+            let mut before_rows = std::collections::BTreeMap::new();
+            let mut before_keys = std::collections::BTreeMap::new();
+            for table in crate::CONFIG_TABLES {
+                let rows = db.config_rows(table).unwrap();
+                let mut expected = rows
+                    .iter()
+                    .map(|row| config_key(collation, &row.file_name, row.part_no).unwrap())
+                    .collect::<Vec<_>>();
+                expected.sort();
+                let actual = db
+                    .index_entries(table)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, key)| key)
+                    .collect::<Vec<_>>();
+                assert_eq!(expected, actual, "{case}/{table}");
+                before_rows.insert(table, rows);
+                before_keys.insert(table, actual);
+            }
+            drop(db);
+            let bytes_before = fs::read(&file).unwrap();
+            let session = crate::open_for_write(&file).unwrap();
+            let target = if case == "applied" {
+                "FILES"
+            } else {
+                "CONFIGCASSAVE"
+            };
+            session.replace(target, &before_rows[target]).unwrap();
+            assert_eq!(fs::read(crate::backup_file(&file)).unwrap(), bytes_before);
+            let mut after = crate::FileDb::open(&file).unwrap();
+            for table in crate::CONFIG_TABLES {
+                assert_eq!(
+                    after.config_rows(table).unwrap(),
+                    before_rows[table],
+                    "{case}/{table}"
+                );
+                let keys = after
+                    .index_entries(table)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, key)| key)
+                    .collect::<Vec<_>>();
+                assert_eq!(keys, before_keys[table], "rewritten {case}/{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_runs_cover_filename_capacity_without_key_truncation() {
+        for collation in [Collation::Russian, Collation::Posix] {
+            for (length, secondary) in [
+                (1, &[0x05][..]),
+                (43, &[0x2f]),
+                (44, &[0x30]),
+                (63, &[0x43]),
+                (64, &[0x44]),
+                (65, &[0x45, 0x05]),
+                (76, &[0x45, 0x10]),
+                (128, &[0x45, 0x44]),
+            ] {
+                let key = config_key(collation, &"A".repeat(length), u32::MAX).unwrap();
+                let start = key.iter().position(|byte| *byte == 1).unwrap() + 1;
+                assert_eq!(
+                    &key[start..start + secondary.len()],
+                    secondary,
+                    "{collation:?}/{length}"
+                );
+                assert_eq!(key[start + secondary.len()], 0);
+                assert_eq!(key.len(), CONFIG_KEY_LEN);
+            }
+            assert!(config_key(collation, "", 0).is_err());
+            assert!(config_key(collation, &"a".repeat(129), 0).is_err());
+            assert!(config_key(collation, "unrepresented@", 0).is_err());
+        }
+        let error = config_key(Collation::Posix, &"_".repeat(128), 0).unwrap_err();
+        assert!(error.to_string().contains("физическом размере"));
+    }
+
+    #[test]
     fn keys_of_native_rows_match_the_measured_encoding() {
         // Key heads copied from native 8.5.1.1150 PARAMS/CONFIG indexes.
         let k = config_key(Collation::Posix, "DBNames", 0).unwrap();
@@ -648,7 +761,7 @@ mod tests {
     fn unverified_names_are_refused() {
         assert!(config_key(Collation::Posix, "с кириллицей", 0).is_err());
         assert!(config_key(Collation::Posix, "with space", 0).is_err());
-        assert!(config_key(Collation::Posix, &"x".repeat(44), 0).is_err());
+        assert!(config_key(Collation::Posix, &"x".repeat(129), 0).is_err());
         assert!(config_key(Collation::Posix, "", 0).is_err());
     }
 
