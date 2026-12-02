@@ -47,5 +47,6 @@
 
 - [x] Expose preview, apply and CF/CFE build routes through the CLI (#791).
 - [x] Expose shared read-only preview through the editor and MCP (#792).
-- [ ] Run both modes on both source formats with the same dictionaries in
+- [x] Run both modes on both source formats with the same dictionaries in
   offline CI, and verify native round trips and runtime behavior (#793).
+  See the [acceptance record](../../../docs/evidence/translation-acceptance-20261201.md).
