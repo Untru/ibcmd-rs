@@ -9,6 +9,13 @@ without retaining the former 43-character sampling limit or truncating keys.
 An unrepresented character or an overflowing physical key SHALL fail before
 publication.
 
+#### Scenario: Native en_US File initialization and index encoding
+
+- **GIVEN** an explicit File en_US creation and its independently measured empty native storage profile
+- **WHEN** the own File creator initializes the database and writes configuration or typed application keys
+- **THEN** the physical root locale and `Params.locale.inf` SHALL both be en_US, not en_US_POSIX
+- **AND** the writer SHALL reproduce the measured native en_US primary and secondary key bytes without changing other locale semantics or invoking the installed platform.
+
 #### Scenario: Existing extension filenames exceed the old sample
 
 - **GIVEN** the retained native extension fixtures contain FILES and staged

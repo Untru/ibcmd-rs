@@ -354,7 +354,7 @@ fn known_collation(locale: &str) -> Result<Collation> {
     Collation::for_locale(locale).ok_or_else(|| {
         Error::Refused(format!(
             "Коллация «{locale}» информационной базы не измерена: ibcmd-rs пишет только базы с \
-             локалью en_US_POSIX или ru_RU (выгрузка работает с любой)"
+             локалью en_US_POSIX, en_US или ru_RU (выгрузка работает с любой)"
         ))
     })
 }

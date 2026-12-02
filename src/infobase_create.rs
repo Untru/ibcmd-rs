@@ -34,7 +34,8 @@ const DB_SCHEMA_BYTES: &[u8] =
 const DB_NAMES_BYTES: &[u8] =
     include_bytes!("../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
 const FILE_EMPTY_RU_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/ru-empty.1CD.gz");
-const FILE_EMPTY_EN_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/empty.1CD.gz");
+const FILE_EMPTY_POSIX_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/empty.1CD.gz");
+const FILE_EMPTY_EN_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/en-empty.1CD.gz");
 
 const NEW_GEN_EMPTY: &[u8] = b"\xef\xbb\xbf{0,\r\n{0}\r\n}";
 const IB_VERSION: i32 = 7;
@@ -380,7 +381,8 @@ fn create_file_infobase(
 
     let seed_gz = match locale {
         LocaleKind::RuRu => FILE_EMPTY_RU_GZ,
-        LocaleKind::EnUs | LocaleKind::EnUsPosix => FILE_EMPTY_EN_GZ,
+        LocaleKind::EnUs => FILE_EMPTY_EN_GZ,
+        LocaleKind::EnUsPosix => FILE_EMPTY_POSIX_GZ,
     };
     let mut decoder = GzDecoder::new(seed_gz);
     let mut raw = Vec::new();
@@ -982,6 +984,37 @@ mod tests {
                 db.verify_index(table).unwrap();
             }
             assert!(!ibcmd_filedb::backup_file(&db_dir).exists());
+        }
+    }
+
+    #[test]
+    fn creates_the_measured_english_file_locale_not_posix() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_english");
+        for (name, version) in [
+            ("27", InfobaseConfigSourceVersion::V2_20),
+            ("85", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let path = dir.join(name);
+            let mut args = file_args(path.clone(), "en_US");
+            args.source_version = Some(version);
+            let report = create_infobase(&args).unwrap();
+            assert_eq!(report.locale, "en_US");
+            let mut db = ibcmd_filedb::FileDb::open(&path).unwrap();
+            assert_eq!(db.locale(), "en_US");
+            let params = db.config_rows("PARAMS").unwrap();
+            let locale = params
+                .iter()
+                .find(|row| row.file_name == "locale.inf")
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&locale.binary)
+                    .unwrap()
+                    .contains("\"en_US\"")
+            );
+            for table in ["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"] {
+                db.verify_index(table).unwrap();
+            }
+            assert!(!ibcmd_filedb::backup_file(&path).exists());
         }
     }
 

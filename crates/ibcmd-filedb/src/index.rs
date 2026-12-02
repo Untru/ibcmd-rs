@@ -17,7 +17,7 @@
 //!
 //! Keys of the CONFIG-family tables (`FILENAME` NVC(128) case-insensitive,
 //! `PARTNO` N(10)) are 392 bytes: an ICU-style sort key of the file name under
-//! the infobase collation (`en_US_POSIX` or `ru_RU`, see [`Collation`]) at
+//! the infobase collation (`en_US_POSIX`, `en_US` or `ru_RU`, see [`Collation`]) at
 //! secondary strength, then the packed
 //! decimal of `PARTNO`, zero padded. See [`config_key`] for the measured
 //! encoding and its limits.
@@ -51,6 +51,8 @@ const ENTRY_BYTES: u16 = 8;
 pub enum Collation {
     /// `en_US_POSIX`: printable ASCII in code-point order, upper case apart.
     Posix,
+    /// `en_US`: the measured native Latin/ASCII primary and secondary weights.
+    English,
     /// `ru_RU` (the default of a Russian platform): Latin letters without
     /// case, digits before letters.
     Russian,
@@ -61,6 +63,7 @@ impl Collation {
     pub fn for_locale(locale: &str) -> Option<Collation> {
         match locale {
             "en_US_POSIX" => Some(Collation::Posix),
+            "en_US" => Some(Collation::English),
             "ru_RU" => Some(Collation::Russian),
             _ => None,
         }
@@ -69,6 +72,7 @@ impl Collation {
     pub fn locale(self) -> &'static str {
         match self {
             Collation::Posix => "en_US_POSIX",
+            Collation::English => "en_US",
             Collation::Russian => "ru_RU",
         }
     }
@@ -80,7 +84,8 @@ impl Collation {
     /// one more byte (`c - 0x1C`), characters 0x5B–0x7E two (`0x3F`,
     /// `c - 0x57`).
     ///
-    /// `ru_RU`: a digit is `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
+    /// `en_US` and `ru_RU` share the measured Latin weights: a digit is
+    /// `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
     /// whatever its case; `-` is `06 10`, `_` `06 0C`, `.` `09`, `/` `0B 67`,
     /// `{` `0A B7`, `}` `0A B9`.
     fn push_primary(self, c: char, key: &mut Vec<u8>) -> bool {
@@ -98,7 +103,7 @@ impl Collation {
                     key.push((code - 0x57) as u8);
                 }
             }
-            Collation::Russian => match c {
+            Collation::English | Collation::Russian => match c {
                 '0'..='9' => key.push(0x12 + 2 * (code - '0' as u32) as u8),
                 'a'..='z' | 'A'..='Z' => {
                     key.push(0x27 + 2 * (c.to_ascii_lowercase() as u32 - 'a' as u32) as u8)
