@@ -683,7 +683,21 @@ does not expose this option. On 8.3.27.2342 the compact package was reopened in 
 cycles. Changing a recorded module body caused the continuation to refuse.
 See [the format and acceptance boundary](evidence/live-gate/compact-live-recovery-2026-10-01.md).
 
-Readiness currently accepts only an **empty RAS user-session inventory**. The RAS agent build must match the saved platform exactly, and the storage profile must match the saved fingerprint. Before cycle 2 the command checks the original registration UUID and session inventory twice through RAC, with a five-second deadline per call. Version and identity responses remain strict UTF-8. The bounded raw session inventory must return successfully with empty stderr and ASCII-whitespace-only stdout. Any user session, ambiguous output, missing or wrong registration UUID, or timeout leaves cycle 1 retained and reports `continuation_required`. The report records both completed observations in `readiness_check_ms`. The SQL guard repeats under the master lock immediately before the second interruption. With logical RAS summary binding it requires zero other actual SQL target sessions, including idle handles. Active and warm cohort readiness under load remains open.
+Readiness accepts an **empty RAS user-session inventory**. Standalone
+`mssql-live-continue` gives a well-formed busy inventory up to 30 seconds to
+clear, with delays that increase from 100 ms to 1 s. The activation command
+still returns the saved checkpoint promptly if sessions remain. Each
+continuation observation rechecks the saved SQL database/fork and storage
+fingerprint, the exact RAS agent build, and the original registration UUID.
+A busy response must contain distinct session UUIDs for that registration.
+The operator closes their session. The command performs no session
+termination while observing readiness. It requires two consecutive empty
+samples, each from successful bounded RAC calls with empty stderr. Unknown
+output, identity drift, or expiration leaves cycle 1 retained. The final
+SQL check under the master lock still requires zero actual other SQL target
+sessions on the direct route, including idle handles. The report
+`readiness_check_ms` includes the observations and any time spent waiting.
+Active and warm cohort readiness under load remains open.
 
 Initial raw profile/RAS probes and the explicit `sqlcmd` profile probe share the
 same original-process collector with LIVE readiness. Their existing twenty-second

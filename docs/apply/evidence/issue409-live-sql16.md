@@ -83,3 +83,41 @@ through the independent idle experiment. These measurements cover idle
 compact continuation and a connected-client refusal. Same-session warm
 switching, generic guarded undo, and artifact survival across power loss
 remain open.
+
+## One continuation across owner close
+
+A separate restored SQL Server 16.0.1000.6 database and private 8.3.27.2342
+cluster exercised the public checkpoint and continuation commands. The
+database had a full and regular log backup on its current recovery fork.
+The stage contained four rows for a CommonForm module change. The Windows
+x64 CLI SHA-256 was
+`726D53E29B3D06A31A8E30932539A5F56F847589F9C8D7F1BCF0468D782FEDF6`.
+
+The test opened one owned COM client, PID 32736, with RAS session
+`3c047f5a-18b5-4a59-b0c2-3a7814c9bf4e`. Before activation the harness
+closed two sleeping SQL handles of its own private 1C worker after
+checking that neither had an open transaction. The RAS session remained
+present. Public compact activation committed cycle 1 and returned
+`continuation_required`, with exactly one token-bound backup set.
+
+One public `mssql-live-continue` invocation, PID 52616, reported that it
+was waiting. At 7.453 seconds it still had the original RAS session and
+the single backup set. The test owner then instructed its COM client
+to close normally. The RAS session disappeared without an administrative
+terminate command. The same continuation process returned
+`state=complete`, `cycle_2_executed=true` and `readiness_check_ms=9646`.
+A fresh invocation returned `already_complete` with
+`cycle_2_executed=false` and left the two backup sets unchanged.
+
+An independent native `RESTORE HEADERONLY ... WITH CHECKSUM` confirmed
+two checksummed, force-offline type-2 sets on the same recovery fork and
+a contiguous LSN boundary at `41000000288800001`. The database was
+`ONLINE/MULTI_USER/FULL` with 11 Config rows, no staged rows, and no
+dynamic marker or alias. The private Job fell from nine active processes
+to zero, leaving no selected listeners. All 200 dynamic WFP filters closed.
+
+The receipts are under
+`C:/oc-work/issue409-f12/11ae8e36-b068-44c8-9ce1-c84153c90fcc`.
+This establishes a resumable checkpoint while the operator's client
+closes. The activation stage was SQL-idle. Active SQL work at commit and
+a switch that preserves warm client execution remain unclaimed.
