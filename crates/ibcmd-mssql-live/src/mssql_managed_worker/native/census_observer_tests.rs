@@ -1,6 +1,88 @@
 //! Consumer regressions; the one real CIM control is explicitly ROOT-selected.
 use super::*;
 
+fn postauth_provider_refusal(hresult: u32, status: i32) -> anyhow::Error {
+    CensusCollectorFailure::Provider {
+        operation: "Win32_Process CIM query",
+        hresult: hresult as i32,
+        status,
+    }
+    .into()
+}
+
+#[test]
+fn postauth_cim_refusal_restarts_the_entire_read_pair_once() {
+    let mut trace = Vec::new();
+    let result = retry_postauth_cim_attestation(Instant::now() + Duration::from_secs(5), || {
+        trace.push("first census");
+        trace.push("TCP observation");
+        trace.push("second census");
+        if trace.len() == 3 {
+            (Err(postauth_provider_refusal(0x80131500, 1)), false)
+        } else {
+            (Ok(("new first", "new TCP", "new second")), false)
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        trace,
+        [
+            "first census",
+            "TCP observation",
+            "second census",
+            "first census",
+            "TCP observation",
+            "second census",
+        ]
+    );
+    assert_eq!(result, ("new first", "new TCP", "new second"));
+
+    let mut attempts = 0;
+    let err = retry_postauth_cim_attestation::<()>(Instant::now() + Duration::from_secs(5), || {
+        attempts += 1;
+        (Err(postauth_provider_refusal(0x80131500, 1)), false)
+    })
+    .unwrap_err();
+    assert_eq!(attempts, 2);
+    assert!(is_measured_postauth_cim_failure(&err));
+}
+
+#[test]
+fn postauth_cim_retry_refuses_unproved_custody_wrong_provider_and_expired_budget() {
+    for (failure, failed) in [
+        (postauth_provider_refusal(0x80131500, 1), true),
+        (postauth_provider_refusal(0x80131500, 2), false),
+        (postauth_provider_refusal(0x80041010, 1), false),
+        (
+            anyhow::anyhow!(
+                "census Win32_Process CIM query failed (HRESULT 0x80131500, CIM status 1)"
+            ),
+            false,
+        ),
+    ] {
+        let mut failure = Some(failure);
+        assert!(
+            retry_postauth_cim_attestation::<()>(Instant::now() + Duration::from_secs(5), || (
+                Err(failure.take().expect("unproved read must not retry")),
+                failed
+            ),)
+            .is_err()
+        );
+    }
+    assert!(
+        retry_postauth_cim_attestation::<()>(Instant::now(), || {
+            panic!("expired attestation must not read")
+        })
+        .is_err()
+    );
+    assert!(
+        retry_postauth_cim_attestation(Instant::now() + Duration::from_secs(5), || {
+            (Ok(()), true)
+        })
+        .is_err()
+    );
+}
+
 fn fixture() -> (ShutdownCensus, ProcessIdentity, BTreeSet<u32>) {
     let row = CensusIdentity {
         pid: 800,

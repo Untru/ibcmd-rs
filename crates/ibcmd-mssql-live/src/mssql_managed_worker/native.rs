@@ -402,6 +402,64 @@ fn incomplete_selected_birth(error: &anyhow::Error) -> Option<(u32, u64)> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CensusPurpose {
+    Standalone,
+    StartupBracket,
+    AuthenticatedRead,
+}
+
+fn is_measured_postauth_cim_refusal(failure: &CensusCollectorFailure) -> bool {
+    matches!(
+        failure,
+        CensusCollectorFailure::Provider {
+            operation: "Win32_Process CIM query",
+            hresult,
+            status: 1,
+        } if *hresult as u32 == 0x80131500
+    )
+}
+
+fn is_measured_postauth_cim_failure(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CensusCollectorFailure>()
+        .is_some_and(is_measured_postauth_cim_refusal)
+}
+
+fn completed_postauth_cim_refusal(original: &mut OriginalChild) -> bool {
+    original.require_command_current().is_ok()
+        && original.direct_exit_proved()
+        && original.terminal_raw().is_ok_and(|(exit, stdout, stderr)| {
+            exit == CENSUS_REFUSAL_EXIT
+                && stderr.is_empty()
+                && census_refusal_token(stdout)
+                    .as_ref()
+                    .is_some_and(is_measured_postauth_cim_refusal)
+        })
+}
+
+fn retry_postauth_cim_attestation<T>(
+    deadline: Instant,
+    mut read: impl FnMut() -> (Result<T>, bool),
+) -> Result<T> {
+    super::child::require_deadline(deadline)?;
+    let (result, failed) = read();
+    let (result, failed) = match result {
+        Err(error) if !failed && is_measured_postauth_cim_failure(&error) => {
+            // Discard the whole partial observation. Only one fresh read is
+            // allowed and it shares the original attestation deadline.
+            super::child::require_deadline(deadline)?;
+            read()
+        }
+        result => (result, failed),
+    };
+    super::child::require_deadline(deadline)?;
+    if failed && result.is_ok() {
+        bail!("managed census authority already unproved");
+    }
+    result
+}
+
 fn census_collector_text(output: (i32, Vec<u8>, Vec<u8>)) -> Result<String> {
     let (exit, out, err) = &output;
     if *exit == CENSUS_REFUSAL_EXIT
@@ -1035,19 +1093,21 @@ impl NativeRuntime {
                 format!("--cluster={cluster}"),
             ]
         };
-        let first = self.census()?;
         // Bracket the transition RAC list with the two owned process censuses.
         // A newly listed worker can then be bound to the second census.
-        let transition_processes = if retiring.is_some() {
-            Some(parse_rac_workers(&self.rac(
-                args("process"),
-                false,
-                true,
-            )?)?)
+        let (first, transition_processes, second) = if retiring.is_some() {
+            let first = self.census()?;
+            let processes = parse_rac_workers(&self.rac(args("process"), false, true)?)?;
+            let second = self.census()?;
+            (first, Some(processes), second)
         } else {
-            None
+            let (first, second) = self.read_census_attestation(|runtime, purpose| {
+                let first = runtime.collect_census(None, purpose)?.owned;
+                let second = runtime.collect_census(None, purpose)?.owned;
+                Ok((first, second))
+            })?;
+            (first, None, second)
         };
-        let second = self.census()?;
         for (anchor, expected) in [
             (&mut self.agent, &self.binding.agent),
             (&mut self.ras, &self.binding.ras),
@@ -1595,13 +1655,13 @@ impl NativeRuntime {
     }
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
-        Ok(self.collect_census(None, false)?.owned)
+        Ok(self.collect_census(None, CensusPurpose::Standalone)?.owned)
     }
 
     fn collect_census(
         &mut self,
         native_ports: Option<&[u16]>,
-        externally_bracketed: bool,
+        purpose: CensusPurpose,
     ) -> Result<ShutdownCensus> {
         let root = self.binding.root.to_string_lossy().replace('\'', "''");
         let seeds: BTreeSet<_> = self
@@ -1659,7 +1719,7 @@ impl NativeRuntime {
                 if !census.listeners.is_empty() {
                     bail!("unexpected shell listeners alongside native TCP census");
                 }
-                if !externally_bracketed {
+                if purpose != CensusPurpose::StartupBracket {
                     census.listeners = self.endpoint_listeners(ports)?;
                 }
             }
@@ -1671,11 +1731,51 @@ impl NativeRuntime {
             Ok(census)
         })();
         if let Err(error) = &result {
-            if externally_bracketed
+            if purpose == CensusPurpose::StartupBracket
                 && (is_cim_snapshot_failure(error) || incomplete_selected_birth(error).is_some())
             {
                 return result;
             }
+            if purpose == CensusPurpose::AuthenticatedRead
+                && !self.failed
+                && is_measured_postauth_cim_failure(error)
+                && self.collectors.len() == original_index + 1
+                && self.census_observers[slot].original_index == original_index
+                && completed_postauth_cim_refusal(&mut self.collectors[original_index])
+            {
+                // The exact original helper returned its typed, terminal
+                // refusal. No process rows from it can authorize anything.
+                return result;
+            }
+            self.failed = true;
+        }
+        result
+    }
+
+    fn read_census_attestation<T>(
+        &mut self,
+        mut read: impl FnMut(&mut Self, CensusPurpose) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(windows)]
+        let protected = self.protected.is_some() && self.authenticated_boundary && !self.failed;
+        #[cfg(not(windows))]
+        let protected = false;
+        if !protected {
+            return read(self, CensusPurpose::Standalone);
+        }
+
+        // Two census reads were already allowed a command deadline each.
+        // The rejected attempt and its replacement must share that budget
+        // and any tighter deadline owned by the parent operation.
+        let previous = self.startup_deadline;
+        let deadline = super::command::deadline(previous, self.options.timeout.saturating_mul(2))?;
+        self.startup_deadline = Some(deadline);
+        let result = retry_postauth_cim_attestation(deadline, || {
+            let result = read(self, CensusPurpose::AuthenticatedRead);
+            (result, self.failed)
+        });
+        self.startup_deadline = previous;
+        if result.is_err() {
             self.failed = true;
         }
         result
@@ -2187,9 +2287,12 @@ impl NativeRuntime {
                 }
             };
         }
-        let first = self.collect_census(native_tcp, false)?;
-        let listeners = self.endpoint_listeners(&ports)?;
-        let second = self.collect_census(native_tcp, false)?;
+        let (first, listeners, second) = self.read_census_attestation(|runtime, purpose| {
+            let first = runtime.collect_census(native_tcp, purpose)?;
+            let listeners = runtime.endpoint_listeners(&ports)?;
+            let second = runtime.collect_census(native_tcp, purpose)?;
+            Ok((first, listeners, second))
+        })?;
         if !self.require_endpoint_pair(&first.owned, &listeners, &second.owned)? {
             bail!("managed private endpoint is not ready");
         }
@@ -2421,7 +2524,7 @@ impl NativeRuntime {
             .context("pinned startup helper absent")?;
         pinned.check()?;
         let helpers = listeners::HelperSnapshot::capture(&protected.job, &image)?;
-        match self.collect_census(Some(ports), true) {
+        match self.collect_census(Some(ports), CensusPurpose::StartupBracket) {
             Ok(census) => Ok(Some(census)),
             Err(error) => {
                 let retry = !self.failed
