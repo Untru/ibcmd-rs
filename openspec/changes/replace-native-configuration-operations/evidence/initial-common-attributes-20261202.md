@@ -81,3 +81,55 @@ read-only admission checks; other owner/body effects are still open.
 - Full root CI and all backend/format/lifecycle acceptance remain required
   before the integrated draft can leave draft. No checks or baseline
   allowances were removed.
+
+## Independent-review follow-up
+
+The first independent review of the component (SHA-256
+`DC5AB3CF90BAA566509275021C91B0C0BF2BE0324F506E722EFD1EE5460ECDE5`)
+identified the missing lowered-physical-key check and XDTO-name policy.
+The failing-first tests demonstrated both errors. The reviewed guard uses
+the shared physical field lowering; it does not invent a fixed size cap.
+For four separate synthetic invalid native inputs (unlimited string or
+ValueStorage with indexing, either selected build), native import rejects
+the property combination. The new planner refuses those same shapes
+before it can emit a DDL key.
+
+An applicable common attribute named `Sales & Service` imports on both
+builds, but native **apply** fails: the generated XDTO property is not an
+XML Schema NCName. Two separate partial native manifests
+`886C994D3B558F2B533D37F41E3112FA18D94EA21C9704E6B7CCF9119B021505`
+and `B4E4A19BD3EDF9AECB5379CDC26D41BCAFC95D9DA9673C5FB99D50AF47D9B66B`
+retain the failing stages. The final read-only planner refuses both for
+the same NCName coordinate before publication. The existing complete
+Unicode NCName checker is shared with the DCS namespace parser; low-level
+XDTO attribute writers use XML escaping. This is not a blanket narrowing
+of names in the registry. Native apply accepts the positive Unicode
+NCName with embedded dash and period.
+
+Six additional **valid** independent native cases match every 16 SI,
+complete DBNames/schema and publication:
+
+| Control | Manifest SHA-256 | Exact replay SHA-256 |
+| --- | --- | --- |
+| Catalog own and common additional-order index, 27 | `777727576E4811693ED95DF8F0973DCFD6D113CF63D3B382B68024DCAFD78903` | `584C2716054E22BDC746666E55D6CA41F8864A3E3E38443425BE962EA95070A5` |
+| Catalog own and common additional-order index, 85 | `8E35FF2A76A697CAEC49F2960756921CB4A45F482BA2DA7D5EF5FD7BBC05CCFA` | `2B20FF282B1D64E46D94085CDA5F72A34522B4B5F4D4C658EE5D7ECAACA417AD` |
+| Document own and common additional-order index, 27 | `2BFBB3C4420641514D4F2F8F8479EDD43677E807238BF3ED3508E83A96222E82` | `853B6875D9CF8C5BD90D643C4794F8EA564623C6F4D7029B775BA3FE8C56BAD2` |
+| Document own and common additional-order index, 85 | `8B3EEB33A1C90ED02389ADB7B6EB35744C0356A5B526BAA0CE9D568BA70A408D` | `25AE29B32E7138C473D833476CA30019B2C32E7122D61BE917C9CE79BD72E8B0` |
+| Unicode NCName with dash and interior dot, 27 | `B774F6252311182F94E9E397ADB68344219C1DF0B2ED7006375A8677C53B18C4` | `C69E601D998726B402BF03E9D6FDAA17C1580599E013CF592B18227DEB21E594` |
+| Unicode NCName with dash and interior dot, 85 | `F88C976D2A3767890B2A42D7404105A9EDF60905F4B325444A2F5F7931B8853C` | `59C8014329F34F63476EBAA60B83934D468F8FD24BAAFF2BE485A1501DCCEA9C` |
+
+The final reviewed component therefore has 29 valid new cases (464 SI)
+and the five previously recorded counted-stage/separation refusals;
+four native-invalid imports and two native-invalid applies are refusal
+evidence, not valid cases. All five previous author reports are replayed
+byte-identically after the correction. Full engine crate: 308 passed,
+one prior ignored; shared XML library 362 passed, one prior ignored;
+metadata-model library 93 passed. Final frozen production planner
+`539E070D94710BFE0AB536653B1A2A933763BCE9F15AB1DE81C91C809F94E0B5`.
+Failing-first follow-up log hashes:
+
+- unindexable key: `E840BD94F721D45ED274DB9E80C48A2658C5CE1FAF51100C53266E102236FBFA`;
+- XDTO NCName: `91947C291C43B4DBB3AF8BD0228A9650EDC47B3F45937C19A85BB790335DA091`.
+
+There is no full data-separation or full lifecycle
+acceptance yet.
