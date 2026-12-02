@@ -10,6 +10,7 @@ mod enumerations;
 mod filter_criteria;
 mod forms;
 mod generated_types;
+mod owned_descriptors;
 mod owned_forms;
 mod physical;
 mod registry_only;
@@ -273,6 +274,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         .unwrap_or_default();
     let subsystem_nodes =
         subsystems::bind(subsystem_roots, &uuid, &staged, &mut context, &mut declared)?;
+    let owned_descriptors =
+        owned_descriptors::bind(&root_facts.children, &staged, &mut context, &mut declared)?;
     context.names.validate_unique_logical_names()?;
     let version =
         inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
@@ -305,6 +308,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         &staged,
         &context,
         &subsystem_nodes,
+        &owned_descriptors,
     )?;
     let mut subsystem_owners = Vec::new();
     let mut generated_owners = Vec::new();

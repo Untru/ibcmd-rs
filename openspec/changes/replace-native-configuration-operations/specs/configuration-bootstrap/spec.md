@@ -282,3 +282,21 @@ The strict identifier grammar of external-code consumers remains unchanged.
 
 - **WHEN** a root metadata name equals an inline or owned member's logical full name
 - **THEN** both closed graph validation and closed source-index assembly reject the ambiguous binding before publishing any row
+
+### Requirement: Bind separate descriptors across metadata families
+
+Before reconstructing descriptor XML, the first-apply planner SHALL walk the
+complete strict declared owner graph and bind separately stored descriptors
+in their actual parent scope. Missing, cyclic, multiply declared or aliased
+children SHALL fail before publication. The reconstructed closed source
+inventory SHALL contain the admitted naming descriptors at their exact paths.
+Naming a descriptor SHALL NOT admit unimplemented service, physical or asset
+consequences.
+
+#### Scenario: A Report or DocumentJournal declares an owned Form
+
+- **GIVEN** a valid staged native descriptor tree with a separately stored form
+- **WHEN** the planner constructs its closed metadata context
+- **THEN** the form name resolves from the actual declared identity and scope
+- **AND** an unimplemented owner family still refuses before publication
+- **AND** missing or duplicate form ownership refuses without selecting a fallback name

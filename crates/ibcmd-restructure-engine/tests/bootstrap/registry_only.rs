@@ -1,4 +1,129 @@
 use super::*;
+
+pub(super) fn extend_other_owned_source(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let (platform, folder, kind, owner, form) = match profile {
+        BootstrapProfile::Platform83 => (
+            "8.3.27.2214",
+            "Reports",
+            "Report",
+            "CovErpParityLegacyReport",
+            "ReportForm",
+        ),
+        BootstrapProfile::Platform85 => (
+            "8.5.1.1529",
+            "DocumentJournals",
+            "DocumentJournal",
+            "CovNavigationJournal",
+            "ListForm",
+        ),
+    };
+    *configuration = String::from_utf8(configuration.clone())
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            &format!("<{kind}>{owner}</{kind}></ChildObjects>"),
+        )
+        .into_bytes();
+    let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
+    ));
+    for relative in [
+        format!("{folder}/{owner}.xml"),
+        format!("{folder}/{owner}/Forms/{form}.xml"),
+    ] {
+        files.push((
+            source.join(&relative),
+            Arc::new(std::fs::read(public.join(relative)).unwrap()),
+        ));
+    }
+}
+
+#[test]
+fn closed_graph_resolves_separate_forms_before_service_family_admission() {
+    for (profile, kind) in [
+        (BootstrapProfile::Platform83, "Report"),
+        (BootstrapProfile::Platform85, "DocumentJournal"),
+    ] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                other_owned: true,
+                registry_cohort: Some(false),
+                command_group_cohort: Some(false),
+                ..Default::default()
+            },
+        );
+        // Naming the owned descriptor is a separate prerequisite, not silent
+        // admission of a family with unimplemented physical/service facts.
+        let error = format!(
+            "{:#}",
+            plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                }
+            )
+            .unwrap_err()
+        );
+        assert!(
+            error.contains(&format!(
+                "schema/service generation for {kind} is not implemented"
+            )),
+            "{error}"
+        );
+        let owner = descriptor_names(&input, kind).remove(0);
+        use ibcmd_metadata_model::metadata_model::export::names::owned_groups;
+        use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+        let mut tree = parse_row_strict(&inflate(&input.staged_rows[&owner]).unwrap()).unwrap();
+        let group = owned_groups(&tree)
+            .into_iter()
+            .find(|group| group.kind == "Form")
+            .unwrap();
+        let child = group.members[0].clone();
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut missing = input.clone();
+        missing.staged_rows.remove(&child);
+        assert!(
+            format!("{:#}", plan(&missing, &opts).unwrap_err())
+                .contains("lists missing Form descriptor")
+        );
+        fn duplicate_group(tree: &mut Brace, class: &str, member: &str) -> bool {
+            let Brace::List(items) = tree else {
+                return false;
+            };
+            if items.first().and_then(Brace::as_atom) == Some(class) {
+                assert_eq!(items[1].as_atom(), Some("1"));
+                items[1] = Brace::num(2);
+                items.push(Brace::uuid(member));
+                return true;
+            }
+            items
+                .iter_mut()
+                .any(|value| duplicate_group(value, class, member))
+        }
+        assert!(duplicate_group(&mut tree, &group.class, &child));
+        let mut duplicate = input.clone();
+        duplicate
+            .staged_rows
+            .insert(owner, deflate(&serialize_row(&tree)).unwrap());
+        assert!(
+            format!("{:#}", plan(&duplicate, &opts).unwrap_err())
+                .contains("duplicate ownership or a cycle")
+        );
+    }
+}
 use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
 use ibcmd_restructure::service_cache::{DB_NAMES, rows};
 use std::collections::BTreeSet;

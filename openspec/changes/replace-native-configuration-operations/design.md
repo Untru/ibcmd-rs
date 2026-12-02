@@ -144,6 +144,15 @@ help-picture and explanation entries together, preserving the declaration's
 command-interface asset via the existing complete codec. No backend-specific
 schema is introduced for subsystem descriptors.
 
+The full Coverage roots also declare separately stored Forms, Templates,
+Recalculations and external-source children outside Catalog/Document and
+Subsystem. The initial name graph uses the same strict owned-collection
+census as the incremental reference graph. It binds every child to the
+actual owner, preserves the exact scope/relative source path, and includes
+the actual descriptor in the closed source compiler context. Existing
+service-specific bindings must agree. Name admission never substitutes for
+that family's physical plan, registry effects, or complete asset admission.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed
