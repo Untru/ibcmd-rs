@@ -136,3 +136,25 @@ mixed line breaks `60499505e90d9a0f673ed6fba708fec3e2e6d7f969757d6706d916388b516
 mixed and standalone reruns respectively
 `7cfc6c94e0a3e0974feccc18ce9d52de5588c029cd79cf3602153fcbf4c19a22`
 and `7fe15a08930990ad4a6b38c961b781514deec071b2a1ad1982f4d4c32d6a8f64`.
+
+Additional live mixed-line-break controls passed on all four backend/profile
+combinations, including exact trailing-space and binary drift refusal and
+recovery after restoring the original value. PostgreSQL test-only reset
+queries initially failed for the platform's `mvarchar` type; the reset now
+uses the measured renderer cast and parameter binding. These failed test
+runs were not counted; the candidate apply and drift checks had already
+passed. All disposable databases were dropped and verified.
+
+| Additional live control | Manifest SHA-256 |
+| --- | --- |
+| PostgreSQL 27 | `a52212919ac32b39975e52f5fd4a7a4b9d5ff7da3b50912906a94e3147e64425` |
+| PostgreSQL 85 | `25dbbadb426671505cf392527b91ee9b02f1d1663f6b8297b8d439951fdabbef` |
+| MSSQL 27 | `5c05081c68a1649fad9d1fee520417e23b4b1622a525c62d1619fda6c54700af` |
+| MSSQL 85 | `35dce1d9aacd68fcabb9557d3745295ff57bf4ac4c1774a8116a4d0554add727` |
+
+Independent **APPROVE** on exact component revision
+`6e4ecb3db14fba1c9e708a49d0c6a0eba1535adb`, sealed report SHA-256
+`02f4c33676e8f721e75da9b464af9e70e73dd19995712e47f1f10305bfddb3d8`.
+The affected local `cargo xtask check` passed all nine steps (format,
+workspace Clippy, root check, six affected crates). Physical-adapter policy
+and strict OpenSpec passed. The full #817 release/merge gate remains open.
