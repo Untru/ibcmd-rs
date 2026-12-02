@@ -54,6 +54,9 @@ and `verify-change` / `review-change` to each integrated increment.
   [shared structural plan](evidence/portable-structural-publication.md).
 - [ ] 3b2b. Connect every structural table/data operation to backend execution
   and exact physical recovery; complete the native operation/default matrix.
+  Research for two populated File RV tables on both platforms is retained in
+  [native File matrix](evidence/file-rv-default-matrix.md); candidate execution
+  and the reviewed removal of the cross-table refusal remain pending.
 - [ ] 4a. Extend `crates/ibcmd-filedb/src/` with general table records and
   schema mutations needed by service and application tables, joining
   CONFIG-family changes in the same locked, verified private generation.
