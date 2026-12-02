@@ -542,6 +542,14 @@ Import только создаёт CONFIGSAVE; штатный apply выполн
 rows-dir через MCP закрыты. Подробности policy, ограничения и evidence —
 [OpenSpec MCP](openspec/changes/add-mcp-adapter/design.md).
 
+Чтобы включить `translation_preview`, добавьте `translation-profile = "sales"`
+в `[mcp]` и задайте профиль `[[translation]]` с таким `id` в основном файле
+настроек. Его `source-root` должен совпадать с корнем из `[mcp]`. Проекты
+словарей и указанный для расширения `base-root` привязываются к сессии при запуске.
+Клиент передаёт только настроенный
+`targetLanguage`, например `ro`, и получает отчёт предпросмотра в памяти.
+[Пример профиля для EDT и XML Конфигуратора](editors/vscode/README.md#предпросмотр-перевода).
+
 ## Расширение VS Code и Cursor
 
 Клиент показывает подключения и дерево объектов лабораторной базы. Платформенный

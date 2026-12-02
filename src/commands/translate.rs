@@ -40,7 +40,7 @@ pub enum SourceFormat {
 }
 
 impl SourceFormat {
-    fn engine(self) -> TranslationSourceFormat {
+    pub(crate) fn engine(self) -> TranslationSourceFormat {
         match self {
             Self::Xml => TranslationSourceFormat::DesignerXml,
             Self::Edt => TranslationSourceFormat::Edt,

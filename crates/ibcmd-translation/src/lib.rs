@@ -32,7 +32,7 @@ pub use xml_apply::{XmlTranslation, apply_xml_translations, validate_interface_l
 use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -130,11 +130,52 @@ impl DictionaryProject {
         let src = root.join("src");
         let mut files = Vec::new();
         collect_files(&src, &mut files)?;
+        Self::parse(&src, owner, files, read_text)
+    }
+
+    /// Read an immutable dictionary snapshot through the same parsers as the
+    /// directory reader. The root is used only for diagnostic provenance.
+    pub fn read_snapshot(
+        root: &Path,
+        files: &BTreeMap<String, Vec<u8>>,
+        embedded_owner: &str,
+    ) -> Result<Self, DictionaryError> {
+        let manifest = root.join("DT-INF/DEPENDENT.PMF");
+        let owner = match files.get("DT-INF/DEPENDENT.PMF") {
+            Some(bytes) => manifest_owner(&manifest, &dictionary_text(&manifest, bytes)?),
+            None if !embedded_owner.is_empty() => Ok(embedded_owner.to_owned()),
+            None => Err(DictionaryError::file(&manifest, "missing dictionary owner")),
+        }?;
+        let mut input = BTreeMap::new();
+        for (relative, bytes) in files {
+            if relative.starts_with("src/") {
+                let path = ibcmd_xml::source_tree::SourcePath::new(relative)
+                    .map_err(|error| DictionaryError::file(root, error.to_string()))?;
+                if path.as_str() != relative {
+                    return Err(DictionaryError::file(root, "noncanonical dictionary path"));
+                }
+                input.insert(root.join(relative), bytes);
+            }
+        }
+        Self::parse(
+            &root.join("src"),
+            owner,
+            input.keys().cloned().collect(),
+            |path| dictionary_text(path, input[path]),
+        )
+    }
+
+    fn parse(
+        src: &Path,
+        owner: String,
+        mut files: Vec<PathBuf>,
+        text_at: impl Fn(&Path) -> Result<String, DictionaryError>,
+    ) -> Result<Self, DictionaryError> {
         files.sort();
         let mut languages = Vec::new();
         for path in &files {
             if path.extension().and_then(|part| part.to_str()) == Some("tlx") {
-                languages.push(read_language(path)?);
+                languages.push(read_language(path, &text_at(path)?)?);
             }
         }
         let mut project = Self {
@@ -154,10 +195,10 @@ impl DictionaryProject {
                     ));
                 }
                 "lstr" | "trans" | "lsdict" | "dict" | "properties" => {
-                    let text = read_text(&path)?;
+                    let text = text_at(&path)?;
                     let text = properties::normalize(&text);
                     let format = FileFormat::detect(&path, extension, &text)?;
-                    let relative = path.strip_prefix(&src).expect("files collected below src");
+                    let relative = path.strip_prefix(src).expect("files collected below src");
                     let (language, resource) =
                         file_identity(&path, relative, format.storage, &languages)?;
                     for property in properties::parse(&path, &text)? {
@@ -400,9 +441,8 @@ fn file_identity(
     Ok((code.to_ascii_lowercase(), resource))
 }
 
-fn read_language(path: &Path) -> Result<String, DictionaryError> {
-    let text = read_text(path)?;
-    let mut reader = Reader::from_str(&text);
+fn read_language(path: &Path, text: &str) -> Result<String, DictionaryError> {
+    let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
     let mut root_seen = false;
     let mut depth = 0_u32;
@@ -506,19 +546,7 @@ fn project_owner(root: &Path, embedded_owner: &str) -> Result<String, Dictionary
     match fs::symlink_metadata(&manifest) {
         Ok(metadata) if metadata.is_file() && !metadata.is_symlink() => {
             require_directory(&manifest_directory)?;
-            let text = read_text(&manifest)?;
-            let mut lines = text
-                .lines()
-                .filter_map(|line| line.strip_prefix("Parent-Project:"));
-            let owner = lines.next().map(str::trim).filter(|name| !name.is_empty());
-            if let (Some(owner), None) = (owner, lines.next()) {
-                Ok(owner.to_owned())
-            } else {
-                Err(DictionaryError::file(
-                    &manifest,
-                    "expected one Parent-Project entry",
-                ))
-            }
+            manifest_owner(&manifest, &read_text(&manifest)?)
         }
         Ok(_) => Err(DictionaryError::file(
             &manifest,
@@ -528,6 +556,20 @@ fn project_owner(root: &Path, embedded_owner: &str) -> Result<String, Dictionary
             Ok(embedded_owner.to_owned())
         }
         Err(err) => Err(DictionaryError::file(&manifest, err.to_string())),
+    }
+}
+
+fn manifest_owner(path: &Path, text: &str) -> Result<String, DictionaryError> {
+    let mut lines = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Parent-Project:"));
+    let owner = lines.next().map(str::trim).filter(|name| !name.is_empty());
+    match (owner, lines.next()) {
+        (Some(owner), None) => Ok(owner.to_owned()),
+        _ => Err(DictionaryError::file(
+            path,
+            "expected one Parent-Project entry",
+        )),
     }
 }
 
@@ -573,11 +615,12 @@ fn collect_files(src: &Path, files: &mut Vec<PathBuf>) -> Result<(), DictionaryE
 }
 
 fn read_text(path: &Path) -> Result<String, DictionaryError> {
+    let bytes = fs::read(path).map_err(|err| DictionaryError::file(path, err.to_string()))?;
+    dictionary_text(path, &bytes)
+}
+
+fn dictionary_text(path: &Path, bytes: &[u8]) -> Result<String, DictionaryError> {
     let text =
-        fs::read_to_string(path).map_err(|err| DictionaryError::file(path, err.to_string()))?;
-    if let Some(stripped) = text.strip_prefix('\u{feff}') {
-        Ok(stripped.to_owned())
-    } else {
-        Ok(text)
-    }
+        std::str::from_utf8(bytes).map_err(|err| DictionaryError::file(path, err.to_string()))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_owned())
 }
