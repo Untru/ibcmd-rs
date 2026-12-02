@@ -113,3 +113,37 @@ The next implementation needs to account for the measured member maps,
 index deduplication, native ByField name allocation and actual executor
 publication. Filter owned forms/commands, other families and full #817
 acceptance remain open.
+
+## Independent review corrections
+
+Review of the earlier frozen `471b20b8` identified two bounded correctness
+issues (report SHA-256
+`528b58cfacdf0ed9d41ad8346c6df7474264a49f076d52cb79b52bb1aadb3184`).
+
+1. The first-apply presentation insertion order must not widen the older
+   incremental cache rewrite path. An actual incremental `add_object` with
+   an existing filter key reproduced the admission regression (RED
+   `fb88b749ff5259f332c55bba578f9765b005ee5be5c949d0af8439b6aa3e3acd`).
+   First-apply now has a separate measured initial class order with the
+   completely represented filter/catalog/document/enum inventory; the
+   existing `CLASS_ORDER` and incremental refusal are unchanged. The
+   permanent rejection test also checks that the old cache is unmodified.
+2. Exported localized XML uses normalized line breaks; the cache must
+   restore the stored string representation, just like descriptor compilation.
+   Native multiline controls on both profiles preserve `Line one\r\nLine two`
+   and explicit CR `Line alpha\r\r\nLine beta`. Manifest
+   `dfbcfcadb5a4b9e55e44f1eba90a0a185f073058cc8aa8a13bd6bec998a9dfe6`.
+   Permanent RED (`11462769c8a915eeab8bbe4ea07cd024fd06978ee9bf1dcd90970184961b0275`)
+   shows LF storage under the old logic. The cache uses the shared
+   `native_text` conversion, preserving both native cases.
+
+Final 78 bootstrap tests PASS (`b9e27498083e29be7700a8c219504e3a02ce4c186973b55dc28fe05030d1852b`),
+181 engine library tests PASS with one existing opt-in ignore
+(`09cfc0bb0c0c79f49b2288a66ca0cebaA2f90ee3382cedc596af61e59102f00c`),
+engine all-target Clippy PASS (`7fbc1abf7714a01098a3a859b87311531540fe8b06c40cc034db871233e1030c`).
+All 28 previous comparison report sets are reproduced byte-for-byte by the
+newly linked helpers (general `68eb1b8ec5e8785b83b89a45a15520484e772585797ba39760a63cf0b1336d19`,
+composed `3056194b21ff0d02d0874e337bf541053a90b671210a0b7d9a6ef9737b7944f4`).
+The two multiline stages also match all sixteen SI rows and publication
+facts (replay `1c71193fd8f1ce31f8f30902f4d6e7fde88d67e7c91ac5cbc9c900d3663ee15b`).
+Cumulatively **42 valid controls / 672 SI**, all prior refusal receipts kept.

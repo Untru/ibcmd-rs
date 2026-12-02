@@ -6,6 +6,7 @@ pub(super) enum Mode {
     Reference,
     Standalone,
     Content,
+    Multiline,
 }
 
 pub(super) fn extend_source(
@@ -39,10 +40,14 @@ pub(super) fn extend_source(
             )
             .into_bytes();
         let mut xml = std::fs::read_to_string(&path).unwrap();
-        if matches!(mode, Mode::Standalone | Mode::Content) {
+        if matches!(mode, Mode::Standalone | Mode::Content | Mode::Multiline) {
             let marker = "<v8:Type>cfg:DocumentRef.CovRecorder</v8:Type>";
             assert_eq!(xml.matches(marker).count(), 1);
             xml = xml.replace(marker, "<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>12</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>");
+        }
+        if matches!(mode, Mode::Multiline) && name == "CovTemplate" {
+            xml=xml.replace("<ListPresentation/>","<ListPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Line one\nLine two</v8:content></v8:item></ListPresentation>")
+                .replace("<Explanation/>","<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>Line alpha&#13;\nLine beta</v8:content></v8:item></Explanation>");
         }
         if matches!(mode, Mode::Content) && name == "CovTemplate" {
             assert_eq!(xml.matches("<Content/>").count(), 1);
@@ -133,7 +138,7 @@ fn filter_presentation_hash_insertion_precedes_catalog_document_and_enum() {
     use ibcmd_restructure_engine::restructure::caches::{
         order::iteration_order,
         root::{Collection, kind_of_class},
-        synonyms::insertion_order,
+        synonyms::{initial_insertion_order, insertion_order},
     };
     let filter1 = "00000007-0000-4000-8000-0000000000d2";
     let filter2 = "0000000f-0000-4000-8000-0000000000d3";
@@ -169,7 +174,8 @@ fn filter_presentation_hash_insertion_precedes_catalog_document_and_enum() {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let insertion = insertion_order(&keys, &collections, &kind_of_class).unwrap();
+        assert!(insertion_order(&keys, &collections, &kind_of_class).is_err());
+        let insertion = initial_insertion_order(&keys, &collections, &kind_of_class).unwrap();
         let stored = iteration_order(insertion).unwrap();
         let expected = if want == 0 {
             vec![catalog, filter2, filter1, document, enumeration]
@@ -177,6 +183,88 @@ fn filter_presentation_hash_insertion_precedes_catalog_document_and_enum() {
             vec![filter2, filter1, catalog, document, enumeration]
         };
         assert_eq!(stored, expected);
+    }
+}
+
+#[test]
+fn existing_filter_presentation_does_not_admit_unmeasured_incremental_cache_writes() {
+    use ibcmd_restructure_engine::restructure::caches::{
+        root::{Collection, kind_of_class},
+        synonyms::{Section, Synonyms},
+    };
+    let filter = "bbfe4447-e9df-5c29-a6a3-9be12b5b2f0b";
+    let catalog = "e2febc47-2d9f-5ec9-b443-4206d78615a7";
+    let collections = [
+        Collection {
+            class: "cf4abea6-37b2-11d4-940f-008048da11f9".into(),
+            objects: vec![catalog.into()],
+        },
+        Collection {
+            class: "3e7bfcc0-067d-11d6-a3c7-0050bae0a776".into(),
+            objects: vec![filter.into()],
+        },
+    ];
+    let localized = vec![("ru".into(), "Existing filter".into())];
+    let mut cache = Synonyms {
+        sections: vec![Section { entries: vec![] }; 8],
+    };
+    cache.sections[1]
+        .entries
+        .push((filter.into(), Synonyms::value(&localized)));
+    let before = cache.clone();
+    assert!(
+        cache
+            .add_object(
+                "ListPresentation",
+                catalog,
+                &localized,
+                &collections,
+                &kind_of_class
+            )
+            .is_err(),
+        "existing incremental cache with a filter owner remains outside the measured initial planner"
+    );
+    assert_eq!(cache, before);
+}
+
+#[test]
+fn filter_multiline_presentations_preserve_native_crlf_and_explicit_cr() {
+    use ibcmd_restructure_engine::restructure::caches::synonyms::Synonyms;
+    let owner = "bbfe4447-e9df-5c29-a6a3-9be12b5b2f0b";
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                filter_criteria: Some(Mode::Multiline),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let row = result
+            .params
+            .iter()
+            .find(|r| r.name == rows::SYNONYMS)
+            .unwrap();
+        let cache = Synonyms::parse(&inflate(&row.bytes).unwrap()).unwrap();
+        for (section, text) in [
+            (1, "Line one\r\nLine two"),
+            (7, "Line alpha\r\r\nLine beta"),
+        ] {
+            assert_eq!(
+                cache.sections[section].entries,
+                vec![(owner.into(), Synonyms::value(&[("ru".into(), text.into())]))]
+            );
+        }
     }
 }
 

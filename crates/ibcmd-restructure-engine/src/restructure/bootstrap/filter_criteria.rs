@@ -7,6 +7,7 @@ use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     common::{Header, Localized},
     export::ObjectNames,
+    native_text,
     types::type_pattern,
     xml::MetadataXml,
 };
@@ -122,7 +123,12 @@ pub(super) fn decode(
                 *property,
                 props
                     .child(property)
-                    .map(|el| el.localized())
+                    .map(|el| {
+                        el.localized()
+                            .into_iter()
+                            .map(|(lang, text)| (lang, native_text(&text)))
+                            .collect()
+                    })
                     .unwrap_or_default(),
             )
         })
