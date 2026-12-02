@@ -431,3 +431,23 @@ Local receipts are `techlog-2342-r2/1cv8c_11520/26120201.log`,
 `techlog-2342-r2/rphost_9428/26120201.log`, the runtime and transition
 journals with suffix `ctl-dynamic-narrow-tech-r2`, and the native apply
 and reset logs for that run.
+
+## Managed 2342 startup on the dedicated SQL Server 16 host
+
+On 2026-12-02 an isolated probe called the Rust creator with the installed
+8.3.27.2342 binaries. The optimized probe reached `Creation::Ready` in
+367.02 seconds with a 900-second startup budget and a 120-second command
+budget. The probe SHA-256 was
+`26531EA473A8AC07375275ED14FA36C1ED89C3AE082FAE8614E824CF06F6914B`.
+It stopped before registration. A separate run recorded successful authorized
+administrator mutations and refused both wrong-password and implicit Windows
+mutations for the agent and cluster. The first cluster administrator was
+registered using the cluster command's own arguments.
+
+A public observed WORKER attempt on `fc6d5281` used a fresh cluster on
+ports 19440–19491 and a restored database containing 11 active rows. The
+public bulk staging command verified the changed form module and staged
+four rows. The worker command stopped at `ras_spawn_confirmed` before
+registration. All 15 active and staged rows matched the pre-run snapshot
+including their binary bodies. No marker-2 client poll was observed in
+this attempt.

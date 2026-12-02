@@ -2467,14 +2467,14 @@ fn listener_authority(
     if listeners.len() > 512 {
         bail!("managed listener inventory bound");
     }
-    for row in census_a.iter().chain(census_b) {
-        if row
-            .command
-            .to_ascii_lowercase()
-            .contains(&root.to_string_lossy().to_ascii_lowercase())
-            && !first.iter().any(|p| p.pid == row.pid)
-        {
-            bail!("foreign process names managed root");
+    let root_marker = root.to_string_lossy().to_ascii_lowercase();
+    for (snapshot, descendants) in [(census_a, first), (census_b, second)] {
+        for row in snapshot {
+            if row.command.to_ascii_lowercase().contains(&root_marker)
+                && !descendants.iter().any(|process| process.pid == row.pid)
+            {
+                bail!("foreign process names managed root");
+            }
         }
     }
     for listener in listeners {
@@ -3048,7 +3048,27 @@ mod tests {
             executable: platform.join("ragent.exe"),
             command: root.to_string_lossy().into_owned(),
         };
-        assert!(check(&listeners, &first, &[foreign]).is_err());
+        assert!(check(&listeners, &first, std::slice::from_ref(&foreign)).is_err());
+
+        let mut auxiliary = make(5, "dbda.exe");
+        auxiliary.parent = agent.pid;
+        auxiliary.command = root.to_string_lossy().into_owned();
+        let second = [&agent, &ras, &worker, &auxiliary];
+        let check_second = |owned: &[&CensusIdentity]| {
+            listener_authority(
+                &listeners,
+                &first,
+                owned,
+                &platform,
+                &root,
+                &[],
+                std::slice::from_ref(&auxiliary),
+                (2540, 2),
+                (2545, 3),
+            )
+        };
+        assert!(check_second(&second).unwrap());
+        assert!(check_second(&first).is_err());
         let alien = make(4, "powershell.exe");
         assert!(
             listener_authority(
