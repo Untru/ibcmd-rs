@@ -169,17 +169,15 @@ pub(crate) fn preview_selected(
         let Some(resource) = physical.remove(file.path()) else {
             let raw = file.path().as_str();
             let scope_path = raw.strip_prefix("src/").unwrap_or(raw);
-            if matches!(
-                file.kind(),
-                SourceKind::Module | SourceKind::Form | SourceKind::Template
-            ) && in_scope(scope_path, options.scopes)
+            if let Some(detail) = unmapped_resource_detail(options.format, scope_path, file.kind())
+                && in_scope(scope_path, options.scopes)
             {
                 entries.push(file_diagnostic(
                     owner,
                     file.path(),
                     file.path().as_str(),
                     PreviewStatus::Unsupported,
-                    "resource layout has no dictionary address",
+                    detail,
                 ));
             }
             continue;
@@ -391,6 +389,39 @@ fn in_scope(context: &str, scopes: &[&str]) -> bool {
                     .strip_prefix(scope)
                     .is_some_and(|rest| rest.starts_with('/'))
         })
+}
+
+fn unmapped_resource_detail(
+    format: TranslationSourceFormat,
+    path: &str,
+    kind: SourceKind,
+) -> Option<&'static str> {
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let help = match format {
+        TranslationSourceFormat::Edt => {
+            let has_help_owner = |owner: &str| owner == "Configuration" || owner.contains('/');
+            name == "Help.help"
+                || (name.ends_with(".html") || name.ends_with(".xhtml"))
+                    && directory.strip_suffix("/Help").is_some_and(has_help_owner)
+                || path
+                    .split_once("/Help/_files/")
+                    .is_some_and(|(owner, _)| has_help_owner(owner))
+        }
+        TranslationSourceFormat::DesignerXml => {
+            (name == "Help.xml" && (directory == "Ext" || directory.ends_with("/Ext")))
+                || path.starts_with("Ext/Help/")
+                || path.contains("/Ext/Help/")
+        }
+    };
+    if help {
+        return Some("help content has no dictionary address");
+    }
+    let template_directory = path.starts_with("CommonTemplates/") || path.contains("/Templates/");
+    if kind == SourceKind::Template || template_directory && name.starts_with("Template.") {
+        return Some("template content has no dictionary address");
+    }
+    matches!(kind, SourceKind::Module | SourceKind::Form)
+        .then_some("resource layout has no dictionary address")
 }
 
 fn nested_form_directory(context: &str) -> String {
@@ -620,19 +651,35 @@ fn save_pair(
     text_tag: &str,
     key: &str,
 ) -> Result<(), String> {
-    let lang = child(container, lang_tag).map(leaf_text).transpose()?;
-    let text = child(container, text_tag).map(leaf_text).transpose()?;
-    match (lang, text) {
-        (Some(lang), Some(text)) if !lang.trim().is_empty() => {
-            if slots
-                .insert(lang.trim().to_ascii_lowercase(), text)
-                .is_some()
-            {
-                return Err(format!("multiple localized values for {key} in {lang}"));
-            }
+    let mut elements = children(container).peekable();
+    if elements.peek().is_none() {
+        return Ok(());
+    }
+    let (mut lang, mut text) = (None, None);
+    for element in elements {
+        let tag = element.name().local();
+        let selected = match tag {
+            tag if tag == lang_tag => &mut lang,
+            tag if tag == text_tag => &mut text,
+            _ => continue,
+        };
+        if selected.replace(element).is_some() {
+            return Err(format!("multiple localized {tag} elements in {key}"));
         }
-        (None, None) if children(container).next().is_none() => (),
-        _ => return Err(format!("incomplete localized value for {key}")),
+    }
+    let (Some(lang), Some(text)) = (lang, text) else {
+        return Err(format!("incomplete localized value for {key}"));
+    };
+    let lang = leaf_text(lang)?;
+    let language = lang.trim();
+    if language.is_empty() {
+        return Err(format!("incomplete localized value for {key}"));
+    }
+    if slots
+        .insert(language.to_ascii_lowercase(), leaf_text(text)?)
+        .is_some()
+    {
+        return Err(format!("multiple localized values for {key} in {language}"));
     }
     Ok(())
 }
