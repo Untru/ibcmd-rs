@@ -24,6 +24,15 @@ check cancellation at entry and completion.
 - **THEN** it returns a typed resource error without aborting the process
 - **AND** UUIDs, lexical inventory order and bounded compatibility are preserved
 
+#### Scenario: Checked compressor output allocation fails
+
+- **GIVEN** a valid tiny Source root or bootstrap compile and one controlled
+  allocation failure in the existing DEFLATE output sink
+- **WHEN** the sink reports IO OutOfMemory from its checked reservation
+- **THEN** the public compiler retains a typed allocation cause and bootstrap
+  reports resource_exhausted
+- **AND** cancellation and other IO failures retain their existing distinctions
+
 #### Scenario: External contained root resolves its physical main identity
 
 - **GIVEN** an EPF or ERF whose contained root UUID differs from its main UUID
