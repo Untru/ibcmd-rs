@@ -84,11 +84,22 @@ type Names = BTreeMap<String, String>;
 
 pub(crate) fn affected_bsl_member(
     text: &str,
-    mut affected: impl FnMut(&str, &str) -> Option<String>,
+    mut affected: impl FnMut(&str, &str, &str) -> Option<String>,
 ) -> Result<Option<(usize, String)>, (usize, String)> {
     let syntax = Parsed::new(text)?;
+    let mut index_starts = Vec::new();
+    let mut index_ends = BTreeMap::new();
     for index in 0..syntax.tokens.len() {
-        let Some(receiver) = syntax.word(index) else {
+        if syntax.is(index, '[') {
+            index_starts.push(index);
+        } else if syntax.is(index, ']')
+            && let Some(start) = index_starts.pop()
+        {
+            index_ends.insert(start, index + 1);
+        }
+    }
+    for index in 0..syntax.tokens.len() {
+        let Some(root) = syntax.word(index) else {
             continue;
         };
         if !syntax.is(index + 1, '.')
@@ -98,7 +109,7 @@ pub(crate) fn affected_bsl_member(
         {
             continue;
         }
-        let folded = receiver.to_lowercase();
+        let folded = root.to_lowercase();
         if syntax.module.symbols.contains_key(&folded)
             || syntax
                 .method_at(index)
@@ -106,18 +117,31 @@ pub(crate) fn affected_bsl_member(
         {
             continue;
         }
+        let (receiver, mut dot) = match folded.as_str() {
+            "thisform" | "этаформа"
+                if syntax.is(index + 3, '.')
+                    && let Some(attribute) = syntax.word(index + 2) =>
+            {
+                (attribute, index + 3)
+            }
+            _ => (root, index + 1),
+        };
         let mut members = Vec::new();
-        let mut member = index + 2;
-        while syntax.is(member - 1, '.')
-            && let Some(word) = syntax.word(member)
-            && !syntax.is(member + 1, '(')
+        while syntax.is(dot, '.')
+            && let Some(word) = syntax.word(dot + 1)
+            && !syntax.is(dot + 2, '(')
         {
             members.push(word);
-            member += 2;
+            dot += 2;
+            while let Some(after_index) = index_ends.get(&dot) {
+                dot = *after_index;
+            }
         }
-        if !members.is_empty()
-            && let Some(message) = affected(receiver, &members.join("."))
-        {
+        if members.is_empty() {
+            continue;
+        }
+        let access = &text[syntax.tokens[index].span.start..syntax.tokens[dot - 1].span.end];
+        if let Some(message) = affected(receiver, &members.join("."), access) {
             return Ok(Some((syntax.line(index), message)));
         }
     }

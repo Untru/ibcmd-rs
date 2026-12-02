@@ -342,3 +342,57 @@ fn repeated_spreadsheet_rows_are_reported_without_partial_edits() {
         repeated.as_bytes()
     );
 }
+
+#[test]
+fn nested_union_titles_are_reported_without_partially_editing_the_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let dictionaries = [dictionary(temp.path())];
+    let schema = |title: &str| {
+        let union = format!(
+            r#"<dataSet xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="DataSetUnion">
+                <name>UnionRows</name><item xsi:type="DataSetUnion"><name>NestedUnion</name>
+                    <item xsi:type="DataSetQuery"><name>Member</name>
+                        <field xsi:type="DataSetFieldField"><dataPath>MemberLabel</dataPath>
+                            <field>MemberName</field>{title}
+                        </field><query>SELECT 1 AS MemberName</query>
+                    </item>
+                </item>
+            </dataSet>"#
+        );
+        COMPOSITION.replace(
+            "</DataCompositionSchema>",
+            &format!("{union}</DataCompositionSchema>"),
+        )
+    };
+
+    for format in [Edt, DesignerXml] {
+        let mut opts = options(format);
+        opts.scopes = &["Reports/Report/Templates/Schema/Template"];
+        let with_title = schema(
+            "<title><v8:item><v8:lang>en</v8:lang><v8:content>Member label</v8:content></v8:item></title>",
+        );
+        let tree = source_with_templates(format, CELL, &with_title);
+        let report = preview(&tree, &dictionaries, &opts).unwrap();
+        assert_eq!(report.entries.len(), 1, "{format:?}: {report:?}");
+        let entry = &report.entries[0];
+        assert_eq!(entry.status, PreviewStatus::Unsupported);
+        assert!(entry.detail.as_deref().unwrap().contains("union member"));
+
+        let result = apply_xml_translations(&tree, None, &dictionaries, &opts).unwrap();
+        assert!(result.changed.is_empty());
+        assert_eq!(result.tree, tree);
+
+        let without_title = source_with_templates(format, CELL, &schema(""));
+        let result = apply_xml_translations(&without_title, None, &dictionaries, &opts).unwrap();
+        assert_eq!(result.changed.len(), 1);
+        assert_eq!(
+            result
+                .inventory
+                .entries
+                .iter()
+                .filter(|entry| entry.status == PreviewStatus::Translated)
+                .count(),
+            3
+        );
+    }
+}
