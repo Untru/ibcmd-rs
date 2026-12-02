@@ -71,6 +71,9 @@ and `verify-change` / `review-change` to each integrated increment.
   [File structural consumer](../../../docs/apply/evidence/file-structural-consumer.md),
   independently approved after 49 offline tests and saved native27 replay.
   This does not complete task 4b, native85 or multi-table RV semantics.
+  Both-profile defaults and per-table RV ordering are now measured and
+  independently approved: [matrix](evidence/file-rv-default-matrix.md).
+  Production integration and CLI acceptance remain separate open work.
 - [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported
@@ -106,3 +109,5 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.
+  Intermediate integrated checkpoint: [39-step CI and fresh SQL cycles](evidence/integrated-verification-1409.md).
+  This does not complete the full backend/data/family acceptance matrix.
