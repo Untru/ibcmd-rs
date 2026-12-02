@@ -14,4 +14,4 @@ pub(super) fn catalog_lockset() -> Vec<&'static str> {
     namespace::catalogs()
 }
 
-pub(super) use namespace::{require_no_event_hooks, require_resolved_generation};
+pub(super) use namespace::require_resolved_generation;

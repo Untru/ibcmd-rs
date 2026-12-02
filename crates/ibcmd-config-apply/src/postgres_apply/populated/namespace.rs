@@ -65,24 +65,6 @@ pub(super) fn catalogs() -> Vec<&'static str> {
         .collect()
 }
 
-/// The initial populated publisher already refuses arbitrary global DDL
-/// callbacks. Resident destruction must repeat that admission: a callback
-/// installed afterward can write outside the bound infobase schemas.
-pub(in crate::postgres_apply) fn require_no_event_hooks(c: &mut PgConnection) -> Result<()> {
-    let mut counts = Vec::new();
-    query_on(
-        c,
-        "SELECT count(*) FROM pg_catalog.pg_event_trigger",
-        &[],
-        &mut |row| {
-            counts.push(row.i64(0)?);
-            Ok(())
-        },
-    )?;
-    ensure!(counts == [0], "unrepresented PostgreSQL DDL event trigger");
-    Ok(())
-}
-
 fn read(connection: &mut PgConnection, name: &str) -> Result<Option<Metadata>> {
     let mut values = Vec::new();
     query_on(

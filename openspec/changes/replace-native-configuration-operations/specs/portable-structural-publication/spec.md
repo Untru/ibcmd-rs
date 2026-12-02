@@ -115,6 +115,13 @@ snapshot SHALL reread and bind the complete inventory, source and physical
 context to that preview. A late catalog lock SHALL never reuse an older
 snapshot.
 
+The definition lockset SHALL also protect the database-wide DDL event-trigger
+catalog. Before any physical CREATE, DROP, rename or rebuild, including first,
+empty, populated and recovery/finalization routes, the executor SHALL require
+that no event-trigger definition exists in that locked snapshot. It SHALL not
+disable, modify or remove an external trigger. Metadata-only and no-op routes
+SHALL retain their existing non-DDL admission and lock scope.
+
 The caller SHALL possess PostgreSQL's ordinary privileges required for these
 LOCK modes. Missing capability SHALL produce an explicit error before any
 mutation; no role or GRANT changes and no unsafe opt-out SHALL occur. First

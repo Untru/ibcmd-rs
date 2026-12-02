@@ -6,6 +6,12 @@ use crate::sql::postgres::{PgClient, PgTarget};
 use ibcmd_restructure::schema::{DbSchema, physical_tables};
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 
+#[test]
+fn physical_publication_locks_the_global_ddl_hook_catalog() {
+    assert!(PERSISTENT.contains(&"pg_event_trigger"));
+    assert!(super::super::populated::catalog_lockset().contains(&"pg_event_trigger"));
+}
+
 fn environment() -> Result<(PgClient, Options)> {
     let target = PgTarget::new(
         &std::env::var("IBCMD_RS_PG_TEST_SERVER")?,

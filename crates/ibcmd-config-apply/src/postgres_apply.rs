@@ -214,6 +214,7 @@ fn attempt(
     }
 
     if strict && catalog::required(&plan) {
+        catalog::require_ddl_admission(&mut transaction, &strict_catalogs)?;
         populated::require_resolved_generation(transaction.connection())?;
     }
 
@@ -427,7 +428,7 @@ fn recover_on(
         LockedSnapshot::begin_with_full_inventory(connection, &refs)?
     };
     if destructive {
-        catalog::require(&transaction)?;
+        catalog::require_ddl_admission(&mut transaction, catalog::PERSISTENT)?;
     }
     ensure!(
         physical::relations(transaction.connection())? == names,
@@ -536,7 +537,7 @@ fn resident_on(
         "PostgreSQL public inventory changed before resident generation operation"
     );
     physical::canonical_output(tx.connection())?;
-    populated::require_no_event_hooks(tx.connection())?;
+    catalog::require_ddl_admission(&mut tx, &catalogs)?;
     if !finalize {
         recovery.require_postimage(tx.snapshot())?;
     }

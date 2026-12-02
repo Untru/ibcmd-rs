@@ -22,6 +22,7 @@ pub(crate) const PERSISTENT: &[&str] = &[
     "pg_constraint",
     "pg_depend",
     "pg_description",
+    "pg_event_trigger",
     "pg_index",
     "pg_inherits",
     "pg_namespace",
@@ -45,8 +46,30 @@ pub(super) fn required(plan: &PublicationPlan) -> bool {
         })
 }
 
-pub(super) fn require(transaction: &LockedSnapshot<'_>) -> Result<()> {
-    transaction.require_catalog_lockset(PERSISTENT)
+/// Physical DDL requires a protected, freshly observed event-trigger catalog.
+/// No platform model represents database-wide DDL callbacks; their presence
+/// cannot be assumed harmless for an exact publication or recovery.
+pub(super) fn require_ddl_admission(
+    transaction: &mut LockedSnapshot<'_>,
+    expected: &[&str],
+) -> Result<()> {
+    ensure!(
+        PERSISTENT.iter().all(|catalog| expected.contains(catalog)),
+        "incomplete physical PostgreSQL catalog lockset"
+    );
+    transaction.require_catalog_lockset(expected)?;
+    let mut counts = Vec::new();
+    query_on(
+        transaction.connection(),
+        "SELECT count(*) FROM pg_catalog.pg_event_trigger",
+        &[],
+        &mut |row| {
+            counts.push(row.i64(0)?);
+            Ok(())
+        },
+    )?;
+    ensure!(counts == [0], "unrepresented PostgreSQL DDL event trigger");
+    Ok(())
 }
 
 pub(super) fn inventory_binding(
