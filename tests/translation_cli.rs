@@ -816,8 +816,9 @@ fn model_preview_and_apply_reject_changes_to_the_read_only_base() {
     let base = scratch.join("base");
     model_source(&input, "xml");
     mark_extension(&input, "xml");
-    let (_, _, configuration) = model_source(&base, "xml");
+    let (module, _, configuration) = model_source(&base, "xml");
     let original = fs::read(base.join(&configuration)).unwrap();
+    let base_module = fs::read(base.join(&module)).unwrap();
     let output = scratch.join("translated");
     let command = || {
         let mut command = model_command(&input, &dictionary, "xml");
@@ -835,10 +836,11 @@ fn model_preview_and_apply_reject_changes_to_the_read_only_base() {
         preview,
         apply,
         "--base, which is read-only",
-        "CommonModules/Portable.xml",
+        module.to_str().unwrap(),
     );
     assert!(!output.exists());
     assert_eq!(fs::read(base.join(configuration)).unwrap(), original);
+    assert_eq!(fs::read(base.join(module)).unwrap(), base_module);
 }
 
 #[test]
