@@ -47,7 +47,7 @@ fn kind_of(main: &SiMain, class: &str) -> Result<usize> {
 }
 
 fn attribute_record(
-    main: &SiMain,
+    resolve: &mut dyn FnMut(&str) -> Result<usize>,
     member: &Member,
     parent: &str,
     class: &str,
@@ -55,7 +55,7 @@ fn attribute_record(
     Ok(NewRecord {
         uuid: member.uuid.clone(),
         parent: parent.to_owned(),
-        kind: kind_of(main, class)?,
+        kind: resolve(class)?,
         name: member.name.clone(),
         synonyms: synonyms(&member.synonyms),
         flags: (0, 0),
@@ -63,7 +63,7 @@ fn attribute_record(
 }
 
 fn section_records(
-    main: &SiMain,
+    resolve: &mut dyn FnMut(&str) -> Result<usize>,
     section: &SectionMember,
     owner: &str,
     section_class: &str,
@@ -71,14 +71,14 @@ fn section_records(
     let mut out = vec![NewRecord {
         uuid: section.uuid.clone(),
         parent: owner.to_owned(),
-        kind: kind_of(main, section_class)?,
+        kind: resolve(section_class)?,
         name: section.name.clone(),
         synonyms: synonyms(&section.synonyms),
         flags: (0, 0),
     }];
     for attribute in &section.attributes {
         out.push(attribute_record(
-            main,
+            resolve,
             attribute,
             &section.uuid,
             SECTION_ATTRIBUTES,
@@ -95,6 +95,67 @@ pub fn object_records(
     members: &Members,
     owner: &str,
 ) -> Result<Vec<NewRecord>> {
+    object_records_with(
+        &mut |class| kind_of(main, class),
+        kind,
+        facts,
+        members,
+        owner,
+    )
+}
+
+/// Bind a class at the first record that uses it during an initial traversal.
+pub fn initial_class(classes: &mut Vec<String>, class: &str) -> Result<usize> {
+    ensure!(
+        crate::text::is_uuid_text(class),
+        "initial registry class is not a UUID"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    ensure!(
+        classes.iter().all(
+            |known| crate::text::is_uuid_text(known) && seen.insert(known.to_ascii_lowercase())
+        ),
+        "initial registry classes are invalid or ambiguous"
+    );
+    if let Some(index) = classes
+        .iter()
+        .position(|known| known.eq_ignore_ascii_case(class))
+    {
+        return Ok(index);
+    }
+    let index = classes.len();
+    classes.push(class.to_ascii_lowercase());
+    Ok(index)
+}
+
+/// Initial objects and members share the normal record constructors, while
+/// their classes are bound at first use instead of requiring an old registry.
+pub fn initial_object_records(
+    classes: &mut Vec<String>,
+    kind: &str,
+    facts: &ObjectFacts,
+    members: &Members,
+    owner: &str,
+) -> Result<Vec<NewRecord>> {
+    let mut planned = classes.clone();
+    let records = object_records_with(
+        &mut |class| initial_class(&mut planned, class),
+        kind,
+        facts,
+        members,
+        owner,
+    )?;
+    *classes = planned;
+    Ok(records)
+}
+
+fn object_records_with(
+    resolve: &mut dyn FnMut(&str) -> Result<usize>,
+    kind: &str,
+    facts: &ObjectFacts,
+    members: &Members,
+    owner: &str,
+) -> Result<Vec<NewRecord>> {
     let class = class_of_kind(kind).with_context(|| format!("no root class for {kind}"))?;
     let flag = |name: &str| -> Result<u8> {
         match facts.number(name)? {
@@ -106,18 +167,23 @@ pub fn object_records(
     let mut out = vec![NewRecord {
         uuid: facts.uuid.clone(),
         parent: owner.to_owned(),
-        kind: kind_of(main, class)?,
+        kind: resolve(class)?,
         name: facts.name.clone(),
         synonyms: synonyms(&facts.synonym),
         flags: (flag("IncludeHelpInContents")?, flag("UseStandardCommands")?),
     }];
     let attributes = attribute_class(kind).context("the kind has no attribute class")?;
     for attribute in &members.attributes {
-        out.push(attribute_record(main, attribute, &facts.uuid, attributes)?);
+        out.push(attribute_record(
+            resolve,
+            attribute,
+            &facts.uuid,
+            attributes,
+        )?);
     }
     let sections = tabular_class(kind).context("the kind has no tabular sections")?;
     for section in &members.sections {
-        out.extend(section_records(main, section, &facts.uuid, sections)?);
+        out.extend(section_records(resolve, section, &facts.uuid, sections)?);
     }
     Ok(out)
 }
@@ -167,7 +233,7 @@ pub fn add_section(
         previous.map(|section| section.uuid.as_str()),
         next.map(|section| section.uuid.as_str()),
     )?;
-    let records = section_records(&main, section, owner, class)?;
+    let records = section_records(&mut |class| kind_of(&main, class), section, owner, class)?;
     si::insert_records(text, &main, &[Insertion { at, records }])
 }
 
@@ -201,7 +267,9 @@ pub fn add_attributes(
         )?;
         let records = pending
             .drain(..)
-            .map(|member| attribute_record(&main, member, owner, class))
+            .map(|member| {
+                attribute_record(&mut |class| kind_of(&main, class), member, owner, class)
+            })
             .collect::<Result<Vec<_>>>()?;
         insertions.push(Insertion { at, records });
         Ok(())

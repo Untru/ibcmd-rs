@@ -14,6 +14,9 @@
   including transaction, DDL, migration and service state.
 - [ ] 6. Complete the MSSQL classes still requiring native apply/repair and
   replace platform-tool dependencies of extension/managed routes.
+- [ ] 6b. Generate first Catalog/Document attributes and tabular sections;
+  preserve root/member registry preorder, exact DBNames/schema/SI evidence,
+  and profile-specific positive/negative tests without backend changes.
 - [ ] 7. Inventory and implement remaining native command families and options;
   a recorded unsupported command remains open acceptance work.
 - [ ] 8. Prove the complete candidate cycle without native executables on
@@ -88,6 +91,7 @@ and `verify-change` / `review-change` to each integrated increment.
   the complete cycle. Add coverage variants before fixes for mismatches
   originating in typical configurations. Preserve fail-closed validation
   for corrupt input; a supported valid input must be implemented.
+  Implemented member subset: [initial Catalog/Document members](evidence/initial-object-members.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

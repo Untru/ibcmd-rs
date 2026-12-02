@@ -254,13 +254,6 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     for (kind, objects) in root_facts.children {
-        let index = classes.len();
-        classes.push(
-            class_by_kind
-                .get(kind.as_str())
-                .with_context(|| format!("root has no class for {kind}"))?
-                .clone(),
-        );
         for object in objects {
             ensure!(
                 descriptors.insert(object.clone()),
@@ -298,6 +291,15 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     );
                     let members =
                         crate::restructure::caches::members::Members::parse(&kind, &tree)?;
+                    records.extend(
+                        crate::restructure::caches::registry::initial_object_records(
+                            &mut classes,
+                            &kind,
+                            &facts,
+                            &members,
+                            &uuid,
+                        )?,
+                    );
                     physical_objects.push((kind.clone(), facts, members));
                     continue;
                 }
@@ -310,6 +312,12 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 "{kind} descriptor identity {} differs from staged row {object}",
                 header.uuid
             );
+            let index = crate::restructure::caches::registry::initial_class(
+                &mut classes,
+                class_by_kind
+                    .get(kind.as_str())
+                    .with_context(|| format!("root has no class for {kind}"))?,
+            )?;
             records.push(NewRecord {
                 uuid: object,
                 parent: uuid.clone(),
@@ -320,14 +328,15 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             });
         }
     }
-    if !physical_objects.is_empty() {
-        let main = crate::si::parse(&registry_text(&classes, &records))?;
-        for (kind, facts, members) in &physical_objects {
-            records.extend(crate::restructure::caches::registry::object_records(
-                &main, kind, facts, members, &uuid,
-            )?);
-        }
-    }
+    let mut registry_identities = BTreeSet::new();
+    ensure!(
+        records
+            .iter()
+            .all(|record| crate::text::is_uuid_text(&record.uuid)
+                && Uuid::parse_str(&record.uuid).is_ok_and(|id| !id.is_nil())
+                && registry_identities.insert(record.uuid.to_ascii_lowercase())),
+        "metadata registry identities are invalid or duplicated"
+    );
     let mut asset_rows = Vec::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {

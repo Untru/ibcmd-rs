@@ -51,6 +51,22 @@ fn single_source_input(
     catalogs: Option<usize>,
     document: bool,
 ) -> BootstrapInput {
+    member_source_input(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        MemberSource::default(),
+    )
+}
+
+fn member_source_input(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: MemberSource,
+) -> BootstrapInput {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let (source, version) = match profile {
@@ -86,6 +102,9 @@ fn single_source_input(
         }
         if count > 1 {
             extra.push_str("<Catalog>CovUseStandardCommands_false</Catalog>");
+        }
+        if members.common_form {
+            extra.push_str("<CommonForm>CovTemplate</CommonForm>");
         }
         if document {
             extra.push_str("<Document>CovTemplate</Document>");
@@ -129,17 +148,39 @@ fn single_source_input(
             );
     }
     files.push((module_path, Arc::new(module.into_bytes())));
+    if members.common_form {
+        let file = if profile == BootstrapProfile::Platform83 {
+            "8.3.27.2342/commonforms"
+        } else {
+            "8.5.1.1529/combined"
+        };
+        let xml = std::fs::read_to_string(fixtures.join(format!(
+            "../1c-fixtures/coverage/{file}/native/CommonForms/CovTemplate.xml"
+        )))
+        .unwrap()
+        .replace(
+            "<FormType>Ordinary</FormType>",
+            "<FormType>Managed</FormType>",
+        );
+        files.push((
+            source.join("CommonForms/CovTemplate.xml"),
+            Arc::new(xml.into_bytes()),
+        ));
+    }
     if let Some(count) = catalogs {
         let coverage = fixtures.join("../1c-fixtures/coverage");
         let native = match profile {
             BootstrapProfile::Platform83 => coverage.join("8.3.27.2342"),
             BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
         };
-        for (kind, folder, name) in [
+        for (object_index, (kind, folder, name)) in [
             ("Catalogs", "catalogs", "CovTemplate"),
             ("Documents", "documents", "CovTemplate"),
             ("Catalogs", "catalogs", "CovUseStandardCommands_false"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if (kind == "Catalogs" && count == 0)
                 || (kind == "Documents" && !document)
                 || (count < 2 && name != "CovTemplate")
@@ -151,7 +192,36 @@ fn single_source_input(
             } else {
                 native.clone()
             };
-            let xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            if members.own_attributes {
+                let id = Uuid::from_u128(1001 + object_index as u128 * 1000);
+                let mut attr = attribute_xml(&id.to_string(), "OwnText", kind == "Catalogs");
+                if members.full_types {
+                    attr.push_str(&builtin_attributes(
+                        100000 * (object_index as u128 + 1),
+                        kind == "Catalogs",
+                    ));
+                }
+                if let Some(length) = members.line_length {
+                    attr.push_str(&section_xml(
+                        kind,
+                        name,
+                        10000 * (object_index as u128 + 1),
+                        length,
+                        members.full_types,
+                    ));
+                }
+                let text = String::from_utf8(xml).unwrap();
+                xml = if text.contains("<ChildObjects/>") {
+                    text.replace(
+                        "<ChildObjects/>",
+                        &format!("<ChildObjects>{attr}</ChildObjects>"),
+                    )
+                } else {
+                    text.replace("</ChildObjects>", &format!("{attr}</ChildObjects>"))
+                }
+                .into_bytes();
+            }
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
     }
@@ -175,6 +245,16 @@ fn single_source_input(
             .unwrap();
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
+        } else if entry.kind == "CommonForm" {
+            let body =
+                format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
+            let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
+                body.as_bytes(),
+                None,
+                None,
+            )
+            .unwrap();
+            staged_rows.insert(format!("{}.0", entry.uuid), packed.blob);
         }
     }
     staged_rows.insert(
@@ -1392,5 +1472,516 @@ fn configuration_module_group_cannot_be_malformed_nil_or_a_child_descriptor() {
                 .is_err()
             );
         }
+    }
+}
+
+fn attribute_xml(uuid: &str, name: &str, catalog: bool) -> String {
+    format!(
+        r#"<Attribute uuid="{uuid}"><Properties><Name>{name}</Name><Synonym/><Comment/>
+    <Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>12</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>
+    <PasswordMode>false</PasswordMode><Format/><EditFormat/><ToolTip/><MarkNegatives>false</MarkNegatives><Mask/><MultiLine>false</MultiLine><ExtendedEdit>false</ExtendedEdit>
+    <MinValue xsi:nil="true"/><MaxValue xsi:nil="true"/><FillFromFillingValue>false</FillFromFillingValue><FillValue xsi:type="xs:string"/><FillChecking>DontCheck</FillChecking>
+    <ChoiceFoldersAndItems>Items</ChoiceFoldersAndItems><ChoiceParameterLinks/><ChoiceParameters/><QuickChoice>Auto</QuickChoice><CreateOnInput>Auto</CreateOnInput><ChoiceForm/><LinkByType/><ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput>
+    {usage}<Indexing>DontIndex</Indexing><FullTextSearch>Use</FullTextSearch><DataHistory>Use</DataHistory></Properties></Attribute>"#,
+        usage = if catalog { "<Use>ForItem</Use>" } else { "" }
+    )
+}
+
+#[test]
+fn initial_catalog_and_document_attributes_have_first_use_registry_bindings() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                ..Default::default()
+            },
+        );
+        let mut options = options();
+        options.profile = profile;
+        let result = plan(&input, &options).expect("first object attributes must be fully planned");
+        assert_eq!(result.created_tables.len(), 2);
+        for id in [Uuid::from_u128(1001), Uuid::from_u128(2001)] {
+            assert!(result.names.number_of(&id.to_string(), "Fld").is_some());
+        }
+    }
+}
+
+fn section_xml(kind: &str, owner: &str, base: u128, length: u32, full_types: bool) -> String {
+    let uuid = Uuid::from_u128(base);
+    let type_id = Uuid::from_u128(base + 1);
+    let type_value = Uuid::from_u128(base + 2);
+    let row_id = Uuid::from_u128(base + 3);
+    let row_value = Uuid::from_u128(base + 4);
+    let prefix = if kind == "Catalogs" {
+        "Catalog"
+    } else {
+        "Document"
+    };
+    let mut attr = attribute_xml(&Uuid::from_u128(base + 5).to_string(), "LineText", false)
+        .replace("<FillFromFillingValue>false</FillFromFillingValue>", "")
+        .replace(r#"<FillValue xsi:type="xs:string"/>"#, "");
+    if full_types {
+        attr.push_str(
+            &builtin_attributes(base + 20, false)
+                .replace("<FillFromFillingValue>false</FillFromFillingValue>", "")
+                .replace(r#"<FillValue xsi:type="xs:string"/>"#, ""),
+        );
+    }
+    format!(
+        r#"<TabularSection uuid="{uuid}"><InternalInfo>
+    <xr:GeneratedType name="{prefix}TabularSection.{owner}.Rows" category="TabularSection"><xr:TypeId>{type_id}</xr:TypeId><xr:ValueId>{type_value}</xr:ValueId></xr:GeneratedType>
+    <xr:GeneratedType name="{prefix}TabularSectionRow.{owner}.Rows" category="TabularSectionRow"><xr:TypeId>{row_id}</xr:TypeId><xr:ValueId>{row_value}</xr:ValueId></xr:GeneratedType>
+    </InternalInfo><Properties><Name>Rows</Name><Synonym/><Comment/><ToolTip/><FillChecking>DontCheck</FillChecking><StandardAttributes/>{usage}<LineNumberLength>{length}</LineNumberLength></Properties><ChildObjects>{attr}</ChildObjects></TabularSection>"#,
+        usage = if kind == "Catalogs" {
+            "<Use>ForItem</Use>"
+        } else {
+            ""
+        }
+    )
+}
+#[test]
+fn initial_section_line_number_length_controls_schema_and_xdto() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for length in 5..=9 {
+            let input = member_source_input(
+                profile,
+                false,
+                Some(1),
+                true,
+                MemberSource {
+                    own_attributes: true,
+                    line_length: Some(length),
+                    ..Default::default()
+                },
+            );
+            let mut opts = options();
+            opts.profile = profile;
+            let result = plan(&input, &opts).unwrap();
+            let mut sections = 0;
+            for position in 0..result.schema.len() {
+                for section in result.schema.view(position).unwrap().subtables().unwrap() {
+                    sections += 1;
+                    let fields = section.fields().unwrap();
+                    let line = fields
+                        .iter()
+                        .find(|field| field.name.starts_with("LineNo"))
+                        .unwrap();
+                    assert_eq!(
+                        line.types[0].a,
+                        u64::from(length),
+                        "stored LineNumberLength must set field precision"
+                    );
+                }
+            }
+            assert_eq!(sections, 2);
+            let xdto = result
+                .params
+                .iter()
+                .find(|row| row.name == ibcmd_restructure::service_cache::rows::XDTO)
+                .unwrap();
+            let text =
+                ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel::from_stored(
+                    &xdto.bytes,
+                )
+                .unwrap()
+                .xml;
+            assert_eq!(
+                text.matches(&format!("upperBound=\"{}\"", 10u64.pow(length) - 1))
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct MemberSource {
+    own_attributes: bool,
+    line_length: Option<u32>,
+    common_form: bool,
+    full_types: bool,
+}
+
+fn builtin_attributes(base: u128, catalog: bool) -> String {
+    [
+      ("Boolean",r#"<v8:Type>xs:boolean</v8:Type>"#),
+      ("Number",r#"<v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>15</v8:Digits><v8:FractionDigits>3</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers>"#),
+      ("Date",r#"<v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime</v8:DateFractions></v8:DateQualifiers>"#),
+      ("UUID",r#"<v8:Type>v8:UUID</v8:Type>"#),
+      ("Storage",r#"<v8:Type>v8:ValueStorage</v8:Type>"#),
+      ("CatalogLink",r#"<v8:Type>cfg:CatalogRef.CovTemplate</v8:Type>"#),
+      ("DocumentLink",r#"<v8:Type>cfg:DocumentRef.CovTemplate</v8:Type>"#),
+      ("Composite",r#"<v8:Type>xs:string</v8:Type><v8:Type>xs:boolean</v8:Type><v8:StringQualifiers><v8:Length>20</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>"#),
+    ].into_iter().enumerate().map(|(index,(name,pattern))|{
+        let mut xml=attribute_xml(&Uuid::from_u128(base+index as u128).to_string(),name,catalog);
+        let start=xml.find("<Type>").unwrap();let end=start+xml[start..].find("</Type>").unwrap()+"</Type>".len();xml.replace_range(start..end,&format!("<Type>{pattern}</Type>"));
+        let fill=match name {
+            "Boolean"=>r#"<FillValue xsi:type="xs:boolean">false</FillValue>"#,
+            "Number"=>r#"<FillValue xsi:type="xs:decimal">0</FillValue>"#,
+            "Date"=>r#"<FillValue xsi:type="xs:dateTime">0001-01-01T00:00:00</FillValue>"#,
+            _=>r#"<FillValue xsi:nil="true"/>"#,
+        };
+        xml=xml.replace(r#"<FillValue xsi:type="xs:string"/>"#,fill);
+        if name=="DocumentLink" {xml=xml.replace("<Indexing>DontIndex</Indexing>","<Indexing>Index</Indexing>");}
+        xml
+    }).collect::<Vec<_>>().join("")
+}
+#[test]
+fn initial_member_builtin_and_reference_patterns_are_resolved_on_both_profiles() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                line_length: Some(9),
+                full_types: true,
+                ..Default::default()
+            },
+        );
+        let mut opts = options();
+        opts.profile = profile;
+        let result = plan(&input, &opts).unwrap();
+        assert_eq!(result.created_tables.len(), 4);
+        let xdto = result
+            .params
+            .iter()
+            .find(|row| row.name == ibcmd_restructure::service_cache::rows::XDTO)
+            .unwrap();
+        let xml =
+            ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel::from_stored(
+                &xdto.bytes,
+            )
+            .unwrap()
+            .xml;
+        for marker in [
+            "xs:boolean",
+            "xs:decimal",
+            "xs:dateTime",
+            "CatalogRef.CovTemplate",
+            "DocumentRef.CovTemplate",
+            "ValueStorage",
+            "UUID",
+            r#"name="Composite" nillable="true""#,
+        ] {
+            assert!(xml.contains(marker), "missing {marker}");
+        }
+        let document = descriptor_names(&input, "Document").pop().unwrap();
+        let owner = format!(
+            "Document{}",
+            result.names.number_of(&document, "Document").unwrap()
+        );
+        let section = result
+            .names
+            .number_of(&Uuid::from_u128(20000).to_string(), "VT")
+            .unwrap();
+        let field = result
+            .names
+            .number_of(&Uuid::from_u128(20026).to_string(), "Fld")
+            .unwrap();
+        let table_name = format!("_{owner}_VT{section}");
+        let table = result
+            .created_tables
+            .iter()
+            .find(|table| table.name == table_name)
+            .unwrap();
+        assert_eq!(
+            table.indexes,
+            vec![
+                ibcmd_restructure_engine::restructure::schema::IndexDef {
+                    name: format!("{table_name}_SK"),
+                    unique: true,
+                    clustered: true,
+                    columns: vec![format!("_{owner}_IDRRef"), "_KeyField".to_owned()]
+                },
+                ibcmd_restructure_engine::restructure::schema::IndexDef {
+                    name: format!("{table_name}_1"),
+                    unique: false,
+                    clustered: false,
+                    columns: vec![format!("_Fld{field}RRef"), format!("_{owner}_IDRRef")]
+                },
+            ]
+        );
+    }
+}
+#[test]
+fn initial_mixed_form_objects_and_members_follow_complete_root_preorder() {
+    use ibcmd_metadata_model::metadata_model::{
+        brace::parse_row, root::export::configuration_service_facts,
+    };
+    use ibcmd_restructure_engine::restructure::caches::{facts::ObjectFacts, members::Members};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                line_length: Some(9),
+                common_form: true,
+                ..Default::default()
+            },
+        );
+        let mut opts = options();
+        opts.profile = profile;
+        let result = plan(&input, &opts).unwrap();
+        let id = ibcmd_restructure::configuration_service::parse_root_plain(
+            &inflate(&input.staged_rows["root"]).unwrap(),
+        )
+        .unwrap()
+        .configuration_uuid;
+        let root = configuration_service_facts(
+            &parse_row(&inflate(&input.staged_rows[&id]).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut expected = vec![id];
+        for (kind, objects) in root.children {
+            for object in objects {
+                expected.push(object.clone());
+                if kind == "Catalog" || kind == "Document" {
+                    let row = parse_row(&inflate(&input.staged_rows[&object]).unwrap()).unwrap();
+                    let facts = ObjectFacts::parse(&kind, &row).unwrap();
+                    assert_eq!(facts.uuid, object);
+                    let members = Members::parse(&kind, &row).unwrap();
+                    expected.extend(members.attributes.iter().map(|a| a.uuid.clone()));
+                    for section in members.sections {
+                        expected.push(section.uuid);
+                        expected.extend(section.attributes.iter().map(|a| a.uuid.clone()));
+                    }
+                }
+            }
+        }
+        let row = result
+            .params
+            .iter()
+            .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+            .unwrap();
+        let main = ibcmd_restructure_engine::si::parse(&inflate(&row.bytes).unwrap()).unwrap();
+        assert_eq!(
+            main.records
+                .iter()
+                .map(|r| r.uuid.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let mut first = vec![];
+        for record in &main.records {
+            if !first.contains(&record.kind) {
+                first.push(record.kind);
+            }
+        }
+        assert_eq!(first, (0..main.classes.len()).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn initial_registry_class_binding_survives_an_interposed_nonphysical_root() {
+    use ibcmd_metadata_model::metadata_model::brace::parse_row;
+    use ibcmd_restructure_engine::restructure::caches::{
+        facts::ObjectFacts, members::Members, registry,
+    };
+    let input = member_source_input(
+        BootstrapProfile::Platform85,
+        false,
+        Some(1),
+        true,
+        MemberSource {
+            own_attributes: true,
+            line_length: Some(9),
+            common_form: true,
+            ..Default::default()
+        },
+    );
+    let planned = plan(&input, &options()).unwrap();
+    let row = planned
+        .params
+        .iter()
+        .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+        .unwrap();
+    let main = ibcmd_restructure_engine::si::parse(&inflate(&row.bytes).unwrap()).unwrap();
+    let owner = main.records[0].uuid.clone();
+    let form = descriptor_names(&input, "CommonForm").pop().unwrap();
+    let form_record = main
+        .records
+        .iter()
+        .find(|record| record.uuid == form)
+        .unwrap();
+    let form_class = main.classes[form_record.kind].clone();
+    let mut classes = vec![main.classes[0].clone()];
+    let mut records = vec![];
+    let mut expected = vec![];
+    for kind in ["Catalog", "Document"] {
+        let object = descriptor_names(&input, kind).pop().unwrap();
+        let row = parse_row(&inflate(&input.staged_rows[&object]).unwrap()).unwrap();
+        let facts = ObjectFacts::parse(kind, &row).unwrap();
+        let members = Members::parse(kind, &row).unwrap();
+        expected.push(object);
+        expected.extend(members.attributes.iter().map(|a| a.uuid.clone()));
+        for section in &members.sections {
+            expected.push(section.uuid.clone());
+            expected.extend(section.attributes.iter().map(|a| a.uuid.clone()));
+        }
+        records.extend(
+            registry::initial_object_records(&mut classes, kind, &facts, &members, &owner).unwrap(),
+        );
+        if kind == "Catalog" {
+            let class = registry::initial_class(&mut classes, &form_class).unwrap();
+            records.push(ibcmd_restructure_engine::si::NewRecord {
+                uuid: form.clone(),
+                parent: owner.clone(),
+                kind: class,
+                name: form_record.name.clone(),
+                synonyms: vec![],
+                flags: (0, 1),
+            });
+            expected.push(form.clone());
+        }
+    }
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.uuid.clone())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let mut first = vec![0];
+    for record in &records {
+        if !first.contains(&record.kind) {
+            first.push(record.kind);
+        }
+    }
+    assert_eq!(first, (0..classes.len()).collect::<Vec<_>>());
+    assert_eq!(
+        classes[records
+            .iter()
+            .find(|record| record.uuid == form)
+            .unwrap()
+            .kind],
+        form_class
+    );
+    let before = classes.clone();
+    assert!(registry::initial_class(&mut classes, "not-a-uuid").is_err());
+    assert_eq!(classes, before);
+    classes.push(classes[0].to_ascii_uppercase());
+    assert!(registry::initial_class(&mut classes, &form_class).is_err());
+}
+#[test]
+fn initial_nested_invalid_lengths_and_duplicated_members_fail_before_output() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut opts = options();
+        opts.profile = profile;
+        for length in [0, 4, 10, u32::MAX] {
+            let input = member_source_input(
+                profile,
+                false,
+                Some(1),
+                true,
+                MemberSource {
+                    own_attributes: true,
+                    line_length: Some(length),
+                    ..Default::default()
+                },
+            );
+            assert!(plan(&input, &opts).is_err());
+        }
+        let mut input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                ..Default::default()
+            },
+        );
+        let document = descriptor_names(&input, "Document").pop().unwrap();
+        let row = String::from_utf8(inflate(&input.staged_rows[&document]).unwrap())
+            .unwrap()
+            .replace(
+                &Uuid::from_u128(2001).to_string(),
+                &Uuid::from_u128(1001).to_string(),
+            );
+        input
+            .staged_rows
+            .insert(document, deflate(row.as_bytes()).unwrap());
+        assert!(plan(&input, &opts).is_err());
+    }
+}
+
+#[test]
+fn initial_multiple_physical_objects_allocate_all_member_names_in_one_batch() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(2),
+            true,
+            MemberSource {
+                own_attributes: true,
+                line_length: Some(9),
+                common_form: true,
+                ..Default::default()
+            },
+        );
+        let mut opts = options();
+        opts.profile = profile;
+        let result = plan(&input, &opts).unwrap();
+        assert_eq!(result.created_tables.len(), 6);
+        assert_eq!(result.names.max, 70);
+        assert_eq!(result.names.entries.len(), 16);
+        assert_eq!(
+            result
+                .names
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == "Fld")
+                .count(),
+            6
+        );
+        assert_eq!(
+            result
+                .names
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == "VT")
+                .count(),
+            3
+        );
+    }
+}
+#[test]
+fn initial_unresolved_member_reference_is_refused_before_output() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                full_types: true,
+                ..Default::default()
+            },
+        );
+        let catalog = descriptor_names(&input, "Catalog").pop().unwrap();
+        let row = String::from_utf8(inflate(&input.staged_rows[&catalog]).unwrap())
+            .unwrap()
+            .replace(
+                "fc01b5df-97fe-449b-83d4-218a090e681e",
+                &Uuid::from_u128(9000000).to_string(),
+            );
+        input
+            .staged_rows
+            .insert(catalog, deflate(row.as_bytes()).unwrap());
+        let mut opts = options();
+        opts.profile = profile;
+        assert!(plan(&input, &opts).is_err());
     }
 }

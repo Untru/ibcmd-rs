@@ -52,6 +52,17 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** initial maps use their complete measured insertion history and do not require a fabricated old neighbour
 - **AND** either supported profile reproduces its independently measured native schema and cache results
 
+#### Scenario: Initial object members and tabular sections
+
+- **GIVEN** a complete admitted Catalog/Document configuration with own attributes, tabular sections and section attributes
+- **WHEN** first-application schema and service state are generated
+- **THEN** the shared create models generate every main/section table field, key and DBNames binding from checked metadata types
+- **AND** registry records traverse each root object and its members in native preorder, allocating a class binding on its first use
+- **AND** type, help, synonym and XDTO caches include the same nested members and supported object references
+- **AND** full DBNames, schema and all sixteen SI bodies are compared against retained authentic native references where available
+- **AND** both selected profiles have permanent positive/negative tests without claiming an unmeasured native profile result
+- **AND** unknown member patterns and unimplemented predefined/help/template assets fail before publication and remain open acceptance work
+
 #### Scenario: Physical metadata needs additional generation
 
 - **WHEN** a staged family needs physical tables or nonempty service-cache structures

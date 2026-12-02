@@ -66,6 +66,25 @@ This primitive changes storage only; it does not infer an apply plan, clear
 arbitrary pending generations, rebuild schemas or claim usable application
 metadata merely because rows can be written.
 
+## Initial Catalog and Document members
+
+The portable first-configuration planner reuses the checked metadata member
+models and existing create plans for own attributes, tabular sections and
+section attributes. Initial registry classes are allocated while traversing
+root objects and their members in native preorder, rather than reserving all
+root classes and appending physical records later. Nested fields and their
+required cache entries belong to the same first publication plan.
+
+DBNames reservations and allocation order must follow retained native
+evidence for the complete nested object traversal. The current childless
+Catalog reservation formula is not evidence for objects with members.
+Measurements compare the full logical schema, complete DBNames and all
+sixteen SI bodies; decoded equivalence does not replace exact cache checks.
+The authentic retained 27 populated File oracle and 27/85 PostgreSQL
+attribute references are read-only inputs. Missing authentic 85 section
+evidence remains explicit. No new native process, backend interface or
+application-row payload is introduced by this component.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

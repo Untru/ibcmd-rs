@@ -2,17 +2,21 @@
 
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{
+    facts::tabular_class,
     help_props::HelpProps,
+    members::catalog_attribute_nullable,
     names_tables::{NamesTables, NewTable},
     order::iteration_order,
     owner_map::{Entry as OwnerEntry, OwnerMap},
-    plan::{catalog_shape, document_shape, reference_type_slots, rows},
+    plan::{catalog_shape, document_shape, reference_type_slots, rows, section_entry},
     root::{class_of_kind, collections, kind_of_class},
     synonyms::Synonyms,
     type_index::{Entry, Section, TypeIndex},
     type_sets::TypeSets,
     xdto_types::{
-        Family, InitialObject, XdtoModel, document_standard_properties, standard_properties,
+        Family, InitialObject, RefNames, XdtoModel, attribute_property,
+        document_standard_properties, section_property_line, section_row_block,
+        standard_properties,
     },
 };
 use crate::restructure::{
@@ -74,23 +78,23 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    for item in &created {
-        ensure!(
-            item.members.attributes.is_empty() && item.members.sections.is_empty(),
-            "initial nested schema/cache generation for {} {} is not implemented",
-            item.facts.kind,
-            item.facts.name
-        );
-    }
     let allocation_count = created
-        .len()
-        .checked_add(
-            created
+        .iter()
+        .try_fold(1usize, |count, item| {
+            let own = item.members.attributes.len();
+            let section_slots = item
+                .members
+                .sections
                 .iter()
-                .filter(|item| item.kind == ObjectKind::Catalog)
-                .count(),
-        )
-        .and_then(|n| n.checked_add(1))
+                .try_fold(0usize, |count, section| {
+                    count.checked_add(2)?.checked_add(section.attributes.len())
+                });
+            count
+                .checked_add(1)?
+                .checked_add(own)?
+                .checked_add(section_slots?)?
+                .checked_add(usize::from(item.kind == ObjectKind::Catalog))
+        })
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -152,6 +156,7 @@ pub(super) fn build(
     let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
+    let refs = RefNames::build(&table_names);
     for object_kind in [ObjectKind::Catalog, ObjectKind::Document] {
         let kind = object_kind.metadata_kind();
         let items = created
@@ -183,6 +188,29 @@ pub(super) fn build(
             class: class_of_kind(kind).context("physical class")?.to_owned(),
             entries,
         });
+        let nested = items
+            .iter()
+            .flat_map(|item| item.facts.sections.iter())
+            .collect::<Vec<_>>();
+        if !nested.is_empty() {
+            let order = iteration_order(nested.iter().map(|section| section.uuid.as_str()))?;
+            sections.push(Section {
+                class: tabular_class(kind)
+                    .context("physical tabular class")?
+                    .to_owned(),
+                entries: order
+                    .into_iter()
+                    .map(|uuid| {
+                        section_entry(
+                            nested
+                                .iter()
+                                .find(|section| section.uuid == uuid)
+                                .expect("input tabular section"),
+                        )
+                    })
+                    .collect(),
+            });
+        }
         for item in items {
             let facts = &item.facts;
             let types = reference_type_slots(facts)?
@@ -219,12 +247,62 @@ pub(super) fn build(
                     document_standard_properties(&facts.name, document_shape(facts)?),
                 )
             };
+            ensure!(
+                facts.sections.len() == item.members.sections.len()
+                    && facts
+                        .sections
+                        .iter()
+                        .zip(&item.members.sections)
+                        .all(|(facts, members)| facts.uuid == members.uuid),
+                "tabular facts and members disagree"
+            );
+            let mut attribute_lines = Vec::new();
+            for attribute in &item.members.attributes {
+                let nullable = if object_kind == ObjectKind::Catalog {
+                    let shape = catalog_shape(facts)?;
+                    catalog_attribute_nullable(
+                        shape.hierarchical,
+                        shape.hierarchy_type,
+                        attribute.usage,
+                    )
+                } else {
+                    false
+                };
+                attribute_lines.push(attribute_property(
+                    &attribute.name,
+                    &attribute.pattern,
+                    nullable,
+                    &refs,
+                )?);
+            }
+            let mut section_blocks = Vec::new();
+            for section in &item.members.sections {
+                attribute_lines.push(section_property_line(
+                    family,
+                    &facts.name,
+                    &section.name,
+                    section.line_number_length,
+                ));
+                let lines = section
+                    .attributes
+                    .iter()
+                    .map(|attribute| {
+                        attribute_property(&attribute.name, &attribute.pattern, false, &refs)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                section_blocks.push(section_row_block(
+                    family,
+                    &facts.name,
+                    &section.name,
+                    &lines,
+                ));
+            }
             xdto.push(InitialObject {
                 family,
                 name: &facts.name,
                 standard_lines,
-                attribute_lines: vec![],
-                section_blocks: vec![],
+                attribute_lines,
+                section_blocks,
             });
         }
     }

@@ -284,7 +284,12 @@ pub fn new_object(input: &NewObject<'_>) -> Result<Vec<CacheRow>> {
     }
     let mut section_blocks = Vec::new();
     for section in &listed.sections {
-        attribute_lines.push(section_property_line(family, &facts.name, &section.name));
+        attribute_lines.push(section_property_line(
+            family,
+            &facts.name,
+            &section.name,
+            section.line_number_length,
+        ));
         section_blocks.push(section_row_block(
             family,
             &facts.name,
@@ -375,7 +380,7 @@ pub fn section_traversal(
 }
 
 /// The `2203278d` entry of a tabular section: its own type and the type of its row.
-fn section_entry(section: &SectionFacts) -> Entry {
+pub(crate) fn section_entry(section: &SectionFacts) -> Entry {
     let [(section_type, section_value), (row_type, row_value)] = section.types.clone();
     Entry {
         object: section.uuid.clone(),
@@ -473,9 +478,21 @@ pub fn new_tabular_sections(input: &NewSections<'_>) -> Result<Vec<CacheRow>> {
             registry::add_section(&registry_text, kind, owner_uuid, &listed.sections, position)?;
         let row_lines = section_lines(member, &refs)?;
         if kind == "Catalog" {
-            model.add_tabular_section(&owner.name, &section.name, after, &row_lines)?;
+            model.add_tabular_section(
+                &owner.name,
+                &section.name,
+                after,
+                &row_lines,
+                member.line_number_length,
+            )?;
         } else {
-            model.add_document_section(&owner.name, &section.name, after, &row_lines)?;
+            model.add_document_section(
+                &owner.name,
+                &section.name,
+                after,
+                &row_lines,
+                member.line_number_length,
+            )?;
         }
     }
     let mut index = TypeIndex::parse(&cached(input.cache, rows::TYPE_INDEX)?)?;
