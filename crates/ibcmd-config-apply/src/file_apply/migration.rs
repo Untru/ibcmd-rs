@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
-use ibcmd_filedb::{Cell, Mutation, Row, TableDefinition, WriteSession};
+use ibcmd_filedb::{Cell, Mutation, Row, TableDefinition, Timestamp, WriteSession};
 
 use crate::restructure::{
     plan::{
@@ -50,6 +50,7 @@ pub(crate) fn prepare(
     let after = DbSchema::parse(new_schema)?;
     let mut names = BTreeSet::new();
     let mut tables = Vec::new();
+    let mut generated_versions = None;
     for object in objects {
         for table in &object.tables {
             crate::cancel::check()?;
@@ -105,10 +106,22 @@ pub(crate) fn prepare(
                 );
                 session.verify_table_indexes(&old.name)?;
                 let values = values(table)?;
-                session
-                    .rows(&old.name)?
+                let source_rows = session.rows(&old.name)?;
+                if !source_rows.is_empty()
+                    && values
+                        .iter()
+                        .any(|value| matches!(value, Value::GeneratedRowVersion))
+                {
+                    ensure!(
+                        generated_versions.is_none(),
+                        "File cross-table row-version assignment requires measured native batch ordering"
+                    );
+                    generated_versions = Some(old.name.clone());
+                }
+                source_rows
                     .into_iter()
-                    .map(|row| {
+                    .enumerate()
+                    .map(|(ordinal, row)| {
                         crate::cancel::check()?;
                         ensure!(
                             row.len() == old.columns.len(),
@@ -116,7 +129,7 @@ pub(crate) fn prepare(
                         );
                         values
                             .iter()
-                            .map(|value| value.read(&row))
+                            .map(|value| value.read(&row, ordinal))
                             .collect::<Result<Row>>()
                     })
                     .collect::<Result<Vec<_>>>()?
@@ -162,14 +175,14 @@ enum Value {
 }
 
 impl Value {
-    fn read(&self, row: &Row) -> Result<Cell> {
+    fn read(&self, row: &Row, ordinal: usize) -> Result<Cell> {
         Ok(match self {
             Self::Source(slot) => row
                 .get(*slot)
                 .context("copy source value is absent")?
                 .clone(),
             Self::GeneratedRowVersion => {
-                bail!("File generated row-version assignment requires measured native semantics")
+                Cell::RowVersion(ibcmd_filedb::regenerated_row_version(ordinal)?)
             }
             Self::Default { value, when } => {
                 if let Some((slot, marker)) = when {
@@ -319,9 +332,7 @@ fn default(value: &NativeDefault, kind: &SqlType) -> Result<Cell> {
         (NativeDefault::FixedBlankString(length), SqlType::NChar(width)) if length == width => {
             Cell::String(String::new())
         }
-        (NativeDefault::EmptyDate, SqlType::DateTime2) => {
-            bail!("File empty-date default requires measured native encoding")
-        }
+        (NativeDefault::EmptyDate, SqlType::DateTime2) => Cell::DateTime(Timestamp([0; 7])),
         _ => bail!("File default {value:?} is incompatible with {kind:?}"),
     })
 }

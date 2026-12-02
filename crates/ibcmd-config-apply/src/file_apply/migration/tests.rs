@@ -124,14 +124,14 @@ fn schemas() -> (DbSchema, DbSchema) {
 }
 
 fn objects(old: &DbSchema, new: &DbSchema) -> Vec<ObjectPlan> {
-    let before = physical_tables(&old.view(0).unwrap()).unwrap().remove(0);
+    let before_tables = physical_tables(&old.view(0).unwrap()).unwrap();
     let after = physical_tables(&new.view(0).unwrap()).unwrap();
     let tables = after
         .into_iter()
         .map(|table| {
-            if table.name != before.name {
+            let Some(before) = before_tables.iter().find(|old| old.name == table.name) else {
                 return TablePlan::created(table);
-            }
+            };
             let mut columns = Vec::new();
             let mut values = Vec::new();
             for column in &table.columns {
@@ -159,6 +159,8 @@ fn objects(old: &DbSchema, new: &DbSchema) -> Vec<ObjectPlan> {
                         "_AddedFixed" => (NativeDefault::FixedBlankString(4), None),
                         "_AddedStorage" => (NativeDefault::UndefinedValueStorage, None),
                         "_AddedBinary" => (NativeDefault::ZeroBinary(8), None),
+                        "_AddedDate" | "_Fld914" => (NativeDefault::EmptyDate, None),
+                        "_AddedItemDate" => (NativeDefault::EmptyDate, Some(FolderMarker::Item)),
                         other => panic!("test default {other}"),
                     };
                     ColumnValue::Default {
@@ -197,6 +199,8 @@ fn objects(old: &DbSchema, new: &DbSchema) -> Vec<ObjectPlan> {
         created: false,
     }]
 }
+
+mod native_values;
 
 fn rows(schema: &DbSchema) -> Vec<Row> {
     let definition = super::super::tables::definitions(
@@ -465,15 +469,61 @@ fn missing_mappings_and_source_shape_changes_fail_before_writes() {
 }
 
 #[test]
-fn unmeasured_empty_date_is_not_the_sql_server_offset_date() {
-    assert!(
-        default(&NativeDefault::EmptyDate, &SqlType::DateTime2)
-            .unwrap_err()
-            .to_string()
-            .contains("measured native encoding")
+fn native_empty_date_is_zero_seven_without_the_sql_server_offset() {
+    assert_eq!(
+        default(&NativeDefault::EmptyDate, &SqlType::DateTime2).unwrap(),
+        Cell::DateTime(Timestamp([0; 7]))
     );
     assert!(default(&NativeDefault::BooleanFalse, &SqlType::Binary(1)).is_err());
     assert!(default(&NativeDefault::ZeroBinary(16), &SqlType::Reference).is_err());
+}
+
+#[test]
+fn a_defined_records_object_has_one_initial_native_generation() {
+    let scratch = fixture();
+    seed(&scratch, &schemas().0);
+    let db = FileDb::open(&scratch.0).unwrap();
+    let page = db.table("_Reference901").unwrap().records_page;
+    let bytes = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let at = page as usize * db.page_size();
+    assert_eq!(&bytes[at + 4..at + 12], &[1, 0, 0, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn an_empty_defined_object_remains_unwritten_until_its_first_records() {
+    let scratch = fixture();
+    let schema = schemas().0;
+    let definition = super::super::tables::definitions(
+        &schema.to_text(),
+        &physical_tables(&schema.view(0).unwrap()).unwrap(),
+    )
+    .unwrap()
+    .remove(0);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &definition,
+            rows: &[],
+        }])
+        .unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let table = db.table("_Reference901").unwrap().clone();
+    let bytes = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let at = table.records_page as usize * db.page_size();
+    assert_eq!(&bytes[at + 4..at + 24], &[0; 20]);
+    assert_eq!(db.verify_table_indexes(&table.name).unwrap(), 0);
+    drop(db);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Rows {
+            table: "_Reference901",
+            rows: &rows(&schema),
+        }])
+        .unwrap();
+    let db = FileDb::open(&scratch.0).unwrap();
+    let bytes = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let at = db.table("_Reference901").unwrap().records_page as usize * db.page_size();
+    assert_eq!(&bytes[at + 4..at + 12], &[1, 0, 0, 0, 1, 0, 0, 0]);
 }
 
 #[test]
@@ -610,7 +660,7 @@ fn record_and_index_growth_preserves_unrelated_tables() {
 }
 
 #[test]
-fn generated_row_versions_are_not_fabricated_for_existing_records() {
+fn generated_row_versions_follow_the_new_file_object() {
     for populated in [false, true] {
         let scratch = fixture();
         let (old, new) = schemas();
@@ -667,15 +717,31 @@ fn generated_row_versions_are_not_fabricated_for_existing_records() {
             &objects(&old, &new),
         );
         if populated {
-            assert!(
-                result
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("generated row-version")
+            let prepared = result.unwrap();
+            session
+                .mutate_at_snapshot(prepared.source_identity(), &prepared.mutations())
+                .unwrap();
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            let version = db
+                .table("_Reference901")
+                .unwrap()
+                .fields
+                .iter()
+                .position(|field| field.name == "_VERSION")
+                .unwrap();
+            let actual = db.rows("_Reference901").unwrap();
+            assert_eq!(
+                actual[0][version],
+                Cell::RowVersion([1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
             );
-            drop(session);
-            assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+            assert_eq!(
+                actual[1][version],
+                Cell::RowVersion([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+            );
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+                before
+            );
         } else {
             let prepared = result.unwrap();
             session

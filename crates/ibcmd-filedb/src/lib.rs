@@ -48,7 +48,7 @@ pub use config::ConfigRow;
 pub use descr::{Field, FieldKind, IndexDefinition, IndexField, Table, TableDefinition};
 pub use error::{Error, Result};
 pub use extensions::ExtensionRegistryRow;
-pub use general::{Cell, Row};
+pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
 pub use read_limits::ReadLimits;
 pub use record::Timestamp;

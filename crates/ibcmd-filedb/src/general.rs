@@ -28,6 +28,22 @@ pub enum Cell {
 
 pub type Row = Vec<Cell>;
 
+/// Version of a record inserted into a newly defined File records object.
+/// Both native eight-byte portions contain the first content generation and
+/// zero-based live-record traversal ordinal (measured File 8.3.27 rebuilds).
+/// The caller must enumerate physical live records, independently of indexes.
+pub fn regenerated_row_version(ordinal: usize) -> Result<[u8; 16]> {
+    let ordinal = u32::try_from(ordinal)
+        .map_err(|_| refused("File record-version ordinal exceeds the native u32 wire field"))?;
+    let mut version = [0; 16];
+    for half in version.chunks_exact_mut(8) {
+        let (generation, sequence) = half.split_at_mut(4);
+        generation.copy_from_slice(&Object::first_written_counter().to_le_bytes());
+        sequence.copy_from_slice(&ordinal.to_le_bytes());
+    }
+    Ok(version)
+}
+
 fn refused(message: impl Into<std::string::String>) -> Error {
     Error::Refused(message.into())
 }
@@ -681,10 +697,16 @@ pub(crate) fn replace(
     let size = table.record_size();
     let offsets = layout(table);
     let mut records = Object::open(pager, table.records_page)?;
-    let count = (rows.len() + 1).max(
-        usize::try_from(records.len).map_err(|_| refused("record object exceeds address space"))?
-            / size,
-    );
+    let unwritten = records.len == 0 && rows.is_empty();
+    let count = if unwritten {
+        0
+    } else {
+        (rows.len() + 1).max(
+            usize::try_from(records.len)
+                .map_err(|_| refused("record object exceeds address space"))?
+                / size,
+        )
+    };
     u32::try_from(count).map_err(|_| refused("record count exceeds native width"))?;
     let mut content = vec![
         0;
@@ -711,13 +733,15 @@ pub(crate) fn replace(
             }
         }
     }
-    content[0] = 1;
     let first = if rows.len() + 1 < count {
         rows.len() as u32 + 1
     } else {
         0
     };
-    content[1..5].copy_from_slice(&first.to_le_bytes());
+    if !unwritten {
+        content[0] = 1;
+        content[1..5].copy_from_slice(&first.to_le_bytes());
+    }
     for n in rows.len() + 1..count {
         let at = n * size;
         content[at] = 1;
@@ -764,7 +788,9 @@ pub(crate) fn replace(
         None
     };
     let mut pages = BTreeSet::new();
-    records.rewrite(pager, &content)?;
+    if !unwritten {
+        records.rewrite(pager, &content)?;
+    }
     pages.extend(records.owned_pages());
     if let (Some(object), Some(data)) = (&mut blobs, blob_content) {
         object.rewrite(pager, &data)?;
@@ -780,20 +806,20 @@ pub(crate) fn replace(
 
 pub(crate) fn create(pager: &mut Pager<'_>, definition: &TableDefinition) -> Result<Table> {
     validate(definition)?;
-    let records = Object::create(pager, &[])?;
+    let records = Object::allocate(pager)?;
     let blob = if definition
         .fields
         .iter()
         .any(|f| matches!(f.kind, FieldKind::Image | FieldKind::Text))
     {
-        Object::create(pager, &vec![0; blob::BLOCK])?.header_page
+        Object::allocate(pager)?.header_page
     } else {
         0
     };
     let index = if definition.indexes.is_empty() {
         0
     } else {
-        Object::create(pager, &[])?.header_page
+        Object::allocate(pager)?.header_page
     };
     Ok(Table {
         name: definition.name.clone(),
