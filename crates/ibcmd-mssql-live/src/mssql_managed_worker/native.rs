@@ -1826,8 +1826,8 @@ impl NativeRuntime {
                 format!("--pwd={}", self.password),
                 "--auth=pwd".into(),
             ],
-            true,
-            true,
+            false,
+            false,
         )?;
         journal.append("cluster_admin_confirmed", &self.administrator)?;
         self.require_admins()?;
