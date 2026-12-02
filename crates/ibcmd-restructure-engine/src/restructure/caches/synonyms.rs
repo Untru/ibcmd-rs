@@ -179,15 +179,43 @@ impl Synonyms {
             .iter()
             .find(|(name, _)| *name == property)
             .with_context(|| format!("facbfffe has no section for {property}"))?;
-        let section = self
-            .sections
-            .get(index)
-            .with_context(|| format!("facbfffe has no section {index}"))?;
         if index == 7 {
             bail!(
                 "facbfffe section 7 (Explanation) mixes kinds and keys that the root does not list; its order is not decoded"
             );
         }
+        self.insert_object(property, object, pairs, collections, kind_of_class)
+    }
+
+    /// First publication contains only completely known root-owned entries.
+    /// Unlike an incremental old section, there are no opaque pre-existing keys.
+    pub(crate) fn add_initial_object(
+        &mut self,
+        property: &str,
+        object: &str,
+        pairs: &[(String, String)],
+        collections: &[Collection],
+        kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Result<()> {
+        self.insert_object(property, object, pairs, collections, kind_of_class)
+    }
+
+    fn insert_object(
+        &mut self,
+        property: &str,
+        object: &str,
+        pairs: &[(String, String)],
+        collections: &[Collection],
+        kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Result<()> {
+        let &(_, index) = PROPERTY_SECTIONS
+            .iter()
+            .find(|(name, _)| *name == property)
+            .with_context(|| format!("facbfffe has no section for {property}"))?;
+        let section = self
+            .sections
+            .get(index)
+            .with_context(|| format!("facbfffe has no section {index}"))?;
         let mut keys: std::collections::BTreeSet<String> =
             section.entries.iter().map(|(key, _)| key.clone()).collect();
         if !keys.insert(object.to_owned()) {
@@ -205,5 +233,62 @@ impl Synonyms {
             .map(|key| (key.to_owned(), values[key].clone()))
             .collect();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod initial_tests {
+    use super::*;
+
+    #[test]
+    fn initial_explanation_requires_root_owned_keys_and_keeps_incremental_refusal() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let collections = vec![Collection {
+            class: crate::restructure::caches::root::CATALOG_CLASS.into(),
+            objects: vec![id.into()],
+        }];
+        let pairs = vec![("en".into(), "Explanation".into())];
+        let empty = Synonyms {
+            sections: vec![Section { entries: vec![] }; 8],
+        };
+        let mut initial = empty.clone();
+        assert!(
+            initial
+                .add_object(
+                    "Explanation",
+                    id,
+                    &pairs,
+                    &collections,
+                    &crate::restructure::caches::root::kind_of_class
+                )
+                .is_err()
+        );
+        assert_eq!(initial, empty);
+        initial
+            .add_initial_object(
+                "Explanation",
+                id,
+                &pairs,
+                &collections,
+                &crate::restructure::caches::root::kind_of_class,
+            )
+            .unwrap();
+        assert_eq!(
+            initial.sections[7].entries,
+            vec![(id.into(), Synonyms::value(&pairs))]
+        );
+        let before = initial.clone();
+        assert!(
+            initial
+                .add_initial_object(
+                    "Explanation",
+                    "22222222-2222-4222-8222-222222222222",
+                    &pairs,
+                    &collections,
+                    &crate::restructure::caches::root::kind_of_class
+                )
+                .is_err()
+        );
+        assert_eq!(initial, before);
     }
 }

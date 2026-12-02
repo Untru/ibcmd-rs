@@ -3,6 +3,8 @@
 pub mod adoption;
 mod tabular_section;
 pub use tabular_section::LineNumberLength;
+mod enumeration;
+pub use enumeration::enumeration_values;
 mod owned_form;
 pub use owned_form::{OwnedFormRecord, OwnedForms, owned_form_record, owned_forms};
 

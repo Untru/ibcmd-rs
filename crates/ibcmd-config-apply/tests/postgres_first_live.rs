@@ -4,15 +4,20 @@ use anyhow::{Result, ensure};
 #[path = "support/pg_recovery_fault.rs"]
 mod recovery_fault;
 use ibcmd_config_apply::{
+    portable,
     postgres_apply::{self, Options},
-    snapshot::postgres::read,
+    snapshot::{StoredTimestamp, postgres::read},
 };
 use ibcmd_restructure::{
+    initial::{InitialTableRows, InitialValue},
     postgres::{Renderer, Value},
     schema::{DbSchema, SqlType, physical_tables},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
-use ibcmd_sql::sql::postgres::{PgClient, PgTarget};
+use ibcmd_sql::sql::{
+    SqlParam,
+    postgres::{PgClient, PgTarget, query_on},
+};
 
 fn tables(bytes: &[u8]) -> Result<Vec<ibcmd_restructure::schema::PhysicalTable>> {
     let schema = DbSchema::parse(bytes)?;
@@ -21,6 +26,202 @@ fn tables(bytes: &[u8]) -> Result<Vec<ibcmd_restructure::schema::PhysicalTable>>
         tables.extend(physical_tables(&schema.view(position)?)?);
     }
     Ok(tables)
+}
+
+fn initial_postimage(
+    client: &PgClient,
+    groups: &[InitialTableRows],
+) -> Result<Vec<Vec<Vec<InitialValue>>>> {
+    let renderer = Renderer::new(63)?;
+    client.with_session(|connection| {
+        let mut all = Vec::new();
+        for group in groups {
+            let selection = group
+                .columns()
+                .iter()
+                .map(|column| -> Result<String> {
+                    let name = renderer.identifier(&column.name)?;
+                    Ok(match column.sql_type {
+                        SqlType::Reference => name,
+                        SqlType::Numeric(_, 0) => format!("{name}::text"),
+                        _ => anyhow::bail!("unexpected test seed column"),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join(",");
+            let statement = format!(
+                "SELECT {selection} FROM public.{}",
+                renderer.identifier(group.table())?
+            );
+            let mut values = Vec::new();
+            query_on(connection, &statement, &[], &mut |mut row| {
+                let mut cells = Vec::new();
+                for (index, column) in group.columns().iter().enumerate() {
+                    cells.push(match column.sql_type {
+                        SqlType::Reference => InitialValue::Reference(
+                            row.take_binary(index)?
+                                .try_into()
+                                .map_err(|_| anyhow::anyhow!("initial reference width differs"))?,
+                        ),
+                        SqlType::Numeric(_, 0) => {
+                            InitialValue::UnsignedDecimal(row.take_text(index)?.parse()?)
+                        }
+                        _ => anyhow::bail!("unexpected test seed column"),
+                    });
+                }
+                values.push(cells);
+                Ok(())
+            })?;
+            values.sort_unstable();
+            all.push(values);
+        }
+        Ok(all)
+    })
+}
+
+#[test]
+#[ignore = "requires an explicitly selected disposable own-created PostgreSQL first Enum stage"]
+fn seeded_first_apply_rehearsal_drift_exact_recovery() -> Result<()> {
+    let target = PgTarget::new(
+        &std::env::var("IBCMD_RS_PG_TEST_SERVER")?,
+        &std::env::var("IBCMD_RS_PG_TEST_DATABASE")?,
+        Some(&std::env::var("IBCMD_RS_PG_TEST_USER")?),
+        None,
+    )?;
+    let client = PgClient::new(target);
+    let source = client.with_session(read)?;
+    ensure!(source.validate()?.is_first_application());
+    let before = source.fingerprint()?;
+    let profile = if std::env::var("IBCMD_RS_PG_TEST_PROFILE")? == "83" {
+        BootstrapProfile::Platform83
+    } else {
+        BootstrapProfile::Platform85
+    };
+    let mut options = Options {
+        bootstrap: BootstrapOptions {
+            profile,
+            ..Default::default()
+        },
+        recovery_root: std::env::var_os("IBCMD_RS_PG_TEST_RECOVERY")
+            .unwrap()
+            .into(),
+        rehearse: true,
+    };
+    let plan = portable::plan_first(
+        &source,
+        &options.bootstrap,
+        &StoredTimestamp::PostgreSql("2026-01-01T00:00:00.000000 AD".into()),
+    )?;
+    let groups = plan.initial_rows();
+    ensure!(
+        groups.iter().any(|group| group.rows().is_empty())
+            && groups.iter().any(|group| !group.rows().is_empty()),
+        "test requires both empty and ordered nonempty Enum groups"
+    );
+    let expected = groups
+        .iter()
+        .map(|group| {
+            let mut rows = group.rows().to_vec();
+            rows.sort_unstable();
+            rows
+        })
+        .collect::<Vec<_>>();
+    let rehearsal = postgres_apply::apply(&client, &options)?;
+    ensure!(!rehearsal.executed && client.with_session(read)?.fingerprint()? == before);
+    ensure!(postgres_apply::recover(&client, rehearsal.recovery_dir.as_ref().unwrap()).is_err());
+    options.rehearse = false;
+    let applied = postgres_apply::apply(&client, &options)?;
+    ensure!(applied.executed && initial_postimage(&client, groups)? == expected);
+    let after = client.with_session(read)?.fingerprint()?;
+    let idle = postgres_apply::apply(&client, &options)?;
+    ensure!(
+        idle.nothing_to_apply
+            && initial_postimage(&client, groups)? == expected
+            && client.with_session(read)?.fingerprint()? == after
+    );
+    let artifact = applied.recovery_dir.as_ref().unwrap();
+    let manifest_path = artifact.join("manifest.json");
+    let manifest_bytes = std::fs::read(&manifest_path)?;
+    let mut altered: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    ensure!(
+        altered["initial_rows"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == groups.len())
+    );
+    altered["initial_rows"].as_array_mut().unwrap().pop();
+    std::fs::write(&manifest_path, serde_json::to_vec(&altered)?)?;
+    let rejected = postgres_apply::recover(&client, artifact);
+    std::fs::write(&manifest_path, &manifest_bytes)?;
+    ensure!(rejected.is_err() && initial_postimage(&client, groups)? == expected);
+    let group = groups
+        .iter()
+        .find(|group| !group.rows().is_empty())
+        .unwrap();
+    let [reference, ordinal] = group.rows()[0].as_slice() else {
+        anyhow::bail!("unexpected seed test shape")
+    };
+    let (InitialValue::Reference(reference), InitialValue::UnsignedDecimal(ordinal)) =
+        (reference, ordinal)
+    else {
+        anyhow::bail!("unexpected seed test types")
+    };
+    let renderer = Renderer::new(63)?;
+    let table = format!("public.{}", renderer.identifier(group.table())?);
+    let id = renderer.identifier(&group.columns()[0].name)?;
+    let order = renderer.identifier(&group.columns()[1].name)?;
+    let previous = ordinal.to_string();
+    let unused = group.rows().len().to_string();
+    let update = format!("UPDATE {table} SET {order}=$2::numeric WHERE {id}=$1");
+    let insert = format!("INSERT INTO {table} ({id},{order}) VALUES($1,$2::numeric)");
+    let delete = format!("DELETE FROM {table} WHERE {id}=$1");
+    let run = |sql: &str, params: &[SqlParam<'_>]| -> Result<()> {
+        client.with_session(|connection| {
+            query_on(connection, sql, params, &mut |_| Ok(()))?;
+            Ok(())
+        })
+    };
+    let assert_refusal = || -> Result<()> {
+        let drift = initial_postimage(&client, groups)?;
+        ensure!(drift != expected);
+        ensure!(
+            postgres_apply::recover(&client, artifact).is_err(),
+            "recovery accepted changed generated rows"
+        );
+        ensure!(
+            initial_postimage(&client, groups)? == drift
+                && client.with_session(read)?.fingerprint()? == after
+        );
+        Ok(())
+    };
+    run(
+        &update,
+        &[SqlParam::Binary(reference), SqlParam::Text(&unused)],
+    )?;
+    assert_refusal()?;
+    run(
+        &update,
+        &[SqlParam::Binary(reference), SqlParam::Text(&previous)],
+    )?;
+    run(&delete, &[SqlParam::Binary(reference)])?;
+    assert_refusal()?;
+    run(
+        &insert,
+        &[SqlParam::Binary(reference), SqlParam::Text(&previous)],
+    )?;
+    let extra = [0; 16];
+    run(
+        &insert,
+        &[SqlParam::Binary(&extra), SqlParam::Text(&unused)],
+    )?;
+    assert_refusal()?;
+    run(&delete, &[SqlParam::Binary(&extra)])?;
+    ensure!(initial_postimage(&client, groups)? == expected);
+    postgres_apply::recover(&client, artifact)?;
+    ensure!(client.with_session(read)?.fingerprint()? == before);
+    eprintln!(
+        "seeded PostgreSQL first publication: complete records, rehearsal, repeat, artifact and row drift refusal, exact recovery passed"
+    );
+    Ok(())
 }
 
 #[test]

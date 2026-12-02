@@ -60,6 +60,13 @@ pub struct InitialObject<'a> {
     pub section_blocks: Vec<String>,
 }
 
+/// Enumerations contribute a value type, but no object or section type.
+/// The validated descriptor supplies the names in its native child order.
+pub(crate) struct InitialEnumeration<'a> {
+    pub name: &'a str,
+    pub values: &'a [String],
+}
+
 fn object_block(definition: &InitialObject<'_>) -> String {
     let mut block = definition.section_blocks.concat();
     let object = definition.family.object();
@@ -81,6 +88,136 @@ fn reference_line(family: Family, name: &str) -> String {
     format!(
         "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
     )
+}
+
+fn enumeration_block(definition: &InitialEnumeration<'_>) -> Result<String> {
+    use ibcmd_1c_text::{escape_xml_character_data, escape_xml_text};
+
+    ensure!(
+        !definition.name.is_empty(),
+        "empty initial XDTO enumeration name"
+    );
+    let mut block = format!(
+        "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"EnumRef.{}\" base=\"d3p1:AnyMDEnum\">\r\n\t\t\t<enumeration/>\r\n",
+        escape_xml_text(definition.name)
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for name in definition.values {
+        ensure!(
+            !name.is_empty() && seen.insert(name.to_lowercase()),
+            "empty or duplicate initial enumeration value name"
+        );
+        block.push_str(&format!(
+            "\t\t\t<enumeration>{}</enumeration>\r\n",
+            escape_xml_character_data(name)
+        ));
+    }
+    block.push_str("\t\t</valueType>\r\n");
+    Ok(block)
+}
+
+#[cfg(test)]
+mod initial_enumeration_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_ordered_enumerations_use_exact_native_xdto_value_types() {
+        let names = vec!["Third".into(), "First".into(), "Second".into()];
+        let definitions = [
+            InitialEnumeration {
+                name: "AutonomyEmptyEnum",
+                values: &[],
+            },
+            InitialEnumeration {
+                name: "AutonomyValueEnum",
+                values: &names,
+            },
+        ];
+        let model = XdtoModel::initial_objects_and_enumerations(&[], &definitions).unwrap();
+        // Exact value-type block from the independent 27/85 File oracle.
+        let expected = concat!(
+            "\t\t<valueType xmlns:d3p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"EnumRef.AutonomyEmptyEnum\" base=\"d3p1:AnyMDEnum\">\r\n",
+            "\t\t\t<enumeration/>\r\n\t\t</valueType>\r\n",
+            "\t\t<valueType xmlns:d3p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"EnumRef.AutonomyValueEnum\" base=\"d3p1:AnyMDEnum\">\r\n",
+            "\t\t\t<enumeration/>\r\n\t\t\t<enumeration>Third</enumeration>\r\n\t\t\t<enumeration>First</enumeration>\r\n\t\t\t<enumeration>Second</enumeration>\r\n\t\t</valueType>\r\n"
+        );
+        let full = ibcmd_restructure::service_cache::EMPTY_XDTO_XML
+            .replace("\t</package>", &(expected.to_owned() + "\t</package>"));
+        assert_eq!(model.xml, full);
+        assert_eq!(XdtoModel::parse(&model.render()).unwrap(), model);
+        use sha2::{Digest, Sha256};
+        // The entire native inflated SI row (not just XML fragments) is
+        // identical for the two independently produced enum-only profiles.
+        let native = model.render();
+        assert_eq!(native.len(), 1121);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&native)),
+            "457b7b9778f2bb65291df3f6234b1c768eccb6fc0aa4e9d416f8e1a149c87125"
+        );
+    }
+
+    #[test]
+    fn enum_value_types_precede_all_object_blocks_and_refuse_aliases() {
+        let objects = [
+            InitialObject {
+                family: Family::Catalog,
+                name: "Каталог",
+                standard_lines: vec![],
+                attribute_lines: vec![],
+                section_blocks: vec![],
+            },
+            InitialObject {
+                family: Family::Document,
+                name: "Document",
+                standard_lines: vec![],
+                attribute_lines: vec![],
+                section_blocks: vec![],
+            },
+        ];
+        let values = vec!["Готово".into()];
+        let definitions = [InitialEnumeration {
+            name: "Состояние",
+            values: &values,
+        }];
+        let model = XdtoModel::initial_objects_and_enumerations(&objects, &definitions).unwrap();
+        let positions = [
+            "CatalogRef.Каталог",
+            "DocumentRef.Document",
+            "EnumRef.Состояние",
+            "<enumeration>Готово",
+            "CatalogObject.Каталог",
+            "DocumentObject.Document",
+        ]
+        .map(|name| model.xml.find(name).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        let alias = vec!["First".into(), "first".into()];
+        assert!(
+            XdtoModel::initial_objects_and_enumerations(
+                &[],
+                &[InitialEnumeration {
+                    name: "Enum",
+                    values: &alias
+                }]
+            )
+            .is_err()
+        );
+        assert!(
+            XdtoModel::initial_objects_and_enumerations(
+                &[],
+                &[
+                    InitialEnumeration {
+                        name: "Enum",
+                        values: &[]
+                    },
+                    InitialEnumeration {
+                        name: "enum",
+                        values: &[]
+                    }
+                ]
+            )
+            .is_err()
+        );
+    }
 }
 
 /// What decides the standard properties of `CatalogObject.X`.
@@ -108,6 +245,15 @@ impl XdtoModel {
     /// Build the first model without pretending an old neighbour exists.
     /// Native writes all value types before all object/section blocks.
     pub fn initial_objects(objects: &[InitialObject<'_>]) -> Result<Self> {
+        Self::initial_objects_and_enumerations(objects, &[])
+    }
+
+    /// Native writes all physical reference types first, then the ordered
+    /// enumeration value types, then the reference object/section blocks.
+    pub(crate) fn initial_objects_and_enumerations(
+        objects: &[InitialObject<'_>],
+        enumerations: &[InitialEnumeration<'_>],
+    ) -> Result<Self> {
         let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
         let close = "\t</package>";
         let at = model
@@ -122,6 +268,13 @@ impl XdtoModel {
                 "duplicate initial XDTO object"
             );
             types.push_str(&reference_line(object.family, object.name));
+        }
+        for enumeration in enumerations {
+            ensure!(
+                seen.insert(format!("EnumRef.{}", enumeration.name.to_lowercase())),
+                "duplicate initial XDTO enumeration"
+            );
+            types.push_str(&enumeration_block(enumeration)?);
         }
         for object in objects {
             types.push_str(&object_block(object));

@@ -1,6 +1,7 @@
 //! Bind physical storage definitions as well as configuration row preimages.
 
 use anyhow::{Result, ensure};
+use std::fmt::Write as _;
 
 use super::super::model::{quote_ident, quote_string};
 use crate::{mssql_platform_profile::MssqlStorageVerification, sql::SqlClient};
@@ -9,6 +10,7 @@ pub(super) struct Layout {
     digest: String,
     ib_version: i32,
     platform_version_req: i32,
+    query: String,
 }
 
 pub(super) const EXTENSION_TABLES: &[&str] = &[
@@ -39,39 +41,42 @@ pub(super) fn require_empty_extensions(client: &dyn SqlClient, database: &str) -
     Ok(())
 }
 
-fn query(prefix: &str) -> String {
-    // One catalog observation includes definitions and their physical IDs.
-    // Names are fixed storage tables, not names from application metadata.
-    // Nested XML avoids ambiguous concatenation of nullable catalog values.
-    format!(
-        r#"SELECT CONVERT(varchar(64),HASHBYTES('SHA2_256',CONVERT(varbinary(max),CONVERT(nvarchar(max),(
- SELECT t.object_id,t.name,t.lock_escalation,
- (SELECT c.column_id,c.name,c.system_type_id,c.user_type_id,c.max_length,c.precision,c.scale,c.collation_name,c.is_nullable,c.is_ansi_padded,c.is_rowguidcol,c.is_identity,c.is_computed,c.is_sparse,
- d.definition AS default_definition,cc.definition AS computed_definition,cc.is_persisted,
- CONVERT(nvarchar(100),ic.seed_value) AS seed_value,CONVERT(nvarchar(100),ic.increment_value) AS increment_value,ic.is_not_for_replication
- FROM {prefix}sys.columns c
- LEFT JOIN {prefix}sys.default_constraints d ON d.object_id=c.default_object_id
- LEFT JOIN {prefix}sys.computed_columns cc ON cc.object_id=c.object_id AND cc.column_id=c.column_id
- LEFT JOIN {prefix}sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id
- WHERE c.object_id=t.object_id ORDER BY c.column_id FOR XML PATH('column'),TYPE) AS columns,
- (SELECT i.index_id,i.name,i.type,i.is_unique,i.is_primary_key,i.is_unique_constraint,i.is_disabled,i.is_hypothetical,i.has_filter,i.filter_definition,i.data_space_id,i.fill_factor,i.ignore_dup_key,i.allow_row_locks,i.allow_page_locks,
- (SELECT k.index_column_id,k.column_id,k.key_ordinal,k.is_descending_key,k.is_included_column,k.partition_ordinal FROM {prefix}sys.index_columns k WHERE k.object_id=i.object_id AND k.index_id=i.index_id ORDER BY k.index_column_id FOR XML PATH('key'),TYPE) AS keys
- FROM {prefix}sys.indexes i WHERE i.object_id=t.object_id ORDER BY i.index_id FOR XML PATH('index'),TYPE) AS indexes,
- (SELECT tr.object_id,tr.name,tr.is_disabled,tr.is_instead_of_trigger,o.modify_date,m.definition
- FROM {prefix}sys.triggers tr JOIN {prefix}sys.objects o ON o.object_id=tr.object_id LEFT JOIN {prefix}sys.sql_modules m ON m.object_id=tr.object_id
- WHERE tr.parent_id=t.object_id ORDER BY tr.object_id FOR XML PATH('trigger'),TYPE) AS triggers,
- (SELECT ck.object_id,ck.name,ck.definition,ck.is_disabled,ck.is_not_trusted FROM {prefix}sys.check_constraints ck WHERE ck.parent_object_id=t.object_id ORDER BY ck.object_id FOR XML PATH('check'),TYPE) AS checks,
- (SELECT fk.object_id,fk.name,fk.referenced_object_id,fk.is_disabled,fk.is_not_trusted,fk.delete_referential_action,fk.update_referential_action,
- (SELECT fc.constraint_column_id,fc.parent_column_id,fc.referenced_column_id FROM {prefix}sys.foreign_key_columns fc WHERE fc.constraint_object_id=fk.object_id ORDER BY fc.constraint_column_id FOR XML PATH('column'),TYPE) AS columns
- FROM {prefix}sys.foreign_keys fk WHERE fk.parent_object_id=t.object_id OR fk.referenced_object_id=t.object_id ORDER BY fk.object_id FOR XML PATH('foreign_key'),TYPE) AS foreign_keys
- FROM {prefix}sys.tables t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id
- WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave',N'Params',N'Files',N'DBSchema',N'SchemaStorage',N'IBVersion',N'_YearOffset',N'ConfigCAS',N'ConfigCASSave',N'_ExtensionsInfo',N'_ExtensionsInfoNGS',N'_ExtensionsRestruct',N'_ExtensionsRestructNGS')
- ORDER BY t.name FOR XML PATH('table'),ROOT('storage'),TYPE
-)))),2),
- (SELECT COUNT_BIG(*) FROM {prefix}dbo.IBVersion),
- (SELECT MIN(IBVersion) FROM {prefix}dbo.IBVersion),
- (SELECT MIN(PlatformVersionReq) FROM {prefix}dbo.IBVersion)"#
-    )
+/// The same locked row preconditions protect first publication and every
+/// destructive recovery of that publication. Catalog identity alone does
+/// not establish unchanged offset or empty later extension staging.
+pub(super) fn assert_row_state(sql: &mut String, offset: Option<i64>) {
+    sql.push_str("DECLARE @ibcmd817_offset_touch int;\nSELECT TOP (1) @ibcmd817_offset_touch=Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK);\n");
+    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>{}{} THROW 57304,'_YearOffset changed since the plan was made',1;",usize::from(offset.is_some()),offset.map(|n|format!(" OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={n})")).unwrap_or_default()).unwrap();
+    // An empty main Config cannot bootstrap against pre-existing extensions.
+    // These dependencies are checked again while their locks are held.
+    for table in EXTENSION_TABLES {
+        writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL BEGIN SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1; END;").unwrap();
+    }
+}
+
+fn query(catalog: &super::catalog::Catalog) -> Result<String> {
+    let names = [
+        "Config",
+        "ConfigSave",
+        "Params",
+        "Files",
+        "DBSchema",
+        "SchemaStorage",
+        "IBVersion",
+        "_YearOffset",
+        "ConfigCAS",
+        "ConfigCASSave",
+        "_ExtensionsInfo",
+        "_ExtensionsInfoNGS",
+        "_ExtensionsRestruct",
+        "_ExtensionsRestructNGS",
+    ]
+    .map(str::to_owned);
+    Ok(format!(
+        "{}{}",
+        super::catalog::callback_admission(&names)?,
+        catalog.storage_query(&names)?
+    ))
 }
 
 impl Layout {
@@ -80,7 +85,9 @@ impl Layout {
         database: &str,
         profile: &MssqlStorageVerification,
     ) -> Result<Self> {
-        let rows = client.query_rows(&query(&format!("{}.", quote_ident(database)?)), &[])?;
+        let catalog = super::catalog::Catalog::read(client, database)?;
+        let query = query(&catalog)?;
+        let rows = client.query_rows(&format!("USE {};{}", quote_ident(database)?, query), &[])?;
         ensure!(
             rows.len() == 1 && rows[0].i64(1)? == 1,
             "physical storage observation has no unique IBVersion"
@@ -99,6 +106,7 @@ impl Layout {
             digest,
             ib_version: profile.ib_version,
             platform_version_req: profile.platform_version_req,
+            query,
         })
     }
 
@@ -112,7 +120,7 @@ impl Layout {
             body.push_str(&format!("IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL SELECT TOP(1) @identity_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK);\n"));
         }
         body.push_str(&crate::mssql_platform_profile::storage_column_precondition_sql());
-        body.push_str(&format!("DECLARE @layout TABLE(Digest varchar(64),IdentityRows bigint,IBVersion int,PlatformVersionReq int);\nINSERT INTO @layout EXEC sys.sp_executesql N'{}';\nIF NOT EXISTS(SELECT 1 FROM @layout WHERE Digest='{}' AND IdentityRows=1 AND IBVersion={} AND PlatformVersionReq={}) THROW 57304,'physical storage layout or platform identity changed since planning',1;\n",quote_string(&query("")),self.digest,self.ib_version,self.platform_version_req));
+        body.push_str(&format!("DECLARE @layout TABLE(Digest varchar(64),IdentityRows bigint,IBVersion int,PlatformVersionReq int);\nINSERT INTO @layout EXEC sys.sp_executesql N'{}';\nIF NOT EXISTS(SELECT 1 FROM @layout WHERE Digest='{}' AND IdentityRows=1 AND IBVersion={} AND PlatformVersionReq={}) THROW 57304,'physical storage layout or platform identity changed since planning',1;\n",quote_string(&self.query),self.digest,self.ib_version,self.platform_version_req));
         format!("EXEC sys.sp_executesql N'{}';\n", quote_string(&body))
     }
 
@@ -122,6 +130,7 @@ impl Layout {
             digest: "0".repeat(64),
             ib_version: 1,
             platform_version_req: 1,
+            query: "SELECT REPLICATE('0',64),1,1,1".into(),
         }
     }
 }

@@ -1907,12 +1907,25 @@ pub fn apply_with_gate(
             },
         )?;
     }
-    plan.report.recovery_dir = Some(dir);
+    plan.report.recovery_dir = Some(dir.clone());
     plan.report.timings.recovery_ms = ms(started);
 
     let started = Instant::now();
     crate::cancel::check()?;
-    if let Err(error) = client.run_script(&script, ScriptVariables::Refuse) {
+    let dedicated_first = plan.first.is_some() && !options.rehearse;
+    let executed = if let Some(first) = plan.first.as_ref().filter(|_| !options.rehearse) {
+        first.execute(client, options, &dir, &token).map(|warning| {
+            if let Some(warning) = warning {
+                plan.report.warnings.push(warning);
+            }
+        })
+    } else {
+        client.run_script(&script, ScriptVariables::Refuse)
+    };
+    if let Err(error) = executed {
+        if dedicated_first {
+            return Err(error.context("first publication failed; inspect the dedicated transaction receipt and recovery artifact (an unknown COMMIT outcome is not a rollback confirmation)"));
+        }
         // the refusals of the transaction's own checks are typed; a drifted
         // fingerprint or a failed postcondition stays an ordinary failure
         if let Some((number, message)) = errors::server_error_of(&error)
@@ -1930,7 +1943,7 @@ pub fn apply_with_gate(
     plan.report.executed = !options.rehearse;
 
     // A last look, outside the transaction.
-    if !options.rehearse {
+    if !options.rehearse && !dedicated_first {
         let db = quote_ident(&options.database)?;
         let left = scalar_i64(
             client,

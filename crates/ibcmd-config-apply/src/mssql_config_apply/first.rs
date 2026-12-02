@@ -3,14 +3,17 @@
 //! Configuration semantics come from the portable planner. This adapter owns
 //! SQL Server locks, physical DDL, publication, verification and recovery.
 
+mod catalog;
 mod layout;
+mod recovery;
 
 use std::{fmt::Write as _, fs, io::Write as _, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
-    schema::{create_index_sql, create_table_sql},
+    initial::{InitialTableRows, InitialValue},
+    schema::{PhysicalTable, create_index_sql, create_table_sql},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use sha2::{Digest, Sha256};
@@ -33,6 +36,7 @@ pub(super) struct FirstPublication {
     source: ConfigurationSnapshot,
     publication: PublicationPlan,
     layout: layout::Layout,
+    offset: Option<i64>,
 }
 
 pub(super) fn plan(
@@ -136,6 +140,7 @@ pub(super) fn plan(
             source,
             publication,
             layout,
+            offset,
         }),
     })
 }
@@ -148,6 +153,92 @@ fn identifier(name: &str) -> Result<()> {
             && !name.as_bytes()[0].is_ascii_digit(),
         "invalid generated SQL identifier {name:?}"
     );
+    Ok(())
+}
+
+fn initial_value(sql: &mut String, value: &InitialValue) -> Result<()> {
+    match value {
+        InitialValue::Reference(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
+    }
+    Ok(())
+}
+
+fn insert_initial_records(sql: &mut String, group: &InitialTableRows) -> Result<()> {
+    identifier(group.table())?;
+    let mut prefix = format!("INSERT INTO dbo.{} (", group.table());
+    for (index, column) in group.columns().iter().enumerate() {
+        identifier(&column.name)?;
+        if index != 0 {
+            prefix.push(',');
+        }
+        prefix.push_str(&column.name);
+    }
+    prefix.push_str(") VALUES(");
+    for row in group.rows() {
+        crate::cancel::check()?;
+        sql.push_str(&prefix);
+        for (index, value) in row.iter().enumerate() {
+            if index != 0 {
+                sql.push(',');
+            }
+            initial_value(sql, value)?;
+        }
+        sql.push_str(");\n");
+    }
+    Ok(())
+}
+
+/// Keep exact physical definitions and complete row postimages under the
+/// same transaction-held lock, including the empty legacy first plan.
+fn assert_initial_records(
+    sql: &mut String,
+    table: &PhysicalTable,
+    group: Option<&InitialTableRows>,
+    recovery: bool,
+) -> Result<()> {
+    identifier(&table.name)?;
+    if let Some(group) = group {
+        group.validate(table)?;
+    }
+    let count = group.map_or(0, |group| group.rows().len());
+    let mismatch = if recovery {
+        "recovery would discard changed application records"
+    } else {
+        "first publication table differs from initial records"
+    };
+    // Acquire the table lock before reading the catalog and keep it until
+    // commit. No service/configuration recovery writes precede these checks.
+    writeln!(
+        sql,
+        "IF (SELECT COUNT_BIG(*) FROM dbo.{} WITH(TABLOCKX,HOLDLOCK))<>{count} THROW 57304,'{mismatch}',1;",
+        table.name
+    )?;
+    assert_structure(sql, table, "");
+    if let Some(group) = group {
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(group.rows().len())?;
+        ordered.extend(group.rows());
+        ordered.sort_unstable();
+        for identical in ordered.chunk_by(|left, right| left == right) {
+            crate::cancel::check()?;
+            let row = identical[0];
+            write!(
+                sql,
+                "IF (SELECT COUNT_BIG(*) FROM dbo.{} WHERE ",
+                table.name
+            )?;
+            for (index, (column, value)) in group.columns().iter().zip(row).enumerate() {
+                identifier(&column.name)?;
+                if index != 0 {
+                    sql.push_str(" AND ");
+                }
+                write!(sql, "{}=", column.name)?;
+                initial_value(sql, value)?;
+            }
+            writeln!(sql, ")<>{} THROW 57304,'{mismatch}',1;", identical.len())?;
+        }
+    }
     Ok(())
 }
 
@@ -262,6 +353,17 @@ fn render(
     offset: Option<i64>,
     layout: &layout::Layout,
 ) -> Result<String> {
+    render_mode(source, plan, options, offset, layout, false)
+}
+
+fn render_mode(
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    options: &ConfigApplyOptions,
+    offset: Option<i64>,
+    layout: &layout::Layout,
+    await_proof: bool,
+) -> Result<String> {
     plan.require_no_structural_operations()?;
     plan.require_source(source)?;
     ensure!(
@@ -274,13 +376,7 @@ fn render(
         sql.push_str(&original.precondition_sql(&options.database)?);
     }
     assert_exclusive(&mut sql, options);
-    sql.push_str("DECLARE @ibcmd817_offset_touch int;\nSELECT TOP (1) @ibcmd817_offset_touch=Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK);\n");
-    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>{}{} THROW 57304,'_YearOffset changed since the plan was made',1;",usize::from(offset.is_some()),offset.map(|n|format!(" OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={n})")).unwrap_or_default()).unwrap();
-    // An empty main Config cannot bootstrap against pre-existing extensions.
-    // These dependencies are checked again while their locks are held.
-    for table in layout::EXTENSION_TABLES {
-        writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL BEGIN SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1; END;").unwrap();
-    }
+    layout::assert_row_state(&mut sql, offset);
     sql.push_str(&layout.guard_sql());
     for table in plan.created_tables() {
         identifier(&table.name)?;
@@ -304,6 +400,10 @@ fn render(
             sql.push_str(&create_index_sql(&table.name, index, ""));
             sql.push('\n');
         }
+        if let Some(group) = plan.initial_rows_for(&table.name) {
+            group.validate(table)?;
+            insert_initial_records(&mut sql, group)?;
+        }
     }
     let output = plan.output();
     let now = output
@@ -315,16 +415,16 @@ fn render(
     services(&mut sql, "Files", &source.files, &output.files)?;
     schema(&mut sql, output);
     for table in plan.created_tables() {
-        assert_structure(&mut sql, table, "");
-        writeln!(
-            sql,
-            "IF EXISTS(SELECT 1 FROM dbo.{}) THROW 57304,'first publication table is not empty',1;",
-            table.name
-        )
-        .unwrap();
+        assert_initial_records(&mut sql, table, plan.initial_rows_for(&table.name), false)?;
     }
     assert_snapshot(&mut sql, output)?;
-    finish(&mut sql, options.rehearse);
+    if await_proof {
+        sql.push_str(
+            "END TRY\nBEGIN CATCH\nIF @@TRANCOUNT>0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH;\n",
+        );
+    } else {
+        finish(&mut sql, options.rehearse);
+    }
     Ok(sql)
 }
 
@@ -335,50 +435,42 @@ impl FirstPublication {
         dir: &Path,
         token: &str,
     ) -> Result<()> {
-        // Never replace an earlier successful run's preimages.
-        fs::create_dir_all(dir.parent().context("recovery directory has no parent")?)?;
-        fs::create_dir(dir)
-            .with_context(|| format!("cannot create new recovery artifact {}", dir.display()))?;
-        let mut restore = transaction(&options.database)?;
-        assert_snapshot(&mut restore, self.publication.output())?;
-        assert_exclusive(&mut restore, options);
-        restore.push_str(&self.layout.guard_sql());
-        for table in self.publication.created_tables() {
-            assert_structure(&mut restore, table, "");
-            writeln!(restore,"IF EXISTS(SELECT 1 FROM dbo.{} WITH(TABLOCKX,HOLDLOCK)) THROW 57304,'recovery would discard application records',1;",table.name).unwrap();
-        }
-        for (table, rows) in [
-            ("Config", &self.source.active),
-            ("ConfigSave", &self.source.staged),
-            ("Params", &self.source.params),
-            ("Files", &self.source.files),
-        ] {
-            writeln!(restore, "DELETE FROM dbo.{table};").unwrap();
-            insert_rows(&mut restore, table, rows)?;
-        }
-        schema(&mut restore, &self.source);
-        for table in self.publication.created_tables().iter().rev() {
-            writeln!(restore, "DROP TABLE dbo.{};", table.name).unwrap();
-        }
-        assert_snapshot(&mut restore, &self.source)?;
-        finish(&mut restore, false);
-        let write = |name: &str, bytes: &[u8]| -> Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dir.join(name))?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
+        recovery::prepare(self, options, dir, token)
+    }
+    pub(super) fn execute(
+        &self,
+        client: &dyn SqlClient,
+        options: &ConfigApplyOptions,
+        dir: &Path,
+        token: &str,
+    ) -> Result<Option<String>> {
+        let work = render_mode(
+            &self.source,
+            &self.publication,
+            options,
+            self.offset,
+            &self.layout,
+            true,
+        )?;
+        let mut before_commit = |session: &mut dyn crate::sql::SqlSession| -> Result<()> {
+            crate::cancel::check()?;
+            let names = self
+                .publication
+                .created_tables()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            let proof = catalog::GeneratedProof::capture(session, names)?;
+            recovery::seal(self, options, dir, token, &proof)?;
+            crate::cancel::check()?;
             Ok(())
         };
-        let keeps_blobs = options.recovery_blobs == RecoveryBlobs::Changed;
-        if keeps_blobs {
-            write("restore.sql", restore.as_bytes())?;
-        }
-        let manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&self.publication.output().fingerprint()?),"restore_sql_sha256":keeps_blobs.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs});
-        write("README.txt",b"First-publication recovery. restore.sql restores the exact pre-apply configuration, stage, service rows and schema in one checked transaction. It refuses changed configuration state or application records in new tables. Run only against the original disposable database with exclusive access. Manifest-only artifacts cannot restore bytes.\n")?;
-        write("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
-        Ok(())
+        let receipt = client.run_script_with_precommit(
+            &work,
+            crate::sql::ScriptVariables::Refuse,
+            &mut before_commit,
+        )?;
+        Ok(recovery::confirm(dir,&receipt).err().map(|e|format!("SQL transaction committed with a verified receipt, but writing its confirmation file failed: {e:#}")))
     }
 }
 
@@ -451,10 +543,119 @@ mod tests {
                 source,
                 publication,
                 layout: layout::Layout::test_layout(),
+                offset: Some(2000),
             },
             options,
             dir,
         )
+    }
+
+    #[test]
+    fn recovery_without_transaction_held_catalog_proof_is_not_executable() {
+        let (first, options, scratch) = fixture();
+        let directory = scratch.join("unverified-recovery");
+        first
+            .write_recovery(&options, &directory, "unverified-first")
+            .unwrap();
+        assert!(
+            !directory.join("restore.sql").exists(),
+            "an executable recovery was published without transaction-held physical generation proof"
+        );
+    }
+
+    #[test]
+    fn recovery_rechecks_locked_offset_and_empty_extension_rows_before_any_write() {
+        let (mut first, options, scratch) = fixture();
+        for (offset, name, expected) in [
+            (
+                Some(2000),
+                "present",
+                "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>1 OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset=2000)",
+            ),
+            (
+                None,
+                "absent",
+                "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>0",
+            ),
+        ] {
+            first.offset = offset;
+            let dir = scratch.join(name);
+            first
+                .write_recovery(&options, &dir, "row-state-contract")
+                .unwrap();
+            let proof = catalog::GeneratedProof {
+                digest: "a".repeat(64),
+                names: first
+                    .publication
+                    .created_tables()
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect(),
+                query: "SELECT REPLICATE('a',64),0".into(),
+            };
+            recovery::seal(&first, &options, &dir, "row-state-contract", &proof).unwrap();
+            let restore = fs::read_to_string(dir.join("restore.sql")).unwrap();
+            let first_write = restore.find("DELETE FROM dbo.Config;").unwrap();
+            let check = restore.find(expected).expect(
+                "destructive recovery lacks the exact transaction-held YearOffset row-state guard",
+            );
+            assert!(check < first_write);
+            assert!(
+                restore[..check].contains("Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK)")
+            );
+            for table in layout::EXTENSION_TABLES {
+                let expected = format!(
+                    "IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state'"
+                );
+                assert!(
+                    restore.find(&expected).is_some_and(|at| at < first_write),
+                    "missing locked empty extension precondition: {table}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_records_have_complete_transaction_held_postconditions() {
+        let ids = [[0x22; 16], [0x11; 16]];
+        let rows = ibcmd_restructure::initial::enumeration(53, &ids)
+            .unwrap()
+            .records;
+        let mut insert = String::new();
+        insert_initial_records(&mut insert, &rows).unwrap();
+        assert_eq!(
+            insert,
+            concat!(
+                "INSERT INTO dbo._Enum53 (_IDRRef,_EnumOrder) VALUES(0x22222222222222222222222222222222,0);\n",
+                "INSERT INTO dbo._Enum53 (_IDRRef,_EnumOrder) VALUES(0x11111111111111111111111111111111,1);\n"
+            )
+        );
+        let mut restore = String::new();
+        assert_initial_records(&mut restore, rows.definition(), Some(&rows), true).unwrap();
+        assert!(
+            restore.starts_with(
+                "IF (SELECT COUNT_BIG(*) FROM dbo._Enum53 WITH(TABLOCKX,HOLDLOCK))<>2"
+            )
+        );
+        assert!(
+            restore
+                .contains("WHERE _IDRRef=0x22222222222222222222222222222222 AND _EnumOrder=0)<>1")
+        );
+        assert!(
+            restore
+                .contains("WHERE _IDRRef=0x11111111111111111111111111111111 AND _EnumOrder=1)<>1")
+        );
+        let mut empty = String::new();
+        assert_initial_records(&mut empty, rows.definition(), None, true).unwrap();
+        assert!(
+            empty.starts_with(
+                "IF (SELECT COUNT_BIG(*) FROM dbo._Enum53 WITH(TABLOCKX,HOLDLOCK))<>0"
+            )
+        );
+        assert!(!empty.contains("WHERE _IDRRef="));
+        let mut drift = rows.definition().clone();
+        drift.name.push_str("NG");
+        assert!(assert_initial_records(&mut String::new(), &drift, Some(&rows), true).is_err());
     }
 
     #[test]
@@ -501,6 +702,17 @@ mod tests {
         first
             .write_recovery(&options, &directory, "first-test")
             .unwrap();
+        let proof = catalog::GeneratedProof {
+            digest: "a".repeat(64),
+            names: first
+                .publication
+                .created_tables()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect(),
+            query: "SELECT REPLICATE('a',64),0".into(),
+        };
+        recovery::seal(&first, &options, &directory, "first-test", &proof).unwrap();
         let restore = fs::read(directory.join("restore.sql")).unwrap();
         let manifest = fs::read(directory.join("manifest.json")).unwrap();
         assert!(
@@ -522,6 +734,9 @@ mod tests {
             .write_recovery(&options, &manifest_only, "no-bytes")
             .unwrap();
         assert!(!manifest_only.join("restore.sql").exists());
+        assert!(manifest_only.join("pending.json").is_file());
+        recovery::seal(&first, &options, &manifest_only, "no-bytes", &proof).unwrap();
         assert!(manifest_only.join("manifest.json").is_file());
+        assert!(!manifest_only.join("restore.sql").exists());
     }
 }

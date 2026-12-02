@@ -2,6 +2,7 @@
 
 pub mod brace;
 pub mod configuration_service;
+pub mod initial;
 pub mod names;
 pub mod postgres;
 pub mod schema;

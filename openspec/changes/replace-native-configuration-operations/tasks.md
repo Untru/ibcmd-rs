@@ -122,6 +122,13 @@ and `verify-change` / `review-change` to each integrated increment.
   Implemented member subset: [initial Catalog/Document members](evidence/initial-object-members.md).
   Managed owned-form subset: [initial forms](evidence/initial-owned-managed-forms.md),
   with complete descriptor/bundle framing and root/member preorder.
+- [ ] 6b1. Implement first publication of configuration-generated
+  application records, starting with measured empty and ordered nonempty
+  enumerations. Bind them to the shared typed table definitions and all
+  corresponding registry/cache facts. Consume and verify exact rows in
+  File/PostgreSQL/MSSQL, including unchanged exact recovery and rejection
+  of missing/extra/changed data or physical identities; keep legacy
+  empty-table checks. See [initial seed design](design-initial-seeded-relations.md).
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
   generation in a mixed configuration with common and owned managed forms.
   First observe permanent valid-family refusals, extract the existing scalar

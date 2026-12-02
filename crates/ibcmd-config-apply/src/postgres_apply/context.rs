@@ -82,6 +82,10 @@ pub(super) struct PhysicalContext {
 }
 
 impl PhysicalContext {
+    pub(super) fn bootstrap_profile(&self) -> BootstrapProfile {
+        self.profile.into()
+    }
+
     pub(super) fn read(
         connection: &mut PgConnection,
         profile: BootstrapProfile,

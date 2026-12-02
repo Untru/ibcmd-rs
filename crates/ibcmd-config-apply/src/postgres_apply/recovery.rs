@@ -7,6 +7,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_restructure::initial::{InitialTableRows, validate_initial_tables};
+use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -16,7 +18,9 @@ use super::physical::TableState;
 use super::{empty, populated};
 use crate::{
     portable::PublicationPlan,
-    snapshot::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp},
+    snapshot::{
+        ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp, logical_stored_row,
+    },
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -93,7 +97,16 @@ struct Manifest {
     structural: Option<empty::Recovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     populated: Option<populated::Recovery>,
+    /// Present only in the new first-only seeded format. The descriptor
+    /// stage and typed schema must reproduce this complete vector on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_rows: Option<Vec<InitialTableRows>>,
 }
+
+const LEGACY_FIRST_FORMAT: &str = "ibcmd-postgres-first-recovery-v1";
+const PUBLICATION_FORMAT: &str = "ibcmd-postgres-publication-recovery-v2";
+const RESIDENT_FORMAT: &str = "ibcmd-postgres-retained-recovery-v3";
+const SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v1";
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
     let StoredTimestamp::PostgreSql(text) = value else {
@@ -158,11 +171,25 @@ pub(super) fn save(
         })
         .collect::<Result<_>>()?;
     pack.file.sync_all()?;
+    let seeded = !plan.initial_rows().is_empty();
+    ensure!(
+        !seeded
+            || (source.validate()?.is_first_application()
+                && structural.is_none()
+                && populated.is_none()),
+        "initial records require a first-only recovery plan"
+    );
+    ensure!(
+        structural.is_none() || populated.is_none(),
+        "multiple PostgreSQL physical publication strategies"
+    );
     let manifest = Manifest {
         format: if populated.is_some() {
-            "ibcmd-postgres-retained-recovery-v3"
+            RESIDENT_FORMAT
+        } else if seeded {
+            SEEDED_FIRST_FORMAT
         } else {
-            "ibcmd-postgres-publication-recovery-v2"
+            PUBLICATION_FORMAT
         }
         .into(),
         source_fingerprint: source.fingerprint()?,
@@ -188,6 +215,7 @@ pub(super) fn save(
         physical_binding: Some(context.binding(source)?),
         structural: structural.map(|plan| plan.recovery.clone()),
         populated: populated.map(|plan| plan.recovery.clone()),
+        initial_rows: seeded.then(|| plan.initial_rows().to_vec()),
     };
     // A recovery directory is complete only when this file exists and all
     // referenced binary ranges validate. No existing artifact is overwritten.
@@ -211,6 +239,7 @@ pub(super) struct Recovery {
     pub output_schema: Vec<u8>,
     pub structural: Option<empty::Recovery>,
     pub populated: Option<populated::Recovery>,
+    pub initial_rows: Vec<InitialTableRows>,
 }
 
 pub(super) fn seal(dir: &Path, created: &[TableState]) -> Result<()> {
@@ -274,11 +303,16 @@ fn unpack_rows(file: &mut File, source: Vec<Row>) -> Result<Vec<StoredRow>> {
 
 pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
-    let legacy = manifest.format == "ibcmd-postgres-first-recovery-v1";
-    let resident = manifest.format == "ibcmd-postgres-retained-recovery-v3";
+    let legacy = manifest.format == LEGACY_FIRST_FORMAT;
+    let resident = manifest.format == RESIDENT_FORMAT;
+    let seeded = manifest.format == SEEDED_FIRST_FORMAT;
     ensure!(
-        legacy || resident || manifest.format == "ibcmd-postgres-publication-recovery-v2",
+        legacy || resident || seeded || manifest.format == PUBLICATION_FORMAT,
         "unsupported PostgreSQL recovery format"
+    );
+    ensure!(
+        manifest.initial_rows.is_some() == seeded,
+        "initial record proof does not match PostgreSQL recovery format"
     );
     let mut file = File::open(dir.join("rows.pack"))?;
     let schema_storage = manifest
@@ -325,7 +359,8 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let output_schema = blob(&mut file, &manifest.output_schema)?;
     ensure!(
         resident == manifest.populated.is_some()
-            && !(manifest.populated.is_some() && manifest.structural.is_some()),
+            && !(manifest.populated.is_some() && manifest.structural.is_some())
+            && !(seeded && (manifest.populated.is_some() || manifest.structural.is_some())),
         "recovery physical strategy differs from format"
     );
     if let Some(populated) = &manifest.populated {
@@ -339,6 +374,21 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
                 .context("retained recovery lacks physical binding")?
                 .binding(&source)?,
         )?;
+    }
+    let initial_rows = manifest.initial_rows.unwrap_or_default();
+    if source.validate()?.is_first_application() {
+        validate_first_record_proof(
+            &source,
+            &output_schema,
+            manifest.physical_context.as_ref(),
+            &initial_rows,
+            seeded,
+        )?;
+    } else {
+        ensure!(
+            !seeded && initial_rows.is_empty(),
+            "initial records require a first-only recovery source"
+        );
     }
     if let Some(structural) = &manifest.structural {
         ensure!(!legacy, "legacy recovery has structural operations");
@@ -417,5 +467,104 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         output_schema,
         structural: manifest.structural,
         populated: manifest.populated,
+        initial_rows,
     })
+}
+
+/// The typed initial records are derived from the original staged image, not
+/// from the recovery format label. Legacy empty first artifacts use the
+/// layout already stored in their root, because they predate the profile
+/// binding. Their schema/empty-table checks remain unchanged.
+fn initial_profile(
+    source: &ConfigurationSnapshot,
+    context: Option<&PhysicalContext>,
+) -> Result<BootstrapProfile> {
+    if let Some(context) = context {
+        return Ok(context.bootstrap_profile());
+    }
+    use ibcmd_metadata_model::metadata_model::root::{ConfigurationShape, export::stored_shape};
+    use ibcmd_restructure::{
+        configuration_service::{inflate_complete_row, parse_root_plain},
+        service_cache::configuration_rows,
+    };
+    let pointer = logical_stored_row("ConfigSave", &source.staged, configuration_rows::ROOT)?
+        .context("first recovery has no staged root")?;
+    let identity = parse_root_plain(&inflate_complete_row(&pointer)?)?;
+    let descriptor =
+        logical_stored_row("ConfigSave", &source.staged, &identity.configuration_uuid)?
+            .context("first recovery has no staged configuration descriptor")?;
+    let root = ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&descriptor)?)?;
+    Ok(if stored_shape(&root)? == ConfigurationShape::V76 {
+        BootstrapProfile::Platform85
+    } else {
+        BootstrapProfile::Platform83
+    })
+}
+
+/// Replan the immutable original staged descriptors. Random cache generation
+/// IDs and the clock do not change typed initial application records. This
+/// also rejects an empty-format artifact for a seeded source.
+fn validate_first_record_proof(
+    source: &ConfigurationSnapshot,
+    output_schema: &[u8],
+    context: Option<&PhysicalContext>,
+    rows: &[InitialTableRows],
+    seeded: bool,
+) -> Result<()> {
+    let now = &source
+        .staged
+        .first()
+        .context("seeded first stage is absent")?
+        .creation;
+    let plan = crate::portable::plan_first(
+        source,
+        &BootstrapOptions {
+            profile: initial_profile(source, context)?,
+            ..Default::default()
+        },
+        now,
+    )?;
+    require_record_proof(plan.initial_rows(), rows, seeded)?;
+    if seeded {
+        validate_initial_tables(plan.created_tables(), rows)?;
+        ensure!(
+            plan.output().published_schema == output_schema,
+            "seeded PostgreSQL recovery records or schema differ from original staged descriptors"
+        );
+    }
+    Ok(())
+}
+
+fn require_record_proof(
+    expected: &[InitialTableRows],
+    records: &[InitialTableRows],
+    seeded: bool,
+) -> Result<()> {
+    ensure!(
+        seeded == !records.is_empty(),
+        "initial records do not match first recovery strategy"
+    );
+    ensure!(
+        expected == records,
+        "first recovery initial record proof differs from staged descriptors"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_record_proof_is_required_even_for_a_generated_empty_table() {
+        let group = ibcmd_restructure::initial::enumeration(53, &[])
+            .unwrap()
+            .records;
+        let expected = [group];
+        assert!(expected[0].rows().is_empty());
+        assert!(require_record_proof(&[], &[], false).is_ok());
+        assert!(require_record_proof(&expected, &expected, true).is_ok());
+        assert!(require_record_proof(&expected, &[], false).is_err());
+        assert!(require_record_proof(&expected, &[], true).is_err());
+    }
 }

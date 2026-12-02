@@ -1,0 +1,590 @@
+use super::*;
+
+pub(super) fn extend_coverage(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let corpus = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2342/enums",
+        BootstrapProfile::Platform85 => "8.5.1.1529/combined",
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{corpus}/native/Enums"
+    ));
+    let mut paths = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut children = String::new();
+    for path in paths
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "xml"))
+    {
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        files.push((
+            source.join(format!("Enums/{name}.xml")),
+            Arc::new(std::fs::read(&path).unwrap()),
+        ));
+        children.push_str(&format!("<Enum>{name}</Enum>"));
+    }
+    *configuration = String::from_utf8(configuration.clone())
+        .unwrap()
+        .replace("</ChildObjects>", &(children + "</ChildObjects>"))
+        .into_bytes();
+}
+
+#[test]
+fn initial_enum_reuses_all_public_coverage_property_and_color_variants() {
+    for (profile, count) in [
+        (BootstrapProfile::Platform83, 6),
+        (BootstrapProfile::Platform85, 7),
+    ] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                enumerations: true,
+                coverage_enumerations: true,
+                common_form: true,
+                owned_forms: true,
+                common_resources: Some(common_resources::Case::Mixed),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.initial_rows.len(), count);
+        assert_eq!(
+            result
+                .created_tables
+                .iter()
+                .filter(|table| table.name.starts_with("_Enum"))
+                .count(),
+            count
+        );
+        assert_eq!(
+            result
+                .params
+                .iter()
+                .filter(|row| row.name.ends_with(".si"))
+                .count(),
+            16
+        );
+    }
+}
+
+pub(super) fn extend_source(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let corpus = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2342/enums",
+        BootstrapProfile::Platform85 => "8.5.1.1529/combined",
+    };
+    let template = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        format!("../../tests/fixtures/1c-fixtures/coverage/{corpus}/native/Enums/CovTemplate.xml"),
+    ))
+    .unwrap();
+    let doc =
+        ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(template.as_bytes()).unwrap();
+    let original = doc.object().unwrap().attr("uuid").unwrap();
+    for (index, name) in ["GeneratedEmpty", "GeneratedValues"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = Uuid::from_u128(0xa000 + index as u128).to_string();
+        let mut xml = template.replace(original, &id).replace("CovTemplate", name);
+        for (offset, node) in doc
+            .object()
+            .unwrap()
+            .child("InternalInfo")
+            .unwrap()
+            .children
+            .iter()
+            .flat_map(|generated| generated.children.iter())
+            .enumerate()
+        {
+            xml = xml.replace(
+                &node.text,
+                &Uuid::from_u128(0xb000 + index as u128 * 0x100 + offset as u128).to_string(),
+            );
+        }
+        if index > 0 {
+            let mut values = String::new();
+            for (name, id) in [("Третий", 0xc003), ("Первый", 0xc001), ("Второй", 0xc002)]
+            {
+                values.push_str(&format!("<EnumValue uuid=\"{}\"><Properties><Name>{name}</Name><Synonym/><Comment/>{}</Properties></EnumValue>",
+                    Uuid::from_u128(id), if profile == BootstrapProfile::Platform85 { "<Color>pal:Red</Color>" } else { "" }));
+            }
+            xml = xml.replace(
+                "<ChildObjects/>",
+                &format!("<ChildObjects>{values}</ChildObjects>"),
+            );
+            xml = xml
+                .replace("<Explanation/>", "<Explanation><v8:item><v8:lang>en</v8:lang><v8:content>Generated explanation</v8:content></v8:item></Explanation>")
+                .replace("<UseStandardCommands>false", "<UseStandardCommands>true")
+                .replace("<QuickChoice>true", "<QuickChoice>false");
+        }
+        files.push((
+            source.join(format!("Enums/{name}.xml")),
+            Arc::new(xml.into_bytes()),
+        ));
+    }
+    *configuration = String::from_utf8(configuration.clone())
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            "<Enum>GeneratedEmpty</Enum><Enum>GeneratedValues</Enum></ChildObjects>",
+        )
+        .into_bytes();
+}
+
+fn generated(profile: BootstrapProfile, mixed: bool) -> BootstrapInput {
+    member_source_input(
+        profile,
+        false,
+        mixed.then_some(1),
+        mixed,
+        MemberSource {
+            enumerations: true,
+            own_attributes: mixed,
+            line_length: mixed.then_some(5),
+            common_form: mixed,
+            owned_forms: mixed,
+            common_resources: mixed.then_some(common_resources::Case::Mixed),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn initial_enums_bind_empty_and_descriptor_ordered_typed_rows() {
+    let mut refusals = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mixed in [false, true] {
+            let input = generated(profile, mixed);
+            let before = input.staged_rows.clone();
+            let result = match plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    refusals.push(format!("{profile:?} mixed={mixed}: {error:#}"));
+                    continue;
+                }
+            };
+            assert_eq!(before, input.staged_rows);
+            assert_eq!(result.initial_rows.len(), 2);
+            let roots = if mixed { 55 } else { 53 };
+            for (index, group) in result.initial_rows.iter().enumerate() {
+                assert_eq!(group.table(), format!("_Enum{}", roots + index));
+                let definition = result
+                    .created_tables
+                    .iter()
+                    .find(|table| table.name == group.table())
+                    .unwrap();
+                group.validate(definition).unwrap();
+                if index == 0 {
+                    assert!(group.rows().is_empty());
+                } else {
+                    let ids = [0xc003, 0xc001, 0xc002].map(|id| *Uuid::from_u128(id).as_bytes());
+                    assert_eq!(
+                        *group,
+                        ibcmd_restructure::initial::enumeration((roots + index) as u64, &ids)
+                            .unwrap()
+                            .records
+                    );
+                }
+            }
+            let registry = result
+                .params
+                .iter()
+                .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+                .unwrap();
+            let registry =
+                ibcmd_restructure_engine::si::parse(&inflate(&registry.bytes).unwrap()).unwrap();
+            let at = registry
+                .records
+                .iter()
+                .position(|record| record.name == "GeneratedValues")
+                .unwrap();
+            assert_eq!(
+                registry.records[at + 1..at + 4]
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["Третий", "Первый", "Второй"]
+            );
+            assert!(
+                registry.records[at + 1..at + 4]
+                    .iter()
+                    .all(|row| row.parent == registry.records[at].uuid)
+            );
+            assert_eq!(
+                result
+                    .params
+                    .iter()
+                    .filter(|row| row.name.ends_with(".si"))
+                    .count(),
+                16
+            );
+        }
+    }
+    assert!(refusals.is_empty(), "{}", refusals.join("; "));
+}
+
+fn changed_value(
+    input: &mut BootstrapInput,
+    change: impl FnOnce(&mut Vec<ibcmd_restructure::brace::Brace>),
+) {
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict},
+        descriptor::{Coll, layout},
+    };
+    let id = Uuid::from_u128(0xa001).to_string();
+    let mut tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+    let class = layout("Enum")
+        .unwrap()
+        .collections
+        .iter()
+        .find(|(_, content)| matches!(content, Coll::EnumValues))
+        .unwrap()
+        .0;
+    let Brace::List(root) = &mut tree else {
+        panic!()
+    };
+    let fields = root
+        .iter_mut()
+        .filter_map(|node| {
+            if let Brace::List(fields) = node {
+                Some(fields)
+            } else {
+                None
+            }
+        })
+        .find(|fields| fields.first().and_then(Brace::as_atom) == Some(class))
+        .unwrap();
+    change(fields);
+    input.staged_rows.insert(
+        id,
+        deflate(ibcmd_restructure::brace::serialize_row(&tree).as_slice()).unwrap(),
+    );
+}
+
+#[test]
+fn initial_enum_rejects_incomplete_or_aliased_children_before_returning_plan() {
+    use ibcmd_restructure::brace::Brace;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for case in 0..9 {
+            let mut input = generated(profile, true);
+            changed_value(&mut input, |fields| match case {
+                0 => fields[1] = Brace::num(99),
+                1 => {
+                    let last = fields.last().unwrap().clone();
+                    fields.push(last);
+                    fields[1] = Brace::num(4);
+                }
+                2 => {
+                    let Brace::List(value) = &mut fields[2] else {
+                        panic!()
+                    };
+                    value.push(Brace::num(0));
+                }
+                3 => {
+                    let Brace::List(value) = &mut fields[2] else {
+                        panic!()
+                    };
+                    value[1] = Brace::num(1);
+                }
+                4 => {
+                    let Brace::List(value) = &mut fields[2] else {
+                        panic!()
+                    };
+                    let Brace::List(record) = &mut value[0] else {
+                        panic!()
+                    };
+                    record.push(Brace::num(0));
+                }
+                5 => {
+                    fields[0] = Brace::uuid(&Uuid::from_u128(0xff00).to_string());
+                }
+                6..=8 => {
+                    let Brace::List(value) = &mut fields[2] else {
+                        panic!()
+                    };
+                    let Brace::List(record) = &mut value[0] else {
+                        panic!()
+                    };
+                    let Brace::List(header) = &mut record[1] else {
+                        panic!()
+                    };
+                    match case {
+                        6 => header[2] = Brace::str("Bad.Name"),
+                        7 => header[5] = Brace::num(999),
+                        _ => {
+                            let Brace::List(identity) = &mut header[1] else {
+                                panic!()
+                            };
+                            identity[2] = Brace::nil_uuid();
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            });
+            let before = input.staged_rows.clone();
+            assert!(
+                plan(
+                    &input,
+                    &BootstrapOptions {
+                        profile,
+                        ..options()
+                    }
+                )
+                .is_err(),
+                "{profile:?} corrupt case {case}"
+            );
+            assert_eq!(before, input.staged_rows);
+        }
+    }
+}
+
+#[test]
+fn initial_enum_rejects_unrepresented_assets() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = generated(profile, false);
+        input.staged_rows.insert(
+            format!("{}.unknown", Uuid::from_u128(0xa001)),
+            deflate(b"0").unwrap(),
+        );
+        regenerate_versions(&mut input);
+        assert!(
+            plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                }
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn initial_enum_generated_identities_cannot_alias_other_owners_or_metadata() {
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for replacement in [0xb000, 0xa000, 0xc003] {
+            let mut input = generated(profile, true);
+            let id = Uuid::from_u128(0xa001).to_string();
+            let plain = String::from_utf8(inflate(&input.staged_rows[&id]).unwrap())
+                .unwrap()
+                .replace(
+                    &Uuid::from_u128(0xb100).to_string(),
+                    &Uuid::from_u128(replacement).to_string(),
+                );
+            input
+                .staged_rows
+                .insert(id, deflate(plain.as_bytes()).unwrap());
+            if plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .is_ok()
+            {
+                accepted.push(format!("{profile:?} {replacement:x}"));
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "aliased generated identities were accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn initial_enum_generated_identities_require_wire_uuid_spelling() {
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for identity in [0xb100, 0xb101] {
+            let valid = Uuid::from_u128(identity);
+            for replacement in [valid.simple().to_string(), valid.urn().to_string()] {
+                let mut input = generated(profile, true);
+                let id = Uuid::from_u128(0xa001).to_string();
+                let plain = String::from_utf8(inflate(&input.staged_rows[&id]).unwrap())
+                    .unwrap()
+                    .replace(&valid.to_string(), &replacement);
+                input
+                    .staged_rows
+                    .insert(id, deflate(plain.as_bytes()).unwrap());
+                if plan(
+                    &input,
+                    &BootstrapOptions {
+                        profile,
+                        ..options()
+                    },
+                )
+                .is_ok()
+                {
+                    accepted.push(format!("{profile:?}: {replacement}"));
+                }
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "invalid wire identities accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn initial_enum_value_revision_and_colors_are_bound_to_configuration_compatibility() {
+    use ibcmd_restructure::brace::Brace;
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for case in 0..6 {
+            let mut input = generated(profile, false);
+            changed_value(&mut input, |fields| {
+                let Brace::List(value) = &mut fields[2] else {
+                    panic!()
+                };
+                let Brace::List(record) = &mut value[0] else {
+                    panic!()
+                };
+                if profile == BootstrapProfile::Platform83 {
+                    record[0] = Brace::num(1);
+                    record
+                        .push(ibcmd_restructure::brace::parse_row_strict(b"{4,4,{2},5}").unwrap());
+                }
+                match case {
+                    0 if profile == BootstrapProfile::Platform85 => {
+                        record[0] = Brace::num(0);
+                        record.pop();
+                    }
+                    0 => {}
+                    1 | 2 => {
+                        record[2] = ibcmd_restructure::brace::parse_row_strict(if case == 1 {
+                            b"{4,4,{9},5}"
+                        } else {
+                            b"{4,4,{16},5}"
+                        })
+                        .unwrap()
+                    }
+                    3 => {
+                        let Brace::List(color) = &mut record[2] else {
+                            panic!()
+                        };
+                        color.push(Brace::num(0));
+                    }
+                    4 => {
+                        record[2] =
+                            ibcmd_restructure::brace::parse_row_strict(b"{4,4,{2},4}").unwrap()
+                    }
+                    _ => {
+                        record[2] =
+                            ibcmd_restructure::brace::parse_row_strict(b"{4,4,{2,3},5}").unwrap()
+                    }
+                }
+            });
+            if plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .is_ok()
+            {
+                accepted.push(format!("{profile:?}/{case}"));
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "unsupported value revisions/colors were accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn generated_legacy_enum_descriptors_keep_their_revision_on_the_85_reader() {
+    // Writer-contract control, not a separately measured native85 legacy oracle.
+    let input = generated(BootstrapProfile::Platform83, true);
+    let result = plan(
+        &input,
+        &BootstrapOptions {
+            profile: BootstrapProfile::Platform85,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.initial_rows.len(), 2);
+    assert_eq!(result.initial_rows[1].rows().len(), 3);
+}
+
+#[test]
+fn initial_enum_refuses_unrepresented_owned_form_references() {
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict, serialize_row},
+        descriptor::{Coll, layout},
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = generated(profile, false);
+        let id = Uuid::from_u128(0xa001).to_string();
+        let class = layout("Enum")
+            .unwrap()
+            .collections
+            .iter()
+            .find(|(_, content)| matches!(content, Coll::Forms))
+            .unwrap()
+            .0;
+        let mut tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+        let Brace::List(root) = &mut tree else {
+            panic!()
+        };
+        let fields = root
+            .iter_mut()
+            .filter_map(|node| {
+                if let Brace::List(fields) = node {
+                    Some(fields)
+                } else {
+                    None
+                }
+            })
+            .find(|fields| fields.first().and_then(Brace::as_atom) == Some(class))
+            .unwrap();
+        fields[1] = Brace::num(1);
+        fields.push(Brace::uuid(&Uuid::from_u128(0xd000).to_string()));
+        input
+            .staged_rows
+            .insert(id, deflate(&serialize_row(&tree)).unwrap());
+        let error = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("enumeration owned children"));
+    }
+}
