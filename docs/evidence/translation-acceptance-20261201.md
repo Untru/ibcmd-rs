@@ -78,6 +78,31 @@ CLI сохранил исходные входы.
 ссылки СКД, UUID заимствованного языка и версию. Контрольные суммы входов
 совпали до и после каждого вызова CLI.
 
+В повторном прогоне 2 декабря на CLI из `master` `688adb8` в ту же
+синтетическую пару расширений добавили управляемую форму из следующего
+раздела и общий модуль `TranslationProbe_Labels` с
+`StrTemplate(NStr("en='Order %1'"), "123")`. Оставили только EN в исходных
+подписях. Перед сравнением XML-выгрузку изменений обновили штатным `ibcmd` в
+копии тестовой базы через `infobase config import --extension=TranslationProbe`,
+`apply` и `export`.
+
+В дополнение к двум областям шаблонов задайте
+`--scope CommonModules/TranslationProbe_Labels` и
+`--scope CommonForms/ДополнительноеОписание/Form`. Для каждого языка
+добавьте в словарь синоним модуля и ключ `НСтр` из инвентаризации, а в
+`Form_<язык>.lstr` добавьте `Title`, `Item.ПолеHTMLДокумента.Title` и
+`Attribute.ПолеHTMLДокумента.Title`. Подайте один каталог словарей на вход
+обоих форматов и соберите с `--strict`, `--base` и целевыми `ru` и `ro`.
+
+Оба формата дали одинаковый план из 20 переводов с пустыми прежними
+значениями и одинаковые CFE с SHA-256
+`dd46ff0ffe873194484c1d0bbf407a2ca602cb19bd9d673a6f968f540a3370e5`.
+Штатные `load`, `apply`, `check` и `export` с `--extension=TranslationProbe`
+подтвердили три языковых варианта заголовка и `НСтр`, сохранение `%1` и
+аргумента `123`, привязку поля формы, значения MXL и СКД, формулы и ссылки
+СКД, привязку заимствованного языка к UUID базы и версию расширения
+`1.0.0.1`.
+
 ## Клиент 1С и язык сеанса
 
 В синтетической управляемой форме исходный заголовок задан только для EN.
@@ -106,6 +131,22 @@ TestPilot такие тексты активного окна и сообщен�
 | RO | `Fișă de comandă` | `Comandă 123` |
 | RU | `Карточка заказа` | `Заказ 123` |
 
+Тот же исходный сценарий повторён 2 декабря на CLI из `master` `688adb8`
+и одном наборе словарей. Для каждого варианта `DefaultLanguage`
+из копии Designer получена пара EDT командой `ibcmd-rs convert` с
+`--source-format xml --source-profile xml-2.21 --target-format edt
+--target-profile edt-2025.2.3-xml-2.21`. Для входа EDT команда `translate`
+использовала профиль `edt-2025.2.3-xml-2.21` и те же области и словари.
+Оба формата дали одинаковый план из четырёх переводов. Каждый CF штатный
+`ibcmd` загрузил и применил в отдельной базе и выполнил `infobase config
+check`. При нативной выгрузке совпали `DefaultLanguage`, все три заголовка
+формы, варианты `НСтр`, подстановка `%1` и аргумент `123`.
+
+| Язык сеанса | SHA-256 CF из XML | SHA-256 CF из EDT |
+| --- | --- | --- |
+| RO | `a5a07044175aebe52541ffade8159da2a641f8d31c1dd1ddbccd8f9a6277c9ed` | `849b3ff472c13146adec7c9568ce9c1a7e1e6959246d740bc4682f076aa3df38` |
+| RU | `f656fff2f4388fca001fa513c2e4d4037da26fa09c7a052fe39ce1be8a94b6ad` | `ffbdb7f0db0eaf6ea6134705d0cbc8f5d35d42e637f6596dcf2f387b0e783ec1` |
+
 ## Перевод модели основной конфигурации
 
 Синтетическая конфигурация содержит общие модули `OrderLabels` и
@@ -126,6 +167,38 @@ TestPilot такие тексты активного окна и сообщен�
 объявление `Function OrderCaption() Export` и вызов
 `Return OrderMessages.OrderCaption();`. Проверка различимых целевых
 имён методов подтверждает, что вызов остался привязан к нужному модулю.
+
+### Сверка CF с эталоном Language Tool
+
+Оба CF собраны из той же контрольной конфигурации, которая использовалась
+для измерения Language Tool. В архивном прогоне LT вызов
+`lt:synchronize --project-name ModelReference --languages [en] --cache-keys true`
+перед выгрузкой `ModelEnglish` завершился успешно. Сравнение трёх выгрузок
+проверяет английский `ScriptVariant`, `DefaultLanguage=Language.English`,
+имена и исходные UUID обоих модулей, экспортные методы и единственную связь
+`ShipmentMessages.ShipmentCaption → OrderMessages.OrderCaption`. Оба
+языковых значения `НСтр` и подстановка `%1` совпали. В экспортированном
+методе Language Tool строка записана с переносом BSL, который сравнение
+нормализует. [Процедура подготовки эталона](https://github.com/Untru/ibcmd-rs/blob/9410cff3603e848b570fe6c39709195657d2bbbb/openspec/changes/add-configuration-translation/evidence/language-tool-reference.md#model-and-extension-smoke-probes)
+
+```sh
+python scripts/translation/compare_fixture_model.py original-xml lt-xml model-xml-native model-edt-native
+```
+
+Передайте исходную выгрузку до перевода, выгрузку синхронизированного
+проекта Language Tool и нативные выгрузки обоих Rust CF. SHA-256 одинаковой
+проекции полей и графа ссылок
+`9848cb5071c430ec47bc376b1bd3870a33c15e14103deab932deb812d5b22955`.
+SHA-256 архивов CF из XML и EDT соответственно
+`3f18d7e272ebc27259679895b9796b57e8700e77b36bd667f94c582fe78e3cb4`
+и `39ef32552b66f917c6a25797611aa93f2274fab1ead73aacfe6ab4cd045e0b5c`.
+
+Для обновления эталона создайте новую копию синтетического проекта в
+отдельном рабочем каталоге EDT. Внешний модельный словарь должен содержать
+те же ключи и значения. Выгрузите проект после синхронизации, выполните
+сравнение с обеими нативными выгрузками и сохраните версии EDT, Language
+Tool и платформы, итоговый граф и контрольные суммы. Проверку в обычном CI
+проводят офлайн-тесты без EDT и Language Tool.
 
 Платформа 8.5.1.1529 загрузила и применила оба CF в новых файловых базах,
 и `infobase config check` выполнил проверку метаданных. Конфигуратор
@@ -171,6 +244,27 @@ ibcmd-rs translate ModelExtension \
 `DefaultLanguage=Language.English`, версия `1.0.0.1` и привязки обоих языков
 к исходным UUID базы.
 
+### Синхронизация связанного CFE в Language Tool
+
+В отдельную рабочую область EDT 2026.1.2.2 с Java 17.0.16 импортировали ту
+же пару `ModelExtension` и `ModelExtensionBase` и внешний проект словарей
+`ModelExtensionDictionaries`. Команда `lt:list-storages --project-name
+ModelExtension` вывела `context:model`. Внешний `English.tlx` сохранил UUID
+языка расширения и UUID заимствованного языка базы. Для английского языка
+задали режим `MODEL_AND_INTERFACE` и имя целевого проекта
+`ModelExtensionEnglish`. Проверили обе формы запуска.
+
+```text
+lt:synchronize --project "<workspace>/ModelExtension" --languages [en] --language-project-list ["<workspace>/ModelExtensionDictionaries"] --cache-keys true
+lt:synchronize --project-name ModelExtension --languages [en] --cache-keys true
+```
+
+В обоих прогонах EDT вернула код 204 и сообщение `Не найден ни один проект
+для обработки.` Целевой проект и Designer-выгрузка отсутствовали. Привязки
+CFE проверены по нативным выгрузкам Rust для обоих форматов. Эталон
+Language Tool для сравнения выходных данных получен на основной
+конфигурации.
+
 ## Офлайн-проверки
 
 ```sh
@@ -178,8 +272,8 @@ cargo test --locked -p ibcmd-rs --test integration translation_acceptance:: --no
 ```
 
 Тесты используют синтетические пары исходников и один словарь на режим.
-Экспорт архива проверяет подписи, `NStr` с подстановкой и семантику
-переименованного вызова. Отрицательные сценарии проверяют отчёт и отсутствие
+Экспорт архива проверяет заголовки управляемой формы, подписи,
+`NStr` с подстановкой и семантику переименованного вызова. Отрицательные сценарии проверяют отчёт и отсутствие
 частичного выхода при пропущенной записи, несовпавшем плейсхолдере и
 неподдерживаемом в строгом режиме HTML-ресурсе. Тест
 `strict_and_conflicting_plans_leave_no_partial_tree_or_archive` дополнительно

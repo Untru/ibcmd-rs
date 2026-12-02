@@ -19,6 +19,9 @@ EndFunction
 
 const DESIGNER_FIXTURE: &str = "tests/fixtures/native-export-commands/rename/full";
 const MODULE_CONTEXT: &str = "src/CommonModules/Portable";
+const FORM_NAME: &str = "ДополнительноеОписание";
+const FORM_SCOPE: &str = "CommonForms/ДополнительноеОписание/Form";
+const FORM_BODY: &str = "CommonForms/ДополнительноеОписание/Ext/Form.xml";
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -134,6 +137,53 @@ fn source_tree(root: &Path, mode: &str) {
     );
 }
 
+fn add_interface_form(root: &Path) {
+    let metadata = include_str!(
+        "fixtures/file-infobase/default-button-source/CommonForms/ДополнительноеОписание.xml"
+    )
+    .replace("version=\"2.20\"", "version=\"2.21\"")
+    .replace(
+        " xmlns:style=",
+        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=",
+    )
+    .replace("<v8:lang>ru</v8:lang>", "<v8:lang>en</v8:lang>")
+    .replace(
+        "Дополнительное описание</v8:content>",
+        "Additional details</v8:content>",
+    );
+    let body = include_str!(
+        "fixtures/file-infobase/default-button-source/CommonForms/ДополнительноеОписание/Ext/Form.xml"
+    )
+    .replace("version=\"2.20\"", "version=\"2.21\"")
+    .replace(
+        " xmlns:style=",
+        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=",
+    )
+    .replace("<v8:lang>ru</v8:lang>", "<v8:lang>en</v8:lang>")
+    .replace("Поле HTMLДокумента</v8:content>", "HTML document</v8:content>")
+    .replace(
+        "<AutoTitle>false</AutoTitle>",
+        "<Title><v8:item><v8:lang>en</v8:lang><v8:content>Order card</v8:content></v8:item></Title>\n\t<AutoTitle>false</AutoTitle>",
+    );
+    let module = include_str!(
+        "fixtures/file-infobase/default-button-source/CommonForms/ДополнительноеОписание/Ext/Form/Module.bsl"
+    );
+    let config = fs::read_to_string(root.join("Configuration.xml"))
+        .unwrap()
+        .replace(
+            "<CommonModule>Portable</CommonModule>",
+            "<CommonModule>Portable</CommonModule>\n\t\t\t<CommonForm>ДополнительноеОписание</CommonForm>",
+        );
+    write(root, "Configuration.xml", &config);
+    write(root, &format!("CommonForms/{FORM_NAME}.xml"), &metadata);
+    write(root, FORM_BODY, &body);
+    write(
+        root,
+        &format!("CommonForms/{FORM_NAME}/Ext/Form/Module.bsl"),
+        module,
+    );
+}
+
 fn edt_pair(xml: &Path, edt: &Path) {
     report(
         cli().arg("convert").arg(xml).arg(edt).args([
@@ -217,6 +267,10 @@ fn child<'a>(element: &'a XmlElement, name: &str) -> &'a XmlElement {
 fn localized_label(xml: &Path) -> BTreeMap<String, String> {
     let document = XmlReader::from_slice(&fs::read(xml).unwrap()).unwrap();
     let properties = child(child(document.root(), "CommonModule"), "Properties");
+    localized_items(child(properties, "Synonym"))
+}
+
+fn localized_items(field: &XmlElement) -> BTreeMap<String, String> {
     let text = |item: &XmlElement, field| {
         child(item, field)
             .children()
@@ -227,7 +281,7 @@ fn localized_label(xml: &Path) -> BTreeMap<String, String> {
             })
             .unwrap()
     };
-    child(properties, "Synonym")
+    field
         .children()
         .iter()
         .filter_map(|node| match node {
@@ -257,9 +311,22 @@ fn interface_archive_keeps_en_and_both_dictionary_languages_on_either_source() {
     let edt = scratch.join("edt");
     let dictionaries = scratch.join("dictionaries");
     source_tree(&xml, "interface");
+    add_interface_form(&xml);
     edt_pair(&xml, &edt);
     put_interface_dictionary(&dictionaries, "ro", "Comandă %1", "Comandă");
     put_interface_dictionary(&dictionaries, "ru", "Заказ %1", "Заказ");
+    for (language, title, item) in [
+        ("ro", "Fișă de comandă", "Document HTML"),
+        ("ru", "Карточка заказа", "Документ HTML"),
+    ] {
+        write(
+            &dictionaries,
+            &format!("src/CommonForms/{FORM_NAME}/Form_{language}.lstr"),
+            &format!(
+                "Title={title}\nItem.ПолеHTMLДокумента.Title={item}\nAttribute.ПолеHTMLДокумента.Title={item}\n"
+            ),
+        );
+    }
 
     let mut labels = Vec::new();
     for (input, format) in [(&xml, Format::Xml), (&edt, Format::Edt)] {
@@ -270,6 +337,8 @@ fn interface_archive_keeps_en_and_both_dictionary_languages_on_either_source() {
                 .args([
                     "--target-language",
                     "ru",
+                    "--scope",
+                    FORM_SCOPE,
                     "--strict",
                     "--platform",
                     PLATFORM,
@@ -279,10 +348,19 @@ fn interface_archive_keeps_en_and_both_dictionary_languages_on_either_source() {
             true,
         );
         let entries = result["inventory"]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 10, "{entries:?}");
         assert!(entries.iter().all(|item| item["status"] == "translated"));
         export_archive(&archive, &back);
         labels.push(localized_label(&back.join(MODULE_XML)));
+        let form = XmlReader::from_slice(&fs::read(back.join(FORM_BODY)).unwrap()).unwrap();
+        assert_eq!(
+            localized_items(child(form.root(), "Title")),
+            BTreeMap::from([
+                ("en".into(), "Order card".into()),
+                ("ro".into(), "Fișă de comandă".into()),
+                ("ru".into(), "Карточка заказа".into()),
+            ])
+        );
         let module = fs::read_to_string(back.join(MODULE_BSL)).unwrap();
         for label in ["en = 'Order %1'", "ro = 'Comandă %1'", "ru = 'Заказ %1'"] {
             assert!(module.contains(label), "{module}");
