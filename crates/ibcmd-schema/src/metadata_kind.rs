@@ -14,6 +14,7 @@ pub const DOCUMENT_KIND: &str = "Document";
 pub const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
 pub const EXCHANGE_PLAN_CLASS: &str = "857c4a91-e5f4-4fac-86ec-787626f1c108";
 pub const ATTRIBUTE_KIND: &str = "Attribute";
+pub const SCHEDULED_JOB_KIND: &str = "ScheduledJob";
 pub const ENUM_KIND: &str = "Enum";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";

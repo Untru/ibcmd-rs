@@ -137,6 +137,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** a new current-node record with the descriptor-bound predefined identity, operation values and backend-correct row-version semantics is initialized atomically on each supported backend
 - **AND** failed or unrepresented descriptor/content/seed coordinates refuse publication without skipping metadata or records
 
+#### Scenario: Scheduled jobs allocate native relations and predefined instances
+
+- **GIVEN** a base configuration with complete measured ScheduledJob descriptors and resolvable method owners
+- **WHEN** the initial apply plan is generated on File, PostgreSQL or SQL Server
+- **THEN** each declared job receives its measured physical table in native allocation order and registry ownership
+- **AND** an ordinary job starts empty, while a predefined job receives one publication-bound instance with exact descriptor values and a newly encoded default activation schedule
+- **AND** no uninitialized oracle padding or generated native identity is copied
+- **AND** recovery verifies the exact generated postimage before writing, and an unrepresented descriptor or schedule layout is rejected before publication
+
 #### Scenario: Initial ExchangePlan generated records and recovery preserve typed defaults
 
 - **GIVEN** a measured Node table with ordinary own or applying common attributes, fixed or variable strings, references and composite types, and an optional tabular section

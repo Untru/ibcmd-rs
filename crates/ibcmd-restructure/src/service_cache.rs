@@ -14,7 +14,7 @@ pub use ibcmd_schema::filter_service_cache;
 pub use ibcmd_schema::metadata_kind::{
     ATTRIBUTE_KIND, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
     COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND,
-    LANGUAGE_KIND, SUBSYSTEM_KIND,
+    LANGUAGE_KIND, SCHEDULED_JOB_KIND, SUBSYSTEM_KIND,
 };
 pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 

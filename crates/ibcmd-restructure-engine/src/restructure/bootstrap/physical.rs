@@ -49,6 +49,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
     pub exchange_plans: &'a [ExchangePlan],
+    pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
     pub node_clock: Option<InitialDateTime>,
     pub publication_identity: uuid::Uuid,
     pub generated_owners: Vec<super::generated_types::Generated>,
@@ -68,6 +69,7 @@ pub(super) fn build(
         root_row,
         enumerations,
         exchange_plans,
+        scheduled_jobs,
         node_clock,
         publication_identity,
         generated_owners,
@@ -110,26 +112,34 @@ pub(super) fn build(
     }
     if created.is_empty() && enumerations.is_empty() && exchange_plans.is_empty() {
         let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
-        if !generated_owners.is_empty() || !filter_owners.is_empty() {
-            if !filter_owners.is_empty()
-                || generated_owners
-                    .iter()
-                    .any(super::generated_types::Generated::needs_constants_name)
-            {
-                let next = names
-                    .max
+        if !scheduled_jobs.is_empty()
+            || !filter_owners.is_empty()
+            || generated_owners
+                .iter()
+                .any(super::generated_types::Generated::needs_constants_name)
+        {
+            let next = names
+                .max
+                .checked_add(1)
+                .context("DBNames counter exhausted")?;
+            next.checked_add(
+                u64::try_from(scheduled_jobs.len())?
                     .checked_add(1)
-                    .context("DBNames counter exhausted")?;
-                next.checked_add(1)
-                    .filter(|end| *end <= i64::MAX as u64)
-                    .context("initial DBNames counter overflow")?;
-                let mut running = Running {
-                    next,
-                    names_after: names,
-                };
-                allocate_constants_name(&mut running)?;
-                names = running.names_after;
+                    .context("initial allocation count overflow")?,
+            )
+            .filter(|end| *end <= i64::MAX as u64)
+            .context("initial DBNames counter overflow")?;
+            let mut running = Running {
+                next,
+                names_after: names,
+            };
+            for job in scheduled_jobs {
+                running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
             }
+            allocate_constants_name(&mut running)?;
+            names = running.names_after;
+        }
+        if !generated_owners.is_empty() || !filter_owners.is_empty() {
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
             if !filter_owners.is_empty() {
@@ -151,11 +161,21 @@ pub(super) fn build(
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
+        let mut tables = Vec::new();
+        let mut initial_rows = Vec::new();
+        super::scheduled_jobs::append_tables(
+            scheduled_jobs,
+            &names,
+            publication_identity,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
         return Ok(PhysicalBootstrap {
             schema,
             names,
-            tables: vec![],
-            initial_rows: vec![],
+            tables,
+            initial_rows,
         });
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
@@ -259,6 +279,7 @@ pub(super) fn build(
             ))
         })
         .and_then(|count| count.checked_add(common_allocations))
+        .and_then(|count| count.checked_add(scheduled_jobs.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -369,6 +390,9 @@ pub(super) fn build(
         if item.kind == ObjectKind::Catalog {
             running.reserve();
         }
+    }
+    for job in scheduled_jobs {
+        running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
@@ -526,6 +550,14 @@ pub(super) fn build(
         )?);
         schema.insert_rebuilt(entry);
     }
+    super::scheduled_jobs::append_tables(
+        scheduled_jobs,
+        &running.names_after,
+        publication_identity,
+        &mut schema,
+        &mut tables,
+        &mut initial_rows,
+    )?;
     let mut sections = Vec::new();
     let mut owner_entries = Vec::new();
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;

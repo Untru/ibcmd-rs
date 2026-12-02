@@ -30,6 +30,8 @@ mod generated_types;
 mod registry_identity;
 #[path = "bootstrap/registry_only.rs"]
 mod registry_only;
+#[path = "bootstrap/scheduled_jobs.rs"]
+mod scheduled_jobs;
 #[path = "bootstrap/subsystems.rs"]
 mod subsystems;
 
@@ -381,6 +383,10 @@ fn member_source_input(
         registry_only::extend_roles(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(mode) = members.scheduled_jobs {
+        scheduled_jobs::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -396,7 +402,7 @@ fn member_source_input(
         staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
         if entry.kind == "CommonModule" {
             let text = if entry.name == "CovHandlers" {
-                "\u{feff}Процедура CovSubscription(Источник, Отказ) Экспорт\r\nКонецПроцедуры\r\n"
+                "\u{feff}Процедура CovSubscription(Источник, Отказ) Экспорт\r\nКонецПроцедуры\r\nПроцедура CovJob() Экспорт\r\nКонецПроцедуры\r\n"
                     .as_bytes()
                     .to_vec()
             } else {
@@ -1799,6 +1805,7 @@ struct MemberSource {
     exchange_owned_fields: bool,
     exchange_edge_fields: bool,
     exchange_invalid_section_index: bool,
+    scheduled_jobs: Option<scheduled_jobs::Mode>,
 }
 
 #[test]

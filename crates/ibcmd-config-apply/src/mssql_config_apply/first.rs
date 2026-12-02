@@ -158,13 +158,21 @@ fn identifier(name: &str) -> Result<()> {
 
 fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Result<()> {
     match value {
-        InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
-            write!(sql, "0x{}", hex_upper(bytes))?
-        }
+        InitialValue::Reference(bytes)
+        | InitialValue::Binary16(bytes)
+        | InitialValue::GeneratedBinary16(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
         InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
         InitialValue::ZeroDecimal => sql.push('0'),
         InitialValue::Boolean(value) => sql.push_str(if *value { "0x01" } else { "0x00" }),
         InitialValue::EmptyString | InitialValue::EmptyFixedString => sql.push_str("N''"),
+        InitialValue::Text(value) => {
+            let encoded = value
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            write!(sql, "CONVERT(nvarchar(max),0x{})", hex_upper(&encoded))?;
+        }
+        InitialValue::Blob(value) => write!(sql, "0x{}", hex_upper(value))?,
         InitialValue::ZeroReferenceType => sql.push_str("0x00000000"),
         InitialValue::UndefinedValueStorage => write!(
             sql,
@@ -305,6 +313,30 @@ fn assert_initial_records(
                         // SQL Server pads comparison operands; an all-space
                         // string must not pass the empty-string postcondition.
                         write!(sql, "DATALENGTH({})=0", column.name)?;
+                    }
+                    InitialValue::Text(value) => {
+                        let encoded = value
+                            .encode_utf16()
+                            .flat_map(u16::to_le_bytes)
+                            .collect::<Vec<_>>();
+                        write!(
+                            sql,
+                            "DATALENGTH({})={} AND CONVERT(varbinary(max),{})=0x{}",
+                            column.name,
+                            encoded.len(),
+                            column.name,
+                            hex_upper(&encoded)
+                        )?;
+                    }
+                    InitialValue::Blob(value) => {
+                        write!(
+                            sql,
+                            "DATALENGTH({})={} AND CONVERT(varbinary(max),{})=0x{}",
+                            column.name,
+                            value.len(),
+                            column.name,
+                            hex_upper(value)
+                        )?;
                     }
                     InitialValue::EmptyFixedString => {
                         let SqlType::NChar(width) = column.sql_type else {
