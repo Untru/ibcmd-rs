@@ -11,7 +11,7 @@
 //! not hold (the owner's row lists them by uuid), so the name index names
 //! them through their owner (`model_export`'s owner pass).
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 
 use super::{
     FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, STD_PICTURE_CODES, SUBSYSTEM_CHILDREN,
@@ -94,6 +94,33 @@ fn header_properties(head: &Header) -> Result<Element> {
 
 // ---------------------------------------------------------------------------
 // Subsystem
+
+pub(super) fn subsystem_children(row: &Brace) -> Result<Vec<String>> {
+    let root = list(row)?;
+    ensure!(
+        root.len() == 4 && number(item(root, 0)?)? == 1,
+        "invalid subsystem descriptor envelope"
+    );
+    record(item(root, 1)?, "22", "Subsystem")?;
+    ensure!(
+        number(item(root, 2)?)? == 1,
+        "expected one subsystem child collection"
+    );
+    let nested = list(item(root, 3)?)?;
+    ensure!(
+        atom(item(nested, 0)?)? == SUBSYSTEM_CHILDREN,
+        "expected nested subsystems"
+    );
+    let count = usize::try_from(number(item(nested, 1)?)?)?;
+    ensure!(
+        nested.len().checked_sub(2) == Some(count),
+        "invalid subsystem child count"
+    );
+    nested[2..]
+        .iter()
+        .map(|value| Ok(atom(value)?.to_owned()))
+        .collect()
+}
 
 /// `{1,{22,<header>,help,{0,0},in interface,<picture>,<explanation>,
 /// {0,N,<content refs>},one command},1,{<children class>,K,<uuids>}}`

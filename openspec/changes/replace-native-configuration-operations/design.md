@@ -132,6 +132,18 @@ descriptor/body bytes and repeated-apply state. New resource cache consequences
 must use typed semantic builders. Candidate cycles exclude native executables.
 The initial text/binary subset does not complete all template kinds or #817.
 
+## Initial subsystem tree
+
+Subsystems have independent descriptor rows whose owner is established by the
+parent's typed child collection, not by the row name. Bind the complete tree
+before decoding references; validate identity, ownership, scoped names and
+counts, and reconstruct all its descriptors through the existing closed source
+compiler. Registry traversal preserves the hierarchy and native flags. The
+bootstrap updates the typed subsystem membership/use-one-command cache,
+help-picture and explanation entries together, preserving the declaration's
+command-interface asset via the existing complete codec. No backend-specific
+schema is introduced for subsystem descriptors.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

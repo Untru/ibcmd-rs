@@ -16,6 +16,7 @@ mod registry_only;
 mod resources;
 mod root_assets;
 mod seeds;
+mod subsystems;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +33,8 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::initial::InitialTableRows;
 use ibcmd_restructure::service_cache::{
     self as protocol, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
-    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, LANGUAGE_KIND, configuration_rows,
+    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, LANGUAGE_KIND, SUBSYSTEM_KIND,
+    configuration_rows,
 };
 use uuid::Uuid;
 
@@ -263,6 +265,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             owned.bind_owner(kind, object, &tree, &staged, &mut context, &mut declared)?;
         }
     }
+    let subsystem_roots = root_facts
+        .children
+        .iter()
+        .find(|(kind, _)| kind == SUBSYSTEM_KIND)
+        .map(|(_, roots)| roots.as_slice())
+        .unwrap_or_default();
+    let subsystem_nodes =
+        subsystems::bind(subsystem_roots, &uuid, &staged, &mut context, &mut declared)?;
     let version =
         inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
     ibcmd_metadata_model::metadata_model::root::validate_service_version_plain(
@@ -288,8 +298,14 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut enumeration_names = BTreeSet::new();
     let mut common_resources = BTreeMap::new();
     let mut common_resource_names = BTreeSet::new();
-    let mut registry_only_headers =
-        registry_only::verify(&root, &root_facts.children, &staged, &context)?;
+    let mut registry_only_headers = registry_only::verify(
+        &root,
+        &root_facts.children,
+        &staged,
+        &context,
+        &subsystem_nodes,
+    )?;
+    let mut subsystem_owners = Vec::new();
     let mut generated_owners = Vec::new();
     let mut filter_owners = Vec::new();
     let mut command_group_owners = Vec::new();
@@ -304,12 +320,22 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         descriptors.insert(form.facts.header.uuid.clone());
         kinds.insert(form.facts.header.uuid.clone(), "Form".to_owned());
     }
-    let class_by_kind = collections(&root)
-        .into_iter()
+    for node in &subsystem_nodes {
+        if node.parent != uuid {
+            ensure!(
+                descriptors.insert(node.id.clone()),
+                "duplicate nested subsystem descriptor"
+            );
+            kinds.insert(node.id.clone(), SUBSYSTEM_KIND.to_owned());
+        }
+    }
+    let root_collections = collections(&root);
+    let class_by_kind = root_collections
+        .iter()
         .map(|collection| {
             let kind = kind_of_class(&collection.class)
                 .with_context(|| format!("bootstrap has no metadata class {}", collection.class))?;
-            Ok((kind, collection.class))
+            Ok((kind, collection.class.clone()))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     for (kind, objects) in root_facts.children {
@@ -325,6 +351,23 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             let (header, flags) = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => {
                     (decoded_header(&kind, blob, &context)?, (0, 0))
+                }
+                SUBSYSTEM_KIND => {
+                    let index = crate::restructure::caches::registry::initial_class(
+                        &mut classes,
+                        class_by_kind
+                            .get(SUBSYSTEM_KIND)
+                            .context("root has no subsystem class")?,
+                    )?;
+                    for node in subsystem_nodes.iter().filter(|node| node.root == object) {
+                        let model = registry_only_headers
+                            .remove(&node.id)
+                            .and_then(|verified| verified.subsystem)
+                            .context("subsystem lacks complete verified descriptor")?;
+                        records.push(subsystems::record(node, &model, index));
+                        subsystem_owners.push(model);
+                    }
+                    continue;
                 }
                 kind if registry_only::verified_kind(kind) => {
                     let verified = registry_only_headers
@@ -629,6 +672,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         &mut service,
         &consumed,
     )?;
+    subsystems::add(&mut service, &subsystem_owners, &root_collections)?;
     forms::order_properties(
         &mut service,
         &records,
@@ -636,6 +680,10 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             .iter()
             .map(|(_, facts, _)| facts.uuid.as_str())
             .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+            .collect(),
+        &subsystem_owners
+            .iter()
+            .map(|node| node.header.uuid.as_str())
             .collect(),
         &command_group_owners
             .iter()

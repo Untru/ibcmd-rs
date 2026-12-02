@@ -26,6 +26,8 @@ mod generated_types;
 mod registry_identity;
 #[path = "bootstrap/registry_only.rs"]
 mod registry_only;
+#[path = "bootstrap/subsystems.rs"]
+mod subsystems;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -335,6 +337,16 @@ fn member_source_input(
     }
     if let Some(mode) = members.filter_criteria {
         filter_criteria::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if members.subsystems {
+        subsystems::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            members.subsystem_composition,
+        );
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1744,6 +1756,8 @@ struct MemberSource {
     common_command_cohort: Option<bool>,
     command_module: bool,
     filter_criteria: Option<filter_criteria::Mode>,
+    subsystems: bool,
+    subsystem_composition: bool,
 }
 
 #[test]

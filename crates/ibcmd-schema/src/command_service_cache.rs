@@ -26,6 +26,11 @@ pub const PICTURE: TypedProperty = TypedProperty {
     id: "14",
     class: "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1",
 };
+/// Subsystem picture property in the shared help-properties map.
+pub const SUBSYSTEM_PICTURE: TypedProperty = TypedProperty {
+    id: "12",
+    class: PICTURE.class,
+};
 pub const REPRESENTATION: TypedProperty = TypedProperty {
     id: "17",
     class: "2338bb67-ff6b-45a0-be57-3f002f7cbfa4",

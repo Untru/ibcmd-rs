@@ -58,6 +58,7 @@ pub const CLASS_ORDER: &[&str] = &[
 // Native controls establish the filter class's order specifically in this
 // complete initial inventory; existing cache sections may have other kinds.
 const INITIAL_CLASS_ORDER: &[&str] = &[
+    ibcmd_restructure::service_cache::SUBSYSTEM_KIND,
     ibcmd_restructure::service_cache::filter_service_cache::KIND,
     "Catalog",
     "Document",

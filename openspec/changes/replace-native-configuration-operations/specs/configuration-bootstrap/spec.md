@@ -237,3 +237,21 @@ remain unchanged.
 - **THEN** the complete reader, native-layout validator and bootstrap planner reject it before publication
 - **AND** both slots come from the group framing schema, including the declared prefix offset
 - **AND** valid empty, multilingual and escaped-quote localized records remain admitted under the native and explicit source envelopes
+
+### Requirement: Reconstruct initial subsystem trees
+
+Initial configuration publication SHALL bind every nested subsystem to the
+declared parent before resolving references. All subsystem descriptors SHALL
+be reconstructed using the complete closed source graph; duplicate owners,
+missing children, invalid names and unclassified assets SHALL fail before
+publication. Registry flags, membership, single-command declarations,
+picture properties and localized explanations SHALL be derived from that
+graph and the native service cache layout.
+
+#### Scenario: Subsystem with nested subsystems and a referenced catalog
+
+- **GIVEN** a valid configuration with top-level and nested subsystems
+- **WHEN** the portable first-apply planner constructs the service inventory
+- **THEN** the registry encodes each actual owner and interface/help flags
+- **AND** all subsystem membership, picture and explanation cache entries are generated from the descriptors
+- **AND** the declared command-interface asset is preserved through its complete typed reader
