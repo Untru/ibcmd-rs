@@ -13,8 +13,9 @@ build what else they need in the system temporary directory. Before merge,
 `Offline matrix (Windows)` round trip. No Linux round-trip or release build
 runs as part of this PR gate. Full-matrix test builds keep line tables only
 (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). The focused runner omits debug
-information for workspace packages only, preserving the dependency-cache
-profile and debug assertions.
+information for workspace packages only and keeps debug assertions and
+overflow checks enabled. It uses the COFF linker from the pinned Rust
+toolchain and optimized hashing and compression dependencies.
 
 On pushes to master and manual runs, the full offline matrix uses Linux
 x86-64 and ARM64, Windows and macOS ARM64. Its test commands include:
@@ -31,7 +32,9 @@ focused comparison locally. The full hosted matrix also checks native
 micro-corpus parity and audits each release-shaped binary (including
 GLIBC on Linux, SBOM, the release boundary and packaging). Its Windows
 lane validates the corpus with both PowerShell editions. Only master
-writes the shared matrix Cargo caches; the PR job restores them. For a
+writes the shared matrix Cargo caches. A parallel `Focused cache seed
+(Windows)` job on pushes to master builds and verifies the focused profile
+and saves its separate cache; PRs may restore it but never save it. For a
 controlled benchmark, add the `ci:cold-cache` label before opening the PR
 or pushing its next commit. The required Windows job is unchanged, and an
 additional Windows cold-cache job runs the same target with fresh Cargo

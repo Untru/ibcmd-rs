@@ -120,15 +120,15 @@ jobs:
         run: cargo clippy --locked --workspace --exclude ibcmd-rs --all-targets -- -D warnings
 
   offline-matrix:
-    if: github.event_name == 'pull_request'
-    name: Offline matrix (${{ matrix.name }})
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    name: ${{ github.event_name == 'pull_request' && format('Offline matrix ({0})', matrix.name) || 'Focused cache seed (Windows)' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # An opt-in benchmark adds a second job; the required Windows job
         # always runs with the normal cache policy, even on labelled PRs.
-        name: ${{ contains(github.event.pull_request.labels.*.name, 'ci:cold-cache') && fromJSON('["Windows", "Windows cold-cache"]') || fromJSON('["Windows"]') }}
+        name: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:cold-cache') && fromJSON('["Windows", "Windows cold-cache"]') || fromJSON('["Windows"]') }}
         os: [windows-latest]
         target: [x86_64-pc-windows-msvc]
     steps:
@@ -146,9 +146,11 @@ jobs:
         id: cargo-cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Reuse the ABI-specific cache previously written by offline-matrix.
-          shared-key: abi-v1-${{ matrix.os }}-${{ matrix.target }}-offline-matrix
-          save-if: false
+          # The focused COFF linker/profile has its own cache namespace;
+          # restoring the full-matrix MSVC link artifacts proved slower
+          # than a cold build. Only a successful trusted master seed saves.
+          shared-key: pr-round-trip-lld-v1-${{ matrix.os }}-${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - name: Isolate cold Cargo paths
         if: matrix.name == 'Windows cold-cache'
         shell: pwsh
@@ -189,9 +191,9 @@ jobs:
             "Dependency fetch: $([math]::Round($fetch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
             if ($code -eq 0) {
               $env:CARGO_NET_OFFLINE = 'true'
-              # Keep the upstream dependency profile compatible with the
-              # trusted full-matrix cache. Only local workspace crates omit
-              # debug info; assertions and all runtime checks remain enabled.
+              # Only local workspace crates omit debug info; assertions and
+              # all runtime checks remain enabled. The focused profile is
+              # distinct from the full-matrix cache.
               $metadata = cargo metadata --locked --offline --no-deps --format-version 1
               if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate workspace packages' }
               $workspace = $metadata | ConvertFrom-Json

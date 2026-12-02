@@ -58,9 +58,9 @@ class EventRoutingTests(unittest.TestCase):
         jobs = dict(zip(blocks[1::2], blocks[2::2]))
         focused = jobs["offline-matrix"]
         full = jobs["offline-full"]
-        self.assertIn("if: github.event_name == 'pull_request'", focused)
-        self.assertIn("name: Offline matrix (${{ matrix.name }})", focused)
-        modes = re.search(r"name: \$\{\{ contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:cold-cache'\) && fromJSON\('([^']+)'\) \|\| fromJSON\('([^']+)'\) \}\}", focused)
+        self.assertIn("if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')", focused)
+        self.assertIn("name: ${{ github.event_name == 'pull_request' && format('Offline matrix ({0})', matrix.name) || 'Focused cache seed (Windows)' }}", focused)
+        modes = re.search(r"name: \$\{\{ github\.event_name == 'pull_request' && contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:cold-cache'\) && fromJSON\('([^']+)'\) \|\| fromJSON\('([^']+)'\) \}\}", focused)
         self.assertIsNotNone(modes, "only explicitly labelled PRs may add a cold-cache run")
         self.assertEqual(json.loads(modes[2]), ["Windows"])
         self.assertEqual(json.loads(modes[1]), ["Windows", "Windows cold-cache"])
@@ -88,7 +88,8 @@ class EventRoutingTests(unittest.TestCase):
         self.assertRegex(focused, r"- name: Isolate cold Cargo paths\s+if: matrix\.name == 'Windows cold-cache'")
         self.assertIn("CARGO_HOME=", focused)
         self.assertIn("CARGO_TARGET_DIR=", focused)
-        self.assertIn("save-if: false", focused)
+        self.assertIn("save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}", focused)
+        self.assertIn("shared-key: pr-round-trip-lld-v1-${{ matrix.os }}-${{ matrix.target }}", focused)
 
 
 if __name__ == "__main__":
