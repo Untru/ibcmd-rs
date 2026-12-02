@@ -96,6 +96,62 @@ pub(super) fn has_job_image(
     Ok(ready)
 }
 
+/// A query-only kernel proof to discard an asynchronous sample, not to
+/// authorize a listener. The caller must take a wholly fresh census pair.
+pub(super) fn is_new_job_image(
+    pid: u32,
+    census_completed: u64,
+    job: &super::quarantine::BootstrapJob,
+    image: &std::path::Path,
+) -> Result<bool> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+    };
+
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return Ok(false);
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let raw = handle.as_raw_handle();
+    if unsafe { GetProcessId(raw) } != pid
+        || unsafe { WaitForSingleObject(raw, 0) } != WAIT_TIMEOUT
+        || !job.contains(raw)?
+    {
+        return Ok(false);
+    }
+    let [mut birth, mut end, mut kernel, mut user, mut observed] = [FILETIME::default(); 5];
+    if unsafe { GetProcessTimes(raw, &mut birth, &mut end, &mut kernel, &mut user) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("query new listener birth");
+    }
+    unsafe { GetSystemTimePreciseAsFileTime(&mut observed) };
+    let ticks =
+        |value: FILETIME| (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime);
+    if !(census_completed < ticks(birth) && ticks(birth) <= ticks(observed)) {
+        return Ok(false);
+    }
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &mut length) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("query new listener image");
+    }
+    let path = String::from_utf16(&path[..length as usize])?;
+    Ok(image
+        .as_os_str()
+        .eq_ignore_ascii_case(std::ffi::OsStr::new(&path))
+        && unsafe { WaitForSingleObject(raw, 0) } == WAIT_TIMEOUT)
+}
+
 fn owner_table(family: u32) -> Result<Vec<u32>> {
     let mut size = 16 * 1024u32;
     for _ in 0..4 {

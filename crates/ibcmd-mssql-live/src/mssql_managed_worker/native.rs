@@ -213,6 +213,8 @@ struct ShutdownCensus {
     owned: Vec<CensusIdentity>,
     foreign: Vec<ForeignProcessFact>,
     listeners: Vec<Listener>,
+    #[serde(default)]
+    cim_completed: Option<u64>,
 }
 
 fn require_census_observer(
@@ -318,19 +320,24 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
 }
 
 fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool) -> String {
-    let (processes, listeners) = if native_tcp {
+    let (processes, listeners, timestamp, receipt) = if native_tcp {
         (
             "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine -OperationTimeoutSec 10",
             "@()",
+            "$cimCompleted=[DateTime]::UtcNow.ToFileTimeUtc();",
+            "cim_completed=$cimCompleted;",
         )
     } else {
         (
             "Get-CimInstance Win32_Process -OperationTimeoutSec 10",
             "@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(__PORTS__)} | Select-Object -First 513)",
+            "",
+            "",
         )
     };
     r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $all=@(__PROCESS_QUERY__ | Select-Object -First 4097); if($all.Count -gt 4096){throw 'cold census bound'}
+__CIM_TIMESTAMP__
 $listeners=__LISTENER_QUERY__; if($listeners.Count -gt 512){throw 'cold listener bound'}
 $ids=[Collections.Generic.HashSet[uint32]]::new(); foreach($id in @(__SEEDS__)){[void]$ids.Add([uint32]$id)}
 do{$n=$ids.Count; foreach($p in $all){if($ids.Contains([uint32]$p.ParentProcessId)){[void]$ids.Add([uint32]$p.ProcessId)}}}while($n -ne $ids.Count)
@@ -354,7 +361,9 @@ foreach($p in $all){
 $sha.Dispose()
 $ls=@($listeners|ForEach-Object{@{port=[uint16]$_.LocalPort;pid=[uint32]$_.OwningProcess}})
 if(!$observer){throw 'cold original observer missing'}
-ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress"#
+ConvertTo-Json -InputObject @{__CIM_RECEIPT__observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress"#
+    .replace("__CIM_TIMESTAMP__", timestamp)
+    .replace("__CIM_RECEIPT__", receipt)
     .replace("__PROCESS_QUERY__", processes)
     .replace("__LISTENER_QUERY__", listeners)
     .replace("__ROOT__", root).replace("__SEEDS__", seeds).replace("__PORTS__", ports)
@@ -1219,10 +1228,14 @@ impl NativeRuntime {
     }
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
-        self.collect_census(None)
+        self.collect_census(None)?
+            .context("missing original shutdown census")
     }
 
-    fn collect_census(&mut self, native_ports: Option<&[u16]>) -> Result<Vec<CensusIdentity>> {
+    fn collect_census(
+        &mut self,
+        native_ports: Option<&[u16]>,
+    ) -> Result<Option<Vec<CensusIdentity>>> {
         let root = self.binding.root.to_string_lossy().replace('\'', "''");
         let seeds: BTreeSet<_> = self
             .agent
@@ -1276,23 +1289,81 @@ impl NativeRuntime {
                     .context("original observer binding absent")?,
             )?;
             if let Some(ports) = native_ports {
-                if !census.listeners.is_empty() {
-                    bail!("unexpected shell listeners alongside native TCP census");
+                if !census.listeners.is_empty()
+                    || !census
+                        .cim_completed
+                        .is_some_and(|time| time > census.observer.identity.birth_filetime)
+                {
+                    bail!("invalid original native CIM/TCP census receipt");
                 }
                 census.listeners = self.endpoint_listeners(ports)?;
+            } else if census.cim_completed.is_some() {
+                bail!("unexpected native CIM timestamp in shutdown census receipt");
             }
-            require_shutdown_census(&census, &seeds)?;
             self.collectors
                 .get_mut(original_index)
                 .context("original census collector lost")?
                 .require_command_current()?;
-            Ok(census.owned)
+            #[cfg(windows)]
+            if native_ports.is_some()
+                && !self.authenticated_boundary
+                && self.startup_deadline.is_some()
+                && self.startup_tcp_observation_raced(&mut census, &seeds)?
+            {
+                return Ok(None);
+            }
+            require_shutdown_census(&census, &seeds)?;
+            Ok(Some(census.owned))
         })();
         if result.is_err() {
             self.failed = true;
         }
         result
     }
+    #[cfg(windows)]
+    fn startup_tcp_observation_raced(
+        &self,
+        census: &mut ShutdownCensus,
+        seeds: &BTreeSet<u32>,
+    ) -> Result<bool> {
+        let missing: BTreeSet<_> = census
+            .listeners
+            .iter()
+            .filter(|listener| {
+                listener.pid != census.observer.identity.pid
+                    && !census.owned.iter().any(|row| row.pid == listener.pid)
+                    && !census.foreign.iter().any(|row| row.pid == listener.pid)
+            })
+            .map(|listener| listener.pid)
+            .collect();
+        let [pid] = missing.iter().copied().collect::<Vec<_>>()[..] else {
+            return Ok(false);
+        };
+        let protected = self.protected.as_ref().context("protected owner absent")?;
+        let completed = census.cim_completed.context("native CIM receipt missing")?;
+        if census
+            .listeners
+            .iter()
+            .filter(|listener| listener.pid == pid)
+            .any(|listener| {
+                !(self.options.worker_first..=self.options.worker_last).contains(&listener.port)
+            })
+            || !listeners::is_new_job_image(
+                pid,
+                completed,
+                &protected.job,
+                &self.options.platform_bin.join("dbda.exe"),
+            )?
+        {
+            return Ok(false);
+        }
+        // Only a born-after-CIM helper is absent. Any independent refusal
+        // in the original census still taints the lifetime.
+        census.listeners.retain(|listener| listener.pid != pid);
+        require_shutdown_census(census, seeds)?;
+        Ok(true)
+    }
+
     fn is_shutdown_member(&self, row: &CensusIdentity) -> bool {
         row.pid == self.binding.agent.pid
             || row.pid == self.binding.ras.pid
@@ -1719,9 +1790,22 @@ impl NativeRuntime {
         // Each process observation retains its original PowerShell receipt.
         // On 2342, query both TCP families immediately after each independent
         // process snapshot. Any listener absent from that owned snapshot fails.
-        let first = self.collect_census(native_tcp)?;
-        let listeners = self.endpoint_listeners(&ports)?;
-        let second = self.collect_census(native_tcp)?;
+        let mut observations = None;
+        for _ in 0..2 {
+            let Some(first) = self.collect_census(native_tcp)? else {
+                continue;
+            };
+            let listeners = self.endpoint_listeners(&ports)?;
+            let Some(second) = self.collect_census(native_tcp)? else {
+                continue;
+            };
+            observations = Some((first, listeners, second));
+            break;
+        }
+        let Some((first, listeners, second)) = observations else {
+            self.failed = true;
+            bail!("protected startup listener crossed both original CIM attempts; no RAC command");
+        };
         let result = (|| -> Result<bool> {
             for (anchor, expected) in [
                 (&mut self.agent, &self.binding.agent),
@@ -2752,6 +2836,7 @@ mod tests {
             command: format!("{name} original"),
         };
         let mut census = ShutdownCensus {
+            cim_completed: None,
             observer: CensusObserverRow {
                 identity: full(20, 1, "pwsh.exe"),
             },
@@ -2799,6 +2884,8 @@ mod tests {
         assert!(script.contains("command_sha256="));
         assert!(!script.contains("Name -in"));
         let native_tcp = shutdown_census_script("C:\\owned", "10,11", "7540,7545", true);
+        assert!(native_tcp.contains("cim_completed=$cimCompleted"));
+        assert!(!script.contains("cim_completed"));
         assert!(native_tcp.contains("$listeners=@()"));
         assert!(!native_tcp.contains("Get-NetTCPConnection"));
         assert!(native_tcp.contains("CreationDate,ExecutablePath,CommandLine"));
