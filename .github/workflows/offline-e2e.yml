@@ -53,11 +53,14 @@ jobs:
           npx --yes @fission-ai/openspec@1.6.0 validate add-selected-cf-extract --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate implement-edt-project-conversion --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-edt-import --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate select-dcs-empty-picture-profile --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate select-chart-series-name-profile --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-issue-self-service --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate enable-extension-apply-851150 --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-extension-restructuring --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-standalone-apply-oracle --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate enforce-mssql-import-2019 --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate capture-scoped-native-sql --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-pr-round-trip-gate --strict --no-interactive
 
   quality:
@@ -137,6 +140,10 @@ jobs:
       - name: Select a physical temporary directory
         shell: pwsh
         run: ./scripts/select-ci-temp.ps1
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -312,6 +319,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Test strict SQL trace tools without a database
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
+
   offline-full:
     if: github.event_name != 'pull_request'
     name: Full offline matrix (${{ matrix.name }})
@@ -373,6 +386,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Test strict SQL trace tools without a database
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
 
       - name: Enable all full-matrix lanes
         id: scope
