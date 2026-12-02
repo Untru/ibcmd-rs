@@ -30,9 +30,9 @@ use super::{
     StorageTableManifest, build_bulk_stage_prepare_sql, bulk_stage_paths,
     bulk_stage_rows_file_needed, bulk_stage_table_name, command_interface_body_suffix,
     infer_common_module_text_path, mssql_compile_axes_from_metadata_xml, pack_module_body_source,
-    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation,
-    resolve_sqlcmd_password, run_bulk_stage, source_module_body_path,
-    source_xml_version_from_bytes, stage_sql, storage_table_stats, write_bulk_stage_rows,
+    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation, run_bulk_stage,
+    source_module_body_path, source_xml_version_from_bytes, storage_table_stats,
+    write_bulk_stage_rows,
 };
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
@@ -1637,6 +1637,8 @@ pub fn empty_stage_summary(report: &EmptyStageAuditReport) -> String {
 /// ConfigSave through the bulk path, with no read of the target's Config.
 pub(super) fn stage_source_objects_base_free(
     args: &MssqlStageSourceObjectsArgs,
+    sql_override: Option<crate::sql::SqlExec>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
     if !args.replace_config_save {
@@ -1720,20 +1722,10 @@ pub(super) fn stage_source_objects_base_free(
     // a missing password stops the stage before any file is written.
     let sql = if args.script_only {
         None
+    } else if let Some(sql) = sql_override {
+        Some(sql)
     } else {
-        let sql_password = resolve_sqlcmd_password(
-            args.sql_user.as_deref(),
-            args.sql_pwd.as_deref(),
-            &args.sql_pwd_env,
-        );
-        Some(stage_sql(
-            args.sqlcmd.as_deref(),
-            args.bcp_executable.as_deref(),
-            &args.server,
-            args.sql_user.as_deref(),
-            sql_password.as_deref(),
-            &args.sql_pwd_env,
-        )?)
+        Some(super::source_stage_sql(args)?)
     };
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
@@ -1759,13 +1751,14 @@ pub(super) fn stage_source_objects_base_free(
     }
     fs::write(&prepare_path, build_bulk_stage_prepare_sql(&table))
         .with_context(|| format!("failed to write {}", prepare_path.display()))?;
+    let statements = build_base_free_bulk_stage_apply_sql(
+        &args.database,
+        &table,
+        super::bulk_stage_part_count(&bulk),
+    );
     fs::write(
         &apply_path,
-        build_base_free_bulk_stage_apply_sql(
-            &args.database,
-            &table,
-            super::bulk_stage_part_count(&bulk),
-        ),
+        super::import_guard::protect(snapshot, &args.database, &table, &bulk, statements)?,
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
 

@@ -1,5 +1,5 @@
 use crate::DictionaryError;
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 pub(crate) struct Property {
     pub(crate) line: usize,
@@ -7,12 +7,17 @@ pub(crate) struct Property {
     pub(crate) value: String,
 }
 
+pub(crate) fn normalize(text: &str) -> Cow<'_, str> {
+    let text = text.trim_start_matches('\u{feff}');
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, DictionaryError> {
     let mut properties = Vec::new();
-    let text = text
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
     let mut lines = text.lines().enumerate();
     while let Some((number, raw)) = lines.next() {
         let line = raw.trim_start_matches(is_separator_space);
@@ -20,9 +25,10 @@ pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, Dictionary
             continue;
         }
         let number = number + 1;
-        let mut logical_line = line.to_owned();
-        while has_continuation(&logical_line) {
-            logical_line.pop();
+        let mut natural_line = line;
+        let mut logical_line = String::new();
+        while has_continuation(natural_line) {
+            logical_line.push_str(&natural_line[..natural_line.len() - 1]);
             let Some((_, next)) = lines.next() else {
                 return Err(DictionaryError::at(
                     path,
@@ -30,8 +36,9 @@ pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, Dictionary
                     "unterminated line continuation",
                 ));
             };
-            logical_line.push_str(next.trim_start_matches(is_separator_space));
+            natural_line = next.trim_start_matches(is_separator_space);
         }
+        logical_line.push_str(natural_line);
         let (key, value) = split_property(&logical_line);
         let key = unescape(key).map_err(|reason| DictionaryError::at(path, number, reason))?;
         let value = unescape(value).map_err(|reason| DictionaryError::at(path, number, reason))?;
@@ -47,7 +54,7 @@ pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Property>, Dictionary
     Ok(properties)
 }
 
-fn is_separator_space(c: char) -> bool {
+pub(crate) fn is_separator_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\u{c}')
 }
 

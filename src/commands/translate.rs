@@ -1,6 +1,8 @@
 //! Offline command boundary shared by source translation and the archive compiler.
 
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     fmt, fs,
     path::{Path, PathBuf},
 };
@@ -8,16 +10,22 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgGroup, Args, ValueEnum};
 use ibcmd_core::artifact::ProfileId;
-use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
+use ibcmd_edt::{
+    TranslationResourceKind, TranslationSourceFormat, edt_project_intent, translation_resource,
+};
 use ibcmd_translation::{
-    DictionaryLocation, DictionaryProject, Domain, Inventory, KeyCase, Lookup, ModelTreeInput,
-    ModelTreeOptions, NstrOptions, Outcome, PreviewEntry, PreviewOptions, PreviewStatus, Storage,
-    StoragePreferences, TranslationLocation, apply_xml_translations, preview, resolve,
-    translate_model_trees, translate_nstr, validate_interface_languages,
+    DictionaryLocation, DictionaryProject, Domain, InterfacePart, InterfaceSelection, Inventory,
+    KeyCase, Lookup, ModelTreeInput, ModelTreeOptions, NstrOptions, Outcome, PreviewEntry,
+    PreviewOptions, PreviewStatus, Storage, StoragePreferences, TranslationLocation,
+    apply_xml_translations, preview_interface, resolve, translate_model_trees, translate_nstr,
+    validate_interface_languages,
 };
 use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
-    source_tree::{ReaderLimits, SourceEntry, SourceTree, SourceTreeWriter},
+    metadata::{PackageIntent, inspect_package_intent},
+    source_tree::{
+        ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, SourceTreeWriter,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +45,7 @@ pub enum SourceFormat {
 }
 
 impl SourceFormat {
-    fn engine(self) -> TranslationSourceFormat {
+    pub(crate) fn engine(self) -> TranslationSourceFormat {
         match self {
             Self::Xml => TranslationSourceFormat::DesignerXml,
             Self::Edt => TranslationSourceFormat::Edt,
@@ -72,36 +80,75 @@ impl TranslationMode {
 #[command(group(ArgGroup::new("translation-action").required(true).args(["dry_run", "output", "build"])))]
 pub struct TranslateArgs {
     /// EDT project or hierarchical Designer XML source tree.
-    pub input: PathBuf,
-    #[arg(long, value_enum)]
-    pub source_format: SourceFormat,
+    #[arg(
+        required_unless_present = "translation_profile",
+        conflicts_with = "translation_profile"
+    )]
+    pub input: Option<PathBuf>,
+    /// Translation profile ID from ibcmd-rs.toml.
+    #[arg(long, value_name = "ID")]
+    pub translation_profile: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        required_unless_present = "translation_profile",
+        conflicts_with = "translation_profile"
+    )]
+    pub source_format: Option<SourceFormat>,
     /// Exact bundled profile, such as xml-2.21 or edt-2025.2.3-xml-2.21.
-    #[arg(long)]
-    pub source_profile: String,
-    #[arg(long, value_enum)]
-    pub mode: TranslationMode,
-    #[arg(long)]
-    pub source_language: String,
-    /// Repeat for multiple target languages in interface mode.
-    #[arg(long = "target-language", required = true)]
+    #[arg(
+        long,
+        required_unless_present = "translation_profile",
+        conflicts_with = "translation_profile"
+    )]
+    pub source_profile: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        required_unless_present = "translation_profile",
+        conflicts_with = "translation_profile"
+    )]
+    pub mode: Option<TranslationMode>,
+    #[arg(
+        long,
+        required_unless_present = "translation_profile",
+        conflicts_with = "translation_profile"
+    )]
+    pub source_language: Option<String>,
+    /// Repeat for multiple interface targets or to select targets from a saved profile.
+    #[arg(
+        long = "target-language",
+        required_unless_present = "translation_profile"
+    )]
     pub target_languages: Vec<String>,
+    /// Select captions and/or nstr for one target. Repeat for other languages.
+    #[arg(
+        long = "interface-parts",
+        value_name = "LANG=PART[,PART]",
+        conflicts_with = "translation_profile"
+    )]
+    pub interface_parts: Vec<String>,
     /// Dictionary project. Repeat in lookup order, highest priority first.
-    #[arg(long = "dictionary-project", required = true)]
+    #[arg(
+        long = "dictionary-project",
+        required_unless_present = "translation_profile",
+        conflicts_with = "translation_profile"
+    )]
     pub dictionary_projects: Vec<PathBuf>,
     /// Dictionary owner name, when it differs from the source configuration name.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "translation_profile")]
     pub owner: Option<String>,
     /// Base configuration source in the same format, for an extension.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "translation_profile")]
     pub base: Option<PathBuf>,
     /// Dictionary owner name for inherited translations from --base.
     #[arg(long, requires = "base")]
     pub base_owner: Option<String>,
     /// Logical path prefix to translate. May be repeated.
-    #[arg(long = "scope")]
+    #[arg(long = "scope", conflicts_with = "translation_profile")]
     pub scopes: Vec<String>,
     /// Match dictionary text keys regardless of case.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "translation_profile")]
     pub folded_keys: bool,
     /// Report the plan without writing files.
     #[arg(long)]
@@ -123,11 +170,102 @@ pub struct TranslateArgs {
     pub json: bool,
 }
 
+pub(crate) struct TranslationInput {
+    pub(crate) input: PathBuf,
+    pub(crate) source_format: SourceFormat,
+    pub(crate) source_profile: String,
+    pub(crate) mode: TranslationMode,
+    pub(crate) source_language: String,
+    pub(crate) target_languages: Vec<String>,
+    pub(crate) selection: InterfaceSelection,
+    pub(crate) dictionary_projects: Vec<PathBuf>,
+    pub(crate) owner: Option<String>,
+    pub(crate) base: Option<PathBuf>,
+    pub(crate) base_owner: Option<String>,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) folded_keys: bool,
+}
+
+pub(crate) fn interface_selection(
+    mode: TranslationMode,
+    source_language: &str,
+    targets: &[String],
+    rules: BTreeMap<String, Vec<InterfacePart>>,
+) -> Result<InterfaceSelection> {
+    if mode == TranslationMode::Model {
+        ensure!(
+            rules.is_empty(),
+            "interface parts cannot be used in model mode"
+        );
+        ensure!(
+            source_language.eq_ignore_ascii_case("ru")
+                && matches!(targets, [target] if target.eq_ignore_ascii_case("en")),
+            "model mode supports Russian to English (ru to en) with exactly one target"
+        );
+    }
+    InterfaceSelection::new(targets, rules).map_err(anyhow::Error::msg)
+}
+
+impl TranslateArgs {
+    fn resolve_input(&self) -> Result<TranslationInput> {
+        if let Some(id) = &self.translation_profile {
+            let settings = crate::settings::Settings::load(None)?;
+            return crate::translation_preview::load_profiles(&settings)?
+                .remove(id)
+                .with_context(|| format!("unknown translation profile {id:?}"))?
+                .into_input(&self.target_languages);
+        }
+
+        let mode = self.mode.context("translation mode is required")?;
+        let source_language = self
+            .source_language
+            .clone()
+            .context("source language is required")?;
+        let mut rules = BTreeMap::new();
+        for rule in &self.interface_parts {
+            let (language, parts) = rule
+                .split_once('=')
+                .with_context(|| format!("expected LANG=PART[,PART] in {rule:?}"))?;
+            let parts = parts
+                .split(',')
+                .map(|part| part.parse::<InterfacePart>().map_err(anyhow::Error::msg))
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                rules.insert(language.to_ascii_lowercase(), parts).is_none(),
+                "duplicate interface parts for language {language:?}"
+            );
+        }
+        let selection = interface_selection(mode, &source_language, &self.target_languages, rules)?;
+        Ok(TranslationInput {
+            input: self
+                .input
+                .clone()
+                .context("translation input path is required")?,
+            source_format: self.source_format.context("source format is required")?,
+            source_profile: self
+                .source_profile
+                .clone()
+                .context("source profile is required")?,
+            mode,
+            source_language,
+            target_languages: self.target_languages.clone(),
+            selection,
+            dictionary_projects: self.dictionary_projects.clone(),
+            owner: self.owner.clone(),
+            base: self.base.clone(),
+            base_owner: self.base_owner.clone(),
+            scopes: self.scopes.clone(),
+            folded_keys: self.folded_keys,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct TranslationReport {
     pub schema_version: u32,
     pub ok: bool,
-    pub mode: TranslationMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<TranslationMode>,
     pub strict: bool,
     pub published: Option<PathBuf>,
     pub inventory: Option<Inventory>,
@@ -170,96 +308,99 @@ pub fn run(args: &TranslateArgs) -> TranslationReport {
 }
 
 fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<Option<PathBuf>> {
+    let input = args.resolve_input()?;
+    report.mode = Some(input.mode);
     let requested_destination = args.output.as_ref().or(args.build.as_ref());
     let publication = requested_destination
         .map(|path| {
             validate_destination(
                 path,
-                &args.input,
-                args.base.as_deref(),
-                &args.dictionary_projects,
+                &input.input,
+                input.base.as_deref(),
+                &input.dictionary_projects,
             )
         })
         .transpose()?;
-    ensure!(
-        args.mode != TranslationMode::Model || args.target_languages.len() == 1,
-        "model mode requires exactly one target language"
-    );
-    if args.mode == TranslationMode::Model {
+    let scope_paths = input
+        .scopes
+        .iter()
+        .map(SourcePath::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let scopes = scope_paths
+        .iter()
+        .map(SourcePath::as_str)
+        .collect::<Vec<_>>();
+    let profile = SourceProfile::read(input.source_format, &input.source_profile)?;
+    let tree = read_tree(input.source_format, &input.input)?;
+    profile.validate(input.source_format, &tree)?;
+    if input.base.is_some() && input.source_format == SourceFormat::Xml {
         ensure!(
-            args.source_language.eq_ignore_ascii_case("ru")
-                && args.target_languages[0].eq_ignore_ascii_case("en"),
-            "model mode supports Russian to English (ru to en)"
+            is_extension_source(input.source_format, &tree)?,
+            "--base requires a configuration extension source"
         );
     }
-    for scope in &args.scopes {
-        ibcmd_xml::source_tree::SourcePath::new(scope)?;
-    }
-    let profile = SourceProfile::read(args.source_format, &args.source_profile)?;
-    let tree = read_tree(args.source_format, &args.input)?;
-    profile.validate(args.source_format, &tree)?;
-    let owner = owner_name(args.source_format, &tree, args.owner.as_deref())?;
-    let base = args
+    let owner = owner_name(input.source_format, &tree, input.owner.as_deref())?;
+    let base = input
         .base
         .as_ref()
         .map(|path| {
-            let tree = read_tree(args.source_format, path)?;
-            profile.validate(args.source_format, &tree)?;
+            let tree = read_tree(input.source_format, path)?;
+            profile.validate(input.source_format, &tree)?;
             Ok::<_, anyhow::Error>(tree)
         })
         .transpose()?;
-    if args.source_format == SourceFormat::Edt {
+    if input.source_format == SourceFormat::Edt {
         validate_edt_base(&tree, base.as_ref(), args.build.is_some())?;
     }
     let base_owner = base
         .as_ref()
-        .map(|tree| owner_name(args.source_format, tree, args.base_owner.as_deref()))
+        .map(|tree| owner_name(input.source_format, tree, input.base_owner.as_deref()))
         .transpose()?;
     let owners = [Some(owner.as_str()), base_owner.as_deref()]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    let targets = args
+    let targets = input
         .target_languages
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let scopes = args.scopes.iter().map(String::as_str).collect::<Vec<_>>();
-    let domain = args.mode.domain();
-    let preferences = StoragePreferences::read(&args.input)?;
+    let domain = input.mode.domain();
+    let preferences = StoragePreferences::read(&input.input)?;
     let storages = preferences.as_ref().map_or_else(
         || default_storages(domain),
         |value| value.for_domain(domain),
     );
-    let projects = args
+    let projects = input
         .dictionary_projects
         .iter()
         .map(|path| DictionaryProject::read(path, &owner))
         .collect::<Result<Vec<_>, _>>()?;
     let options = PreviewOptions {
-        format: args.source_format.engine(),
+        format: input.source_format.engine(),
         owners: &owners,
         domain,
-        source_language: &args.source_language,
+        source_language: &input.source_language,
         target_languages: &targets,
         storages,
-        key_case: if args.folded_keys {
+        key_case: if input.folded_keys {
             KeyCase::Folded
         } else {
             KeyCase::Exact
         },
         scopes: &scopes,
     };
-    let translated = match args.mode {
+    let translated = match input.mode {
         TranslationMode::Interface => {
-            let inventory = preview(&tree, &projects, &options).map_err(anyhow::Error::msg)?;
+            let inventory = preview_interface(&tree, &projects, &options, &input.selection)
+                .map_err(anyhow::Error::msg)?;
             check_inventory(args, report, inventory, None)?;
+            validate_interface_languages(&tree, base.as_ref(), &options)
+                .map_err(anyhow::Error::msg)?;
             if args.dry_run {
-                validate_interface_languages(&tree, base.as_ref(), &options)
-                    .map_err(anyhow::Error::msg)?;
                 return Ok(None);
             }
-            translate_interface(&tree, base.as_ref(), &projects, &options)?
+            translate_interface(&tree, base.as_ref(), &projects, &options, &input.selection)?
         }
         TranslationMode::Model => {
             let translated = translate_model(
@@ -276,7 +417,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             translated
         }
     };
-    let translated = if args.source_format == SourceFormat::Edt {
+    let translated = if input.source_format == SourceFormat::Edt {
         invalidate_edt_provenance(&tree, translated)?
     } else {
         translated
@@ -284,7 +425,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     let output = requested_destination.context("expected an output action")?;
     let destination = publication.context("expected a validated destination")?;
     if args.output.is_some() {
-        profile.validate(args.source_format, &translated)?;
+        profile.validate(input.source_format, &translated)?;
         SourceTreeWriter::publish_new(&translated, &destination)?;
         return Ok(Some(output.clone()));
     }
@@ -296,10 +437,10 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     let stage = TemporaryDirectory::new("translation")?;
     let staged_source = stage.path().join("source");
     SourceTreeWriter::publish_new(&translated, &staged_source)?;
-    let edt = if args.source_format == SourceFormat::Edt {
+    let edt = if input.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage(
             &staged_source,
-            &args.source_profile,
+            &input.source_profile,
         )?)
     } else {
         None
@@ -349,6 +490,11 @@ fn check_inventory(
     inventory: Inventory,
     writable_owner: Option<&str>,
 ) -> Result<()> {
+    let publication_blocker = inventory
+        .entries
+        .iter()
+        .find(|entry| entry.status == PreviewStatus::PublicationBlocked)
+        .and_then(|entry| entry.detail.clone());
     let blocked = inventory
         .entries
         .iter()
@@ -374,6 +520,9 @@ fn check_inventory(
         })
         .count();
     report.inventory = Some(inventory);
+    if let Some(detail) = publication_blocker {
+        bail!("{detail}");
+    }
     ensure!(
         blocked == 0,
         "translation blocked by {blocked} report entries"
@@ -389,6 +538,20 @@ fn translate_model(
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
 ) -> Result<SourceTree> {
+    let (inventory, trees) = plan_model(tree, base, projects, options)?;
+    check_inventory(args, report, inventory, Some(options.owners[0]))?;
+    trees
+        .into_iter()
+        .next()
+        .context("model translation produced no source tree")
+}
+
+pub(crate) fn plan_model(
+    tree: &SourceTree,
+    base: Option<(&str, &SourceTree)>,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+) -> Result<(Inventory, Vec<SourceTree>)> {
     let owner = options.owners[0];
     let mut inputs = vec![ModelTreeInput {
         owner,
@@ -415,6 +578,7 @@ fn translate_model(
     .map_err(anyhow::Error::msg)?;
     let mut inventory = Inventory {
         entries: Vec::new(),
+        interface_parts: None,
     };
     for change in result.changes {
         let resource = model_resource(options.format, &change.owner, &change.source_path)?;
@@ -487,6 +651,80 @@ fn translate_model(
             detail: Some(diagnostic.message),
         });
     }
+    let translated = result
+        .trees
+        .first()
+        .context("model translation produced no source tree")?;
+    let mut blocker = if let Some((owner, base)) = base {
+        let translated_base = result
+            .trees
+            .get(1)
+            .context("model translation produced no base tree")?;
+        if base == translated_base {
+            None
+        } else {
+            let path = base
+                .entries()
+                .iter()
+                .find(|entry| !contains_model_entry(translated_base, entry))
+                .or_else(|| {
+                    translated_base
+                        .entries()
+                        .iter()
+                        .find(|entry| !contains_model_entry(base, entry))
+                })
+                .context("model translation produced an unidentifiable base tree change")?
+                .path();
+            Some((
+                owner,
+                model_resource(options.format, owner, path)?,
+                path,
+                "model translation needs to modify --base, which is read-only".to_owned(),
+            ))
+        }
+    } else {
+        None
+    };
+    if blocker.is_none() && !options.scopes.is_empty() {
+        let root = match options.format {
+            TranslationSourceFormat::DesignerXml => SourceFormat::Xml.root_descriptor(),
+            TranslationSourceFormat::Edt => SourceFormat::Edt.root_descriptor(),
+        };
+        for entry in tree.entries() {
+            let path = entry.path();
+            if path.as_str() == root || contains_model_entry(translated, entry) {
+                continue;
+            }
+            let resource = model_resource(options.format, owner, path)?;
+            if !in_scope(&resource, options.scopes) {
+                blocker = Some((
+                    owner,
+                    resource,
+                    path,
+                    format!("model translation needs to modify {path} outside --scope"),
+                ));
+                break;
+            }
+        }
+    }
+    if let Some((owner, resource, path, detail)) = blocker {
+        inventory.entries.push(PreviewEntry {
+            location: TranslationLocation {
+                owner: owner.to_owned(),
+                resource,
+                key: None,
+                source_path: path.to_string(),
+                line: None,
+            },
+            target_language: Some("en".to_owned()),
+            source: None,
+            previous: None,
+            value: None,
+            status: PreviewStatus::PublicationBlocked,
+            dictionary: Vec::new(),
+            detail: Some(detail),
+        });
+    }
     inventory.entries.sort_by(|a, b| {
         let a = &a.location;
         let b = &b.location;
@@ -498,41 +736,14 @@ fn translate_model(
             &b.key,
         ))
     });
-    check_inventory(args, report, inventory, Some(owner))?;
-    let mut outputs = result.trees.into_iter();
-    let translated = outputs
-        .next()
-        .context("model translation produced no source tree")?;
-    if !args.dry_run {
-        if let Some((_, base)) = base {
-            ensure!(
-                outputs.next().as_ref() == Some(base),
-                "model translation needs to modify --base, which is read-only"
-            );
-        }
-        if !options.scopes.is_empty() {
-            for entry in tree.entries() {
-                if entry.path().as_str() == args.source_format.root_descriptor() {
-                    continue;
-                }
-                let unchanged = translated
-                    .entries()
-                    .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
-                    .ok()
-                    .is_some_and(|i| translated.entries()[i] == *entry);
-                ensure!(
-                    unchanged
-                        || in_scope(
-                            &model_resource(options.format, owner, entry.path())?,
-                            options.scopes
-                        ),
-                    "model translation needs to modify {} outside --scope",
-                    entry.path(),
-                );
-            }
-        }
-    }
-    Ok(translated)
+    Ok((inventory, result.trees))
+}
+
+fn contains_model_entry(tree: &SourceTree, entry: &SourceEntry) -> bool {
+    tree.entries()
+        .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
+        .ok()
+        .is_some_and(|index| tree.entries()[index] == *entry)
 }
 
 fn model_resource(
@@ -561,10 +772,32 @@ fn translate_interface(
     base: Option<&SourceTree>,
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
+    selection: &InterfaceSelection,
 ) -> Result<SourceTree> {
-    let xml = apply_xml_translations(tree, base, projects, options).map_err(anyhow::Error::msg)?;
-    let mut entries = Vec::with_capacity(xml.tree.entries().len());
-    for entry in xml.tree.entries() {
+    let captions = selection.targets_for(options.target_languages, InterfacePart::Captions);
+    let nstr = selection.targets_for(options.target_languages, InterfacePart::Nstr);
+    let tree = if captions.is_empty() {
+        Cow::Borrowed(tree)
+    } else {
+        let options = PreviewOptions {
+            target_languages: &captions,
+            ..*options
+        };
+        Cow::Owned(
+            apply_xml_translations(tree, base, projects, &options)
+                .map_err(anyhow::Error::msg)?
+                .tree,
+        )
+    };
+    if nstr.is_empty() {
+        return Ok(tree.into_owned());
+    }
+    let mut entries = Vec::with_capacity(tree.entries().len());
+    for entry in tree.entries() {
+        if entry.kind() != SourceKind::Module {
+            entries.push(entry.clone());
+            continue;
+        }
         let resource = translation_resource(options.format, options.owners[0], entry.path())?;
         let Some(resource) =
             resource.filter(|resource| resource.kind == TranslationResourceKind::Module)
@@ -585,7 +818,7 @@ fn translate_interface(
                 resource: path,
                 owners: options.owners,
                 source_language: options.source_language,
-                target_languages: options.target_languages,
+                target_languages: &nstr,
                 storages: options.storages,
                 key_case: options.key_case,
             },
@@ -647,7 +880,7 @@ pub(crate) fn owner_name(
         return Ok(name.to_owned());
     }
     if format == SourceFormat::Edt
-        && let Some(name) = eclipse_project_name(tree)?
+        && let Some(name) = edt_project_intent(tree)?.project_name
     {
         return Ok(name);
     }
@@ -679,58 +912,48 @@ fn element_text(element: &XmlElement) -> String {
         .collect::<String>()
 }
 
-fn eclipse_project_name(tree: &SourceTree) -> Result<Option<String>> {
-    let Some(project) = tree
-        .entries()
-        .iter()
-        .find(|entry| entry.path().as_str() == ".project")
-    else {
-        return Ok(None);
-    };
-    let document = XmlReader::from_slice(project.bytes())?;
-    let root = document.root();
-    ensure!(
-        root.name().local() == "projectDescription",
-        "invalid Eclipse project descriptor"
-    );
-    let name = element_text(child(root, "name").context("missing Eclipse project name")?);
-    ensure!(!name.trim().is_empty(), "Eclipse project name is empty");
-    Ok(Some(name))
+pub(crate) fn is_extension_source(format: SourceFormat, tree: &SourceTree) -> Result<bool> {
+    match format {
+        SourceFormat::Xml => {
+            let document = XmlReader::from_slice(entry(tree, format.root_descriptor())?.bytes())?;
+            Ok(inspect_package_intent(&document)? == Some(PackageIntent::Extension))
+        }
+        SourceFormat::Edt => {
+            let project = edt_project_intent(tree)?;
+            Ok(project.extension || project.extension_purpose)
+        }
+    }
 }
 
-// Bind the extension to the operator's explicit base before using inherited
-// dictionary values or letting the codec consume the original Eclipse controls.
-fn validate_edt_base(tree: &SourceTree, base: Option<&SourceTree>, building: bool) -> Result<()> {
-    const MANIFEST: &str = "DT-INF/PROJECT.PMF";
-    const PREFIX: &str = "Base-Project:";
-    let manifest = std::str::from_utf8(entry(tree, MANIFEST)?.bytes())?;
-    let mut bindings = manifest
-        .lines()
-        .filter_map(|line| line.strip_prefix(PREFIX))
-        .map(str::trim);
-    let binding = bindings.next();
-    if let Some(binding) = binding {
+// Check the explicit tree before resolving inherited dictionary values. The
+// Eclipse identity is a comparison key and never determines which files to open.
+pub(crate) fn validate_edt_base(
+    tree: &SourceTree,
+    base: Option<&SourceTree>,
+    building: bool,
+) -> Result<()> {
+    let project = edt_project_intent(tree)?;
+    if let Some(base) = base {
         ensure!(
-            !binding.is_empty() && bindings.next().is_none(),
-            "expected one EDT base project binding"
+            project.extension || project.extension_purpose,
+            "--base requires a configuration extension source"
         );
-        let descriptor =
-            XmlReader::from_slice(entry(tree, SourceFormat::Edt.root_descriptor())?.bytes())?;
+        let supplied = edt_project_intent(base)?;
         ensure!(
-            child(descriptor.root(), "configurationExtensionPurpose").is_some(),
-            "EDT base project binding belongs to a configuration extension"
+            !supplied.extension,
+            "--base must be a main EDT configuration"
         );
-        if let Some(base) = base {
+        if let Some(binding) = project.base_project {
             ensure!(
-                eclipse_project_name(base)?.as_deref() == Some(binding),
+                supplied.project_name.as_deref() == Some(binding),
                 "--base does not match EDT Base-Project `{binding}`"
             );
-        } else {
-            ensure!(
-                !building,
-                "EDT archive build requires --base for the declared Base-Project"
-            );
         }
+    } else {
+        ensure!(
+            !building || project.base_project.is_none(),
+            "EDT archive build requires --base for the declared Base-Project"
+        );
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 use super::{ModelTreeChange, ModelTreeInput, located};
 use crate::BslModelChange;
-use crate::bsl::{TokenKind, line_starts, tokenize};
+use crate::bsl::{Token, TokenKind, line_starts, tokenize};
 use crate::inventory::{child, children};
 use crate::xml_apply::rewrite;
 use ibcmd_core::source_policy::SourceOperationPolicy;
@@ -9,16 +9,18 @@ use ibcmd_xml::{
     Attribute, AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter,
     source_tree::{SourceEntry, SourcePath},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DESIGNER_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
+const DESIGNER_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
+const DESIGNER_CONFIG_TYPE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+const DESIGNER_FORM_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/logform";
 
 pub(super) struct MetadataNode<'a> {
     pub qualified: String,
     pub dictionary_key: String,
     pub name: &'a str,
     pub name_node: &'a XmlElement,
-    pub properties: &'a XmlElement,
     pub uuid: Option<String>,
     pub borrowed: Option<String>,
     pub global: bool,
@@ -38,13 +40,17 @@ pub(super) fn declarations<'a>(
     let Some((owner, _)) = rest.split_once('/') else {
         return Ok(Vec::new());
     };
+    let key_prefix = resource.key_prefix.as_deref();
+    if key_prefix.is_some_and(|prefix| !prefix.starts_with("Form.")) {
+        return Ok(Vec::new());
+    }
     let object = match format {
         TranslationSourceFormat::Edt => root,
         TranslationSourceFormat::DesignerXml => children(root)
             .next()
             .ok_or("metadata descriptor has no object")?,
     };
-    if let Some(form) = resource.key_prefix.as_deref() {
+    if let Some(form) = key_prefix {
         return Ok(vec![metadata_node(
             object,
             format,
@@ -144,7 +150,6 @@ fn metadata_node<'a>(
         dictionary_key: key.to_owned(),
         name,
         name_node,
-        properties,
         uuid,
         borrowed,
         global,
@@ -164,21 +169,6 @@ fn attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {
         matches!(attribute.kind(), AttributeKind::Ordinary(qname) if qname.local() == name)
             .then_some(attribute.value())
     })
-}
-
-pub(super) fn edt_language(root: &XmlElement, code: &str) -> Option<String> {
-    children(root)
-        .filter(|element| element.name().local() == "languages")
-        .find_map(|element| {
-            (child(element, "languageCode").and_then(single_text) == Some(code))
-                .then(|| child(element, "name").and_then(single_text))
-                .flatten()
-                .map(str::to_owned)
-        })
-}
-
-pub(super) fn designer_language(properties: &XmlElement, code: &str) -> bool {
-    child(properties, "LanguageCode").and_then(single_text) == Some(code)
 }
 
 pub(super) fn is_source_xml(path: &SourcePath) -> bool {
@@ -360,7 +350,8 @@ pub(super) fn rewrite_file(
     file: &SourceEntry,
     english: &str,
     renames: &FileRenames<'_>,
-    methods: Option<&[BslModelChange]>,
+    methods: &[BslModelChange],
+    base_methods: &[&[BslModelChange]],
 ) -> Result<Option<Vec<u8>>, String> {
     let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
     let root = document.root();
@@ -382,7 +373,8 @@ pub(super) fn rewrite_file(
     let form = form_from_path(file.path(), input.format);
     let form_bindings = form
         .as_ref()
-        .map_or_else(BTreeMap::new, |_| data_bindings(root));
+        .map_or_else(BTreeMap::new, |_| data_bindings(root, input.format));
+    let base_events = designer_base_events(root, input.format);
     // EDT also uses defaultLanguage for a Checked flag inside the extension block.
     let configuration_scope = match (input.format, file.path().as_str()) {
         (TranslationSourceFormat::Edt, "src/Configuration/Configuration.mdo")
@@ -441,17 +433,16 @@ pub(super) fn rewrite_file(
                 "DataPath" | "dataPath" | "RowPictureDataPath" | "rowPictureDataPath"
             ) && form.is_some()
             {
-                update_data_path(text, form.as_deref(), &form_bindings, renames)
+                update_data_path(text, form.as_deref(), &form_bindings, renames)?
             } else if matches!(tag, "Event" | "event" | "Action" | "action" | "handler")
                 && form.is_some()
             {
-                methods
-                    .and_then(|methods| {
-                        methods
-                            .iter()
-                            .find(|binding| binding.source.to_lowercase() == text.to_lowercase())
-                    })
-                    .map(|binding| binding.target.clone())
+                form_handler(
+                    text,
+                    methods,
+                    base_methods,
+                    base_events.contains(&(original as *const XmlElement)),
+                )?
             } else if let Some(name) = registration_path(original, parent, root, input.format, text)
             {
                 renames.member(&name).map(str::to_owned)
@@ -525,20 +516,85 @@ pub(super) fn rewrite_file(
     .map_err(|error| error.to_string())
 }
 
+fn designer_base_events(
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+) -> BTreeSet<*const XmlElement> {
+    let mut nodes = BTreeSet::new();
+    if format != TranslationSourceFormat::DesignerXml
+        || root.name().local() != "Form"
+        || !uses_namespace(root, &[], DESIGNER_FORM_NAMESPACE)
+    {
+        return nodes;
+    }
+    // Native Designer exports the inherited form as a separate BaseForm snapshot.
+    for base in children(root).filter(|node| {
+        node.name().local() == "BaseForm" && uses_namespace(node, &[root], DESIGNER_FORM_NAMESPACE)
+    }) {
+        for events in children(base).filter(|node| {
+            node.name().local() == "Events"
+                && uses_namespace(node, &[base, root], DESIGNER_FORM_NAMESPACE)
+        }) {
+            nodes.extend(children(events).filter_map(|node| {
+                (node.name().local() == "Event"
+                    && uses_namespace(node, &[events, base, root], DESIGNER_FORM_NAMESPACE))
+                .then_some(node as *const XmlElement)
+            }));
+        }
+    }
+    nodes
+}
+
+fn form_handler(
+    text: &str,
+    methods: &[BslModelChange],
+    base_methods: &[&[BslModelChange]],
+    base_event: bool,
+) -> Result<Option<String>, String> {
+    let source = text.to_lowercase();
+    let find = |methods: &[BslModelChange]| {
+        methods
+            .iter()
+            .position(|binding| binding.source.to_lowercase() == source)
+    };
+    let base = base_methods
+        .iter()
+        .find_map(|methods| find(methods).map(|index| &methods[index]));
+    if base_event {
+        return Ok(base.map(|binding| binding.target.clone()));
+    }
+    let local = find(methods).map(|index| &methods[index]);
+    if let Some(base) = base
+        && (base.source != base.target
+            || local.is_some_and(|method| method.source != method.target))
+        && local.is_none_or(|method| method.target != base.target)
+    {
+        return Err(format!("cannot verify inherited form handler {text:?}"));
+    }
+    Ok(local.map(|binding| binding.target.clone()))
+}
+
 fn uses_namespace(element: &XmlElement, ancestors: &[&XmlElement], expected: &str) -> bool {
     let prefix = element.name().prefix();
     if prefix.is_some() && expected.is_empty() {
         return false;
     }
-    let namespace = std::iter::once(element)
+    namespace_uri(element, ancestors, prefix).unwrap_or("") == expected
+}
+
+fn namespace_uri<'a>(
+    element: &'a XmlElement,
+    ancestors: &[&'a XmlElement],
+    prefix: Option<&str>,
+) -> Option<&'a str> {
+    std::iter::once(element)
         .chain(ancestors.iter().copied())
         .find_map(|frame| {
             frame.attributes().iter().find_map(|attribute| {
                 matches!(attribute.kind(), AttributeKind::Namespace(name) if name.as_deref() == prefix)
                     .then(|| attribute.value())
             })
-        });
-    namespace.unwrap_or("") == expected
+        })
 }
 
 fn registration_path(
@@ -607,22 +663,51 @@ fn reference_slot(tag: &str, parent: Option<&XmlElement>) -> bool {
             | "defaultRoles"
     ) || matches!(
         (tag, parent.map(|node| node.name().local())),
-        ("content", Some("Subsystem")) | ("Item" | "item", Some("Content" | "content"))
+        ("content", Some("Subsystem"))
+            | ("Item" | "item", Some("Content" | "content"))
+            | ("types", Some("valueType" | "type"))
     )
+}
+
+struct FormBinding {
+    owners: Vec<String>,
+    resolved: bool,
 }
 
 fn update_data_path(
     text: &str,
     form: Option<&str>,
-    bindings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, FormBinding>,
+    renames: &FileRenames<'_>,
+) -> Result<Option<String>, String> {
+    let Some((root, suffix)) = text.split_once('.') else {
+        return Ok(None);
+    };
+    let root_key = root.to_lowercase();
+    if let Some(binding) = bindings.get(&root_key) {
+        let changes = |owner: &str| rename_data_member(root, suffix, owner, renames);
+        if binding.resolved {
+            return Ok(changes(&binding.owners[0]));
+        }
+        if binding.owners.iter().any(|owner| changes(owner).is_some()) {
+            return Err(format!(
+                "cannot resolve metadata owner for form data path {text:?}"
+            ));
+        }
+        return Ok(None);
+    }
+    let conventional = matches!(root_key.as_str(), "object" | "объект")
+        .then(|| form?.split_once(".Form.").map(|(owner, _)| owner))
+        .flatten();
+    Ok(conventional.and_then(|owner| rename_data_member(root, suffix, owner, renames)))
+}
+
+pub(super) fn rename_data_member(
+    root: &str,
+    suffix: &str,
+    owner: &str,
     renames: &FileRenames<'_>,
 ) -> Option<String> {
-    let (root, suffix) = text.split_once('.')?;
-    let owner = bindings.get(root).map(String::as_str).or_else(|| {
-        (matches!(root, "Object" | "Объект"))
-            .then(|| form?.split_once(".Form.").map(|(owner, _)| owner))
-            .flatten()
-    })?;
     let (member, rest) = suffix
         .split_once('.')
         .map_or((suffix, ""), |(member, rest)| (member, rest));
@@ -647,27 +732,137 @@ fn update_data_path(
     })
 }
 
-fn data_bindings(root: &XmlElement) -> BTreeMap<String, String> {
-    let mut bindings = BTreeMap::new();
-    let mut remaining = vec![root];
-    while let Some(node) = remaining.pop() {
-        if matches!(node.name().local(), "Attribute" | "attributes") {
-            let name =
-                attribute(node, "name").or_else(|| child(node, "name").and_then(single_text));
-            let mut children_remaining = vec![node];
-            while let Some(member) = children_remaining.pop() {
-                if matches!(member.name().local(), "MainTable" | "mainTable")
-                    && let (Some(name), Some(table)) = (name, single_text(member))
-                {
-                    bindings.insert(name.to_owned(), table.to_owned());
-                }
-                children_remaining.extend(children(member));
+fn data_bindings(
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+) -> BTreeMap<String, FormBinding> {
+    let Some((attributes, entry, type_container)) = form_attributes(root, format) else {
+        return BTreeMap::new();
+    };
+    let mut bindings = BTreeMap::<String, FormBinding>::new();
+    for node in children(attributes).filter(|node| node.name().local() == entry) {
+        let Some(name) =
+            attribute(node, "name").or_else(|| child(node, "name").and_then(single_text))
+        else {
+            continue;
+        };
+        let mut tables = Vec::new();
+        let mut remaining = vec![node];
+        while let Some(member) = remaining.pop() {
+            if matches!(member.name().local(), "MainTable" | "mainTable")
+                && let Some(table) = single_text(member)
+            {
+                tables.push(table.to_owned());
             }
+            remaining.extend(children(member));
+        }
+        let binding = if tables.is_empty() {
+            child(node, type_container)
+                .and_then(|host| typed_form_binding(host, &[host, node, attributes, root], format))
         } else {
-            remaining.extend(children(node));
+            Some(FormBinding {
+                resolved: tables.len() == 1,
+                owners: tables,
+            })
+        };
+        if let Some(binding) = binding {
+            bindings
+                .entry(name.to_lowercase())
+                .and_modify(|existing| {
+                    existing.resolved = false;
+                    existing.owners.extend(binding.owners.iter().cloned());
+                })
+                .or_insert(binding);
         }
     }
     bindings
+}
+
+fn form_attributes(
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+) -> Option<(&XmlElement, &'static str, &'static str)> {
+    match format {
+        TranslationSourceFormat::Edt => Some((root, "attributes", "valueType")),
+        TranslationSourceFormat::DesignerXml => {
+            Some((child(root, "Attributes")?, "Attribute", "Type"))
+        }
+    }
+}
+
+pub(super) fn form_object_bindings(
+    file: &SourceEntry,
+    format: TranslationSourceFormat,
+) -> Result<BTreeMap<String, Option<String>>, String> {
+    let document = XmlReader::from_slice(file.bytes()).map_err(|error| error.to_string())?;
+    let root = document.root();
+    let Some((attributes, entry, type_container)) = form_attributes(root, format) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut bindings = BTreeMap::new();
+    for node in children(attributes).filter(|node| node.name().local() == entry) {
+        let Some(name) =
+            attribute(node, "name").or_else(|| child(node, "name").and_then(single_text))
+        else {
+            continue;
+        };
+        let typed = child(node, type_container)
+            .and_then(|host| typed_form_binding(host, &[host, node, attributes, root], format))
+            .filter(|binding| binding.resolved)
+            .and_then(|binding| binding.owners.into_iter().next());
+        bindings
+            .entry(name.to_lowercase())
+            .and_modify(|existing| *existing = None)
+            .or_insert(typed);
+    }
+    Ok(bindings)
+}
+
+fn typed_form_binding(
+    host: &XmlElement,
+    ancestors: &[&XmlElement],
+    format: TranslationSourceFormat,
+) -> Option<FormBinding> {
+    let mut owners = Vec::new();
+    let mut types = 0;
+    let mut resolved = false;
+    for node in children(host)
+        .filter(|node| matches!(node.name().local(), "types" | "Type" | "TypeSet" | "TypeId"))
+    {
+        types += 1;
+        let Some(text) = single_text(node) else {
+            continue;
+        };
+        let (prefix, raw) = text
+            .split_once(':')
+            .map_or((None, text), |(prefix, raw)| (Some(prefix), raw));
+        let Some((family, name)) = raw.split_once('.') else {
+            continue;
+        };
+        let Some(kind) = generated_kind(family) else {
+            continue;
+        };
+        owners.push(format!("{kind}.{name}"));
+        let measured_type = matches!(family, "CatalogObject" | "DocumentObject");
+        let valid_type = match format {
+            TranslationSourceFormat::Edt => {
+                prefix.is_none()
+                    && node.name().local() == "types"
+                    && uses_namespace(node, ancestors, "")
+            }
+            TranslationSourceFormat::DesignerXml => {
+                node.name().local() == "Type"
+                    && uses_namespace(node, ancestors, DESIGNER_CORE_NAMESPACE)
+                    && namespace_uri(node, ancestors, prefix)
+                        == Some(DESIGNER_CONFIG_TYPE_NAMESPACE)
+            }
+        };
+        resolved = measured_type && valid_type;
+    }
+    (!owners.is_empty()).then_some(FormBinding {
+        resolved: types == 1 && resolved,
+        owners,
+    })
 }
 
 pub(super) fn interceptors(
@@ -679,12 +874,11 @@ pub(super) fn interceptors(
     let lines = line_starts(text);
     let tokens = tokenize(text, &lines).map_err(|error| located(input, file, error))?;
     let mut translated = text.to_owned();
-    for window in tokens.windows(4).rev() {
-        let TokenKind::Identifier(directive) = window[1].kind else {
+    for (index, pair) in tokens.windows(2).enumerate().rev() {
+        let TokenKind::Identifier(directive) = pair[1].kind else {
             continue;
         };
-        if !window[0].is_punctuation('&')
-            || !window[2].is_punctuation('(')
+        if !pair[0].is_punctuation('&')
             || !matches!(
                 directive.to_ascii_lowercase().as_str(),
                 "before" | "after" | "instead" | "changeandvalidate"
@@ -692,7 +886,23 @@ pub(super) fn interceptors(
         {
             continue;
         }
-        let TokenKind::String(method) = &window[3].kind else {
+        let Some(
+            [
+                Token {
+                    kind: TokenKind::Punctuation('('),
+                    ..
+                },
+                literal @ Token {
+                    kind: TokenKind::String(method),
+                    ..
+                },
+                Token {
+                    kind: TokenKind::Punctuation(')'),
+                    ..
+                },
+            ],
+        ) = tokens.get(index + 2..index + 5)
+        else {
             return Err(located(
                 input,
                 file,
@@ -713,7 +923,7 @@ pub(super) fn interceptors(
                 )
             })?;
         if binding.target != *method {
-            translated.replace_range(window[3].span.clone(), &format!("\"{}\"", binding.target));
+            translated.replace_range(literal.span.clone(), &format!("\"{}\"", binding.target));
         }
     }
     Ok(translated)

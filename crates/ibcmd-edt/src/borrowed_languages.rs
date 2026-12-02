@@ -47,9 +47,20 @@ impl BorrowedLanguages {
                 nodes.push(node.clone());
                 continue;
             };
-            if language.name().raw() != "languages" {
+            if language.name().local() != "languages" {
                 nodes.push(node.clone());
                 continue;
+            }
+            require_unqualified_element(&[root], language)?;
+            for node in language.children() {
+                if let XmlNode::Element(control) = node
+                    && matches!(
+                        control.name().local(),
+                        "name" | "synonym" | "languageCode" | "objectBelonging" | "extension"
+                    )
+                {
+                    require_unqualified_element(&[root, language], control)?;
+                }
             }
             let adoption = attribute(language, "extendedConfigurationObject");
             let belonging = child(language, "objectBelonging")?;
@@ -215,7 +226,9 @@ fn validate_flags(
         .find_map(|attr| match attr.kind() {
             AttributeKind::Ordinary(name)
                 if name.local() == "type"
-                    && namespace(&frames, name.prefix()) == Some(XSI_NAMESPACE) =>
+                    && name.prefix().is_some_and(|prefix| {
+                        namespace(&frames, Some(prefix)) == Some(XSI_NAMESPACE)
+                    }) =>
             {
                 Some(attr.value())
             }
@@ -227,11 +240,17 @@ fn validate_flags(
             name == "LanguageExtension"
                 && namespace(&frames, Some(prefix)) == Some(EDT_EXTENSION_NAMESPACE)
         });
-    let elements = flags
-        .children()
-        .iter()
-        .filter(|node| matches!(node, XmlNode::Element(_)))
-        .count();
+    let mut elements = 0;
+    for node in flags.children() {
+        match node {
+            XmlNode::Element(control) => {
+                require_unqualified_element(&frames, control)?;
+                elements += 1;
+            }
+            XmlNode::Text(text) if text.value().trim().is_empty() => (),
+            _ => return Err(EdtError::new("unsupported EDT LanguageExtension flags")),
+        }
+    }
     if !valid_type
         || elements != 2
         || required_text(flags, "extendedConfigurationObject")? != "Checked"
@@ -242,17 +261,27 @@ fn validate_flags(
             .filter(|attr| matches!(attr.kind(), AttributeKind::Ordinary(_)))
             .count()
             != 1
-        || flags.children().iter().any(|node| {
-            !matches!(node, XmlNode::Element(_))
-                && !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty())
-        })
     {
         return Err(EdtError::new("unsupported EDT LanguageExtension flags"));
     }
     Ok(())
 }
 
-fn namespace<'a>(frames: &[&'a XmlElement], prefix: Option<&str>) -> Option<&'a str> {
+fn require_unqualified_element(
+    ancestors: &[&XmlElement],
+    element: &XmlElement,
+) -> Result<(), EdtError> {
+    let default_namespace = namespace(&[element], None).or_else(|| namespace(ancestors, None));
+    if element.name().prefix().is_some() || default_namespace.is_some_and(|uri| !uri.is_empty()) {
+        return Err(EdtError::new(format!(
+            "unexpected namespace for EDT language element {}",
+            element.name().raw()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn namespace<'a>(frames: &[&'a XmlElement], prefix: Option<&str>) -> Option<&'a str> {
     frames.iter().rev().find_map(|element| {
         element.attributes().iter().find_map(|attr| {
             matches!(attr.kind(), AttributeKind::Namespace(name) if name.as_deref() == prefix)
@@ -288,7 +317,9 @@ fn required_text(element: &XmlElement, tag: &str) -> Result<String, EdtError> {
 }
 
 fn leaf_text(element: &XmlElement) -> Result<String, EdtError> {
-    if !element.attributes().is_empty() {
+    if element.attributes().iter().any(|attr| {
+        !matches!(attr.kind(), AttributeKind::Namespace(None)) || !attr.value().is_empty()
+    }) {
         return Err(EdtError::new("unexpected attributes in language scalar"));
     }
     let mut result = String::new();
@@ -373,13 +404,13 @@ mod tests {
     fn edt() -> String {
         format!(
             concat!(
-                r#"<Configuration xmlns:x="{0}" xmlns:m="{1}">"#,
+                r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:x="{0}" xmlns:m="{1}">"#,
                 r#"<languages uuid="{2}" extendedConfigurationObject="{3}">"#,
                 "<name>Russian</name><objectBelonging>Adopted</objectBelonging>",
                 r#"<extension x:type="m:LanguageExtension">"#,
                 "<extendedConfigurationObject>Checked</extendedConfigurationObject>",
                 "<languageCode>Checked</languageCode></extension>",
-                "<languageCode>ru</languageCode></languages></Configuration>",
+                "<languageCode>ru</languageCode></languages></mdclass:Configuration>",
             ),
             XSI_NAMESPACE, EDT_EXTENSION_NAMESPACE, OWN, BASE
         )
@@ -440,5 +471,50 @@ mod tests {
             .is_err()
         );
         assert!(BorrowedLanguages::read(source.replace(BASE, OWN).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn language_extension_controls_require_their_measured_namespaces() {
+        let source = edt();
+        for invalid in [
+            source.replace(
+                "<extension x:type=",
+                &format!(r#"<extension xmlns="{XSI_NAMESPACE}" type="#),
+            ),
+            source.replace(
+                "<extension x:type=",
+                r#"<extension xmlns="urn:foreign" x:type="#,
+            ),
+            source.replace("<languages ", r#"<languages xmlns="urn:foreign" "#),
+            source.replace(
+                "<mdclass:Configuration ",
+                r#"<mdclass:Configuration xmlns="urn:foreign" "#,
+            ),
+            source
+                .replace("<languages ", "<m:languages ")
+                .replace("</languages>", "</m:languages>"),
+            source.replace(
+                "<languageCode>Checked",
+                r#"<languageCode xmlns="urn:foreign">Checked"#,
+            ),
+        ] {
+            assert!(
+                BorrowedLanguages::read(invalid.as_bytes()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn language_extension_controls_accept_explicit_empty_default_namespace() {
+        let source = edt()
+            .replace(
+                "<mdclass:Configuration ",
+                r#"<mdclass:Configuration xmlns="urn:foreign" "#,
+            )
+            .replace("<languages ", r#"<languages xmlns="" "#)
+            .replace("<languageCode>Checked", r#"<languageCode xmlns="">Checked"#);
+        let result = BorrowedLanguages::read(source.as_bytes()).unwrap();
+        assert_eq!(result.bindings.len(), 1);
     }
 }

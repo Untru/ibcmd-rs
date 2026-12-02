@@ -1,18 +1,21 @@
 use crate::template::{self, TemplateProblem};
 use crate::{
-    DictionaryProject, Domain, KeyCase, Lookup, NstrOptions, NstrStatus, Outcome, Storage,
-    TranslationEntry, preview_nstr, resolve,
+    DictionaryProject, Domain, InterfacePart, InterfaceSelection, KeyCase, Lookup, NstrOptions,
+    NstrStatus, Outcome, Storage, TranslationEntry, preview_nstr, resolve,
 };
 use ibcmd_edt::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
     nested_template_key_prefix, translation_resources,
 };
-use ibcmd_xml::source_tree::{SourceKind, SourcePath, SourceTree};
+use ibcmd_xml::source_tree::{SourceEntry, SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::rc::Rc;
+
+pub(crate) const DESIGNER_DATA_CORE: &str = "http://v8.1c.ru/8.1/data/core";
 
 const NESTED_METADATA_SCOPES: &[(&str, &str)] = &[("Form.", "Forms"), ("Template.", "Templates")];
 
@@ -41,6 +44,7 @@ pub enum PreviewStatus {
     Unsupported,
     ReadError,
     InvalidTranslation,
+    PublicationBlocked,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -85,10 +89,21 @@ pub struct PreviewEntry {
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Inventory {
     pub entries: Vec<PreviewEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface_parts: Option<BTreeMap<String, Vec<InterfacePart>>>,
 }
 
 impl fmt::Display for Inventory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(parts) = &self.interface_parts {
+            for (language, selected) in parts {
+                write!(f, "Selected interface parts [{language}]")?;
+                for part in selected {
+                    write!(f, " {}", part.as_str())?;
+                }
+                writeln!(f)?;
+            }
+        }
         for entry in &self.entries {
             write!(
                 f,
@@ -123,13 +138,27 @@ pub fn preview(
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
 ) -> Result<Inventory, String> {
-    preview_selected(tree, projects, options, |_| true)
+    preview_selected(tree, projects, options, None, |_| true)
+}
+
+/// Preview the captions and BSL strings selected for each requested language.
+pub fn preview_interface(
+    tree: &SourceTree,
+    projects: &[DictionaryProject],
+    options: &PreviewOptions<'_>,
+    selection: &InterfaceSelection,
+) -> Result<Inventory, String> {
+    if options.domain != Domain::Interface {
+        return Err("interface parts require the interface domain".into());
+    }
+    preview_selected(tree, projects, options, Some(selection), |_| true)
 }
 
 pub(crate) fn preview_selected(
     tree: &SourceTree,
     projects: &[DictionaryProject],
     options: &PreviewOptions<'_>,
+    selection: Option<&InterfaceSelection>,
     include: impl Fn(TranslationResourceKind) -> bool,
 ) -> Result<Inventory, String> {
     let owner = options.owners.first().ok_or("missing translation owner")?;
@@ -152,10 +181,28 @@ pub(crate) fn preview_selected(
     }
     targets.sort();
     targets.dedup();
+    let targets = targets.iter().map(String::as_str).collect::<Vec<_>>();
+    let selected_targets = |part| match selection {
+        Some(selection) => selection.targets_for(&targets, part),
+        None => targets.clone(),
+    };
+    let caption_targets = selected_targets(InterfacePart::Captions);
+    let nstr_targets = selected_targets(InterfacePart::Nstr);
+    let nstr_options = PreviewOptions {
+        target_languages: &nstr_targets,
+        ..*options
+    };
+    let selected_files = tree.entries().iter().filter(|file: &&SourceEntry| {
+        if file.kind() == SourceKind::Module {
+            !nstr_targets.is_empty() && include(TranslationResourceKind::Module)
+        } else {
+            !caption_targets.is_empty()
+        }
+    });
     let resources = translation_resources(
         options.format,
         owner,
-        tree.entries().iter().map(|entry| entry.path()),
+        selected_files.clone().map(SourceEntry::path),
     )
     .map_err(|err| err.to_string())?;
     let mut physical = resources
@@ -163,7 +210,7 @@ pub(crate) fn preview_selected(
         .map(|(resource, path)| (path, resource))
         .collect::<BTreeMap<_, _>>();
     let mut entries = Vec::new();
-    for file in tree.entries() {
+    for file in selected_files {
         if options.format == TranslationSourceFormat::Edt
             && file.path().as_str().starts_with(".ibcmd-provenance/")
         {
@@ -172,14 +219,7 @@ pub(crate) fn preview_selected(
         let Some(resource) = physical.remove(file.path()) else {
             let raw = file.path().as_str();
             let scope_path = raw.strip_prefix("src/").unwrap_or(raw);
-            let unsupported_asset = scope_path.rsplit('/').next().is_some_and(|name| {
-                name.starts_with("Template.") || name == "Help.xml" || name == "Help.help"
-            }) || scope_path.split('/').any(|part| part == "Help");
-            if (unsupported_asset
-                || matches!(
-                    file.kind(),
-                    SourceKind::Module | SourceKind::Form | SourceKind::Template
-                ))
+            if let Some(detail) = unmapped_resource_detail(options.format, scope_path, file.kind())
                 && in_scope(scope_path, options.scopes)
             {
                 entries.push(file_diagnostic(
@@ -187,7 +227,7 @@ pub(crate) fn preview_selected(
                     file.path(),
                     file.path().as_str(),
                     PreviewStatus::Unsupported,
-                    "resource layout has no dictionary address",
+                    detail,
                 ));
             }
             continue;
@@ -216,7 +256,13 @@ pub(crate) fn preview_selected(
             continue;
         }
         if resource.kind == TranslationResourceKind::Module {
-            entries.extend(preview_module(file, owner, context, projects, options));
+            entries.extend(preview_module(
+                file,
+                owner,
+                context,
+                projects,
+                &nstr_options,
+            ));
             continue;
         }
         if options.domain == Domain::Model
@@ -234,7 +280,7 @@ pub(crate) fn preview_selected(
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
             Ok(fields) => {
                 for (key, variants) in fields {
-                    for target in &targets {
+                    for &target in &caption_targets {
                         let mut entry = PreviewEntry {
                             location: TranslationLocation {
                                 owner: (*owner).to_owned(),
@@ -243,7 +289,7 @@ pub(crate) fn preview_selected(
                                 source_path: file.path().as_str().to_owned(),
                                 line: None,
                             },
-                            target_language: Some(target.clone()),
+                            target_language: Some(target.to_owned()),
                             source: None,
                             previous: variants.get(target).cloned(),
                             value: None,
@@ -251,7 +297,10 @@ pub(crate) fn preview_selected(
                             dictionary: Vec::new(),
                             detail: None,
                         };
-                        if let Some(source) = variants.get(&source_language) {
+                        if let Some(source) = variants
+                            .get(&source_language)
+                            .filter(|source| !source.is_empty())
+                        {
                             entry.source = Some(source.clone());
                             let request = Lookup {
                                 domain: options.domain,
@@ -293,7 +342,10 @@ pub(crate) fn preview_selected(
                 b.location.line,
             ))
     });
-    Ok(Inventory { entries })
+    Ok(Inventory {
+        entries,
+        interface_parts: selection.map(|selection| selection.describe(&targets)),
+    })
 }
 
 fn preview_module(
@@ -401,6 +453,39 @@ fn in_scope(context: &str, scopes: &[&str]) -> bool {
         })
 }
 
+fn unmapped_resource_detail(
+    format: TranslationSourceFormat,
+    path: &str,
+    kind: SourceKind,
+) -> Option<&'static str> {
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let help = match format {
+        TranslationSourceFormat::Edt => {
+            let has_help_owner = |owner: &str| owner == "Configuration" || owner.contains('/');
+            name == "Help.help"
+                || (name.ends_with(".html") || name.ends_with(".xhtml"))
+                    && directory.strip_suffix("/Help").is_some_and(has_help_owner)
+                || path
+                    .split_once("/Help/_files/")
+                    .is_some_and(|(owner, _)| has_help_owner(owner))
+        }
+        TranslationSourceFormat::DesignerXml => {
+            (name == "Help.xml" && (directory == "Ext" || directory.ends_with("/Ext")))
+                || path.starts_with("Ext/Help/")
+                || path.contains("/Ext/Help/")
+        }
+    };
+    if help {
+        return Some("help content has no dictionary address");
+    }
+    let template_directory = path.starts_with("CommonTemplates/") || path.contains("/Templates/");
+    if kind == SourceKind::Template || template_directory && name.starts_with("Template.") {
+        return Some("template content has no dictionary address");
+    }
+    matches!(kind, SourceKind::Module | SourceKind::Form)
+        .then_some("resource layout has no dictionary address")
+}
+
 fn nested_metadata_directory(context: &str, collection: &str) -> String {
     let owner = context.rsplit_once('/').map_or(context, |(owner, _)| owner);
     format!("{owner}/{collection}")
@@ -446,6 +531,39 @@ fn file_diagnostic(
 
 type Fields = BTreeMap<String, BTreeMap<String, String>>;
 
+#[derive(Clone, Default)]
+pub(crate) struct NamespaceScope<'a>(Rc<BTreeMap<&'a str, &'a str>>);
+
+impl<'a> NamespaceScope<'a> {
+    pub(crate) fn with_element(&self, element: &'a XmlElement) -> Self {
+        let mut scope = self.clone();
+        for attribute in element.attributes() {
+            if let AttributeKind::Namespace(prefix) = attribute.kind() {
+                Rc::make_mut(&mut scope.0)
+                    .insert(prefix.as_deref().unwrap_or_default(), attribute.value());
+            }
+        }
+        scope
+    }
+
+    pub(crate) fn matches(&self, element: &XmlElement, expected: Option<&str>) -> bool {
+        let prefix = element.name().prefix();
+        let uri = element
+            .attributes()
+            .iter()
+            .rev()
+            .find_map(|attribute| match attribute.kind() {
+                AttributeKind::Namespace(declared) if declared.as_deref() == prefix => {
+                    Some(attribute.value())
+                }
+                _ => None,
+            })
+            .or_else(|| self.0.get(prefix.unwrap_or_default()).copied())
+            .filter(|uri| !uri.is_empty());
+        uri == expected && (expected.is_some() || prefix.is_none())
+    }
+}
+
 fn read_fields(
     bytes: &[u8],
     options: &PreviewOptions<'_>,
@@ -458,12 +576,20 @@ fn read_fields(
     match (resource.kind, options.domain) {
         (TranslationResourceKind::Metadata, Domain::Interface) => {
             let properties = metadata_properties(root, options.format)?;
+            let root_scope = NamespaceScope::default().with_element(root);
+            let scope = match options.format {
+                TranslationSourceFormat::Edt => root_scope,
+                TranslationSourceFormat::DesignerXml => root_scope
+                    .with_element(designer_metadata_object(root)?)
+                    .with_element(properties),
+            };
             if resource_in_scope {
                 add_fields(
                     &mut fields,
                     options.format,
                     properties,
                     resource.key_prefix.as_deref(),
+                    &scope,
                 )?;
             }
             if options.format == TranslationSourceFormat::Edt {
@@ -476,7 +602,13 @@ fn read_fields(
                                 options.scopes,
                             ))
                     {
-                        add_fields(&mut fields, options.format, member, Some(&prefix))?;
+                        add_fields(
+                            &mut fields,
+                            options.format,
+                            member,
+                            Some(&prefix),
+                            &scope.with_element(member),
+                        )?;
                     }
                 }
             }
@@ -499,21 +631,29 @@ fn read_fields(
             if root.name().local() != "Form" {
                 return Err("expected a Form document".to_owned().into());
             }
-            add_fields(&mut fields, options.format, root, None)?;
-            let mut pending = vec![root];
-            while let Some(parent) = pending.pop() {
+            let root_scope = NamespaceScope::default().with_element(root);
+            add_fields(&mut fields, options.format, root, None, &root_scope)?;
+            let mut pending = vec![(root, root_scope)];
+            while let Some((parent, scope)) = pending.pop() {
                 for child in children(parent) {
+                    let child_scope = scope.with_element(child);
                     if let Some(prefix) = form_member(options.format, parent, child)? {
-                        add_fields(&mut fields, options.format, child, Some(&prefix))?;
+                        add_fields(
+                            &mut fields,
+                            options.format,
+                            child,
+                            Some(&prefix),
+                            &child_scope,
+                        )?;
                     }
-                    pending.push(child);
+                    pending.push((child, child_scope));
                 }
             }
         }
         (TranslationResourceKind::Template, Domain::Interface) => {
             for (key, property) in template::fields(root)?.fields {
                 let mut variants = BTreeMap::new();
-                read_wrapped_variants(&mut variants, property, &key)?;
+                read_wrapped_variants(&mut variants, property.element, &property.scope, &key)?;
                 if !variants.is_empty() && fields.insert(key.clone(), variants).is_some() {
                     return Err(format!("multiple localized template properties for {key}").into());
                 }
@@ -553,15 +693,19 @@ pub(crate) fn metadata_properties(
     match format {
         TranslationSourceFormat::Edt => Ok(root),
         TranslationSourceFormat::DesignerXml => {
-            if root.name().local() != "MetaDataObject" {
-                return Err("expected a MetaDataObject descriptor".into());
-            }
-            children(root)
-                .next()
-                .and_then(|object| child(object, "Properties"))
+            child(designer_metadata_object(root)?, "Properties")
                 .ok_or_else(|| "missing descriptor Properties".into())
         }
     }
+}
+
+fn designer_metadata_object(root: &XmlElement) -> Result<&XmlElement, String> {
+    if root.name().local() != "MetaDataObject" {
+        return Err("expected a MetaDataObject descriptor".into());
+    }
+    children(root)
+        .next()
+        .ok_or_else(|| "missing descriptor Properties".into())
 }
 
 pub(crate) fn form_member(
@@ -621,6 +765,7 @@ fn add_fields(
     format: TranslationSourceFormat,
     element: &XmlElement,
     prefix: Option<&str>,
+    scope: &NamespaceScope<'_>,
 ) -> Result<(), String> {
     let mut localized: Fields = BTreeMap::new();
     for field in children(element) {
@@ -630,13 +775,14 @@ fn add_fields(
         let key = field_key(name, prefix);
         let existing = localized.contains_key(&key);
         let slots = localized.entry(key.clone()).or_default();
+        let field_scope = scope.with_element(field);
         match format {
-            TranslationSourceFormat::Edt => save_pair(slots, field, "key", "value", &key)?,
+            TranslationSourceFormat::Edt => save_pair(slots, field, format, &field_scope, &key)?,
             TranslationSourceFormat::DesignerXml => {
                 if existing {
                     return Err(format!("multiple localized properties for {key}"));
                 }
-                read_wrapped_variants(slots, field, &key)?;
+                read_wrapped_variants(slots, field, &field_scope, &key)?;
             }
         }
     }
@@ -651,13 +797,20 @@ fn add_fields(
 fn read_wrapped_variants(
     slots: &mut BTreeMap<String, String>,
     field: &XmlElement,
+    scope: &NamespaceScope<'_>,
     key: &str,
 ) -> Result<(), String> {
     for item in children(field) {
-        if item.name().local() != "item" {
+        if item.name().local() != "item" || !scope.matches(item, Some(DESIGNER_DATA_CORE)) {
             return Err(format!("unexpected localized item in {key}"));
         }
-        save_pair(slots, item, "lang", "content", key)?;
+        save_pair(
+            slots,
+            item,
+            TranslationSourceFormat::DesignerXml,
+            &scope.with_element(item),
+            key,
+        )?;
     }
     Ok(())
 }
@@ -665,23 +818,46 @@ fn read_wrapped_variants(
 fn save_pair(
     slots: &mut BTreeMap<String, String>,
     container: &XmlElement,
-    lang_tag: &str,
-    text_tag: &str,
+    format: TranslationSourceFormat,
+    scope: &NamespaceScope<'_>,
     key: &str,
 ) -> Result<(), String> {
-    let lang = child(container, lang_tag).map(leaf_text).transpose()?;
-    let text = child(container, text_tag).map(leaf_text).transpose()?;
-    match (lang, text) {
-        (Some(lang), Some(text)) if !lang.trim().is_empty() => {
-            if slots
-                .insert(lang.trim().to_ascii_lowercase(), text)
-                .is_some()
-            {
-                return Err(format!("multiple localized values for {key} in {lang}"));
-            }
+    let (lang_tag, text_tag, namespace) = match format {
+        TranslationSourceFormat::Edt => ("key", "value", None),
+        TranslationSourceFormat::DesignerXml => ("lang", "content", Some(DESIGNER_DATA_CORE)),
+    };
+    let mut elements = children(container).peekable();
+    if format == TranslationSourceFormat::Edt && elements.peek().is_none() {
+        return Ok(());
+    }
+    let (mut lang, mut text) = (None, None);
+    for element in elements {
+        let tag = element.name().local();
+        let selected = match tag {
+            tag if tag == lang_tag => &mut lang,
+            tag if tag == text_tag => &mut text,
+            _ => continue,
+        };
+        if !scope.matches(element, namespace) {
+            return Err(format!("unexpected namespace for localized {tag} in {key}"));
         }
-        (None, None) if children(container).next().is_none() => (),
-        _ => return Err(format!("incomplete localized value for {key}")),
+        if selected.replace(element).is_some() {
+            return Err(format!("multiple localized {tag} elements in {key}"));
+        }
+    }
+    let (Some(lang), Some(text)) = (lang, text) else {
+        return Err(format!("incomplete localized value for {key}"));
+    };
+    let lang = leaf_text(lang)?;
+    let language = lang.trim();
+    if language.is_empty() {
+        return Err(format!("incomplete localized value for {key}"));
+    }
+    if slots
+        .insert(language.to_ascii_lowercase(), leaf_text(text)?)
+        .is_some()
+    {
+        return Err(format!("multiple localized values for {key} in {language}"));
     }
     Ok(())
 }

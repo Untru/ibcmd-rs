@@ -43,6 +43,47 @@ fn generated_project_uses_installed_edt_configuration_builders_and_natures() {
 }
 
 #[test]
+fn ordinary_edt_root_refuses_extension_nature_without_a_base_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let generated = xml_to_edt(&source(), &options()).unwrap().tree;
+    let tree = SourceTree::new(
+        generated
+            .entries()
+            .iter()
+            .filter(|entry| !entry.path().as_str().starts_with(".ibcmd-provenance/"))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let path = temp.path().join("edt");
+    publish_new_with_limits(&tree, &path, ReaderLimits::default()).unwrap();
+    let descriptor = path.join(".project");
+    let original = std::fs::read_to_string(&descriptor).unwrap();
+    std::fs::write(
+        &descriptor,
+        original.replace("V8ConfigurationNature", "V8ExtensionNature"),
+    )
+    .unwrap();
+    assert_eclipse_nature_mismatch(&path);
+}
+
+fn assert_eclipse_nature_mismatch(path: &std::path::Path) {
+    let tree = read_xml_source(path, ReaderLimits::default()).unwrap();
+    let Err(memory) = edt_to_xml(&Project::from_tree(tree).unwrap(), &options()) else {
+        panic!("in-memory conversion accepted a mismatched Eclipse nature");
+    };
+    let Err(directory) = read_directory_source(path).unwrap().edt_to_xml(&options()) else {
+        panic!("directory conversion accepted a mismatched Eclipse nature");
+    };
+    for error in [memory, directory] {
+        assert!(
+            error.to_string().contains("Eclipse project nature"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn native_edt_default_script_and_extension_manifest_are_checked_in_both_routes() {
     let temp = tempfile::tempdir().unwrap();
     let generated = xml_to_edt(&source(), &options()).unwrap().tree;
@@ -136,6 +177,8 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
         b"Base-Project: ExtensionBase\nRuntime-Version: 8.5.1\nManifest-Version: 1.0\n",
     )
     .unwrap();
+    let controls = "<projectDescription><name>TranslationProbe</name><buildSpec><buildCommand><name>org.eclipse.xtext.ui.shared.xtextBuilder</name></buildCommand></buildSpec><natures><nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature><nature>org.eclipse.xtext.ui.shared.xtextNature</nature></natures></projectDescription>";
+    std::fs::write(project.join(".project"), controls).unwrap();
 
     let input =
         Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
@@ -148,6 +191,23 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
         memory,
         read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap()
     );
+    let Err(memory_reverse) = xml_to_edt(&memory, &options()) else {
+        panic!("in-memory reverse conversion accepted an extension");
+    };
+    let Err(directory_reverse) = read_directory_source(directory.stage_root())
+        .unwrap()
+        .xml_to_edt(&options())
+    else {
+        panic!("directory reverse conversion accepted an extension");
+    };
+    for error in [memory_reverse, directory_reverse] {
+        assert!(
+            error
+                .to_string()
+                .contains("XML to EDT extension conversion is unsupported"),
+            "{error}"
+        );
+    }
     let language = memory
         .entries()
         .iter()
@@ -156,6 +216,20 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
     let language = std::str::from_utf8(language.bytes()).unwrap();
     assert!(language.contains(r#"<Language uuid="a64183e6-bc97-40b6-adb7-d34642ec4698">"#));
     assert!(language.contains("<ExtendedConfigurationObject>5e1de031-9c61-47ac-b146-9c87c0df392f</ExtendedConfigurationObject>"));
+    std::fs::write(
+        project.join(".project"),
+        controls.replace("V8ExtensionNature", "V8ConfigurationNature"),
+    )
+    .unwrap();
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    assert!(edt_to_xml(&input, &options()).is_ok());
+    assert!(
+        read_directory_source(&project)
+            .unwrap()
+            .edt_to_xml(&options())
+            .is_ok()
+    );
 }
 #[test]
 fn disk_and_memory_both_routes_have_identical_outputs_models_and_accounting() {

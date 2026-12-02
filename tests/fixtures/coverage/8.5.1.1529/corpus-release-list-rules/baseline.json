@@ -1,0 +1,8 @@
+{
+  "equal": [
+    "CovReleaseDeselect",
+    "CovReleaseListTemplate",
+    "CovReleaseRestrictedList",
+    "configuration"
+  ]
+}

@@ -708,6 +708,21 @@ impl InfobaseConfigLoadArgs {
     }
 }
 
+fn load_sql(
+    args: &InfobaseConfigLoadArgs,
+    config: &ConnectionConfig,
+) -> Result<crate::sql::SqlExec> {
+    crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
+        sqlcmd: args.sqlcmd.as_deref(),
+        bcp: None,
+        server: &config.db_server,
+        user: config.db_user.as_deref(),
+        password: config.db_pwd.as_deref(),
+        password_env: &args.db_pwd_env,
+        trust_server_certificate: args.trust_server_certificate,
+    })
+}
+
 /// `infobase config load <file.cf>` (#353): the file's elements staged in
 /// `ConfigSave` for `config apply`, in a file infobase or on PostgreSQL. On
 /// SQL Server `mssql-load-config --script-only` writes the stage's scripts.
@@ -721,15 +736,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         return crate::postgres_infobase::load_cf(&config, &input);
     }
     ensure_mssql(&config.dbms)?;
-    let sql = crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
-        sqlcmd: args.sqlcmd.as_deref(),
-        bcp: None,
-        server: &config.db_server,
-        user: config.db_user.as_deref(),
-        password: config.db_pwd.as_deref(),
-        password_env: &args.db_pwd_env,
-        trust_server_certificate: true,
-    })?;
+    let sql = load_sql(args, &config)?;
     let loaded = crate::mssql::cf_load_stage::load_into_database(&sql, &config.db_name, &input)?;
     Ok(InfobaseConfigImportReport {
         operation: "infobase config load",
@@ -762,7 +769,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     let original_source_dir = args.source_dir.clone();
     let is_edt = args.edt_source_profile.is_some();
     let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
-        let prepared = crate::conversion::prepare_edt_import_stage(&args.source_dir, profile)?;
+        let prepared = crate::conversion::prepare_edt_main_import_stage(&args.source_dir, profile)?;
         let mut effective = args.clone();
         effective.source_dir = prepared.stage_root().to_path_buf();
         effective.source_version = effective.source_version.or(Some(prepared.source_version));
@@ -799,6 +806,21 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
             args.source_dir.display()
         );
     }
+    if !args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::BaseFree) {
+        bail!("частичная загрузка файлов не собирает конфигурацию с нуля: --base-free не применим");
+    }
+    let configuration_uuid =
+        if args.files.is_empty() && matches!(args.stage_mode, InfobaseImportStageMode::Auto) {
+            Some(tree_configuration_uuid(&stage_args.source_root)?)
+        } else {
+            None
+        };
+    let prepared = crate::mssql::prepare_source_import(
+        &stage_args,
+        args.trust_server_certificate,
+        configuration_uuid.as_deref(),
+    )?;
+    let target = prepared.target();
     let (base_free, reason, target_config_rows) = match args.stage_mode {
         // A partial import patches the rows of the objects it names; a
         // sparse directory has no Configuration.xml to compare the target by.
@@ -817,8 +839,9 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         InfobaseImportStageMode::BaseFree => (true, "asked for (--base-free)".to_string(), -1),
         InfobaseImportStageMode::Patch => (false, "asked for".to_string(), -1),
         InfobaseImportStageMode::Auto => {
-            let configuration = tree_configuration_uuid(&stage_args.source_root)?;
-            let target = crate::mssql::import_target_state(&stage_args, &configuration)?;
+            let configuration = configuration_uuid
+                .as_deref()
+                .expect("auto mode has a configuration UUID");
             let base_free = !target.holds_configuration;
             let reason = if target.config_rows == 0 {
                 "the target's Config is empty".to_string()
@@ -841,7 +864,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     // takes the target's own rows; a compiled one can carry a slip of the
     // compiler): the guard checks every stage unless asked not to.
     stage_args.verify = !matches!(args.verify, InfobaseImportVerify::Off);
-    let report = crate::mssql::stage_source_objects(&stage_args)?;
+    let report = crate::mssql::stage_prepared_source_import(&stage_args, prepared)?;
 
     Ok(finish_report(InfobaseConfigImportReport {
         operation: "infobase config import",
@@ -888,6 +911,7 @@ fn build_import_stage_args(
         sql_user: config.db_user.clone(),
         sql_pwd: config.db_pwd.clone(),
         sql_pwd_env: args.db_pwd_env.clone(),
+        trust_server_certificate: args.trust_server_certificate,
         database: config.db_name.clone(),
         source_root: absolute_path(&args.source_dir)?,
         sqlcmd: args.sqlcmd.clone(),
@@ -1265,15 +1289,21 @@ fn settle_platform(
             Ok(())
         }
         PlatformNeed::Import { source_dir } => {
+            // A prior operation's exact build must not leak into an import
+            // selected only by its XML dialect or by default settings.
+            crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                return crate::settings::commands::check_tree(
-                    platform,
-                    &source_root,
-                    &config.db_name,
-                );
+                crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
+                crate::platform::note_export_platform(platform);
+                return Ok(());
             }
             if config.xml_version_given {
+                if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
+                    crate::platform::note_export_platform(crate::platform::parse(
+                        &build.to_string(),
+                    )?);
+                }
                 return Ok(());
             }
             let source_root = absolute_path(source_dir)?;
@@ -1294,6 +1324,9 @@ fn settle_platform(
                     &source_root,
                     &config.db_name,
                 )?;
+                if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                    crate::platform::note_export_platform(resolved.value);
+                }
                 config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
                 config.xml_version_given = true;
             }
@@ -2269,6 +2302,46 @@ mod tests {
             config.legacy_source_version().unwrap(),
             InfobaseConfigSourceVersion::V2_20
         );
+    }
+
+    #[test]
+    fn review_load_keeps_the_certificate_policy_in_the_actual_client() {
+        for trust in [false, true] {
+            let request = crate::dropin::LoadRequest {
+                common: crate::dropin::Common {
+                    dbms: Some("MSSQLServer".into()),
+                    db_server: Some("must-not-connect".into()),
+                    db_name: Some("scratch".into()),
+                    trust_server_certificate: trust,
+                    ..Default::default()
+                },
+                path: "source.cf".into(),
+            };
+            let args = crate::dropin::load_args(&request);
+            let config = resolve_connection(args.connection()).unwrap();
+            assert_eq!(args.trust_server_certificate, trust);
+            assert_eq!(
+                load_sql(&args, &config).unwrap().trust_server_certificate(),
+                trust
+            );
+        }
+    }
+
+    #[test]
+    fn release_070_import_stage_keeps_the_certificate_policy() {
+        for trust in [false, true] {
+            let mut args = import_args();
+            args.trust_server_certificate = trust;
+            let config = resolve_connection(args.connection()).unwrap();
+            let stage = build_import_stage_args(&config, &args).unwrap();
+            assert_eq!(stage.trust_server_certificate, trust);
+            assert_eq!(
+                crate::mssql::source_stage_sql(&stage)
+                    .unwrap()
+                    .trust_server_certificate(),
+                trust
+            );
+        }
     }
 
     #[test]

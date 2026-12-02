@@ -2,6 +2,7 @@
 
 mod bsl;
 mod bsl_model;
+mod interface;
 mod inventory;
 mod model_tree;
 mod properties;
@@ -18,9 +19,10 @@ pub use bsl_model::{
     BslModelOptions, BslModelOutput, BslModelReference, BslModelVariableRename,
     translate_bsl_model,
 };
+pub use interface::{InterfacePart, InterfaceSelection};
 pub use inventory::{
     DictionaryLocation, Inventory, PreviewEntry, PreviewOptions, PreviewStatus,
-    TranslationLocation, preview,
+    TranslationLocation, preview, preview_interface,
 };
 pub use model_tree::{
     ModelTreeChange, ModelTreeDiagnostic, ModelTreeInput, ModelTreeOptions, ModelTreeOutput,
@@ -30,8 +32,9 @@ pub use settings::StoragePreferences;
 pub use xml_apply::{XmlTranslation, apply_xml_translations, validate_interface_languages};
 
 use quick_xml::Reader;
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -129,11 +132,52 @@ impl DictionaryProject {
         let src = root.join("src");
         let mut files = Vec::new();
         collect_files(&src, &mut files)?;
+        Self::parse(&src, owner, files, read_text)
+    }
+
+    /// Read an immutable dictionary snapshot through the same parsers as the
+    /// directory reader. The root is used only for diagnostic provenance.
+    pub fn read_snapshot(
+        root: &Path,
+        files: &BTreeMap<String, Vec<u8>>,
+        embedded_owner: &str,
+    ) -> Result<Self, DictionaryError> {
+        let manifest = root.join("DT-INF/DEPENDENT.PMF");
+        let owner = match files.get("DT-INF/DEPENDENT.PMF") {
+            Some(bytes) => manifest_owner(&manifest, &dictionary_text(&manifest, bytes)?),
+            None if !embedded_owner.is_empty() => Ok(embedded_owner.to_owned()),
+            None => Err(DictionaryError::file(&manifest, "missing dictionary owner")),
+        }?;
+        let mut input = BTreeMap::new();
+        for (relative, bytes) in files {
+            if relative.starts_with("src/") {
+                let path = ibcmd_xml::source_tree::SourcePath::new(relative)
+                    .map_err(|error| DictionaryError::file(root, error.to_string()))?;
+                if path.as_str() != relative {
+                    return Err(DictionaryError::file(root, "noncanonical dictionary path"));
+                }
+                input.insert(root.join(relative), bytes);
+            }
+        }
+        Self::parse(
+            &root.join("src"),
+            owner,
+            input.keys().cloned().collect(),
+            |path| dictionary_text(path, input[path]),
+        )
+    }
+
+    fn parse(
+        src: &Path,
+        owner: String,
+        mut files: Vec<PathBuf>,
+        text_at: impl Fn(&Path) -> Result<String, DictionaryError>,
+    ) -> Result<Self, DictionaryError> {
         files.sort();
         let mut languages = Vec::new();
         for path in &files {
             if path.extension().and_then(|part| part.to_str()) == Some("tlx") {
-                languages.push(read_language(path)?);
+                languages.push(read_language(path, &text_at(path)?)?);
             }
         }
         let mut project = Self {
@@ -153,10 +197,12 @@ impl DictionaryProject {
                     ));
                 }
                 "lstr" | "trans" | "lsdict" | "dict" | "properties" => {
-                    let text = read_text(&path)?;
+                    let text = text_at(&path)?;
+                    let text = properties::normalize(&text);
                     let format = FileFormat::detect(&path, extension, &text)?;
-                    let relative = path.strip_prefix(&src).expect("files collected below src");
-                    let (language, resource) = file_identity(relative, format.storage, &languages)?;
+                    let relative = path.strip_prefix(src).expect("files collected below src");
+                    let (language, resource) =
+                        file_identity(&path, relative, format.storage, &languages)?;
                     for property in properties::parse(&path, &text)? {
                         let key = IndexKey {
                             domain: format.domain,
@@ -276,13 +322,24 @@ struct FileFormat {
 
 impl FileFormat {
     fn detect(path: &Path, extension: &str, text: &str) -> Result<Self, DictionaryError> {
-        let header = text
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("#Translations for:"))
-            .map(str::trim);
-        let (domain, storage) = match (extension, header) {
+        let mut header = None;
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim_start_matches(properties::is_separator_space);
+            if let Some(value) = line.strip_prefix("#Translations for:") {
+                let value = value.trim();
+                if header.is_some_and(|(_, previous)| previous != value) {
+                    return Err(DictionaryError::at(
+                        path,
+                        index + 1,
+                        "conflicting storage headers",
+                    ));
+                }
+                header.get_or_insert((index + 1, value));
+            } else if !line.is_empty() && !line.starts_with(['#', '!']) {
+                break;
+            }
+        }
+        let (domain, storage) = match (extension, header.map(|(_, value)| value)) {
             ("lstr", None | Some("interface")) | ("properties", Some("interface")) => {
                 (Domain::Interface, Storage::Context)
             }
@@ -293,12 +350,21 @@ impl FileFormat {
             ("dict", None | Some("common")) => (Domain::Model, Storage::Common),
             ("dict", Some("common-camelcase")) => (Domain::Model, Storage::CamelCase),
             ("dict", Some("common-legacy")) => (Domain::Model, Storage::LegacyCommon),
-            _ => {
-                return Err(DictionaryError::file(
-                    path,
-                    "unrecognized storage header for dictionary format",
-                ));
-            }
+            _ => match header {
+                Some((line, _)) => {
+                    return Err(DictionaryError::at(
+                        path,
+                        line,
+                        "unrecognized storage header for dictionary format",
+                    ));
+                }
+                None => {
+                    return Err(DictionaryError::file(
+                        path,
+                        "unrecognized storage header for dictionary format",
+                    ));
+                }
+            },
         };
         Ok(Self { domain, storage })
     }
@@ -338,6 +404,7 @@ fn fold_char(c: char) -> char {
 
 fn file_identity(
     path: &Path,
+    relative: &Path,
     storage: Storage,
     languages: &[String],
 ) -> Result<(String, Option<String>), DictionaryError> {
@@ -363,7 +430,7 @@ fn file_identity(
         })?;
     let resource = if storage == Storage::Context {
         let mut parts = Vec::new();
-        for segment in path.parent().expect("relative file path has a parent") {
+        for segment in relative.parent().expect("relative file path has a parent") {
             parts.push(segment.to_str().ok_or_else(|| {
                 DictionaryError::file(path, "context path contains a non-Unicode component")
             })?);
@@ -376,9 +443,8 @@ fn file_identity(
     Ok((code.to_ascii_lowercase(), resource))
 }
 
-fn read_language(path: &Path) -> Result<String, DictionaryError> {
-    let text = read_text(path)?;
-    let mut reader = Reader::from_str(&text);
+fn read_language(path: &Path, text: &str) -> Result<String, DictionaryError> {
+    let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
     let mut root_seen = false;
     let mut depth = 0_u32;
@@ -393,16 +459,16 @@ fn read_language(path: &Path) -> Result<String, DictionaryError> {
                 depth = 1;
             }
             Ok(Event::Start(tag)) if depth == 1 && tag.local_name().as_ref() == b"languageCode" => {
-                let code = reader
-                    .read_text(tag.name())
-                    .map_err(|err| DictionaryError::file(path, err.to_string()))?;
+                reader.config_mut().trim_text(false);
+                let code = read_language_code(&mut reader, path)?;
+                reader.config_mut().trim_text(true);
                 if language.is_some() || !language_code(&code) {
                     return Err(DictionaryError::file(
                         path,
                         "invalid or repeated languageCode in TLX",
                     ));
                 }
-                language = Some(code.into_owned());
+                language = Some(code);
             }
             Ok(Event::Start(_)) => depth += 1,
             Ok(Event::End(_)) => {
@@ -419,7 +485,16 @@ fn read_language(path: &Path) -> Result<String, DictionaryError> {
                     "unexpected top-level element in TLX",
                 ));
             }
+            Ok(Event::Empty(tag)) if depth == 1 && tag.local_name().as_ref() == b"languageCode" => {
+                return Err(DictionaryError::file(
+                    path,
+                    "invalid or repeated languageCode in TLX",
+                ));
+            }
             Ok(Event::Text(text)) if depth == 0 && !text.as_ref().is_empty() => {
+                return Err(DictionaryError::file(path, "text outside the TLX root"));
+            }
+            Ok(Event::CData(_) | Event::GeneralRef(_)) if depth == 0 => {
                 return Err(DictionaryError::file(path, "text outside the TLX root"));
             }
             Ok(Event::Eof) => {
@@ -433,25 +508,47 @@ fn read_language(path: &Path) -> Result<String, DictionaryError> {
     }
 }
 
+fn read_language_code(reader: &mut Reader<&[u8]>, path: &Path) -> Result<String, DictionaryError> {
+    let mut code = String::new();
+    let xml_error = |error: quick_xml::Error| DictionaryError::file(path, error.to_string());
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Text(text) => {
+                code.push_str(&text.decode().map_err(|error| xml_error(error.into()))?)
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(character) = reference.resolve_char_ref().map_err(xml_error)? {
+                    code.push(character);
+                } else {
+                    let name = reference
+                        .decode()
+                        .map_err(|error| xml_error(error.into()))?;
+                    code.push_str(resolve_xml_entity(&name).ok_or_else(|| {
+                        DictionaryError::file(
+                            path,
+                            format!("unrecognized XML reference &{name}; in languageCode"),
+                        )
+                    })?);
+                }
+            }
+            Event::End(_) => return Ok(code),
+            _ => {
+                return Err(DictionaryError::file(
+                    path,
+                    "languageCode in TLX must contain only text and XML references",
+                ));
+            }
+        }
+    }
+}
+
 fn project_owner(root: &Path, embedded_owner: &str) -> Result<String, DictionaryError> {
     let manifest_directory = root.join("DT-INF");
     let manifest = manifest_directory.join("DEPENDENT.PMF");
     match fs::symlink_metadata(&manifest) {
         Ok(metadata) if metadata.is_file() && !metadata.is_symlink() => {
             require_directory(&manifest_directory)?;
-            let text = read_text(&manifest)?;
-            let mut lines = text
-                .lines()
-                .filter_map(|line| line.strip_prefix("Parent-Project:"));
-            let owner = lines.next().map(str::trim).filter(|name| !name.is_empty());
-            if let (Some(owner), None) = (owner, lines.next()) {
-                Ok(owner.to_owned())
-            } else {
-                Err(DictionaryError::file(
-                    &manifest,
-                    "expected one Parent-Project entry",
-                ))
-            }
+            manifest_owner(&manifest, &read_text(&manifest)?)
         }
         Ok(_) => Err(DictionaryError::file(
             &manifest,
@@ -461,6 +558,20 @@ fn project_owner(root: &Path, embedded_owner: &str) -> Result<String, Dictionary
             Ok(embedded_owner.to_owned())
         }
         Err(err) => Err(DictionaryError::file(&manifest, err.to_string())),
+    }
+}
+
+fn manifest_owner(path: &Path, text: &str) -> Result<String, DictionaryError> {
+    let mut lines = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Parent-Project:"));
+    let owner = lines.next().map(str::trim).filter(|name| !name.is_empty());
+    match (owner, lines.next()) {
+        (Some(owner), None) => Ok(owner.to_owned()),
+        _ => Err(DictionaryError::file(
+            path,
+            "expected one Parent-Project entry",
+        )),
     }
 }
 
@@ -506,11 +617,12 @@ fn collect_files(src: &Path, files: &mut Vec<PathBuf>) -> Result<(), DictionaryE
 }
 
 fn read_text(path: &Path) -> Result<String, DictionaryError> {
+    let bytes = fs::read(path).map_err(|err| DictionaryError::file(path, err.to_string()))?;
+    dictionary_text(path, &bytes)
+}
+
+fn dictionary_text(path: &Path, bytes: &[u8]) -> Result<String, DictionaryError> {
     let text =
-        fs::read_to_string(path).map_err(|err| DictionaryError::file(path, err.to_string()))?;
-    if let Some(stripped) = text.strip_prefix('\u{feff}') {
-        Ok(stripped.to_owned())
-    } else {
-        Ok(text)
-    }
+        std::str::from_utf8(bytes).map_err(|err| DictionaryError::file(path, err.to_string()))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_owned())
 }

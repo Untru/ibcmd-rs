@@ -116,7 +116,7 @@ fn model_context_reads_declared_locale_and_unicode_without_changing_interface_lo
     write(
         root,
         "src/Languages/Portuguese/Portuguese.tlx",
-        "<v8lang:V8TranslateLanguage xmlns:v8lang=\"http://1c.ru/langtool/v8/dt/lang/model\"><languageCode>pt_BR</languageCode></v8lang:V8TranslateLanguage>",
+        "<!-- before -->\n<v8lang:V8TranslateLanguage xmlns:v8lang=\"http://1c.ru/langtool/v8/dt/lang/model\"><languageCode>p&#116;&#x5F;BR</languageCode></v8lang:V8TranslateLanguage>\n<!-- after -->",
     );
     write(
         root,
@@ -136,6 +136,85 @@ fn model_context_reads_declared_locale_and_unicode_without_changing_interface_lo
         panic!("model translation missing")
     };
     assert_eq!(entry.value, "Nome 📦\ttexto");
+}
+
+#[test]
+fn tlx_language_code_rejects_nested_markup_and_unknown_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = "src/Languages/Romanian/Romanian.tlx";
+    for (content, expected) in [
+        (
+            "r<nested/>o",
+            "languageCode in TLX must contain only text and XML references",
+        ),
+        ("r&unlisted;o", "unrecognized XML reference &unlisted;"),
+        ("&fjlig;", "unrecognized XML reference &fjlig;"),
+        ("r&amp;o", "invalid or repeated languageCode in TLX"),
+        ("r &#111;", "invalid or repeated languageCode in TLX"),
+    ] {
+        write(
+            root,
+            path,
+            &format!(
+                "<V8TranslateLanguage><languageCode>{content}</languageCode></V8TranslateLanguage>"
+            ),
+        );
+        let error = DictionaryProject::read(root, "Main").err().unwrap();
+        assert_eq!(error.path, root.join(path));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn tlx_rejects_character_data_outside_the_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = "src/Languages/Romanian/Romanian.tlx";
+    let element = "<V8TranslateLanguage><languageCode>ro</languageCode></V8TranslateLanguage>";
+    for invalid in [
+        "outside",
+        "<![CDATA[extra]]>",
+        "<![CDATA[]]>",
+        "&amp;",
+        "&#32;",
+    ] {
+        for content in [format!("{invalid}{element}"), format!("{element}{invalid}")] {
+            write(root, path, &content);
+            let error = DictionaryProject::read(root, "Main").err().unwrap();
+            assert_eq!(error.path, root.join(path));
+            assert!(
+                error.to_string().contains("text outside the TLX root"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tlx_rejects_a_self_closing_language_code_before_or_after_a_valid_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = "src/Languages/Romanian/Romanian.tlx";
+    for declaration in [
+        "<languageCode/>",
+        "<languageCode/><languageCode>ro</languageCode>",
+        "<languageCode>ro</languageCode><languageCode/>",
+    ] {
+        write(
+            root,
+            path,
+            &format!("<V8TranslateLanguage>{declaration}</V8TranslateLanguage>"),
+        );
+        let error = DictionaryProject::read(root, "Main").err().unwrap();
+        assert_eq!(error.path, root.join(path));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid or repeated languageCode in TLX"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -192,6 +271,57 @@ fn malformed_and_unsupported_dictionaries_return_a_location() {
 }
 
 #[test]
+fn invalid_dictionary_suffix_reports_the_collected_file_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = "src/CommonModules/OrderLabels/Module_123.lstr";
+    write(root, path, "#Translations for: interface\nKey=Value\n");
+    let error = DictionaryProject::read(root, "Main").err().unwrap();
+    assert_eq!(error.path, root.join(path));
+    assert!(error.path.is_absolute());
+    assert!(
+        error
+            .to_string()
+            .contains("missing or invalid dictionary language suffix")
+    );
+}
+
+#[test]
+fn physical_continuations_preserve_paired_backslashes_and_explicit_empty_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = "src/CommonModules/OrderLabels/Module_ro.lstr";
+    let repetitions = 4096;
+    let continuation = format!("  {}\r\n", "\\".repeat(3));
+    let source = format!(
+        "Many=prefix\\\r\n{}\r\nNext=independent\r\nEmpty=\\\r\n\r\n",
+        continuation.repeat(repetitions)
+    );
+    write(root, path, &source);
+    let projects = [DictionaryProject::read(root, "Main").unwrap()];
+    let mut lookup = interface_lookup();
+    lookup.context = Some(("CommonModules/OrderLabels/Module", "Many"));
+    let Outcome::Translated(many) = resolve(&projects, &lookup) else {
+        panic!("continued value not found");
+    };
+    assert_eq!(many.value, format!("prefix{}", "\\".repeat(repetitions)));
+    assert_eq!(many.line, 1);
+    lookup.context = Some(("CommonModules/OrderLabels/Module", "Next"));
+    let Outcome::Translated(next) = resolve(&projects, &lookup) else {
+        panic!("next property was consumed during continuation");
+    };
+    assert_eq!(next.value, "independent");
+    assert_eq!(next.line, repetitions + 3);
+    lookup.context = Some(("CommonModules/OrderLabels/Module", "Empty"));
+    assert!(matches!(resolve(&projects, &lookup), Outcome::Empty(_)));
+
+    write(root, path, "Unfinished=\\\n");
+    let error = DictionaryProject::read(root, "Main").err().unwrap();
+    assert_eq!(error.line, Some(1));
+    assert!(error.to_string().contains("unterminated line continuation"));
+}
+
+#[test]
 fn storage_preferences_preserve_domain_order_and_common_segments() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -203,7 +333,7 @@ fn storage_preferences_preserve_domain_order_and_common_segments() {
     write(
         root,
         "src/common_camelcase_en.dict",
-        "#Translations for: common-camelcase\nExample=FromCamelCase\n",
+        "\u{feff}\r\n# generated dictionary\r\n #Translations for: common-camelcase\r\nExample=FromCamelCase\r\n",
     );
     write(
         root,
@@ -213,7 +343,7 @@ fn storage_preferences_preserve_domain_order_and_common_segments() {
     write(
         root,
         "src/CommonModules/OrderLabels/Module_en.properties",
-        "#Translations for: model\nMethod.Example.Name=FromContext\n",
+        "#Translations for: model\rMethod.Example.Name=FromContext\r",
     );
     let projects = [DictionaryProject::read(root, "Main").unwrap()];
     let config = StoragePreferences::read(root).unwrap().unwrap();
@@ -235,12 +365,32 @@ fn storage_preferences_preserve_domain_order_and_common_segments() {
         panic!("storage order missing")
     };
     assert_eq!(first.value, "FromCamelCase");
+    assert_eq!(first.line, 4);
 
     lookup.storages = &[Storage::Context];
     let Outcome::Translated(context) = resolve(&projects, &lookup) else {
         panic!("properties context missing")
     };
     assert_eq!(context.value, "FromContext");
+    assert_eq!(context.line, 2);
+}
+
+#[test]
+fn invalid_storage_headers_in_the_preamble_report_their_line() {
+    for (preamble, diagnostic) in [
+        ("! header follows\n", "unrecognized storage header"),
+        ("#Translations for: common\n", "conflicting storage headers"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        write(
+            temp.path(),
+            "src/common_en.dict",
+            &format!("{preamble}#Translations for: unknown\nKey=Value\n"),
+        );
+        let error = DictionaryProject::read(temp.path(), "Main").err().unwrap();
+        assert_eq!(error.line, Some(2));
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
 }
 
 #[test]

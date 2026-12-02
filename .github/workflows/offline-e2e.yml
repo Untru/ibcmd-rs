@@ -34,8 +34,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          submodules: true
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -55,11 +53,15 @@ jobs:
           npx --yes @fission-ai/openspec@1.6.0 validate add-selected-cf-extract --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate implement-edt-project-conversion --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-edt-import --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate select-dcs-empty-picture-profile --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate select-chart-series-name-profile --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-issue-self-service --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate enable-extension-apply-851150 --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-extension-restructuring --strict --no-interactive
           npx --yes @fission-ai/openspec@1.6.0 validate add-standalone-apply-oracle --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate enforce-mssql-import-2019 --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate capture-scoped-native-sql --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate add-pr-round-trip-gate --strict --no-interactive
 
   quality:
     name: Quality
@@ -82,13 +84,18 @@ jobs:
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot .
           ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot . -SelfTest
 
+      - name: Test Windows temporary-volume selection
+        shell: pwsh
+        run: ./scripts/select-ci-temp.ps1 -SelfTest
+
       - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
+          components: ${{ github.event_name == 'pull_request' && 'rustfmt' || 'rustfmt, clippy' }}
 
       - name: Cache Cargo artifacts
+        if: github.event_name != 'pull_request'
         uses: Swatinem/rust-cache@v2
         with:
           # Only master writes caches: pull requests restore master's, and
@@ -96,6 +103,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Fetch locked dependencies
+        if: github.event_name != 'pull_request'
         run: cargo fetch --locked
 
       - name: Check formatting
@@ -104,54 +112,144 @@ jobs:
       - name: Test the lane selection of the offline matrix
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 tests/scripts/test_ci_scope.py
+        run: |
+          python3 tests/scripts/test_ci_scope.py
+          python3 tests/scripts/test_pr_round_trip_gate.py
 
       - name: Lint standalone workspace crates offline
+        if: github.event_name != 'pull_request'
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo clippy --locked --workspace --exclude ibcmd-rs --all-targets -- -D warnings
 
   offline-matrix:
+    if: github.event_name == 'pull_request'
     name: Offline matrix (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+      - name: Select a physical temporary directory
+        shell: pwsh
+        run: ./scripts/select-ci-temp.ps1
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Restore trusted Cargo cache
+        id: cargo-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Reuse the ABI-specific cache previously written by offline-matrix.
+          shared-key: abi-v1-${{ matrix.os }}-${{ matrix.target }}-offline-matrix
+          save-if: false
+      - name: Build just the round-trip target and prepare pinned coverage
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: |
+          New-Item -ItemType Directory -Force -Path target/pr-round-trip | Out-Null
+          $fixtures = Start-Job -ArgumentList (Get-Location).Path -ScriptBlock {
+            param($workspace)
+            $ErrorActionPreference = 'Stop'
+            Set-Location -LiteralPath $workspace
+            $env:GIT_TERMINAL_PROMPT = '0'
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            git submodule update --init --checkout --depth 1 -- tests/fixtures/1c-fixtures 2>&1 |
+              Tee-Object -FilePath target/pr-round-trip/fixtures.log
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned coverage checkout failed' }
+            Write-Host "Fixture checkout: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+          }
+          try {
+            $fetch = [Diagnostics.Stopwatch]::StartNew()
+            cargo fetch --locked --target '${{ matrix.target }}'
+            $code = $LASTEXITCODE
+            "Dependency fetch: $([math]::Round($fetch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
+            if ($code -eq 0) {
+              $env:CARGO_NET_OFFLINE = 'true'
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
+                Tee-Object -FilePath target/pr-round-trip/build.log
+              $code = $LASTEXITCODE
+              "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')" >> $env:GITHUB_STEP_SUMMARY
+            }
+          } finally {
+            Wait-Job -Job $fixtures | Out-Null
+            Receive-Job -Job $fixtures
+          }
+          if ($fixtures.State -ne 'Completed') { throw 'Pinned coverage was not prepared' }
+          exit $code
+      - name: Measure combined round trips and collect discrepancies
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: "true"
+          IBCMD_ROUND_TRIP_REPORT: target/pr-round-trip/report.json
+        run: |
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features -- --nocapture 2>&1 |
+            Tee-Object -FilePath target/pr-round-trip/test.log
+          $code = $LASTEXITCODE
+          "Round trip: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+      - name: Publish the round-trip verdict
+        if: always()
+        run: python tools/coverage/publish_round_trip.py target/pr-round-trip/report.json
+      - name: Upload round-trip report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-round-trip-${{ matrix.name }}
+          path: target/pr-round-trip/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Test strict SQL trace tools without a database
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
+
+  offline-full:
+    if: github.event_name != 'pull_request'
+    name: Full offline matrix (${{ matrix.name }})
     needs: [spec, quality]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # pr_release: builds and audits the release binary on pull
-          # requests too; the other entries do so on pushes and manual runs.
           - name: Linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: target/release/ibcmd-rs
-            debug_binary: target/debug/ibcmd-rs
-            pr_release: true
           - name: Windows
             os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: target/release/ibcmd-rs.exe
-            debug_binary: target/debug/ibcmd-rs.exe
-            pr_release: false
           - name: Linux ARM64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             binary: target/release/ibcmd-rs
-            debug_binary: target/debug/ibcmd-rs
-            pr_release: false
           - name: macOS ARM64
             os: macos-15
             target: aarch64-apple-darwin
             binary: target/release/ibcmd-rs
-            debug_binary: target/debug/ibcmd-rs
-            pr_release: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
-          # The base of a pull request, for the lane selection below.
-          fetch-depth: 0
 
       # Runner speed differs by host: the same job takes ~23 or ~40 min on
       # windows-latest. The hardware line explains a slow run.
@@ -177,30 +275,24 @@ jobs:
 
       - name: Select a physical temporary directory
         shell: pwsh
-        run: |
-          $physicalTemp = Join-Path $env:RUNNER_TEMP 'ibcmd-physical-tmp'
-          New-Item -ItemType Directory -Force -Path $physicalTemp | Out-Null
-          foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) {
-            "$name=$physicalTemp" >> $env:GITHUB_ENV
-          }
+        run: ./scripts/select-ci-temp.ps1
 
       - name: Install Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # A pull request runs only the lanes its changed files can affect
-      # (scripts/ci_scope.py); pushes and manual runs run every lane. The
-      # job itself always runs, so the required checks always report.
-      - name: Select the lanes this change needs
+      - name: Test strict SQL trace tools without a database
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s scripts/apply-trace/tests -p 'test_*.py'
+
+      - name: Enable all full-matrix lanes
         id: scope
         shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            python scripts/ci_scope.py --base "origin/${{ github.base_ref }}" ${{ matrix.pr_release && '--pr-release' || '' }} | tee -a "$GITHUB_OUTPUT"
-          else
-            python scripts/ci_scope.py --all | tee -a "$GITHUB_OUTPUT"
-          fi
+        run: python scripts/ci_scope.py --all | tee -a "$GITHUB_OUTPUT"
 
       - name: Enforce EDT-derived corpus governance
         shell: pwsh
@@ -208,11 +300,7 @@ jobs:
           ./tools/validate-edt-corpus.ps1 -RepositoryRoot . -SelfTest
           ./tools/validate-edt-corpus.ps1 -RepositoryRoot .
 
-      # PowerShell 7 above runs the same validator on every target. Windows
-      # PowerShell 5.1 takes ~4 min on a slow runner, so a pull request runs
-      # it when the validator, its Pester test, its self-test fixtures, the
-      # corpus or this workflow change (the `powershell` lane); every push to
-      # master runs it.
+      # Compare both PowerShell editions in the full Windows lane.
       - name: Test EDT corpus governance under Windows PowerShell
         if: runner.os == 'Windows' && steps.scope.outputs.powershell == 'true'
         shell: powershell
@@ -269,7 +357,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # Native dependency objects must not cross runner ABI boundaries.
-          key: abi-v1-${{ matrix.os }}-${{ matrix.target }}
+          shared-key: abi-v1-${{ matrix.os }}-${{ matrix.target }}-offline-matrix
           # Only master writes caches: pull requests restore master's (an
           # exact key unless they change a manifest), and their own copies
           # would push master's out of the 10 GB quota.
@@ -347,9 +435,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      # The release binary and the checks below that need it: on a pull
-      # request only where the matrix entry sets pr_release (Linux), on
-      # pushes and manual runs everywhere (the `release` lane).
+      # Full runs audit the release-shaped binary on every target.
       - name: Build the release-shaped binary offline
         if: steps.scope.outputs.release == 'true'
         env:
@@ -360,13 +446,10 @@ jobs:
         if: steps.scope.outputs.release == 'true' && runner.os == 'Linux'
         run: python scripts/audit_linux_abi.py --binary ${{ matrix.binary }} --target ${{ matrix.target }} --output target/offline-evidence/${{ matrix.target }}.abi.json
 
-      # Without the release build, on the debug binary the root integration
-      # suites built: the same sources with --no-default-features, plus the
-      # dev-dependencies' `test-fixtures` hooks, inert unless a test sets them.
       - name: Verify native micro-corpus parity offline
         if: steps.scope.outputs.rust == 'true'
         shell: pwsh
-        run: ./tools/verify-native-evidence.ps1 -RepositoryRoot . -BinaryPath ${{ steps.scope.outputs.release == 'true' && matrix.binary || matrix.debug_binary }}
+        run: ./tools/verify-native-evidence.ps1 -RepositoryRoot . -BinaryPath ${{ matrix.binary }}
 
       - name: Generate deterministic runtime SBOM
         if: steps.scope.outputs.release == 'true'
