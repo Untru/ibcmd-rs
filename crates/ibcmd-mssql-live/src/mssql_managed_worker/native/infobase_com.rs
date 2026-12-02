@@ -102,12 +102,12 @@ pub(super) struct Call {
 }
 
 impl Call {
-    pub fn spawn(input: Request, operation: Operation) -> Result<Self> {
+    pub fn spawn(input: Request, operation: Operation, deadline: Instant) -> Result<Self> {
         let (send, receive) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("managed-infobase-com".into())
             .spawn(move || {
-                let result = administer(&input, &operation);
+                let result = administer(&input, &operation, deadline);
                 drop(operation);
                 drop(input);
                 let _ = send.send(result);
@@ -157,10 +157,14 @@ impl Call {
     }
 }
 
-fn administer(request: &Request, operation: &Operation) -> Result<Outcome> {
+fn administer(request: &Request, operation: &Operation, deadline: Instant) -> Result<Outcome> {
     ensure!(
         cfg!(target_arch = "x86_64"),
         "measured infobase administration requires x64"
+    );
+    ensure!(
+        Instant::now() < deadline,
+        "infobase COM deadline before dispatch"
     );
     let library = Library::open(&request.dll)?;
     let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
@@ -199,16 +203,20 @@ fn administer(request: &Request, operation: &Operation) -> Result<Outcome> {
         &request.cluster_user,
         &request.cluster_password,
     )?;
+    ensure!(
+        Instant::now() < deadline,
+        "infobase COM deadline before operation"
+    );
     match operation {
         Operation::Read => read(&worker, request).map(Outcome::Read),
         Operation::Register(registration) => {
-            register(&worker, registration)?;
+            register(&worker, registration, deadline)?;
             Ok(Outcome::Registered)
         }
     }
 }
 
-fn register(worker: &Com, registration: &Registration) -> Result<()> {
+fn register(worker: &Com, registration: &Registration, deadline: Instant) -> Result<()> {
     let descriptor: unsafe extern "system" fn(RawCom, ComOut) -> HRESULT =
         unsafe { std::mem::transmute(worker.slot(CREATE_INFOBASE_INFO)?) };
     let mut target = Com::default();
@@ -235,6 +243,10 @@ fn register(worker: &Com, registration: &Registration) -> Result<()> {
     )?;
     let create: unsafe extern "system" fn(RawCom, RawCom, i32) -> HRESULT =
         unsafe { std::mem::transmute(worker.slot(CREATE_INFOBASE)?) };
+    ensure!(
+        Instant::now() < deadline,
+        "infobase COM deadline before registration"
+    );
     // Mode zero registers an existing database; it does not create one.
     checked(
         unsafe { create(worker.0, target.0, 0) },

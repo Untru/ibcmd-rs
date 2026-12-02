@@ -408,6 +408,8 @@ pub struct NativeRuntime {
     failed: bool,
     authenticated_boundary: bool,
     startup_deadline: Option<Instant>,
+    #[cfg(windows)]
+    infobase_phase_deadline: Option<Instant>,
     anchor_tools: Vec<Tool>,
     console_tool: Tool,
     shutdown_handles: BTreeMap<u32, KernelProcess>,
@@ -603,6 +605,8 @@ pub fn create_with_startup_budget(
         failed: false,
         authenticated_boundary: false,
         startup_deadline: None,
+        #[cfg(windows)]
+        infobase_phase_deadline: None,
         anchor_tools,
         console_tool,
         shutdown_handles: BTreeMap::new(),
@@ -686,6 +690,10 @@ struct WorkerObservation {
     observation: Observation,
     workers: Vec<WorkingProcess>,
     stable_census: bool,
+    #[cfg(windows)]
+    registration_rows: Vec<BTreeMap<String, String>>,
+    #[cfg(windows)]
+    sole_worker_port: Option<u16>,
 }
 
 impl NativeRuntime {
@@ -780,7 +788,7 @@ impl NativeRuntime {
                 stable_census = false;
             }
         }
-        let registrations = blocks(&self.rac(
+        let registration_rows = blocks(&self.rac(
             vec![
                 "infobase".into(),
                 "summary".into(),
@@ -789,18 +797,28 @@ impl NativeRuntime {
             ],
             false,
             true,
-        )?)?
-        .iter()
-        .map(|r| {
-            Uuid::parse_str(r.get("infobase").context("registration UUID missing")?)
-                .map_err(Into::into)
-        })
-        .collect::<Result<BTreeSet<_>>>()?;
+        )?)?;
+        let registrations = registration_rows
+            .iter()
+            .map(|r| {
+                Uuid::parse_str(r.get("infobase").context("registration UUID missing")?)
+                    .map_err(Into::into)
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
         let sessions = blocks(&self.rac(args("session"), false, true)?)?;
         let connections = blocks(&self.rac(args("connection"), false, true)?)?;
+        #[cfg(windows)]
+        let mut sole_worker_port = None;
         let mut processes = match transition_processes {
             Some(processes) => processes,
-            None => parse_rac_workers(&self.rac(args("process"), false, true)?)?,
+            None => {
+                let rows = blocks(&self.rac(args("process"), false, true)?)?;
+                #[cfg(windows)]
+                if let [row] = &rows[..] {
+                    sole_worker_port = row.get("port").and_then(|port| port.parse().ok());
+                }
+                parse_rac_worker_rows(&rows)?
+            }
         };
         if let Some(pid) = appeared {
             let (id, original) = retiring.context("original managed worker missing")?;
@@ -874,6 +892,10 @@ impl NativeRuntime {
             },
             workers,
             stable_census,
+            #[cfg(windows)]
+            registration_rows,
+            #[cfg(windows)]
+            sole_worker_port,
         })
     }
 }
@@ -888,10 +910,7 @@ impl OwnedRuntime for NativeRuntime {
     fn register(&mut self) -> Result<Uuid> {
         #[cfg(windows)]
         if self.protected.is_some() {
-            let previous = self.startup_deadline;
-            self.startup_deadline = Some(super::command::deadline(previous, self.options.timeout)?);
             let result = self.register_protected();
-            self.startup_deadline = previous;
             if result.is_err() {
                 self.failed = true;
             }
@@ -1418,11 +1437,9 @@ impl NativeRuntime {
         }
         #[cfg(windows)]
         if self.protected.is_some() {
-            let previous = self.startup_deadline;
-            self.startup_deadline = Some(super::command::deadline(previous, self.options.timeout)?);
-            let result = self.read_protected_registration(user, password);
-            self.startup_deadline = previous;
-            return result.map(RegistrationRead::WorkingProcess);
+            return self
+                .read_protected_registration(user, password)
+                .map(RegistrationRead::WorkingProcess);
         }
 
         let mut args = vec![
@@ -1442,39 +1459,57 @@ impl NativeRuntime {
 
     #[cfg(windows)]
     fn register_protected(&mut self) -> Result<Uuid> {
-        self.protected
-            .as_ref()
-            .context("protected owner absent")?
-            .network
-            .verify()?;
-        let before = self.observe()?;
-        self.require_registration_observation(&before, &BTreeSet::new())?;
-        let worker = self.infobase_worker_endpoint(before.worker)?;
+        let observation_budget = self.options.timeout.saturating_mul(2);
+        let worker = self
+            .infobase_phase(observation_budget, |runtime| {
+                runtime
+                    .protected
+                    .as_ref()
+                    .context("protected owner absent")?
+                    .network
+                    .verify()?;
+                let before = runtime.observe_infobase_worker()?;
+                runtime.require_registration_observation(&before.observation, &BTreeSet::new())?;
+                runtime.infobase_worker_endpoint(&before)
+            })
+            .context("managed registration preflight")?;
+
         let operation = infobase_com::Operation::Register(infobase_com::Registration {
             server: self.options.database_server.clone(),
             database: self.binding.database.clone(),
             sql_user: self.options.database_user.clone(),
             sql_password: self.options.database_password.clone(),
         });
-        let result = self.call_protected_worker(worker.2, None, None, operation)?;
+        let result = self
+            .infobase_phase(self.options.timeout, |runtime| {
+                runtime.call_protected_worker(worker.2, None, None, operation)
+            })
+            .context("original managed registration COM command")?;
         if !matches!(result, infobase_com::Outcome::Registered) {
             bail!("original COM registration response shape");
         }
 
-        // COM does not return the RAC UUID. An empty-before, sole-after
-        // authenticated inventory on the original lifetime binds that UUID.
-        let raw = self.rac(
-            vec![
-                "infobase".into(),
-                "summary".into(),
-                "list".into(),
-                format!("--cluster={}", self.binding.cluster),
-            ],
-            false,
-            true,
-        )?;
-        let rows = blocks(&raw)?;
-        let [row] = &rows[..] else {
+        // COM does not return the RAC UUID. Use the sole authenticated
+        // summary from the independent post-command observation.
+        let id = self
+            .infobase_phase(observation_budget, |runtime| {
+                let after = runtime.observe_infobase_worker()?;
+                let id = runtime.sole_new_registration_id(&after.registration_rows)?;
+                runtime
+                    .require_registration_observation(&after.observation, &BTreeSet::from([id]))?;
+                if runtime.infobase_worker_endpoint(&after)? != worker {
+                    bail!("owned infobase worker changed during registration");
+                }
+                Ok(id)
+            })
+            .context("managed registration confirmation after the original COM response")?;
+        self.binding.infobase = id;
+        Ok(id)
+    }
+
+    #[cfg(windows)]
+    fn sole_new_registration_id(&self, rows: &[BTreeMap<String, String>]) -> Result<Uuid> {
+        let [row] = rows else {
             bail!("sole managed registration receipt absent");
         };
         let name = row
@@ -1493,13 +1528,29 @@ impl NativeRuntime {
         if id.is_nil() {
             bail!("registered infobase UUID nil");
         }
-        let after = self.observe()?;
-        self.require_registration_observation(&after, &BTreeSet::from([id]))?;
-        if self.infobase_worker_endpoint(after.worker)? != worker {
-            bail!("owned infobase worker changed during registration");
-        }
-        self.binding.infobase = id;
         Ok(id)
+    }
+
+    #[cfg(windows)]
+    fn infobase_phase<T>(
+        &mut self,
+        limit: Duration,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.infobase_phase_deadline;
+        let outer = [self.startup_deadline, previous]
+            .into_iter()
+            .flatten()
+            .min();
+        let deadline = phase_deadline(outer, Instant::now(), limit)?;
+        self.infobase_phase_deadline = Some(deadline);
+        let result = operation(self);
+        self.infobase_phase_deadline = previous;
+        if result.is_ok() && Instant::now() >= deadline {
+            self.failed = true;
+            bail!("infobase phase deadline expired; no late confirmation");
+        }
+        result
     }
 
     #[cfg(windows)]
@@ -1531,13 +1582,27 @@ impl NativeRuntime {
         user: Option<&str>,
         password: Option<&str>,
     ) -> Result<ManagedPhysicalRegistration> {
-        let worker = self.loaded_infobase_endpoint()?;
-        let result =
-            self.call_protected_worker(worker.2, user, password, infobase_com::Operation::Read);
+        let observation_budget = self.options.timeout.saturating_mul(2);
+        let worker = self
+            .infobase_phase(observation_budget, Self::loaded_infobase_endpoint)
+            .context("managed infobase read preflight")?;
+        let result = self
+            .infobase_phase(self.options.timeout, |runtime| {
+                runtime.call_protected_worker(
+                    worker.2,
+                    user,
+                    password,
+                    infobase_com::Operation::Read,
+                )
+            })
+            .context("original managed infobase read COM command");
         if self.failed {
             return result.and_then(|_| anyhow::bail!("unproved original infobase operation"));
         }
-        if self.loaded_infobase_endpoint()? != worker {
+        let after = self
+            .infobase_phase(observation_budget, Self::loaded_infobase_endpoint)
+            .context("managed infobase read confirmation")?;
+        if after != worker {
             self.failed = true;
             bail!("owned infobase worker changed during administrative read");
         }
@@ -1564,6 +1629,10 @@ impl NativeRuntime {
         {
             bail!("unproved original infobase operation");
         }
+        let deadline = self
+            .infobase_phase_deadline
+            .context("shared infobase command phase deadline missing")?;
+        super::child::require_deadline(deadline)?;
         let protected = self.protected.as_mut().context("protected owner absent")?;
         protected.connector.check()?;
         protected.caller.check()?;
@@ -1578,7 +1647,9 @@ impl NativeRuntime {
         let permit = protected
             .network
             .admit_image([port], &protected.caller.path)?;
-        match infobase_com::Call::spawn(request, operation) {
+        let started = super::child::require_deadline(deadline)
+            .and_then(|_| infobase_com::Call::spawn(request, operation, deadline));
+        match started {
             Ok(call) => protected.pending_com = Some(call),
             Err(error) => {
                 if let Err(revoke) = protected.network.revoke_image(&permit) {
@@ -1592,9 +1663,6 @@ impl NativeRuntime {
             .pending_com
             .as_mut()
             .context("original COM call missing")?;
-        let deadline = self
-            .startup_deadline
-            .context("shared infobase deadline missing")?;
         let result = match call.complete(deadline) {
             Ok(result) => result,
             Err(error) => {
@@ -1611,47 +1679,45 @@ impl NativeRuntime {
     }
 
     #[cfg(windows)]
+    fn observe_infobase_worker(&mut self) -> Result<WorkerObservation> {
+        let mut observed = self.observe_workers(None)?;
+        observed.observation.worker = observed.workers.pop();
+        Ok(observed)
+    }
+
+    #[cfg(windows)]
     fn loaded_infobase_endpoint(&mut self) -> Result<(Uuid, ProcessIdentity, u16)> {
-        let observed = self.observe()?;
-        require_sole_target_inventory(&observed, &self.binding, &self.admitted_load)?;
-        self.infobase_worker_endpoint(observed.worker)
+        let observed = self.observe_infobase_worker()?;
+        require_sole_target_inventory(&observed.observation, &self.binding, &self.admitted_load)?;
+        self.infobase_worker_endpoint(&observed)
     }
 
     #[cfg(windows)]
     fn infobase_worker_endpoint(
         &mut self,
-        observed: Option<WorkingProcess>,
+        observed: &WorkerObservation,
     ) -> Result<(Uuid, ProcessIdentity, u16)> {
-        let (worker, identity) = observed.context("owned infobase worker missing")?;
-        let raw = self.rac(
-            vec![
-                "process".into(),
-                "list".into(),
-                format!("--cluster={}", self.binding.cluster),
-            ],
-            false,
-            true,
-        )?;
-        let rows = blocks(&raw)?;
-        let [(reported_worker, pid)] = parse_rac_workers(&raw)?[..] else {
-            bail!("infobase worker endpoint inventory ambiguous");
-        };
-        let port = rows[0]
-            .get("port")
-            .context("infobase worker port missing")?
-            .parse::<u16>()?;
-        if worker != reported_worker
-            || identity.pid != pid
-            || !(self.options.worker_first..=self.options.worker_last).contains(&port)
-        {
+        let (worker, identity) = observed
+            .observation
+            .worker
+            .as_ref()
+            .context("owned infobase worker missing")?;
+        let port = observed
+            .sole_worker_port
+            .context("owned infobase worker port absent or ambiguous")?;
+        if !(self.options.worker_first..=self.options.worker_last).contains(&port) {
             bail!("infobase worker endpoint identity changed");
         }
         self.require_private_endpoint()?;
         let listeners = listeners::selected(&[port])?;
-        if listeners.is_empty() || listeners.iter().any(|listener| listener.pid != pid) {
+        if listeners.is_empty()
+            || listeners
+                .iter()
+                .any(|listener| listener.pid != identity.pid)
+        {
             bail!("infobase worker listener ownership unproved");
         }
-        Ok((worker, identity, port))
+        Ok((*worker, identity.clone(), port))
     }
 
     fn credentials(&self) -> ManagedRacReadAuth<'_> {
@@ -1669,6 +1735,12 @@ impl NativeRuntime {
         argv: &[String],
         policy: impl FnOnce((i32, Vec<u8>, Vec<u8>)) -> Result<T>,
     ) -> Result<T> {
+        #[cfg(windows)]
+        let deadline = match self.infobase_phase_deadline {
+            Some(phase) => phase_deadline(Some(phase), Instant::now(), self.options.timeout)?,
+            None => super::command::deadline(self.startup_deadline, self.options.timeout)?,
+        };
+        #[cfg(not(windows))]
         let deadline = super::command::deadline(self.startup_deadline, self.options.timeout)?;
         #[cfg(windows)]
         let protected_root = self.protected.as_ref().map(|_| self.binding.root.as_path());
@@ -2503,8 +2575,11 @@ fn require_shutdown_identity(row: &CensusIdentity, expected: &ProcessIdentity) -
 }
 
 fn parse_rac_workers(text: &str) -> Result<Vec<RacWorker>> {
-    blocks(text)?
-        .iter()
+    parse_rac_worker_rows(&blocks(text)?)
+}
+
+fn parse_rac_worker_rows(rows: &[BTreeMap<String, String>]) -> Result<Vec<RacWorker>> {
+    rows.iter()
         .map(|row| {
             let id = Uuid::parse_str(row.get("process").context("working UUID missing")?)?;
             let pid = row.get("pid").context("working PID missing")?.parse()?;
@@ -2631,6 +2706,16 @@ fn require_sole_target_inventory(
         bail!("fresh sole target/history/administration changed; no signal");
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn phase_deadline(outer: Option<Instant>, now: Instant, cap: Duration) -> Result<Instant> {
+    let own = now
+        .checked_add(cap)
+        .context("infobase phase deadline overflow")?;
+    let deadline = outer.map_or(own, |outer| outer.min(own));
+    remaining_budget(Some(deadline), now, cap)?;
+    Ok(deadline)
 }
 
 fn remaining_budget(
@@ -3005,6 +3090,10 @@ mod tests {
                     },
                     workers: vec![new.clone()],
                     stable_census: stable.next().expect("at most two observations"),
+                    #[cfg(windows)]
+                    registration_rows: Vec::new(),
+                    #[cfg(windows)]
+                    sole_worker_port: None,
                 },
                 true,
             ))
@@ -3237,6 +3326,18 @@ mod tests {
         row.executable = expected;
         assert!(require_working_image(&row, &row.executable, 101).is_err());
         assert!(require_working_image(&row, &PathBuf::from("rphost.exe"), 100).is_err());
+    }
+
+    #[test]
+    fn infobase_phase_budget_never_extends_external_deadline() {
+        let now = Instant::now();
+        let short = Duration::from_secs(60);
+        let long = Duration::from_secs(240);
+        let outer = now + short;
+        assert_eq!(phase_deadline(None, now, short).unwrap(), outer);
+        assert_eq!(phase_deadline(Some(outer), now, long).unwrap(), outer);
+        assert_eq!(phase_deadline(Some(now + long), now, short).unwrap(), outer);
+        assert!(phase_deadline(Some(now), now, long).is_err());
     }
 
     #[test]
