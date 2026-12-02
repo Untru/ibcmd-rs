@@ -732,6 +732,13 @@ pub(crate) fn xml_to_edt(
             "XML input occupies reserved provenance namespace",
         ));
     }
+    if let Some(root) = source
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Configuration.xml")
+    {
+        validate_xml_to_edt_root(root.bytes())?;
+    }
     let stage = tempfile::Builder::new()
         .prefix("ibcmd-edt-")
         .tempdir()
@@ -739,7 +746,6 @@ pub(crate) fn xml_to_edt(
     let src = stage.path().join("xml");
     publish_new_with_limits(source, &src, large_limits()).map_err(EdtError::source)?;
     let config = read_codec(Format::Designer, &src, v)?;
-    validate_xml_to_edt_root(&config)?;
     let iface_files = interfaces::collect_from_tree(source, interfaces::DESIGNER_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
         Format::Designer,
