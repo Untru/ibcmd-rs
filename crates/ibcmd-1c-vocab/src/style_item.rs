@@ -145,6 +145,8 @@ pub const STYLE_ITEMS: &[StyleItem] = &[
     StyleItem { code: -47, order: 33, name: "ImportantColor", kind: Kind::Color },
     StyleItem { code: -48, order: 34, name: "TitleLevel1", kind: Kind::Font },
     StyleItem { code: -50, order: 35, name: "TitleLevel3", kind: Kind::Font },
+    // 8.5.1.1529 ИТК `Reports/ИТК_СравнениеОбъектов/Templates/Макет`
+    // against the 8.3.27.2214 dump of the same template (`-51`).
     StyleItem { code: -51, order: 36, name: "TitleLevel4", kind: Kind::Font },
     StyleItem { code: -52, order: 37, name: "TitleLevel5", kind: Kind::Font },
     StyleItem { code: -53, order: 38, name: "TextLevel1", kind: Kind::Font },
@@ -188,6 +190,53 @@ pub fn font_by_code(code: i32) -> Option<StyleItem> {
 /// The font a platform name names, `None` for a colour name.
 pub fn font_by_name(name: &str) -> Option<StyleItem> {
     by_name(name).filter(|item| item.kind == Kind::Font)
+}
+
+/// The measured font-name domains of spreadsheet records and dialects.
+///
+/// Knowing a global style item does not admit its name in every record.
+/// In particular, `TitleLevel1` and `SubtitleLevel2` remain numeric references
+/// in the MOXCEL reader. These views select rows from [`STYLE_ITEMS`]; the
+/// code/name pairs have no second table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontDomain {
+    /// The predefined references the MOXCEL reader can publish by name.
+    MoxelNamed,
+    /// Base fonts the spreadsheet writer always encodes directly, including
+    /// when a configuration declares a style item of the same name.
+    MoxelBase,
+    /// Fonts 8.5 names but 8.3.27.2214 publishes by code in 2.20 XML.
+    /// The observed ИТК 8.3 trees use -50, -51, -54, -55 and -59 by code;
+    /// the 8.5.1.1529 trees publish their names.
+    MoxelV85,
+}
+
+impl FontDomain {
+    fn admits(self, code: i32) -> bool {
+        match self {
+            Self::MoxelNamed => Self::MoxelBase.admits(code) || Self::MoxelV85.admits(code),
+            Self::MoxelBase => matches!(code, -20 | -30 | -31 | -32 | -33),
+            Self::MoxelV85 => matches!(code, -50 | -51 | -52 | -53 | -54 | -55 | -56 | -59),
+        }
+    }
+
+    /// The domain's font for a stored code; lexical admission is the reader's.
+    pub fn by_code(self, code: i32) -> Option<StyleItem> {
+        font_by_code(code).filter(|item| self.admits(item.code))
+    }
+
+    /// The domain's font for a platform name, without a `style:` prefix.
+    pub fn by_name(self, name: &str) -> Option<StyleItem> {
+        font_by_name(name).filter(|item| self.admits(item.code))
+    }
+
+    /// The domain's fonts in canonical style-item order.
+    pub fn items(self) -> impl Iterator<Item = StyleItem> {
+        STYLE_ITEMS
+            .iter()
+            .copied()
+            .filter(move |item| item.kind == Kind::Font && self.admits(item.code))
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +300,37 @@ mod tests {
         assert!(color_by_code(-20).is_none());
         assert!(font_by_name("NormalTextFont").is_some());
         assert!(color_by_name("NormalTextFont").is_none());
+    }
+
+    #[test]
+    fn spreadsheet_font_domains_select_only_their_authoritative_rows() {
+        for (domain, codes) in [
+            (FontDomain::MoxelBase, &[-20, -30, -31, -32, -33][..]),
+            (
+                FontDomain::MoxelNamed,
+                &[
+                    -20, -30, -31, -32, -33, -50, -51, -52, -53, -54, -55, -56, -59,
+                ][..],
+            ),
+            (
+                FontDomain::MoxelV85,
+                &[-50, -51, -52, -53, -54, -55, -56, -59][..],
+            ),
+        ] {
+            assert_eq!(
+                domain.items().map(|item| item.code).collect::<Vec<_>>(),
+                codes
+            );
+            for item in STYLE_ITEMS {
+                let expected = codes.contains(&item.code).then_some(*item);
+                assert_eq!(domain.by_code(item.code), expected);
+                assert_eq!(domain.by_name(item.name), expected);
+            }
+            assert_eq!(domain.by_code(-999), None);
+            assert_eq!(domain.by_name("CustomFont"), None);
+        }
+        assert!(font_by_name("TitleLevel1").is_some());
+        assert!(font_by_name("SubtitleLevel2").is_some());
     }
 
     /// `ControlBorder` is a border: the colour and font lookups refuse it, and

@@ -31,6 +31,23 @@ GLIBC on Linux, SBOM, the release boundary and packaging). Its Windows
 lane validates the corpus with both PowerShell editions. Only master
 writes the shared matrix Cargo caches; the PR job restores them.
 
+`cargo xtask affected` prints focused test commands for changed packages and
+root integration suites. For workspace package changes it also asks Cargo
+for reverse dependencies, including all features and targets. When the root
+is a direct or transitive consumer, it recommends covering root unit tests,
+integration suites and `cargo xtask ci`; `cargo xtask check` prints the same
+guidance without automatically running the unfiltered root unit harness.
+The graph lookup is locked and offline. If it fails (for example, an
+all-target dependency is absent from the local cache), it reports the error
+and conservatively recommends root checks rather than claiming no consumers.
+
+The task runner has its own dependency-free workspace. Run its regression
+tests with `cargo test --locked --manifest-path xtask/Cargo.toml`.
+
+Both the focused Windows PR lane and the full Windows matrix run the
+portable strict SQL trace tests without a database. The full local gate
+runs the same portable tests on Windows.
+
 The research probes and the live MSSQL tests below are behind features and
 not part of the gate. On master and manual runs,
 `.github/workflows/ci.yml` also compiles the root package with
