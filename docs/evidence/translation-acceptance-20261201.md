@@ -178,8 +178,9 @@ check`. При нативной выгрузке совпали `DefaultLanguage
 имена и исходные UUID обоих модулей, экспортные методы и единственную связь
 `ShipmentMessages.ShipmentCaption → OrderMessages.OrderCaption`. Оба
 языковых значения `НСтр` и подстановка `%1` совпали. В экспортированном
-методе Language Tool строка записана с переносом BSL, который сравнение
-нормализует. [Процедура подготовки эталона](https://github.com/Untru/ibcmd-rs/blob/9410cff3603e848b570fe6c39709195657d2bbbb/openspec/changes/add-configuration-translation/evidence/language-tool-reference.md#model-and-extension-smoke-probes)
+методе Language Tool перенос BSL стоит между языковыми вариантами.
+Сравнение снимает маркер продолжения и сохраняет переводы строки внутри
+самих значений. [Процедура подготовки эталона](https://github.com/Untru/ibcmd-rs/blob/9410cff3603e848b570fe6c39709195657d2bbbb/openspec/changes/add-configuration-translation/evidence/language-tool-reference.md#model-and-extension-smoke-probes)
 
 ```sh
 python scripts/translation/compare_fixture_model.py original-xml lt-xml model-xml-native model-edt-native
@@ -192,6 +193,12 @@ python scripts/translation/compare_fixture_model.py original-xml lt-xml model-xm
 SHA-256 архивов CF из XML и EDT соответственно
 `3f18d7e272ebc27259679895b9796b57e8700e77b36bd667f94c582fe78e3cb4`
 и `39ef32552b66f917c6a25797611aa93f2274fab1ead73aacfe6ab4cd045e0b5c`.
+
+Повторный прогон 2 декабря с CLI из `master` `688adb8` подтвердил тот
+же граф и контрольную сумму проекции. SHA-256 новых архивов CF из XML и
+EDT соответственно
+`4b65d5d7936afff342f83c56d6f7639bb239bea875bf3d1063aca8dbc6bdf7e5`
+и `da120edb4316afcb1ebfcea604a3f83a9b48d0429c40bb466e09ee7bd4a10b0c`.
 
 Для обновления эталона создайте новую копию синтетического проекта в
 отдельном рабочем каталоге EDT. Внешний модельный словарь должен содержать
@@ -242,7 +249,9 @@ ibcmd-rs translate ModelExtension \
 `Ошибок не обнаружено`. В повторных офлайн- и нативных выгрузках сохранились
 `Function ProductCaption() Export`, `ScriptVariant=English`,
 `DefaultLanguage=Language.English`, версия `1.0.0.1` и привязки обоих языков
-к исходным UUID базы.
+к исходным UUID базы. Повторный прогон 2 декабря на CLI из `master`
+`688adb8` подтвердил ту же контрольную сумму CFE и те же результаты
+штатных проверок для обоих форматов.
 
 ### Синхронизация связанного CFE в Language Tool
 

@@ -55,7 +55,7 @@ def return_statement(source, method, expression):
 
 
 def variants(literal):
-    literal = re.sub(r"\n[ \t]*\|", "", literal)
+    literal = re.sub(r"\n[ \t]*\|", "\n", literal)
     values = {}
     for clause in literal.split(";"):
         match = re.fullmatch(r"\s*(\w+)\s*=\s*'([^']*)'\s*", clause)
