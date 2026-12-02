@@ -166,22 +166,29 @@ impl NativeRuntime {
         if self.thin_observer.is_none() {
             return Ok(());
         }
-        let prior = self.startup_deadline;
-        let deadline = super::super::command::deadline(prior, self.options.timeout)?;
         let mut observer = self.thin_observer.take().context("observer missing")?;
-        self.startup_deadline = Some(deadline);
+        let limit = self.handoff_observation_budget();
         let result = (|| {
-            self.wait_for_thin_client(worker, &mut observer, after, deadline)?;
+            self.operation_phase(limit, |runtime| {
+                let deadline = runtime
+                    .operation_phase_deadline
+                    .context("thin observer deadline missing")?;
+                runtime.wait_for_thin_client(worker, &mut observer, after, deadline)
+            })?;
             if after {
                 observer.record(journal, "observer_after_handoff")?;
-                self.wait_for_observer_exit(&observer, deadline)?;
+                self.operation_phase(limit, |runtime| {
+                    let deadline = runtime
+                        .operation_phase_deadline
+                        .context("thin observer exit deadline missing")?;
+                    runtime.wait_for_observer_exit(&observer, deadline)
+                })?;
                 journal.append("observer_exit_confirmed", ())?;
             } else {
                 observer.record(journal, "observer_before_publication")?;
             }
             Ok(())
         })();
-        self.startup_deadline = prior;
         self.thin_observer = Some(observer);
         result
     }
@@ -194,6 +201,7 @@ impl NativeRuntime {
             "cli_pid": std::process::id(),
             "client_pid": client.pid,
         }))?;
+        super::super::child::require_deadline(deadline)?;
         create_signal(&self.binding.root.join(COMPLETE), &bytes)?;
         loop {
             let raw = self.shell(format!(

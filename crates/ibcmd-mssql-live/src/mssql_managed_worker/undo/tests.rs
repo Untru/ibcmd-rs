@@ -489,7 +489,7 @@ impl OwnedRuntime for ColdHost {
         self.loaded = true;
         Ok(())
     }
-    fn turn_off(&mut self, _: Uuid, _: &super::super::ProcessIdentity) -> Result<()> {
+    fn turn_off(&mut self, _: &super::super::Observation) -> Result<()> {
         bail!("undo must not turn a live worker off")
     }
     fn stop_owned(&mut self, _: &mut super::super::Journal) -> Result<()> {

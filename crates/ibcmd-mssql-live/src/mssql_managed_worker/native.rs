@@ -550,8 +550,7 @@ pub struct NativeRuntime {
     failed: bool,
     authenticated_boundary: bool,
     startup_deadline: Option<Instant>,
-    #[cfg(windows)]
-    infobase_phase_deadline: Option<Instant>,
+    operation_phase_deadline: Option<Instant>,
     anchor_tools: Vec<Tool>,
     console_tool: Tool,
     shutdown_handles: BTreeMap<u32, KernelProcess>,
@@ -747,8 +746,7 @@ pub fn create_with_startup_budget(
         failed: false,
         authenticated_boundary: false,
         startup_deadline: None,
-        #[cfg(windows)]
-        infobase_phase_deadline: None,
+        operation_phase_deadline: None,
         anchor_tools,
         console_tool,
         shutdown_handles: BTreeMap::new(),
@@ -1262,37 +1260,47 @@ impl OwnedRuntime for NativeRuntime {
         self.observe_thin_client(worker, true, journal)
     }
 
-    fn turn_off(&mut self, worker_id: Uuid, identity: &ProcessIdentity) -> Result<()> {
-        if self.startup_deadline.is_some() {
-            bail!("managed handoff deadline already set");
-        }
-        self.startup_deadline = Some(
-            Instant::now()
-                .checked_add(self.options.timeout)
-                .context("managed handoff deadline overflow")?,
-        );
-        let result = (|| {
-            let current = self.observe()?;
-            require_sole_target_inventory(&current, &self.binding, &self.admitted_load)?;
-            if current.worker.as_ref() != Some(&(worker_id, identity.clone())) {
-                bail!("managed handoff identity drift");
-            }
-            self.rac(
-                vec![
-                    "process".into(),
-                    "turn-off".into(),
-                    format!("--cluster={}", self.binding.cluster),
-                    format!("--process={worker_id}"),
-                ],
-                false,
-                true,
-            )?;
-            Ok(())
-        })();
-        if result.is_err() {
-            self.startup_deadline = None;
-        }
-        result
+    fn turn_off(&mut self, postcommit: &Observation) -> Result<()> {
+        require_sole_target_inventory(postcommit, &self.binding, &self.admitted_load)?;
+        let (worker_id, identity) = postcommit
+            .worker
+            .as_ref()
+            .context("working process missing after commit")?;
+        self.operation_phase(self.options.timeout, |runtime| {
+            let deadline = runtime
+                .operation_phase_deadline
+                .context("managed retire deadline missing")?;
+            retire_after_preflight(
+                runtime,
+                deadline,
+                |runtime| {
+                    // The orchestrator just verified the complete post-commit observation.
+                    // Give the one dispatch fresh endpoint and retained worker checks.
+                    runtime.require_private_endpoint()?;
+                    let handle = runtime
+                        .workers
+                        .get(worker_id)
+                        .context("original managed worker handle absent")?;
+                    if handle.identity != *identity || handle.has_exited()? {
+                        bail!("managed handoff identity drift");
+                    }
+                    Ok(())
+                },
+                |runtime| {
+                    runtime.rac_on_checked_endpoint(
+                        vec![
+                            "process".into(),
+                            "turn-off".into(),
+                            format!("--cluster={}", runtime.binding.cluster),
+                            format!("--process={worker_id}"),
+                        ],
+                        false,
+                        true,
+                    )?;
+                    Ok(())
+                },
+            )
+        })
     }
 
     fn wait_for_replacement(
@@ -1300,36 +1308,36 @@ impl OwnedRuntime for NativeRuntime {
         original: &WorkingProcess,
         journal: &Journal,
     ) -> Result<Observation> {
-        let deadline = self
-            .startup_deadline
-            .context("managed handoff deadline missing")?;
-        let result = await_replacement(deadline, original, || {
-            journal.require_original()?;
-            let observed = self.observe_workers(Some(original))?;
-            require_sole_target_inventory(
-                &observed.observation,
-                &self.binding,
-                &self.admitted_load,
-            )?;
-            let original_exited = self
-                .workers
-                .get(&original.0)
-                .context("original managed worker handle absent")?
-                .has_exited()?;
-            journal.require_original()?;
-            Ok((observed, original_exited))
-        })
-        .and_then(|observation| {
+        self.operation_phase(self.handoff_observation_budget(), |runtime| {
+            let deadline = runtime
+                .operation_phase_deadline
+                .context("managed replacement deadline missing")?;
+            let observation = await_replacement(deadline, original, || {
+                journal.require_original()?;
+                let observed = runtime.observe_workers(Some(original))?;
+                require_sole_target_inventory(
+                    &observed.observation,
+                    &runtime.binding,
+                    &runtime.admitted_load,
+                )?;
+                let original_exited = runtime
+                    .workers
+                    .get(&original.0)
+                    .context("original managed worker handle absent")?
+                    .has_exited()?;
+                journal.require_original()?;
+                Ok((observed, original_exited))
+            })?;
             let (id, identity) = observation.worker.as_ref().context("replacement absent")?;
-            let handle = self.workers.get(id).context("replacement handle absent")?;
+            let handle = runtime
+                .workers
+                .get(id)
+                .context("replacement handle absent")?;
             if handle.identity != *identity || handle.has_exited()? {
                 bail!("managed replacement exited or changed before handoff confirmation");
             }
-            self.startup_remaining()?;
             Ok(observation)
-        });
-        self.startup_deadline = None;
-        result
+        })
     }
 
     fn stop_owned(&mut self, journal: &mut Journal) -> Result<()> {
@@ -1733,7 +1741,7 @@ impl NativeRuntime {
     fn register_protected(&mut self) -> Result<Uuid> {
         let observation_budget = self.options.timeout.saturating_mul(2);
         let worker = self
-            .infobase_phase(observation_budget, |runtime| {
+            .operation_phase(observation_budget, |runtime| {
                 runtime
                     .protected
                     .as_ref()
@@ -1753,7 +1761,7 @@ impl NativeRuntime {
             sql_password: self.options.database_password.clone(),
         });
         let result = self
-            .infobase_phase(self.options.timeout, |runtime| {
+            .operation_phase(self.options.timeout, |runtime| {
                 runtime.call_protected_worker(worker.2, None, None, operation)
             })
             .context("original managed registration COM command")?;
@@ -1764,7 +1772,7 @@ impl NativeRuntime {
         // COM does not return the RAC UUID. Use the sole authenticated
         // summary from the independent post-command observation.
         let id = self
-            .infobase_phase(observation_budget, |runtime| {
+            .operation_phase(observation_budget, |runtime| {
                 let after = runtime.observe_infobase_worker()?;
                 let id = runtime.sole_new_registration_id(&after.registration_rows)?;
                 runtime
@@ -1803,24 +1811,30 @@ impl NativeRuntime {
         Ok(id)
     }
 
-    #[cfg(windows)]
-    fn infobase_phase<T>(
+    fn handoff_observation_budget(&self) -> Duration {
+        self.options
+            .timeout
+            .saturating_mul(8)
+            .min(Duration::from_secs(900))
+    }
+
+    fn operation_phase<T>(
         &mut self,
         limit: Duration,
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let previous = self.infobase_phase_deadline;
+        let previous = self.operation_phase_deadline;
         let outer = [self.startup_deadline, previous]
             .into_iter()
             .flatten()
             .min();
         let deadline = phase_deadline(outer, Instant::now(), limit)?;
-        self.infobase_phase_deadline = Some(deadline);
+        self.operation_phase_deadline = Some(deadline);
         let result = operation(self);
-        self.infobase_phase_deadline = previous;
+        self.operation_phase_deadline = previous;
         if result.is_ok() && Instant::now() >= deadline {
             self.failed = true;
-            bail!("infobase phase deadline expired; no late confirmation");
+            bail!("managed operation phase deadline expired; no late confirmation");
         }
         result
     }
@@ -1856,10 +1870,10 @@ impl NativeRuntime {
     ) -> Result<ManagedPhysicalRegistration> {
         let observation_budget = self.options.timeout.saturating_mul(2);
         let worker = self
-            .infobase_phase(observation_budget, Self::loaded_infobase_endpoint)
+            .operation_phase(observation_budget, Self::loaded_infobase_endpoint)
             .context("managed infobase read preflight")?;
         let result = self
-            .infobase_phase(self.options.timeout, |runtime| {
+            .operation_phase(self.options.timeout, |runtime| {
                 runtime.call_protected_worker(
                     worker.2,
                     user,
@@ -1872,7 +1886,7 @@ impl NativeRuntime {
             return result.and_then(|_| anyhow::bail!("unproved original infobase operation"));
         }
         let after = self
-            .infobase_phase(observation_budget, Self::loaded_infobase_endpoint)
+            .operation_phase(observation_budget, Self::loaded_infobase_endpoint)
             .context("managed infobase read confirmation")?;
         if after != worker {
             self.failed = true;
@@ -1904,7 +1918,7 @@ impl NativeRuntime {
             bail!("unproved original infobase operation");
         }
         let deadline = self
-            .infobase_phase_deadline
+            .operation_phase_deadline
             .context("shared infobase command phase deadline missing")?;
         super::child::require_deadline(deadline)?;
         let protected = self.protected.as_mut().context("protected owner absent")?;
@@ -2009,13 +2023,10 @@ impl NativeRuntime {
         argv: &[String],
         policy: impl FnOnce((i32, Vec<u8>, Vec<u8>)) -> Result<T>,
     ) -> Result<T> {
-        #[cfg(windows)]
-        let deadline = match self.infobase_phase_deadline {
+        let deadline = match self.operation_phase_deadline {
             Some(phase) => phase_deadline(Some(phase), Instant::now(), self.options.timeout)?,
             None => super::command::deadline(self.startup_deadline, self.options.timeout)?,
         };
-        #[cfg(not(windows))]
-        let deadline = super::command::deadline(self.startup_deadline, self.options.timeout)?;
         #[cfg(windows)]
         let protected_root = self.protected.as_ref().map(|_| self.binding.root.as_path());
         #[cfg(not(windows))]
@@ -2377,13 +2388,17 @@ impl NativeRuntime {
             })
     }
 
-    fn rac(
+    fn rac(&mut self, argv: Vec<String>, agent_auth: bool, authenticated: bool) -> Result<String> {
+        self.require_private_endpoint()?;
+        self.rac_on_checked_endpoint(argv, agent_auth, authenticated)
+    }
+
+    fn rac_on_checked_endpoint(
         &mut self,
         mut argv: Vec<String>,
         agent_auth: bool,
         authenticated: bool,
     ) -> Result<String> {
-        self.require_private_endpoint()?;
         if authenticated {
             let prefix = if agent_auth { "agent" } else { "cluster" };
             argv.extend([
@@ -3019,11 +3034,22 @@ fn require_sole_target_inventory(
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+fn retire_after_preflight<T>(
+    runtime: &mut T,
+    deadline: Instant,
+    preflight: impl FnOnce(&mut T) -> Result<()>,
+    dispatch: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<()> {
+    super::child::require_deadline(deadline)?;
+    preflight(runtime)?;
+    super::child::require_deadline(deadline)?;
+    dispatch(runtime)
+}
+
 fn phase_deadline(outer: Option<Instant>, now: Instant, cap: Duration) -> Result<Instant> {
     let own = now
         .checked_add(cap)
-        .context("infobase phase deadline overflow")?;
+        .context("managed operation phase deadline overflow")?;
     let deadline = outer.map_or(own, |outer| outer.min(own));
     remaining_budget(Some(deadline), now, cap)?;
     Ok(deadline)
@@ -3640,7 +3666,29 @@ mod tests {
     }
 
     #[test]
-    fn infobase_phase_budget_never_extends_external_deadline() {
+    fn retire_does_not_dispatch_after_preflight_exhausts_its_budget() {
+        let mut calls = Vec::new();
+        let budget = Duration::from_millis(40);
+        let deadline = Instant::now() + budget;
+        let result = retire_after_preflight(
+            &mut calls,
+            deadline,
+            |calls| {
+                calls.push("attest");
+                std::thread::sleep(budget);
+                Ok(())
+            },
+            |calls| {
+                calls.push("dispatch");
+                Ok(())
+            },
+        );
+        assert_eq!(calls, ["attest"]);
+        assert!(result.unwrap_err().to_string().contains("no signal sent"));
+    }
+
+    #[test]
+    fn operation_phases_never_extend_external_deadline() {
         let now = Instant::now();
         let short = Duration::from_secs(60);
         let long = Duration::from_secs(240);

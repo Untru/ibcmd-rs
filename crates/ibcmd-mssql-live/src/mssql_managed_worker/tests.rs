@@ -37,7 +37,7 @@ impl OwnedRuntime for Host {
         }
         Ok(())
     }
-    fn turn_off(&mut self, _: Uuid, _: &ProcessIdentity) -> Result<()> {
+    fn turn_off(&mut self, _: &Observation) -> Result<()> {
         self.effects.borrow_mut().push("turn_off");
         if self.switch_error {
             bail!("handoff command unknown");

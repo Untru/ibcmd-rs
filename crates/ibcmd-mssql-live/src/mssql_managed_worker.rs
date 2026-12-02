@@ -68,7 +68,7 @@ pub(crate) trait OwnedRuntime {
     fn observe(&mut self) -> Result<Observation>;
     fn register(&mut self) -> Result<Uuid>;
     fn load(&mut self, infobase: Uuid) -> Result<()>;
-    fn turn_off(&mut self, worker_id: Uuid, identity: &ProcessIdentity) -> Result<()>;
+    fn turn_off(&mut self, postcommit: &Observation) -> Result<()>;
     fn wait_for_replacement(
         &mut self,
         _original: &(Uuid, ProcessIdentity),
@@ -516,24 +516,27 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
             state = PublicationState::Committed;
             self.journal.append("commit_confirmed", &original)?;
             let o = self.checked_target_observation()?;
-            let (worker_id, current) = o.worker.context("working process missing after commit")?;
-            if current != original || worker_id != original_id {
+            let (worker_id, current) = o
+                .worker
+                .as_ref()
+                .context("working process missing after commit")?;
+            if current != &original || *worker_id != original_id {
                 bail!("worker changed after commit; handoff unproved");
             }
             self.journal
                 .append("handoff_intent", (&original, worker_id.to_string()))?;
-            self.runtime.turn_off(worker_id, &original)?;
+            self.runtime.turn_off(&o)?;
             self.journal
                 .append("handoff_command_confirmed", &original)?;
             // Successful RAC exit is not proof of a replacement process.
-            let original_worker = (worker_id, original.clone());
+            let original_worker = (*worker_id, original.clone());
             let replacement = self.check_observation(|runtime, journal| {
                 runtime.wait_for_replacement(&original_worker, journal)
             })?;
             self.require_target_observation(&replacement)?;
             let (replacement_id, replacement_worker) =
                 replacement.worker.context("replacement process missing")?;
-            if replacement_worker == original || replacement_id == worker_id {
+            if replacement_worker == original || replacement_id == *worker_id {
                 bail!("handoff command returned but replacement not proved");
             }
             self.journal
