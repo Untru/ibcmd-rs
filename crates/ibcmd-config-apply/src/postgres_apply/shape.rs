@@ -26,6 +26,8 @@ pub(super) struct Facts {
     storage: Vec<(String, String)>,
     indexes: Vec<(String, String)>,
     constraints: Vec<NamedConstraint>,
+    #[serde(default)]
+    index_types: Vec<super::index_types::IndexIdentity>,
 }
 
 const CATALOG: &str = r#"SELECT json_build_object(
@@ -57,20 +59,29 @@ fn text(value: &Value, key: &str) -> Result<String> {
         .with_context(|| format!("missing catalog field {key}"))
 }
 
-pub(super) fn read(connection: &mut PgConnection, model: &PhysicalTable) -> Result<Facts> {
-    let name = model.name.to_ascii_lowercase();
+/// Model-free persistent facts shared by typed recreation and exact row-state
+/// guards. Callers supply a safely qualified identifier as a SQL parameter.
+pub(super) fn raw_catalog(connection: &mut PgConnection, qualified: &str) -> Result<Value> {
     let mut values = Vec::new();
     query_on(
         connection,
         CATALOG,
-        &[SqlParam::Text(&physical::qualified(&name)?)],
+        &[SqlParam::Text(qualified)],
         &mut |mut row| {
             values.push(serde_json::from_str::<Value>(&row.take_text(0)?)?);
             Ok(())
         },
     )?;
-    ensure!(values.len() == 1, "missing structural catalog {name}");
-    let mut shape = values.remove(0);
+    ensure!(
+        values.len() == 1,
+        "missing PostgreSQL physical catalog {qualified}"
+    );
+    Ok(values.remove(0))
+}
+
+pub(super) fn read(connection: &mut PgConnection, model: &PhysicalTable) -> Result<Facts> {
+    let name = model.name.to_ascii_lowercase();
+    let mut shape = raw_catalog(connection, &physical::qualified(&name)?)?;
     let mut storage = Vec::new();
     for column in shape
         .get_mut("columns")
@@ -164,12 +175,14 @@ pub(super) fn read(connection: &mut PgConnection, model: &PhysicalTable) -> Resu
             "primary constraint/index identity differs"
         );
     }
+    let index_types = super::index_types::read(connection, &physical::qualified(&name)?)?;
     let facts = Facts {
         name,
         shape,
         storage,
         indexes,
         constraints,
+        index_types,
     };
     facts.validate_restore()?;
     Ok(facts)
@@ -325,18 +338,55 @@ pub(super) fn restore_names_storage(
         )?;
     }
     ensure!(
-        read(connection, model)? == *expected,
+        expected.same_recreated(&read(connection, model)?)?,
         "restored PostgreSQL physical facts differ"
     );
     Ok(())
 }
 impl Facts {
+    fn index_witness(&self) -> Result<Vec<Value>> {
+        ensure!(
+            self.index_types.len() == self.indexes.len(),
+            "incomplete PostgreSQL index type facts"
+        );
+        let mut out = Vec::new();
+        for (role, name) in &self.indexes {
+            let found = self
+                .index_types
+                .iter()
+                .filter(|i| i.name == *name)
+                .collect::<Vec<_>>();
+            ensure!(
+                found.len() == 1,
+                "index type identity does not match its physical role"
+            );
+            out.push(found[0].semantic(role)?);
+        }
+        Ok(out)
+    }
+    fn same_recreated(&self, actual: &Self) -> Result<bool> {
+        if self.indexes != actual.indexes || self.index_witness()? != actual.index_witness()? {
+            return Ok(false);
+        }
+        let mut expected = self.clone();
+        // Linkage and every non-identity type fact were proven above. Only
+        // index/type OIDs may differ after the typed DROP/CREATE.
+        expected.index_types = actual.index_types.clone();
+        Ok(expected == *actual)
+    }
     /// PostgreSQL's first makeArrayTypeName candidate is an underscore plus
     /// the relation name, clipped by the native `name` type. Only canonical
     /// generated identities may be normalized for a differently named probe.
     /// Raw identities remain in the serialized facts and postimage equality.
     fn witness_shape(&self) -> Result<Value> {
         let mut shape = self.shape.clone();
+        shape
+            .as_object_mut()
+            .context("invalid PostgreSQL witness shape")?
+            .insert(
+                "index_types".into(),
+                serde_json::to_value(self.index_witness()?)?,
+            );
         for identity in shape
             .get_mut("rowtypes")
             .and_then(Value::as_array_mut)
@@ -409,6 +459,7 @@ impl Facts {
             "published PostgreSQL physical type/layout differs"
         );
         self.name = model.name.to_ascii_lowercase();
+        self.index_types = actual.index_types.clone();
         for (role, name) in &mut self.indexes {
             if let Some(position) = role.strip_prefix("declared") {
                 let position = position.parse::<usize>()?;
@@ -460,6 +511,7 @@ mod tests {
                 key: vec![1],
                 name: "_owned_field_not_null".into(),
             }],
+            index_types: vec![],
         }
     }
 
@@ -493,5 +545,39 @@ mod tests {
         drift = value;
         drift.shape["rowtypes"][1]["schema"] = Value::String("Other".into());
         assert!(drift.witness_shape().is_err());
+    }
+
+    #[test]
+    fn legacy_index_artifact_without_type_facts_refuses_recreation() -> Result<()> {
+        let mut value = facts();
+        value
+            .indexes
+            .push(("declared0".into(), "owned_index".into()));
+        value
+            .index_types
+            .push(super::super::index_types::IndexIdentity {
+                oid: 9,
+                name: "owned_index".into(),
+                namespace: 2200,
+                schema: "public".into(),
+                primary: false,
+                reltype: 0,
+                linked_types: 0,
+                canonical_array: "_owned_index".into(),
+                row: None,
+                array: None,
+            });
+        value.validate_restore()?;
+        let mut legacy = serde_json::to_value(&value)?;
+        legacy.as_object_mut().unwrap().remove("index_types");
+        let legacy: Facts = serde_json::from_value(legacy)?;
+        assert!(
+            legacy
+                .validate_restore()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete PostgreSQL index type facts")
+        );
+        Ok(())
     }
 }

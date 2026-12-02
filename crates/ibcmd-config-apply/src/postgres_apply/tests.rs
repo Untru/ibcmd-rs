@@ -5,6 +5,8 @@ use crate::sql::postgres::PgTarget;
 use ibcmd_restructure::service_cache::rows as service_rows;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 
+mod index_legacy;
+
 #[test]
 #[ignore = "requires an explicitly selected owned native-reference clone with a genuine S1 stage"]
 fn shared_structural_plan_binds_native_inputs_and_complete_cache_header_policy() -> Result<()> {

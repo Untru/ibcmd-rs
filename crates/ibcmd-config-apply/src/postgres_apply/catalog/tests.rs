@@ -323,6 +323,57 @@ fn reservations_refuse_unrelated_automatic_type_displacement() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires an explicitly selected disposable PostgreSQL clone"]
+fn index_reservations_refuse_all_final_generation_row_array_collisions() -> Result<()> {
+    let (client, _) = environment()?;
+    client.with_session(|c|execute(c,"CREATE TYPE public._ibcmd_idx_row AS(id integer); CREATE TYPE public.__ibcmd_idx_array AS(id integer); CREATE TYPE public._ibcmd_idx_generationng AS(id integer); CREATE TYPE public.__ibcmd_idx_ngarrayng AS(id integer)"))?;
+    let before = client.with_session(source)?;
+    let catalog_before = client.with_session(facts)?;
+    client.with_session(|c| {
+        let inventory = physical::relations(c)?;
+        let names = inventory.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut tx = LockedSnapshot::begin_with_catalog_lockset(c, &names, PERSISTENT)?;
+        let schema = DbSchema::parse(&tx.snapshot().published_schema)?;
+        let mut table = (0..schema.len())
+            .map(|i| physical_tables(&schema.view(i)?))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .find(|t| t.indexes.iter().any(|i| i.unique))
+            .context("fixture needs an explicit unique index")?;
+        let mut index = table.indexes.iter().find(|i| i.unique).unwrap().clone();
+        table.name = "_ibcmd_idx_plan".into();
+        for (name, generation, collision) in [
+            ("_ibcmd_idx_row", false, "_ibcmd_idx_row"),
+            ("_ibcmd_idx_array", false, "__ibcmd_idx_array"),
+            ("_ibcmd_idx_generation", true, "_ibcmd_idx_generationng"),
+            ("_ibcmd_idx_ngarray", true, "__ibcmd_idx_ngarrayng"),
+        ] {
+            index.name = name.into();
+            table.indexes = vec![index.clone()];
+            let error = reserve_types(
+                tx.connection(),
+                std::slice::from_ref(&table),
+                &[],
+                generation,
+            )
+            .unwrap_err();
+            ensure!(
+                format!("{error:#}").contains(collision),
+                "wrong type reservation refusal: {error:#}"
+            );
+        }
+        require_facts(tx.connection(), &catalog_before)?;
+        Ok(())
+    })?;
+    ensure!(
+        client.with_session(source)? == before && client.with_session(facts)? == catalog_before
+    );
+    client.with_session(|c|execute(c,"DROP TYPE public._ibcmd_idx_row; DROP TYPE public.__ibcmd_idx_array; DROP TYPE public._ibcmd_idx_generationng; DROP TYPE public.__ibcmd_idx_ngarrayng"))?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an explicitly selected fresh disposable SQL clone and expected capability"]
 fn publication_catalog_privileges_follow_actual_ddl() -> Result<()> {
     let (client, options) = environment()?;

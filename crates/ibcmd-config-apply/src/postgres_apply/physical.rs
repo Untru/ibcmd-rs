@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 
+#[cfg(test)]
+mod index_proof_tests;
+
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     postgres::Renderer,
@@ -94,6 +97,10 @@ pub(super) struct Definition {
     foreign_keys: i64,
     row_security: bool,
     extra: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index_types: Option<Vec<super::index_types::IndexIdentity>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_facts: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -130,7 +137,83 @@ fn definition(connection: &mut PgConnection, name: &str) -> Result<Definition> {
         values.len() == 1,
         "missing PostgreSQL table definition {name}"
     );
-    Ok(values.remove(0))
+    let mut value: Definition = values.remove(0);
+    value.index_types = Some(super::index_types::read(connection, &relation)?);
+    value.catalog_facts = Some(super::shape::raw_catalog(connection, &relation)?);
+    Ok(value)
+}
+
+impl Definition {
+    fn unchanged(&self, actual: &Self, untouched: bool) -> Result<bool> {
+        let actual_types = actual
+            .index_types
+            .as_ref()
+            .context("current PostgreSQL index type proof missing")?;
+        let mut compatible = actual.clone();
+        if self.index_types.is_none() {
+            ensure!(
+                untouched || actual_types.iter().all(|i| i.reltype == 0),
+                "destructive PostgreSQL recovery lacks index-owned type proof"
+            );
+            // Only an explicitly nondestructive comparison or an actual
+            // checked absence of type-bearing indexes permits legacy facts.
+            compatible.index_types = None;
+        }
+        if self.catalog_facts.is_none() {
+            ensure!(
+                untouched,
+                "destructive PostgreSQL recovery lacks complete physical catalog proof"
+            );
+            compatible.catalog_facts = None;
+        } else {
+            ensure!(
+                actual.catalog_facts.is_some(),
+                "current PostgreSQL complete catalog proof missing"
+            );
+        }
+        Ok(*self == compatible)
+    }
+    fn recreated(&self, actual: &Self) -> Result<bool> {
+        let old = self
+            .index_types
+            .as_ref()
+            .context("recreated PostgreSQL source index proof missing")?;
+        let new = actual
+            .index_types
+            .as_ref()
+            .context("recreated PostgreSQL current index proof missing")?;
+        let project=|values:&[super::index_types::IndexIdentity]|->Result<BTreeMap<String,serde_json::Value>> {
+            let mut result=BTreeMap::new();
+            for value in values { ensure!(result.insert(value.name.clone(),value.semantic(&value.name)?).is_none(),"duplicate recreated PostgreSQL index identity"); }
+            Ok(result)
+        };
+        if project(old)? != project(new)? {
+            return Ok(false);
+        }
+        let mut expected = self.clone();
+        expected.index_types = actual.index_types.clone();
+        Ok(expected == *actual)
+    }
+}
+
+/// Core tables are never dropped by configuration recovery. Legacy absence
+/// cannot erase a present proof and does not authorize destructive comparison.
+pub(super) fn verify_core_unchanged(
+    connection: &mut PgConnection,
+    expected: &[CoreDefinition],
+) -> Result<()> {
+    let current = core_definitions(connection)?;
+    ensure!(
+        expected.len() == current.len(),
+        "PostgreSQL core definition inventory changed"
+    );
+    for (before, after) in expected.iter().zip(&current) {
+        ensure!(
+            before.name == after.name && before.definition.unchanged(&after.definition, true)?,
+            "PostgreSQL core physical definitions changed"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn require_core_layout(connection: &mut PgConnection) -> Result<()> {
@@ -320,9 +403,76 @@ pub(super) fn verify_preserved(
 ) -> Result<()> {
     for table in expected {
         ensure!(
-            state(connection, &table.name)? == *table,
+            {
+                let actual = state(connection, &table.name)?;
+                table.definition.unchanged(&actual.definition, false)?
+                    && table.rows == actual.rows
+                    && table.digest == actual.digest
+            },
             "PostgreSQL publication changed preserved table {}",
             table.name
+        );
+    }
+    Ok(())
+}
+
+/// These relations are retained in place, never DROP/recreated by the caller.
+pub(super) fn verify_untouched(
+    connection: &mut PgConnection,
+    expected: &[TableState],
+) -> Result<()> {
+    for table in expected {
+        let actual = state(connection, &table.name)?;
+        ensure!(
+            table.definition.unchanged(&actual.definition, true)?
+                && table.rows == actual.rows
+                && table.digest == actual.digest,
+            "PostgreSQL publication changed untouched table {}",
+            table.name
+        );
+    }
+    Ok(())
+}
+
+/// Only the typed empty restore path may regenerate proven own index OIDs.
+pub(super) fn verify_restored(
+    connection: &mut PgConnection,
+    expected: &[TableState],
+    recreated: &[String],
+) -> Result<()> {
+    for table in expected {
+        let actual = state(connection, &table.name)?;
+        let matches = if recreated.contains(&table.name) {
+            ensure!(
+                table.rows == 0 && actual.rows == 0,
+                "recreated recovery table contains application data"
+            );
+            table.definition.recreated(&actual.definition)?
+        } else {
+            table.definition.unchanged(&actual.definition, true)?
+        };
+        ensure!(
+            matches && table.rows == actual.rows && table.digest == actual.digest,
+            "PostgreSQL recovery changed restored table {}",
+            table.name
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn require_recreation_proofs(expected: &[TableState], names: &[String]) -> Result<()> {
+    for name in names {
+        let matches = expected
+            .iter()
+            .filter(|t| t.name == *name)
+            .collect::<Vec<_>>();
+        ensure!(matches.len() == 1, "recovery original table proof missing");
+        let table = matches[0];
+        ensure!(
+            table.rows == 0
+                && table.definition.index_types.is_some()
+                && table.definition.catalog_facts.is_some(),
+            "empty PostgreSQL restoration lacks complete original catalog proof"
         );
     }
     Ok(())

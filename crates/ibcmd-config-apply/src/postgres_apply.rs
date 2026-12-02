@@ -4,6 +4,7 @@
 mod catalog;
 mod context;
 mod empty;
+mod index_types;
 mod physical;
 mod recovery;
 mod shape;
@@ -372,6 +373,7 @@ fn recover_on(
         .as_ref()
         .map(|plan| plan.names())
         .unwrap_or_default();
+    physical::require_recreation_proofs(&recovery.preserved, &replaced)?;
     if let Some(context) = &recovery.physical_context {
         context.verify_transition(transaction.connection(), &recovery.created, &replaced)?;
     }
@@ -381,8 +383,11 @@ fn recover_on(
         .filter(|table| !replaced.contains(&table.name))
         .cloned()
         .collect::<Vec<_>>();
-    physical::verify_preserved(transaction.connection(), &retained)?;
+    physical::verify_untouched(transaction.connection(), &retained)?;
     let renderer = Renderer::new(physical::identifier_bound(transaction.connection())?)?;
+    // Reject missing or changed destructive-target proofs before a typed
+    // recovery witness can create even its disposable probe relation.
+    physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
     if let Some(structure) = &recovery.structural {
         let touched = recovery
             .created
@@ -399,7 +404,6 @@ fn recover_on(
         structure.preflight(transaction.connection(), &recovery.source, &renderer)?;
     }
 
-    physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
     for table in &recovery.created {
         ensure!(
             physical::row_count(transaction.connection(), table)? == 0,
@@ -422,9 +426,9 @@ fn recover_on(
             current.fingerprint()? == recovery.source.fingerprint()?,
             "PostgreSQL recovery did not restore exact preimages"
         );
-        physical::verify_preserved(connection, &recovery.preserved)?;
+        physical::verify_restored(connection, &recovery.preserved, &replaced)?;
         if let Some(context) = &recovery.physical_context {
-            context.verify(connection, &[])?;
+            context.verify_restoration(connection, &replaced)?;
         }
         Ok(())
     })

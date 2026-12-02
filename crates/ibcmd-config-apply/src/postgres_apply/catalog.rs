@@ -83,10 +83,13 @@ pub(super) fn reserve_types(
     let mut source = BTreeMap::new();
     query_on(
         connection,
-        "SELECT c.relname::text,c.reltype::bigint,r.typarray::bigint FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_type r ON r.oid=c.reltype WHERE n.nspname='public' AND c.relkind='r'",
+        "SELECT c.relname::text,c.reltype::bigint,r.typarray::bigint,CASE WHEN c.relkind='r' THEN c.relname ELSE p.relname END::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_type r ON r.oid=c.reltype LEFT JOIN pg_index i ON i.indexrelid=c.oid LEFT JOIN pg_class p ON p.oid=i.indrelid WHERE n.nspname='public' AND c.relkind IN('r','i')",
         &[],
         &mut |mut row| {
-            source.insert(row.take_text(0)?, (row.i64(1)?, row.i64(2)?));
+            source.insert(
+                row.take_text(0)?,
+                ((row.i64(1)?, row.i64(2)?), row.take_text(3)?),
+            );
             Ok(())
         },
     )?;
@@ -95,7 +98,7 @@ pub(super) fn reserve_types(
     for table in tables {
         let name = table.name.to_ascii_lowercase();
         let allowed = if replaced.contains(name.as_str()) {
-            Some(*source.get(&name).context("reserved source type missing")?)
+            Some(source.get(&name).context("reserved source type missing")?.0)
         } else {
             None
         };
@@ -108,6 +111,26 @@ pub(super) fn reserve_types(
                 candidates.insert(format!("{name}ng"), None).is_none(),
                 "colliding PostgreSQL generation type reservation"
             );
+        }
+        // The installed 1C PostgreSQL writer creates composite/array types
+        // for explicit UNIQUE indexes, unlike primary-key and plain indexes.
+        // These are typed model roles, not application object names.
+        for index in table.indexes.iter().filter(|index| index.unique) {
+            let index_name = index.name.to_ascii_lowercase();
+            let allowed = source
+                .get(&index_name)
+                .filter(|(_, owner)| replaced.contains(owner.as_str()))
+                .map(|(ids, _)| *ids);
+            ensure!(
+                candidates.insert(index_name.clone(), allowed).is_none(),
+                "colliding PostgreSQL index type reservation"
+            );
+            if generation {
+                ensure!(
+                    candidates.insert(format!("{index_name}ng"), None).is_none(),
+                    "colliding PostgreSQL generation index type reservation"
+                );
+            }
         }
     }
     let names = serde_json::to_string(&candidates.keys().collect::<Vec<_>>())?;

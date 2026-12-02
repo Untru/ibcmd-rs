@@ -125,10 +125,7 @@ impl PhysicalContext {
             physical::relations(connection)? == expected,
             "PostgreSQL publication relation inventory changed"
         );
-        ensure!(
-            physical::core_definitions(connection)? == self.core,
-            "PostgreSQL core physical definitions changed"
-        );
+        physical::verify_core_unchanged(connection, &self.core)?;
         let replaced = replaced.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let retained = self
             .preserved
@@ -136,7 +133,22 @@ impl PhysicalContext {
             .filter(|table| !replaced.contains(table.name.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        physical::verify_preserved(connection, &retained)
+        physical::verify_untouched(connection, &retained)
+    }
+
+    pub(super) fn verify_restoration(
+        &self,
+        connection: &mut PgConnection,
+        recreated: &[String],
+    ) -> Result<()> {
+        self.verify_transition(connection, &[], recreated)?;
+        let restored = self
+            .preserved
+            .iter()
+            .filter(|table| recreated.contains(&table.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        physical::verify_restored(connection, &restored, recreated)
     }
 
     pub(super) fn change(

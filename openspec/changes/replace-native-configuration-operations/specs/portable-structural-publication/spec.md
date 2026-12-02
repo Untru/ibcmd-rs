@@ -134,3 +134,52 @@ not acquire these stronger catalog locks.
 - **WHEN** the protected plan reserves its type identities
 - **THEN** it SHALL refuse before CREATE can displace the unrelated automatic array
 - **AND** preserved definitions SHALL also verify raw type identities before commit.
+
+### Requirement: PostgreSQL index-owned types are part of physical publication
+
+All index-owned composite and automatic array types SHALL be read through one
+catalog adapter, including explicit missing/malformed linkage detection.
+Destructive empty-table publication and recovery SHALL bind their exact names,
+namespaces, OIDs/linkages, owner/ACL, comments, labels and remaining catalog
+properties. A typed recreation witness MAY normalize only verified own OIDs
+and canonical generated names; it SHALL retain every other property. An
+unrepresented displaced name or annotation SHALL refuse before the original
+is dropped. New final/generation index row and array names SHALL be reserved
+under the complete initial catalog locks before CREATE can rename an
+unrelated automatic array.
+
+#### Scenario: An index type contains an unrepresented source property
+
+- **GIVEN** an index row/array annotation, ACL or noncanonical automatic-array identity
+- **WHEN** empty structural publication proves typed recreation
+- **THEN** it SHALL preserve that property exactly or refuse before replacing the original table
+- **AND** the complete source and persistent catalog state SHALL remain unchanged after refusal.
+
+#### Scenario: An index type changes after publication
+
+- **GIVEN** a sealed structural postimage and a later change to an index-owned type
+- **WHEN** recovery verifies the physical postimage
+- **THEN** the change SHALL prevent destructive recovery and all current data/definitions SHALL remain unchanged.
+
+### Requirement: Every PostgreSQL recovery DROP target has a complete catalog proof
+
+First-publication and structural recovery SHALL retain the same complete raw
+catalog facts used by the existing typed shape reader. Names, namespaces,
+table/column/index properties, comments, labels, owner/ACL and replication
+identity SHALL remain bound alongside index-owned types. All destructive
+targets and empty originals to recreate SHALL have complete proofs before
+any recovery write, including disposable witness DDL. Exact current-state
+comparisons SHALL never replace a present proof with legacy compatibility.
+
+#### Scenario: First-created metadata changes before recovery
+
+- **GIVEN** a first publication and a later table, column or index comment or replication-identity change
+- **WHEN** recovery checks its current catalog postimage
+- **THEN** recovery SHALL refuse before destructive writes and preserve the full current source and catalog state.
+
+#### Scenario: A legacy artifact lacks complete catalog facts
+
+- **GIVEN** an artifact from an earlier producer without the new proof fields
+- **WHEN** recovery would DROP or recreate a table
+- **THEN** missing proof SHALL cause refusal before any write
+- **AND** body-only recovery MAY compare legacy facts only for objects it leaves physically untouched, preserving the producer's serialization/hash and current untouched metadata without a public bypass flag.
