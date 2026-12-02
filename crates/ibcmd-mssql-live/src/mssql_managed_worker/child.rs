@@ -202,9 +202,17 @@ impl OriginalChild {
         executable: &Path,
         arguments: &[String],
         deadline: Instant,
+        protected_root: Option<&Path>,
     ) -> Result<Self> {
         require_deadline(deadline)?;
-        Self::spawn_original(executable, arguments, Some(deadline))
+        Self::spawn_original_with_readers(
+            executable,
+            arguments,
+            Some(deadline),
+            false,
+            protected_root,
+            OriginalReader::new,
+        )
     }
 
     fn spawn_original(
@@ -212,13 +220,50 @@ impl OriginalChild {
         arguments: &[String],
         deadline: Option<Instant>,
     ) -> Result<Self> {
-        Self::spawn_original_with_readers(executable, arguments, deadline, OriginalReader::new)
+        Self::spawn_original_with_readers(
+            executable,
+            arguments,
+            deadline,
+            false,
+            None,
+            OriginalReader::new,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn spawn_suspended(
+        executable: &Path,
+        arguments: &[String],
+        protected_root: Option<&Path>,
+    ) -> Result<Self> {
+        Self::spawn_original_with_readers(
+            executable,
+            arguments,
+            None,
+            true,
+            protected_root,
+            OriginalReader::new,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_in_job(
+        &mut self,
+        job: &super::native::quarantine::BootstrapJob,
+    ) -> Result<()> {
+        job.assign(&self.child)?;
+        if self.outcome_unproved {
+            bail!("original suspended child custody was not proved");
+        }
+        super::native::quarantine::resume_assigned(&mut self.child)
     }
 
     fn spawn_original_with_readers(
         executable: &Path,
         arguments: &[String],
         deadline: Option<Instant>,
+        suspended: bool,
+        protected_root: Option<&Path>,
         mut reader: impl FnMut(Box<dyn Read + Send>) -> OriginalReader,
     ) -> Result<Self> {
         if !cfg!(windows) || !executable.is_absolute() {
@@ -227,7 +272,40 @@ impl OriginalChild {
         if let Some(deadline) = deadline {
             require_deadline(deadline)?;
         }
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        #[cfg(windows)]
+        if let Some(root) = protected_root {
+            let system = super::native::system_directory()?;
+            let windows = system.parent().context("Windows directory is absent")?;
+            let executable_directory = executable
+                .parent()
+                .context("managed executable directory is absent")?;
+            let search = std::env::join_paths([executable_directory, &system, windows])?;
+            command
+                .current_dir(root)
+                .env_clear()
+                .env("SystemRoot", windows)
+                .env("WINDIR", windows)
+                .env("PATH", search)
+                .env(
+                    "PSModulePath",
+                    system
+                        .join("WindowsPowerShell")
+                        .join("v1.0")
+                        .join("Modules"),
+                )
+                .env("TEMP", root.join("tmp"))
+                .env("TMP", root.join("tmp"));
+        }
+        #[cfg(windows)]
+        if suspended {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+            command.creation_flags(CREATE_SUSPENDED);
+        }
+        #[cfg(not(windows))]
+        debug_assert!(!suspended && protected_root.is_none());
+        let mut child = command
             .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -494,6 +572,14 @@ pub(crate) struct KernelProcess {
 
 impl KernelProcess {
     #[cfg(windows)]
+    pub(crate) fn require_job(&self, job: &super::native::quarantine::BootstrapJob) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        if !job.contains(self.handle.as_raw_handle())? {
+            bail!("native working process is outside its original Job");
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
     pub(crate) fn bind(row: &CensusIdentity) -> Result<Self> {
         Self::bind_with_rights(row, false)
     }
@@ -663,6 +749,28 @@ mod shutdown_pipe_tests {
 
     #[cfg(windows)]
     #[test]
+    fn suspended_child_runs_only_after_original_job_assignment() {
+        use super::super::native::quarantine::BootstrapJob;
+
+        let job = BootstrapJob::new().unwrap();
+        job.require_empty().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let arguments = [
+            "--exact".into(),
+            "managed_job_no_such_test".into(),
+            "--quiet".into(),
+        ];
+        let mut original = OriginalChild::spawn_suspended(&executable, &arguments, None).unwrap();
+        assert!(original.alive().unwrap());
+        original.start_in_job(&job).unwrap();
+        let (exit, _, stderr) = original.completed(Duration::from_secs(8)).unwrap();
+        assert_eq!(exit, 0);
+        assert!(stderr.is_empty());
+        job.require_empty().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn original_child_survives_both_reader_creation_failures() {
         // The actual test binary runs an empty libtest selection, never 1C/native.
         let executable = std::env::current_exe().unwrap();
@@ -675,6 +783,8 @@ mod shutdown_pipe_tests {
                 "--quiet".into(),
             ],
             Some(deadline),
+            false,
+            None,
             |stream| {
                 OriginalReader::start_with(stream, |_| {
                     Err(std::io::Error::other("reader allocation refused"))
@@ -722,6 +832,8 @@ mod shutdown_pipe_tests {
             let mut original = OriginalChild::spawn_original_with_readers(
                 &executable,
                 &arguments,
+                None,
+                false,
                 None,
                 |stream| {
                     let refuse = failed[index];
@@ -831,6 +943,8 @@ mod shutdown_pipe_tests {
                 "--quiet".into(),
             ],
             Some(deadline),
+            false,
+            None,
             |stream| {
                 std::thread::sleep(Duration::from_millis(20));
                 OriginalReader::new(stream)

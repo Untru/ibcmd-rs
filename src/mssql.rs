@@ -982,7 +982,7 @@ pub fn activate_staged_main(
     }
     // The declared policy is checked before any external process starts, so an
     // unsupported build never reaches rac, sqlcmd, or the source tree.
-    require_staged_main_capability(args)?;
+    require_staged_main_capability(args, None)?;
 
     if args.interrupt_sessions && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
         bail!("--interrupt-sessions is only valid for live activation");
@@ -1013,7 +1013,24 @@ pub fn activate_staged_main(
     activate_staged_main_verified(args, profile_verification)
 }
 
-fn require_staged_main_capability(args: &MssqlActivateStagedMainArgs) -> Result<()> {
+fn require_staged_main_capability(
+    args: &MssqlActivateStagedMainArgs,
+    managed: Option<&crate::mssql_managed_worker::NativeManagedWorker>,
+) -> Result<()> {
+    if managed.is_some() {
+        if args.mode != MssqlMainActivationModeArg::Worker
+            || args.live_checkpoint
+            || args.live_compact_recovery
+            || args.sqlcmd.is_some()
+            || args.bcp_executable.is_some()
+            || args.interrupt_sessions
+        {
+            bail!("managed staged main activation requires worker mode and built-in SQL");
+        }
+        return args
+            .platform_profile
+            .require_managed_staged_main_worker_supported();
+    }
     if args.live_checkpoint {
         if !matches!(args.mode, MssqlMainActivationModeArg::Live) {
             bail!("--live-checkpoint requires --mode live");
@@ -1040,6 +1057,7 @@ pub(crate) fn activate_staged_main_managed(
     args: &MssqlActivateStagedMainArgs,
     session: &mut crate::mssql_managed_worker::NativeManagedWorker,
 ) -> Result<MssqlActivateStagedMainReport> {
+    require_staged_main_capability(args, Some(session))?;
     session.require_activation_target(&args.managed_target())?;
     let profile = session.verify_target_profile(
         args.platform_profile,
@@ -1079,7 +1097,23 @@ fn activate_staged_main_verified_inner(
     mut managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
     source_preimages: Option<&crate::mssql_config_apply::dynamic::SourceOwnerPreimages>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    require_staged_main_capability(args)?;
+    require_staged_main_capability(args, managed.as_deref())?;
+    let managed_2342 = managed.is_some()
+        && args.platform_profile
+            == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342;
+    if let Some(session) = managed.as_deref_mut().filter(|_| managed_2342) {
+        if !profile_verification.physical_database_binding_verified
+            || profile_verification.verified_platform_profile != args.platform_profile.id()
+            || profile_verification.claimed_platform_profile != args.platform_profile.id()
+            || Some(profile_verification.verified_cluster_id) != args.cluster_id
+            || Some(profile_verification.verified_infobase_id) != args.infobase_id
+        {
+            bail!(
+                "managed staged main activation requires verified physical SQL layout and exact owned target"
+            );
+        }
+        session.require_activation_target(&args.managed_target())?;
+    }
     if args.interrupt_sessions && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
         bail!("--interrupt-sessions is only valid for live activation");
     }
@@ -1243,6 +1277,10 @@ fn activate_staged_main_verified_inner(
         args.live_checkpoint,
         &mut rendered,
     );
+    if managed_2342 {
+        rendered.sql =
+            crate::mssql_live_continue::guard_pending_live(&args.database, &rendered.sql);
+    }
     let worker_options = if matches!(args.mode, MssqlMainActivationModeArg::Worker)
         && !plan.is_no_op()
         && managed.is_none()
@@ -1324,8 +1362,9 @@ fn activate_staged_main_verified_inner(
             artifact.sql_engine_version, rendered.sql
         );
         let pending = crate::mssql_live_continue::pending_operation_query(&args.database);
+        let fork_guard = crate::mssql_live_continue::checkpoint_fork_guard(&args.database);
         let guarded = format!(
-            "IF NOT EXISTS(SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live phase 1 database identity changed',1; IF EXISTS({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; continue it before another activation',1;",
+            "IF NOT EXISTS(SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live phase 1 database identity changed',1; IF EXISTS({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; continue it before another activation',1; {fork_guard}",
             args.database.replace('\'', "''"),
             artifact.identity.database_guid,
             artifact.identity.family_guid,

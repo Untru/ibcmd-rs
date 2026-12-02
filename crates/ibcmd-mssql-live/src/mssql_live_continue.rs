@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -17,8 +17,9 @@ use crate::sql::{SqlBackend, SqlClient, SqlExec, SqlOptions};
 
 pub const LIVE_SQL_VERSION: &str = "17.0.1135.8";
 const CURRENT_LIVE_SQL_VERSION: &str = "17.0.1155.3";
+const SQL_2022_RTM_LIVE_VERSION: &str = "16.0.1000.6";
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
-const CHECKPOINT_PROFILES: [(MssqlNativePlatformProfile, &str); 2] = [
+const CHECKPOINT_PROFILES: [(MssqlNativePlatformProfile, &str); 3] = [
     (
         MssqlNativePlatformProfile::Platform8_3_27_2214,
         LIVE_SQL_VERSION,
@@ -26,6 +27,10 @@ const CHECKPOINT_PROFILES: [(MssqlNativePlatformProfile, &str); 2] = [
     (
         MssqlNativePlatformProfile::Platform8_3_27_2342,
         CURRENT_LIVE_SQL_VERSION,
+    ),
+    (
+        MssqlNativePlatformProfile::Platform8_3_27_2342,
+        SQL_2022_RTM_LIVE_VERSION,
     ),
 ];
 
@@ -56,6 +61,9 @@ pub struct LiveContinueArgs {
     pub sql_pwd: Option<String>,
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
+    /// Trust the SQL Server certificate without validating its chain.
+    #[arg(long)]
+    pub sqlcmd_trust_cert: bool,
     #[arg(long)]
     pub allow_non_lab: bool,
     /// Accept rollback of SQL work which starts before the second recovery.
@@ -103,6 +111,9 @@ pub struct LiveContinueReport {
     pub cycle_2_executed: Option<bool>,
     pub identity_source: &'static str,
     pub physical_database_binding_verified: bool,
+    /// Time spent on both bounded idle observations before cycle 2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness_check_ms: Option<u128>,
     /// Warm clients need a restart to refresh client-side code; no zero-error promise.
     pub client_restart_required: bool,
     pub detail: String,
@@ -165,7 +176,29 @@ pub fn preflight_backend(
             .is_none(),
         "an earlier live cycle 1 is unfinished; use its saved mssql-live-continue artifact before another live activation"
     );
+    client.query_scalar(
+        &format!("{}SELECT 1;", checkpoint_fork_guard(database)),
+        &[],
+    )?;
     Ok(version.to_owned())
+}
+
+/// A restored database can have a FULL backup on the current fork while its
+/// next log backup still spans the parent fork. Continuation requires a
+/// single-fork tail, so prove that this boundary has already been backed up.
+pub fn checkpoint_fork_guard(database: &str) -> String {
+    let database = quote_string(database);
+    format!(
+        "IF NOT EXISTS (SELECT 1 FROM master.sys.database_recovery_status r \
+         WHERE r.database_id=DB_ID(N'{database}') AND r.recovery_fork_guid IS NOT NULL AND (\
+         (r.fork_point_lsn IS NULL AND (r.first_recovery_fork_guid IS NULL \
+         OR r.first_recovery_fork_guid=r.recovery_fork_guid)) OR EXISTS (SELECT 1 FROM msdb.dbo.backupset b \
+         WHERE b.database_name=N'{database}' AND b.type='L' AND b.is_copy_only=0 \
+         AND b.database_guid=r.database_guid AND b.family_guid=r.family_guid \
+         AND b.last_recovery_fork_guid=r.recovery_fork_guid AND b.last_lsn=r.last_log_backup_lsn \
+         AND b.last_lsn>r.fork_point_lsn AND b.backup_finish_date IS NOT NULL))) \
+         THROW 57271,'live checkpoint needs a regular log backup on the current recovery fork before promotion',1;\n"
+    )
 }
 
 pub fn identity(client: &dyn SqlClient, database: &str) -> Result<DatabaseIdentity> {
@@ -507,9 +540,17 @@ fn finish_with_readiness(
             physical_database_binding_verified,
         ));
     }
-    idle()?;
+    let readiness_started = Instant::now();
     // Recheck the real RAS inventory immediately before the atomic header/append guard.
-    idle()?;
+    for _ in 0..2 {
+        idle().with_context(|| {
+            format!(
+                "live idle readiness refused after {} ms",
+                readiness_started.elapsed().as_millis()
+            )
+        })?;
+    }
+    let readiness_check_ms = readiness_started.elapsed().as_millis();
     let state = validated_state(
         client,
         artifact,
@@ -528,7 +569,7 @@ fn finish_with_readiness(
         final_state.0 == 2,
         "cycle 2 completion is ambiguous; inspect retained artifact"
     );
-    Ok(report_with_binding(
+    let mut report = report_with_binding(
         path,
         if state.1 {
             "complete"
@@ -537,7 +578,9 @@ fn finish_with_readiness(
         },
         state.1,
         physical_database_binding_verified,
-    ))
+    );
+    report.readiness_check_ms = Some(readiness_check_ms);
+    Ok(report)
 }
 
 fn validated_state(
@@ -593,6 +636,7 @@ fn report_with_binding(
         cycle_2_executed: Some(executed),
         identity_source,
         physical_database_binding_verified,
+        readiness_check_ms: None,
         client_restart_required: true,
         detail: detail.to_owned(),
     }
@@ -605,6 +649,7 @@ pub fn unresolved(path: &Path, error: &anyhow::Error) -> LiveContinueReport {
         cycle_2_executed: None,
         identity_source: "rac_cluster_summary_plus_saved_sql_checkpoint",
         physical_database_binding_verified: false,
+        readiness_check_ms: None,
         client_restart_required: true,
         detail: format!(
             "completion not established; inspect retained artifact before retry: {error:#}"
@@ -633,7 +678,7 @@ pub fn run(args: &LiveContinueArgs) -> Result<LiveContinueReport> {
         user: args.sql_user.as_deref(),
         password: password.as_deref(),
         password_env: &args.sql_pwd_env,
-        trust_server_certificate: true,
+        trust_server_certificate: args.sqlcmd_trust_cert,
     })?;
     let SqlBackend::Client(client) = sql.backend() else {
         bail!("live continuation requires the built-in SQL client");
@@ -660,6 +705,26 @@ mod tests {
     use crate::mssql_main_activation::MainStorageRow;
     use crate::sql::{Dbms, ScriptVariables, SqlParam, SqlRow, SqlValue};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn continuation_requires_explicit_sql_certificate_trust() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: LiveContinueArgs,
+        }
+
+        let base = ["continue", "--artifact", "saved.json", "--database", "lab"];
+        assert!(!Cli::try_parse_from(base).unwrap().args.sqlcmd_trust_cert);
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--sqlcmd-trust-cert"]))
+                .unwrap()
+                .args
+                .sqlcmd_trust_cert
+        );
+    }
 
     fn fixture() -> LiveArtifact {
         let recovery = MainActivationRecoverySnapshot {
@@ -830,15 +895,34 @@ mod tests {
         let mut saved = fixture();
         saved.verified_platform_profile = "platform-8.3.27.2342".into();
         assert!(saved.validate().is_err());
-        saved.sql_engine_version = CURRENT_LIVE_SQL_VERSION.into();
-        assert!(saved.validate().is_ok());
-        assert!(
-            render_continue(&saved, false, false)
-                .unwrap()
-                .contains(CURRENT_LIVE_SQL_VERSION)
-        );
+        for version in [CURRENT_LIVE_SQL_VERSION, SQL_2022_RTM_LIVE_VERSION] {
+            saved.sql_engine_version = version.into();
+            assert!(saved.validate().is_ok());
+            assert!(
+                render_continue(&saved, false, false)
+                    .unwrap()
+                    .contains(version)
+            );
+        }
         saved.verified_platform_profile = "platform-8.3.27.2214".into();
         assert!(saved.validate().is_err());
+    }
+
+    #[test]
+    fn restored_fork_guard_requires_the_same_database_and_log_end_after_the_fork() {
+        let sql = checkpoint_fork_guard("restored'db");
+        for fragment in [
+            "DB_ID(N'restored''db')",
+            "b.database_name=N'restored''db'",
+            "b.database_guid=r.database_guid AND b.family_guid=r.family_guid",
+            "b.type='L' AND b.is_copy_only=0",
+            "b.last_recovery_fork_guid=r.recovery_fork_guid",
+            "b.last_lsn=r.last_log_backup_lsn",
+            "b.last_lsn>r.fork_point_lsn",
+            "THROW 57271",
+        ] {
+            assert!(sql.contains(fragment), "missing {fragment}");
+        }
     }
 
     #[test]
@@ -1176,6 +1260,13 @@ mod tests {
             .unwrap();
             assert_eq!(report.state, "already_complete");
             assert_eq!(report.cycle_2_executed, Some(false));
+            assert!(report.readiness_check_ms.is_none());
+            assert!(
+                serde_json::to_value(report)
+                    .unwrap()
+                    .get("readiness_check_ms")
+                    .is_none()
+            );
         }
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     }
@@ -1257,6 +1348,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(checks, 1);
         assert_eq!(client.calls.load(Ordering::SeqCst), 1);
-        assert!(error.to_string().contains("cycle 2 was not started"));
+        let detail = format!("{error:#}");
+        assert!(detail.contains("live idle readiness refused after"));
+        assert!(detail.contains("cycle 2 was not started"));
     }
 }

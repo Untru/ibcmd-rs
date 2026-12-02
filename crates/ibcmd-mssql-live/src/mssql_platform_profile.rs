@@ -97,6 +97,15 @@ impl MssqlNativePlatformProfile {
         self.require_capability(CAPABILITY_MAIN_WRITE)
     }
 
+    /// Admits promotion of an already staged ordinary main configuration
+    /// through a freshly created managed worker lifetime.
+    pub fn require_managed_staged_main_worker_supported(self) -> Result<()> {
+        if self == Self::Platform8_3_27_2214 {
+            return self.require_main_write_supported();
+        }
+        self.require_capability("mssql.main.worker.staged-activation")
+    }
+
     pub fn require_live_checkpoint_supported(self) -> Result<()> {
         match self {
             Self::Platform8_3_27_2214 => self.require_main_write_supported(),

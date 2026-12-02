@@ -12,7 +12,7 @@ PowerShell/Python control did not invoke the Rust managed creator.
 
 | Tool | File version | SHA-256 |
 | --- | --- | --- |
-| `ragent.exe` | 8.3.27.2342 | `4727f6fbcd34d7b7642eaf1dd28d122eadd518d862b193f1ce675f406df55c590` |
+| `ragent.exe` | 8.3.27.2342 | `4727f6fbcd34d7b7642eaf1dd28d122ead518d862b193f1ce675f406df55c590` |
 | `ras.exe` | 8.3.27.2342 | `319e0c46a0c67187998fe02105a86408ff4241c791d36c9d9bc5db223021e5d5` |
 | `rac.exe` | 8.3.27.2342 | `ee7288366464f80db42e01a3688240485f04725be82f8a026fa9e735e8d731c8` |
 

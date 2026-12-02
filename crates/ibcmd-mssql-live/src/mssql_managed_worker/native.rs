@@ -16,12 +16,16 @@ use uuid::Uuid;
 
 use super::child::{CensusIdentity, KernelProcess, OriginalChild};
 use super::{Journal, LifetimeBinding, ManagedWorker, Observation, OwnedRuntime, ProcessIdentity};
-use crate::mssql_platform_profile::ManagedRacReadAuth;
+use crate::mssql_platform_profile::{ManagedRacReadAuth, MssqlNativePlatformProfile};
 
 mod authentication;
 #[cfg(test)]
 mod census_observer_tests;
 mod inventory;
+#[cfg(windows)]
+mod listeners;
+#[cfg(windows)]
+pub(super) mod quarantine;
 use authentication::{
     Action as AdminAction, Credentials as AdminCredentials, Family as AdminFamily,
 };
@@ -53,6 +57,31 @@ struct Tool {
     digest: String,
     // Windows denies executable writes/deletion while this lifetime is held.
     _original: Arc<fs::File>,
+}
+
+const STARTUP_IMAGES: [&str; 5] = [
+    "ragent.exe",
+    "ras.exe",
+    "rmngr.exe",
+    "rphost.exe",
+    "dbda.exe",
+];
+
+fn require_measured_2342_image(name: &str, digest: &str) -> Result<()> {
+    let expected = match name {
+        "rac.exe" => "EE7288366464F80DB42E01A3688240485F04725BE82F8A026FA9E735E8D731C8",
+        "ragent.exe" => "4727F6FBCD34D7B7642EAF1DD28D122EAD518D862B193F1CE675F406DF55C590",
+        "ras.exe" => "319E0C46A0C67187998FE02105A86408FF4241C791D36C9D9BC5DB223021E5D5",
+        "rmngr.exe" => "EA59F74C5B891FEB84066332FF7269C89DA64445D0E38C1D17E2BB941C607D50",
+        "rphost.exe" => "2261FFC9E2D46EB35D903E596B8077A504CE494FD84F1EEB4F1BCB3A00660546",
+        "dbda.exe" => "5DF875593829B6F674CDB0B6042C537FA3588F78F7B6DAC695560ED025D9E267",
+        "1cv8c.exe" => "0261917E24B8C3C0E53CF075356E27D2192125F72E4275BFCDFB3D75DEC6CA21",
+        _ => bail!("unrecognized managed 2342 executable"),
+    };
+    if expected != digest {
+        bail!("managed 2342 executable is outside the measured image cohort: {name}");
+    }
+    Ok(())
 }
 
 impl Tool {
@@ -117,7 +146,7 @@ fn ordinary(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn system_console_image() -> Result<PathBuf> {
+pub(super) fn system_directory() -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0u16; 32768];
@@ -125,7 +154,14 @@ fn system_console_image() -> Result<PathBuf> {
     if length == 0 || length >= buffer.len() {
         bail!("OS SystemDirectory unproved");
     }
-    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])).join("conhost.exe");
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+    ordinary(&path)?;
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn system_console_image() -> Result<PathBuf> {
+    let path = system_directory()?.join("conhost.exe");
     ordinary(&path)?;
     Ok(path)
 }
@@ -270,6 +306,8 @@ $all=@(Get-CimInstance Win32_Process -OperationTimeoutSec 10 | Select-Object -Fi
 $listeners=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {$_.LocalPort -in @(__PORTS__)} | Select-Object -First 513); if($listeners.Count -gt 512){throw 'cold listener bound'}
 $ids=[Collections.Generic.HashSet[uint32]]::new(); foreach($id in @(__SEEDS__)){[void]$ids.Add([uint32]$id)}
 do{$n=$ids.Count; foreach($p in $all){if($ids.Contains([uint32]$p.ParentProcessId)){[void]$ids.Add([uint32]$p.ProcessId)}}}while($n -ne $ids.Count)
+$sha=[Security.Cryptography.SHA256]::Create()
+function TextDigest([string]$value){[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value))).Replace('-','')}
 $owned=@();$foreign=@();$observer=$null
 foreach($p in $all){
  if(($p.CommandLine -and $p.CommandLine.Length -gt 32768) -or ($p.ExecutablePath -and $p.ExecutablePath.Length -gt 32768)){throw 'cold field bound'}
@@ -282,9 +320,10 @@ foreach($p in $all){
   if(!$p.ExecutablePath -or !$p.CommandLine -or !$p.CreationDate){throw 'cold relevant complete identity absent'}
   $owned+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=[uint64]$p.CreationDate.ToFileTimeUtc();executable=$p.ExecutablePath;command=$p.CommandLine}
  }else{
-  $foreign+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=$(if($p.CreationDate){[uint64]$p.CreationDate.ToFileTimeUtc()}else{$null});executable_present=([bool]$p.ExecutablePath);executable_path_sha256=$(if($p.ExecutablePath){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($p.ExecutablePath)))}else{$null});command_present=([bool]$p.CommandLine);command_sha256=$(if($p.CommandLine){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($p.CommandLine)))}else{$null});private_root_marker=$marker}
+  $foreign+=@{pid=[uint32]$p.ProcessId;parent=[uint32]$p.ParentProcessId;birth_filetime=$(if($p.CreationDate){[uint64]$p.CreationDate.ToFileTimeUtc()}else{$null});executable_present=([bool]$p.ExecutablePath);executable_path_sha256=$(if($p.ExecutablePath){TextDigest $p.ExecutablePath}else{$null});command_present=([bool]$p.CommandLine);command_sha256=$(if($p.CommandLine){TextDigest $p.CommandLine}else{$null});private_root_marker=$marker}
  }
 }
+$sha.Dispose()
 $ls=@($listeners|ForEach-Object{@{port=[uint16]$_.LocalPort;pid=[uint32]$_.OwningProcess}})
 if(!$observer){throw 'cold original observer missing'}
 ConvertTo-Json -InputObject @{observer=$observer;owned=$owned;foreign=$foreign;listeners=$ls} -Depth 5 -Compress"#
@@ -308,6 +347,7 @@ pub enum Creation {
 
 #[doc(hidden)]
 pub struct NativeRuntime {
+    profile: MssqlNativePlatformProfile,
     options: CreatorOptions,
     rac: Tool,
     pwsh: Tool,
@@ -328,10 +368,23 @@ pub struct NativeRuntime {
     console_tool: Tool,
     shutdown_handles: BTreeMap<u32, KernelProcess>,
     cold: bool,
+    #[cfg(windows)]
+    protected: Option<ProtectedStartup>,
+}
+
+#[cfg(windows)]
+struct ProtectedStartup {
+    job: quarantine::BootstrapJob,
+    network: quarantine::NetworkGate,
+    _root: fs::File,
+    early_worker: Option<KernelProcess>,
+    thin_client: Option<Tool>,
 }
 
 #[doc(hidden)]
-pub fn create(options: CreatorOptions) -> Result<Creation> {
+pub fn create(profile: MssqlNativePlatformProfile, options: CreatorOptions) -> Result<Creation> {
+    #[cfg(windows)]
+    let mut options = options;
     if !cfg!(windows)
         || options.timeout.is_zero()
         || options.timeout > Duration::from_secs(120)
@@ -343,6 +396,36 @@ pub fn create(options: CreatorOptions) -> Result<Creation> {
     {
         bail!("managed creator platform, deadline or target invalid");
     }
+    let protected_profile = match profile {
+        MssqlNativePlatformProfile::Platform8_3_27_2214 => false,
+        MssqlNativePlatformProfile::Platform8_3_27_2342 => true,
+        _ => bail!("unsupported managed startup platform profile"),
+    };
+    #[cfg(windows)]
+    if protected_profile {
+        let platform = quarantine::installed_vendor_bin()?;
+        let shell = system_directory()?
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        for (requested, installed) in [
+            (&options.platform_bin, &platform),
+            (&options.powershell, &shell),
+        ] {
+            ordinary(requested)?;
+            ordinary(installed)?;
+            if !fs::canonicalize(requested)?
+                .as_os_str()
+                .eq_ignore_ascii_case(fs::canonicalize(installed)?.as_os_str())
+            {
+                bail!(
+                    "protected managed 2342 requires the machine platform and Windows PowerShell installations"
+                );
+            }
+        }
+        options.platform_bin = platform;
+        options.powershell = shell;
+    }
     let ports = [options.agent_port, options.cluster_port, options.ras_port];
     if ports.contains(&0)
         || BTreeSet::from(ports).len() != 3
@@ -353,28 +436,64 @@ pub fn create(options: CreatorOptions) -> Result<Creation> {
         bail!("managed private port families must be disjoint");
     }
     ordinary(&options.parent)?;
+    let rac = Tool::pin(options.platform_bin.join("rac.exe"))?;
+    let anchor_tools = STARTUP_IMAGES
+        .into_iter()
+        .map(|name| Tool::pin(options.platform_bin.join(name)))
+        .collect::<Result<Vec<_>>>()?;
+    if protected_profile {
+        for (name, tool) in
+            std::iter::once(("rac.exe", &rac)).chain(STARTUP_IMAGES.into_iter().zip(&anchor_tools))
+        {
+            require_measured_2342_image(name, &tool.digest)?;
+        }
+    }
+    let pwsh = Tool::pin(options.powershell.clone())?;
+    let console_tool = Tool::pin(system_console_image()?)?;
     let nonce = Uuid::new_v4();
     let root = options.parent.join(format!("managed-{nonce}"));
     // No caller may provide a previously existing lifetime root.
+    #[cfg(windows)]
+    let protected = if protected_profile {
+        let job = quarantine::BootstrapJob::new()?;
+        let thin_client_path = options.platform_bin.join("1cv8c.exe");
+        let thin_client = thin_client_path
+            .try_exists()?
+            .then(|| Tool::pin(thin_client_path))
+            .transpose()?;
+        if let Some(client) = &thin_client {
+            require_measured_2342_image("1cv8c.exe", &client.digest)?;
+        }
+        let images = std::iter::once(rac.path.as_path())
+            .chain(anchor_tools.iter().map(|tool| tool.path.as_path()))
+            .collect::<Vec<_>>();
+        let all_ports = ports
+            .into_iter()
+            .chain(options.worker_first..=options.worker_last);
+        let reservation = quarantine::reserve_tcp_ports(all_ports.clone())?;
+        let network = quarantine::NetworkGate::new(all_ports.clone(), &images)?;
+        network.verify_denies_unlisted(all_ports)?;
+        let root_handle = quarantine::create_protected_registry_root(&root)?;
+        drop(reservation);
+        Some(ProtectedStartup {
+            job,
+            network,
+            _root: root_handle,
+            early_worker: None,
+            thin_client,
+        })
+    } else {
+        fs::create_dir(&root)?;
+        None
+    };
+    #[cfg(not(windows))]
     fs::create_dir(&root)?;
     ordinary(&root)?;
     fs::create_dir(root.join("srvinfo"))?;
+    if protected_profile {
+        fs::create_dir(root.join("tmp"))?;
+    }
     let journal = Journal::create(&root.join("lifetime.jsonl"), nonce)?;
-    let rac = Tool::pin(options.platform_bin.join("rac.exe"))?;
-    let pwsh = Tool::pin(options.powershell.clone())?;
-    // SystemDirectory comes from the OS API, never a caller path or mutable
-    // SystemRoot/PATH environment. This Tool confers shutdown-only authority.
-    let console_tool = Tool::pin(system_console_image()?)?;
-    let anchor_tools = [
-        "ragent.exe",
-        "ras.exe",
-        "rmngr.exe",
-        "rphost.exe",
-        "dbda.exe",
-    ]
-    .into_iter()
-    .map(|name| Tool::pin(options.platform_bin.join(name)))
-    .collect::<Result<Vec<_>>>()?;
     let empty_identity = ProcessIdentity {
         pid: 0,
         parent: 0,
@@ -392,6 +511,7 @@ pub fn create(options: CreatorOptions) -> Result<Creation> {
         ras: empty_identity,
     };
     let mut runtime = NativeRuntime {
+        profile,
         options,
         rac,
         pwsh,
@@ -412,6 +532,8 @@ pub fn create(options: CreatorOptions) -> Result<Creation> {
         console_tool,
         shutdown_handles: BTreeMap::new(),
         cold: false,
+        #[cfg(windows)]
+        protected,
     };
     let mut journal = journal;
     let result = (|| -> Result<()> {
@@ -420,13 +542,19 @@ pub fn create(options: CreatorOptions) -> Result<Creation> {
         if o.binding != runtime.binding
             || !o.registrations.is_empty()
             || !o.loaded.is_empty()
-            || o.worker.is_some()
+            || !runtime.exact_startup_worker(o.worker.as_ref())
             || !o.password_only_admins_exact
             || !o.authenticated_inventory_exact
             || !o.lease_original_handle_exact
             || o.unknown_administration
         {
             bail!("fresh managed authority barrier drift");
+        }
+        if let Some((worker, identity)) = o.worker {
+            journal.append(
+                "protected_default_worker_confirmed",
+                (worker.to_string(), identity),
+            )?;
         }
         journal.append("creator_barrier", runtime.binding.nonce.to_string())?;
         runtime.startup_remaining()?;
@@ -625,14 +753,15 @@ impl NativeRuntime {
                     handle.require_current(p)?;
                     self.workers.insert(id, handle);
                 }
-                Ok((
-                    id,
-                    self.workers
-                        .get(&id)
-                        .context("working handle binding missing")?
-                        .identity
-                        .clone(),
-                ))
+                let handle = self
+                    .workers
+                    .get(&id)
+                    .context("working handle binding missing")?;
+                #[cfg(windows)]
+                if let Some(protected) = &self.protected {
+                    handle.require_job(&protected.job)?;
+                }
+                Ok((id, handle.identity.clone()))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut loaded = self.admitted_load.clone();
@@ -664,6 +793,17 @@ impl OwnedRuntime for NativeRuntime {
     }
 
     fn register(&mut self) -> Result<Uuid> {
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            protected.network.verify()?;
+            let current = self.observe()?;
+            if !self.exact_startup_worker(current.worker.as_ref())
+                || !current.registrations.is_empty()
+                || !current.loaded.is_empty()
+            {
+                bail!("protected startup authority changed before registration");
+            }
+        }
         let raw = self.rac(
             vec![
                 "infobase".into(),
@@ -715,6 +855,30 @@ impl OwnedRuntime for NativeRuntime {
             false,
             true,
         )?;
+        #[cfg(windows)]
+        if self
+            .protected
+            .as_ref()
+            .is_some_and(|protected| protected.thin_client.is_some())
+        {
+            let current = self.observe()?;
+            require_sole_target_inventory(&current, &self.binding, &self.admitted_load)?;
+            let protected = self
+                .protected
+                .as_mut()
+                .context("protected managed startup missing")?;
+            let client = protected
+                .thin_client
+                .as_ref()
+                .context("pinned managed client missing")?;
+            client.check()?;
+            let client_ports = [self.options.cluster_port]
+                .into_iter()
+                .chain(self.options.worker_first..=self.options.worker_last);
+            protected
+                .network
+                .admit_thin_client(client_ports, &client.path)?;
+        }
         Ok(())
     }
 
@@ -912,6 +1076,12 @@ impl OwnedRuntime for NativeRuntime {
         self.cold = true;
         self.require_cold()?;
         self.startup_remaining()?;
+        #[cfg(windows)]
+        if let Some(protected) = &mut self.protected {
+            protected.network.close()?;
+            journal.append("protected_network_closed", ())?;
+        }
+        self.startup_remaining()?;
         self.startup_deadline = None;
         Ok(())
     }
@@ -945,6 +1115,10 @@ impl OwnedRuntime for NativeRuntime {
         let raw = self.shell(format!("$ErrorActionPreference='Stop'; if(@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {{ $_.LocalPort -in @({ports}) }}).Count) {{throw 'cold private listener present'}}; 'EMPTY'"))?;
         if raw.trim() != "EMPTY" {
             bail!("cold private listener absence unproved");
+        }
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            protected.job.require_empty()?;
         }
         Ok(())
     }
@@ -1145,13 +1319,16 @@ impl NativeRuntime {
         policy: impl FnOnce((i32, Vec<u8>, Vec<u8>)) -> Result<T>,
     ) -> Result<T> {
         let deadline = super::command::deadline(self.startup_deadline, self.options.timeout)?;
+        #[cfg(windows)]
+        let protected_root = self.protected.as_ref().map(|_| self.binding.root.as_path());
+        #[cfg(not(windows))]
+        let protected_root = None;
         super::command::run(
             &mut self.failed,
             &mut self.collectors,
-            &tool.path,
-            argv,
             deadline,
             || tool.check(),
+            || OriginalChild::spawn_at(&tool.path, argv, deadline, protected_root),
             policy,
         )
     }
@@ -1177,6 +1354,22 @@ impl NativeRuntime {
         // no registration, worker or signal authority.
         self.shutdown_census()
     }
+    fn endpoint_listeners(&mut self, ports: &[u16]) -> Result<Vec<Listener>> {
+        #[cfg(windows)]
+        if self.protected.is_some() {
+            return listeners::selected(ports);
+        }
+        let selected = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = self.shell(format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $p=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {{ $_.LocalPort -in @({selected}) }} | Select-Object -First 513); if($p.Count -gt 512){{throw 'listener bound'}}; $r=@($p | ForEach-Object {{ @{{port=[uint16]$_.LocalPort;pid=[uint32]$_.OwningProcess}} }}); ConvertTo-Json -InputObject $r -Compress"))?;
+        let listeners: Vec<Listener> =
+            serde_json::from_str(&raw).context("managed listener shape")?;
+        Ok(listeners)
+    }
+
     /// No command is addressed to a port merely because it was vacant at
     /// creation. Bind every current listener between two complete censuses.
     fn require_private_endpoint(&mut self) -> Result<()> {
@@ -1192,14 +1385,7 @@ impl NativeRuntime {
         .into_iter()
         .chain(self.options.worker_first..=self.options.worker_last)
         .collect();
-        let selected = ports
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let raw = self.shell(format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $p=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {{ $_.LocalPort -in @({selected}) }} | Select-Object -First 513); if($p.Count -gt 512){{throw 'listener bound'}}; $r=@($p | ForEach-Object {{ @{{port=[uint16]$_.LocalPort;pid=[uint32]$_.OwningProcess}} }}); ConvertTo-Json -InputObject $r -Compress"))?;
-        let listeners: Vec<Listener> =
-            serde_json::from_str(&raw).context("managed listener shape")?;
+        let listeners = self.endpoint_listeners(&ports)?;
         let second = self.census()?;
         let result = (|| -> Result<bool> {
             for (anchor, expected) in [
@@ -1224,7 +1410,7 @@ impl NativeRuntime {
             }
             let a = self.descendants(&first)?;
             let b = self.descendants(&second)?;
-            listener_authority(
+            let listeners_owned = listener_authority(
                 &listeners,
                 &a,
                 &b,
@@ -1234,7 +1420,22 @@ impl NativeRuntime {
                 &second,
                 (self.options.agent_port, self.binding.agent.pid),
                 (self.options.ras_port, self.binding.ras.pid),
-            )
+            )?;
+            #[cfg(windows)]
+            if let Some(protected) = &self.protected {
+                for pid in listeners
+                    .iter()
+                    .map(|listener| listener.pid)
+                    .collect::<BTreeSet<_>>()
+                {
+                    let row = b
+                        .iter()
+                        .find(|row| row.pid == pid)
+                        .context("protected listener census absent")?;
+                    KernelProcess::bind(row)?.require_job(&protected.job)?;
+                }
+            }
+            Ok(listeners_owned)
         })();
         match result {
             Ok(true) => Ok(()),
@@ -1266,6 +1467,74 @@ impl NativeRuntime {
         self.execute(&tool, &argv, super::command::strict_text)
     }
 
+    fn exact_startup_worker(&self, worker: Option<&WorkingProcess>) -> bool {
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            return worker.zip(protected.early_worker.as_ref()).is_some_and(
+                |((_, identity), original)| {
+                    *identity == original.identity
+                        && original.has_exited().is_ok_and(|exited| !exited)
+                },
+            );
+        }
+        worker.is_none()
+    }
+
+    fn spawn_anchor(&mut self, agent: bool, path: &Path, args: &[String]) -> Result<()> {
+        let child = if agent {
+            &mut self.agent
+        } else {
+            &mut self.ras
+        };
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            *child = Some(OriginalChild::spawn_suspended(
+                path,
+                args,
+                Some(&self.binding.root),
+            )?);
+            return child
+                .as_mut()
+                .context("missing original anchor")?
+                .start_in_job(&protected.job);
+        }
+        *child = Some(OriginalChild::spawn(path, args)?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn bind_pre_admin_worker(&mut self, journal: &mut Journal) -> Result<()> {
+        let rows = self.census()?;
+        let workers = self
+            .descendants(&rows)?
+            .into_iter()
+            .filter(|row| {
+                row.executable
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("rphost.exe"))
+            })
+            .collect::<Vec<_>>();
+        let [worker] = workers.as_slice() else {
+            bail!("managed 2342 requires one original default working process")
+        };
+        let protected = self
+            .protected
+            .as_mut()
+            .context("protected managed startup missing")?;
+        protected.network.verify()?;
+        require_working_image(
+            worker,
+            &self.options.platform_bin.join("rphost.exe"),
+            self.binding.agent.birth_100ns,
+        )?;
+        let handle = KernelProcess::bind(worker)?;
+        handle.require_current(worker)?;
+        handle.require_job(&protected.job)?;
+        journal.append("protected_default_worker_bound", &handle.identity)?;
+        protected.early_worker = Some(handle);
+        Ok(())
+    }
+
     fn bootstrap(&mut self, journal: &mut Journal) -> Result<()> {
         let deadline = Instant::now()
             .checked_add(self.options.timeout)
@@ -1291,7 +1560,8 @@ impl NativeRuntime {
         journal.append("agent_spawn_intent", self.binding.root.to_string_lossy())?;
         let agent = Tool::pin(self.options.platform_bin.join("ragent.exe"))?;
         self.startup_remaining()?;
-        self.agent = Some(OriginalChild::spawn(
+        self.spawn_anchor(
+            true,
             &agent.path,
             &[
                 "-agent".into(),
@@ -1308,7 +1578,7 @@ impl NativeRuntime {
                     .to_string_lossy()
                     .into_owned(),
             ],
-        )?);
+        )?;
         self.anchor_tools.push(agent);
         let rows = self.census()?;
         let anchor = self
@@ -1324,14 +1594,15 @@ impl NativeRuntime {
         journal.append("ras_spawn_intent", self.binding.root.to_string_lossy())?;
         let ras = Tool::pin(self.options.platform_bin.join("ras.exe"))?;
         self.startup_remaining()?;
-        self.ras = Some(OriginalChild::spawn(
+        self.spawn_anchor(
+            false,
             &ras.path,
             &[
                 "cluster".into(),
                 format!("--port={}", self.options.ras_port),
                 format!("localhost:{}", self.options.agent_port),
             ],
-        )?);
+        )?;
         self.anchor_tools.push(ras);
         let rows = self.census()?;
         let anchor = self.ras.as_mut().context("RAS original handle absent")?;
@@ -1345,8 +1616,9 @@ impl NativeRuntime {
         loop {
             match self.rac(vec!["agent".into(), "version".into()], false, false) {
                 Ok(build)
-                    if crate::mssql_platform_profile::parse_rac_agent_build(&build)
-                        .is_ok_and(|build| build == "8.3.27.2214") =>
+                    if crate::mssql_platform_profile::parse_rac_agent_build(&build).is_ok_and(
+                        |build| self.profile.id().strip_prefix("platform-") == Some(build.as_str()),
+                    ) =>
                 {
                     self.startup_remaining()?;
                     break;
@@ -1367,6 +1639,10 @@ impl NativeRuntime {
             bail!("nil managed cluster");
         }
         journal.append("cluster_confirmed", self.binding.cluster.to_string())?;
+        #[cfg(windows)]
+        if self.protected.is_some() {
+            self.bind_pre_admin_worker(journal)?;
+        }
         journal.append("agent_admin_intent", &self.administrator)?;
         self.rac(
             vec![
@@ -1398,6 +1674,14 @@ impl NativeRuntime {
         journal.append("cluster_admin_confirmed", &self.administrator)?;
         self.require_admins()?;
         self.challenge_authentication(journal)?;
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            protected.network.verify()?;
+            // The owned Job and effective filters preceded the spawning anchor.
+            // Its born-in-Job default worker must still be the same original.
+            self.barrier_filetime = self.binding.agent.birth_100ns;
+            return Ok(());
+        }
         // Pre-barrier workers cannot acquire positive lifetime authority.
         let rows = self.census()?;
         if self.descendants(&rows)?.iter().any(|p| {
@@ -1549,21 +1833,8 @@ impl authentication::Io for NativeAdminIo<'_> {
             stdout: format!("{:X}", Sha256::digest(&receipt.stdout)),
             stderr: format!("{:X}", Sha256::digest(&receipt.stderr)),
         };
-        let pinned = |name, digest| {
-            self.runtime.anchor_tools.iter().any(|tool| {
-                tool.path.file_name() == Some(std::ffi::OsStr::new(name)) && tool.digest == digest
-            })
-        };
-        self.runtime.rac.digest
-            == "EE7288366464F80DB42E01A3688240485F04725BE82F8A026FA9E735E8D731C8"
-            && pinned(
-                "ragent.exe",
-                "4727F6FBCD34D7B7642EAF1DD28D122EADD518D862B193F1CE675F406DF55C590",
-            )
-            && pinned(
-                "ras.exe",
-                "319E0C46A0C67187998FE02105A86408FF4241C791D36C9D9BC5DB223021E5D5",
-            )
+        // The creator pins every executable of this profile before launching 1C.
+        self.runtime.profile == MssqlNativePlatformProfile::Platform8_3_27_2342
             && measured_denial_2342(&fingerprint)
     }
 }
@@ -1965,6 +2236,15 @@ fn blocks(text: &str) -> Result<Vec<BTreeMap<String, String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_2342_image_check_is_scoped_to_exact_name_and_bytes() {
+        let rac = "EE7288366464F80DB42E01A3688240485F04725BE82F8A026FA9E735E8D731C8";
+        assert!(require_measured_2342_image("rac.exe", rac).is_ok());
+        assert!(require_measured_2342_image("ras.exe", rac).is_err());
+        assert!(require_measured_2342_image("rac.exe", &"0".repeat(64)).is_err());
+        assert!(require_measured_2342_image("foreign.exe", rac).is_err());
+    }
 
     fn handoff_worker(pid: u32) -> WorkingProcess {
         (

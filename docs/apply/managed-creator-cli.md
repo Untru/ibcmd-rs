@@ -1,9 +1,11 @@
 # Fresh managed worker through the public MSSQL commands
 
 `mssql-apply-source-change` and `mssql-activate-staged-main` select a new private
-worker lifetime when `--managed-worker-parent` is present. The implementation
-is Windows-only, for `platform-8.3.27.2214`, main configuration, `--mode worker`
-and the built-in SQL client. `--allow-non-lab` is always required before creation.
+worker lifetime when `--managed-worker-parent` is present. Both commands support
+the Windows `platform-8.3.27.2214` path for main configuration, `--mode worker`
+and the built-in SQL client. On `platform-8.3.27.2342` the creator accepts
+`mssql-activate-staged-main` for an ordinary, already-staged main configuration.
+`--allow-non-lab` is required before creation.
 The database must already exist; the command does not create or restore it.
 
 Supply every member of the explicit creation group:
@@ -21,6 +23,14 @@ Supply every member of the explicit creation group:
 
 The three control ports must fall outside the worker range. The native creator
 also checks private listener absence and pins the actual executable files.
+The 2342 creator requires an elevated Windows process, the machine-wide 2342
+installation, and Windows PowerShell from System32. It reserves both address
+families before starting 1C, installs temporary Windows Filtering Platform
+filters for the selected ports, and launches the agent and administration
+server in its own Windows Job. A default worker started by the agent must
+belong to that Job before administrator setup. After authentication its
+original process must match the worker reported by RAC. The 2342 thin client
+can connect on the cluster and worker ports after registration and load.
 The declared profile is checked before creation; the created endpoint's actual
 platform profile and storage layout are verified before source staging or
 activation SQL. Source apply validates its supported body path and selected

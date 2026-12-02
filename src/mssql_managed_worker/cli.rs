@@ -84,7 +84,14 @@ fn password_slot(
     nonempty(value, "credential value")
 }
 
+#[derive(Clone, Copy)]
+enum ManagedOperation {
+    ApplySource,
+    ActivateStage,
+}
+
 fn validate_policy(
+    operation: ManagedOperation,
     profile: MssqlNativePlatformProfile,
     mode: MssqlMainActivationModeArg,
     dry_run: bool,
@@ -100,10 +107,18 @@ fn validate_policy(
     old_user: Option<&str>,
     old_password: Option<&str>,
 ) -> Result<()> {
-    if profile != MssqlNativePlatformProfile::Platform8_3_27_2214
-        || mode != MssqlMainActivationModeArg::Worker
-    {
-        bail!("fresh managed worker requires platform-8.3.27.2214 and --mode worker");
+    if mode != MssqlMainActivationModeArg::Worker {
+        bail!("fresh managed worker requires --mode worker");
+    }
+    match operation {
+        ManagedOperation::ApplySource => {
+            if profile != MssqlNativePlatformProfile::Platform8_3_27_2214 {
+                bail!("fresh managed source apply requires platform-8.3.27.2214");
+            }
+        }
+        ManagedOperation::ActivateStage => {
+            profile.require_managed_staged_main_worker_supported()?
+        }
     }
     if dry_run {
         bail!(
@@ -349,8 +364,11 @@ struct CreatorRetained {
     journal: Journal,
     _diagnostic: String,
 }
-fn fresh(options: CreatorOptions) -> Result<Fresh<NativeManagedWorker, CreatorRetained>> {
-    Ok(match super::create(options)? {
+fn fresh(
+    profile: MssqlNativePlatformProfile,
+    options: CreatorOptions,
+) -> Result<Fresh<NativeManagedWorker, CreatorRetained>> {
+    Ok(match super::create(profile, options)? {
         Creation::Ready(owner) => Fresh::Ready(owner),
         Creation::Retained {
             runtime,
@@ -491,6 +509,7 @@ pub(crate) fn apply(
         bail!("fresh managed source apply supports main configuration only");
     }
     validate_policy(
+        ManagedOperation::ApplySource,
         args.platform_profile,
         args.mode,
         args.dry_run,
@@ -519,7 +538,7 @@ pub(crate) fn apply(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     )?;
-    let created = fresh(resolved.creator.clone())?;
+    let created = fresh(args.platform_profile, resolved.creator.clone())?;
     finish(drive(
         created,
         NativeManagedWorker::register_and_load,
@@ -545,6 +564,7 @@ pub(crate) fn activate(
         bail!("fresh managed worker does not support live recovery");
     }
     validate_policy(
+        ManagedOperation::ActivateStage,
         args.platform_profile,
         args.mode,
         args.dry_run,
@@ -571,7 +591,7 @@ pub(crate) fn activate(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     )?;
-    let created = fresh(resolved.creator.clone())?;
+    let created = fresh(args.platform_profile, resolved.creator.clone())?;
     finish(drive(
         created,
         NativeManagedWorker::register_and_load,

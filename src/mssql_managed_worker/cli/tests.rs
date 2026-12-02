@@ -243,7 +243,51 @@ fn public_commands_refuse_external_sql_or_profile_drift() {
         crate::mssql::activate_staged_main(&activation)
             .unwrap_err()
             .to_string()
-            .contains("platform-8.3.27.2214")
+            .contains("mssql.main.worker.staged-activation")
+    );
+}
+
+#[test]
+fn current_profile_only_admits_fresh_managed_worker_staged_promotion() {
+    let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+    let mut args = activation();
+    args.platform_profile = profile;
+    args.dry_run = true;
+    assert!(
+        crate::mssql::activate_staged_main(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("dry-run is refused before creator effects")
+    );
+    args.mode = MssqlMainActivationModeArg::Online;
+    assert!(
+        crate::mssql::activate_staged_main(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("requires --mode worker")
+    );
+
+    args.managed_worker = Default::default();
+    assert!(
+        crate::mssql::activate_staged_main(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("mssql.main.write")
+    );
+    let mut args = source();
+    args.platform_profile = profile;
+    assert!(
+        crate::mssql_apply::apply_source_change(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("fresh managed source apply requires platform-8.3.27.2214")
+    );
+    args.managed_worker = Default::default();
+    assert!(
+        crate::mssql_apply::apply_source_change(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("mssql.main.write")
     );
 }
 #[test]

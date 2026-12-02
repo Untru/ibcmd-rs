@@ -505,10 +505,9 @@ fn root_selected_readonly_census_observer_original_handle_and_both() -> Result<(
         let raw = super::super::command::run(
             &mut custody.failed,
             &mut custody.collectors,
-            &tool.path,
-            &argv,
             deadline,
             || tool.check(),
+            || OriginalChild::spawn_at(&tool.path, &argv, deadline, None),
             |output| {
                 custody.terminal = Some(ReadonlyTerminal {
                     original_index,

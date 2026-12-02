@@ -1,7 +1,6 @@
 //! Short utility commands keep the original owner until the final caller policy.
 //! This is a private seam shared by NativeRuntime and its finite OS controls.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -22,10 +21,9 @@ pub(crate) fn deadline(startup: Option<Instant>, timeout: Duration) -> Result<In
 pub(crate) fn run<T>(
     failed: &mut bool,
     collectors: &mut Vec<OriginalChild>,
-    executable: &Path,
-    argv: &[String],
     deadline: Instant,
     check_tool: impl FnOnce() -> Result<()>,
+    spawn: impl FnOnce() -> Result<OriginalChild>,
     policy: impl FnOnce((i32, Vec<u8>, Vec<u8>)) -> Result<T>,
 ) -> Result<T> {
     if *failed {
@@ -38,7 +36,7 @@ pub(crate) fn run<T>(
     if collectors.len() >= 1024 {
         bail!("managed original command custody bound; retain lifetime");
     }
-    collectors.push(OriginalChild::spawn_at(executable, argv, deadline)?);
+    collectors.push(spawn()?);
     let original = collectors
         .last_mut()
         .context("original command custody absent")?;
