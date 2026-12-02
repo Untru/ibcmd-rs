@@ -5273,40 +5273,19 @@ mod native_font_tests {
 /// row names stays the code itself -- what 8.3.27.2214 writes for every one
 /// of them -- rather than dropping the font and shifting every later index.
 fn moxel_predefined_font_style_ref(index: &str) -> Option<String> {
-    moxel_named_predefined_font_style_ref(index).or_else(|| {
-        index
-            .parse::<i32>()
-            .ok()
-            .filter(|code| *code < 0)
-            .map(|code| code.to_string())
-    })
-}
-
-fn moxel_named_predefined_font_style_ref(index: &str) -> Option<String> {
-    if !matches!(index, "-20" | "-30" | "-31" | "-32" | "-33")
-        && !V85_STYLE_FONT_CODES.contains(&index)
+    let code = index.parse::<i32>().ok().filter(|code| *code < 0)?;
+    let numeric = code.to_string();
+    // Only canonical negative tokens acquired names in this reader. Other
+    // accepted spellings (for example `-020`) retain the numeric fallback.
+    if index == numeric
+        && ibcmd_1c_vocab::style_item::FontDomain::MoxelNamed
+            .by_code(code)
+            .is_some()
     {
-        return None;
+        ibcmd_1c_vocab::spellings::style_font(code)
+    } else {
+        Some(numeric)
     }
-    let item = ibcmd_1c_vocab::style_item::font_by_code(index.parse().ok()?)?;
-    Some(format!("style:{}", item.name))
-}
-
-/// Standard style fonts 8.5 names and 8.3.27.2214 writes by code: the
-/// 8.3.27.2214 native trees spell none of them by name (ИТК: -50, -51, -54,
-/// -55, -59), the 8.5.1.1529 ones every one.
-const V85_STYLE_FONT_CODES: &[&str] = &["-59", "-50", "-51", "-52", "-53", "-54", "-55", "-56"];
-
-fn v85_style_fonts() -> impl Iterator<Item = (&'static str, &'static str)> {
-    V85_STYLE_FONT_CODES.iter().filter_map(|&code| {
-        let item = ibcmd_1c_vocab::style_item::font_by_code(code.parse().ok()?)?;
-        Some((item.name, code))
-    })
-}
-
-/// The codes the 8.5 style-font vocabulary assigns to built-in names.
-pub fn moxel_builtin_style_font_code(name: &str) -> Option<&'static str> {
-    v85_style_fonts().find_map(|(style, code)| (name == style).then_some(code))
 }
 
 /// A spreadsheet's XML with the 8.5 standard style fonts written by code, as
@@ -5316,7 +5295,8 @@ pub fn with_v85_style_fonts_by_code(
     mut xml: String,
     object_refs: &BTreeMap<String, String>,
 ) -> String {
-    for (name, code) in v85_style_fonts() {
+    for item in ibcmd_1c_vocab::style_item::FontDomain::MoxelV85.items() {
+        let (name, code) = (item.name, item.code);
         let spelled = format!("<font ref=\"style:{name}\"");
         if !xml.contains(&spelled) {
             continue;

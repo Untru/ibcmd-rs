@@ -4,6 +4,7 @@ use ibcmd_edt::{
     ConversionOptions, DirectoryConversion, Disposition, read_directory_project,
     read_directory_source,
 };
+use ibcmd_xml::metadata::{PackageIntent, inspect_package_intent};
 
 /// Ephemeral private XML stage produced from an EDT project for direct
 /// `infobase config import --source-format edt` or `infobase create --import`.
@@ -103,6 +104,34 @@ pub(crate) fn prepare_edt_import_stage(
         conversion,
         source_version,
     })
+}
+
+/// Ordinary configuration import/create only accepts a main configuration.
+/// Inspect the verified, private XML stage before opening or creating any
+/// target. Other callers (notably translation) may accept extension projects.
+pub(crate) fn prepare_edt_main_import_stage(
+    source_dir: &Path,
+    source_profile: &str,
+) -> Result<PreparedEdtImport> {
+    let prepared = prepare_edt_import_stage(source_dir, source_profile)?;
+    let descriptor = prepared.stage_root().join("Configuration.xml");
+    let bytes = fs::read(&descriptor).with_context(|| {
+        format!(
+            "failed to read staged EDT descriptor `{}`",
+            descriptor.display()
+        )
+    })?;
+    let document =
+        XmlReader::from_slice(&bytes).context("failed to parse staged EDT descriptor")?;
+    match inspect_package_intent(&document).context("failed to identify staged EDT package")? {
+        Some(PackageIntent::Configuration) => Ok(prepared),
+        Some(PackageIntent::Extension) => bail!(
+            "EDT extension project cannot be imported as a main configuration; direct EDT extension import is not supported"
+        ),
+        other => {
+            bail!("EDT main configuration import requires a configuration package, got {other:?}")
+        }
+    }
 }
 
 pub(super) fn convert(

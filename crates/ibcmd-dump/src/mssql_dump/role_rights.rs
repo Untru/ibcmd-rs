@@ -15,6 +15,9 @@ use ibcmd_1c_vocab::{
     role_standard_tabular_section_attribute,
 };
 
+#[cfg(test)]
+mod tests;
+
 #[doc(hidden)]
 pub struct RoleRights {
     pub set_for_new_objects: bool,
@@ -896,7 +899,7 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
         xml_bool(rights.independent_rights_of_child_objects)
     );
     for object in &rights.objects {
-        let object_rights = role_rights_for_xml(rights, object);
+        let mut object_rights = role_rights_for_xml(rights, object);
         if object_rights.is_empty() {
             // The platform never prints an empty `<object>` block, for any
             // object kind or reason: 0/0 across a direct scan of every
@@ -909,6 +912,7 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
             // itself empty an object's right list with no marker involved.
             continue;
         }
+        order_top_level_role_rights(object, &mut object_rights);
         xml.push_str("\t<object>\r\n\t\t<name>");
         xml.push_str(&escape_xml_element_text(&object.name));
         xml.push_str("</name>\r\n");
@@ -975,6 +979,34 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
     }
     xml.push_str("</Rights>");
     xml
+}
+
+fn order_top_level_role_rights(object: &RoleObjectRights, rights: &mut [&RoleRight]) {
+    if !is_top_level_rights_object_name(&object.name) {
+        return;
+    }
+    let family = object.name.split('.').next().unwrap_or_default();
+    let Some(order) = ibcmd_schema::role_rights::top_level_order(family) else {
+        return;
+    };
+    let mut known = rights
+        .iter()
+        .filter_map(|right| {
+            order
+                .iter()
+                .position(|name| *name == right.name)
+                .map(|rank| (rank, *right))
+        })
+        .collect::<Vec<_>>();
+    known.sort_by_key(|(rank, _)| *rank);
+    let mut known = known.into_iter();
+    // Only permute ranked positions. Unmeasured rights remain anchored, and
+    // stable sorting keeps duplicate records with their values/restrictions.
+    for right in rights {
+        if order.contains(&right.name.as_str()) {
+            *right = known.next().expect("every ranked position has a record").1;
+        }
+    }
 }
 
 pub(super) fn role_rights_for_xml<'a>(

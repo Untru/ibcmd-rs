@@ -1321,6 +1321,7 @@
     "Reports/CovPreviewReport",
     "Reports/CovTemplate",
     "Reports/CovUseStandardCommands_false",
+    "Roles/CovNativeRightsOrder",
     "Roles/CovNestedSubsystemRights",
     "Roles/CovNetworkRights",
     "Roles/CovObjectRights",

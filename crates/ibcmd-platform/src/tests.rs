@@ -138,6 +138,41 @@ fn a_dialect_maps_to_the_release_that_writes_it() {
 }
 
 #[test]
+fn empty_dcs_picture_spelling_is_an_explicit_build_policy() {
+    for (name, readable) in [
+        ("8.3.27", false),
+        ("8.5.1", false),
+        ("8.5.1.1150", false),
+        ("8.5.1.1529", true),
+    ] {
+        assert_eq!(
+            parse(name).unwrap().writes_readable_empty_dcs_picture(),
+            readable,
+            "{name}"
+        );
+    }
+    let mut profile = parse("8.5.1.1150").unwrap().profile().unwrap().clone();
+    profile
+        .constants
+        .get_mut(CONSTANT_DCS_EMPTY_PICTURE)
+        .unwrap()
+        .value = "unknown".into();
+    let error = build_entry(&profile, "8.5.1.1150".into(), [8, 5, 1], 1150).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unknown platform.dcs.empty_picture")
+    );
+    profile.constants.remove(CONSTANT_DCS_EMPTY_PICTURE);
+    let error = build_entry(&profile, "8.5.1.1150".into(), [8, 5, 1], 1150).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("must declare platform.dcs.empty_picture")
+    );
+}
+
+#[test]
 fn only_the_1529_build_writes_the_importance_of_a_default_button() {
     for (name, writes) in [
         ("8.3.27", false),
