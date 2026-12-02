@@ -1840,47 +1840,17 @@ impl NativeRuntime {
             let second = self.collect_census(Some(ports), true)?;
             let after = self.startup_listener_snapshot(ports, "after second CIM")?;
 
-            let mut transient = BTreeSet::new();
-            for (phase, census, earlier, later) in [
-                ("first CIM", &first, &before, &middle),
-                ("second CIM", &second, &middle, &after),
-            ] {
-                for listener in &later.listeners {
-                    if let Some(row) = owned_listener_row(census, listener, phase)? {
-                        later.require_identity(row).with_context(|| {
-                            listener_failure(listener, phase, "retained image or birth mismatch")
-                        })?;
-                    } else if self.worker_listener(listener)
-                        && later.born_since(earlier, listener.pid).with_context(|| {
-                            listener_failure(listener, phase, "birth interval query failed")
-                        })?
-                    {
-                        transient.insert(listener.pid);
-                    } else {
-                        return Err(listener_failure(
-                            listener,
-                            phase,
-                            "absent and no exact birth in observation interval",
-                        )
-                        .into());
-                    }
-                }
-                for listener in &earlier.listeners {
-                    if self.worker_listener(listener)
-                        && earlier
-                            .exited_before(later, listener.pid)
-                            .with_context(|| {
-                                listener_failure(listener, phase, "exit interval query failed")
-                            })?
-                    {
-                        owned_listener_row(census, listener, phase)?;
-                        transient.insert(listener.pid);
-                    }
-                }
-            }
+            let mut transient =
+                self.classify_startup_census("first CIM", &first, &before, &middle)?;
+            transient.extend(self.classify_startup_census(
+                "second CIM",
+                &second,
+                &middle,
+                &after,
+            )?);
             for listener in &middle.listeners {
                 if owned_listener_row(&second, listener, "central bracket")?.is_none() {
-                    if self.worker_listener(listener)
+                    if self.startup_helper_listener(&middle, listener)
                         && middle
                             .exited_before(&after, listener.pid)
                             .with_context(|| {
@@ -1921,6 +1891,82 @@ impl NativeRuntime {
     }
 
     #[cfg(windows)]
+    fn classify_startup_census(
+        &self,
+        phase: &'static str,
+        census: &ShutdownCensus,
+        before: &listeners::Snapshot,
+        after: &listeners::Snapshot,
+    ) -> Result<BTreeSet<u32>> {
+        let mut transient = BTreeSet::new();
+        for listener in &after.listeners {
+            if let Some(row) = owned_listener_row(census, listener, phase)? {
+                after.require_identity(row).with_context(|| {
+                    listener_failure(listener, phase, "retained image or birth mismatch")
+                })?;
+            } else if self.startup_helper_listener(after, listener)
+                && after.born_since(before, listener.pid).with_context(|| {
+                    listener_failure(listener, phase, "birth interval query failed")
+                })?
+            {
+                transient.insert(listener.pid);
+            } else {
+                return Err(listener_failure(
+                    listener,
+                    phase,
+                    "absent and no exact birth in observation interval",
+                )
+                .into());
+            }
+        }
+        for listener in &before.listeners {
+            if self.startup_helper_listener(before, listener)
+                && before.exited_before(after, listener.pid).with_context(|| {
+                    listener_failure(listener, phase, "exit interval query failed")
+                })?
+            {
+                owned_listener_row(census, listener, phase)?;
+                transient.insert(listener.pid);
+            }
+        }
+        Ok(transient)
+    }
+
+    /// The already spawned anchor will be bound to the returned full CIM
+    /// identity by the caller. No partially observed listener leaves this method.
+    fn startup_anchor_census(
+        &mut self,
+        ports: &[u16],
+        phase: &'static str,
+    ) -> Result<Vec<CensusIdentity>> {
+        #[cfg(windows)]
+        if self.protected.is_some() {
+            let result = (|| {
+                loop {
+                    self.startup_remaining()?;
+                    let before = self.startup_listener_snapshot(ports, phase)?;
+                    let census = self.collect_census(Some(ports), true)?;
+                    let after = self.startup_listener_snapshot(ports, phase)?;
+                    let transient =
+                        self.classify_startup_census(phase, &census, &before, &after)?;
+                    if transient.is_empty() {
+                        after.require_live(phase)?;
+                        self.startup_remaining()?;
+                        return Ok(census.owned);
+                    }
+                    std::thread::sleep(Duration::from_millis(25).min(self.startup_remaining()?));
+                }
+            })();
+            if result.is_err() {
+                self.failed = true;
+            }
+            return result;
+        }
+        let _ = (ports, phase);
+        self.census()
+    }
+
+    #[cfg(windows)]
     fn startup_listener_snapshot(
         &self,
         ports: &[u16],
@@ -1937,8 +1983,15 @@ impl NativeRuntime {
     }
 
     #[cfg(windows)]
-    fn worker_listener(&self, listener: &Listener) -> bool {
+    fn startup_helper_listener(&self, snapshot: &listeners::Snapshot, listener: &Listener) -> bool {
+        if listener.port == self.options.cluster_port {
+            return snapshot
+                .owner_image_matches(listener.pid, &self.options.platform_bin.join("rmngr.exe"));
+        }
         (self.options.worker_first..=self.options.worker_last).contains(&listener.port)
+            && ["rphost.exe", "dbda.exe"].iter().any(|name| {
+                snapshot.owner_image_matches(listener.pid, &self.options.platform_bin.join(name))
+            })
     }
 
     fn rac(
@@ -1998,7 +2051,15 @@ impl NativeRuntime {
 
     #[cfg(windows)]
     fn bind_pre_admin_worker(&mut self, journal: &mut Journal) -> Result<()> {
-        let rows = self.census()?;
+        let ports: Vec<_> = [
+            self.options.agent_port,
+            self.options.cluster_port,
+            self.options.ras_port,
+        ]
+        .into_iter()
+        .chain(self.options.worker_first..=self.options.worker_last)
+        .collect();
+        let rows = self.startup_anchor_census(&ports, "default worker census")?;
         let workers = self
             .descendants(&rows)?
             .into_iter()
@@ -2074,7 +2135,7 @@ impl NativeRuntime {
             ],
         )?;
         self.anchor_tools.push(agent);
-        let rows = self.census()?;
+        let rows = self.startup_anchor_census(&ports, "spawned agent census")?;
         let anchor = self
             .agent
             .as_mut()
@@ -2098,7 +2159,7 @@ impl NativeRuntime {
             ],
         )?;
         self.anchor_tools.push(ras);
-        let rows = self.census()?;
+        let rows = self.startup_anchor_census(&ports, "spawned RAS census")?;
         let anchor = self.ras.as_mut().context("RAS original handle absent")?;
         let row = rows
             .iter()

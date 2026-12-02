@@ -183,6 +183,15 @@ impl Snapshot {
         old.exited_in(self.started, after.completed)
     }
 
+    pub fn owner_image_matches(&self, pid: u32, image: &std::path::Path) -> bool {
+        self.owners.get(&pid).is_some_and(|owner| {
+            owner
+                .image
+                .as_os_str()
+                .eq_ignore_ascii_case(image.as_os_str())
+        })
+    }
+
     pub fn require_identity(&self, row: &super::CensusIdentity) -> Result<()> {
         let owner = self
             .owners
