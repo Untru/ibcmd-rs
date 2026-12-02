@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::super::brace::Brace;
 use super::{ExportContext, NameIndex, atom, decode_object, item, list, object_names};
@@ -402,6 +402,66 @@ pub fn owned_objects(row: &Brace) -> Vec<(&'static str, String)> {
     out
 }
 
+/// Complete ownership census for publication. The tolerant export index may
+/// skip a list it cannot interpret; a planner must instead refuse a known
+/// owned-group class whose count or member identities are inconsistent.
+pub fn owned_objects_strict(row: &Brace) -> Result<Vec<(&'static str, String)>> {
+    static CLASSES: OnceLock<HashMap<uuid::Uuid, &'static str>> = OnceLock::new();
+    let classes = CLASSES.get_or_init(|| {
+        OWNED_CLASSES
+            .iter()
+            .map(|(class, kind)| {
+                (
+                    uuid::Uuid::parse_str(class).expect("schema class UUID"),
+                    *kind,
+                )
+            })
+            .collect()
+    });
+    let mut out = Vec::new();
+    let mut pending = Vec::new();
+    pending.try_reserve(1)?;
+    pending.push(row);
+    while let Some(node) = pending.pop() {
+        let Some(members) = node.as_list() else {
+            continue;
+        };
+        let known = members.first().and_then(Brace::as_atom).and_then(|class| {
+            classes
+                .get(&uuid::Uuid::parse_str(class).ok()?)
+                .map(|kind| (class, *kind))
+        });
+        if let Some((class, kind)) = known {
+            ensure!(
+                ibcmd_1c_text::is_uuid_text(class),
+                "malformed owned metadata group class identity"
+            );
+            let listed = group_members(members)
+                .context("malformed owned metadata group count or members")?;
+            out.try_reserve(listed.len())?;
+            for member in listed {
+                let identity = member
+                    .as_atom()
+                    .context("malformed owned metadata group member")?;
+                ensure!(
+                    ibcmd_1c_text::is_uuid_text(identity),
+                    "malformed owned metadata group member identity"
+                );
+                let identity = uuid::Uuid::parse_str(identity)?;
+                ensure!(
+                    !identity.is_nil(),
+                    "malformed owned metadata group nil member"
+                );
+                out.push((kind, identity.to_string()));
+            }
+        } else {
+            pending.try_reserve(members.len())?;
+            pending.extend(members.iter().rev());
+        }
+    }
+    Ok(out)
+}
+
 fn collect_owned(
     node: &Brace,
     classes: &HashMap<&str, &'static str>,
@@ -410,17 +470,10 @@ fn collect_owned(
     let Some(members) = node.as_list() else {
         return;
     };
-    if let (Some(class), Some(count)) = (
-        members.first().and_then(Brace::as_atom),
-        members.get(1).and_then(Brace::as_atom),
-    ) && let Some(kind) = classes.get(class)
-        && let Ok(count) = count.parse::<usize>()
-        && members.len() == count + 2
-        && members[2..].iter().all(|member| member.as_atom().is_some())
-    {
-        for member in &members[2..] {
+    if let Some((_, kind, listed)) = group_shape(members, classes) {
+        for member in listed {
             if let Some(uuid) = member.as_atom() {
-                out.push((*kind, uuid.to_ascii_lowercase()));
+                out.push((kind, uuid.to_ascii_lowercase()));
             }
         }
         return;
@@ -454,14 +507,19 @@ fn group_shape<'a>(
     classes: &HashMap<&str, &'static str>,
 ) -> Option<(&'a str, &'static str, &'a [Brace])> {
     let class = members.first().and_then(Brace::as_atom)?;
+    let kind = classes.get(class)?;
+    Some((class, *kind, group_members(members)?))
+}
+
+fn group_members(members: &[Brace]) -> Option<&[Brace]> {
     let count = members
         .get(1)
         .and_then(Brace::as_atom)?
         .parse::<usize>()
         .ok()?;
-    let kind = classes.get(class)?;
-    (members.len() == count + 2 && members[2..].iter().all(|member| member.as_atom().is_some()))
-        .then_some((class, *kind, &members[2..]))
+    let listed = members.get(2..)?;
+    (listed.len() == count && listed.iter().all(|member| member.as_atom().is_some()))
+        .then_some(listed)
 }
 
 fn collect_groups(node: &Brace, classes: &HashMap<&str, &'static str>, out: &mut Vec<OwnedGroup>) {
@@ -933,5 +991,34 @@ mod tests {
         assert_eq!(comparison.names.missing, 1);
         assert_eq!(comparison.names.extra, 1);
         assert!(!comparison.is_equal());
+    }
+
+    #[test]
+    fn publication_owned_census_requires_complete_group_counts_and_wire_identities() {
+        let (class, kind) = OWNED_CLASSES[0];
+        let member = uuid::Uuid::from_u128(42).to_string();
+        let valid = Brace::List(vec![
+            Brace::atom(class.to_ascii_uppercase()),
+            Brace::num(1),
+            Brace::uuid(&member),
+        ]);
+        assert_eq!(
+            owned_objects_strict(&valid).unwrap(),
+            vec![(kind, member.clone())]
+        );
+        let empty = Brace::List(vec![Brace::uuid(class), Brace::num(0)]);
+        assert!(owned_objects_strict(&empty).unwrap().is_empty());
+        for invalid in [
+            Brace::List(vec![Brace::uuid(class), Brace::num(1)]),
+            Brace::List(vec![Brace::uuid(class), Brace::atom(usize::MAX)]),
+            Brace::List(vec![Brace::uuid(class), Brace::num(1), Brace::str(&member)]),
+            Brace::List(vec![Brace::uuid(class), Brace::num(1), Brace::nil_uuid()]),
+            Brace::List(vec![
+                Brace::atom(uuid::Uuid::parse_str(class).unwrap().simple()),
+                Brace::num(0),
+            ]),
+        ] {
+            assert!(owned_objects_strict(&invalid).is_err());
+        }
     }
 }

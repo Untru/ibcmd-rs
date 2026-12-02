@@ -625,6 +625,67 @@ fn ambiguous_metadata_reference_graph_never_publishes_a_new_field() {
 }
 
 #[test]
+fn incomplete_owned_group_does_not_disappear_from_reference_graph() {
+    use crate::restructure::names::inflate;
+    use ibcmd_metadata_model::metadata_model::export::names::owned_groups;
+    use ibcmd_restructure::brace::parse_row_strict;
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let (scratch, _, _) = staged_with_target(profile, true);
+        stage(
+            &scratch,
+            rows_with_target(
+                &scratch,
+                profile,
+                12,
+                &reference_attribute("CovTemplate"),
+                true,
+            ),
+        );
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let mut active = db.config_rows("CONFIG").unwrap();
+        let mut staged = db.config_rows("CONFIGSAVE").unwrap();
+        drop(db);
+        let owner = uuid::Uuid::from_u128(0x8750000).to_string();
+        for rows in [&mut active, &mut staged] {
+            let row = rows.iter_mut().find(|row| row.file_name == owner).unwrap();
+            let plain = inflate(&row.binary).unwrap();
+            let tree = parse_row_strict(&plain).unwrap();
+            let group = owned_groups(&tree)
+                .into_iter()
+                .find(|group| group.kind == "Form" && group.members.is_empty())
+                .unwrap();
+            let valid = format!("{{{},0}}", group.class);
+            let incomplete = format!("{{{},1}}", group.class);
+            let plain = String::from_utf8(plain).unwrap();
+            assert_eq!(plain.matches(&valid).count(), 1);
+            row.binary = deflate(plain.replace(&valid, &incomplete).as_bytes()).unwrap();
+            row.data_size = row.binary.len() as u64;
+        }
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIG", &active)
+            .unwrap();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIGSAVE", &staged)
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap();
+        let error = file_apply::apply(&scratch.0, Some(profile)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("malformed owned metadata group"),
+            "{profile:?}: {error:#}"
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            backup
+        );
+    }
+}
+
+#[test]
 fn complete_file_structure_is_published_with_data_service_state_backup_and_repeat() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let (scratch, table, record) = staged(profile);

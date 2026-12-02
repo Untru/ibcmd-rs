@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
-    export::{names::owned_objects, object_names, owned_object_names},
+    export::{names::owned_objects_strict, object_names, owned_object_names},
     root::export::{ConfigurationServiceFacts, configuration_service_facts},
 };
 use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
@@ -135,7 +135,7 @@ impl<'a> DescriptorGraph<'a> {
             // External data source tables/cubes, recalculations, and other
             // separately stored owned descriptors use the model's own routes.
             // No depth ceiling or field-position guesses are needed.
-            let children = owned_objects(&tree);
+            let children = owned_objects_strict(&tree)?;
             pending.try_reserve(children.len())?;
             for (kind, child) in children {
                 pending.push((wire_id(&child)?, kind, Some(names.full_name.clone())));
@@ -426,5 +426,39 @@ impl<'a> References<'a> {
             .and_then(|line| line.strip_suffix("\r\n"))
             .context("native XDTO property has invalid line framing")?
             .to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an explicitly selected retained native public infobase"]
+    fn read_only_descriptor_graph_census() -> Result<()> {
+        let path = std::env::var_os("IBCMD_RS_REFERENCE_GRAPH_READ_ONLY_FILE")
+            .context("provide a retained public infobase file")?;
+        let mut db = ibcmd_filedb::FileDb::open(std::path::Path::new(&path))?;
+        let mut parts = db.config_rows("CONFIG")?;
+        parts.sort_by(|a, b| (&a.file_name, a.part_no).cmp(&(&b.file_name, b.part_no)));
+        let mut rows = BTreeMap::<String, Vec<u8>>::new();
+        for row in parts {
+            rows.entry(row.file_name).or_default().extend(row.binary);
+        }
+        let pointer = rows.remove("root").context("native CONFIG root absent")?;
+        let configuration = parse_root_plain(&inflate_complete_row(&pointer)?)?;
+        rows.retain(|name, _| Uuid::parse_str(name).is_ok());
+        let graph = DescriptorGraph::read(&rows, wire_id(&configuration.configuration_uuid)?)?;
+        ensure!(
+            !graph.descriptors.is_empty(),
+            "native descriptor graph is empty"
+        );
+        println!(
+            "{} descriptor rows, {} metadata identities, {} generated identities",
+            graph.descriptors.len(),
+            graph.metadata.len(),
+            graph.generated.len()
+        );
+        Ok(())
     }
 }

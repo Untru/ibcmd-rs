@@ -61,3 +61,33 @@ still pass.
 | Both affected crate libraries | 445 passed, 10 existing opt-ins ignored | `928b8535ba27d123a0d5a161e00ae861ea3153ae53b213f93976dc7067a34fb0` |
 | Both crates' all-target Clippy | PASS | `1f232f9b897ca1d4f4125aa72cd257656968c60beb518917c8502f9aa5abc6c6` |
 | Physical-adapter policy | PASS, zero additional baseline changes | `b40fcc951a5cd09672416afd034906ff4743c8939439c8b6071ca166f47e6d07` |
+
+### Strict owned descriptor census
+
+Publication now uses the same schema-owned group classes as the exporter,
+but requires complete declared counts and wire UUID identities in each known
+group rather than silently omitting a partially represented group. The strict
+traversal uses a dynamic work list and semantic class IDs; the existing
+tolerant route remains unchanged for well-formed data, sharing checked count
+framing. An actual File regression with an incomplete known owned collection
+previously admitted the unrelated direct reference change (RED
+`86b1446f21b796a40c81d5a4414689ac351e5da8c8a2497a0f119dd3b0d4ab79`);
+it now refuses on both profiles without modifying the original file or the
+previous backup. All 535 affected library tests passed, 10 existing opt-ins
+ignored (`de3c89ff74f61f74131831ea6d6fd5a8e1cb576fed6db2a0ea17c7b41133f8e1`),
+all-target Clippy passed (`fa636161c3a37329bd43b20c08f8571f515e83d9ab9931b04a140eb922947b15`),
+and policy passed with zero baseline changes.
+
+Independent read-only graph census of the previously retained full native
+public Coverage infobases (no writing, no native executable in the reader):
+
+| Platform | Complete descriptor rows | Metadata identities | Generated identities | Log SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| 8.3.27.2214 | 1454 | 1517 | 3024 | `ac6a230e0328738edc5562aba9c929632c8d213a631c50947468fc12163f5d75` |
+| 8.5.1.1529 | 2345 | 2411 | 3160 | `990af2a033b44ddd7b75993cddb4f61efc35a3b9825db49c84cb56223abab4d8` |
+
+Both complete graph checks pass, with no missing or unclassified descriptor
+row. The retained applied 1CD hashes still match their immutable original
+native manifest (`d45ba813935dcceca1b7e896b3d0a5006047c420d4a9fdf9ca6ca02ed8105049`,
+`266a66b27662cc142b375168b1813d52fca2de70df6fbbca0d7cb97f8ea7d57d`).
+This is graph-census evidence, not a full apply of that configuration.
