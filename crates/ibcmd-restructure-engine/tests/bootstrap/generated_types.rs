@@ -192,6 +192,32 @@ fn generated_only_roots_reserve_constants_name_exactly_as_the_platform() {
                 candidate.names.number_of(NIL_UUID, "Consts"),
                 constants.then_some(control.names.max + 1)
             );
+            // The executor publishes service rows, not the planner's private
+            // names field. A descriptor-only allocation must enter that same
+            // publication even though there are no new physical tables.
+            let published = candidate
+                .params
+                .iter()
+                .find(|row| row.name == ibcmd_restructure::service_cache::DB_NAMES);
+            assert_eq!(
+                published.is_some(),
+                constants,
+                "{profile:?}: {family} names publication"
+            );
+            assert_eq!(
+                candidate
+                    .params
+                    .iter()
+                    .any(|row| { row.name == ibcmd_restructure::service_cache::DB_NAMES_VERSION }),
+                constants,
+                "{profile:?}: {family} names version publication"
+            );
+            if let Some(row) = published {
+                assert_eq!(
+                    inflate(&row.bytes).unwrap(),
+                    inflate(&candidate.names.to_row().unwrap()).unwrap()
+                );
+            }
             if family == "all" {
                 let row = candidate
                     .params

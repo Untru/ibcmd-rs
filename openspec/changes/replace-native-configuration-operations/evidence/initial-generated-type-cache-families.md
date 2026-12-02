@@ -77,3 +77,25 @@ and 236 library tests
 All-target Clippy (`92e2c571b0faf66ab96072398d79a8907a15e67f730664c1d34b5b60214731ff`)
 and policy pass, with zero additional baseline changes. Recompiled raw
 replays of every reference set produce exactly the four hashes above.
+
+### Publish the names transition even without a new table
+
+The planner's typed names output alone is not the executor's publication:
+the portable executor merges the emitted `Params` service rows. Comparing
+the six independent isolated native stages before/after apply confirms that
+DefinedType-only and SettingsStorage-only change both `DBNames` and
+`DBNamesVersion-DBNames` on both profiles, while WSReference-only changes
+neither, despite every case creating no physical table.
+
+The original planner incorrectly gated those two rows on newly created
+tables. The permanent standalone regression failed specifically on the
+missing 8.3.27 DefinedType names publication (`0f3a7462da043dec2e247dc28efe8bf92b6bd81cfe9f243ea048a3a526aad34e`).
+The writer now compares the complete typed names preimage and postimage,
+emitting both rows precisely when that transition changes. The same
+regression passes for all eight profile/family combinations
+(`3bf7d2e407ded40bd973248a8e34874c55fd7853e70560404bf06a6a0039afb6`),
+together with all 69 bootstrap tests
+(`51c5c4bab3fb8722eb6378212ce114f477592425591ab3b491197354a47fa65e`)
+and 236 library tests
+(`b043ac73dde91258f002f5677db23b717215e7e8f8ffc9d42f81d5db59bd41fd`),
+and no physical-adapter baseline change.

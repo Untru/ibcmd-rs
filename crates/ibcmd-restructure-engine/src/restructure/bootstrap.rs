@@ -584,7 +584,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             enumerations: &enumerations,
             generated_owners,
         },
-        names,
+        names.clone(),
         schema,
         &mut service,
         &consumed,
@@ -619,13 +619,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         );
     }
     let mut params = Vec::new();
-    if !physical.tables.is_empty() {
+    // Descriptor-only families can allocate names without creating physical
+    // tables. The executor publishes these service rows, so decide from the
+    // complete names transition rather than from the count of new tables.
+    if physical.names != names {
         params.push(ServiceRow {
             name: protocol::DB_NAMES.to_owned(),
             bytes: physical.names.to_row()?,
         });
         params.push(ServiceRow {
-            name: "DBNamesVersion-DBNames".into(),
+            name: protocol::DB_NAMES_VERSION.into(),
             bytes: crate::restructure::names::version_row(&Uuid::new_v4().to_string()),
         });
     }
