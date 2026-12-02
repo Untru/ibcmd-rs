@@ -11,8 +11,10 @@ executable or a local research corpus: the tests read `tests/fixtures` and
 build what else they need in the system temporary directory. Before merge,
 `Offline E2E` requires OpenSpec (strict), Quality and the focused
 `Offline matrix (Windows)` round trip. No Linux round-trip or release build
-runs as part of this PR gate. Test builds keep line tables only
-(`CARGO_PROFILE_DEV_DEBUG=line-tables-only`).
+runs as part of this PR gate. Full-matrix test builds keep line tables only
+(`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). The focused runner omits debug
+information for workspace packages only, preserving the dependency-cache
+profile and debug assertions.
 
 On pushes to master and manual runs, the full offline matrix uses Linux
 x86-64 and ARM64, Windows and macOS ARM64. Its test commands include:
@@ -29,7 +31,14 @@ focused comparison locally. The full hosted matrix also checks native
 micro-corpus parity and audits each release-shaped binary (including
 GLIBC on Linux, SBOM, the release boundary and packaging). Its Windows
 lane validates the corpus with both PowerShell editions. Only master
-writes the shared matrix Cargo caches; the PR job restores them.
+writes the shared matrix Cargo caches; the PR job restores them. For a
+controlled benchmark, add the `ci:cold-cache` label before opening the PR
+or pushing its next commit. The required Windows job is unchanged, and an
+additional Windows cold-cache job runs the same target with fresh Cargo
+registry and build directories and no cache restoration or save. Remove
+the label before ordinary follow-up pushes. Compare runner-start duration,
+dependency fetch, pinned fixture checkout, compilation and comparison;
+record queue time separately.
 
 The research probes and the live MSSQL tests below are behind features and
 not part of the gate. On master and manual runs,

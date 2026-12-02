@@ -13,6 +13,13 @@ Every pull request SHALL run the combined-corpus round trip on Windows with the 
 - **THEN** Windows compares the candidate's written and re-exported files with the native references without invoking installed 1C or live SQL
 - **AND** they do not build release archives or run the entire workspace suite on the PR critical path
 
+#### Scenario: A cold-cache measurement is requested
+
+- **GIVEN** a pull request explicitly labelled `ci:cold-cache`
+- **WHEN** the pull request checks run
+- **THEN** the normal required Windows check still runs and a separate Windows job uses the same candidate, corpus and comparison with an empty Cargo registry and target and no cache restore or save
+- **AND** the timing evidence distinguishes the queue, dependency fetch, pinned fixture checkout, candidate build and comparison
+
 #### Scenario: A commit reaches master
 
 - **WHEN** Offline E2E runs on a push to master

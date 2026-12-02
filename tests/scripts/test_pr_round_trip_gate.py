@@ -60,7 +60,10 @@ class EventRoutingTests(unittest.TestCase):
         full = jobs["offline-full"]
         self.assertIn("if: github.event_name == 'pull_request'", focused)
         self.assertIn("name: Offline matrix (${{ matrix.name }})", focused)
-        self.assertEqual(re.findall(r"(?m)^          - name: (.+)$", focused), ["Windows"])
+        modes = re.search(r"name: \$\{\{ contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:cold-cache'\) && fromJSON\('([^']+)'\) \|\| fromJSON\('([^']+)'\) \}\}", focused)
+        self.assertIsNotNone(modes, "only explicitly labelled PRs may add a cold-cache run")
+        self.assertEqual(json.loads(modes[2]), ["Windows"])
+        self.assertEqual(json.loads(modes[1]), ["Windows", "Windows cold-cache"])
         self.assertEqual(
             re.findall(r"(?m)^          - name: (.+)$", full),
             ["Linux", "Windows", "Linux ARM64", "macOS ARM64"],
@@ -77,6 +80,15 @@ class EventRoutingTests(unittest.TestCase):
         self.assertIn("if: github.event_name != 'pull_request'", full)
         self.assertIn("cargo test --locked --workspace", full)
         self.assertIn("cargo build --locked --release", full)
+
+    def test_cold_cache_is_isolated_and_never_restores_or_saves(self):
+        workflow = (ROOT / ".github/workflows/offline-e2e.yml").read_text(encoding="utf-8")
+        focused = workflow.split("  offline-matrix:\n", 1)[1].split("  offline-full:\n", 1)[0]
+        self.assertRegex(focused, r"- name: Restore trusted Cargo cache\s+if: matrix\.name == 'Windows'")
+        self.assertRegex(focused, r"- name: Isolate cold Cargo paths\s+if: matrix\.name == 'Windows cold-cache'")
+        self.assertIn("CARGO_HOME=", focused)
+        self.assertIn("CARGO_TARGET_DIR=", focused)
+        self.assertIn("save-if: false", focused)
 
 
 if __name__ == "__main__":

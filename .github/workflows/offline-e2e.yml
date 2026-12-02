@@ -126,10 +126,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
+        # An opt-in benchmark adds a second job; the required Windows job
+        # always runs with the normal cache policy, even on labelled PRs.
+        name: ${{ contains(github.event.pull_request.labels.*.name, 'ci:cold-cache') && fromJSON('["Windows", "Windows cold-cache"]') || fromJSON('["Windows"]') }}
+        os: [windows-latest]
+        target: [x86_64-pc-windows-msvc]
     steps:
       - name: Checkout candidate
         uses: actions/checkout@v4
@@ -141,16 +142,31 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Restore trusted Cargo cache
+        if: matrix.name == 'Windows'
         id: cargo-cache
         uses: Swatinem/rust-cache@v2
         with:
           # Reuse the ABI-specific cache previously written by offline-matrix.
           shared-key: abi-v1-${{ matrix.os }}-${{ matrix.target }}-offline-matrix
           save-if: false
+      - name: Isolate cold Cargo paths
+        if: matrix.name == 'Windows cold-cache'
+        shell: pwsh
+        run: |
+          $cargoHome = Join-Path $env:RUNNER_TEMP 'pr-round-trip-cold-home'
+          $cargoTarget = Join-Path $env:RUNNER_TEMP 'pr-round-trip-cold-target'
+          foreach ($path in @($cargoHome, $cargoTarget)) {
+            if (Test-Path -LiteralPath $path) { throw "Cold benchmark path already exists: $path" }
+            New-Item -ItemType Directory -Path $path | Out-Null
+          }
+          "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$cargoTarget" >> $env:GITHUB_ENV
+          'Cold benchmark: no restored Cargo registry or build artifacts.' >> $env:GITHUB_STEP_SUMMARY
       - name: Build just the round-trip target and prepare pinned coverage
         shell: pwsh
         env:
           CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+          CACHE_MODE: ${{ matrix.name }}
         run: |
           New-Item -ItemType Directory -Force -Path target/pr-round-trip | Out-Null
           $fixtures = Start-Job -ArgumentList (Get-Location).Path -ScriptBlock {
@@ -162,7 +178,9 @@ jobs:
             git submodule update --init --checkout --depth 1 -- tests/fixtures/1c-fixtures 2>&1 |
               Tee-Object -FilePath target/pr-round-trip/fixtures.log
             if ($LASTEXITCODE -ne 0) { throw 'Pinned coverage checkout failed' }
-            Write-Host "Fixture checkout: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+            $timing = "Fixture checkout: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+            Write-Host $timing
+            $timing >> $env:GITHUB_STEP_SUMMARY
           }
           try {
             $fetch = [Diagnostics.Stopwatch]::StartNew()
@@ -171,11 +189,25 @@ jobs:
             "Dependency fetch: $([math]::Round($fetch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
             if ($code -eq 0) {
               $env:CARGO_NET_OFFLINE = 'true'
+              # Keep the upstream dependency profile compatible with the
+              # trusted full-matrix cache. Only local workspace crates omit
+              # debug info; assertions and all runtime checks remain enabled.
+              $metadata = cargo metadata --locked --offline --no-deps --format-version 1
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate workspace packages' }
+              $workspace = $metadata | ConvertFrom-Json
+              $profile = foreach ($package in $workspace.packages) {
+                if ($workspace.workspace_members -contains $package.id) {
+                  "[profile.dev.package.'$($package.name)']"
+                  'debug = 0'
+                }
+              }
+              if (-not $profile) { throw 'No workspace packages found' }
+              $profile | Set-Content -Encoding utf8 target/pr-round-trip/profile.toml
               $watch = [Diagnostics.Stopwatch]::StartNew()
-              cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
+              cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features --no-run 2>&1 |
                 Tee-Object -FilePath target/pr-round-trip/build.log
               $code = $LASTEXITCODE
-              "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')" >> $env:GITHUB_STEP_SUMMARY
+              "Build: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s; mode: $env:CACHE_MODE; exact Cargo cache hit: $($env:CACHE_HIT -eq 'true')" >> $env:GITHUB_STEP_SUMMARY
             }
           } finally {
             Wait-Job -Job $fixtures | Out-Null
@@ -190,7 +222,7 @@ jobs:
           IBCMD_ROUND_TRIP_REPORT: target/pr-round-trip/report.json
         run: |
           $watch = [Diagnostics.Stopwatch]::StartNew()
-          cargo test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features -- --nocapture 2>&1 |
+          cargo --config target/pr-round-trip/profile.toml test --locked -p ibcmd-rs --test coverage_round_trip --no-default-features -- --nocapture 2>&1 |
             Tee-Object -FilePath target/pr-round-trip/test.log
           $code = $LASTEXITCODE
           "Round trip: $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
