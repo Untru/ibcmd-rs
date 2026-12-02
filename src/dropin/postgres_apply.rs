@@ -75,7 +75,7 @@ pub(super) fn run(mut request: ApplyRequest) -> i32 {
     }
 }
 
-fn execute(request: &ApplyRequest) -> Result<Report> {
+pub(super) fn execute(request: &ApplyRequest) -> Result<Report> {
     let config = resolve(&request.common)?;
     let target = config
         .postgres()?

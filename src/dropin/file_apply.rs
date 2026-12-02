@@ -28,7 +28,9 @@ pub(super) fn run(request: ApplyRequest) -> i32 {
     }
 }
 
-fn execute(request: &ApplyRequest) -> Result<ibcmd_config_apply::file_apply::FileApplyReport> {
+pub(super) fn execute(
+    request: &ApplyRequest,
+) -> Result<ibcmd_config_apply::file_apply::FileApplyReport> {
     let common = &request.common;
     if common.extension.is_some() {
         bail!("Применение расширения в файловой базе ещё не реализовано собственным исполнителем");

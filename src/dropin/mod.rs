@@ -31,6 +31,7 @@
 //! 1 for `config apply` only when its metadata check finds errors).
 
 pub mod apply;
+mod create_apply;
 mod export_queries;
 mod extension;
 mod file_apply;
@@ -681,6 +682,7 @@ fn run_create(mut request: CreateRequest) -> i32 {
     let args = create_args(&request);
     CREATE.start();
     match crate::infobase_create::create_infobase(&args) {
+        Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => CREATE.succeed(report.as_deref(), &value),
         Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
     }

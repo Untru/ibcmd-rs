@@ -162,6 +162,89 @@ fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
 }
 
 #[test]
+fn create_import_or_load_and_apply_use_the_own_file_executor() {
+    for (platform, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1150", "tiny-source"),
+    ] {
+        let dir = scratch("create-and-apply");
+        let first = dir.join("imported");
+        let second = dir.join("loaded");
+        let report = dir.join("create.json");
+        let cf = dir.join("active.cf");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        let mut import_arg = std::ffi::OsString::from("--import=");
+        import_arg.push(fixtures().join(fixture));
+        let mut report_arg = std::ffi::OsString::from("--report=");
+        report_arg.push(&report);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&first),
+            platform_arg.clone(),
+            "--create-database".into(),
+            import_arg,
+            "--apply".into(),
+            report_arg,
+        ]));
+        let created: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["operation"], "infobase create");
+        assert_eq!(created["create"]["database_created"], true);
+        assert_eq!(created["apply"]["nothing_to_apply"], false);
+        let mut db = ibcmd_filedb::FileDb::open(&first).unwrap();
+        assert!(!db.config_rows("CONFIG").unwrap().is_empty());
+        assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(db);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "save".into(),
+            db_path(&first),
+            platform_arg.clone(),
+            "--db".into(),
+            cf.clone().into_os_string(),
+        ]));
+        let mut load_arg = std::ffi::OsString::from("--load=");
+        load_arg.push(&cf);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&second),
+            platform_arg.clone(),
+            "--create-database".into(),
+            load_arg,
+            "--apply".into(),
+        ]));
+        let mut exports = Vec::new();
+        for (tag, base) in [("first", &first), ("second", &second)] {
+            let out = dir.join(tag);
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(base),
+                platform_arg.clone(),
+                out.clone().into_os_string(),
+            ]));
+            exports.push(files(&out));
+        }
+        assert_eq!(exports[0], exports[1]);
+        let before = fs::read(second.join("1Cv8.1CD")).unwrap();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&second),
+            platform_arg,
+            "--dynamic=disable".into(),
+        ]));
+        assert_eq!(fs::read(second.join("1Cv8.1CD")).unwrap(), before);
+    }
+}
+
+#[test]
 fn own_file_first_apply_publishes_service_state_and_repeat_is_read_only() {
     let dir = scratch("own-apply");
     let db = dir.join("own-base");

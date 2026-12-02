@@ -742,6 +742,7 @@ pub struct CreateRequest {
     pub source_format: ImportSourceFormat,
     pub source_profile: Option<String>,
     pub load_cf: Option<PathBuf>,
+    pub apply: bool,
     pub force: bool,
     pub verify: bool,
     pub no_verify: bool,
@@ -1469,10 +1470,10 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
             command,
         });
     }
-    if scan.has(Opt::Apply) {
+    if scan.has(Opt::Apply) && scan.has(Opt::Sqlcmd) {
         return Err(Refusal::Unsupported(
-            "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-             создайте базу с `--import`/`--load`, затем выполните `config apply`"
+            "Параметр `--sqlcmd` не поддерживается с `infobase create --apply`: \
+             применение выполняется собственным клиентом"
                 .to_string(),
         ));
     }
@@ -1520,6 +1521,7 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
         source_format,
         source_profile,
         load_cf: scan.value(Opt::Load).map(PathBuf::from),
+        apply: scan.has(Opt::Apply),
         force: scan.has(Opt::Force),
         verify: scan.has(Opt::Verify),
         no_verify: scan.has(Opt::NoVerify),
@@ -2429,7 +2431,7 @@ mod tests {
                 "infobase config check".to_string()
             ))
         );
-        assert_eq!(
+        assert!(matches!(
             parse(&[
                 "create",
                 "--dbms=MSSQLServer",
@@ -2440,12 +2442,12 @@ mod tests {
                 "--apply",
                 "--force",
             ]),
-            Err(Refusal::Unsupported(
-                "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-                 создайте базу с `--import`/`--load`, затем выполните `config apply`"
-                    .to_string()
-            ))
-        );
+            Ok(Invocation::Create(CreateRequest { apply: true, .. }))
+        ));
+        assert!(matches!(
+            parse(&["create", "--db-name=b", "--apply", "--sqlcmd=external-tool"]),
+            Err(Refusal::Unsupported(_))
+        ));
         assert!(matches!(
             parse(&[
                 "create",
