@@ -26,7 +26,7 @@ the original record was unchanged, with zero new records in all four cases.
 
 | Family | Registration credentials | Exit (signed) | Stdout bytes | Stderr bytes | Stderr SHA-256 |
 | --- | --- | ---: | ---: | ---: | --- |
-| Agent | Wrong password | −1 | 0 | 106 | `ce06cef451324dd69e2563a5a1e87cc13b5adbe8da5406e730fdbe45736e309b` |
+| Agent | Wrong password | −1 | 0 | 83 | `ff4def87d95357deb3c3932a6754976de8abdeaddb8324ed7f54d76aa1401705` |
 | Agent | Implicit OS | −1 | 0 | 106 | `ce06cef451324dd69e2563a5a1e87cc13b5adbe8da5406e730fdbe45736e309b` |
 | Cluster | Wrong password | −1 | 0 | 83 | `ff4def87d95357deb3c3932a6754976de8abdeaddb8324ed7f54d76aa1401705` |
 | Cluster | Implicit OS | −1 | 0 | 83 | `ff4def87d95357deb3c3932a6754976de8abdeaddb8324ed7f54d76aa1401705` |
@@ -41,6 +41,20 @@ build and environment while leaving managed worker admission unproved. The
 laboratory teardown confirmed no remaining owned process or private listener.
 The sanitized receipts are in
 `C:/oc-work/issue409-worker-current/native-auth.jsonl`.
+
+A second native run on 2 December used an exclusive Windows Job and scoped
+Windows Filtering Platform filters established before process creation. All
+four refused registrations returned −1 with empty stdout. The wrong-password
+attempts and cluster implicit OS attempt returned 44 stderr bytes (SHA-256
+`6a7838cbfaf0a818f66895a5d9d9efbe9b5446a4d9eb130a181d04eb84714030`).
+Agent implicit OS returned 56 bytes
+(`58a3ef613c80182b2e468c76b9ebe6b7e17480c794c36f53eb003755780637b6`).
+Authenticated readback found the original inventory after each refusal.
+The early worker had PID 40268. At teardown the Job's active count fell
+from eight to zero and the private listener inventory was empty. These
+are native controls for the same three pinned executables. The run did
+not perform a staged switch through the public Rust CLI. Receipts:
+`C:/oc-work/issue409-wfp/974eb6cd-21a2-4fc9-ae27-bf6adb116fac/{auth,teardown}.jsonl`.
 
 The installed 8.3.27.2214 client lacked the server and administration
 components. On the public managed CLI, selecting the 2214 profile without a

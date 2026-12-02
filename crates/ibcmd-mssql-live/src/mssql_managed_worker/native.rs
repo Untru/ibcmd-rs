@@ -1549,7 +1549,22 @@ impl authentication::Io for NativeAdminIo<'_> {
             stdout: format!("{:X}", Sha256::digest(&receipt.stdout)),
             stderr: format!("{:X}", Sha256::digest(&receipt.stderr)),
         };
-        denial_admitted(&fingerprint, measured_denials())
+        let pinned = |name, digest| {
+            self.runtime.anchor_tools.iter().any(|tool| {
+                tool.path.file_name() == Some(std::ffi::OsStr::new(name)) && tool.digest == digest
+            })
+        };
+        self.runtime.rac.digest
+            == "EE7288366464F80DB42E01A3688240485F04725BE82F8A026FA9E735E8D731C8"
+            && pinned(
+                "ragent.exe",
+                "4727F6FBCD34D7B7642EAF1DD28D122EADD518D862B193F1CE675F406DF55C590",
+            )
+            && pinned(
+                "ras.exe",
+                "319E0C46A0C67187998FE02105A86408FF4241C791D36C9D9BC5DB223021E5D5",
+            )
+            && measured_denial_2342(&fingerprint)
     }
 }
 
@@ -1896,15 +1911,24 @@ struct DenialFingerprint {
     stderr: String,
 }
 
-fn denial_admitted(observed: &DenialFingerprint, measured: &[DenialFingerprint]) -> bool {
-    observed.exit != 0 && measured.iter().any(|known| known == observed)
-}
-
-fn measured_denials() -> &'static [DenialFingerprint] {
-    // No denial/OS-bypass measurement exists in the accepted native corpus.
-    // Populate only from a reviewed exact native creator experiment. Neither
-    // user JSON nor a current admin list can extend this closed admission set.
-    &[]
+fn measured_denial_2342(observed: &DenialFingerprint) -> bool {
+    // See the four registration controls in issue409-worker-current.md.
+    // NativeAdminIo independently requires authenticated readback after each write.
+    let stderr = match (observed.family, observed.kind) {
+        (_, AdminCredentials::Correct) => return false,
+        (AdminFamily::Agent, AdminCredentials::ImplicitOs) => [
+            "CE06CEF451324DD69E2563A5A1E87CC13B5ADBE8DA5406E730FDBE45736E309B",
+            "58A3EF613C80182B2E468C76B9EBE6B7E17480C794C36F53EB003755780637B6",
+        ],
+        (_, AdminCredentials::WrongPassword)
+        | (AdminFamily::Cluster, AdminCredentials::ImplicitOs) => [
+            "FF4DEF87D95357DEB3C3932A6754976DE8ABDEADDB8324ED7F54D76AA1401705",
+            "6A7838CBFAF0A818F66895A5D9D9EFBE9B5446A4D9EB130A181D04EB84714030",
+        ],
+    };
+    observed.exit == -1
+        && observed.stdout == "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+        && stderr.contains(&observed.stderr.as_str())
 }
 
 fn blocks(text: &str) -> Result<Vec<BTreeMap<String, String>>> {
@@ -2406,78 +2430,31 @@ mod tests {
     }
 
     #[test]
-    fn authentication_opaque_failure_and_forced_os_success_are_not_authority() {
-        let measured = DenialFingerprint {
-            family: AdminFamily::Agent,
-            kind: AdminCredentials::WrongPassword,
-            exit: 1,
-            stdout: "A".repeat(64),
-            stderr: "B".repeat(64),
-        };
-        assert!(denial_admitted(
-            &measured,
-            &[DenialFingerprint {
-                family: AdminFamily::Agent,
-                kind: AdminCredentials::WrongPassword,
-                exit: 1,
-                stdout: "A".repeat(64),
-                stderr: "B".repeat(64)
-            }]
-        ));
-        for changed in [
-            DenialFingerprint {
-                family: AdminFamily::Agent,
-                kind: AdminCredentials::WrongPassword,
-                exit: 0,
-                stdout: "A".repeat(64),
-                stderr: "B".repeat(64),
-            },
-            DenialFingerprint {
-                family: AdminFamily::Agent,
-                kind: AdminCredentials::WrongPassword,
-                exit: 1,
-                stdout: "C".repeat(64),
-                stderr: "B".repeat(64),
-            },
-            DenialFingerprint {
-                family: AdminFamily::Agent,
-                kind: AdminCredentials::WrongPassword,
-                exit: 1,
-                stdout: "A".repeat(64),
-                stderr: "C".repeat(64),
-            },
+    fn native_denials_require_the_measured_family_credentials_and_response() {
+        let wrong = "FF4DEF87D95357DEB3C3932A6754976DE8ABDEADDB8324ED7F54D76AA1401705";
+        let agent_os = "CE06CEF451324DD69E2563A5A1E87CC13B5ADBE8DA5406E730FDBE45736E309B";
+        for (family, kind, expected) in [
+            (AdminFamily::Agent, AdminCredentials::WrongPassword, wrong),
+            (AdminFamily::Agent, AdminCredentials::ImplicitOs, agent_os),
+            (AdminFamily::Cluster, AdminCredentials::WrongPassword, wrong),
+            (AdminFamily::Cluster, AdminCredentials::ImplicitOs, wrong),
         ] {
-            assert!(!denial_admitted(&changed, std::slice::from_ref(&measured)));
+            let receipt = |exit, stdout: &[u8], stderr: &str| DenialFingerprint {
+                family,
+                kind,
+                exit,
+                stdout: format!("{:X}", Sha256::digest(stdout)),
+                stderr: stderr.into(),
+            };
+            assert!(measured_denial_2342(&receipt(-1, b"", expected)));
+            assert!(!measured_denial_2342(&receipt(0, b"", expected)));
+            assert!(!measured_denial_2342(&receipt(-1, b"unexpected", expected)));
+            assert!(!measured_denial_2342(&receipt(-1, b"", "")));
+            assert!(!measured_denial_2342(&DenialFingerprint {
+                kind: AdminCredentials::Correct,
+                ..receipt(-1, b"", expected)
+            }));
         }
-        assert!(!denial_admitted(&measured, measured_denials()));
-        let other_family = DenialFingerprint {
-            family: AdminFamily::Cluster,
-            ..DenialFingerprint {
-                family: AdminFamily::Agent,
-                kind: AdminCredentials::WrongPassword,
-                exit: 1,
-                stdout: "A".repeat(64),
-                stderr: "B".repeat(64),
-            }
-        };
-        let other_kind = DenialFingerprint {
-            kind: AdminCredentials::ImplicitOs,
-            ..DenialFingerprint {
-                family: AdminFamily::Agent,
-                kind: AdminCredentials::WrongPassword,
-                exit: 1,
-                stdout: "A".repeat(64),
-                stderr: "B".repeat(64),
-            }
-        };
-        assert!(!denial_admitted(
-            &other_family,
-            std::slice::from_ref(&measured)
-        ));
-        assert!(!denial_admitted(
-            &other_kind,
-            std::slice::from_ref(&measured)
-        ));
     }
 
     #[test]
