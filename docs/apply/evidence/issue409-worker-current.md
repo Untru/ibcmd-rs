@@ -505,3 +505,16 @@ address, verified against the host's currently assigned addresses, plus the
 original PID, executable and poll-path checks. Running the revised query
 against that still-live run returned the original client with its creation
 time and exact poll path verified.
+
+The public `3f2bb2bd` retest on ports 22740–22791 used the installed
+8.3.27.2342 build and the dedicated SQL Server 16.0.1000.6 instance.
+Its single thin-client PID 84000 recorded 447 sentinel 1 reads and 34
+sentinel 2 reads. An independent SQL comparison verified the exact
+promotion of all four staged rows into the expected 11 active rows, and
+the stage was empty. The CLI retained PID 59544 with
+`phase=publication/handoff; last_event=publication_retained_unproved`.
+The graceful completion signal was absent. The protected journal remained
+locked by its original owner. This proves SQL publication and new reads by
+the same client process. It leaves continuous RAC session identity and
+cold shutdown unproved. The original owner and committed lab database were
+preserved for diagnosis.
