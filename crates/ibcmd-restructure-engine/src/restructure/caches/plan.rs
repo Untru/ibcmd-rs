@@ -86,6 +86,10 @@ pub fn enum_type_slots(facts: &ObjectFacts) -> Result<Vec<TypeSlot>> {
             "unexpected enum generated type order"
         );
         for value in [&generated.type_id, &generated.value_id] {
+            anyhow::ensure!(
+                crate::text::is_uuid_text(value),
+                "invalid enum generated type UUID spelling"
+            );
             let id = uuid::Uuid::parse_str(value)?;
             anyhow::ensure!(
                 !id.is_nil() && identities.insert(id),

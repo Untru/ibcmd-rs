@@ -210,7 +210,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     );
     let mut context = options.profile.context(root_facts.compatibility)?;
     context.names.add(&object_names("Configuration", &root)?);
-    let mut initial_type_owners = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut initial_type_owners = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
     for (kind, objects) in &root_facts.children {
         for object in objects {
             let blob = staged
@@ -223,12 +223,17 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 "{kind} descriptor identity {} differs from staged row {object}",
                 names.uuid
             );
+            let owner = Uuid::parse_str(&names.uuid)?;
             for generated in &names.types {
                 for id in [&generated.type_id, &generated.value_id] {
+                    ensure!(
+                        crate::text::is_uuid_text(id),
+                        "invalid initial generated type UUID spelling"
+                    );
                     initial_type_owners
-                        .entry(id.to_ascii_lowercase())
+                        .entry(Uuid::parse_str(id)?)
                         .or_default()
-                        .insert(names.uuid.clone());
+                        .insert(owner);
                 }
             }
             context.names.add(&names);
@@ -407,25 +412,38 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         }
     }
     let mut registry_identities = BTreeSet::new();
-    ensure!(
-        records
-            .iter()
-            .all(|record| crate::text::is_uuid_text(&record.uuid)
-                && Uuid::parse_str(&record.uuid).is_ok_and(|id| !id.is_nil())
-                && registry_identities.insert(record.uuid.to_ascii_lowercase())),
-        "metadata registry identities are invalid or duplicated"
-    );
+    for record in &records {
+        ensure!(
+            crate::text::is_uuid_text(&record.uuid),
+            "invalid metadata registry UUID spelling"
+        );
+        let id = Uuid::parse_str(&record.uuid)?;
+        ensure!(
+            !id.is_nil() && registry_identities.insert(id),
+            "metadata registry identities are invalid or duplicated"
+        );
+    }
+    let declared_identities = declared
+        .iter()
+        .map(|id| {
+            ensure!(
+                crate::text::is_uuid_text(id),
+                "invalid declared metadata UUID spelling"
+            );
+            Ok(Uuid::parse_str(id)?)
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
     for enumeration in &enumerations {
+        let owner = Uuid::parse_str(&enumeration.facts.uuid)?;
         for generated in &enumeration.facts.generated {
             for id in [&generated.type_id, &generated.value_id] {
-                let id = id.to_ascii_lowercase();
+                let id = Uuid::parse_str(id)?;
                 ensure!(
                     !registry_identities.contains(&id)
-                        && !declared.contains(&id)
+                        && !declared_identities.contains(&id)
                         && initial_type_owners
                             .get(&id)
-                            .is_some_and(|owners| owners.len() == 1
-                                && owners.contains(&enumeration.facts.uuid)),
+                            .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
                     "initial enumeration generated identity aliases metadata or another owner"
                 );
             }

@@ -423,6 +423,41 @@ fn initial_enum_generated_identities_cannot_alias_other_owners_or_metadata() {
 }
 
 #[test]
+fn initial_enum_generated_identities_require_wire_uuid_spelling() {
+    let mut accepted = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for identity in [0xb100, 0xb101] {
+            let valid = Uuid::from_u128(identity);
+            for replacement in [valid.simple().to_string(), valid.urn().to_string()] {
+                let mut input = generated(profile, true);
+                let id = Uuid::from_u128(0xa001).to_string();
+                let plain = String::from_utf8(inflate(&input.staged_rows[&id]).unwrap())
+                    .unwrap()
+                    .replace(&valid.to_string(), &replacement);
+                input
+                    .staged_rows
+                    .insert(id, deflate(plain.as_bytes()).unwrap());
+                if plan(
+                    &input,
+                    &BootstrapOptions {
+                        profile,
+                        ..options()
+                    },
+                )
+                .is_ok()
+                {
+                    accepted.push(format!("{profile:?}: {replacement}"));
+                }
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "invalid wire identities accepted: {accepted:?}"
+    );
+}
+
+#[test]
 fn initial_enum_value_revision_and_colors_are_bound_to_configuration_compatibility() {
     use ibcmd_restructure::brace::Brace;
     let mut accepted = Vec::new();
