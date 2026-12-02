@@ -222,6 +222,78 @@ fn strict_and_conflicting_plans_leave_no_partial_tree_or_archive() {
     );
 }
 
+fn assert_nested_object_command_strict_refusal(format: &str) {
+    let scratch = crate::common::temp_dir("translation-cli-object-command");
+    let input = scratch.join("input");
+    let dict = scratch.join("dictionary");
+    source(&input, format);
+    dictionary(&dict, DICTIONARY);
+    let (path, descriptor) = if format == "xml" {
+        (
+            "Catalogs/Orders.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><Catalog uuid="10000000-0000-4000-8000-000000000010"><Properties><Name>Orders</Name></Properties><ChildObjects><Command uuid="10000000-0000-4000-8000-000000000011"><Properties><Name>Print</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Print order</v8:content></v8:item></Synonym></Properties></Command></ChildObjects></Catalog></MetaDataObject>"#,
+        )
+    } else {
+        (
+            "src/Catalogs/Orders/Orders.mdo",
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000010"><name>Orders</name><commands uuid="10000000-0000-4000-8000-000000000011"><name>Print</name><synonym><key>en</key><value>Print order</value></synonym></commands></mdclass:Catalog>"#,
+        )
+    };
+    write(&input, path, descriptor);
+    let before_input = crate::common::files(&input);
+    let before_dict = crate::common::files(&dict);
+    let command = || {
+        let mut cmd = interface_command(&input, &dict, format);
+        cmd.args(["--scope", "Catalogs/Orders/Commands/Print"]);
+        cmd
+    };
+    let output = scratch.join("translated");
+    let refused = report(
+        command()
+            .args(["--strict", "--output"])
+            .arg(&output)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(!output.exists());
+    let preview = report(command().arg("--dry-run").output().unwrap(), true);
+    let entries = preview["inventory"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["status"], "unsupported");
+    assert_eq!(
+        entries[0]["location"]["resource"],
+        "Catalogs/Orders/Commands/Print"
+    );
+    assert_eq!(entries[0]["location"]["source_path"], path);
+    assert_eq!(entries[0]["target_language"], "ro");
+    assert!(entries[0]["location"]["key"].is_null());
+    assert_eq!(refused["inventory"], preview["inventory"]);
+    let artifact = scratch.join("refused.cf");
+    let build_refused = report(
+        command()
+            .args(["--strict", "--platform", "8.3.27.1989", "--build"])
+            .arg(&artifact)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert_eq!(build_refused["inventory"], preview["inventory"]);
+    assert!(!artifact.exists());
+    assert_eq!(crate::common::files(&input), before_input);
+    assert_eq!(crate::common::files(&dict), before_dict);
+}
+
+#[test]
+fn nested_object_command_designer_strict_refusal() {
+    assert_nested_object_command_strict_refusal("xml");
+}
+
+#[test]
+fn nested_object_command_edt_strict_refusal() {
+    assert_nested_object_command_strict_refusal("edt");
+}
+
 #[cfg(unix)]
 #[test]
 fn publication_resolves_parent_traversal_after_symlinks() {
