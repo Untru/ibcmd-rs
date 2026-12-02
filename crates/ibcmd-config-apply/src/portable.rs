@@ -7,7 +7,9 @@
 mod check;
 pub use check::check_change;
 mod change;
+mod structural;
 pub use change::{ChangeContext, plan_change};
+pub(crate) use structural::StructuralFacts;
 
 use std::collections::BTreeMap;
 
@@ -39,6 +41,7 @@ pub struct PublicationPlan {
     generation: Uuid,
     context: Option<String>,
     warnings: Vec<String>,
+    structural: Option<crate::restructure::plan::Plan>,
 }
 
 impl PublicationPlan {
@@ -64,6 +67,20 @@ impl PublicationPlan {
                 .as_deref()
                 .is_none_or(|expected| expected == source),
             "publication backend context changed"
+        );
+        Ok(())
+    }
+
+    /// The complete shared structural decision. A backend must consume every
+    /// operation or refuse before any publication mutation.
+    pub fn structural_plan(&self) -> Option<&crate::restructure::plan::Plan> {
+        self.structural.as_ref()
+    }
+
+    pub fn require_no_structural_operations(&self) -> Result<()> {
+        ensure!(
+            self.structural.is_none(),
+            "backend has not consumed the complete structural publication plan"
         );
         Ok(())
     }
@@ -167,6 +184,7 @@ pub fn plan_first(
         generation,
         context: None,
         warnings: Vec::new(),
+        structural: None,
     })
 }
 

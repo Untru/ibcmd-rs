@@ -19,6 +19,7 @@ pub struct ChangeContext {
     profile: BootstrapProfile,
     registration_work: bool,
     mobile_generation: Uuid,
+    structural_facts: Option<super::StructuralFacts>,
 }
 
 impl ChangeContext {
@@ -34,7 +35,21 @@ impl ChangeContext {
             profile,
             registration_work,
             mobile_generation: Uuid::new_v4(),
+            structural_facts: None,
         })
+    }
+    pub(crate) fn with_structural_facts(
+        mut self,
+        source: &ConfigurationSnapshot,
+        facts: super::StructuralFacts,
+    ) -> Result<Self> {
+        facts.require_source(source, &self.publication_binding)?;
+        ensure!(
+            source.fingerprint()? == self.source,
+            "structural context source changed"
+        );
+        self.structural_facts = Some(facts);
+        Ok(self)
     }
 }
 
@@ -61,46 +76,69 @@ pub fn plan_change(
         old.stored("DynamicallyUpdated").is_none() && params.stored("DynamicallyUpdated").is_none(),
         "existing dynamic-generation transition requires its shared folding plan"
     );
-    if let Some(deleted) = pending.content(configuration_rows::DELETED) {
-        ensure!(
-            std::str::from_utf8(&deleted)?
-                .trim_start_matches('\u{feff}')
-                .trim()
-                == "0",
-            "existing deletion requires its shared removal/service transition"
-        );
-    }
-    let embedded = [
-        configuration_rows::ROOT,
-        configuration_rows::VERSION,
-        configuration_rows::VERSIONS,
-    ];
-    let inventory = |versions: &crate::mssql_config_apply::versions::VersionsRow| {
-        versions
-            .entries
-            .iter()
-            .map(|(name, _)| name.to_lowercase())
-            .filter(|name| !embedded.contains(&name.as_str()))
-            .collect::<BTreeSet<_>>()
-    };
-    ensure!(
-        inventory(&active) == inventory(&staged),
-        "an existing object/asset lifecycle needs its registration and service transition"
-    );
-    let verdict = check_change(source, context.profile)?;
-    ensure!(
-        !verdict.needs_restructuring && verdict.is_conclusive(),
-        "the shared apply check requires a typed restructuring transition: {:?}",
-        verdict.reasons
-    );
-    ensure!(
-        verdict.objects.iter().all(|object| object.changes == 0),
-        "metadata property changes require their shared service-cache transition"
-    );
     ensure!(
         !context.registration_work,
         "existing application nodes require their shared change-registration transition"
     );
+    let verdict = check_change(source, context.profile)?;
+    let needs_structural = verdict.needs_restructuring
+        || !verdict.is_conclusive()
+        || verdict.objects.iter().any(|object| object.changes != 0);
+    let structural = if needs_structural {
+        let facts = context
+            .structural_facts
+            .as_ref()
+            .context("existing stage requires genuine locked structural facts")?;
+        Some(super::structural::decide(
+            source,
+            &context.publication_binding,
+            facts,
+            &verdict,
+        )?)
+    } else {
+        None
+    };
+    if structural.is_none() {
+        if let Some(deleted) = pending.content(configuration_rows::DELETED) {
+            ensure!(
+                std::str::from_utf8(&deleted)?
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    == "0",
+                "existing deletion requires its shared removal/service transition"
+            );
+        }
+        let embedded = [
+            configuration_rows::ROOT,
+            configuration_rows::VERSION,
+            configuration_rows::VERSIONS,
+        ];
+        let inventory = |versions: &crate::mssql_config_apply::versions::VersionsRow| {
+            versions
+                .entries
+                .iter()
+                .map(|(name, _)| name.to_lowercase())
+                .filter(|name| !embedded.contains(&name.as_str()))
+                .collect::<BTreeSet<_>>()
+        };
+        ensure!(
+            inventory(&active) == inventory(&staged),
+            "an existing object/asset lifecycle needs its registration and service transition"
+        );
+        ensure!(
+            !verdict.needs_restructuring && verdict.is_conclusive(),
+            "the shared apply check requires a typed restructuring transition: {:?}",
+            verdict.reasons
+        );
+        ensure!(
+            verdict.objects.iter().all(|object| object.changes == 0),
+            "metadata property changes require their shared service-cache transition"
+        );
+        ensure!(
+            !context.registration_work,
+            "existing application nodes require their shared change-registration transition"
+        );
+    }
     for row in source
         .active
         .iter()
@@ -138,6 +176,9 @@ pub fn plan_change(
         warnings
             .push("Files.MobileVersions.dat is absent; mobile clients get no new version".into());
     }
+    if let Some(structure) = &structural {
+        super::structural::publish(&mut output, structure, now)?;
+    }
     output.validate()?;
     output.fingerprint()?;
     Ok(PublicationPlan {
@@ -148,6 +189,7 @@ pub fn plan_change(
         generation: staged.generation,
         context: Some(context.publication_binding.clone()),
         warnings,
+        structural,
     })
 }
 

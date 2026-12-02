@@ -94,6 +94,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             portable::plan_change(source, &facts, &clock)?
         };
         plan.require_source(transaction.snapshot())?;
+        plan.require_no_structural_operations()?;
         plan.require_context_binding(&context.binding(transaction.snapshot())?)?;
         let bound = physical::identifier_bound(transaction.connection())?;
         let renderer = Renderer::new(bound)?;
@@ -243,3 +244,6 @@ pub fn recover(client: &PgClient, artifact: &std::path::Path) -> Result<()> {
         })
     })
 }
+
+#[cfg(test)]
+mod tests;

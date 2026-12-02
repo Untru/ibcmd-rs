@@ -22,6 +22,7 @@ pub mod configuration_rows {
 }
 
 pub const DB_NAMES: &str = "DBNames";
+pub const DB_NAMES_VERSION: &str = "DBNamesVersion-DBNames";
 pub const DB_NAMES_EXTENSION_PREFIX: &str = "DBNames-Ext-";
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";

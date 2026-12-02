@@ -45,6 +45,12 @@ and `verify-change` / `review-change` to each integrated increment.
   Evidence: [typed decision](evidence/typed-structural-decision.md).
 - [ ] 3b2. Bind genuine backend structural facts and connect the typed
   schema/names/cache/data transition to the common publication plan.
+- [x] 3b2a. Retain the complete S1 engine plan in common publication,
+  extract typed conservative row access, bind genuine structural facts and
+  enforce refusal of unconsumed operations. Evidence:
+  [shared structural plan](evidence/portable-structural-publication.md).
+- [ ] 3b2b. Connect every structural table/data operation to backend execution
+  and exact physical recovery; complete the native operation/default matrix.
 - [ ] 4a. Extend `crates/ibcmd-filedb/src/` with general table records and
   schema mutations needed by service and application tables, joining
   CONFIG-family changes in the same locked, verified private generation.

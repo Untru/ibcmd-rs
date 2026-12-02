@@ -163,6 +163,38 @@ impl PhysicalContext {
                 work |= physical::row_count(connection, &actual)? != 0;
             }
         }
-        ChangeContext::verified(source, self.binding(source)?, self.profile.into(), work)
+        let binding = self.binding(source)?;
+        let mut predefined = BTreeSet::new();
+        for actual in &self.inventory {
+            if let Some(number) = actual.strip_prefix("_refsinf")
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+                && physical::row_count(connection, actual)? != 0
+            {
+                predefined.insert(format!("RefSInf{number}"));
+            }
+        }
+        let registered = usize::try_from(physical::row_count(connection, "_extensionsinfo")?)?;
+        let mut extension_tables = BTreeSet::new();
+        for state in source.schema_storage.iter().filter(|state| state.id == 1) {
+            let schema = ibcmd_restructure::schema::DbSchema::parse(&state.current_schema)?;
+            for index in 0..schema.len() {
+                extension_tables.insert(schema.view(index)?.name().to_owned());
+            }
+        }
+        let extensions = crate::restructure::extensions::ExtensionInputs {
+            registered,
+            adoptions_read: registered == 0,
+            tables: extension_tables,
+            ..Default::default()
+        };
+        let facts = crate::portable::StructuralFacts::verified(
+            source,
+            binding.clone(),
+            predefined,
+            extensions,
+        )?;
+        ChangeContext::verified(source, binding, self.profile.into(), work)?
+            .with_structural_facts(source, facts)
     }
 }

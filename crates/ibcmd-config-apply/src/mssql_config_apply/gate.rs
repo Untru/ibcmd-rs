@@ -28,10 +28,16 @@ use crate::metadata_model::brace::parse_row;
 use crate::metadata_model::export::names::{
     may_own_objects, own_header, owned_objects, root_kinds,
 };
-use crate::sql::{SqlClient, SqlParam};
-use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use crate::sql::SqlClient;
+#[cfg(test)]
+use crate::sql::SqlParam;
 
-use super::model::{RowMeta, RowName, classify_name, quote_ident};
+mod rows;
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use rows::SqlRows;
+pub use rows::{ComparedRow, ConservativeInput, ConservativeRow, ConservativeRows};
+
+use super::model::{RowMeta, RowName, classify_name};
 use super::sqlgen::ParamsRewrite;
 use super::versions::{inflate_row, strip_bom};
 
@@ -287,11 +293,41 @@ impl StructuralGate for ConservativeGate {
     }
 
     fn check(&self, input: &GateInput<'_>) -> Result<GateVerdict> {
+        let staged = input
+            .staged
+            .iter()
+            .map(ConservativeRow::from)
+            .collect::<Vec<_>>();
+        let active = input
+            .active
+            .iter()
+            .map(|(key, row)| (key.clone(), ConservativeRow::from(row)))
+            .collect();
+        self.check_rows(&ConservativeInput {
+            rows: &SqlRows {
+                client: input.client,
+                database: input.database,
+            },
+            staged: &staged,
+            active: &active,
+            accepted_new_rows: input.accepted_new_rows,
+            accepted_owner_descriptors: input.accepted_owner_descriptors,
+            new_object_kinds: input.new_object_kinds,
+            consumed_rows: input.consumed_rows,
+            removed_rows: input.removed_rows,
+        })
+    }
+}
+
+impl ConservativeGate {
+    /// The same conservative algorithm over a typed row view. No backend SQL
+    /// is interpreted by a snapshot or File/PostgreSQL implementation.
+    pub fn check_rows(&self, input: &ConservativeInput<'_>) -> Result<GateVerdict> {
         let mut verdict = GateVerdict {
             gate: self.name().to_owned(),
             ..GateVerdict::default()
         };
-        let mut changed_bodies: Vec<(&RowMeta, String, String)> = Vec::new();
+        let mut changed_bodies: Vec<(&ConservativeRow, String, String)> = Vec::new();
         let mut descriptors_to_compare = 0usize;
         let mut root_to_compare = false;
         // A row of several parts (the platform cuts a value at 10 MB) is one change:
@@ -401,27 +437,22 @@ impl StructuralGate for ConservativeGate {
     }
 }
 
-const DESCRIPTOR_PATTERN: &str = "________-____-____-____-____________";
-
 /// Descriptor rows whose bytes differ from the active row's must still inflate
 /// to the same text.
-fn compare_descriptors(input: &GateInput<'_>, verdict: &mut GateVerdict) -> Result<()> {
-    let db = quote_ident(input.database)?;
-    let query = format!(
-        "SELECT s.FileName, s.BinaryData, c.BinaryData FROM {db}.dbo.ConfigSave s JOIN {db}.dbo.Config c ON c.FileName = s.FileName AND c.PartNo = s.PartNo \
-         WHERE s.PartNo = 0 AND s.FileName LIKE N'{DESCRIPTOR_PATTERN}' AND HASHBYTES('SHA2_256', s.BinaryData) <> HASHBYTES('SHA2_256', c.BinaryData) ORDER BY s.FileName"
-    );
-    input.client.read_rows(&query, &[], &mut |mut row| {
-        let name = row.take_text(0)?;
-        let staged = row.take_binary(1)?;
-        let active = row.take_binary(2)?;
+fn compare_descriptors(input: &ConservativeInput<'_>, verdict: &mut GateVerdict) -> Result<()> {
+    for ComparedRow {
+        name,
+        staged,
+        active,
+    } in input.rows.descriptor_pairs()?
+    {
         // The caller has proved that this one differs by references to new
         // objects and nothing else.
         if input
             .accepted_owner_descriptors
             .contains(&name.to_ascii_lowercase())
         {
-            return Ok(());
+            continue;
         }
         match (inflate_row(&staged), inflate_row(&active)) {
             (Ok(staged), Ok(active)) if staged == active => {
@@ -430,28 +461,22 @@ fn compare_descriptors(input: &GateInput<'_>, verdict: &mut GateVerdict) -> Resu
             (Ok(_), Ok(_)) => verdict.block(&name, DESCRIPTOR_DIFFERS),
             _ => verdict.block(&name, "a descriptor row that does not inflate"),
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// The `root` row that differs from the active one in its bytes must still inflate to the same text (it names
 /// the configuration's descriptor; a database whose root the platform once rewrote keeps it as a stored block).
-fn compare_root(input: &GateInput<'_>, verdict: &mut GateVerdict) -> Result<()> {
-    let db = quote_ident(input.database)?;
-    let query = format!(
-        "SELECT s.BinaryData, c.BinaryData FROM {db}.dbo.ConfigSave s JOIN {db}.dbo.Config c ON c.FileName = s.FileName AND c.PartNo = s.PartNo WHERE s.PartNo = 0 AND s.FileName IN (N'root')"
-    );
-    input.client.read_rows(&query, &[], &mut |mut row| {
-        let staged = row.take_binary(0)?;
-        let active = row.take_binary(1)?;
+fn compare_root(input: &ConservativeInput<'_>, verdict: &mut GateVerdict) -> Result<()> {
+    for (staged, active) in input.rows.root_pairs()? {
         match (inflate_row(&staged), inflate_row(&active)) {
             (Ok(staged), Ok(active)) if staged == active => {
                 verdict.stats.descriptors_layout_only += 1;
             }
             _ => verdict.block("root", "the service row root changes"),
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// The kind of every object a body row can belong to.
@@ -463,21 +488,9 @@ struct KindMap {
     nested: HashSet<String>,
 }
 
-fn read_kinds(input: &GateInput<'_>) -> Result<KindMap> {
-    let db = quote_ident(input.database)?;
-    // The configuration's own descriptor is named by the `root` row.
-    let root = input
-        .client
-        .query_scalar(
-            &format!(
-                "SELECT BinaryData FROM {db}.dbo.Config WHERE FileName = N'root' AND PartNo = 0"
-            ),
-            &[],
-        )?
-        .and_then(|value| match value {
-            crate::sql::SqlValue::Binary(bytes) => Some(bytes),
-            _ => None,
-        });
+fn read_kinds(input: &ConservativeInput<'_>) -> Result<KindMap> {
+    // The configuration's own descriptor is named by the active root row.
+    let root = input.rows.active_root()?;
     let mut config_uuid = None;
     if let Some(bytes) = root {
         let plain = inflate_row(&bytes)?;
@@ -495,19 +508,15 @@ fn read_kinds(input: &GateInput<'_>) -> Result<KindMap> {
     };
     let mut kinds = KindMap::default();
     let mut descriptors: Vec<(String, String)> = Vec::new();
-    let query = format!(
-        "SELECT FileName, BinaryData FROM {db}.dbo.Config WHERE PartNo = 0 AND FileName LIKE N'{DESCRIPTOR_PATTERN}'"
-    );
     let mut top_level: Option<HashMap<String, &'static str>> = None;
     let mut configuration_object: Option<String> = None;
-    input.client.read_rows(&query, &[], &mut |mut row| {
-        let name = row.take_text(0)?.to_ascii_lowercase();
-        let bytes = row.take_binary(1)?;
+    for (name, bytes) in input.rows.active_descriptors()? {
+        let name = name.to_ascii_lowercase();
         let Ok(plain) = inflate_row(&bytes) else {
-            return Ok(());
+            continue;
         };
         let Ok(text) = String::from_utf8(strip_bom(&plain).to_vec()) else {
-            return Ok(());
+            continue;
         };
         if name == config_uuid
             && let Ok(tree) = parse_row(&plain)
@@ -518,8 +527,7 @@ fn read_kinds(input: &GateInput<'_>) -> Result<KindMap> {
             configuration_object = own_header(&tree).map(|(uuid, _)| uuid);
         }
         descriptors.push((name, text));
-        Ok(())
-    })?;
+    }
     if let Some(top_level) = top_level {
         for (uuid, kind) in top_level {
             kinds.by_uuid.insert(uuid, kind);
@@ -618,8 +626,8 @@ fn role_is_unverified_ok(role: SourceAssetRole) -> bool {
 }
 
 fn classify_bodies(
-    input: &GateInput<'_>,
-    changed: &[(&RowMeta, String, String)],
+    input: &ConservativeInput<'_>,
+    changed: &[(&ConservativeRow, String, String)],
     multi_part: &HashSet<String>,
     admit_unverified: bool,
     verdict: &mut GateVerdict,
@@ -627,7 +635,7 @@ fn classify_bodies(
     let kinds = read_kinds(input)?;
     // Rows whose role is not admitted may still be a no-op: same text, other
     // compression.
-    let mut to_compare: Vec<(&RowMeta, String, Comparator)> = Vec::new();
+    let mut to_compare: Vec<(&ConservativeRow, String, Comparator)> = Vec::new();
     for (row, owner, suffix) in changed {
         let owner_key = owner.to_ascii_lowercase();
         let kind = match kinds
@@ -789,49 +797,46 @@ fn content_sets_equal(staged: &[u8], active: &[u8]) -> bool {
 /// The rows that are not admitted by role must be no change once compared as
 /// their kind requires.
 fn compare_bodies(
-    input: &GateInput<'_>,
-    rows: &[(&RowMeta, String, Comparator)],
+    input: &ConservativeInput<'_>,
+    rows: &[(&ConservativeRow, String, Comparator)],
     verdict: &mut GateVerdict,
 ) -> Result<()> {
-    let db = quote_ident(input.database)?;
     let comparators: HashMap<String, Comparator> = rows
         .iter()
         .map(|(row, _, comparator)| (row.name.to_lowercase(), *comparator))
         .collect();
     let mut equal: HashSet<String> = HashSet::new();
-    for chunk in rows.chunks(400) {
-        let placeholders = (1..=chunk.len())
-            .map(|index| format!("@P{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let query = format!(
-            "SELECT s.FileName, s.BinaryData, c.BinaryData FROM {db}.dbo.ConfigSave s JOIN {db}.dbo.Config c ON c.FileName = s.FileName AND c.PartNo = s.PartNo              WHERE s.PartNo = 0 AND s.FileName IN ({placeholders})"
-        );
-        let params = chunk
-            .iter()
-            .map(|(row, _, _)| SqlParam::Text(row.name.as_str()))
-            .collect::<Vec<_>>();
-        input.client.read_rows(&query, &params, &mut |mut row| {
-            let name = row.take_text(0)?;
-            let staged = row.take_binary(1)?;
-            let active = row.take_binary(2)?;
-            let key = name.to_lowercase();
-            let is_equal = match comparators.get(&key) {
-                Some(Comparator::UnorderedContent) => match (inflate_row(&staged), inflate_row(&active)) {
+    let names = rows
+        .iter()
+        .map(|(row, _, _)| row.name.as_str())
+        .collect::<Vec<_>>();
+    for ComparedRow {
+        name,
+        staged,
+        active,
+    } in input.rows.body_pairs(&names)?
+    {
+        let key = name.to_lowercase();
+        let is_equal = match comparators.get(&key) {
+            Some(Comparator::UnorderedContent) => {
+                match (inflate_row(&staged), inflate_row(&active)) {
                     (Ok(staged), Ok(active)) => content_sets_equal(&staged, &active),
                     _ => false,
-                },
-                Some(Comparator::UnorderedUuids) => match (inflate_row(&staged), inflate_row(&active)) {
+                }
+            }
+            Some(Comparator::UnorderedUuids) => {
+                match (inflate_row(&staged), inflate_row(&active)) {
                     (Ok(staged), Ok(active)) => uuid_sets_equal(&staged, &active),
                     _ => false,
-                },
-                _ => matches!((inflate_row(&staged), inflate_row(&active)), (Ok(staged), Ok(active)) if staged == active),
-            };
-            if is_equal {
-                equal.insert(key);
+                }
             }
-            Ok(())
-        })?;
+            _ => {
+                matches!((inflate_row(&staged), inflate_row(&active)), (Ok(staged), Ok(active)) if staged == active)
+            }
+        };
+        if is_equal {
+            equal.insert(key);
+        }
     }
     for (row, reason, _) in rows {
         if equal.contains(&row.name.to_lowercase()) {

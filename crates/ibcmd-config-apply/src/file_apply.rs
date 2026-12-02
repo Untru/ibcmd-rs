@@ -186,6 +186,7 @@ pub fn apply_plan(
     source: &FileSnapshot,
     plan: &PublicationPlan,
 ) -> Result<FileApplyReport> {
+    plan.require_no_structural_operations()?;
     source.require_current(&session)?;
     plan.require_source(&source.configuration)?;
     plan.require_context_binding(source.source_identity())?;

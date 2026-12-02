@@ -66,6 +66,7 @@ pub(super) fn plan(
         },
         &now,
     )?;
+    publication.require_no_structural_operations()?;
     let layout = layout::Layout::read(client, &options.database, storage)?;
     let script = render(&source, &publication, options, offset, &layout)?;
     let sha = hex_lower(&Sha256::digest(script.as_bytes()));
@@ -261,6 +262,7 @@ fn render(
     offset: Option<i64>,
     layout: &layout::Layout,
 ) -> Result<String> {
+    plan.require_no_structural_operations()?;
     plan.require_source(source)?;
     ensure!(
         source.active.is_empty(),
