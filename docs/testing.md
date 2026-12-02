@@ -11,8 +11,11 @@ executable or a local research corpus: the tests read `tests/fixtures` and
 build what else they need in the system temporary directory. Before merge,
 `Offline E2E` requires OpenSpec (strict), Quality and the focused
 `Offline matrix (Windows)` round trip. No Linux round-trip or release build
-runs as part of this PR gate. Test builds keep line tables only
-(`CARGO_PROFILE_DEV_DEBUG=line-tables-only`).
+runs as part of this PR gate. Full-matrix test builds keep line tables only
+(`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). The focused runner omits debug
+information for workspace packages only and keeps debug assertions and
+overflow checks enabled. It uses the COFF linker from the pinned Rust
+toolchain and optimized hashing and compression dependencies.
 
 On pushes to master and manual runs, the full offline matrix uses Linux
 x86-64 and ARM64, Windows and macOS ARM64. Its test commands include:
@@ -29,7 +32,23 @@ focused comparison locally. The full hosted matrix also checks native
 micro-corpus parity and audits each release-shaped binary (including
 GLIBC on Linux, SBOM, the release boundary and packaging). Its Windows
 lane validates the corpus with both PowerShell editions. Only master
-writes the shared matrix Cargo caches; the PR job restores them.
+writes the shared matrix Cargo caches. A parallel `Focused cache seed
+(Windows)` job on pushes to master builds and verifies the focused profile
+and saves its separate cache; PRs may restore it but never save it. For a
+controlled benchmark, add the `ci:cold-cache` label before opening the PR
+or pushing its next commit. The required Windows job is unchanged, and an
+additional Windows cold-cache job runs the same target with fresh Cargo
+registry, build and compiler-cache directories and no cache restoration or
+save. Remove the label before ordinary follow-up pushes. The focused Windows
+job uses checksum-pinned sccache 0.20.1 as the Rust compiler wrapper only in
+CI; the local cache is read-only on normal PRs and saved only by a successful
+master push. After reporting the cold result, the opt-in job cleans every
+local package from its isolated target directory and rebuilds/tests with the
+dependency artifacts and its disposable compiler cache retained. It requires
+compiler cache hits and identical reports, and records this same-runner warm
+replay separately, not as the duration of the cold check. Compare runner-start duration,
+dependency fetch, pinned fixture checkout, compilation and comparison;
+record queue time separately.
 
 `cargo xtask affected` prints focused test commands for changed packages and
 root integration suites. For workspace package changes it also asks Cargo
@@ -45,7 +64,9 @@ The task runner has its own dependency-free workspace. Run its regression
 tests with `cargo test --locked --manifest-path xtask/Cargo.toml`.
 
 Both the focused Windows PR lane and the full Windows matrix run the
-portable strict SQL trace tests without a database. The full local gate
+portable strict SQL trace tests without a database. The focused job overlaps
+the same trace suite with fixture preparation and Rust compilation, waits
+for all three to complete successfully, and uploads its trace log. The full local gate
 runs the same portable tests on Windows.
 
 The research probes and the live MSSQL tests below are behind features and
