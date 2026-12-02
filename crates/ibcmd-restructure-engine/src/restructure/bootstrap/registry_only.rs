@@ -20,7 +20,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::service_cache::{
-    WebSocketClientLayout,
+    SUBSYSTEM_KIND, WebSocketClientLayout,
     command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
     filter_service_cache,
 };
@@ -60,6 +60,7 @@ pub(super) struct VerifiedDescriptor {
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub filter: Option<super::filter_criteria::Filter>,
+    pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
 }
 
 pub(super) fn verified_kind(kind: &str) -> bool {
@@ -68,6 +69,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == COMMAND_GROUP_KIND
         || kind == COMMON_COMMAND_KIND
         || kind == filter_service_cache::KIND
+        || kind == SUBSYSTEM_KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -80,10 +82,14 @@ pub(super) fn verify(
     children: &[(String, Vec<String>)],
     staged: &BTreeMap<String, &Vec<u8>>,
     context: &ExportContext,
+    subsystems: &[super::subsystems::Node],
 ) -> Result<HashMap<String, VerifiedDescriptor>> {
-    let mut total = 0usize;
-    let mut candidate_count = 0usize;
+    let mut total = subsystems.len();
+    let mut candidate_count = subsystems.len();
     for (kind, objects) in children {
+        if kind == SUBSYSTEM_KIND {
+            continue;
+        }
         total = total
             .checked_add(objects.len())
             .context("registry descriptor count is not representable")?;
@@ -114,84 +120,94 @@ pub(super) fn verify(
     candidates.try_reserve_exact(candidate_count)?;
     let mut names = HashSet::new();
     names.try_reserve(total)?;
-    for (kind, objects) in children {
-        if objects.is_empty() {
-            continue;
-        }
+    // A subsystem's path and identity come from its checked parent chain;
+    // every other root object has a top-level path.
+    let root_descriptors = children
+        .iter()
+        .filter(|(kind, _)| kind != SUBSYSTEM_KIND)
+        .flat_map(|(kind, objects)| objects.iter().map(|object| (kind.as_str(), object, None)));
+    let subsystem_descriptors = subsystems
+        .iter()
+        .map(|node| (SUBSYSTEM_KIND, &node.id, Some(&node.path)));
+    for (kind, object, relative) in root_descriptors.chain(subsystem_descriptors) {
         let folder = ROOT_COLLECTIONS
             .iter()
             .chain(NESTED_COLLECTIONS)
             .find_map(|(folder, name)| (*name == kind).then_some(*folder))
             .with_context(|| format!("no descriptor source collection for {kind}"))?;
-        for object in objects {
-            let blob = staged
-                .get(object)
-                .with_context(|| format!("missing descriptor {object}"))?;
-            let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
-            let model = decode_object(kind, &tree, context)
-                .with_context(|| format!("invalid {kind} descriptor {object}"))?;
-            let xml = Arc::new(write_document(&model, &context.version).into_bytes());
-            let document = MetadataXml::parse(&xml)?;
-            let element = document.object()?;
-            let header = Header::from_properties(
-                element.attr("uuid").context("descriptor has no UUID")?,
-                element
-                    .child("Properties")
-                    .context("descriptor has no properties")?,
-            );
-            ensure!(
-                header.uuid == *object,
-                "descriptor identity differs from staged owner"
-            );
-            validate_registry_identity(&header.name, &header.synonym)?;
-            ensure!(
-                names.insert((kind, header.name.to_lowercase())),
-                "descriptor name has another owner in its metadata family"
-            );
-            let path = anchor.join(folder).join(format!("{}.xml", header.name));
-            files.push((path.clone(), xml.clone()));
-            if verified_kind(kind) {
-                if kind == "PaletteColor" {
-                    ensure!(
-                        context.compat.since_8_5_1(),
-                        "PaletteColor requires its measured 8.5 descriptor profile"
-                    );
-                }
-                let identities = object_names(kind, &tree)?;
+        let blob = staged
+            .get(object)
+            .with_context(|| format!("missing descriptor {object}"))?;
+        let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+        let model = decode_object(kind, &tree, context)
+            .with_context(|| format!("invalid {kind} descriptor {object}"))?;
+        let xml = Arc::new(write_document(&model, &context.version).into_bytes());
+        let document = MetadataXml::parse(&xml)?;
+        let element = document.object()?;
+        let header = Header::from_properties(
+            element.attr("uuid").context("descriptor has no UUID")?,
+            element
+                .child("Properties")
+                .context("descriptor has no properties")?,
+        );
+        ensure!(
+            header.uuid == *object,
+            "descriptor identity differs from staged owner"
+        );
+        validate_registry_identity(&header.name, &header.synonym).with_context(|| {
+            format!("invalid {kind} registry identity {object}: {}", header.name)
+        })?;
+        ensure!(
+            relative.is_some() || names.insert((kind, header.name.to_lowercase())),
+            "descriptor name has another owner in its metadata family"
+        );
+        let path = relative.map_or_else(
+            || anchor.join(folder).join(format!("{}.xml", header.name)),
+            |relative| anchor.join(relative),
+        );
+        files.push((path.clone(), xml.clone()));
+        if verified_kind(kind) {
+            if kind == "PaletteColor" {
                 ensure!(
-                    identities.uuid == *object,
-                    "verified descriptor identity differs from owner"
+                    context.compat.since_8_5_1(),
+                    "PaletteColor requires its measured 8.5 descriptor profile"
                 );
-                let (generated, filter_names) =
-                    if let Some(family) = generated_types::Family::of_kind(kind) {
-                        (Some(generated_types::decode(family, identities)?), None)
-                    } else if kind == filter_service_cache::KIND {
-                        (None, Some(identities))
-                    } else {
-                        ensure!(
-                            identities.children.is_empty()
-                                && identities.types.is_empty()
-                                && identities.type_definition.is_none(),
-                            "registry-only descriptor has unrepresented children or generated types"
-                        );
-                        (None, None)
-                    };
-                ensure!(
-                    element
+            }
+            let identities = object_names(kind, &tree)?;
+            ensure!(
+                identities.uuid == *object,
+                "verified descriptor identity differs from owner"
+            );
+            let (generated, filter_names) =
+                if let Some(family) = generated_types::Family::of_kind(kind) {
+                    (Some(generated_types::decode(family, identities)?), None)
+                } else if kind == filter_service_cache::KIND {
+                    (None, Some(identities))
+                } else {
+                    ensure!(
+                        identities.children.is_empty()
+                            && identities.types.is_empty()
+                            && identities.type_definition.is_none(),
+                        "registry-only descriptor has unrepresented children or generated types"
+                    );
+                    (None, None)
+                };
+            ensure!(
+                kind == SUBSYSTEM_KIND
+                    || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
-                    "registry-only descriptor has unrepresented child objects"
-                );
-                candidates.push(Candidate {
-                    kind: kind.clone(),
-                    header,
-                    tree,
-                    path,
-                    xml,
-                    generated,
-                    filter_names,
-                });
-            }
+                "registry-only descriptor has unrepresented child objects"
+            );
+            candidates.push(Candidate {
+                kind: kind.to_owned(),
+                header,
+                tree,
+                path,
+                xml,
+                generated,
+                filter_names,
+            });
         }
     }
     let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(root)?;
@@ -236,6 +252,9 @@ pub(super) fn verify(
             .filter_names
             .map(|names| super::filter_criteria::decode(&candidate.xml, &header, names, &compiler))
             .transpose()?;
+        let subsystem = (candidate.kind == SUBSYSTEM_KIND)
+            .then(|| super::subsystems::decode(&candidate.xml, &candidate.path, &compiler))
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -246,6 +265,7 @@ pub(super) fn verify(
                         command_group,
                         common_command,
                         filter,
+                        subsystem,
                     }
                 )
                 .is_none(),
@@ -262,10 +282,11 @@ pub(super) fn verify(
             // module without changing its descriptor-derived caches;
             // the shared initial asset loop validates its full framing.
             ensure!(
-                verified.common_command.is_some()
+                (verified.common_command.is_some()
                     && SourceAssetRegistry
                         .route_by_suffix(COMMON_COMMAND_KIND, suffix)
-                        .is_some_and(|route| route.role() == SourceAssetRole::CommandModule),
+                        .is_some_and(|route| route.role() == SourceAssetRole::CommandModule))
+                || (verified.subsystem.is_some() && SourceAssetRegistry.route_by_suffix(SUBSYSTEM_KIND, suffix).is_some_and(|route| route.role() == SourceAssetRole::CommandInterface)),
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }

@@ -1899,6 +1899,11 @@ pub struct Subsystem {
 }
 
 impl Subsystem {
+    /// The separately stored child descriptors, without resolving names.
+    pub fn stored_children(row: &Brace) -> Result<Vec<String>> {
+        forms_export::subsystem_children(row)
+    }
+
     pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
         let p = object.properties()?;
         let mut content = Vec::new();
