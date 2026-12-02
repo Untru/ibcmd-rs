@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/command_groups.rs"]
 mod command_groups;
+#[path = "bootstrap/common_commands.rs"]
+mod common_commands;
 #[path = "bootstrap/common_resources.rs"]
 mod common_resources;
 #[path = "bootstrap/enumerations.rs"]
@@ -313,6 +315,16 @@ fn member_source_input(
         command_groups::extend_source(profile, &source, &mut configuration, &mut files, properties);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(properties) = members.common_command_cohort {
+        common_commands::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            properties,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -339,6 +351,15 @@ fn member_source_input(
             };
             let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
             staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
+        } else if entry.kind == "CommonCommand"
+            && members.command_module
+            && entry.name == "CovTemplate"
+        {
+            let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(
+                "\u{feff}Процедура ОбработкаКоманды(ПараметрКоманды, ПараметрыВыполненияКоманды)\r\nКонецПроцедуры\r\n".as_bytes(),
+                None,
+            ).unwrap();
+            staged_rows.insert(format!("{}.2", entry.uuid), module.blob);
         } else if entry.kind == "CommonForm" || entry.kind == "Form" {
             let body =
                 format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
@@ -1708,6 +1729,8 @@ struct MemberSource {
     generated_type_cohort: Option<bool>,
     generated_type_standalone: Option<&'static str>,
     command_group_cohort: Option<bool>,
+    common_command_cohort: Option<bool>,
+    command_module: bool,
 }
 
 #[test]

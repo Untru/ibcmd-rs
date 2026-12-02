@@ -1,13 +1,13 @@
-//! Typed initial CommandGroup cache records, not application-specific templates.
+//! Shared native command property map and typed initial command-group facts.
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext, ObjectXml,
-    common::{CommandGroup, crlf_strings, localized_brace},
+    common::{CommandGroup, CommonCommand, Picture, PictureSource, crlf_strings, localized_brace},
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
-    brace::{Brace, serialize_row},
+    brace::Brace,
     service_cache::{CACHE_E05C0074, command_service_cache as layout, rows},
 };
 use std::{collections::BTreeMap, path::Path};
@@ -25,14 +25,7 @@ pub(super) fn decode(xml: &[u8], path: &Path, context: &DescriptorContext) -> Re
     let props = element
         .child("Properties")
         .context("command group properties")?;
-    ensure!(
-        !props
-            .child("Picture")
-            .and_then(|p| p.child_text("Ref"))
-            .is_some_and(|r| r.starts_with("0:")),
-        "command group picture has no represented owner or platform identity"
-    );
-    CommandGroup::from_xml(
+    let group = CommandGroup::from_xml(
         &ObjectXml {
             element,
             kind: layout::COMMAND_GROUP_KIND,
@@ -47,10 +40,26 @@ pub(super) fn decode(xml: &[u8], path: &Path, context: &DescriptorContext) -> Re
             path,
         },
         context,
-    )
+    )?;
+    validate_picture_identity(&group.picture)?;
+    Ok(group)
 }
 
-fn typed(property: layout::TypedProperty, value: Brace) -> (String, Brace) {
+/// Native stores an explicit missing-picture UUID without a metadata owner;
+/// independently measured opaque picture controls retain that typed wire
+/// value. Validate identity spelling rather than refusing a legitimate loss.
+pub(super) fn validate_picture_identity(picture: &Picture) -> Result<()> {
+    if let PictureSource::Uuid(id) = &picture.source {
+        ensure!(
+            crate::text::is_uuid_text(id),
+            "invalid picture identity spelling"
+        );
+        uuid::Uuid::parse_str(id).context("invalid picture UUID")?;
+    }
+    Ok(())
+}
+
+pub(super) fn typed(property: layout::TypedProperty, value: Brace) -> (String, Brace) {
     (
         property.id.to_owned(),
         Brace::List(vec![Brace::str("#"), Brace::atom(property.class), value]),
@@ -60,18 +69,26 @@ fn typed(property: layout::TypedProperty, value: Brace) -> (String, Brace) {
 pub(super) fn add(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     groups: &[CommandGroup],
+    commands: &[CommonCommand],
 ) -> Result<()> {
-    if groups.is_empty() {
+    if groups.is_empty() && commands.is_empty() {
         return Ok(());
     }
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
-    let mut by_key = BTreeMap::new();
+    let mut entries = Vec::new();
+    let count = commands
+        .len()
+        .checked_add(groups.len())
+        .context("command property count overflow")?;
+    i64::try_from(count).context("command property count not representable")?;
+    entries.try_reserve_exact(count)?;
+    // Native inserts the complete command collection before group owners;
+    // it does not follow the two classes' registry order.
+    for command in commands {
+        entries.push(super::common_commands::properties(command)?);
+    }
     for group in groups {
         let key = &group.header.uuid;
-        ensure!(
-            by_key.insert(key.as_str(), group).is_none(),
-            "duplicate command group cache owner"
-        );
         help.entries.push(Entry {
             key: key.clone(),
             props: vec![
@@ -80,23 +97,36 @@ pub(super) fn add(
                 typed(layout::REPRESENTATION, Brace::num(group.representation)),
             ],
         });
+        let mut tooltip = localized_brace(&group.tooltip);
+        crlf_strings(&mut tooltip);
+        entries.push(Entry {
+            key: key.clone(),
+            props: vec![typed(layout::TOOLTIP, tooltip)],
+        });
     }
     service.insert(rows::HELP_PROPS, help.render());
 
     // The native command-properties row is a flat keyed property map in the
     // same measured UUID hash iteration order as the other service maps.
-    let count = i64::try_from(groups.len()).context("command group count not representable")?;
-    let mut entries = vec![Brace::num(count)];
-    for key in iteration_order(groups.iter().map(|group| group.header.uuid.as_str()))? {
-        let group = by_key[key];
-        let mut tooltip = localized_brace(&group.tooltip);
-        crlf_strings(&mut tooltip);
-        let (id, value) = typed(layout::TOOLTIP, tooltip);
-        entries.extend([Brace::atom(key), Brace::num(1), Brace::atom(id), value]);
+    let order = iteration_order(entries.iter().map(|entry| entry.key.as_str()))?
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut by_key = BTreeMap::new();
+    for entry in entries {
+        ensure!(
+            by_key.insert(entry.key.clone(), entry).is_none(),
+            "duplicate command property owner"
+        );
     }
-    service.insert(
-        CACHE_E05C0074,
-        serialize_row(&Brace::List(vec![Brace::num(0), Brace::List(entries)])),
-    );
+    let entries = order
+        .into_iter()
+        .map(|key| {
+            by_key
+                .remove(&key)
+                .context("command cache order has no owner")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    service.insert(CACHE_E05C0074, HelpProps { entries }.render());
     Ok(())
 }

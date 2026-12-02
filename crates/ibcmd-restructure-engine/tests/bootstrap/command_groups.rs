@@ -246,9 +246,27 @@ fn measured_command_group_cache_and_help_properties_match_native() {
                     COMMON_PICTURE.to_owned(),
                     deflate(unresolved.as_bytes()).unwrap(),
                 );
-                assert!(
-                    plan(&unknown_picture, &options).is_err(),
-                    "an unrepresented picture identity must not be published"
+                // Independent native opaque-picture controls explicitly
+                // preserve the stored missing-picture UUID in HelpProps.
+                let opaque = plan(&unknown_picture, &options).unwrap();
+                let changed = service(&opaque);
+                for (name, expected) in &new {
+                    if name != rows::HELP_PROPS {
+                        assert_eq!(&changed[name], expected);
+                    }
+                }
+                let help = HelpProps::parse(&changed[rows::HELP_PROPS]).unwrap();
+                let entry = help
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == COMMON_PICTURE)
+                    .unwrap();
+                assert_eq!(
+                    entry.props[1].1.as_list().unwrap()[2],
+                    parse_row_strict(
+                        b"{4,1,{0,00000000-0000-0000-0000-000000abc123},\"\",-1,-1,1,0,\"\"}"
+                    )
+                    .unwrap()
                 );
             }
         }

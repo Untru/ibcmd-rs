@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     brace::{Brace, parse_row_strict},
@@ -19,7 +20,8 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::service_cache::{
-    WebSocketClientLayout, command_service_cache::COMMAND_GROUP_KIND,
+    WebSocketClientLayout,
+    command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
 };
 
 use super::generated_types;
@@ -54,10 +56,14 @@ pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<generated_types::Generated>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
+    pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
 }
 
 pub(super) fn verified_kind(kind: &str) -> bool {
-    admitted(kind) || generated_types::Family::of_kind(kind).is_some() || kind == COMMAND_GROUP_KIND
+    admitted(kind)
+        || generated_types::Family::of_kind(kind).is_some()
+        || kind == COMMAND_GROUP_KIND
+        || kind == COMMON_COMMAND_KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -209,6 +215,15 @@ pub(super) fn verify(
         } else {
             None
         };
+        let common_command = if candidate.kind == COMMON_COMMAND_KIND {
+            Some(super::common_commands::decode(
+                &candidate.xml,
+                &candidate.path,
+                &compiler,
+            )?)
+        } else {
+            None
+        };
         ensure!(
             headers
                 .insert(
@@ -217,6 +232,7 @@ pub(super) fn verify(
                         header,
                         generated: candidate.generated,
                         command_group,
+                        common_command,
                     }
                 )
                 .is_none(),
@@ -224,12 +240,19 @@ pub(super) fn verify(
         );
     }
     // Asset coverage belongs to the measured family, not merely to a generic
-    // codec capable of reading a row. No separate assets were present in the
-    // native cohort.
+    // codec capable of reading a row.
     for name in staged.keys() {
-        if let Some((owner, _)) = name.rsplit_once('.') {
+        if let Some((owner, suffix)) = name.rsplit_once('.')
+            && let Some(verified) = headers.get(owner)
+        {
+            // Both native profiles preserve a declared CommonCommand
+            // module without changing its descriptor-derived caches;
+            // the shared initial asset loop validates its full framing.
             ensure!(
-                !headers.contains_key(owner),
+                verified.common_command.is_some()
+                    && SourceAssetRegistry
+                        .route_by_suffix(COMMON_COMMAND_KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::CommandModule),
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }

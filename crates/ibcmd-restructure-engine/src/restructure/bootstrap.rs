@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod command_groups;
+mod common_commands;
 mod enumerations;
 mod forms;
 mod generated_types;
@@ -290,6 +291,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
     let mut generated_owners = Vec::new();
     let mut command_group_owners = Vec::new();
+    let mut common_command_owners = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -334,7 +336,13 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         command_group_owners.try_reserve(1)?;
                         command_group_owners.push(group);
                     }
-                    (verified.header, (0, 0))
+                    let mut flags = (0, 0);
+                    if let Some(command) = verified.common_command {
+                        flags.0 = u8::from(command.include_help_in_contents);
+                        common_command_owners.try_reserve(1)?;
+                        common_command_owners.push(command);
+                    }
+                    (verified.header, flags)
                 }
                 COMMON_FORM_KIND => {
                     let form = forms::decode(blob, &context)?;
@@ -549,7 +557,8 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     | SourceAssetRole::ExternalConnectionModule
                     | SourceAssetRole::ManagedApplicationModule
                     | SourceAssetRole::SessionModule
-            );
+            ) || (route.role() == SourceAssetRole::CommandModule
+                && kind == protocol::command_service_cache::COMMON_COMMAND_KIND);
             ensure!(
                 admitted,
                 "first-application service generation for asset {name} ({:?}) is not implemented",
@@ -577,7 +586,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
     forms::add(&mut service, &common_forms)?;
-    command_groups::add(&mut service, &command_group_owners)?;
+    command_groups::add(&mut service, &command_group_owners, &common_command_owners)?;
     owned.add_service(
         &mut service,
         physical_objects.iter().map(|(_, facts, _)| facts),
