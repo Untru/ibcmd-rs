@@ -12,7 +12,7 @@ fn order(main: &SiMain) -> Result<Vec<usize>> {
             && main
                 .classes
                 .iter()
-                .all(|class| uuid::Uuid::parse_str(class).is_ok()),
+                .all(|class| crate::text::is_uuid_text(class)),
         "registry class identities are invalid or ambiguous"
     );
     let mut used = BTreeSet::new();
@@ -70,7 +70,7 @@ pub(crate) fn append_classes(text: &[u8], additional: &[&str]) -> Result<Vec<u8>
     let mut classes = main.classes.clone();
     for class in additional {
         ensure!(
-            uuid::Uuid::parse_str(class).is_ok(),
+            crate::text::is_uuid_text(class),
             "new registry class is not a UUID"
         );
         let class = class.to_ascii_lowercase();
@@ -193,6 +193,38 @@ mod tests {
         }
         let before = row(&[class(0)], &[0]);
         assert!(append_classes(&before, &["invalid"]).is_err());
+    }
+
+    #[test]
+    fn alternate_spellings_cannot_bind_the_same_class_twice() {
+        let canonical = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        for alternate in [
+            canonical.replace('-', ""),
+            format!("urn:uuid:{canonical}"),
+            format!("{{{canonical}}}"),
+            canonical.to_uppercase(),
+        ] {
+            let before = row(&[canonical.into(), alternate], &[0, 1]);
+            assert!(append_classes(&before, &[]).is_err());
+            assert!(canonical_classes(&before).is_err());
+        }
+    }
+
+    #[test]
+    fn additional_classes_require_native_uuid_syntax() {
+        let canonical = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        let before = row(&[canonical.into()], &[0]);
+        for alternate in [
+            canonical.replace('-', ""),
+            format!("urn:uuid:{canonical}"),
+            format!("{{{canonical}}}"),
+        ] {
+            assert!(append_classes(&before, &[alternate.as_str()]).is_err());
+        }
+        assert_eq!(
+            append_classes(&before, &[&canonical.to_uppercase()]).unwrap(),
+            before
+        );
     }
 
     #[test]

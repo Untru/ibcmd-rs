@@ -23,7 +23,7 @@ repository fixtures.
 
 Verification:
 
-- `cargo test --locked -p ibcmd-restructure-engine --lib`: 172 passed.
+- `cargo test --locked -p ibcmd-restructure-engine --lib`: 174 passed.
 - The focused initial regression was observed red before the fix. Additional
   tests cover the document case, decimal-width changes of kind numbers,
   exact unrelated record tails, invalid/unused/duplicate class bindings and
@@ -41,3 +41,10 @@ removal and the complete lifecycle of other metadata families remain open.
 The historical laboratory corpus tests inside the unit harness self-skip
 when their old external snapshot folders are absent. The count above does
 not claim those historical snapshots were replayed.
+
+Independent review found that permissive UUID parsing accepted alternate spellings
+as separate class identities. The follow-up uses the existing native UUID-text
+grammar, rejecting simple/URN/braced aliases while accepting case-insensitive
+canonical spelling. A permanent duplicate-identity regression was observed red
+before the fix, then green; additional-class admission has the same grammar.
+The policy baseline is unchanged by this follow-up.
