@@ -3,7 +3,9 @@
 //! Configuration semantics come from the portable planner. This adapter owns
 //! SQL Server locks, physical DDL, publication, verification and recovery.
 
+mod catalog;
 mod layout;
+mod recovery;
 
 use std::{fmt::Write as _, fs, io::Write as _, path::Path};
 
@@ -34,6 +36,7 @@ pub(super) struct FirstPublication {
     source: ConfigurationSnapshot,
     publication: PublicationPlan,
     layout: layout::Layout,
+    offset: Option<i64>,
 }
 
 pub(super) fn plan(
@@ -137,6 +140,7 @@ pub(super) fn plan(
             source,
             publication,
             layout,
+            offset,
         }),
     })
 }
@@ -349,6 +353,17 @@ fn render(
     offset: Option<i64>,
     layout: &layout::Layout,
 ) -> Result<String> {
+    render_mode(source, plan, options, offset, layout, false)
+}
+
+fn render_mode(
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    options: &ConfigApplyOptions,
+    offset: Option<i64>,
+    layout: &layout::Layout,
+    await_proof: bool,
+) -> Result<String> {
     plan.require_no_structural_operations()?;
     plan.require_source(source)?;
     ensure!(
@@ -409,7 +424,13 @@ fn render(
         assert_initial_records(&mut sql, table, plan.initial_rows_for(&table.name), false)?;
     }
     assert_snapshot(&mut sql, output)?;
-    finish(&mut sql, options.rehearse);
+    if await_proof {
+        sql.push_str(
+            "END TRY\nBEGIN CATCH\nIF @@TRANCOUNT>0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH;\n",
+        );
+    } else {
+        finish(&mut sql, options.rehearse);
+    }
     Ok(sql)
 }
 
@@ -420,54 +441,42 @@ impl FirstPublication {
         dir: &Path,
         token: &str,
     ) -> Result<()> {
-        // Never replace an earlier successful run's preimages.
-        fs::create_dir_all(dir.parent().context("recovery directory has no parent")?)?;
-        fs::create_dir(dir)
-            .with_context(|| format!("cannot create new recovery artifact {}", dir.display()))?;
-        let mut restore = transaction(&options.database)?;
-        assert_snapshot(&mut restore, self.publication.output())?;
-        assert_exclusive(&mut restore, options);
-        restore.push_str(&self.layout.guard_sql());
-        for table in self.publication.created_tables() {
-            assert_initial_records(
-                &mut restore,
-                table,
-                self.publication.initial_rows_for(&table.name),
-                true,
-            )?;
-        }
-        for (table, rows) in [
-            ("Config", &self.source.active),
-            ("ConfigSave", &self.source.staged),
-            ("Params", &self.source.params),
-            ("Files", &self.source.files),
-        ] {
-            writeln!(restore, "DELETE FROM dbo.{table};").unwrap();
-            insert_rows(&mut restore, table, rows)?;
-        }
-        schema(&mut restore, &self.source);
-        for table in self.publication.created_tables().iter().rev() {
-            writeln!(restore, "DROP TABLE dbo.{};", table.name).unwrap();
-        }
-        assert_snapshot(&mut restore, &self.source)?;
-        finish(&mut restore, false);
-        let write = |name: &str, bytes: &[u8]| -> Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dir.join(name))?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
+        recovery::prepare(self, options, dir, token)
+    }
+    pub(super) fn execute(
+        &self,
+        client: &dyn SqlClient,
+        options: &ConfigApplyOptions,
+        dir: &Path,
+        token: &str,
+    ) -> Result<Option<String>> {
+        let work = render_mode(
+            &self.source,
+            &self.publication,
+            options,
+            self.offset,
+            &self.layout,
+            true,
+        )?;
+        let mut before_commit = |session: &mut dyn crate::sql::SqlSession| -> Result<()> {
+            crate::cancel::check()?;
+            let names = self
+                .publication
+                .created_tables()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            let proof = catalog::GeneratedProof::capture(session, names)?;
+            recovery::seal(self, options, dir, token, &proof)?;
+            crate::cancel::check()?;
             Ok(())
         };
-        let keeps_blobs = options.recovery_blobs == RecoveryBlobs::Changed;
-        if keeps_blobs {
-            write("restore.sql", restore.as_bytes())?;
-        }
-        let manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&self.publication.output().fingerprint()?),"restore_sql_sha256":keeps_blobs.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs});
-        write("README.txt",b"First-publication recovery. restore.sql restores the exact pre-apply configuration, stage, service rows and schema in one checked transaction. It refuses changed configuration state or any difference from the exact initial application records in new tables. Run only against the original disposable database with exclusive access. Manifest-only artifacts cannot restore bytes.\n")?;
-        write("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
-        Ok(())
+        let receipt = client.run_script_with_precommit(
+            &work,
+            crate::sql::ScriptVariables::Refuse,
+            &mut before_commit,
+        )?;
+        Ok(recovery::confirm(dir,&receipt).err().map(|e|format!("SQL transaction committed with a verified receipt, but writing its confirmation file failed: {e:#}")))
     }
 }
 
@@ -540,10 +549,24 @@ mod tests {
                 source,
                 publication,
                 layout: layout::Layout::test_layout(),
+                offset: Some(2000),
             },
             options,
             dir,
         )
+    }
+
+    #[test]
+    fn recovery_without_transaction_held_catalog_proof_is_not_executable() {
+        let (first, options, scratch) = fixture();
+        let directory = scratch.join("unverified-recovery");
+        first
+            .write_recovery(&options, &directory, "unverified-first")
+            .unwrap();
+        assert!(
+            !directory.join("restore.sql").exists(),
+            "an executable recovery was published without transaction-held physical generation proof"
+        );
     }
 
     #[test]
@@ -633,6 +656,17 @@ mod tests {
         first
             .write_recovery(&options, &directory, "first-test")
             .unwrap();
+        let proof = catalog::GeneratedProof {
+            digest: "a".repeat(64),
+            names: first
+                .publication
+                .created_tables()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect(),
+            query: "SELECT REPLICATE('a',64),0".into(),
+        };
+        recovery::seal(&first, &options, &directory, "first-test", &proof).unwrap();
         let restore = fs::read(directory.join("restore.sql")).unwrap();
         let manifest = fs::read(directory.join("manifest.json")).unwrap();
         assert!(
@@ -654,6 +688,9 @@ mod tests {
             .write_recovery(&options, &manifest_only, "no-bytes")
             .unwrap();
         assert!(!manifest_only.join("restore.sql").exists());
+        assert!(manifest_only.join("pending.json").is_file());
+        recovery::seal(&first, &options, &manifest_only, "no-bytes", &proof).unwrap();
         assert!(manifest_only.join("manifest.json").is_file());
+        assert!(!manifest_only.join("restore.sql").exists());
     }
 }

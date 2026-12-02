@@ -54,3 +54,36 @@ SHALL retain their exact empty-table guards.
 - **GIVEN** an authentic older artifact for a first publication with no generated records
 - **WHEN** recovery validates the current created table
 - **THEN** the original empty-table and physical-proof checks remain in force, and any records or missing proof prevent destructive recovery
+
+
+### Requirement: Seal SQL Server destructive recovery before the actual commit
+
+A SQL Server first publication SHALL use one dedicated TDS connection for
+publication, final physical catalog capture, durable exclusive recovery sealing
+and COMMIT. The callback SHALL run only with XACT_STATE=1 and @@TRANCOUNT=1,
+and the same state/session/database SHALL be checked again before COMMIT.
+The complete response SHALL confirm the same session/database and no remaining
+transaction. Uncertain completion SHALL be reported as unknown, not unchanged.
+The ordinary dry-run and rehearsal SQL and prior v1 artifacts SHALL be retained;
+a rehearsal or absent proof SHALL NOT create an executable recovery script.
+
+#### Scenario: Durable artifact capture fails before COMMIT
+
+- **GIVEN** the first publication has checked all data and schema postconditions
+- **WHEN** transaction-held catalog capture or exclusive durable artifact writing fails
+- **THEN** the same dedicated connection rolls back and closes without entering COMMIT
+- **AND** no later pooled connection is used as a substitute for the precommit proof
+
+#### Scenario: Metadata changed after an initial publication
+
+- **GIVEN** a generated table has a different object identity, creation time, persistent table/column/index catalog fact, physical partition identity, permission, constraint, trigger, dependency or extended property
+- **WHEN** the guarded restoration runs under all generated table locks
+- **THEN** it refuses before any DELETE or DROP, preserving configuration and application records
+- **AND** missing metadata/security visibility refuses rather than treating hidden facts as absent
+
+#### Scenario: First publication encounters unrepresented callbacks
+
+- **GIVEN** complete callback metadata is visible but a core DML, database DDL or server DDL callback exists
+- **WHEN** a first publication or its destructive recovery validates the physical environment
+- **THEN** it refuses before mutations without changing callbacks or grants
+- **AND** database VIEW DEFINITION and security/role visibility, and server-wide definition/security visibility supported by that DBMS version, are explicit credentials requirements
