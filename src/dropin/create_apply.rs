@@ -1,6 +1,6 @@
 //! The combined create/stage/apply command uses the existing own executors.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::{
@@ -18,7 +18,17 @@ fn execute(request: &CreateRequest, created: &InfobaseCreateReport) -> Result<Va
     common.report = None;
     let file = created.dbms.eq_ignore_ascii_case("File");
     common.dbms = (!file).then(|| created.dbms.clone());
-    common.db_path = file.then(|| created.db_name.clone().into());
+    common.db_path = if file {
+        Some(
+            request
+                .common
+                .db_path
+                .clone()
+                .context("created File target has no exact path")?,
+        )
+    } else {
+        None
+    };
     common.db_name = (!file).then(|| created.db_name.clone());
     common.db_server = (!file).then(|| created.db_server.clone());
     // Use the profile actually initialized by create, including inference

@@ -245,6 +245,52 @@ fn create_import_or_load_and_apply_use_the_own_file_executor() {
 }
 
 #[test]
+fn combined_apply_keeps_an_explicit_file_target_and_never_writes_its_sibling() {
+    for sibling in [false, true] {
+        let dir = scratch("create-apply-explicit-file");
+        let custom = dir.join("custom.1CD");
+        let standard = dir.join("1Cv8.1CD");
+        let mut import_arg = std::ffi::OsString::from("--import=");
+        import_arg.push(fixtures().join("tiny-source"));
+        if sibling {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                db_path(&dir),
+                "--platform=8.5.1.1150".into(),
+                "--create-database".into(),
+                import_arg.clone(),
+            ]));
+        }
+        let before = sibling.then(|| fs::read(&standard).unwrap());
+        let before_backup =
+            sibling.then(|| fs::read(ibcmd_filedb::backup_file(&standard)).unwrap());
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&custom),
+            "--platform=8.5.1.1150".into(),
+            "--create-database".into(),
+            import_arg,
+            "--apply".into(),
+        ]));
+        let mut created = ibcmd_filedb::FileDb::open(&custom).unwrap();
+        assert!(!created.config_rows("CONFIG").unwrap().is_empty());
+        assert!(created.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(created);
+        if let Some(before) = before {
+            assert_eq!(fs::read(&standard).unwrap(), before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&standard)).unwrap(),
+                before_backup.unwrap()
+            );
+        } else {
+            assert!(!standard.exists());
+        }
+    }
+}
+
+#[test]
 fn own_file_first_apply_publishes_service_state_and_repeat_is_read_only() {
     let dir = scratch("own-apply");
     let db = dir.join("own-base");
