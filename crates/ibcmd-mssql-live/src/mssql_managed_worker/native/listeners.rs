@@ -110,25 +110,126 @@ struct Owner {
     handle: std::os::windows::io::OwnedHandle,
 }
 
+// A query-only, birth-checked diagnosis. Never grants authority to a PID.
+pub(super) fn job_pid_diagnostic(
+    pid: u32,
+    cim_birth: u64,
+    job: &super::quarantine::BootstrapJob,
+) -> &'static str {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return "unavailable";
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let [mut birth, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    if unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut birth,
+            &mut end,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return "unavailable";
+    }
+    if !(cim_birth..=cim_birth.saturating_add(9)).contains(&filetime_ticks(birth)) {
+        return "birth mismatch";
+    }
+    match (
+        job.contains(handle.as_raw_handle()),
+        filetime_ticks(end) != 0,
+    ) {
+        (Ok(true), false) => "live original Job",
+        (Ok(true), true) => "exited original Job",
+        (Ok(false), false) => "live outside original Job",
+        (Ok(false), true) => "exited; membership unproved",
+        (Err(_), _) => "unavailable",
+    }
+}
+
 /// Query-only original handles for the one helper allowed to interrupt startup.
 pub(super) struct HelperSnapshot {
     started: u64,
     owners: std::collections::BTreeMap<u32, Owner>,
 }
 
-impl HelperSnapshot {
-    pub fn capture(job: &super::quarantine::BootstrapJob, image: &std::path::Path) -> Result<Self> {
-        let started = filetime_now();
-        let owners = job
-            .process_ids()?
-            .into_iter()
-            .filter_map(|pid| {
-                Owner::bind(pid, job, &[image])
-                    .ok()
-                    .map(|owner| (pid, owner))
+pub(super) struct HelperTracker {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<Result<HelperSnapshot>>,
+}
+
+impl HelperTracker {
+    pub fn start(job: &super::quarantine::BootstrapJob, image: &std::path::Path) -> Result<Self> {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+
+        let mut snapshot = HelperSnapshot::capture(job, image)?;
+        let job = job.duplicate_for_query()?;
+        let image = image.to_owned();
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("managed Job helper observation".into())
+            .spawn(move || {
+                loop {
+                    match receiver.recv_timeout(Duration::from_millis(25)) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(snapshot),
+                        Err(RecvTimeoutError::Timeout) => snapshot.sample(&job, &image)?,
+                    }
+                }
             })
-            .collect();
-        Ok(Self { started, owners })
+            .context("start original Job helper observer")?;
+        Ok(Self { stop, thread })
+    }
+
+    pub fn finish(self) -> Result<HelperSnapshot> {
+        // Dropping the controller does not leave a sampler running: disconnect
+        // is terminal as well. A failed sampler never admits the failed CIM.
+        let _ = self.stop.send(());
+        self.thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("original Job helper observer panicked"))?
+    }
+}
+
+impl HelperSnapshot {
+    pub(super) fn capture(
+        job: &super::quarantine::BootstrapJob,
+        image: &std::path::Path,
+    ) -> Result<Self> {
+        let mut sample = Self {
+            started: filetime_now(),
+            owners: std::collections::BTreeMap::new(),
+        };
+        sample.sample(job, image)?;
+        Ok(sample)
+    }
+
+    fn sample(
+        &mut self,
+        job: &super::quarantine::BootstrapJob,
+        image: &std::path::Path,
+    ) -> Result<()> {
+        for pid in job.process_ids()? {
+            if self.owners.contains_key(&pid) {
+                continue;
+            }
+            if let Ok(owner) = Owner::bind(pid, job, &[image]) {
+                ensure!(
+                    self.owners.len() < 256,
+                    "retained original Job helper bound"
+                );
+                self.owners.insert(pid, owner);
+            }
+        }
+        Ok(())
     }
 
     pub fn proved_exit(&self, pid: u32, cim_birth: u64) -> Result<bool> {

@@ -190,6 +190,29 @@ impl BootstrapJob {
         Ok(())
     }
 
+    pub fn duplicate_for_query(&self) -> Result<Self> {
+        use windows_sys::Win32::Foundation::DuplicateHandle;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const JOB_QUERY_ACCESS: u32 = 0x0004;
+        let mut duplicate = null_mut();
+        let process = unsafe { GetCurrentProcess() };
+        os_result(
+            unsafe {
+                DuplicateHandle(
+                    process,
+                    self.raw(),
+                    process,
+                    &mut duplicate,
+                    JOB_QUERY_ACCESS,
+                    0,
+                    0,
+                )
+            },
+            "duplicate original Job for query",
+        )?;
+        Ok(Self(owned(duplicate, "query-only original Job duplicate")?))
+    }
+
     pub fn process_ids(&self) -> Result<Vec<u32>> {
         // The ABI is two DWORD counts followed by an aligned ULONG_PTR array.
         #[repr(C)]

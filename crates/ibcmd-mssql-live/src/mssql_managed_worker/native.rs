@@ -334,6 +334,14 @@ const CENSUS_REFUSAL_EXIT: i32 = 79;
 const CENSUS_INCOMPLETE_BIRTH_TAG: &str = "OWNED_INCOMPLETE_BIRTH";
 
 #[derive(Debug)]
+struct IncompleteCimProvenance {
+    parent: u32,
+    image: &'static str,
+    selection: u32,
+    kernel: Option<&'static str>,
+}
+
+#[derive(Debug)]
 enum CensusCollectorFailure {
     Provider {
         operation: &'static str,
@@ -345,6 +353,7 @@ enum CensusCollectorFailure {
         pid: u32,
         fields: u8,
         birth: Option<u64>,
+        provenance: Option<IncompleteCimProvenance>,
     },
     Bounds(&'static str),
     Processing(&'static str),
@@ -363,7 +372,11 @@ impl std::fmt::Display for CensusCollectorFailure {
                 *hresult as u32
             ),
             Self::Incomplete {
-                role, pid, fields, ..
+                role,
+                pid,
+                fields,
+                birth: sampled_birth,
+                provenance,
             } => {
                 let executable = fields & 1 != 0;
                 let command = fields & 2 != 0;
@@ -371,7 +384,29 @@ impl std::fmt::Display for CensusCollectorFailure {
                 write!(
                     out,
                     "census {role} PID {pid} incomplete (missing executable={executable}, command={command}, birth={birth})"
-                )
+                )?;
+                if let Some(detail) = provenance {
+                    let reasons = [
+                        (1, "seed"),
+                        (2, "PPID graph"),
+                        (4, "root marker"),
+                        (8, "listener"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(bit, name)| (detail.selection & bit != 0).then_some(name))
+                    .collect::<Vec<_>>()
+                    .join("+");
+                    write!(
+                        out,
+                        "; parent={} CIM image={} birth FILETIME={} selection={} kernel={}",
+                        detail.parent,
+                        detail.image,
+                        sampled_birth.unwrap_or(0),
+                        reasons,
+                        detail.kernel.unwrap_or("not sampled")
+                    )?;
+                }
+                Ok(())
             }
             Self::Bounds(bound) => write!(out, "census {bound} bound exceeded"),
             Self::Processing(operation) => write!(out, "census {operation} failed"),
@@ -502,23 +537,58 @@ fn census_refusal_token(bytes: &[u8]) -> Option<CensusCollectorFailure> {
             pid,
             fields,
             birth: None,
+            provenance: None,
         })
     };
-    if let [value] = extra
+    let extended = if let [birth, parent, image, selection] = extra {
+        let canonical = |field: &str| field.parse::<u32>().ok().filter(|v| v.to_string() == field);
+        let image = match canonical(image)? {
+            0 => "other",
+            1 => "ragent",
+            2 => "ras",
+            3 => "rmngr",
+            4 => "rphost",
+            5 => "dbda",
+            6 => "conhost",
+            _ => return None,
+        };
+        let selection = canonical(selection)?;
+        if !(1..=15).contains(&selection) {
+            return None;
+        }
+        Some((
+            *birth,
+            IncompleteCimProvenance {
+                parent: canonical(parent)?,
+                image,
+                selection,
+                kernel: None,
+            },
+        ))
+    } else {
+        None
+    };
+    let value = match extra {
+        [value] => Some(*value),
+        _ => extended.as_ref().map(|(value, _)| *value),
+    };
+    if let Some(value) = value
         && *tag == CENSUS_INCOMPLETE_BIRTH_TAG
         && let Ok(birth) = value.parse::<u64>()
         && birth != 0
-        && birth.to_string() == *value
+        && birth.to_string() == value
         && let Ok(missing) = b.parse::<u8>()
         && missing & 4 == 0
     {
         let mut failure = incomplete("selected process")?;
         if let CensusCollectorFailure::Incomplete {
             birth: original_birth,
+            provenance,
             ..
         } = &mut failure
         {
             *original_birth = Some(birth);
+            *provenance = extended.map(|(_, detail)| detail);
         }
         return Some(failure);
     }
@@ -555,7 +625,7 @@ fn census_refusal_token(bytes: &[u8]) -> Option<CensusCollectorFailure> {
 fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool) -> String {
     let (processes, listeners) = if native_tcp {
         (
-            "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine -OperationTimeoutSec 10",
+            "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine,Name -OperationTimeoutSec 10",
             "@()",
         )
     } else {
@@ -565,8 +635,8 @@ fn shutdown_census_script(root: &str, seeds: &str, ports: &str, native_tcp: bool
         )
     };
     r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-function StopCensus([string]$tag,$a=0,$b=0,$birth=$null) {
- $suffix=if($null -ne $birth){" $birth"}else{''}
+function StopCensus([string]$tag,$a=0,$b=0,$birth=$null,$parent=0,$image=0,$selection=0) {
+ $suffix=if($null -ne $birth){" $birth $parent $image $selection"}else{''}
  [Console]::Out.WriteLine("IBCMD_CENSUS_V1 $tag $a $b$suffix")
  exit 79
 }
@@ -605,7 +675,9 @@ $owned=@();$foreign=@();$observer=$null
 foreach($p in $all){
  if(($p.CommandLine -and $p.CommandLine.Length -gt 32768) -or ($p.ExecutablePath -and $p.ExecutablePath.Length -gt 32768)){StopCensus 'FIELD_BOUND'}
  $marker=if($p.CommandLine){$p.CommandLine.IndexOf('__ROOT__',[StringComparison]::OrdinalIgnoreCase) -ge 0}else{$null}
- $selected=$ids.Contains([uint32]$p.ProcessId) -or $marker -eq $true -or @($listeners|Where-Object{$_.OwningProcess -eq $p.ProcessId}).Count -gt 0
+ $inGraph=$ids.Contains([uint32]$p.ProcessId)
+ $bySocket=@($listeners|Where-Object{$_.OwningProcess -eq $p.ProcessId}).Count -gt 0
+ $selected=$inGraph -or $marker -eq $true -or $bySocket
  $missing=0
  if(!$p.ExecutablePath){$missing=$missing -bor 1}
  if(!$p.CommandLine){$missing=$missing -bor 2}
@@ -617,7 +689,11 @@ foreach($p in $all){
   }elseif($selected){
   if($missing){
    if(__BRACKETED__ -and $p.CreationDate){
-    StopCensus 'OWNED_INCOMPLETE_BIRTH' ([uint32]$p.ProcessId) $missing ([uint64]$p.CreationDate.ToFileTimeUtc())
+    $nameCode=switch($p.Name){'ragent.exe'{1};'ras.exe'{2};'rmngr.exe'{3};'rphost.exe'{4};'dbda.exe'{5};'conhost.exe'{6};default{0}}
+    $fromSeed=[uint32]$p.ProcessId -in @(__SEEDS__)
+    # 1 original seed, 2 PPID graph, 4 private root marker, 8 listener.
+    $selection=([int]$fromSeed)+2*([int]($inGraph -and !$fromSeed))+4*([int]($marker -eq $true))+8*([int]$bySocket)
+    StopCensus 'OWNED_INCOMPLETE_BIRTH' ([uint32]$p.ProcessId) $missing ([uint64]$p.CreationDate.ToFileTimeUtc()) ([uint32]$p.ParentProcessId) $nameCode $selection
    }
    StopCensus 'OWNED_INCOMPLETE' ([uint32]$p.ProcessId) $missing
   }
@@ -2523,10 +2599,15 @@ impl NativeRuntime {
             .find(|tool| tool.path == image)
             .context("pinned startup helper absent")?;
         pinned.check()?;
-        let helpers = listeners::HelperSnapshot::capture(&protected.job, &image)?;
-        match self.collect_census(Some(ports), CensusPurpose::StartupBracket) {
-            Ok(census) => Ok(Some(census)),
-            Err(error) => {
+        let tracker = listeners::HelperTracker::start(&protected.job, &image)?;
+        let census = self.collect_census(Some(ports), CensusPurpose::StartupBracket);
+        let helpers = tracker.finish()?;
+        match census {
+            Ok(census) => {
+                self.startup_remaining()?;
+                Ok(Some(census))
+            }
+            Err(mut error) => {
                 let retry = !self.failed
                     && *provider_retries > 0
                     && (is_cim_snapshot_failure(&error)
@@ -2541,6 +2622,23 @@ impl NativeRuntime {
                         .map_err(|deadline| error.context(deadline))?;
                     Ok(None)
                 } else {
+                    if let Some(CensusCollectorFailure::Incomplete {
+                        pid,
+                        birth: Some(birth),
+                        provenance: Some(detail),
+                        ..
+                    }) = error.downcast_mut::<CensusCollectorFailure>()
+                    {
+                        detail.kernel = Some(listeners::job_pid_diagnostic(
+                            *pid,
+                            *birth,
+                            &self
+                                .protected
+                                .as_ref()
+                                .context("protected owner missing")?
+                                .job,
+                        ));
+                    }
                     self.failed = true;
                     Err(error)
                 }
@@ -4045,6 +4143,7 @@ mod tests {
         let system = Path::new(r"C:\Windows\System32");
         let image = system.join("cmd.exe");
         let job = quarantine::BootstrapJob::new().unwrap();
+        let tracker = listeners::HelperTracker::start(&job, &image).unwrap();
         let mut helper = Command::new(&image)
             .args(["/d", "/q", "/k"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -4076,12 +4175,29 @@ mod tests {
         let (reported_pid, birth) =
             incomplete_selected_birth(&error).expect("exact incomplete CIM receipt");
         assert_eq!(reported_pid, pid);
+        assert_eq!(
+            listeners::job_pid_diagnostic(pid, birth, &job),
+            "live original Job"
+        );
+        assert_eq!(
+            listeners::job_pid_diagnostic(pid, birth, &unrelated),
+            "live outside original Job"
+        );
+        assert_eq!(
+            listeners::job_pid_diagnostic(pid, birth - 100, &job),
+            "birth mismatch"
+        );
         assert!(
             !snapshot.proved_exit(pid, birth).unwrap(),
             "live opaque row must refuse"
         );
         helper.kill().unwrap();
         helper.wait().unwrap();
+        let interval = tracker.finish().unwrap();
+        assert!(
+            interval.proved_exit(pid, birth).unwrap(),
+            "proved helper born after interval start"
+        );
         assert!(
             !foreign.proved_exit(pid, birth).unwrap(),
             "otherwise matching process outside the original Job must refuse"
@@ -4094,6 +4210,24 @@ mod tests {
             snapshot.proved_exit(pid, birth).unwrap(),
             "exact exited helper allows only resampling"
         );
+    }
+
+    #[test]
+    fn incomplete_cim_reports_only_typed_provenance_fields() {
+        let good =
+            b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 5 2\n";
+        let error = census_refusal_token(good).expect("canonical receipt");
+        assert_eq!(
+            error.to_string(),
+            "census selected process PID 98184 incomplete (missing executable=true, command=true, birth=false); parent=102548 CIM image=dbda birth FILETIME=133000000000000000 selection=PPID graph kernel=not sampled"
+        );
+        for malformed in [
+            b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 hostile.exe 2\n".as_slice(),
+            b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 5 0\n",
+            b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 0102548 5 2\n",
+        ] {
+            assert!(census_refusal_token(malformed).is_none());
+        }
     }
 
     #[test]
