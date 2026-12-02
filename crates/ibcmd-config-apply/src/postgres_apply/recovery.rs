@@ -171,6 +171,12 @@ fn needs_node_parameters(groups: &[InitialTableRows]) -> bool {
             .columns()
             .iter()
             .any(|column| column.sql_type == ibcmd_restructure::schema::SqlType::Timestamp)
+            || group.rows().iter().flatten().any(|value| {
+                matches!(
+                    value,
+                    ibcmd_restructure::initial::InitialValue::GeneratedBinary16(_)
+                )
+            })
     })
 }
 

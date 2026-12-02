@@ -251,6 +251,25 @@ without collation-based equality. Native acceptance of the input source does
 not excuse a malformed versions inventory; that separate failure remains
 explicitly reported rather than silently accepting a truncated dump.
 
+### First ScheduledJob tables and predefined seeds
+
+Ordinary base-configuration scheduled jobs allocate the measured ScheduledJobs
+relation even when it starts empty. After all prior reference-field and
+catalog-reservation coordinates, allocate jobs in root traversal order, then
+the constants singleton name. The existing schema-owned extension job
+table definition matches the base-configuration table. Only the registry SI
+changes for these job descriptors; no XDTO or reference table-name entry is
+invented. Verify the complete descriptor against the closed compiler graph.
+Predefined jobs require one typed record: fresh publication-bound ID,
+metadata ID in native reference byte order, descriptor text/key/use/retry
+values, empty parameters, default activation schedule, zero state and dates,
+and version one. Encode the independently observed logical default schedule
+through the existing V8 container writer; never preserve native undefined
+padding or copy generated instance identity. The two native profile cohorts
+agree on the same schedule content. Bind generated seeds to the publication
+identity during recovery and compare the stored bytes and text exactly,
+including trailing whitespace, independent of backend collation.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

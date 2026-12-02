@@ -32,10 +32,17 @@ pub enum InitialValue {
     ZeroDecimal,
     /// A physical B(16) value, distinct from an R reference column.
     Binary16([u8; 16]),
+    /// Fresh instance identity derived from the publication generation;
+    /// recovery must bind the original generation rather than re-randomize.
+    GeneratedBinary16([u8; 16]),
     ZeroReferenceType,
     Boolean(bool),
     EmptyString,
+    /// Descriptor-bound variable-width Unicode text.
+    Text(String),
     EmptyFixedString,
+    /// Exact binary value produced by a measured typed seed encoder.
+    Blob(Vec<u8>),
     UndefinedValueStorage,
     DateTime(InitialDateTime),
     /// Native empty date: zero packed File date, year 1 in PostgreSQL and
@@ -167,10 +174,16 @@ impl InitialValue {
                 *precision > 0 && scale <= precision
             }
             (Self::Binary16(_), SqlType::Binary(16)) => true,
+            (Self::GeneratedBinary16(bytes), SqlType::Binary(16)) => *bytes != [0; 16],
             (Self::ZeroReferenceType, SqlType::Binary(4)) => true,
             (Self::Boolean(_), SqlType::Boolean) => true,
             (Self::EmptyString, SqlType::NVarChar(1..) | SqlType::NVarCharMax) => true,
+            (Self::Text(text), SqlType::NVarChar(width)) => {
+                !text.contains('\0') && text.encode_utf16().count() <= *width as usize
+            }
+            (Self::Text(text), SqlType::NVarCharMax) => !text.contains('\0'),
             (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
+            (Self::Blob(_), SqlType::VarBinaryMax) => true,
             (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
             (Self::DateTime(value), SqlType::DateTime2) => value.is_valid(),
             (Self::EmptyDateTime, SqlType::DateTime2) => true,

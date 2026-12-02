@@ -18,6 +18,7 @@ mod registry_only;
 mod resources;
 mod roles;
 mod root_assets;
+mod scheduled_jobs;
 mod seeds;
 mod subsystems;
 
@@ -318,6 +319,7 @@ pub fn plan_with_clock(
     let mut common_forms = Vec::new();
     let mut enumerations = Vec::new();
     let mut exchange_plans = Vec::new();
+    let mut scheduled_jobs = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
     let mut enumeration_names = BTreeSet::new();
@@ -399,6 +401,9 @@ pub fn plan_with_clock(
                     let verified = registry_only_headers
                         .remove(&object)
                         .context("registry-only owner lacks its verified descriptor")?;
+                    if let Some(job) = verified.scheduled_job {
+                        scheduled_jobs.push(job);
+                    }
                     if let Some(generated) = verified.generated {
                         generated_owners.try_reserve(1)?;
                         generated_owners.push(generated);
@@ -791,6 +796,7 @@ pub fn plan_with_clock(
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
             exchange_plans: &exchange_plans,
+            scheduled_jobs: &scheduled_jobs,
             node_clock: clock,
             publication_identity: options.mobile_generation,
             generated_owners,

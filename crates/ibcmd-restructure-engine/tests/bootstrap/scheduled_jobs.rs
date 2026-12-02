@@ -153,3 +153,80 @@ fn scheduled_job_initial_publication_allocates_tables_and_predefined_seeds() {
         failures.join("; ")
     );
 }
+
+#[test]
+fn predefined_job_seed_is_descriptor_bound_and_replan_stable() {
+    use ibcmd_module_blob::v8_container::parse_v8_container;
+    use ibcmd_restructure::{
+        initial::{InitialValue as V, reference_storage_bytes},
+        scheduled_jobs::{JobLayout, default_activation_payload},
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                scheduled_jobs: Some(Mode::Predefined),
+                ..Default::default()
+            },
+        );
+        let id = Uuid::parse_str(&descriptor_names(&input, "ScheduledJob").remove(0)).unwrap();
+        let mut opts = BootstrapOptions {
+            profile,
+            mobile_generation: Uuid::from_u128(0x817901),
+            ..options()
+        };
+        let output = plan(&input, &opts).unwrap();
+        assert_eq!(output.initial_rows.len(), 1);
+        let group = &output.initial_rows[0];
+        let row = &group.rows()[0];
+        let V::GeneratedBinary16(identity) = row[0] else {
+            panic!("predefined job identity must be publication-bound")
+        };
+        assert_ne!(identity, [0; 16]);
+        assert_ne!(identity, reference_storage_bytes(id.as_bytes()));
+        assert_eq!(
+            row[1..7],
+            [
+                V::Text("Schedule control".into()),
+                V::Text("ControlKey".into()),
+                V::Binary16(reference_storage_bytes(id.as_bytes())),
+                V::Boolean(true),
+                V::Blob(JobLayout::EMPTY_PARAMETERS.to_vec()),
+                V::EmptyString
+            ]
+        );
+        let V::Blob(activation) = &row[7] else {
+            panic!("activation condition is a binary V8 container")
+        };
+        let elements = parse_v8_container(activation).unwrap();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].name, JobLayout::ACTIVATION_STREAM_NAME);
+        assert_eq!(elements[0].data, default_activation_payload());
+        assert_eq!(
+            row[8..],
+            [
+                V::Boolean(false),
+                V::UnsignedDecimal(7),
+                V::UnsignedDecimal(25),
+                V::UnsignedDecimal(0),
+                V::UnsignedDecimal(0),
+                V::EmptyDateTime,
+                V::EmptyDateTime,
+                V::UnsignedDecimal(1)
+            ]
+        );
+        assert_eq!(
+            plan(&input, &opts).unwrap().initial_rows,
+            output.initial_rows
+        );
+        opts.mobile_generation = Uuid::from_u128(0x817902);
+        let other = plan(&input, &opts).unwrap();
+        assert_ne!(other.initial_rows[0].rows()[0][0], row[0]);
+        assert_eq!(other.initial_rows[0].rows()[0][1..], row[1..]);
+        opts.mobile_generation = Uuid::nil();
+        assert!(plan(&input, &opts).is_err());
+    }
+}

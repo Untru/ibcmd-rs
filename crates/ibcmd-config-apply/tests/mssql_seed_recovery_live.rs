@@ -188,6 +188,132 @@ fn exchange_node_first_apply_repeat_exact_recovery_and_rowversion_drift_refusal(
 }
 
 #[test]
+#[ignore = "requires explicitly prepared disposable ScheduledJob first publication database"]
+fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
+    use anyhow::{Context, ensure};
+    let database = std::env::var("IBCMD_TEST_SQL_SEED_DATABASE")?;
+    let suffix = database
+        .strip_prefix("ibcmd_rs_autonomy_817_")
+        .context("owned lab database required")?;
+    ensure!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    let dir = PathBuf::from(
+        std::env::var_os("IBCMD_TEST_SQL_SEED_DIRECTORY").context("explicit lab directory")?,
+    );
+    ensure!(dir.file_name().and_then(|name| name.to_str()) == Some(suffix));
+    let (native, logical) = match std::env::var("IBCMD_TEST_SQL_SEED_PROFILE")?.as_str() {
+        "27" => (
+            MssqlNativePlatformProfile::Platform8_3_27_2214,
+            BootstrapProfile::Platform83,
+        ),
+        "85" => (
+            MssqlNativePlatformProfile::Platform8_5_1_1150,
+            BootstrapProfile::Platform85,
+        ),
+        _ => anyhow::bail!("unknown measured platform profile"),
+    };
+    let sql = SqlExec::from_options(SqlOptions {
+        trust_server_certificate: true,
+        ..SqlOptions::integrated("localhost", None)
+    })?;
+    let client = sql.client().context("SQL client unavailable")?;
+    let before = snapshot::mssql::read(client, &database)?;
+    ensure!(before.validate()?.is_first_application());
+    let before_fingerprint = before.fingerprint()?;
+    let plan = portable::plan_first(
+        &before,
+        &BootstrapOptions {
+            profile: logical,
+            ..Default::default()
+        },
+        &snapshot::StoredTimestamp::SqlServer("4026-12-02T10:00:00".into()),
+    )?;
+    let group = plan
+        .initial_rows()
+        .iter()
+        .find(|g| {
+            g.rows().iter().flatten().any(|v| {
+                matches!(
+                    v,
+                    ibcmd_restructure::initial::InitialValue::GeneratedBinary16(_)
+                )
+            })
+        })
+        .context("predefined scheduled job seed required")?;
+    let table = group.table();
+    ensure!(table.strip_prefix("_ScheduledJobs").is_some_and(
+        |suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    ));
+    let prefix = format!("USE [{database}];");
+    let current = || -> Result<String> {
+        let rows=client.query_rows(&format!("{prefix}SELECT CONVERT(nvarchar(max),(SELECT j.* FOR XML PATH('row'),ELEMENTS XSINIL,BINARY BASE64,TYPE)) FROM dbo.[{table}] j"),&[])?;
+        ensure!(rows.len() == 1);
+        Ok(rows[0].text(0)?.to_owned())
+    };
+    let mut options = ConfigApplyOptions::new(
+        &database,
+        native,
+        |_, _| anyhow::bail!("first publication has no extension adoption"),
+        &UnusedActivation,
+    );
+    options.rehearse = true;
+    options.recovery_dir = Some(dir.join("scheduled-job-rehearsal"));
+    mssql_config_apply::apply_staged_configuration(&sql, &options)?;
+    ensure!(snapshot::mssql::read(client, &database)?.fingerprint()? == before_fingerprint);
+    options.rehearse = false;
+    options.recovery_dir = Some(dir.join("scheduled-job-recovery"));
+    let applied = mssql_config_apply::apply_staged_configuration(&sql, &options)?;
+    ensure!(applied.executed);
+    let artifact = applied
+        .recovery_dir
+        .context("sealed job recovery artifact")?;
+    let restore = fs::read_to_string(artifact.join("restore.sql"))?;
+    let actual = current()?;
+    let rows=client.query_rows(&format!("{prefix}SELECT _Description,_JobKey,CONVERT(varchar(max),_Parameters,2),CONVERT(varchar(20),_RestartCount),CONVERT(varchar(20),_RestartPeriod) FROM dbo.[{table}]"),&[])?;
+    ensure!(
+        rows.len() == 1
+            && rows[0].text(0)? == "Schedule control"
+            && rows[0].text(1)? == "ControlKey"
+            && rows[0].text(2)? == "4120"
+            && rows[0].text(3)? == "7"
+            && rows[0].text(4)? == "25"
+    );
+    let after = snapshot::mssql::read(client, &database)?.fingerprint()?;
+    ensure!(
+        mssql_config_apply::apply_staged_configuration(&sql, &options)?.nothing_to_apply
+            && current()? == actual
+    );
+    for (change, reset) in [
+        (
+            "_Description=_Description+N' '",
+            "_Description=N'Schedule control'",
+        ),
+        (
+            "_Parameters=CONVERT(varbinary(max),_Parameters)+0x00",
+            "_Parameters=0x4120",
+        ),
+    ] {
+        client.execute(&format!("{prefix}UPDATE dbo.[{table}] SET {change}"), &[])?;
+        let drift = current()?;
+        ensure!(drift != actual);
+        ensure!(
+            client
+                .run_script(&restore, ScriptVariables::Refuse)
+                .is_err()
+                && current()? == drift
+                && snapshot::mssql::read(client, &database)?.fingerprint()? == after
+        );
+        client.execute(&format!("{prefix}UPDATE dbo.[{table}] SET {reset}"), &[])?;
+        ensure!(current()? == actual);
+    }
+    client.run_script(&restore, ScriptVariables::Refuse)?;
+    ensure!(snapshot::mssql::read(client, &database)?.fingerprint()? == before_fingerprint);
+    eprintln!(
+        "MSSQL scheduled-job seeded apply, exact text/blob drift refusal, repeat and recovery passed"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires externally prepared own disposable enum stage and exact F lab environment"]
 fn genuine_seed_first_rehearsal_apply_repeat_metadata_refusal_and_exact_recovery() {
     let database =

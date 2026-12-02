@@ -365,6 +365,130 @@ fn exchange_node_first_apply_rehearsal_seed_parameters_drift_and_recovery() -> R
 }
 
 #[test]
+#[ignore = "requires explicitly prepared disposable ScheduledJob first publication database"]
+fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
+    use anyhow::Context;
+    let database = std::env::var("IBCMD_RS_PG_TEST_DATABASE")?;
+    let suffix = database
+        .strip_prefix("ibcmd817_job_")
+        .context("owned scheduled job lab database required")?;
+    ensure!(suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let client = PgClient::new(PgTarget::new(
+        &std::env::var("IBCMD_RS_PG_TEST_SERVER")?,
+        &database,
+        Some(&std::env::var("IBCMD_RS_PG_TEST_USER")?),
+        None,
+    )?);
+    let source = client.with_session(read)?;
+    ensure!(source.validate()?.is_first_application());
+    let before = source.fingerprint()?;
+    let profile = if std::env::var("IBCMD_RS_PG_TEST_PROFILE")? == "83" {
+        BootstrapProfile::Platform83
+    } else {
+        BootstrapProfile::Platform85
+    };
+    let mut options = Options {
+        bootstrap: BootstrapOptions {
+            profile,
+            ..Default::default()
+        },
+        recovery_root: std::env::var_os("IBCMD_RS_PG_TEST_RECOVERY")
+            .context("explicit recovery directory")?
+            .into(),
+        rehearse: true,
+    };
+    let staged = portable::plan_first(
+        &source,
+        &options.bootstrap,
+        &StoredTimestamp::PostgreSql("2026-01-01T00:00:00.000000 AD".into()),
+    )?;
+    let group = staged
+        .initial_rows()
+        .iter()
+        .find(|g| {
+            g.rows()
+                .iter()
+                .flatten()
+                .any(|v| matches!(v, InitialValue::GeneratedBinary16(_)))
+        })
+        .context("predefined scheduled job seed required")?;
+    let table = format!("public.{}", Renderer::new(63)?.identifier(group.table())?);
+    let run = |statement: &str| -> Result<()> {
+        client.with_session(|c| {
+            query_on(c, statement, &[], &mut |_| Ok(()))?;
+            Ok(())
+        })
+    };
+    let row = || -> Result<String> {
+        client.with_session(|c| {
+            let mut result = Vec::new();
+            query_on(
+                c,
+                &format!("SELECT row_to_json(j)::text FROM {table} j"),
+                &[],
+                &mut |mut r| {
+                    result.push(r.take_text(0)?);
+                    Ok(())
+                },
+            )?;
+            ensure!(result.len() == 1);
+            Ok(result.remove(0))
+        })
+    };
+    let rehearsal = postgres_apply::apply(&client, &options)?;
+    ensure!(!rehearsal.executed && client.with_session(read)?.fingerprint()? == before);
+    options.rehearse = false;
+    let applied = postgres_apply::apply(&client, &options)?;
+    ensure!(applied.executed);
+    let artifact = applied
+        .recovery_dir
+        .as_ref()
+        .context("sealed job recovery artifact")?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(artifact.join("manifest.json"))?)?;
+    ensure!(manifest["format"] == "ibcmd-postgres-seeded-first-recovery-v2");
+    let initial = row()?;
+    let actual: serde_json::Value = serde_json::from_str(&initial)?;
+    ensure!(
+        actual["_description"] == "Schedule control"
+            && actual["_jobkey"] == "ControlKey"
+            && actual["_use"] == false
+            && actual["_restartcount"] == 7
+            && actual["_restartperiod"] == 25
+            && actual["_parameters"] == "\\x4120"
+    );
+    let after = client.with_session(read)?.fingerprint()?;
+    ensure!(postgres_apply::apply(&client, &options)?.nothing_to_apply && row()? == initial);
+    for (change, reset) in [
+        (
+            "_description=_description || ' '",
+            "_description='Schedule control'",
+        ),
+        (
+            "_parameters=_parameters || decode('00','hex')",
+            "_parameters=decode('4120','hex')",
+        ),
+    ] {
+        run(&format!("UPDATE {table} SET {change}"))?;
+        let drift = row()?;
+        ensure!(
+            drift != initial
+                && postgres_apply::recover(&client, artifact).is_err()
+                && row()? == drift
+                && client.with_session(read)?.fingerprint()? == after
+        );
+        run(&format!("UPDATE {table} SET {reset}"))?;
+        ensure!(row()? == initial);
+    }
+    postgres_apply::recover(&client, artifact)?;
+    ensure!(client.with_session(read)?.fingerprint()? == before);
+    eprintln!(
+        "PostgreSQL scheduled-job seeded first apply, repeat, exact text/blob drift refusal and recovery passed"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a disposable own-created PostgreSQL database with an unapplied stage"]
 fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
     let target = PgTarget::new(

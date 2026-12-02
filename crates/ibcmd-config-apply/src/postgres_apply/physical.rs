@@ -726,12 +726,15 @@ pub(super) fn insert_initial_records(
                 InitialValue::UnsignedDecimal(number) => Some(number.to_string()),
                 InitialValue::Reference(_)
                 | InitialValue::Binary16(_)
+                | InitialValue::GeneratedBinary16(_)
                 | InitialValue::UndefinedType
                 | InitialValue::ZeroReferenceType
+                | InitialValue::Blob(_)
                 | InitialValue::UndefinedValueStorage => None,
                 InitialValue::ZeroDecimal => Some("0".to_owned()),
                 InitialValue::Boolean(value) => Some(value.to_string()),
                 InitialValue::EmptyString | InitialValue::EmptyFixedString => Some(String::new()),
+                InitialValue::Text(value) => Some(value.clone()),
                 InitialValue::DateTime(value) => Some(value.sql_text()),
                 InitialValue::EmptyDateTime => Some("0001-01-01T00:00:00".to_owned()),
                 InitialValue::InitialRowVersion => Some("0".to_owned()),
@@ -741,10 +744,11 @@ pub(super) fn insert_initial_records(
         params.try_reserve_exact(row.len())?;
         for (value, text) in row.iter().zip(&text_values) {
             params.push(match value {
-                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
-                    SqlParam::Binary(bytes)
-                }
+                InitialValue::Reference(bytes)
+                | InitialValue::Binary16(bytes)
+                | InitialValue::GeneratedBinary16(bytes) => SqlParam::Binary(bytes),
                 InitialValue::UndefinedType => SqlParam::Binary(&[1]),
+                InitialValue::Blob(value) => SqlParam::Binary(value),
                 InitialValue::ZeroReferenceType => SqlParam::Binary(&[0; 4]),
                 InitialValue::UndefinedValueStorage => {
                     SqlParam::Binary(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES)
@@ -815,7 +819,9 @@ pub(super) fn verify_initial_records(
         );
         for (index, value) in target.iter().enumerate() {
             let matches = match value {
-                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+                InitialValue::Reference(bytes)
+                | InitialValue::Binary16(bytes)
+                | InitialValue::GeneratedBinary16(bytes) => {
                     row.take_binary(index)?.as_slice() == bytes
                 }
                 InitialValue::UnsignedDecimal(number) => {
@@ -834,6 +840,8 @@ pub(super) fn verify_initial_records(
                 }
                 InitialValue::Boolean(value) => row.take_text(index)? == value.to_string(),
                 InitialValue::EmptyString => row.take_text(index)?.is_empty(),
+                InitialValue::Text(value) => row.take_text(index)? == *value,
+                InitialValue::Blob(value) => row.take_binary(index)? == *value,
                 InitialValue::EmptyFixedString => {
                     let text = row.take_text(index)?;
                     let SqlType::NChar(width) = group.columns()[index].sql_type else {

@@ -67,6 +67,7 @@ pub(super) struct VerifiedDescriptor {
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub filter: Option<super::filter_criteria::Filter>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
+    pub scheduled_job: Option<super::scheduled_jobs::Job>,
     style: bool,
     role: bool,
 }
@@ -81,6 +82,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == COMMON_COMMAND_KIND
         || kind == filter_service_cache::KIND
         || kind == SUBSYSTEM_KIND
+        || kind == super::scheduled_jobs::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -332,6 +334,9 @@ pub(super) fn verify(
         let subsystem = (candidate.kind == SUBSYSTEM_KIND)
             .then(|| super::subsystems::decode(&candidate.xml, &candidate.path, &compiler))
             .transpose()?;
+        let scheduled_job = (candidate.kind == super::scheduled_jobs::KIND)
+            .then(|| super::scheduled_jobs::decode(&candidate.xml, &header))
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -343,6 +348,7 @@ pub(super) fn verify(
                         common_command,
                         filter,
                         subsystem,
+                        scheduled_job,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }
