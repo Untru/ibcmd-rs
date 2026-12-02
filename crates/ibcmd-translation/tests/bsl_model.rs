@@ -125,7 +125,6 @@ fn literal_query_parameters_and_setters_share_a_binding() {
                 "Method.Заголовок.Param.Фильтр.Name=FilterInput\n",
                 "Method.Заголовок.Var.ЗапросДанных.Name=OrderQuery\n",
                 "Method.Заголовок.Var.ЗапросДанных.Lines.Param.Фильтр.Name=SqlFilter\n",
-                "Method.Заголовок.Var.ЗапросДанных.Lines.Expr.Значение.Alias=DisplayValue\n",
             ),
         )],
     );
@@ -147,7 +146,7 @@ fn literal_query_parameters_and_setters_share_a_binding() {
     assert!(
         result[0]
             .text
-            .contains("OrderQuery.Text = \"SELECT\r\n\t|\t&SqlFilter AS DisplayValue\";\r\n")
+            .contains("OrderQuery.Text = \"SELECT\r\n\t|\t&SqlFilter AS Значение\";\r\n")
     );
     assert!(
         result[0]
@@ -193,6 +192,145 @@ fn literal_query_order_by_follows_renamed_projection_aliases() {
         "{}",
         output[0].text,
     );
+}
+
+#[test]
+fn renamed_projection_rejects_execution_and_query_escapes() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Orders",
+            "Method.Run.Var.OrderQuery.Lines.Expr.Value.Alias=DisplayValue\n",
+        )],
+    );
+    for usage in [
+        "Return OrderQuery.Execute();",
+        "Return OrderQuery.ExecuteBatch();",
+        "Return OrderQuery.Выполнить().Select().Value;",
+        "Result = OrderQuery;",
+        "Return OrderQuery;",
+        "Consume(OrderQuery);",
+        "Consume(OrderQuery.Text);",
+        "Execute(\"OrderQuery.Execute();\");",
+        "Return Eval(\"OrderQuery.Execute()\");",
+    ] {
+        let text = format!(
+            "Function Run()\n    OrderQuery = New Query;\n    OrderQuery.Text = \"SELECT 1 AS Value\";\n    {usage}\nEndFunction\n"
+        );
+        let error = translate_bsl_model(
+            &[module("CommonModules/Orders/Module", "Orders", &text)],
+            std::slice::from_ref(&project),
+            &options(),
+        )
+        .unwrap_err();
+        assert_eq!(error.line, 4, "{usage}: {error}");
+        assert!(
+            error.message.contains("query projection alias"),
+            "{usage}: {error}"
+        );
+    }
+}
+
+#[test]
+fn projection_alias_binding_distinguishes_other_queries_and_shadowing() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Orders",
+            concat!(
+                "Var.Query.Lines.Expr.Value.Alias=DisplayValue\n",
+                "Method.Compare.Var.Compared.Lines.Expr.Value.Alias=DisplayValue\n",
+            ),
+        )],
+    );
+    let text = concat!(
+        "Var Query;\n",
+        "Procedure Configure()\n",
+        "    Query = New Query;\n",
+        "    Query.Text = \"SELECT &Filter AS Value ORDER BY Value\";\n",
+        "    Query.SetParameter(\"Filter\", 1);\n",
+        "EndProcedure\n",
+        "Procedure ExecuteShadow(Query)\n",
+        "    Query.Execute();\n",
+        "    Execute(\"Query.Execute();\");\n",
+        "EndProcedure\n",
+        "Procedure ExecuteOther()\n",
+        "    Other = New Query();\n",
+        "    Other.Text = \"SELECT 2 AS Value\";\n",
+        "    Other.Execute();\n",
+        "EndProcedure\n",
+        "Function Compare()\n",
+        "    Compared = New Query;\n",
+        "    Return Compared.Text = \"SELECT 3 AS Value\";\n",
+        "EndFunction\n",
+    );
+    let output = translate_bsl_model(
+        &[module("CommonModules/Orders/Module", "Orders", text)],
+        &[project],
+        &options(),
+    )
+    .unwrap();
+    assert!(
+        output[0]
+            .text
+            .contains("SELECT &Filter AS DisplayValue ORDER BY DisplayValue")
+    );
+    assert!(
+        output[0]
+            .text
+            .contains("Query.SetParameter(\"Filter\", 1);")
+    );
+    assert!(output[0].text.contains("    Query.Execute();"));
+    assert!(output[0].text.contains("Execute(\"Query.Execute();\");"));
+    assert!(
+        output[0]
+            .text
+            .contains("Return Compared.Text = \"SELECT 3 AS Value\";")
+    );
+    assert!(
+        output[0]
+            .text
+            .contains("Other.Text = \"SELECT 2 AS Value\";\n    Other.Execute();")
+    );
+}
+
+#[test]
+fn renamed_projection_rejects_query_bindings_visible_to_callers() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = dictionary(
+        &temp,
+        &[(
+            "Orders",
+            concat!(
+                "Var.Shared.Lines.Expr.Value.Alias=DisplayValue\n",
+                "Method.Configure.Var.Parameter.Lines.Expr.Value.Alias=DisplayValue\n",
+            ),
+        )],
+    );
+    for text in [
+        concat!(
+            "Var Shared Export;\n",
+            "Shared = New Query;\n",
+            "Shared.Text = \"SELECT 1 AS Value\";\n",
+        ),
+        concat!(
+            "Procedure Configure(Parameter)\n",
+            "    Parameter = New Query;\n",
+            "    Parameter.Text = \"SELECT 1 AS Value\";\n",
+            "EndProcedure\n",
+        ),
+    ] {
+        let error = translate_bsl_model(
+            &[module("CommonModules/Orders/Module", "Orders", text)],
+            std::slice::from_ref(&project),
+            &options(),
+        )
+        .unwrap_err();
+        assert_eq!(error.line, 1, "{error}");
+        assert!(error.message.contains("query projection alias"), "{error}");
+    }
 }
 
 #[test]

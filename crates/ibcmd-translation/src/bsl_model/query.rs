@@ -1,4 +1,7 @@
-use super::{BslModelDiagnostic, BslModelError, ModelLookup, error, parser::Parsed};
+use super::{
+    BslModelDiagnostic, BslModelError, ModelLookup, error, global_function,
+    parser::{Parsed, SymbolKind},
+};
 use crate::bsl::TokenKind;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -21,28 +24,17 @@ pub(super) fn plan(
     for i in 0..syntax.tokens.len() {
         if let Some(query) = query_access(syntax, i, &["text", "текст"])
             && syntax.is(i + 3, '=')
+            && syntax.statement_start(i, syntax.method_at(i))
         {
             let token = i + 4;
-            let literal = is_literal(syntax, token)
-                && (token + 1 == syntax.tokens.len()
-                    || syntax.is(token + 1, ';')
-                    || matches!(
-                        syntax.keyword(token + 1),
-                        Some("EndProcedure" | "EndFunction" | "EndIf" | "Else" | "EndDo")
-                    ));
+            let literal = is_literal(syntax, token) && statement_end(syntax, token + 1);
             texts.entry(query).or_default().push(QueryText {
                 token,
                 receiver: i,
                 literal,
             });
         }
-        if syntax.keyword(i) == Some("New")
-            && syntax
-                .word(i + 1)
-                .is_some_and(|word| matches!(word.to_lowercase().as_str(), "query" | "запрос"))
-            && syntax.is(i + 2, '(')
-            && !syntax.is(i + 3, ')')
-        {
+        if new_query(syntax, i) && syntax.is(i + 2, '(') && !syntax.is(i + 3, ')') {
             diagnostics.push(unsupported(
                 syntax.line(i),
                 "query constructor text is outside the measured assignment profile",
@@ -51,6 +43,7 @@ pub(super) fn plan(
     }
 
     let mut parameters = QueryNames::new();
+    let mut renamed_projections = BTreeMap::new();
     for (id, assignments) in texts {
         let text = &assignments[0];
         let line = syntax.line(text.receiver);
@@ -66,24 +59,57 @@ pub(super) fn plan(
             || format!("Var.{source_receiver}.Lines"),
             |method| format!("Method.{method}.Var.{source_receiver}.Lines"),
         );
-        let Some((replacement, names)) = translate_query(lookup, &prefix, raw, line, diagnostics)?
-        else {
+        let Some(translated) = translate_query(lookup, &prefix, raw, line, diagnostics)? else {
             diagnostics.push(unsupported(
                 line,
                 "query syntax is outside the supported single SELECT profile",
             ));
             continue;
         };
-        edits.insert(text.token, replacement);
-        parameters.insert(id, names);
+        edits.insert(text.token, translated.text);
+        if translated.renamed_projection {
+            renamed_projections.insert(id.clone(), text.receiver);
+        }
+        parameters.insert(id, translated.parameters);
+    }
+    if renamed_projections.is_empty() && parameters.values().all(BTreeMap::is_empty) {
+        return Ok(());
     }
 
     for i in 0..syntax.tokens.len() {
-        let Some(query) = query_access(syntax, i, &["setparameter", "установитьпараметр"])
-        else {
+        if !renamed_projections.is_empty()
+            && dynamic_execution(syntax, i)
+            && renamed_projections
+                .keys()
+                .any(|(scope, name)| query_scope(syntax, syntax.method_at(i), name) == Some(*scope))
+        {
+            return Err(error(
+                lookup.module,
+                syntax.line(i),
+                "cannot verify a renamed query projection alias under dynamic BSL execution",
+            ));
+        }
+        let Some(query) = query_receiver(syntax, i) else {
             continue;
         };
-        if !syntax.is(i + 3, '(') {
+        let setter = query_member(syntax, i, &["setparameter", "установитьпараметр"])
+            && syntax.is(i + 3, '(');
+        // Other uses may expose the query or its result schema to an untracked consumer.
+        if let Some(&text_receiver) = renamed_projections.get(&query)
+            && i != text_receiver
+            && !setter
+            && !query_definition(syntax, i, &query)
+        {
+            return Err(error(
+                lookup.module,
+                syntax.line(i),
+                format!(
+                    "cannot rename query projection alias for {:?}: query execution or escape is unverified",
+                    syntax.word(i).expect("query receiver")
+                ),
+            ));
+        }
+        if !setter {
             continue;
         }
         let Some(names) = parameters.get(&query).filter(|names| !names.is_empty()) else {
@@ -113,28 +139,99 @@ pub(super) fn plan(
 }
 
 fn query_access(syntax: &Parsed<'_>, i: usize, members: &[&str]) -> Option<QueryId> {
+    query_member(syntax, i, members)
+        .then(|| query_receiver(syntax, i))
+        .flatten()
+}
+
+fn query_member(syntax: &Parsed<'_>, i: usize, members: &[&str]) -> bool {
+    syntax.is(i + 1, '.')
+        && syntax
+            .word(i + 2)
+            .is_some_and(|member| members.contains(&member.to_lowercase().as_str()))
+}
+
+fn query_receiver(syntax: &Parsed<'_>, i: usize) -> Option<QueryId> {
     let receiver = syntax.word(i)?.to_lowercase();
     if syntax.prefixed(i, '.')
-        || !syntax.is(i + 1, '.')
-        || !members.contains(&syntax.word(i + 2)?.to_lowercase().as_str())
+        || syntax.prefixed(i, '~')
+        || syntax.directive_at(i).is_some()
+        || syntax.is(i + 1, '(')
+        || i > 0 && syntax.keyword(i - 1) == Some("New")
     {
         return None;
     }
-    let method = syntax.method_at(i);
+    let scope = query_scope(syntax, syntax.method_at(i), &receiver)?;
+    Some((scope, receiver))
+}
+
+fn query_scope(
+    syntax: &Parsed<'_>,
+    method: Option<usize>,
+    receiver: &str,
+) -> Option<Option<usize>> {
     if let Some(index) = method
-        && syntax.methods[index].scope.symbols.contains_key(&receiver)
+        && syntax.methods[index].scope.symbols.contains_key(receiver)
     {
         return syntax.methods[index]
             .scope
             .queries
-            .contains(&receiver)
-            .then_some((method, receiver));
+            .contains(receiver)
+            .then_some(Some(index));
     }
-    syntax
-        .module
-        .queries
-        .contains(&receiver)
-        .then_some((None, receiver))
+    syntax.module.queries.contains(receiver).then_some(None)
+}
+
+fn query_definition(syntax: &Parsed<'_>, i: usize, (method, name): &QueryId) -> bool {
+    if syntax.is(i + 1, '=') {
+        if !syntax.statement_start(i, syntax.method_at(i)) || !new_query(syntax, i + 2) {
+            return false;
+        }
+        return if syntax.is(i + 4, '(') {
+            syntax.is(i + 5, ')') && statement_end(syntax, i + 6)
+        } else {
+            statement_end(syntax, i + 4)
+        };
+    }
+
+    let scope = method.map_or(&syntax.module, |method| &syntax.methods[method].scope);
+    let symbol = &scope.symbols[name];
+    symbol.at == i
+        && matches!(symbol.kind, SymbolKind::Variable)
+        && syntax.keyword(i + 1) != Some("Export")
+}
+
+fn new_query(syntax: &Parsed<'_>, i: usize) -> bool {
+    syntax.keyword(i) == Some("New")
+        && syntax
+            .word(i + 1)
+            .is_some_and(|name| matches!(name.to_lowercase().as_str(), "query" | "запрос"))
+}
+
+fn statement_end(syntax: &Parsed<'_>, i: usize) -> bool {
+    i == syntax.tokens.len()
+        || syntax.is(i, ';')
+        || matches!(
+            syntax.keyword(i),
+            Some("EndProcedure" | "EndFunction" | "EndIf" | "Else" | "EndDo")
+        )
+}
+
+fn dynamic_execution(syntax: &Parsed<'_>, i: usize) -> bool {
+    let Some(name) = syntax.word(i) else {
+        return false;
+    };
+    if syntax.prefixed(i, '.') || syntax.prefixed(i, '~') || syntax.directive_at(i).is_some() {
+        return false;
+    }
+    let name = name.to_lowercase();
+    syntax.keyword(i) == Some("Execute")
+        || syntax.is(i + 1, '(')
+            && global_function(&name) == Some("Eval")
+            && !syntax
+                .methods
+                .iter()
+                .any(|method| method.name.to_lowercase() == name)
 }
 
 fn is_literal(syntax: &Parsed<'_>, i: usize) -> bool {
@@ -157,7 +254,11 @@ struct QueryWord<'a> {
     text: &'a str,
 }
 
-type QueryTranslation = (String, BTreeMap<String, String>);
+struct QueryTranslation {
+    text: String,
+    parameters: BTreeMap<String, String>,
+    renamed_projection: bool,
+}
 
 fn translate_query(
     lookup: &ModelLookup<'_, '_>,
@@ -181,6 +282,7 @@ fn translate_query(
     let mut parameters = BTreeMap::<String, String>::new();
     let mut aliases = BTreeMap::<String, String>::new();
     let mut effective_aliases = BTreeMap::new();
+    let mut renamed_projection = false;
     let mut from = false;
     let mut ordering = false;
     let mut order_item = false;
@@ -252,6 +354,7 @@ fn translate_query(
             keyword.map(str::to_owned)
         };
         if let Some(replacement) = replacement.filter(|replacement| replacement != word.text) {
+            renamed_projection |= alias;
             edits.push((word.span.clone(), replacement));
         }
         let starts_order = keyword == Some("BY") && previous_keyword == Some("ORDER");
@@ -268,7 +371,11 @@ fn translate_query(
     for (span, replacement) in edits.into_iter().rev() {
         translated.replace_range(span, &replacement);
     }
-    Ok(Some((translated, parameters)))
+    Ok(Some(QueryTranslation {
+        text: translated,
+        parameters,
+        renamed_projection,
+    }))
 }
 
 fn query_words(raw: &str) -> Option<Vec<QueryWord<'_>>> {
