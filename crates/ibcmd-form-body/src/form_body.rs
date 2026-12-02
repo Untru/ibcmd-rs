@@ -40,8 +40,8 @@ use ibcmd_1c_vocab::{
     inflate_raw_deflate, information_register_decimal_is_valid, is_svg_content,
     metadata_choice_folders_and_items_xml, metadata_reference_is_type_set,
     metadata_type_pattern_field_type_id, parse_common_command_picture_value,
-    parse_common_command_shortcut_value, parse_design_time_reference, standard_style_item_for_code,
-    style_web_color_name, unique_metadata_type_reference,
+    parse_common_command_shortcut_value, parse_design_time_reference, spellings,
+    unique_metadata_type_reference,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::dcs::{DcsConditionalAppearance, DcsFilter, DcsOrder};
@@ -17690,22 +17690,19 @@ fn parse_form_control_color_space(
             .trim()
             .parse::<i32>()
             .ok()
-            .and_then(form_control_window_color_name)
-            .map(ToOwned::to_owned),
+            .and_then(spellings::win),
         "2" if payload.len() == 1 => payload
             .first()?
             .trim()
             .parse::<i32>()
             .ok()
-            .and_then(form_control_web_color_name)
-            .map(ToOwned::to_owned),
+            .and_then(spellings::web),
         "3" if payload.len() == 1 => payload
             .first()?
             .trim()
             .parse::<i32>()
             .ok()
-            .and_then(form_control_system_color_name)
-            .map(ToOwned::to_owned),
+            .and_then(spellings::style_color),
         "3" if payload.len() == 2 && payload.first()?.trim() == "0" => {
             let uuid = parse_non_zero_uuid(payload.get(1)?.trim())?;
             object_refs
@@ -17722,156 +17719,6 @@ fn parse_form_control_color_space(
         // that same item. No other raw occurrence or native element exists.
         "4" if payload.len() == 1 && payload.first()?.trim() == "-1" => Some("auto".to_string()),
         _ => None,
-    }
-}
-
-/// Style-palette entries of colour space `3`.
-///
-/// Read off every space-3 colour the platform writes on the native form dumps
-/// of 1С:Управление торговлей 11.5.27.75; the observation count of each code
-/// follows its arm. This is a different palette from the one the style and
-/// spreadsheet decoders read, and the two disagree on six shared codes, so a
-/// form colour never goes through `standard_style_item_for_code`.
-pub fn form_control_system_color_name(code: i32) -> Option<&'static str> {
-    match code {
-        -1 => Some("style:FormBackColor"),              // 120
-        -3 => Some("style:FormTextColor"),              // 339
-        -7 => Some("style:ButtonBackColor"),            // 68
-        -10 => Some("style:FieldBackColor"),            // 37
-        -11 => Some("style:FieldTextColor"),            // 14
-        -13 => Some("style:FieldAlternativeBackColor"), // 11
-        -14 => Some("style:FieldSelectionBackColor"),   // 26
-        -15 => Some("style:FieldSelectedTextColor"),    // 86
-        -16 => Some("style:SpecialTextColor"),          // 98
-        -17 => Some("style:NegativeTextColor"),         // 4
-        -21 => Some("style:ButtonTextColor"),           // 951
-        -22 => Some("style:BorderColor"),               // 35
-        -23 => Some("style:ToolTipBackColor"),          // 169
-        -24 => Some("style:ToolTipTextColor"),          // 108
-        -25 => Some("style:ReportHeaderBackColor"),     // 7
-        -26 => Some("style:ReportGroup1BackColor"),     // 3
-        -27 => Some("style:ReportGroup2BackColor"),     // 5
-        -28 => Some("style:ReportLineColor"),           // 1
-        -34 => Some("style:ButtonBorderColor"),         // 23
-        -35 => Some("style:TableHeaderBackColor"),      // 87
-        -36 => Some("style:TableHeaderTextColor"),      // 19
-        -37 => Some("style:TableFooterBackColor"),      // 3
-        -42 => Some("style:NavigationColor"),           // 5
-        -43 => Some("style:AuxiliaryNavigationColor"),  // 2
-        -44 => Some("style:ActivityColor"),             // 3
-        -46 => Some("style:AccentColor"),               // 63
-        -47 => Some("style:ImportantColor"),            // 32
-        _ => None,
-    }
-}
-
-/// Window-palette entries of colour space `1`, from the native form dumps.
-fn form_control_window_color_name(code: i32) -> Option<&'static str> {
-    match code {
-        4 => Some("win:MenuBar"), // 12
-        // 1C:Документооборот `CommonForms/РедактированиеТабличногоДокумента`
-        // `ИмяОбласти` holds `{3,1,{5}}` and writes `win:WindowBackground`.
-        5 => Some("win:WindowBackground"),
-        11 => Some("win:InactiveBorder"),
-        24 => Some("win:ToolTip"),
-        17 => Some("win:DisabledText"), // 2
-        18 => Some("win:ButtonText"),   // 10
-        // Read off the platform's own element the same way the other three
-        // were: ERP УХ `Catalogs/ДокументыРеализацииПолномочийНалоговыхОрганов/
-        // Forms/ФормаЭлемента` holds `{3,1,{21}}` on the one label decoration
-        // whose native document writes `<TextColor>win:ButtonDarkShadow</...>`.
-        // Without it the whole colour declined and the element went unwritten.
-        21 => Some("win:ButtonDarkShadow"), // 1
-        // Two more codes from the same join, run over the dumped item layouts
-        // of all seven stand corpora that carry forms: for every item record
-        // holding exactly one space-`1` colour tuple whose native element's own
-        // scalar run writes exactly one `win:` value, the code and the name are
-        // forced on each other. The pairing produces six distinct codes with no
-        // ambiguity at all -- not one code maps to two names -- and it
-        // reproduces the four above, index for index. The two it adds are the
-        // ones the table did not carry, and each of them cost the element
-        // outright: ERP УХ
-        // `DataProcessors/АналитическийБланкСводнаяТаблица/Forms/
-        // ФормаНастройкиРасположенияИзмерений` writes
-        // `<BorderColor>win:ActiveTitleBar</BorderColor>` on three of its
-        // tables, and `DataProcessors/ДокументооборотСКонтролирующимиОрганами/
-        // Forms/ДиагностикаОтчетности_ГлавноеОкно` writes
-        // `<BorderColor>win:ScrollBar</BorderColor>` on its `НадписьОтправить`
-        // label decoration. Both codes are the Win32 system-colour index the
-        // other four already are (`COLOR_SCROLLBAR` 0, `COLOR_ACTIVECAPTION` 2,
-        // `COLOR_MENU` 4, `COLOR_GRAYTEXT` 17, `COLOR_BTNTEXT` 18,
-        // `COLOR_3DDKSHADOW` 21).
-        0 => Some("win:ScrollBar"),      // 1
-        2 => Some("win:ActiveTitleBar"), // 3
-        _ => None,
-    }
-}
-
-/// Web-palette entries of colour space `2`.
-///
-/// The forms corpus exercises fourteen palette indexes the shared style table
-/// does not carry, and one -- 31 -- where the platform's own form export
-/// contradicts it: the shared table reads 31 as `DarkGreen`, a value it already
-/// gives 27, while the native dump writes `DarkOrange` for it. On the remaining
-/// eight indexes both cover the two agree exactly, so the shared table stays
-/// the fallback and this one carries the form evidence in front of it.
-///
-/// Five more indexes come from a join of the dumped layouts of all eight stand
-/// corpora to the platform's own elements: for every item record that holds
-/// exactly one space-`2` colour tuple and whose native element writes exactly
-/// one `web:` value, the code and the name are forced on each other. That
-/// pairing produces 32 distinct codes with no ambiguity at all -- not one code
-/// maps to two names -- and it reproduces every one of the 27 codes the two
-/// existing tables already answer, index for index, including the `31`
-/// override. The five it adds are the ones neither table carried:
-/// `14`/`91`/`106`/`122`/`132`. An unmapped code declines the whole colour, so
-/// each of them cost the element outright.
-fn form_control_web_color_name(code: i32) -> Option<&'static str> {
-    match code {
-        1 => Some("web:AliceBlue"),       // 6
-        6 => Some("web:Beige"),           // 7
-        14 => Some("web:CadetBlue"),      // 1
-        30 => Some("web:DarkOliveGreen"), // 3
-        31 => Some("web:DarkOrange"),     // 2
-        41 => Some("web:DeepSkyBlue"),    // 1
-        42 => Some("web:DimGray"),        // 22
-        43 => Some("web:DodgerBlue"),     // 1
-        57 => Some("web:IndianRed"),      // 1
-        70 => Some("web:LightGreen"),     // 15
-        75 => Some("web:LightSkyBlue"),   // 1
-        // Монитор `DataProcessors/НастройкаМониторинг/Forms/Форма`.
-        81 => Some("web:LimeGreen"),
-        91 => Some("web:MediumSeaGreen"), // 6
-        // 1C:Документооборот `Documents/Отсутствие/Forms/ФормаДокумента`
-        // `ЗаместителиТекст` holds `{3,2,{125}}` and writes `web:Seagreen`.
-        125 => Some("web:Seagreen"),
-        100 => Some("web:NavajoWhite"), // 2
-        106 => Some("web:OrangeRed"),   // 2
-        109 => Some("web:PaleGreen"),   // 5
-        115 => Some("web:Pink"),        // 4
-        122 => Some("web:SaddleBrown"), // 20
-        132 => Some("web:Snow"),        // 2
-        143 => Some("web:White"),       // 12
-        // Three codes the same join names that neither this table nor the
-        // shared style palette behind it answers. Re-run over the dumped item
-        // layouts of all seven stand corpora that carry forms, item by item
-        // rather than file by file, the pairing produces 46 distinct codes with
-        // no ambiguity, reproduces every code the two tables already answer --
-        // 43 of them, index for index, including the `31` override -- and
-        // leaves exactly these three unanswered. Each cost the element
-        // outright: ERP УХ
-        // `DataProcessors/ДокументооборотСКонтролирующимиОрганами/Forms/
-        // Мастер_ПаспортныеДанные` writes `<TextColor>web:LightSalmon</...>` on
-        // its `КраснаяРазделительнаяЛиния` label decoration and
-        // `<BorderColor>web:LightSalmon</...>` on its `Силуэт` picture
-        // decoration; `DataProcessors/АналитическийБланкСводнаяТаблица/Forms/
-        // ФормаМакетаСводнаяТаблица` writes `web:Lime`; and
-        // `Documents/ЗаказНаПроизводство2_2/Forms/ФормаДокумента` writes
-        // `web:PapayaWhip`.
-        73 => Some("web:LightSalmon"), // 2
-        80 => Some("web:Lime"),        // 1
-        112 => Some("web:PapayaWhip"), // 2
-        _ => style_web_color_name(code),
     }
 }
 
@@ -20749,7 +20596,7 @@ pub(super) fn parse_form_font_style_ref(
         if code == 0 {
             return Some(code.to_string());
         }
-        return standard_style_item_for_code(code).map(|(_, name)| format!("style:{name}"));
+        return spellings::style_font(code);
     }
     if style_slot.first().map(|value| value.trim()) != Some("0") {
         return None;
@@ -39801,10 +39648,11 @@ fn form_planner_border_xml(name: &str, field: &str, indent: usize) -> Option<Str
     {
         return None;
     }
-    let style = form_chart_code(
-        fields.get(3)?,
-        &[("0", "WithoutBorder"), ("1", "Single"), ("200", "Double")],
-    )?;
+    // The platform's whole `ControlBorderType`, not the three members this
+    // reader used to know: the planner writer stores every one of them, and a
+    // code it cannot name drops the whole planner element.
+    let style =
+        ibcmd_1c_vocab::border::control_border_name(fields.get(3)?.trim().parse::<i64>().ok()?)?;
     let width = form_chart_integer(fields.get(4)?)?;
     Some(format!(
         "{tab}<pl:{name} width=\"{width}\">\r\n\

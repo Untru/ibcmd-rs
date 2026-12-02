@@ -1,8 +1,8 @@
 use ibcmd_edt::{
-    ConversionOptions, Project, ReaderLimits, edt_to_xml, read_directory_source, read_xml_source,
-    xml_to_edt,
+    ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_to_xml,
+    read_directory_source, read_xml_source, xml_to_edt,
 };
-use ibcmd_xml::source_tree::{SourceTree, publish_new_with_limits};
+use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree, publish_new_with_limits};
 fn options() -> ConversionOptions {
     ConversionOptions {
         edt_version: "2025.2.3".into(),
@@ -40,6 +40,196 @@ fn generated_project_uses_installed_edt_configuration_builders_and_natures() {
     assert!(configuration < xtext);
     assert!(text.contains("org.eclipse.xtext.ui.shared.xtextBuilder"));
     assert!(!text.contains("com.e1c.langtool"));
+}
+
+#[test]
+fn ordinary_edt_root_refuses_extension_nature_without_a_base_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let generated = xml_to_edt(&source(), &options()).unwrap().tree;
+    let tree = SourceTree::new(
+        generated
+            .entries()
+            .iter()
+            .filter(|entry| !entry.path().as_str().starts_with(".ibcmd-provenance/"))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let path = temp.path().join("edt");
+    publish_new_with_limits(&tree, &path, ReaderLimits::default()).unwrap();
+    let descriptor = path.join(".project");
+    let original = std::fs::read_to_string(&descriptor).unwrap();
+    std::fs::write(
+        &descriptor,
+        original.replace("V8ConfigurationNature", "V8ExtensionNature"),
+    )
+    .unwrap();
+    assert_eclipse_nature_mismatch(&path);
+}
+
+fn assert_eclipse_nature_mismatch(path: &std::path::Path) {
+    let tree = read_xml_source(path, ReaderLimits::default()).unwrap();
+    let Err(memory) = edt_to_xml(&Project::from_tree(tree).unwrap(), &options()) else {
+        panic!("in-memory conversion accepted a mismatched Eclipse nature");
+    };
+    let Err(directory) = read_directory_source(path).unwrap().edt_to_xml(&options()) else {
+        panic!("directory conversion accepted a mismatched Eclipse nature");
+    };
+    for error in [memory, directory] {
+        assert!(
+            error.to_string().contains("Eclipse project nature"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn native_edt_default_script_and_extension_manifest_are_checked_in_both_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let generated = xml_to_edt(&source(), &options()).unwrap().tree;
+    let stripped = SourceTree::new(
+        generated
+            .entries()
+            .iter()
+            .filter(|entry| !entry.path().as_str().starts_with(".ibcmd-provenance/"))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let path = temp.path().join("edt");
+    publish_new_with_limits(&stripped, &path, ReaderLimits::default()).unwrap();
+    let descriptor = path.join("src/Configuration/Configuration.mdo");
+    let source_text = std::fs::read_to_string(&descriptor).unwrap();
+    let sparse_source = source_text
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_start().starts_with("<scriptVariant>"))
+        .collect::<String>();
+    std::fs::write(descriptor, &sparse_source).unwrap();
+    let read_memory =
+        || Project::from_tree(read_xml_source(&path, ReaderLimits::default()).unwrap()).unwrap();
+    let memory = edt_to_xml(&read_memory(), &options()).unwrap().tree;
+    let directory = read_directory_source(&path)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    let output = temp.path().join("out");
+    directory.publish_new(&output).unwrap();
+    assert_eq!(
+        memory,
+        read_xml_source(&output, ReaderLimits::default()).unwrap()
+    );
+    let config = memory
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Configuration.xml")
+        .unwrap();
+    assert!(
+        std::str::from_utf8(config.bytes())
+            .unwrap()
+            .contains("<ScriptVariant>English</ScriptVariant>")
+    );
+
+    let manifest = path.join("DT-INF/PROJECT.PMF");
+    let base = std::fs::read_to_string(&manifest).unwrap();
+    for (field, expected) in [
+        (
+            "Base-Project: Base\n",
+            "requires an extension configuration root",
+        ),
+        ("Base-Project: \n", "empty Base-Project"),
+        (
+            "Base-Project: Base\nBase-Project: Other\n",
+            "duplicate Base-Project",
+        ),
+    ] {
+        std::fs::write(&manifest, format!("{base}\n{field}")).unwrap();
+        let memory_error = edt_to_xml(&read_memory(), &options()).err().unwrap();
+        let directory_error = read_directory_source(&path)
+            .unwrap()
+            .edt_to_xml(&options())
+            .err()
+            .unwrap();
+        assert!(
+            memory_error.to_string().contains(expected),
+            "{memory_error}"
+        );
+        assert!(
+            directory_error.to_string().contains(expected),
+            "{directory_error}"
+        );
+    }
+}
+
+#[test]
+fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("edt");
+    let source = project.join("src/Configuration");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir(project.join("DT-INF")).unwrap();
+    std::fs::write(
+        source.join("Configuration.mdo"),
+        include_bytes!("fixtures/bound-language/Configuration.mdo"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("DT-INF/PROJECT.PMF"),
+        b"Base-Project: ExtensionBase\nRuntime-Version: 8.5.1\nManifest-Version: 1.0\n",
+    )
+    .unwrap();
+    let controls = "<projectDescription><name>TranslationProbe</name><buildSpec><buildCommand><name>org.eclipse.xtext.ui.shared.xtextBuilder</name></buildCommand></buildSpec><natures><nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature><nature>org.eclipse.xtext.ui.shared.xtextNature</nature></natures></projectDescription>";
+    std::fs::write(project.join(".project"), controls).unwrap();
+
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    let memory = edt_to_xml(&input, &options()).unwrap().tree;
+    let directory = read_directory_source(&project)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    assert_eq!(
+        memory,
+        read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap()
+    );
+    let Err(memory_reverse) = xml_to_edt(&memory, &options()) else {
+        panic!("in-memory reverse conversion accepted an extension");
+    };
+    let Err(directory_reverse) = read_directory_source(directory.stage_root())
+        .unwrap()
+        .xml_to_edt(&options())
+    else {
+        panic!("directory reverse conversion accepted an extension");
+    };
+    for error in [memory_reverse, directory_reverse] {
+        assert!(
+            error
+                .to_string()
+                .contains("XML to EDT extension conversion is unsupported"),
+            "{error}"
+        );
+    }
+    let language = memory
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Languages/Русский.xml")
+        .unwrap();
+    let language = std::str::from_utf8(language.bytes()).unwrap();
+    assert!(language.contains(r#"<Language uuid="a64183e6-bc97-40b6-adb7-d34642ec4698">"#));
+    assert!(language.contains("<ExtendedConfigurationObject>5e1de031-9c61-47ac-b146-9c87c0df392f</ExtendedConfigurationObject>"));
+    std::fs::write(
+        project.join(".project"),
+        controls.replace("V8ExtensionNature", "V8ConfigurationNature"),
+    )
+    .unwrap();
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    assert!(edt_to_xml(&input, &options()).is_ok());
+    assert!(
+        read_directory_source(&project)
+            .unwrap()
+            .edt_to_xml(&options())
+            .is_ok()
+    );
 }
 #[test]
 fn disk_and_memory_both_routes_have_identical_outputs_models_and_accounting() {
@@ -97,6 +287,62 @@ fn disk_and_memory_both_routes_have_identical_outputs_models_and_accounting() {
     );
     assert!(returned.publish_new(&xml).is_err());
 }
+#[test]
+fn translation_storage_order_is_preserved_in_edt_without_changing_designer_conversion() {
+    let root = tempfile::tempdir().unwrap();
+    let original = source();
+    let generated = xml_to_edt(&original, &options()).unwrap().tree;
+    let settings = SourceEntry::from_bytes(
+        SourcePath::new(TRANSLATION_STORAGES_PATH).unwrap(),
+        b"read: [context:interface]\n".to_vec(),
+    )
+    .unwrap();
+    for retained in [true, false] {
+        let edt = root.path().join(format!("edt-{retained}"));
+        let xml = root.path().join(format!("xml-{retained}"));
+        let entries: Vec<_> = generated
+            .entries()
+            .iter()
+            .filter(|entry| retained || !entry.path().as_str().starts_with(".ibcmd-provenance/"))
+            .cloned()
+            .collect();
+        let baseline = edt_to_xml(
+            &Project::from_tree(SourceTree::new(entries.clone()).unwrap()).unwrap(),
+            &options(),
+        )
+        .unwrap();
+        let tree =
+            SourceTree::new(entries.into_iter().chain([settings.clone()]).collect()).unwrap();
+        let memory = edt_to_xml(&Project::from_tree(tree.clone()).unwrap(), &options()).unwrap();
+        assert_eq!(memory.tree, baseline.tree);
+        publish_new_with_limits(&tree, &edt, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&edt)
+            .unwrap()
+            .edt_to_xml(&options())
+            .unwrap();
+        assert!(
+            disk.accounting
+                .iter()
+                .any(|file| file.path == TRANSLATION_STORAGES_PATH)
+        );
+        assert!(
+            memory
+                .accounting
+                .iter()
+                .any(|file| file.path.as_str() == TRANSLATION_STORAGES_PATH)
+        );
+        disk.publish_new(&xml).unwrap();
+        assert_eq!(
+            read_xml_source(&xml, ReaderLimits::default()).unwrap(),
+            baseline.tree
+        );
+        assert_eq!(
+            std::fs::read(edt.join(TRANSLATION_STORAGES_PATH)).unwrap(),
+            settings.bytes()
+        );
+    }
+}
+
 #[test]
 fn stripped_provenance_disk_route_matches_the_public_typed_memory_route() {
     let root = tempfile::tempdir().unwrap();

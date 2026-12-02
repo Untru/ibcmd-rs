@@ -1637,6 +1637,8 @@ pub fn empty_stage_summary(report: &EmptyStageAuditReport) -> String {
 /// ConfigSave through the bulk path, with no read of the target's Config.
 pub(super) fn stage_source_objects_base_free(
     args: &MssqlStageSourceObjectsArgs,
+    sql_override: Option<crate::sql::SqlExec>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
     if !args.replace_config_save {
@@ -1720,6 +1722,8 @@ pub(super) fn stage_source_objects_base_free(
     // a missing password stops the stage before any file is written.
     let sql = if args.script_only {
         None
+    } else if let Some(sql) = sql_override {
+        Some(sql)
     } else {
         Some(super::source_stage_sql(args)?)
     };
@@ -1747,13 +1751,14 @@ pub(super) fn stage_source_objects_base_free(
     }
     fs::write(&prepare_path, build_bulk_stage_prepare_sql(&table))
         .with_context(|| format!("failed to write {}", prepare_path.display()))?;
+    let statements = build_base_free_bulk_stage_apply_sql(
+        &args.database,
+        &table,
+        super::bulk_stage_part_count(&bulk),
+    );
     fs::write(
         &apply_path,
-        build_base_free_bulk_stage_apply_sql(
-            &args.database,
-            &table,
-            super::bulk_stage_part_count(&bulk),
-        ),
+        super::import_guard::protect(snapshot, &args.database, &table, &bulk, statements)?,
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
 

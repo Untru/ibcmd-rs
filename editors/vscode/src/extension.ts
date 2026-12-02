@@ -14,6 +14,28 @@ import { ObjectView } from "./object-view";
 
 const PROTOCOL_VERSION = "1.4";
 
+interface TranslationProfile {
+  id: string;
+  sourceRoot: string;
+  targetLanguages: string[];
+  mode: "interface" | "model";
+}
+
+interface TranslationEntry {
+  location: {
+    owner: string;
+    resource: string;
+    key?: string;
+    source_path: string;
+    line?: number;
+  };
+  status: string;
+  source?: string;
+  previous?: string;
+  value?: string;
+  detail?: string;
+}
+
 export function secretKey(folder: string, id: string, user: string): string {
   return `ibcmd:${JSON.stringify([folder, id, user])}`;
 }
@@ -517,6 +539,110 @@ export async function activate(context: vscode.ExtensionContext) {
     }
   }
   const commands: Record<string, (...args: any[]) => Promise<void>> = {
+    "ibcmd.translationPreview": async () => {
+      const workspace = await chooseFolder();
+      if (!workspace) return;
+      const rpc = await start(workspace);
+      try {
+        const { profiles }: { profiles: TranslationProfile[] } =
+          await rpc.request("translation/list");
+        if (!profiles.length) {
+          void vscode.window.showInformationMessage(
+            "Добавьте профиль [[translation]] в ibcmd-rs.toml.",
+          );
+          return;
+        }
+        const selection = await vscode.window.showQuickPick(
+          profiles.map((profile) => ({
+            label: profile.id,
+            description: profile.mode === "model" ? "Модель" : "Интерфейс",
+            detail: profile.sourceRoot,
+            profile,
+          })),
+          { placeHolder: "Выберите проект перевода" },
+        );
+        if (!selection) return;
+        const profile = selection.profile;
+        const targetLanguage = await vscode.window.showQuickPick(
+          profile.targetLanguages,
+          { placeHolder: "Выберите целевой язык" },
+        );
+        if (!targetLanguage) return;
+        const result: {
+          inventory: {
+            entries: TranslationEntry[];
+            interface_parts?: Record<string, ("captions" | "nstr")[]>;
+          };
+          sourceRoots: Record<string, string>;
+        } = await rpc.request("translation/preview", {
+          profile: profile.id,
+          targetLanguage,
+        });
+        const parts =
+          result.inventory.interface_parts?.[targetLanguage.toLowerCase()];
+        const partsLabel = parts
+          ?.map((part) => (part === "captions" ? "Подписи" : "Строки НСтр"))
+          .join(" · ");
+        if (!result.inventory.entries.length) {
+          void vscode.window.showInformationMessage(
+            partsLabel
+              ? `Нет элементов перевода в настроенной области (${partsLabel}).`
+              : "Нет элементов перевода в настроенной области.",
+          );
+          return;
+        }
+        const selected = await vscode.window.showQuickPick(
+          result.inventory.entries.map((entry) => ({
+            label: [entry.location.resource, entry.location.key]
+              .filter(Boolean)
+              .join(" · "),
+            description: entry.status,
+            detail:
+              entry.detail ??
+              [entry.previous ?? entry.source, entry.value]
+                .filter((value) => value !== null && value !== undefined)
+                .join(" → "),
+            entry,
+          })),
+          {
+            title: partsLabel,
+            placeHolder: "Изменения, пропуски и конфликты перевода",
+            matchOnDescription: true,
+            matchOnDetail: true,
+          },
+        );
+        if (!selected) return;
+        const location = selected.entry.location;
+        const sourceRoot = Object.hasOwn(result.sourceRoots, location.owner)
+          ? result.sourceRoots[location.owner]
+          : undefined;
+        if (!sourceRoot) throw new Error("Unknown translation source owner");
+        const absolute = path.resolve(sourceRoot, location.source_path);
+        const relative = path.relative(sourceRoot, absolute);
+        if (
+          !relative ||
+          path.isAbsolute(location.source_path) ||
+          path.isAbsolute(relative) ||
+          relative === ".." ||
+          relative.startsWith(`..${path.sep}`)
+        )
+          throw new Error("Invalid translation source location");
+        const document = await vscode.workspace.openTextDocument(
+          vscode.Uri.file(absolute),
+        );
+        const line = Math.min(
+          Math.max(0, (location.line ?? 1) - 1),
+          document.lineCount - 1,
+        );
+        const position = new vscode.Position(line, 0);
+        await vscode.window.showTextDocument(document, {
+          selection: new vscode.Range(position, position),
+          preview: true,
+        });
+      } finally {
+        await rpc.dispose();
+      }
+    },
     "ibcmd.apply": async () => {
       const rpc = client,
         f = folder,

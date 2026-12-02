@@ -58,7 +58,11 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
             } else {
                 Vec::new()
             };
-            bytes.extend_from_slice(text.as_bytes());
+            if cfg!(windows) && request.out.is_some() {
+                bytes.extend_from_slice(text.replace('\n', "\r\n").as_bytes());
+            } else {
+                bytes.extend_from_slice(text.as_bytes());
+            }
             bytes
         };
         if let Some(out) = &request.out {
@@ -82,7 +86,7 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
             }
         } else {
             let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-            std::io::stdout().lock().write_all(bytes)?;
+            write_stdout_payload(bytes)?;
         }
         Ok(())
     })();
@@ -136,6 +140,69 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
             exit_code
         }
     }
+}
+
+#[cfg(not(windows))]
+fn write_stdout_payload(bytes: &[u8]) -> Result<()> {
+    std::io::stdout().lock().write_all(bytes)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_stdout_payload(bytes: &[u8]) -> Result<()> {
+    use std::io::IsTerminal;
+    use windows_sys::Win32::{Globalization::CP_UTF8, System::Console::GetConsoleOutputCP};
+
+    // Native writes through a Windows text stream. This includes the CRLF
+    // already embedded in the info XML, producing CRCRLF on redirected stdout.
+    let text = std::str::from_utf8(bytes)?.replace('\n', "\r\n");
+    let mut stdout = std::io::stdout().lock();
+    // Rust writes UTF-8 directly to a console using its Unicode API. Only a
+    // redirected byte stream needs conversion to the attached console's page.
+    let code_page = unsafe { GetConsoleOutputCP() };
+    if stdout.is_terminal() || code_page == 0 || code_page == CP_UTF8 || text.is_empty() {
+        stdout.write_all(text.as_bytes())?;
+    } else {
+        stdout.write_all(&encode_code_page(&text, code_page)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn encode_code_page(text: &str, code_page: u32) -> Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Globalization::WideCharToMultiByte;
+
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let input_len = i32::try_from(utf16.len())?;
+    let convert = |output, output_len| unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            utf16.as_ptr(),
+            input_len,
+            output,
+            output_len,
+            null(),
+            null_mut(),
+        )
+    };
+    let required = convert(null_mut(), 0);
+    if required == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut bytes = vec![0; usize::try_from(required)?];
+    if convert(bytes.as_mut_ptr(), required) == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cyrillic_query_payload_uses_the_console_code_page() {
+    let bytes = encode_code_page("Файловая\r\n", 866).unwrap();
+    assert_eq!(bytes, b"\x94\xa0\xa9\xab\xae\xa2\xa0\xef\r\n");
 }
 
 /// A query destination is explicitly selected by the caller. Resolve directory
