@@ -33,6 +33,21 @@ Retained complete File native evidence (SHA-256):
 
 `17d3fe6a193ce09afb34f8459718b305e1b874d22314d73b7d7a471df9c649be`.
 
+The independent complete public Coverage cache census additionally binds all
+13 actual Enum objects (six on 8.3.27, seven on 8.5.1.1529) to their XML
+properties and raw native records. For each object the registry's first
+flag is zero and its second flag equals UseStandardCommands; HelpProps
+emits the QuickChoice boolean property 10 only when enabled, followed by
+the Ref property 3. This includes explicit disabled QuickChoice and enabled
+standard-command variants and the 8.5 color-bearing value. The census
+receipt SHA-256 is
+`c018073fce536fd8ec8590685ca91a3821974865839b7f083a639f462489985f`.
+Initial Enum TypeIndex uses Ref/Manager/List slots 0/1/2 in the descriptor
+generated-pair order. Native XDTO puts the enum `AnyMDEnum` value-type
+blocks after Catalog and Document reference lines but before their
+object/section blocks, starting with the empty enumeration and then
+every value in descriptor order.
+
 Independent SQL native import/load → apply → repeat on the same generated
 empty and nonempty enums also established identical reference bytes and
 ordinal values on both PostgreSQL and MSSQL profiles. PostgreSQL uses
@@ -155,3 +170,17 @@ two applicable SQL profile pairs also checked: all exact. Receipt SHA-256
 This is not a public Enum-apply success: the metadata/service traversal,
 three backend publication consumers, durable recovery integration and
 root-level verification are still required. No acceptance task is closed.
+
+The initial-only enum cache codecs also have independent native-wire
+measurements. Rebuilt `HelpProps::enum_entry` and `enum_type_slots` from
+the actual descriptor on six immutable native File snapshots (both full
+combined Coverage configurations, both enum-only and both mixed); all 21
+entries equalled the native typed entries, including QuickChoice true and
+false. The two full Coverage snapshots cover 6 and 7 enums respectively.
+Receipt SHA-256 `bc8a4ba8d59d1653657f230c889855994ab38cf453159bd6a228614a18dc25ed`.
+The initial XDTO EnumRef block unit test reproduces the complete mixed
+native inflated XDTO SI on both profiles (1,121 bytes; SHA-256
+`457b7b9778f2bb65291df3f6234b1c768eccb6fc0aa4e9d416f8e1a149c87125`),
+alongside negative identity and value-order checks. Incremental XDTO
+generation remains unchanged. Complete initial registry traversal and
+backend publication are still separate requirements.

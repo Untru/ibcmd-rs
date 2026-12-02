@@ -10,6 +10,7 @@ pub const COMMON_PICTURE_KIND: &str = "CommonPicture";
 pub const COMMON_FORM_KIND: &str = "CommonForm";
 pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
+pub const ENUM_KIND: &str = "Enum";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";
 

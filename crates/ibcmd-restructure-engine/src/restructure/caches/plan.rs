@@ -66,6 +66,41 @@ pub fn reference_type_slots(facts: &ObjectFacts) -> Result<Vec<TypeSlot>> {
         .collect()
 }
 
+/// Native enumeration TypeIndex categories follow the schema-declared
+/// generated pair order: Ref, Manager, List (not reference-object slots).
+pub fn enum_type_slots(facts: &ObjectFacts) -> Result<Vec<TypeSlot>> {
+    anyhow::ensure!(
+        facts.kind == ibcmd_restructure::service_cache::ENUM_KIND,
+        "not an enum descriptor"
+    );
+    anyhow::ensure!(
+        facts.generated.len() == 3,
+        "unexpected enum generated type count"
+    );
+    let expected = ["Ref", "Manager", "List"];
+    let mut identities = std::collections::BTreeSet::new();
+    let mut slots = Vec::with_capacity(expected.len());
+    for (index, (generated, category)) in facts.generated.iter().zip(expected).enumerate() {
+        anyhow::ensure!(
+            generated.category == category,
+            "unexpected enum generated type order"
+        );
+        for value in [&generated.type_id, &generated.value_id] {
+            let id = uuid::Uuid::parse_str(value)?;
+            anyhow::ensure!(
+                !id.is_nil() && identities.insert(id),
+                "invalid or duplicate enum generated type identity"
+            );
+        }
+        slots.push(TypeSlot {
+            type_id: generated.type_id.clone(),
+            value_id: generated.value_id.clone(),
+            index: u32::try_from(index)?,
+        });
+    }
+    Ok(slots)
+}
+
 /// What a new catalog or document needs besides its own row.
 pub struct NewObject<'a> {
     /// `Catalog` or `Document`.
