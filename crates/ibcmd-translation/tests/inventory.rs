@@ -84,6 +84,50 @@ fn text_preview_shows_source_target_diff_and_dictionary_provenance() {
 }
 
 #[test]
+fn text_preview_keeps_multiline_keys_and_diagnostics_on_one_line() {
+    use ibcmd_translation::{Inventory, PreviewEntry, TranslationLocation};
+
+    let tree = SourceTree::new(vec![entry(
+        "CommonModules/Orders/Ext/Module.bsl",
+        "Function Caption()\n Return NStr(\"en='Order\n|line'\");\nEndFunction\n",
+    )])
+    .unwrap();
+    let mut options = interface_options(TranslationSourceFormat::DesignerXml);
+    options.target_languages = &["ro"];
+    let mut report = preview(&tree, &[], &options).unwrap();
+    report.entries.push(PreviewEntry {
+        location: TranslationLocation {
+            owner: "Main".into(),
+            resource: "CommonModules/Outside".into(),
+            key: None,
+            source_path: "CommonModules/Outside/Ext/Module.bsl".into(),
+            line: None,
+        },
+        target_language: Some("en".into()),
+        source: None,
+        previous: None,
+        value: None,
+        status: PreviewStatus::PublicationBlocked,
+        dictionary: Vec::new(),
+        detail: Some("affected module is outside requested scope".into()),
+    });
+
+    let display = Inventory {
+        entries: report.entries,
+        interface_parts: None,
+    }
+    .to_string();
+    let rows: Vec<_> = display.lines().collect();
+    assert_eq!(rows.len(), 2, "{display}");
+    assert!(rows[0].contains(r"Method.Caption.NStr.Order\nline.Lines"));
+    assert!(rows[0].contains(r#"source "Order\nline" target <missing>"#));
+    assert_eq!(
+        rows[1],
+        "PublicationBlocked Main CommonModules/Outside (CommonModules/Outside/Ext/Module.bsl) \
+         [en] (affected module is outside requested scope)"
+    );
+}
+#[test]
 fn duplicate_source_text_has_the_same_distinct_addresses_on_both_formats() {
     let module_id = "70254fa6-f489-4be2-b536-5635fbfc7c50";
     let second_id = "e88e30cd-16f4-4f75-a26e-d40c2c040166";

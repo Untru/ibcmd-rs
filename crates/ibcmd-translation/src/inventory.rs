@@ -111,7 +111,7 @@ impl fmt::Display for Inventory {
                 entry.status, entry.location.owner, entry.location.resource
             )?;
             if let Some(key) = &entry.location.key {
-                write!(f, " {key}")?;
+                write!(f, " {}", key.escape_debug())?;
             }
             write!(f, " ({}", entry.location.source_path)?;
             if let Some(line) = &entry.location.line {
@@ -126,7 +126,7 @@ impl fmt::Display for Inventory {
             }
             if let Some(previous) = &entry.previous {
                 write!(f, " target {previous:?}")?;
-            } else if entry.target_language.is_some() || entry.value.is_some() {
+            } else if entry.source.is_some() || entry.value.is_some() {
                 write!(f, " target <missing>")?;
             }
             if let Some(value) = &entry.value {
