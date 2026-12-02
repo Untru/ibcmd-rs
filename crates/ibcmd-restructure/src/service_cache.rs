@@ -154,6 +154,9 @@ pub const EMPTY_CACHE_LAYOUTS: &[EmptyCacheLayout] = &[
 
 /// The initial platform type sets. Each starts as an empty Pattern; families
 /// populate the corresponding sets when their generated types are admitted.
+/// The global reference set; defined-type patterns follow it during first apply.
+pub const ALL_REFERENCE_TYPE_SET: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
+
 pub const TYPE_SET_ORDER: &[&str] = &[
     "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
     "e2cb8e3e-31d7-4ebb-8cd2-3187c9586dce",
@@ -176,7 +179,7 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "725c537f-a2e4-4714-85c4-77a4e36fb9eb",
     "0a52f9de-73ea-4507-81e8-66217bead73a",
     "b07cb0a1-1ca9-4efd-8824-140e7c7fe683",
-    "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63",
+    ALL_REFERENCE_TYPE_SET,
     "593cd424-0877-470d-91f9-b90a982059b4",
     "58624d2c-d2af-4161-bd55-e2c2e2f2c0e6",
     "7d1d8e6f-ac14-4591-9de5-ac13d7220fa9",

@@ -20,6 +20,8 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::service_cache::WebSocketClientLayout;
 
+use super::generated_types;
+
 pub(super) fn admitted(kind: &str) -> bool {
     matches!(
         kind,
@@ -43,6 +45,16 @@ struct Candidate {
     tree: Brace,
     path: PathBuf,
     xml: Arc<Vec<u8>>,
+    generated: Option<generated_types::Generated>,
+}
+
+pub(super) struct VerifiedDescriptor {
+    pub header: Header,
+    pub generated: Option<generated_types::Generated>,
+}
+
+pub(super) fn verified_kind(kind: &str) -> bool {
+    admitted(kind) || generated_types::Family::of_kind(kind).is_some()
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -55,14 +67,14 @@ pub(super) fn verify(
     children: &[(String, Vec<String>)],
     staged: &BTreeMap<String, &Vec<u8>>,
     context: &ExportContext,
-) -> Result<HashMap<String, Header>> {
+) -> Result<HashMap<String, VerifiedDescriptor>> {
     let mut total = 0usize;
     let mut candidate_count = 0usize;
     for (kind, objects) in children {
         total = total
             .checked_add(objects.len())
             .context("registry descriptor count is not representable")?;
-        if admitted(kind) {
+        if verified_kind(kind) {
             candidate_count = candidate_count
                 .checked_add(objects.len())
                 .context("registry-only descriptor count is not representable")?;
@@ -125,7 +137,7 @@ pub(super) fn verify(
             );
             let path = anchor.join(folder).join(format!("{}.xml", header.name));
             files.push((path.clone(), xml.clone()));
-            if admitted(kind) {
+            if verified_kind(kind) {
                 if kind == "PaletteColor" {
                     ensure!(
                         context.compat.since_8_5_1(),
@@ -134,12 +146,20 @@ pub(super) fn verify(
                 }
                 let identities = object_names(kind, &tree)?;
                 ensure!(
-                    identities.uuid == *object
-                        && identities.children.is_empty()
-                        && identities.types.is_empty()
-                        && identities.type_definition.is_none(),
-                    "registry-only descriptor has unrepresented children or generated types"
+                    identities.uuid == *object,
+                    "verified descriptor identity differs from owner"
                 );
+                let generated = if let Some(family) = generated_types::Family::of_kind(kind) {
+                    Some(generated_types::decode(family, identities)?)
+                } else {
+                    ensure!(
+                        identities.children.is_empty()
+                            && identities.types.is_empty()
+                            && identities.type_definition.is_none(),
+                        "registry-only descriptor has unrepresented children or generated types"
+                    );
+                    None
+                };
                 ensure!(
                     element
                         .child("ChildObjects")
@@ -152,6 +172,7 @@ pub(super) fn verify(
                     tree,
                     path,
                     xml,
+                    generated,
                 });
             }
         }
@@ -174,8 +195,17 @@ pub(super) fn verify(
             "registry-only {} has an unrepresented stored descriptor field or layout",
             candidate.kind
         );
+        let identity = header.uuid.clone();
         ensure!(
-            headers.insert(header.uuid.clone(), header).is_none(),
+            headers
+                .insert(
+                    identity,
+                    VerifiedDescriptor {
+                        header,
+                        generated: candidate.generated
+                    }
+                )
+                .is_none(),
             "duplicate registry-only owner"
         );
     }

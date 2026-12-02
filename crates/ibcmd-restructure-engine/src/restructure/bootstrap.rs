@@ -6,6 +6,7 @@
 
 mod enumerations;
 mod forms;
+mod generated_types;
 mod owned_forms;
 mod physical;
 mod registry_only;
@@ -286,6 +287,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut common_resource_names = BTreeSet::new();
     let mut registry_only_headers =
         registry_only::verify(&root, &root_facts.children, &staged, &context)?;
+    let mut generated_owners = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -318,12 +320,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 LANGUAGE_KIND | COMMON_MODULE_KIND => {
                     (decoded_header(&kind, blob, &context)?, (0, 0))
                 }
-                kind if registry_only::admitted(kind) => (
-                    registry_only_headers
+                kind if registry_only::verified_kind(kind) => {
+                    let verified = registry_only_headers
                         .remove(&object)
-                        .context("registry-only owner lacks its verified descriptor")?,
-                    (0, 0),
-                ),
+                        .context("registry-only owner lacks its verified descriptor")?;
+                    if let Some(generated) = verified.generated {
+                        generated_owners.try_reserve(1)?;
+                        generated_owners.push(generated);
+                    }
+                    (verified.header, (0, 0))
+                }
                 COMMON_FORM_KIND => {
                     let form = forms::decode(blob, &context)?;
                     let result = (
@@ -462,6 +468,20 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             }
         }
     }
+    for generated in &generated_owners {
+        let owner = Uuid::parse_str(&generated.owner)?;
+        for id in [&generated.slot.type_id, &generated.slot.value_id] {
+            let id = Uuid::parse_str(id)?;
+            ensure!(
+                !registry_identities.contains(&id)
+                    && !declared_identities.contains(&id)
+                    && initial_type_owners
+                        .get(&id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for record in &records {
         ibcmd_metadata_model::metadata_model::common::validate_registry_identity(
             &record.name,
@@ -562,6 +582,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             root: &root,
             root_row: staged[configuration_rows::ROOT],
             enumerations: &enumerations,
+            generated_owners,
         },
         names,
         schema,

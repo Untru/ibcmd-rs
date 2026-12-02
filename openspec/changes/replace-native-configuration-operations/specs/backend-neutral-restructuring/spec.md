@@ -53,3 +53,28 @@ an incomplete plan. Unrepresented type syntax is not admitted by this rule.
 - **WHEN** the common lowerer expands that measured pattern grammar
 - **THEN** it SHALL return the complete ordered expansion, including repeated occurrences
 - **AND** a cyclic path SHALL be refused rather than recursively growing or emitting a partial pattern.
+
+### Requirement: Generate the measured initial descriptor-only type caches
+
+For an admitted initial DefinedType, SettingsStorage or WSReference descriptor,
+the initial planner SHALL bind the complete descriptor through the common
+closed source context and verify its generated type identities. It SHALL
+include that owner's native registry record, the category-specific generated
+TypeIndex entry and, for a DefinedType, its declared TypeSets pattern in native
+collection order. An unrepresented auxiliary asset, owned child, incompatible
+generated category or ambiguous type/value identity SHALL be refused before
+publication.
+
+#### Scenario: Catalog dependencies and mixed generated-type roots
+
+- **GIVEN** the measured 8.3.27 and 8.5.1 initial cohort of four DefinedType variants, SettingsStorage and WSReference with its catalog dependencies
+- **WHEN** the staged configuration is first applied
+- **THEN** its registry, TypeIndex and TypeSets SHALL match the native reference
+- **AND** each unchanged cache, the database schema, DBNames and initial data SHALL retain its independently planned contents.
+
+#### Scenario: A standalone generated type owner with no application tables
+
+- **GIVEN** an initial DefinedType-only or SettingsStorage-only configuration on either measured platform
+- **WHEN** the planner publishes its generated caches
+- **THEN** the native singleton constants name SHALL be reserved once in DBNames without introducing a physical table
+- **AND** a WSReference-only configuration SHALL retain the original DBNames allocation counter.

@@ -43,6 +43,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub root: &'a Brace,
     pub root_row: &'a [u8],
     pub enumerations: &'a [super::enumerations::Enumeration],
+    pub generated_owners: Vec<super::generated_types::Generated>,
 }
 
 pub(super) fn build(
@@ -57,6 +58,7 @@ pub(super) fn build(
         root,
         root_row,
         enumerations,
+        generated_owners,
     } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -68,7 +70,15 @@ pub(super) fn build(
         ..Default::default()
     };
     let created = create::find_created(&image)?;
+    let all = collections(root);
     if created.is_empty() && enumerations.is_empty() {
+        if !generated_owners.is_empty() {
+            let mut sections = Vec::new();
+            let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
+            super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+            service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
+            service.insert(rows::TYPE_SETS, sets.render());
+        }
         return Ok(PhysicalBootstrap {
             schema,
             names,
@@ -77,7 +87,6 @@ pub(super) fn build(
         });
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
-    let all = collections(root);
     let mut keyed = Vec::new();
     for mut item in created {
         consumed.account_for_physical(&mut item)?;
@@ -435,19 +444,8 @@ pub(super) fn build(
             }
         }
     }
-    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
-    let index = TypeIndex {
-        sections: section_order
-            .into_iter()
-            .map(|class| {
-                sections
-                    .iter()
-                    .find(|section| section.class == class)
-                    .expect("input section")
-                    .clone()
-            })
-            .collect(),
-    };
+    super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+    let index = ordered_type_index(sections)?;
     // Native inserts global type-pattern properties after the metadata walk.
     help.entries.extend(global_help);
     let help_order = iteration_order(help.entries.iter().map(|entry| entry.key.as_str()))?;
@@ -498,4 +496,20 @@ pub(super) fn build(
         tables,
         initial_rows,
     })
+}
+
+fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
+    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
+    let mut ordered = Vec::new();
+    ordered.try_reserve(section_order.len())?;
+    for class in section_order {
+        ordered.push(
+            sections
+                .iter()
+                .find(|section| section.class == class)
+                .context("missing initial type index section")?
+                .clone(),
+        );
+    }
+    Ok(TypeIndex { sections: ordered })
 }

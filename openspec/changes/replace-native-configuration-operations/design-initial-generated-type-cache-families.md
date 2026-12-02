@@ -37,3 +37,19 @@ the type sets contain the complete declared patterns under the DefinedType
 generated type identities in the root collection order, in the measured
 position after the all-reference global set. This is a separate publication
 increment, not an admission of the other families or their auxiliary assets.
+
+Independent standalone controls without any application tables establish the
+additional `DBNames` rule. A DefinedType-only or SettingsStorage-only
+configuration allocates the `Consts` singleton name once; WSReference-only
+does not. The equivalent combined type-only configuration reserves the same
+single identity, without adding a physical table or changing DBSchema. This
+was measured separately for all three families on both platforms (manifest
+`d3519749942cbd04622cebb8441d4047424406ae9dcd65ca8e7cd19770df53ca`), in addition
+to the four matched standalone cases (`9a25269a9bd3a7d9f11c2b7d773f678a7728dc0c79c18b2c37385e6ac5f09c0c`).
+
+The first 8.5 auxiliary control had a native malformed `versions` header
+(33 with 35 complete pairs). The independent exact-source recheck on a new
+database had a consistent 35/35 header (manifest
+`54466b6cb61a00f41503110feeee7c9164a34ddca2b546cae0123fb6c2bb763f`). The original
+invalid control is retained; the strict complete-version-inventory parser
+was not weakened.
