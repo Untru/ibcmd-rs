@@ -405,7 +405,6 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
         TranslationMode::Model => {
             let translated = translate_model(
                 args,
-                input.source_format,
                 report,
                 &tree,
                 base_owner.as_deref().zip(base.as_ref()),
@@ -533,7 +532,6 @@ fn check_inventory(
 
 fn translate_model(
     args: &TranslateArgs,
-    source_format: SourceFormat,
     report: &mut TranslationReport,
     tree: &SourceTree,
     base: Option<(&str, &SourceTree)>,
@@ -546,51 +544,6 @@ fn translate_model(
         .into_iter()
         .next()
         .context("model translation produced no source tree")
-}
-
-pub(crate) fn plan_model(
-    tree: &SourceTree,
-    base: Option<(&str, &SourceTree)>,
-    projects: &[DictionaryProject],
-    options: &PreviewOptions<'_>,
-) -> Result<(Inventory, Vec<SourceTree>)> {
-    let owner = options.owners[0];
-    let (inventory, outputs) = plan_model(tree, base, projects, options)?;
-    check_inventory(args, report, inventory, Some(owner))?;
-    let mut outputs = outputs.into_iter();
-    let translated = outputs
-        .next()
-        .context("model translation produced no source tree")?;
-    if !args.dry_run {
-        if let Some((_, base)) = base {
-            ensure!(
-                outputs.next().as_ref() == Some(base),
-                "model translation needs to modify --base, which is read-only"
-            );
-        }
-        if !options.scopes.is_empty() {
-            for entry in tree.entries() {
-                if entry.path().as_str() == source_format.root_descriptor() {
-                    continue;
-                }
-                let unchanged = translated
-                    .entries()
-                    .binary_search_by(|candidate| candidate.path().cmp(entry.path()))
-                    .ok()
-                    .is_some_and(|i| translated.entries()[i] == *entry);
-                ensure!(
-                    unchanged
-                        || in_scope(
-                            &model_resource(options.format, owner, entry.path())?,
-                            options.scopes
-                        ),
-                    "model translation needs to modify {} outside --scope",
-                    entry.path(),
-                );
-            }
-        }
-    }
-    Ok(translated)
 }
 
 pub(crate) fn plan_model(
