@@ -92,11 +92,24 @@ pub(super) fn bind(
             identities.uuid == id,
             "subsystem descriptor identity differs from declared row"
         );
+        // Names may themselves contain dots. Strip the exact owner scope
+        // rather than interpreting punctuation in a stored short name.
+        let scope = if parent == configuration {
+            format!("{SUBSYSTEM_KIND}.")
+        } else {
+            format!(
+                "{}.{}.",
+                context
+                    .names
+                    .name(&parent)
+                    .context("nested subsystem parent has no identity")?,
+                SUBSYSTEM_KIND
+            )
+        };
         let short = identities
             .full_name
-            .rsplit('.')
-            .next()
-            .context("subsystem name")?;
+            .strip_prefix(&scope)
+            .context("subsystem name does not belong to its parent scope")?;
         validate_registry_identity(short, &[])
             .with_context(|| format!("invalid subsystem identity {id}: {short}"))?;
         ensure!(

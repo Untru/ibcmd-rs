@@ -14,6 +14,7 @@ pub const ENUM_KIND: &str = "Enum";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";
 pub const SUBSYSTEM_KIND: &str = "Subsystem";
+pub const SUBSYSTEM_OWNER_SEPARATOR: &str = ".Subsystem.";
 
 /// Whether a row's kind is the configuration's own common-template family.
 #[must_use]
