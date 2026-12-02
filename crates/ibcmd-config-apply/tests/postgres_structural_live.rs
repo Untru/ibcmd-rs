@@ -9,7 +9,10 @@ use ibcmd_restructure::{
     schema::{DbSchema, PhysicalTable, SqlType, physical_tables},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
-use ibcmd_sql::sql::postgres::{PgClient, PgTarget, query_on};
+use ibcmd_sql::sql::{
+    SqlParam,
+    postgres::{PgClient, PgTarget, query_on},
+};
 #[path = "support/pg_recovery_fault.rs"]
 mod recovery_fault;
 fn query(client: &PgClient, sql: &str) -> Result<()> {
@@ -27,7 +30,7 @@ fn tables(bytes: &[u8]) -> Result<Vec<PhysicalTable>> {
     Ok(out)
 }
 fn physical(client: &PgClient) -> Result<Vec<String>> {
-    client.with_session(|c|{let mut out=Vec::new();query_on(c,"SELECT json_build_object('table',c.relname,'owner',c.relowner,'options',c.reloptions,'acl',c.relacl,'columns',(SELECT json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'notnull',a.attnotnull,'default',pg_get_expr(d.adbin,d.adrelid),'storage',a.attstorage,'comment',col_description(c.oid,a.attnum)) ORDER BY a.attnum) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),'indexes',(SELECT json_agg(pg_get_indexdef(i.indexrelid) ORDER BY ic.relname) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid),'constraints',(SELECT json_agg(json_build_object('name',k.conname,'definition',pg_get_constraintdef(k.oid)) ORDER BY k.conname) FROM pg_constraint k WHERE k.conrelid=c.oid))::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' ORDER BY c.relname",&[],&mut |mut row|{out.push(row.take_text(0)?);Ok(())})?;Ok(out)})
+    client.with_session(|c|{let mut out=Vec::new();query_on(c,"SELECT json_build_object('table',c.relname,'owner',c.relowner,'options',c.reloptions,'acl',c.relacl,'rowtype_comment',obj_description(c.reltype,'pg_type'),'columns',(SELECT json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'notnull',a.attnotnull,'default',pg_get_expr(d.adbin,d.adrelid),'storage',a.attstorage,'comment',col_description(c.oid,a.attnum)) ORDER BY a.attnum) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),'indexes',(SELECT json_agg(pg_get_indexdef(i.indexrelid) ORDER BY ic.relname) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid),'constraints',(SELECT json_agg(json_build_object('name',k.conname,'comment',obj_description(k.oid,'pg_constraint'),'definition',pg_get_constraintdef(k.oid)) ORDER BY k.conname) FROM pg_constraint k WHERE k.conrelid=c.oid))::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' ORDER BY c.relname",&[],&mut |mut row|{out.push(row.take_text(0)?);Ok(())})?;Ok(out)})
 }
 /// A physical sentinel proves all records are protected; it makes no claim
 /// about logical 1C object validity or populated Date/RV migration policy.
@@ -158,6 +161,38 @@ fn empty_structural_stage_publishes_and_recovers_exactly() -> Result<()> {
     ensure!(refused.err().is_some_and(|e| {
         format!("{e:#}").contains("unrepresented PostgreSQL physical properties")
     }));
+    let primary = client.with_session(|c| {
+        let mut names = Vec::new();
+        query_on(c, "SELECT conname::text FROM pg_constraint WHERE conrelid=to_regclass($1) AND contype='p'", &[SqlParam::Text(&relation)], &mut |mut row| { names.push(row.take_text(0)?); Ok(()) })?;
+        ensure!(names.len() == 1);
+        Ok(names.remove(0))
+    })?;
+    let array_type = client.with_session(|c| {
+        let mut names = Vec::new();
+        query_on(c, "SELECT t.typname::text FROM pg_type t JOIN pg_type r ON r.typarray=t.oid JOIN pg_class c ON c.reltype=r.oid WHERE c.oid=to_regclass($1)", &[SqlParam::Text(&relation)], &mut |mut row| { names.push(row.take_text(0)?); Ok(()) })?;
+        ensure!(names.len() == 1);
+        Ok(names.remove(0))
+    })?;
+    for target in [
+        format!("TYPE {relation}"),
+        format!("TYPE public.{}", quote(&array_type)),
+        format!("CONSTRAINT {} ON {relation}", quote(&primary)),
+    ] {
+        query(
+            &client,
+            &format!("COMMENT ON {target} IS 'owned automatic dependency extra'"),
+        )?;
+        let annotated = physical(&client)?;
+        let refused = postgres_apply::apply(&client, &options);
+        ensure!(
+            refused.is_err(),
+            "automatically dropped annotation was admitted: {target}"
+        );
+        ensure!(
+            client.with_session(read)?.fingerprint()? == before && physical(&client)? == annotated
+        );
+        query(&client, &format!("COMMENT ON {target} IS NULL"))?;
+    }
     query(
         &client,
         &format!("ALTER TABLE {relation} SET (fillfactor=70)"),
@@ -277,6 +312,12 @@ fn empty_structural_stage_publishes_and_recovers_exactly() -> Result<()> {
         &client,
         &format!("COMMENT ON COLUMN {relation}.\"_code\" IS NULL"),
     )?;
+    query(
+        &client,
+        &format!("COMMENT ON TYPE {relation} IS 'changed postimage type'"),
+    )?;
+    ensure!(postgres_apply::recover(&client, artifact).is_err());
+    query(&client, &format!("COMMENT ON TYPE {relation} IS NULL"))?;
     recovery_fault::interrupted_recovery(&target, artifact)?;
     ensure!(
         client.with_session(read)?.fingerprint()? == after

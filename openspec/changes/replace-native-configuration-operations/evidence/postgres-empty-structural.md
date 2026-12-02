@@ -30,7 +30,10 @@ witnesses, never SQL to execute. These distinctions follow PostgreSQL's primary
 catalog contracts: [pg_attribute](https://www.postgresql.org/docs/18/catalog-pg-attribute.html),
 [pg_index](https://www.postgresql.org/docs/18/catalog-pg-index.html),
 [pg_class](https://www.postgresql.org/docs/18/catalog-pg-class.html),
-[pg_constraint](https://www.postgresql.org/docs/18/catalog-pg-constraint.html) and
+[pg_constraint](https://www.postgresql.org/docs/18/catalog-pg-constraint.html),
+[pg_type](https://www.postgresql.org/docs/18/catalog-pg-type.html),
+[pg_description](https://www.postgresql.org/docs/18/catalog-pg-description.html),
+[pg_seclabel](https://www.postgresql.org/docs/18/catalog-pg-seclabel.html) and
 [ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html).
 
 Recovery v2 has an optional source-bound structural preimage and a complete
@@ -88,9 +91,14 @@ File or MSSQL. Structural removal/creation families and physical extras not
 admitted by the shared model remain refused or require further evidence.
 
 The additional widening, index-change and attribute-removal source variants
-were attempted on both profiles. All six strict `cf load --base` operations
-refused their Catalog XML round-trip before any target database was created,
-even after a canonical base-free compile/export of that catalog. The original
+were attempted on both profiles. Four widening/index strict `cf load --base`
+operations refused their Catalog XML round-trip; the two removals instead
+named the affected ListForm body XML. The removal source still referenced
+the deleted SortKey field, so its DataPath exported with an explicit unresolved
+`~` marker. That is a correct strict refusal of inconsistent edited context,
+not evidence of a lost structural removal operation. A coherent removal
+fixture is needed before backend measurement. All refused before any target database
+was created, even after a canonical base-free compile/export of the catalog. The original
 and canonical source, commands and refusal reports are retained separately.
 These are unresolved input-path cases; no source-verification guard was
 weakened, no raw descriptor overlay was substituted, and those user scenarios
@@ -100,3 +108,16 @@ The local immutable evidence manifest binds the binary SHA-256, the shared
 planner base, every changed production/test source and the exact command logs.
 The candidate was built from the disclosed staged change over that base; this
 branch predates the parent's separate compile-time build-info command.
+
+## Annotation-loss follow-up
+
+A fresh owned clone confirmed that automatically dropped comments on the
+table's composite type and primary-key constraint were initially admitted and
+lost. The regression test was observed red for the admitted type annotation.
+The strict witness now also binds the row and array composite types' owner,
+ACL, comments and security labels, and each constraint's comments/security
+labels. Such unrepresented annotations refuse before replacement. This adds
+no executable catalog SQL and changes no configuration or populated-data
+semantics. The follow-up has its own focused validation in the manifest; the
+preceding checkpoint's full root integration has 527 passing and three
+ignored tests.
