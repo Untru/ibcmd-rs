@@ -35,6 +35,12 @@
     "CovHybridUsualGroupTitleLevel2",
     "CovHybridUsualGroupTitleLevel4",
     "CovHybridVerticalSingle",
-    "configuration"
+    "configuration",
+    "CovHybridInputPictureExternalUser",
+    "CovHybridPictureAppearanceUpArrowGray",
+    "CovHybridPictureChar",
+    "CovHybridPictureDontNotify",
+    "CovHybridPictureStartVideoconference",
+    "CovHybridPictureGrayedAll"
   ]
 }

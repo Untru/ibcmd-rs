@@ -5204,6 +5204,8 @@ mod native_font_tests {
             (1, "OEMFixedFont"),
             (0, "DefaultGUIFont"),
             (2, "ANSIFixedFont"),
+            (3, "ANSIVariableFont"),
+            (4, "SystemFont"),
         ] {
             let font = parse_moxel_font(
                 &format!("{{7,1,3,{{{code}}},120,\"Arial\",1,100}}"),
@@ -5220,6 +5222,16 @@ mod native_font_tests {
                     )
                 );
             }
+        }
+        for (code, name) in [
+            ("0", "DefaultGUIFont"),
+            ("1", "OEMFixedFont"),
+            ("2", "ANSIFixedFont"),
+            ("3", "ANSIVariableFont"),
+            ("4", "SystemFont"),
+        ] {
+            assert_eq!(moxel_system_font_index(&format!("sys:{name}")), Some(code));
+            assert_eq!(moxel_system_font_index(name), Some(code));
         }
         let font = parse_moxel_font("{7,3,2,90,1,100}", &BTreeMap::new()).unwrap();
         let mut output = String::new();
@@ -5298,14 +5310,31 @@ pub fn with_v85_style_fonts_by_code(
     xml
 }
 
+/// System fonts a Windows-font descriptor can name by index, and the index the
+/// platform stores. `ANSIVariableFont` (3) and `SystemFont` (4) are measured on
+/// the platform's own matrix probes: 8.3.27.2214 stores `{3}` / `{4}` and
+/// exports the names back.
+const MOXEL_SYSTEM_FONTS: &[(&str, &str)] = &[
+    ("0", "DefaultGUIFont"),
+    ("1", "OEMFixedFont"),
+    ("2", "ANSIFixedFont"),
+    ("3", "ANSIVariableFont"),
+    ("4", "SystemFont"),
+];
+
 /// System fonts a Windows-font descriptor can name by index.
-fn moxel_system_font_ref(index: &str) -> Option<&'static str> {
-    match index {
-        "0" => Some("sys:DefaultGUIFont"),
-        "1" => Some("sys:OEMFixedFont"),
-        "2" => Some("sys:ANSIFixedFont"),
-        _ => None,
-    }
+fn moxel_system_font_ref(index: &str) -> Option<String> {
+    MOXEL_SYSTEM_FONTS
+        .iter()
+        .find_map(|(code, name)| (*code == index).then(|| format!("sys:{name}")))
+}
+
+/// The stored index of a system font a Windows-font descriptor names.
+pub fn moxel_system_font_index(reference: &str) -> Option<&'static str> {
+    let name = reference.strip_prefix("sys:").unwrap_or(reference);
+    MOXEL_SYSTEM_FONTS
+        .iter()
+        .find_map(|(code, candidate)| (*candidate == name).then_some(*code))
 }
 
 pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelFont> {
