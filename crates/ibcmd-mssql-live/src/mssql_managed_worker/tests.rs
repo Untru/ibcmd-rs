@@ -11,6 +11,7 @@ struct Host {
     load_error: bool,
     switch_error: bool,
     stop_error: bool,
+    observer_refusal: Option<&'static str>,
     cold_observations: Vec<bool>,
 }
 
@@ -40,6 +41,22 @@ impl OwnedRuntime for Host {
         self.effects.borrow_mut().push("turn_off");
         if self.switch_error {
             bail!("handoff command unknown");
+        }
+        Ok(())
+    }
+    fn observe_thin_client_before_commit(&mut self, _: &(Uuid, ProcessIdentity)) -> Result<()> {
+        if self.observer_refusal == Some("before") {
+            bail!("original live client unproved before publication");
+        }
+        Ok(())
+    }
+    fn observe_thin_client_after_handoff(
+        &mut self,
+        _: &(Uuid, ProcessIdentity),
+        _: &mut Journal,
+    ) -> Result<()> {
+        if self.observer_refusal == Some("after") {
+            bail!("original live client unproved after committed handoff");
         }
         Ok(())
     }
@@ -138,6 +155,7 @@ fn setup(
         load_error: false,
         switch_error: false,
         stop_error: false,
+        observer_refusal: None,
         cold_observations: vec![true; 6],
     };
     // The journal outlives the session that writes it: the guard is the
@@ -456,4 +474,42 @@ fn actual_orchestration_records_intents_before_native_effect_and_replacement() {
         assert_eq!(row["sequence"], index + 1);
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn thin_observer_refusal_preserves_the_true_publication_boundary() {
+    for refusal in ["before", "after"] {
+        let (_scratch, mut session, effects) = setup(|b| {
+            vec![
+                observation(b, true, true, Some(43)), // initial plan worker
+                observation(b, true, true, Some(43)), // before commit
+                observation(b, true, true, Some(43)), // after commit
+                observation(b, true, true, Some(44)), // replacement
+            ]
+        });
+        session.runtime.observer_refusal = Some(refusal);
+        let committed = std::cell::Cell::new(false);
+        let outcome = session
+            .publish_and_handoff(
+                || Ok(()),
+                || {
+                    committed.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(committed.get(), refusal == "after");
+        assert_eq!(effects.borrow().contains(&"turn_off"), refusal == "after");
+        assert_eq!(
+            outcome.publication,
+            if refusal == "after" {
+                PublicationState::Committed
+            } else {
+                PublicationState::Staged
+            }
+        );
+        assert!(!outcome.handoff_proved);
+        assert!(outcome.diagnostic.is_some());
+        assert!(session.shutdown().is_err());
+    }
 }

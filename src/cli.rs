@@ -2143,6 +2143,10 @@ pub struct MssqlActivateStagedMainArgs {
     #[command(flatten)]
     pub managed_worker: ManagedWorkerCliArgs,
 
+    /// Require the managed thin-client lab observer before and after worker handoff.
+    #[arg(long, requires = "managed_worker_parent")]
+    pub managed_observe_thin_client: bool,
+
     /// Experimental idle-only split/continue checkpoint; already-staged activation only.
     /// Source apply refuses this option before any external process or staging.
     #[arg(long)]

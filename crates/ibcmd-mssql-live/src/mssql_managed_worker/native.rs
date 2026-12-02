@@ -30,6 +30,7 @@ mod infobase_com;
 mod inventory;
 #[cfg(windows)]
 mod listeners;
+mod observer;
 #[cfg(windows)]
 pub(super) mod quarantine;
 use authentication::{
@@ -367,6 +368,7 @@ pub enum Creation {
 
 #[doc(hidden)]
 pub struct NativeRuntime {
+    thin_observer: Option<observer::ThinObserver>,
     profile: MssqlNativePlatformProfile,
     options: CreatorOptions,
     rac: Tool,
@@ -561,6 +563,7 @@ pub fn create_with_startup_budget(
         ras: empty_identity,
     };
     let mut runtime = NativeRuntime {
+        thin_observer: None,
         profile,
         options,
         rac,
@@ -936,6 +939,18 @@ impl OwnedRuntime for NativeRuntime {
                 .admit_thin_client(client_ports, &client.path)?;
         }
         Ok(())
+    }
+
+    fn observe_thin_client_before_commit(&mut self, worker: &WorkingProcess) -> Result<()> {
+        self.recheck_thin_client(worker)
+    }
+
+    fn observe_thin_client_after_handoff(
+        &mut self,
+        worker: &WorkingProcess,
+        journal: &mut Journal,
+    ) -> Result<()> {
+        self.observe_thin_client(worker, true, journal)
     }
 
     fn turn_off(&mut self, worker_id: Uuid, identity: &ProcessIdentity) -> Result<()> {

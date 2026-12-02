@@ -617,7 +617,13 @@ pub(crate) fn activate(
     )?;
     finish(drive(
         created,
-        NativeManagedWorker::register_and_load,
+        |owner| {
+            owner.register_and_load()?;
+            if args.managed_observe_thin_client {
+                owner.enable_thin_client_observation()?;
+            }
+            Ok(())
+        },
         |owner| {
             let generated = GeneratedTarget::from_owner(owner, &resolved)?;
             let target = bind_activation(&generated, args, &resolved);

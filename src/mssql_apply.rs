@@ -604,6 +604,7 @@ fn apply_source_change_inner(
         Some(serde_json::to_value(activate_main(
             &MssqlActivateStagedMainArgs {
                 managed_worker: Default::default(),
+                managed_observe_thin_client: false,
                 live_checkpoint: false,
                 live_compact_recovery: false,
                 platform_profile: args.platform_profile,

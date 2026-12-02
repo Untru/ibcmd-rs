@@ -73,6 +73,19 @@ pub(crate) trait OwnedRuntime {
         journal.require_original()?;
         self.observe()
     }
+    fn observe_thin_client_before_commit(
+        &mut self,
+        _worker: &(Uuid, ProcessIdentity),
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn observe_thin_client_after_handoff(
+        &mut self,
+        _worker: &(Uuid, ProcessIdentity),
+        _journal: &mut Journal,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn stop_owned(&mut self, _journal: &mut Journal) -> Result<()> {
         bail!("owned cold shutdown is unsupported by this runtime")
     }
@@ -491,6 +504,8 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
             if self.prepare()? != original {
                 bail!("worker changed before commit");
             }
+            self.runtime
+                .observe_thin_client_before_commit(&(original_id, original.clone()))?;
             self.journal.append("commit_intent", &original)?;
             state = PublicationState::CommitUnproved;
             commit()?;
@@ -519,7 +534,10 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
             }
             self.journal
                 .append("replacement_confirmed", &replacement_worker)?;
-            self.admitted_worker = Some((replacement_id, replacement_worker));
+            let replacement = (replacement_id, replacement_worker);
+            self.runtime
+                .observe_thin_client_after_handoff(&replacement, &mut self.journal)?;
+            self.admitted_worker = Some(replacement);
             Ok(())
         })();
         if let Err(error) = result {

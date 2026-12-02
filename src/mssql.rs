@@ -977,6 +977,9 @@ pub fn activate_staged_main(
     if crate::mssql_managed_worker::cli::selects_fresh(&args.managed_worker)? {
         return crate::mssql_managed_worker::cli::activate(args);
     }
+    if args.managed_observe_thin_client {
+        bail!("thin-client observation requires a fresh managed worker");
+    }
     if args.live_compact_recovery && !args.live_checkpoint {
         bail!("--live-compact-recovery requires --live-checkpoint");
     }
@@ -1059,6 +1062,7 @@ pub(crate) fn activate_staged_main_managed(
 ) -> Result<MssqlActivateStagedMainReport> {
     require_staged_main_capability(args, Some(session))?;
     session.require_activation_target(&args.managed_target())?;
+    session.observe_thin_client_before_plan()?;
     let profile = session.verify_target_profile(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
@@ -1186,6 +1190,11 @@ fn activate_staged_main_verified_inner(
     )
     .map_err(anyhow::Error::new)?
     .with_profile_verification(&profile_verification);
+    if args.managed_observe_thin_client && plan.is_no_op() {
+        bail!(
+            "managed thin-client observation requires an ordinary publication and worker handoff"
+        );
+    }
     if mode == MainActivationMode::Live
         && !plan.is_no_op()
         && !profile_verification.physical_database_binding_verified
@@ -10820,6 +10829,7 @@ mod tests {
     fn runtime_profile_verification_fails_before_main_stage_read() {
         let args = MssqlActivateStagedMainArgs {
             managed_worker: Default::default(),
+            managed_observe_thin_client: false,
             live_checkpoint: false,
             live_compact_recovery: false,
             platform_profile: MssqlNativePlatformProfile::Platform8_5_1_1150,

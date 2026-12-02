@@ -575,3 +575,13 @@ application literals are RAC wire values. The baseline adds one occurrence
 of each in `mssql_managed_worker/native/inventory.rs` with fingerprints
 `1f0651a69e10055175d8253418508253855dd14c4df2c00bb2ca634b5c68f6a3` and
 `5c21c719b776c682c8160f8607eee594aa5ab62919d4b0c5346d80828d2e5845`.
+
+### Managed thin-client observation (#409)
+
+The opt-in observer compares RAC's exact `1CV8C` value in the authenticated
+session and connection inventories. The native 8.3.27.2342 worker control
+records the two fields in its pre-handoff inventories. The baseline adds one
+wire-value comparison in `mssql_managed_worker/native/observer.rs` with
+fingerprint `0b336f436aaeaa84ffaefc30b919ea3e2f1210b6c0b9d59510334963fa203c32`.
+The accompanying test file has an empty record. Other baseline records stay
+intact.
