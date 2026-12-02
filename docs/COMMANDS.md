@@ -1,17 +1,16 @@
 # Команды ibcmd-rs
 
-Справочник по командам текущего checkout `ibcmd-rs`. Проект в стадии активной доработки:
+Справочник по командам `ibcmd-rs` 0.9.0. Проект в стадии активной доработки:
 рабочим для повседневного использования он станет к версии 1.0, ход работ —
 в [майлстоунах](https://github.com/Untru/ibcmd-rs/milestones). Команды,
 которые пишут в базу, запускайте только на копиях баз.
 
-**Доступность в выпусках.** `cf bootstrap --base-free` добавлен в исходники
-`master` после [PR #422](https://github.com/Untru/ibcmd-rs/pull/422) (#351).
-Для этого режима нужна сборка соответствующего checkout исходников.
+**Доступность в выпусках.** `cf bootstrap --base-free` входит в 0.9.0
+([PR #422](https://github.com/Untru/ibcmd-rs/pull/422), #351).
 В опубликованных архивах [v0.4.0](https://github.com/Untru/ibcmd-rs/releases/tag/v0.4.0)
 у `cf bootstrap` такого ключа нет; описание режима ниже не относится к этим архивам.
 Независимая сборка расширений `.cfe` с этим ключом и без него также
-описывает текущие исходники, а не выпущенный v0.4.0.
+доступна в 0.9.0 в пределах поддержанных профилей, но не в v0.4.0.
 
 Утилитой можно пользоваться двумя способами:
 
@@ -46,6 +45,41 @@
 штатному `ibcmd.exe` для неподдерживаемых маршрутов, например применения
 с реструктуризацией вне [перечня S1](#применение-конфигурации).
 
+### Карта штатных возможностей
+
+Сверена справка установленных `ibcmd` 1С:Предприятия **8.3.27.2214** и
+**8.5.1.1150** (`ibcmd --help`, `ibcmd help infobase`, `ibcmd help config`,
+`ibcmd help extension`, `ibcmd help server`). Наличие команды в штатной справке
+не означает её поддержку в `ibcmd-rs`; отдельно проверяется конкретный
+профиль, СУБД, формат и операция. Для общей штатной справки см. также
+[руководство администратора 1С](https://its.1c.ru/db/v8327doc).
+
+| Штатная команда | File | SQL Server | PostgreSQL | Границы |
+|---|---|---|---|---|
+| `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF; `--restore`, `--apply` не поддержаны |
+| `infobase config export` | Да | Да | Да | Основная конфигурация; полная выгрузка расширения только в измеренной области File/SQL; `--file`, `--archive`, `all-extensions` отклоняются |
+| `infobase config export info/status/objects` | Да | Да | Нет | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений |
+| `infobase config import` | Да | Да | Да | Основная конфигурация XML/EDT; запись SQL-расширения отдельно по точным профилям |
+| `infobase config import files` | Нет | Да | Нет | Частичная загрузка основной SQL-конфигурации, допущенные файлы/владельцы; не редакторный API File |
+| `infobase config save` | Да | Да | Нет | Основная конфигурация в CF, `--db` выбирает опубликованное состояние; сохранение расширения не поддержано |
+| `infobase config load` | Да | Да | Да | CF → подготовка ConfigSave, не автоматическое применение |
+| `infobase config apply` | Штатный отдельно | Частично | Штатный отдельно | Только [измеренное собственное применение SQL](#применение-конфигурации), включая ограниченную область расширений; при отказе оператор запускает штатную команду отдельно |
+
+Остальные штатные возможности: `server` (в том числе конфигурация сервера),
+`eventlog`, самостоятельные режимы `config`, `extension`, `mobile-app`,
+`mobile-client`, `session`, `lock`, `binary-data-storage`; `infobase dump`,
+`restore`, `clear`, `replicate`; проверка, сброс, ремонт, поддержка, разделение
+данных, администрирование расширений, идентификатор поколения и подпись
+конфигурации. Эти режимы не реализованы в совместимом интерфейсе; не путайте
+их с собственными диагностическими командами. OracleDatabase и IBMDB2 также
+не поддерживаются. Неподдержанная операция возвращает явный отказ, а не
+автоматически запускает штатный исполняемый файл.
+
+Собственные `cf`, `convert`, `translate`, `source-diff`, `serve --stdio`,
+`objects`, `mcp`, `settings`, `compatibility` и специализированные `mssql-*`
+не являются штатными командами 1С. Для них используйте `ibcmd-rs <команда>
+--help` и [справочник параметров](CLI-PARAMETERS.md).
+
 ### Создание информационной базы
 
 ```text
@@ -64,6 +98,12 @@ ibcmd infobase create --db-path=/srv/ib/new --platform=8.3.27 --locale=ru_RU
 `edt-2025.2.3-xml-2.21`. Такой же явный выбор EDT доступен у
 `infobase config import`; преобразование и проверка исходников происходят
 до открытия целевой базы.
+Обычный EDT-импорт принимает только основную конфигурацию: корректный EDT-проект
+расширения отклоняется до открытия существующей базы или создания новой
+([#827](https://github.com/Untru/ibcmd-rs/pull/827)). Прямой DB-импорт EDT
+с `--extension` не поддержан. `--source-profile` обязателен для EDT и не
+применяется к XML; `--source-format`/`--source-profile` нельзя передавать
+в `import files` или `create` без `--import`.
 
 ### Выгрузка конфигурации в XML
 
@@ -72,8 +112,8 @@ ibcmd infobase config export [параметры] <каталог>
 ```
 
 Каталог должен быть пустым или отсутствовать, как у штатного `ibcmd`;
-выгрузка с `--base` или `--sync` обновляет каталог с предыдущей выгрузкой
-([ниже](#инкрементальная-выгрузка---base---sync)).
+для совместимой инкрементальной выгрузки используйте `--base` или `--sync`
+([штатные правила](#native-export-queries-362)).
 
 Выгружается основная конфигурация, как у штатного `ibcmd`: если после загрузки
 (`infobase config import`) в ConfigSave лежит законченная подготовка —
@@ -302,7 +342,7 @@ SQL Server. Проверено на SQL Server 2025: `.cf` БСП, загруж�
 | Параметр | Что задаёт |
 |---|---|
 | `--db-path=<каталог>`, `--database-path` | Файловая информационная база: каталог с `1Cv8.1CD` (или сам файл). Для `config export`, `config import`, `config save` и `config load`; вместе с `--dbms`, `--db-server`, `--db-name` не указывается. См. [Файловые базы](#файловые-базы). |
-| `--dbms=MSSQLServer` | Тип СУБД: `MSSQLServer`; для `config export`, `config import` и `config load` также `PostgreSQL` (см. [PostgreSQL](#postgresql)). |
+| `--dbms=MSSQLServer` | Тип СУБД: `MSSQLServer`; для `infobase create`, `config export`, `config import` и `config load` также `PostgreSQL` (см. [PostgreSQL](#postgresql)). |
 | `--db-server=<сервер>`, `--database-server` | Сервер: `server`, `server\instance`, `server/instance` (как пишет штатный `ibcmd`), `server,port`. По умолчанию — из настроек, иначе `localhost`. Для PostgreSQL в режиме подмены `config export` и `config import` сервер и имя базы обязательны. Их можно передать параметрами команды или в настройках подключения. Например, `--db-server="127.0.0.1 port=5432"`. |
 | `--db-name=<база>`, `--database-name` | Имя базы данных. |
 | `--db-user=<логин>`, `--database-user` | Логин SQL Server. Без него — вход Windows. |
@@ -319,7 +359,7 @@ SQL Server. Проверено на SQL Server 2025: `.cf` БСП, загруж�
 
 ### PostgreSQL
 
-`config export`, `config import` и `config load` работают с базой на PostgreSQL через свой
+`infobase create`, `config export`, `config import` и `config load` работают с PostgreSQL через свой
 клиент, без платформы и без библиотек PostgreSQL:
 
 ```
@@ -334,8 +374,9 @@ ibcmd infobase config import --dbms=PostgreSQL --db-server=pg01 --db-name=demo -
   Клиент проверяет цепочку сертификатов и имя сервера. Для собственного
   центра сертификации задайте `SSL_CERT_FILE` с путём к PEM-файлу.
   По умолчанию используется обычное TCP-соединение.
-- Импорт XML и загрузка CF передают строки через `COPY FROM STDIN BINARY`.
-  Для роли без права `TEMP` на базу сохраняется запись отдельными `INSERT`.
+- Импорт XML передаёт строки через `COPY FROM STDIN` в формате CSV с проверкой
+  количества; загрузка CF использует `COPY FROM STDIN BINARY` через временную
+  таблицу, с `INSERT` для роли без права `TEMP`.
 - Выгружается таблица `config` с законченной подготовкой из `configsave`,
   как для SQL Server.
 - Загрузка подготавливает в `configsave` всю конфигурацию, как штатная
@@ -347,8 +388,9 @@ ibcmd infobase config import --dbms=PostgreSQL --db-server=pg01 --db-name=demo -
   конфигурацией (загрузка, применение, обновление) не должна выполняться.
   Применяет загрузку штатный `ibcmd infobase config apply`. Перед записью
   подготовка проверяется выгрузкой (`--no-verify` отключает проверку).
-- `--base`/`--sync` работают, как для SQL Server. Расширения, `import files`
-  и остальные команды на PostgreSQL не поддерживаются. Формат и замеры:
+- `--base`/`--sync` работают по совместимому контракту. Расширения, `import files`,
+  `export info/status/objects`, `config save` и собственное `config apply`
+  на PostgreSQL не поддерживаются. Формат и замеры:
   [docs/evidence/postgres-storage-20261022.md](evidence/postgres-storage-20261022.md).
 
 ### Файловые базы
@@ -424,8 +466,9 @@ ibcmd infobase config save --db-path=/srv/ib/demo /srv/export/demo.cf
   повреждённый CAS, неполная стадия и next-generation реестр отклоняются до
   публикации результата. `--base`, `--sync` и экспорт всех расширений этим
   маршрутом не поддерживаются.
-- Применение, сохранение (`config save`), `import files` и загрузку расширений
-  файловой базы пока выполняет штатный `ibcmd` (ibcmd-rs отказывает с кодом 1).
+- `create`, основной `export/import/save/load` выполняет собственный код.
+  Применение, `import files` и загрузка расширений файловой базы пока требуют
+  штатного `ibcmd` (ibcmd-rs отказывает с кодом 1).
 - Версию платформы файловой базы можно задать в настройках записью базы без
   сервера, где имя — маска пути к каталогу базы.
 
@@ -448,8 +491,9 @@ ibcmd infobase config export --dbms=MSSQLServer --db-server=sql01 ^
 временный файл, резервные копии, публикация и очистка привязаны к дескриптору
 родительского каталога. На Windows открытые дескрипторы предков блокируют их
 переименование и удаление; reparse points отклоняются, идентичность файла
-проверяется по открытому дескриптору. Частичная загрузка `import files` пока
-требует Unix. Другие ОС отказывают до записи; выгрузка остаётся доступной.
+проверяется по открытому дескриптору. Совместимый `config import files`
+отклоняется на всех ОС. Ограниченная частичная запись через редакторный API
+доступна на Unix; другие ОС отказывают до записи.
 Замена предка после проверки не перенаправляет операции в подставной каталог.
 На Unix advisory lock не защищает от процесса того же UID, меняющего
 конечные имена файлов без соблюдения блокировки:
@@ -470,6 +514,12 @@ ibcmd infobase config export --dbms=MSSQLServer --db-server=sql01 ^
 | `--sync` | Обновить существующую выгрузку по её ConfigDumpInfo. Удаление/переименование требует полной выгрузки (rc255). Вместе с `--base` не допускается (rc2). |
 
 ### Инкрементальная выгрузка custom API (`--base`, `--sync`)
+
+Этот подраздел относится **только к собственным API**
+`infobase-config-export` и `mssql-dump-config`, а не к совместимой команде
+`infobase config export`. Для неё см. [штатный контракт](#native-export-queries-362):
+`--base` и `--sync` взаимоисключающие, требующие удаления/переименования
+изменения требуют полной выгрузки.
 
 ```
 ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=MyBase ^
@@ -524,7 +574,7 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 |---|---|
 | `--platform=<версия>` | Версия платформы базы: `8.3.27`, `8.5.1` или сборка (`8.3.27.2214`, `8.5.1.1150`). Задаёт формат XML, см. [раздел 2](#2-версия-платформы-настройки-и-переменные-окружения). |
 | `--report=<файл>` | Записать подробный отчёт о выполнении в JSON. |
-| `--sqlcmd=<путь>` | Работать через `sqlcmd.exe` и `bcp.exe`, как версия 0.2. По умолчанию утилита подключается к SQL Server сама. |
+| `--sqlcmd=<путь>` | Внешний backend для отдельных прежних маршрутов. Прямой импорт XML и собственное основное применение SQL Server его отклоняют. |
 | `--settings=<файл>` | Файл настроек JSON с ключами vRunner (`dbms-server`, `dbms-base`, `dbms-user`, `dbms-pwd` и другие). |
 | `--db-pwd-env=<имя>` | Переменная окружения с паролем SQL Server (по умолчанию `IBCMD_DB_PSW`). |
 | `--base-free` | Загрузка: собрать все строки из XML, не читая конфигурацию базы. Обычно не нужен: для пустой базы режим выбирается сам. |
@@ -551,9 +601,8 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
   с `--sqlcmd`; сохранения `--extension`;
   общие `--pid`, `--remote`;
 - применение и загрузка расширений файловых баз (`--db-path`);
-  частичная загрузка `import files` из файловой базы на Windows;
-  СУБД кроме `MSSQLServer` и `PostgreSQL` (у PostgreSQL поддержаны
-  `config export`, `config import` и `config load`).
+  совместимая частичная загрузка `import files` из файловой базы на всех ОС;
+  СУБД кроме `MSSQLServer` и `PostgreSQL` (границы PostgreSQL приведены выше).
 
 ### Вывод и коды возврата
 
@@ -602,7 +651,7 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 
 | Платформа | Формат XML |
 |---|---|
-| `8.3.27` (сборки `8.3.27.1989`, `8.3.27.2214`) | `2.20` |
+| `8.3.27` (сборки `8.3.27.1989`, `8.3.27.2214`, `8.3.27.2342`) | `2.20` |
 | `8.5.1` (сборки `8.5.1.1150`, `8.5.1.1529`) | `2.21` |
 
 Сборки одного выпуска могут различаться в мелочах записи XML: `8.5.1.1529`
@@ -611,7 +660,10 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 `8.5.1` без сборки ведёт себя как `8.5.1.1150`; для `8.5.1.1529` сборку нужно
 назвать (`--platform 8.5.1.1529`).
 
-Неизвестная версия отклоняется со списком известных. Если `--platform` не
+Это поддержанные координаты формата XML. Наличие профиля не означает, что
+у него подтверждены все маршруты физического чтения/записи, SQL-расширений
+и применения. Версии 8.3.24–8.3.26 не объявлены поддержанными профилями
+данного выпуска. Неизвестная версия отклоняется со списком известных. Если `--platform` не
 указан, платформа берётся по порядку:
 
 1. запись `[[database]]` для этой базы в `ibcmd-rs.toml`;
@@ -684,7 +736,7 @@ rows-dir = "rows/demo"          # необязательно: строки Confi
 
 Собственная реструктуризация (`mssql-config-apply --allow-restructure s1`, `mssql-restructure`) копирует
 перестраиваемые таблицы в одной транзакции, и её журнал растёт вместе с таблицами. Выше предела этап
-отклоняется и отправляется в штатный `ibcmd infobase config apply` (он фиксирует изменения по шагам); в
+отклоняется с рекомендацией оператору отдельно выполнить штатный `ibcmd infobase config apply` (он фиксирует изменения по шагам); в
 базу ничего не записывается. Предел считается по **сумме** перестраиваемых таблиц этапа:
 
 - **строки**: сумма строк (по умолчанию 10 000 000);
@@ -713,9 +765,15 @@ rows-dir = "rows/demo"          # необязательно: строки Confi
 Утилита подключается к SQL Server сама, по протоколу TDS; `sqlcmd` и `bcp`
 не нужны.
 
-- **Сеть.** Только TCP. Для `np:` и `lpc:` укажите `--sqlcmd`.
-- **Шифрование** включено, сертификат сервера принимается без проверки, как у
-  `sqlcmd -C`.
+- **Сеть.** Встроенный клиент использует TCP. Прямой импорт основной XML
+  конфигурации требует SQL Server 2019 (15.x) или новее, уровень совместимости
+  базы не ниже 110 и встроенный TDS; `--sqlcmd` отклоняется до запуска
+  внешнего процесса и до запроса к базе.
+- **Шифрование.** У прямого импорта основной XML-конфигурации TLS обязателен,
+  сертификат проверяется по умолчанию, без автоматического downgrade.
+  Для явно выбранного самоподписанного сертификата нужен
+  `--trust-server-certificate`. Не переносите это утверждение на отдельные
+  прежние исследовательские маршруты. [Границы и доказательства](import/sql-server-support.md).
 - **Linux.** Вход Windows доступен только в Windows; в Linux нужен логин SQL
   Server.
 
@@ -752,7 +810,7 @@ ibcmd-rs mssql-dump-config --database MyBase --extract-metadata-xml ^
 | `--object <полное имя>` | Выгрузить только этот объект (`Catalog.Банки`, `Catalog.Банки.Form.ФормаЭлемента`, `Configuration`): его строки и строки его форм, макетов, перерасчётов, вложенных подсистем. Можно повторять. Файлы объекта такие же, как в полной выгрузке; `ConfigDumpInfo.xml` не пишется. |
 | `--rows-dir <каталог>` | Читать строки Config из файлов `<FileName>__part<N>.bin` без сервера. |
 | `--file-infobase <каталог>` | Читать строки Config (и законченную подготовку в ConfigSave) из файловой базы `1Cv8.1CD` без сервера и платформы. |
-| `--base <файл>`, `--sync` | Инкрементальная выгрузка, как у `infobase config export` ([выше](#инкрементальная-выгрузка---base---sync)). Нужны `--extract-metadata-xml --extract-module-text --no-binary-rows`; не сочетаются с `--overwrite`, `--file-name`, `--include-config-save` и строгими проверками `--require-complete-*`. Работают и с `--rows-dir`. В отчёте — раздел `incremental`. |
+| `--base <файл>`, `--sync` | Собственная [инкрементальная выгрузка](#инкрементальная-выгрузка-custom-api---base---sync), не штатный контракт. Нужны `--extract-metadata-xml --extract-module-text --no-binary-rows`; не сочетаются с `--overwrite`, `--file-name`, `--include-config-save` и строгими проверками `--require-complete-*`. Работают и с `--rows-dir`. В отчёте — раздел `incremental`. |
 | `--legacy-export` | Прежние конвертеры описаний объектов. |
 | `--sqlcmd <путь>`, `--bcp-executable <путь>` | Работать через `sqlcmd` и `bcp`, как версия 0.2. |
 | `--runtime-journal <файл>` | Журнал запросов к SQL Server в JSON (хэши запросов, без текста). |
@@ -900,7 +958,9 @@ ibcmd-rs serve --stdio
 окно: дерево объектов базы, выгрузка и загрузка выбранных объектов, сверка
 папки исходников с базой, файл объекта так, как его выгрузила бы база. Обмен —
 JSON-RPC 2.0 через stdin и stdout с кадрами `Content-Length`, как у языковых
-серверов; сеть и порты не нужны. Протокол (методы, уведомления, ошибки,
+серверов; сеть и порты не нужны. Сервер протокола 1.5 совместим с клиентом
+VS Code, запрашивающим 1.4; это не штатный режим `server` 1С.
+Протокол (методы, уведомления, ошибки,
 совместимость версий): [openspec/changes/add-editor-server/design.md](../openspec/changes/add-editor-server/design.md).
 
 - Базы — записи `[[database]]` файла `ibcmd-rs.toml` (в том числе файла в
@@ -915,6 +975,11 @@ JSON-RPC 2.0 через stdin и stdout с кадрами `Content-Length`, ка
 - Сервер вызывает те же функции, что и команды: всё, что делает редактор,
   можно сделать из командной строки (`objects`, `mssql-dump-config --object`,
   `mssql-stage-source-objects --path-prefix`, `mssql-apply-check`).
+- Для перевода редактор вызывает `translation/list` и `translation/preview`
+  из настроенного профиля. Предпросмотр не записывает исходники и базу.
+  MCP `translation_preview` доступен на Unix при явно настроенном
+  `[mcp] translation-profile`: только разрешённые пути профиля и целевые
+  языки, без произвольных входных путей. См. [профиль перевода](#профиль-перевода).
 
 ### `objects` — объекты конфигурации по одному
 
@@ -1028,6 +1093,22 @@ ibcmd-rs convert edt-project returned-xml --source-format edt --target-format xm
 
 `translate` и его параметры входят в [собственные команды ibcmd-rs](CLI-PARAMETERS.md#перевод-архивы-и-преобразования).
 
+Версия 0.9.0 поддерживает парные исходные форматы EDT и XML Конфигуратора,
+перевод интерфейса (подписи, НСтр/NStr и измеренные ресурсы), отдельное
+преобразование модели RU→EN, новый XML/EDT-каталог или сборку CF/CFE.
+Вход — дерево исходников, не бинарный CF. Работают поддержанные словари
+`.dict`, `.lsdict`, `.trans`, контекстные `.properties` и `.lstr` в области
+[измеренного формата Language Tool](../openspec/changes/add-configuration-translation/evidence/language-tool-reference.md).
+`.nstr` и другие неподтверждённые форматы не объявлены поддержанными.
+Нативная приёмка [#793](evidence/translation-acceptance-20261201.md) проверила
+парные синтетические CF/CFE на 8.5.1.1529; это не подтверждает универсальную
+обработку всех объектов произвольной конфигурации, прямой EDT-импорт расширений
+в базу или полную приёмку ERP. См. [границы ресурсов](translation-template-coverage.md).
+Локализованные заголовки вложенных объектных команд EDT/XML, для которых
+не измерен словарный ключ, отмечаются `unsupported`; строгая запись дерева
+или архива блокируется, сами команды не переписываются. Команды управляемой
+формы и модули команд имеют отдельные поддержанные контексты.
+
 #### Профиль перевода
 
 CLI, VS Code и MCP используют раздел `[[translation]]` в `ibcmd-rs.toml`.
@@ -1080,6 +1161,7 @@ dictionary-projects = ["model-names"]
 | `scopes` | Логические пути области перевода, например `CommonModules/Sales`. |
 
 ```powershell
+ibcmd-rs translate --translation-profile sales --target-language ro --dry-run
 ibcmd-rs translate --translation-profile sales --target-language ro --dry-run --json
 ibcmd-rs translate --translation-profile sales --output localized-xml --strict
 ibcmd-rs translate --translation-profile sales --build localized.cf --platform 8.5.1.1150 --strict
@@ -1094,6 +1176,12 @@ ibcmd-rs translate --translation-profile sales --build localized.cf --platform 8
 учитывается при поиске пропусков, в строгом режиме и при записи перевода.
 Предпросмотр показывает действующие части. В JSON их перечисляет
 `inventory.interface_parts`.
+
+Обычный `--dry-run` показывает текстовый diff: относительный путь исходника,
+строку (если известна), контекст и язык, исходное, текущее и предлагаемое
+значения, словарную запись/происхождение и диагностику. `--json` печатает
+структурированный отчёт в stdout для CI. Отдельного флага `--diff` нет.
+Превью не изменяет исходники, словари и выходные файлы.
 
 #### Отдельный перевод модели
 
@@ -1162,7 +1250,14 @@ ibcmd-rs translate edt-project --source-format edt --source-profile edt-2025.2.3
 
 ### Параметры конвертации XML и EDT
 
-Назначение должно быть новым каталогом. `--dry-run` выполняет чтение, проверку
+`convert` принимает форматы `xml`, `edt`, `cf` и соответствующие профили.
+Поддержанные пары XML↔EDT и XML↔CF проверяются перед публикацией;
+для EDT↔CF используйте промежуточный XML. `.cfe`, `.epf`, `.erf` не являются
+отдельными значениями этого параметра: для архивов используйте `cf`.
+Обратный XML→EDT для расширений явно отклоняется; измеренное EDT→XML
+с заимствованным языком не означает поддержку всех принятых объектов.
+Назначение должно отсутствовать: каталог для XML/EDT, файл для CF.
+`--dry-run` выполняет чтение, проверку
 и подготовку результата без публикации; `--report <файл>` сохраняет JSON-отчёт
 с этапами и учётом исходных файлов. Разные версии XML требуют отдельной
 подтверждённой миграции и здесь отклоняются.
@@ -1315,6 +1410,11 @@ Configuration's top-level children are included with `--recursive`.
 ConfigDumpInfo is not included. Output paths containing links/reparse points
 are rejected; unknown objects are resolved before any output files are written.
 Extensions and archives remain explicitly unsupported on these new commands.
+The native-query routes are supported for File and SQL Server only, not PostgreSQL.
+Windows redirected stdout follows the active console code page (CP866/CP65001
+measured in #782); native `info` stdout may use CRCRLF while file output is
+UTF-8 with BOM. `info --out` accepts an existing directory despite the native
+help synopsis, and `status --out` accepts a file.
 
 Native 8.5.1.1592 measurements supersede the earlier unmeasured drop-in claims
 above: `--base` and `--sync` are mutually exclusive (rc2). Unchanged `--base`
