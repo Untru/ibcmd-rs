@@ -62,8 +62,10 @@ All six normal/cold/replay report files are byte-identical, SHA-256
 `d96c9330381a5e4da60a7edc654c579911f54c830e4912710972faae5a9a1c96`.
 Six round-trip tests passed each time: 138 known entries, four resolved,
 zero new/changed entries. Both runs' compiler-cache JSON receipts, phase
-timings, profile, full diagnostic report and trace logs are retained in
-the workflow artifacts. No installed 1C or live database is used.
+timings, profile and full diagnostic report are retained in the workflow
+artifacts. The `e5a6f2c6` artifacts also include trace logs and timing
+receipts; `0d51d434` retains its trace output in the standalone job-step
+log. No installed 1C or live database is used.
 
 ## Local controls
 
