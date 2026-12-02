@@ -162,12 +162,35 @@ pub(super) fn recover_startup_helper_image(
     Ok(owner.image)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum JobPidState {
+    Unavailable,
+    BirthMismatch,
+    LiveOriginal,
+    ExitedOriginal,
+    LiveOutside,
+    ExitedUnproved,
+}
+
+impl JobPidState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::BirthMismatch => "birth mismatch",
+            Self::LiveOriginal => "live original Job",
+            Self::ExitedOriginal => "exited original Job",
+            Self::LiveOutside => "live outside original Job",
+            Self::ExitedUnproved => "exited; membership unproved",
+        }
+    }
+}
+
 // A query-only, birth-checked diagnosis. Never grants authority to a PID.
 pub(super) fn job_pid_diagnostic(
     pid: u32,
     cim_birth: u64,
     job: &super::quarantine::BootstrapJob,
-) -> &'static str {
+) -> JobPidState {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{
@@ -176,7 +199,7 @@ pub(super) fn job_pid_diagnostic(
 
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw.is_null() {
-        return "unavailable";
+        return JobPidState::Unavailable;
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
     let [mut birth, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
@@ -190,20 +213,20 @@ pub(super) fn job_pid_diagnostic(
         )
     } == 0
     {
-        return "unavailable";
+        return JobPidState::Unavailable;
     }
     if !(cim_birth..=cim_birth.saturating_add(9)).contains(&filetime_ticks(birth)) {
-        return "birth mismatch";
+        return JobPidState::BirthMismatch;
     }
     match (
         job.contains(handle.as_raw_handle()),
         filetime_ticks(end) != 0,
     ) {
-        (Ok(true), false) => "live original Job",
-        (Ok(true), true) => "exited original Job",
-        (Ok(false), false) => "live outside original Job",
-        (Ok(false), true) => "exited; membership unproved",
-        (Err(_), _) => "unavailable",
+        (Ok(true), false) => JobPidState::LiveOriginal,
+        (Ok(true), true) => JobPidState::ExitedOriginal,
+        (Ok(false), false) => JobPidState::LiveOutside,
+        (Ok(false), true) => JobPidState::ExitedUnproved,
+        (Err(_), _) => JobPidState::Unavailable,
     }
 }
 

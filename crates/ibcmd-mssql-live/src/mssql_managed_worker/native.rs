@@ -2777,9 +2777,35 @@ impl NativeRuntime {
                 }
                 let retry_provider =
                     purpose == CensusPurpose::StartupBracket && is_cim_snapshot_failure(&error);
+                let exited_dbda = if let Some(CensusCollectorFailure::Incomplete {
+                    pid,
+                    birth: Some(birth),
+                    provenance: Some(detail),
+                    ..
+                }) = error.downcast_mut::<CensusCollectorFailure>()
+                {
+                    let kernel = listeners::job_pid_diagnostic(
+                        *pid,
+                        *birth,
+                        &self
+                            .protected
+                            .as_ref()
+                            .context("protected owner missing")?
+                            .job,
+                    );
+                    detail.kernel = Some(kernel.label());
+                    // A short-lived dbda can exit between tracker samples. A
+                    // birth-matched Job exit only permits a fresh census.
+                    detail.image == "dbda"
+                        && detail.selection == 2
+                        && kernel == listeners::JobPidState::ExitedOriginal
+                } else {
+                    false
+                };
                 let retry = !self.failed
                     && *provider_retries > 0
                     && (retry_provider
+                        || exited_dbda
                         || if let Some((pid, birth)) = incomplete_selected_birth(&error) {
                             helpers.proved_exit(pid, birth)?
                         } else {
@@ -2791,23 +2817,6 @@ impl NativeRuntime {
                         .map_err(|deadline| error.context(deadline))?;
                     Ok(None)
                 } else {
-                    if let Some(CensusCollectorFailure::Incomplete {
-                        pid,
-                        birth: Some(birth),
-                        provenance: Some(detail),
-                        ..
-                    }) = error.downcast_mut::<CensusCollectorFailure>()
-                    {
-                        detail.kernel = Some(listeners::job_pid_diagnostic(
-                            *pid,
-                            *birth,
-                            &self
-                                .protected
-                                .as_ref()
-                                .context("protected owner missing")?
-                                .job,
-                        ));
-                    }
                     self.failed = true;
                     Err(error)
                 }
@@ -4387,15 +4396,15 @@ mod tests {
         assert_eq!(reported_pid, pid);
         assert_eq!(
             listeners::job_pid_diagnostic(pid, birth, &job),
-            "live original Job"
+            listeners::JobPidState::LiveOriginal
         );
         assert_eq!(
             listeners::job_pid_diagnostic(pid, birth, &unrelated),
-            "live outside original Job"
+            listeners::JobPidState::LiveOutside
         );
         assert_eq!(
             listeners::job_pid_diagnostic(pid, birth - 100, &job),
-            "birth mismatch"
+            listeners::JobPidState::BirthMismatch
         );
         assert_eq!(
             listeners::recover_startup_helper_image(pid, birth, &job, &image).unwrap(),
@@ -4421,6 +4430,10 @@ mod tests {
         );
         helper.kill().unwrap();
         helper.wait().unwrap();
+        assert_eq!(
+            listeners::job_pid_diagnostic(pid, birth, &job),
+            listeners::JobPidState::ExitedOriginal
+        );
         assert!(listeners::recover_startup_helper_image(pid, birth, &job, &image).is_err());
         let interval = tracker.finish().unwrap();
         assert!(
