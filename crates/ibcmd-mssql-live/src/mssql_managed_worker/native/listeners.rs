@@ -125,6 +125,20 @@ impl std::fmt::Display for ListenerOwnerExited {
 
 impl std::error::Error for ListenerOwnerExited {}
 
+fn require_live_listener_handle(
+    raw: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+) -> Result<()> {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    match unsafe { WaitForSingleObject(raw, 0) } {
+        WAIT_OBJECT_0 => Err(ListenerOwnerExited(pid).into()),
+        WAIT_TIMEOUT => Ok(()),
+        _ => Err(std::io::Error::last_os_error()).context("check original listener liveness"),
+    }
+}
+
 pub(super) fn abandoned_listener_sample(error: &anyhow::Error, ports: &[u16]) -> Result<bool> {
     let Some(gone) = error.downcast_ref::<ListenerOwnerExited>() else {
         return Ok(false);
@@ -379,9 +393,13 @@ impl Snapshot {
         Ok(())
     }
 
-    pub fn require_live(&self, phase: &'static str) -> Result<()> {
+    pub fn require_live(
+        &self,
+        phase: &'static str,
+        omitted: &std::collections::BTreeSet<u32>,
+    ) -> Result<()> {
         for listener in &self.listeners {
-            if self.owners[&listener.pid].exited()? {
+            if !omitted.contains(&listener.pid) && self.owners[&listener.pid].exited()? {
                 return Err(super::listener_failure(
                     listener,
                     phase,
@@ -424,14 +442,17 @@ impl Owner {
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let raw = handle.as_raw_handle();
-        ensure!(
-            unsafe { GetProcessId(raw) } == pid && job.contains(raw)?,
-            "selected listener is outside the original Job"
-        );
+        require_live_listener_handle(raw, pid)?;
+        let owned = unsafe { GetProcessId(raw) } == pid && job.contains(raw)?;
+        if !owned {
+            require_live_listener_handle(raw, pid)?;
+            bail!("selected listener is outside the original Job");
+        }
         let [mut birth, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
         if unsafe { GetProcessTimes(raw, &mut birth, &mut end, &mut kernel, &mut user) } == 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("query selected listener original birth");
+            let error = std::io::Error::last_os_error();
+            require_live_listener_handle(raw, pid)?;
+            return Err(error).context("query selected listener original birth");
         }
         let birth = filetime_ticks(birth);
         ensure!(
@@ -441,8 +462,11 @@ impl Owner {
         let mut path = vec![0u16; 32768];
         let mut length = path.len() as u32;
         if unsafe { QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &mut length) } == 0 {
-            return Err(std::io::Error::last_os_error()).context("query selected listener image");
+            let error = std::io::Error::last_os_error();
+            require_live_listener_handle(raw, pid)?;
+            return Err(error).context("query selected listener image");
         }
+        require_live_listener_handle(raw, pid)?;
         let path = String::from_utf16(&path[..length as usize])?;
         ensure!(
             pinned.iter().any(|image| image
@@ -581,6 +605,23 @@ mod tests {
         assert!(!abandoned_listener_sample(&failure, &[port])?);
         drop(listener);
         assert!(abandoned_listener_sample(&failure, &[port])?);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_process_handle_cannot_bind_an_earlier_listener_sample() -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut child = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/d", "/c", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        let pid = child.id();
+        assert!(child.wait()?.success());
+        let error = require_live_listener_handle(child.as_raw_handle(), pid).unwrap_err();
+        assert_eq!(error.downcast_ref::<ListenerOwnerExited>().unwrap().0, pid);
         Ok(())
     }
 

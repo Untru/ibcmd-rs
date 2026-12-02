@@ -1012,9 +1012,15 @@ pub fn create_with_startup_budget(
 }
 
 fn listener_diagnostic(error: &anyhow::Error) -> Option<String> {
-    error
-        .downcast_ref::<ListenerFailure>()
-        .map(ToString::to_string)
+    let listener = error.downcast_ref::<ListenerFailure>()?;
+    let mut diagnostic = listener.to_string();
+    if let Some(code) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+    {
+        diagnostic.push_str(&format!(" (Win32 code {code})"));
+    }
+    Some(diagnostic)
 }
 
 /// Classify a retained owner failure without rendering its error chain.
@@ -2536,9 +2542,9 @@ impl NativeRuntime {
                 .cloned()
                 .collect::<Vec<_>>();
             let ready = self.require_endpoint_pair(&first.owned, &stable, &second.owned)?;
-            if transient.is_empty() {
-                middle.require_live("central bracket")?;
-                after.require_live("second CIM")?;
+            if self.only_startup_dbda_transitions(&transient, &[&before, &middle, &after]) {
+                middle.require_live("central bracket", &transient)?;
+                after.require_live("second CIM", &transient)?;
                 self.startup_remaining()?;
                 return Ok(ready);
             }
@@ -2603,16 +2609,18 @@ impl NativeRuntime {
                 loop {
                     self.startup_remaining()?;
                     let before = self.startup_listener_snapshot(ports, phase)?;
-                    let Some(census) = self.startup_cim_snapshot(ports, &mut provider_retries)?
+                    let Some(mut census) =
+                        self.startup_cim_snapshot(ports, &mut provider_retries)?
                     else {
                         continue;
                     };
                     let after = self.startup_listener_snapshot(ports, phase)?;
                     let transient =
                         self.classify_startup_census(phase, &census, &before, &after)?;
-                    if transient.is_empty() {
-                        after.require_live(phase)?;
+                    if self.only_startup_dbda_transitions(&transient, &[&before, &after]) {
+                        after.require_live(phase, &transient)?;
                         self.startup_remaining()?;
+                        census.owned.retain(|row| !transient.contains(&row.pid));
                         return Ok(census.owned);
                     }
                     std::thread::sleep(Duration::from_millis(25).min(self.startup_remaining()?));
@@ -2729,6 +2737,27 @@ impl NativeRuntime {
             && ["rphost.exe", "dbda.exe"].iter().any(|name| {
                 snapshot.owner_image_matches(listener.pid, &self.options.platform_bin.join(name))
             })
+    }
+
+    #[cfg(windows)]
+    fn only_startup_dbda_transitions(
+        &self,
+        transient: &BTreeSet<u32>,
+        snapshots: &[&listeners::Snapshot],
+    ) -> bool {
+        // These are already attributed transitions from the bracketing
+        // snapshots. A dbda worker-range socket is never used to bind an
+        // anchor or authorize an administrative command. Other processes
+        // and ports must remain stable.
+        let image = self.options.platform_bin.join("dbda.exe");
+        snapshots.iter().all(|snapshot| {
+            snapshot.listeners.iter().all(|listener| {
+                !transient.contains(&listener.pid)
+                    || ((self.options.worker_first..=self.options.worker_last)
+                        .contains(&listener.port)
+                        && snapshot.owner_image_matches(listener.pid, &image))
+            })
+        })
     }
 
     fn rac(&mut self, argv: Vec<String>, agent_auth: bool, authenticated: bool) -> Result<String> {

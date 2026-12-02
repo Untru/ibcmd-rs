@@ -170,3 +170,21 @@ The managed 2342 ONLINE undo plan uses the SQL host's local clock with
 the 2000-year offset for this marker stamp. Publication and the guarded
 postimage share one stamp. The measurement used 1C and SQL Server on
 the same Windows host.
+
+## Public guarded rollback on 8.3.27.2342
+
+The `bdb7dd01` release binary used the built-in MSSQL client against a
+dedicated SQL Server 16.0.1000.6 instance. The starting physical counts
+were 11 Config, 4 ConfigSave, 26 Params, and 0 in each CAS table. The
+public `mssql-activate-staged-main --mode online --retain-for-undo`
+confirmed the publication. Independent SQL readback found 14 Config
+rows including two aliases and one marker, 27 Params including the
+other marker, and an empty ConfigSave.
+
+The harness sent the newline-terminated `undo` choice. The command
+exited 0 with `guarded_online_undo=undone`. All physical headers and
+payload hashes in Config, Params, ConfigCAS and ConfigCASSave matched the
+original image. ConfigSave stayed empty and exactly one
+`ibcmd-rs:undo:<operation>` property recorded the rollback. The private
+port range had no listening sockets after exit. The local receipt is
+`C:/oc-work/issue409-online-undo/resumed-bdb7dd01-ok-b9fda2a6/receipt.json`.
