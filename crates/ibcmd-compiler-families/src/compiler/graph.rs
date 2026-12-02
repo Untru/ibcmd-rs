@@ -1,6 +1,7 @@
 //! Native storage inventory projected from bootstrap identities.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use ibcmd_core::source_policy::SourceOperationPolicy;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -82,20 +83,25 @@ pub struct ObjectStorageRoute {
 }
 
 impl ObjectStorageRoute {
-    /// Creates an input-order-independent route and rejects duplicate suffixes.
-    pub fn new(
+    /// Validates a route with a separately selected resource policy.
+    pub fn with_source_policy(
         object_uuid: ObjectUuid,
         mut suffixes: Vec<StorageSuffix>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Self, BootstrapGraphError> {
-        if suffixes.len() > MAX_STORAGE_PATCH_ENTRIES {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded && suffixes.len() > MAX_STORAGE_PATCH_ENTRIES {
             return Err(BootstrapGraphError::TooManySuffixes {
                 object: object_uuid,
                 maximum: MAX_STORAGE_PATCH_ENTRIES,
                 actual: suffixes.len(),
             });
         }
-        suffixes.sort();
+        // Equal suffixes are errors, so their relative order is immaterial.
+        suffixes.sort_unstable();
         for pair in suffixes.windows(2) {
+            check()?;
             if pair[0] == pair[1] {
                 return Err(BootstrapGraphError::DuplicateSuffix {
                     object: object_uuid,
@@ -107,6 +113,19 @@ impl ObjectStorageRoute {
             object_uuid,
             suffixes,
         })
+    }
+
+    /// Creates an input-order-independent route and rejects duplicate suffixes.
+    pub fn new(
+        object_uuid: ObjectUuid,
+        suffixes: Vec<StorageSuffix>,
+    ) -> Result<Self, BootstrapGraphError> {
+        Self::with_source_policy(
+            object_uuid,
+            suffixes,
+            SourceOperationPolicy::Bounded,
+            &mut || Ok(()),
+        )
     }
 
     /// Returns the routed object UUID.
@@ -297,7 +316,7 @@ pub struct BootstrapGraph {
     configuration_uuid: ObjectUuid,
     scope: ArtifactScope,
     entries: Vec<BootstrapStorageIdentity>,
-    generated_types: BTreeMap<ObjectUuid, ObjectUuid>,
+    generated_types: Vec<(ObjectUuid, ObjectUuid)>,
 }
 
 impl BootstrapGraph {
@@ -342,15 +361,13 @@ impl BootstrapGraph {
     /// Family compilers use this lookup instead of reconstructing storage keys
     /// from UUID text, so their targets cannot drift from the validated graph.
     pub fn primary_object_entry(&self, uuid: ObjectUuid) -> Option<&BootstrapStorageIdentity> {
-        self.entries.iter().find(|entry| {
-            matches!(
-                entry.owner(),
-                BootstrapStorageOwner::Object {
-                    uuid: owner,
-                    suffix: None,
-                } if *owner == uuid
-            )
-        })
+        let key = uuid.to_string();
+        let index = self
+            .entries
+            .binary_search_by(|entry| entry.key.as_str().cmp(key.as_str()))
+            .ok()?;
+        let entry = &self.entries[index];
+        matches!(entry.owner(), BootstrapStorageOwner::Object { uuid: owner, suffix: None } if *owner == uuid).then_some(entry)
     }
 
     /// Resolves one exact suffixed physical row owned by a top-level object.
@@ -363,20 +380,21 @@ impl BootstrapGraph {
         uuid: ObjectUuid,
         suffix: &StorageSuffix,
     ) -> Option<&BootstrapStorageIdentity> {
-        self.entries.iter().find(|entry| {
-            matches!(
-                entry.owner(),
-                BootstrapStorageOwner::Object {
-                    uuid: owner,
-                    suffix: Some(owner_suffix),
-                } if *owner == uuid && owner_suffix == suffix
-            )
-        })
+        let key = format!("{uuid}{}", suffix.as_str());
+        let index = self
+            .entries
+            .binary_search_by(|entry| entry.key.as_str().cmp(key.as_str()))
+            .ok()?;
+        let entry = &self.entries[index];
+        matches!(entry.owner(), BootstrapStorageOwner::Object { uuid: owner, suffix: Some(owner_suffix) } if *owner == uuid && owner_suffix == suffix).then_some(entry)
     }
 
     /// Resolves a generated type to its owning canonical object.
     pub fn generated_type_owner(&self, uuid: ObjectUuid) -> Option<ObjectUuid> {
-        self.generated_types.get(&uuid).copied()
+        self.generated_types
+            .binary_search_by_key(&uuid, |(key, _)| *key)
+            .ok()
+            .map(|index| self.generated_types[index].1)
     }
 
     /// Verifies that all service references have exact storage targets.
@@ -399,10 +417,24 @@ impl BootstrapGraph {
         patch: &StoragePatch,
         scope: InventoryScope,
     ) -> Result<(), BootstrapGraphError> {
-        let expected = self
-            .entries
-            .iter()
-            .filter(|entry| match scope {
+        self.validate_patch_inventory_checked(patch, scope, &mut || Ok(()))
+    }
+
+    /// Checks the same inventory with fallible indexes and caller cancellation.
+    pub fn validate_patch_inventory_checked(
+        &self,
+        patch: &StoragePatch,
+        scope: InventoryScope,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), BootstrapGraphError> {
+        check()?;
+        let mut expected = HashSet::new();
+        expected
+            .try_reserve(self.entries.len())
+            .map_err(|error| graph_allocation("bootstrap expected inventory", error))?;
+        for entry in &self.entries {
+            check()?;
+            let included = match scope {
                 InventoryScope::Complete => true,
                 InventoryScope::BeforeVersions => {
                     entry.key.as_str() != SpecialEntryKind::Versions.key()
@@ -410,37 +442,54 @@ impl BootstrapGraph {
                 InventoryScope::BeforeServices => {
                     matches!(entry.owner(), BootstrapStorageOwner::Object { .. })
                 }
-            })
-            .map(|entry| entry.key.as_str())
-            .collect::<BTreeSet<_>>();
-        let mut actual = BTreeSet::new();
+            };
+            if included {
+                expected.insert(entry.key.as_str());
+            }
+        }
+        let mut actual = HashSet::new();
+        actual
+            .try_reserve(patch.entries().len())
+            .map_err(|error| graph_allocation("bootstrap actual inventory", error))?;
         for entry in patch.entries() {
+            check()?;
             let target = entry.target();
             if target.multipart().part_count() != 1 {
                 return Err(BootstrapGraphError::MultipartUnsupported {
-                    key: target.key().as_str().to_owned(),
+                    key: target.key().try_clone_owned(check)?.into_string(),
                     part_count: target.multipart().part_count(),
                 });
             }
             actual.insert(target.key().as_str());
         }
-
         if expected != actual {
+            let copy_difference = |left: &HashSet<&str>,
+                                   right: &HashSet<&str>,
+                                   check: &mut dyn FnMut() -> Result<(), StorageBuildError>|
+             -> Result<Vec<String>, BootstrapGraphError> {
+                let mut keys = Vec::new();
+                keys.try_reserve_exact(left.difference(right).count())
+                    .map_err(|error| graph_allocation("bootstrap inventory differences", error))?;
+                for key in left.difference(right) {
+                    keys.push(
+                        StorageKey::new_with_policy(key, SourceOperationPolicy::Source, check)?
+                            .into_string(),
+                    );
+                }
+                // Keys are unique; unstable sorting preserves the exact lexical diagnostic order.
+                keys.sort_unstable();
+                Ok(keys)
+            };
             return Err(BootstrapGraphError::InventoryMismatch {
-                missing: expected
-                    .difference(&actual)
-                    .map(|key| (*key).to_owned())
-                    .collect(),
-                extra: actual
-                    .difference(&expected)
-                    .map(|key| (*key).to_owned())
-                    .collect(),
+                missing: copy_difference(&expected, &actual, check)?,
+                extra: copy_difference(&actual, &expected, check)?,
             });
         }
         for entry in patch.entries() {
+            check()?;
             if !matches!(entry.outcome(), StoragePatchOutcome::Compiled(_)) {
                 return Err(BootstrapGraphError::EntryBlocked {
-                    key: entry.target().key().as_str().to_owned(),
+                    key: entry.target().key().try_clone_owned(check)?.into_string(),
                 });
             }
         }
@@ -459,6 +508,21 @@ pub fn build_bootstrap_graph(
         return Err(BootstrapGraphError::ArtifactScope);
     }
     build_artifact_graph(identities, profile_id, routes)
+}
+
+/// Builds the same complete inventory with an explicit source-operation policy.
+pub fn build_bootstrap_graph_with_policy(
+    identities: &BootstrapIdentities,
+    profile_id: ProfileId,
+    routes: Vec<ObjectStorageRoute>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapGraph, BootstrapGraphError> {
+    check()?;
+    if identities.scope().intent() != PackageIntent::Configuration {
+        return Err(BootstrapGraphError::ArtifactScope);
+    }
+    build_artifact_graph_with_policy(identities, profile_id, routes, policy, check)
 }
 
 fn special_entries(intent: PackageIntent) -> &'static [SpecialEntryKind] {
@@ -483,36 +547,54 @@ pub fn build_artifact_graph(
     profile_id: ProfileId,
     routes: Vec<ObjectStorageRoute>,
 ) -> Result<BootstrapGraph, BootstrapGraphError> {
-    let mut routes_by_object = BTreeMap::new();
+    build_artifact_graph_with_policy(
+        identities,
+        profile_id,
+        routes,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Source accounting preserves the exact artifact inventory and canonical order.
+pub fn build_artifact_graph_with_policy(
+    identities: &BootstrapIdentities,
+    profile_id: ProfileId,
+    routes: Vec<ObjectStorageRoute>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapGraph, BootstrapGraphError> {
+    let mut routes_by_object = HashMap::new();
     for route in routes {
+        check()?;
         identities
             .object(route.object_uuid)
             .ok_or(BootstrapGraphError::UnknownRouteObject {
                 object: route.object_uuid,
             })?;
-        match routes_by_object.entry(route.object_uuid) {
-            Entry::Vacant(slot) => {
-                slot.insert(route);
-            }
-            Entry::Occupied(_) => {
-                return Err(BootstrapGraphError::DuplicateRoute {
-                    object: route.object_uuid,
-                });
-            }
+        if routes_by_object.contains_key(&route.object_uuid) {
+            return Err(BootstrapGraphError::DuplicateRoute {
+                object: route.object_uuid,
+            });
         }
+        routes_by_object
+            .try_reserve(1)
+            .map_err(|error| graph_allocation("bootstrap route index", error))?;
+        routes_by_object.insert(route.object_uuid, route);
     }
-
-    let mut entries = BTreeMap::<String, BootstrapStorageIdentity>::new();
+    let mut entries = HashMap::<String, BootstrapStorageIdentity>::new();
     for &kind in special_entries(identities.scope().intent()) {
         insert_entry(
             &mut entries,
             kind.key().to_owned(),
             BootstrapStorageOwner::Special(kind),
+            policy,
+            check,
         )?;
     }
-
-    let mut generated_types = BTreeMap::new();
+    let mut generated_types = Vec::new();
     for object in identities.objects() {
+        check()?;
         let uuid = object.uuid();
         let route = routes_by_object.get(&uuid);
         if object.owner().is_none() && route.is_none() {
@@ -527,6 +609,8 @@ pub fn build_artifact_graph(
                     uuid.to_string()
                 },
                 BootstrapStorageOwner::Object { uuid, suffix: None },
+                policy,
+                check,
             )?;
             for suffix in route.suffixes() {
                 insert_entry(
@@ -536,54 +620,84 @@ pub fn build_artifact_graph(
                         uuid,
                         suffix: Some(suffix.clone()),
                     },
+                    policy,
+                    check,
                 )?;
             }
         }
+        generated_types
+            .try_reserve(object.generated_types().len())
+            .map_err(|error| graph_allocation("bootstrap generated type ownership", error))?;
         for generated_type in object.generated_types() {
-            generated_types.insert(generated_type.uuid(), uuid);
+            check()?;
+            generated_types.push((generated_type.uuid(), uuid));
         }
     }
-
+    let mut ordered = Vec::new();
+    ordered
+        .try_reserve_exact(entries.len())
+        .map_err(|error| graph_allocation("bootstrap canonical inventory", error))?;
+    ordered.extend(entries.into_values());
+    // The index rejected equal keys before publication. Order matches BTreeMap.
+    ordered.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    // Validated BootstrapIdentities already prove unique generated UUID ownership.
+    generated_types.sort_unstable_by_key(|(uuid, _)| *uuid);
     let graph = BootstrapGraph {
         profile_id,
         configuration_uuid: identities.configuration_uuid(),
         scope: identities.scope(),
-        entries: entries.into_values().collect(),
+        entries: ordered,
         generated_types,
     };
     graph.validate_special_references()?;
+    check()?;
     Ok(graph)
 }
 
+fn graph_allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> BootstrapGraphError {
+    StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    }
+    .into()
+}
+
 fn insert_entry(
-    entries: &mut BTreeMap<String, BootstrapStorageIdentity>,
+    entries: &mut HashMap<String, BootstrapStorageIdentity>,
     key: String,
     owner: BootstrapStorageOwner,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<(), BootstrapGraphError> {
-    let storage_key = StorageKey::new(&key)?;
+    check()?;
     if entries.contains_key(&key) {
         return Err(BootstrapGraphError::DuplicateStorageKey { key });
     }
     let actual = entries
         .len()
         .checked_add(1)
-        .expect("BTreeMap entry count cannot overflow usize");
-    if actual > MAX_STORAGE_PATCH_ENTRIES {
+        .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+    if policy == SourceOperationPolicy::Bounded && actual > MAX_STORAGE_PATCH_ENTRIES {
         return Err(BootstrapGraphError::TooManyEntries {
             maximum: MAX_STORAGE_PATCH_ENTRIES,
             actual,
         });
     }
-    match entries.entry(key.clone()) {
-        Entry::Vacant(slot) => {
-            slot.insert(BootstrapStorageIdentity {
-                key: storage_key,
-                owner,
-            });
-            Ok(())
-        }
-        Entry::Occupied(_) => unreachable!("duplicate storage key was checked above"),
-    }
+    let storage_key = StorageKey::new_with_policy(&key, policy, check)?;
+    entries
+        .try_reserve(1)
+        .map_err(|error| graph_allocation("bootstrap storage key index", error))?;
+    entries.insert(
+        key,
+        BootstrapStorageIdentity {
+            key: storage_key,
+            owner,
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -662,6 +776,82 @@ mod tests {
             ),
             StoragePatchOutcome::compiled(key.as_bytes().to_vec())?,
         ))
+    }
+
+    #[test]
+    fn source_policy_suffix_list_crosses_the_neutral_count_quota() {
+        let suffixes = (0..262_145)
+            .map(|index| StorageSuffix::new(&format!(".{index:x}")).unwrap())
+            .collect();
+        let route = ObjectStorageRoute::with_source_policy(
+            uuid(2),
+            suffixes,
+            ibcmd_core::source_policy::SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(route.suffixes().len(), 262_145);
+    }
+
+    #[test]
+    fn source_policy_graph_covers_many_supported_common_module_routes() {
+        let mut objects = vec![object(1, "Configuration", None, &[])];
+        let mut routes = vec![ObjectStorageRoute::new(uuid(1), Vec::new()).unwrap()];
+        for index in 2..=131_073 {
+            objects.push(object(index, "CommonModule", None, &[]));
+            routes.push(
+                ObjectStorageRoute::new(uuid(index), vec![StorageSuffix::new(".0").unwrap()])
+                    .unwrap(),
+            );
+        }
+        let configuration = CanonicalConfiguration::new_with_policy(
+            objects,
+            ibcmd_core::source_policy::SourceOperationPolicy::Source,
+        )
+        .unwrap();
+        let validated = validate_configuration(&configuration).unwrap();
+        let identities = collect_bootstrap_identities(&validated).unwrap();
+        let graph = build_bootstrap_graph_with_policy(
+            &identities,
+            ProfileId::parse("platform-test").unwrap(),
+            routes,
+            ibcmd_core::source_policy::SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(graph.inventory_keys().count(), 262_148);
+        let keys = graph
+            .inventory_keys()
+            .map(StorageKey::as_str)
+            .collect::<Vec<_>>();
+        let mut expected = vec![
+            uuid(1).to_string(),
+            "root".into(),
+            "version".into(),
+            "versions".into(),
+        ];
+        for index in 2..=131_073 {
+            expected.push(uuid(index).to_string());
+            expected.push(format!("{}.0", uuid(index)));
+            let primary = graph.primary_object_entry(uuid(index)).unwrap();
+            assert_eq!(primary.key().as_str(), uuid(index).to_string());
+            assert!(
+                matches!(primary.owner(), BootstrapStorageOwner::Object { uuid: owner, suffix: None } if *owner == uuid(index))
+            );
+            let suffixed = graph
+                .object_entry(uuid(index), &StorageSuffix::new(".0").unwrap())
+                .unwrap();
+            assert_eq!(suffixed.key().as_str(), format!("{}.0", uuid(index)));
+        }
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert!(graph.primary_object_entry(uuid(131_074)).is_none());
+        assert!(
+            graph
+                .object_entry(uuid(2), &StorageSuffix::new(".1").unwrap())
+                .is_none()
+        );
+        graph.validate_special_references().unwrap();
     }
 
     #[test]

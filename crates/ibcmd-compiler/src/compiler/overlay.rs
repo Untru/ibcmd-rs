@@ -5,7 +5,9 @@ use ibcmd_core::storage::{
     StoragePatchBuildError,
 };
 
-use super::{CompileAxes, CompileError, CompileRequest, CompileResult, compile_source};
+use super::{CompileAxes, CompileError, CompileRequest, CompileResult, compile_source_with_policy};
+use ibcmd_core::source_policy::SourceOperationPolicy;
+use ibcmd_core::storage::StorageBuildError;
 
 /// Compiles requests in caller-supplied order and validates the resulting patch.
 ///
@@ -21,6 +23,23 @@ where
         MAX_STORAGE_PATCH_ENTRIES,
         MAX_STORAGE_PATCH_RETAINED_BYTES,
     )
+}
+
+/// Assembles an overlay using the source adapter's explicit operation policy.
+pub fn compile_overlay_with_policy<'a, I>(
+    axes: &CompileAxes,
+    requests: I,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> CompileResult<StoragePatch>
+where
+    I: IntoIterator<Item = CompileRequest<'a>>,
+{
+    check().map_err(StoragePatchBuildError::from)?;
+    if policy == SourceOperationPolicy::Bounded {
+        return compile_overlay(axes, requests);
+    }
+    compile_overlay_mode(axes, requests, None, None, policy, check)
 }
 
 /// Compiles requests against a heap-retention budget the caller derived from
@@ -56,10 +75,34 @@ fn compile_overlay_with_limits<'a, I>(
 where
     I: IntoIterator<Item = CompileRequest<'a>>,
 {
+    compile_overlay_mode(
+        axes,
+        requests,
+        Some(maximum_entries),
+        Some(maximum_retained_bytes),
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+fn compile_overlay_mode<'a, I>(
+    axes: &CompileAxes,
+    requests: I,
+    maximum_entries: Option<usize>,
+    maximum_retained_bytes: Option<usize>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> CompileResult<StoragePatch>
+where
+    I: IntoIterator<Item = CompileRequest<'a>>,
+{
     let mut entries = Vec::new();
     let mut retained_bytes = 0_usize;
     for request in requests {
-        if entries.len() == maximum_entries {
+        check().map_err(StoragePatchBuildError::from)?;
+        if let Some(maximum_entries) = maximum_entries
+            && entries.len() == maximum_entries
+        {
             return Err(CompileError::Patch(
                 StoragePatchBuildError::TooManyEntries {
                     maximum: maximum_entries,
@@ -68,13 +111,15 @@ where
             ));
         }
 
-        let entry = compile_source(axes, request)?;
+        let entry = compile_source_with_policy(axes, request, policy, check)?;
         let actual = retained_bytes
             .checked_add(entry.retained_byte_len()?)
             .ok_or(CompileError::Patch(
                 StoragePatchBuildError::RetainedByteCountOverflow,
             ))?;
-        if actual > maximum_retained_bytes {
+        if let Some(maximum_retained_bytes) = maximum_retained_bytes
+            && actual > maximum_retained_bytes
+        {
             return Err(CompileError::Patch(
                 StoragePatchBuildError::RetainedBytesExceeded {
                     maximum: maximum_retained_bytes,
@@ -83,9 +128,19 @@ where
             ));
         }
         retained_bytes = actual;
+        entries.try_reserve(1).map_err(|error| {
+            StoragePatchBuildError::from(StorageBuildError::AllocationFailed {
+                resource: "compiler overlay entries",
+                reason: error.to_string(),
+            })
+        })?;
         entries.push(entry);
     }
-    StoragePatch::with_retained_byte_limit(entries, maximum_retained_bytes).map_err(Into::into)
+    if let Some(maximum_retained_bytes) = maximum_retained_bytes {
+        StoragePatch::with_retained_byte_limit(entries, maximum_retained_bytes).map_err(Into::into)
+    } else {
+        StoragePatch::from_owned_entries(entries, policy, check).map_err(Into::into)
+    }
 }
 
 #[cfg(test)]

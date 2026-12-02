@@ -5,7 +5,7 @@
 //! their native records into this model and explicitly choose the source
 //! order carried by [`StorageImage`] and [`StoragePatch`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::marker::PhantomData;
@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
 use crate::artifact::StorageProfileId;
+use crate::source_policy::SourceOperationPolicy;
 
 mod owned;
 
@@ -277,7 +278,7 @@ macro_rules! bounded_storage_text {
     ($name:ident, $maximum:expr, $field:literal, $documentation:literal) => {
         #[doc = $documentation]
         #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-        pub struct $name(Box<str>);
+        pub struct $name(String);
 
         impl $name {
             /// Validates borrowed text before copying it into the model.
@@ -286,9 +287,52 @@ macro_rules! bounded_storage_text {
                 Ok(Self(value.into()))
             }
 
+            /// Selects source accounting independently of syntax validation.
+            pub fn new_with_policy(
+                value: &str,
+                policy: SourceOperationPolicy,
+                check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+            ) -> Result<Self, StorageBuildError> {
+                if policy == SourceOperationPolicy::Bounded {
+                    return Self::new(value);
+                }
+                let text = owned::copy_text(value, $field, check)?;
+                Ok(Self(text))
+            }
+
+            /// Retains a source-owned string without shrinking its buffer.
+            pub fn from_owned_with_policy(
+                value: String,
+                policy: SourceOperationPolicy,
+                check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+            ) -> Result<Self, StorageBuildError> {
+                if policy == SourceOperationPolicy::Bounded {
+                    return Self::new(&value);
+                }
+                owned::validate_source_text(&value, $field, check)?;
+                Ok(Self(value))
+            }
+
+            pub(crate) fn retained_bytes(&self) -> usize {
+                self.0.capacity()
+            }
+
+            /// Copies a source-owned value with fallible allocation.
+            pub fn try_clone_owned(
+                &self,
+                check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+            ) -> Result<Self, StorageBuildError> {
+                Self::new_with_policy(self.as_str(), SourceOperationPolicy::Source, check)
+            }
+
             /// Returns the exact validated text.
             pub fn as_str(&self) -> &str {
                 &self.0
+            }
+
+            /// Transfers the exact owned text without another allocation.
+            pub fn into_string(self) -> String {
+                self.0
             }
         }
 
@@ -470,6 +514,29 @@ pub struct MultipartIdentity {
 }
 
 impl MultipartIdentity {
+    /// Source count accounting retains the exact index/count invariants.
+    pub fn new_with_policy(
+        part_index: u32,
+        part_count: u32,
+        policy: SourceOperationPolicy,
+    ) -> Result<Self, StorageBuildError> {
+        if policy == SourceOperationPolicy::Bounded {
+            return Self::new(part_index, part_count);
+        }
+        if part_count == 0 {
+            return Err(StorageBuildError::InvalidPartCount { count: part_count });
+        }
+        if part_index >= part_count {
+            return Err(StorageBuildError::PartIndexOutOfRange {
+                index: part_index,
+                count: part_count,
+            });
+        }
+        Ok(Self {
+            part_index,
+            part_count,
+        })
+    }
     /// Creates and validates a multipart identity.
     pub fn new(part_index: u32, part_count: u32) -> Result<Self, StorageBuildError> {
         if part_count == 0 || part_count > MAX_MULTIPART_PARTS {
@@ -687,8 +754,8 @@ impl<'de, const MAXIMUM: usize> Deserialize<'de> for BoundedBytes<MAXIMUM> {
 /// Opaque adapter bytes retained without assigning storage-specific meaning.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct OpaqueStorageMetadata {
-    attributes: Box<[u8]>,
-    raw_header: Box<[u8]>,
+    attributes: Vec<u8>,
+    raw_header: Vec<u8>,
 }
 
 impl OpaqueStorageMetadata {
@@ -697,8 +764,25 @@ impl OpaqueStorageMetadata {
         validate_opaque_bytes("storage attributes", &attributes)?;
         validate_opaque_bytes("raw storage header", &raw_header)?;
         Ok(Self {
-            attributes: attributes.into_boxed_slice(),
-            raw_header: raw_header.into_boxed_slice(),
+            attributes: attributes.into_boxed_slice().into_vec(),
+            raw_header: raw_header.into_boxed_slice().into_vec(),
+        })
+    }
+
+    /// Moves exact source-owned metadata without an implicit byte quota.
+    pub fn from_owned_with_policy(
+        attributes: Vec<u8>,
+        raw_header: Vec<u8>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StorageBuildError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded {
+            return Self::new(attributes, raw_header);
+        }
+        Ok(Self {
+            attributes,
+            raw_header,
         })
     }
 
@@ -1007,13 +1091,13 @@ impl StorageEntry {
     /// Counts every heap-retained buffer governed by the image byte budget.
     pub fn retained_byte_len(&self) -> Result<usize, StorageBuildError> {
         [
-            self.logical_name.as_str().len(),
-            self.logical_key.as_str().len(),
+            self.logical_name.retained_bytes(),
+            self.logical_key.retained_bytes(),
             self.compression.as_str().len(),
             self.origin.source_profile.as_str().len(),
-            self.origin.provenance.as_str().len(),
-            self.opaque_metadata.attributes.len(),
-            self.opaque_metadata.raw_header.len(),
+            self.origin.provenance.retained_bytes(),
+            self.opaque_metadata.attributes.capacity(),
+            self.opaque_metadata.raw_header.capacity(),
             self.payloads.packed.bytes.capacity(),
             self.payloads.unpacked.bytes.capacity(),
         ]
@@ -1076,9 +1160,22 @@ impl<'de> Deserialize<'de> for StorageEntry {
 }
 
 fn hash_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hash_length_prefixed_checked(hasher, bytes, &mut || Ok(())).expect("infallible hash callback");
+}
+
+fn hash_length_prefixed_checked(
+    hasher: &mut Sha256,
+    bytes: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), StorageBuildError> {
     let length = u64::try_from(bytes.len()).expect("slice length fits into u64");
     hasher.update(length.to_le_bytes());
-    hasher.update(bytes);
+    for chunk in bytes.chunks(8192) {
+        check()?;
+        hasher.update(chunk);
+    }
+    check()?;
+    Ok(())
 }
 
 fn digest_from_hasher(hasher: Sha256) -> Sha256Digest {
@@ -1489,6 +1586,17 @@ pub struct StoragePatchTarget {
 }
 
 impl StoragePatchTarget {
+    /// Makes an exact fallible copy for checked blocker diagnostics.
+    pub fn try_clone_owned(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StorageBuildError> {
+        Ok(Self::new(
+            self.key.try_clone_owned(check)?,
+            self.multipart,
+            self.provenance.try_clone_owned(check)?,
+        ))
+    }
     /// Creates a target from already validated neutral storage components.
     pub fn new(
         key: StorageKey,
@@ -1519,17 +1627,25 @@ impl StoragePatchTarget {
 
     fn retained_byte_len(&self) -> Result<usize, StoragePatchBuildError> {
         self.key
-            .as_str()
-            .len()
-            .checked_add(self.provenance.as_str().len())
+            .retained_bytes()
+            .checked_add(self.provenance.retained_bytes())
             .ok_or(StoragePatchBuildError::RetainedByteCountOverflow)
     }
 
     fn hash_into(&self, hasher: &mut Sha256) {
-        hash_length_prefixed(hasher, self.key.as_str().as_bytes());
+        self.hash_into_checked(hasher, &mut || Ok(()))
+            .expect("infallible hash callback");
+    }
+
+    fn hash_into_checked(
+        &self,
+        hasher: &mut Sha256,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), StorageBuildError> {
+        hash_length_prefixed_checked(hasher, self.key.as_str().as_bytes(), check)?;
         hasher.update(self.multipart.part_index.to_le_bytes());
         hasher.update(self.multipart.part_count.to_le_bytes());
-        hash_length_prefixed(hasher, self.provenance.as_str().as_bytes());
+        hash_length_prefixed_checked(hasher, self.provenance.as_str().as_bytes(), check)
     }
 }
 
@@ -1548,6 +1664,41 @@ pub enum StoragePatchOutcome {
 }
 
 impl StoragePatchOutcome {
+    /// Constructs a compiled result under the adapter's explicit policy.
+    pub fn compiled_with_source_policy(
+        bytes: Vec<u8>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StoragePatchBuildError> {
+        if policy == SourceOperationPolicy::Bounded {
+            return Self::compiled(bytes);
+        }
+        Ok(Self::Compiled(StoragePayload::from_owned_bytes(
+            bytes, check,
+        )?))
+    }
+
+    pub fn needs_base_with_policy(
+        required: StorageKey,
+        reason: &str,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StoragePatchBuildError> {
+        Ok(Self::NeedsBase {
+            required,
+            reason: StoragePatchReason::new_with_policy(reason, policy, check)?,
+        })
+    }
+
+    pub fn unsupported_with_policy(
+        reason: &str,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StoragePatchBuildError> {
+        Ok(Self::Unsupported {
+            reason: StoragePatchReason::new_with_policy(reason, policy, check)?,
+        })
+    }
     /// Retains bounded compiled bytes and computes their digest.
     pub fn compiled(bytes: Vec<u8>) -> Result<Self, StoragePatchBuildError> {
         Ok(Self::Compiled(StoragePayload::new(bytes)?))
@@ -1586,34 +1737,44 @@ impl StoragePatchOutcome {
 
     fn retained_byte_len(&self) -> Result<usize, StoragePatchBuildError> {
         match self {
-            Self::Compiled(payload) => Ok(payload.bytes().len()),
+            Self::Compiled(payload) => Ok(payload.bytes.capacity()),
             Self::NeedsBase { reason, required } => reason
-                .as_str()
-                .len()
-                .checked_add(required.as_str().len())
+                .retained_bytes()
+                .checked_add(required.retained_bytes())
                 .ok_or(StoragePatchBuildError::RetainedByteCountOverflow),
-            Self::Unsupported { reason } => Ok(reason.as_str().len()),
+            Self::Unsupported { reason } => Ok(reason.retained_bytes()),
         }
     }
 
     fn hash_into(&self, hasher: &mut Sha256) {
+        self.hash_into_checked(hasher, &mut || Ok(()))
+            .expect("infallible hash callback");
+    }
+
+    fn hash_into_checked(
+        &self,
+        hasher: &mut Sha256,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), StorageBuildError> {
+        check()?;
         match self {
             Self::Compiled(payload) => {
                 hasher.update([0]);
                 hasher.update(payload.byte_len().to_le_bytes());
                 hasher.update(payload.sha256().as_bytes());
-                hash_length_prefixed(hasher, payload.bytes());
+                hash_length_prefixed_checked(hasher, payload.bytes(), check)?;
             }
             Self::NeedsBase { reason, required } => {
                 hasher.update([1]);
-                hash_length_prefixed(hasher, required.as_str().as_bytes());
-                hash_length_prefixed(hasher, reason.as_str().as_bytes());
+                hash_length_prefixed_checked(hasher, required.as_str().as_bytes(), check)?;
+                hash_length_prefixed_checked(hasher, reason.as_str().as_bytes(), check)?;
             }
             Self::Unsupported { reason } => {
                 hasher.update([2]);
-                hash_length_prefixed(hasher, reason.as_str().as_bytes());
+                hash_length_prefixed_checked(hasher, reason.as_str().as_bytes(), check)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -1749,7 +1910,127 @@ pub struct StoragePatch {
     entries: Vec<StoragePatchEntry>,
 }
 
+/// A checked consumer preserves ordinary blockers separately from resources.
+#[derive(Debug)]
+pub enum StoragePatchOperationError {
+    Build(StoragePatchBuildError),
+    Blocked(StoragePatchPreflightError),
+}
+impl Display for StoragePatchOperationError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Build(error) => Display::fmt(error, formatter),
+            Self::Blocked(error) => Display::fmt(error, formatter),
+        }
+    }
+}
+impl Error for StoragePatchOperationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Build(error) => error,
+            Self::Blocked(error) => error,
+        })
+    }
+}
+impl From<StorageBuildError> for StoragePatchOperationError {
+    fn from(error: StorageBuildError) -> Self {
+        Self::Build(error.into())
+    }
+}
+
 impl StoragePatch {
+    /// Hashes the existing digest protocol with cooperative checks.
+    pub fn sha256_checked(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Sha256Digest, StoragePatchBuildError> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ibcmd-storage-patch-v1\0");
+        let count = u64::try_from(self.entries.len())
+            .map_err(|_| StoragePatchBuildError::RetainedByteCountOverflow)?;
+        hasher.update(count.to_le_bytes());
+        for entry in &self.entries {
+            check()?;
+            entry.target.hash_into_checked(&mut hasher, check)?;
+            entry.outcome.hash_into_checked(&mut hasher, check)?;
+        }
+        Ok(digest_from_hasher(hasher))
+    }
+
+    pub fn preflight_checked(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), StoragePatchOperationError> {
+        let mut blockers = Vec::new();
+        for entry in &self.entries {
+            check()?;
+            let blocker = match &entry.outcome {
+                StoragePatchOutcome::Compiled(_) => continue,
+                StoragePatchOutcome::NeedsBase { reason, required } => {
+                    StoragePatchBlocker::NeedsBase {
+                        target: entry.target.try_clone_owned(check)?,
+                        reason: reason.try_clone_owned(check)?,
+                        required: required.try_clone_owned(check)?,
+                    }
+                }
+                StoragePatchOutcome::Unsupported { reason } => StoragePatchBlocker::Unsupported {
+                    target: entry.target.try_clone_owned(check)?,
+                    reason: reason.try_clone_owned(check)?,
+                },
+            };
+            blockers
+                .try_reserve(1)
+                .map_err(|error| StorageBuildError::AllocationFailed {
+                    resource: "checked patch blockers",
+                    reason: error.to_string(),
+                })?;
+            blockers.push(blocker);
+        }
+        if blockers.is_empty() {
+            Ok(())
+        } else {
+            Err(StoragePatchOperationError::Blocked(
+                StoragePatchPreflightError { blockers },
+            ))
+        }
+    }
+
+    pub fn into_compiled_checked(
+        self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<CompiledStoragePatchEntry>, StoragePatchOperationError> {
+        self.preflight_checked(check)?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(self.entries.len())
+            .map_err(|error| StorageBuildError::AllocationFailed {
+                resource: "checked compiled patch entries",
+                reason: error.to_string(),
+            })?;
+        for entry in self.entries {
+            check()?;
+            let StoragePatchOutcome::Compiled(payload) = entry.outcome else {
+                unreachable!("checked preflight rejected blockers")
+            };
+            entries.push(CompiledStoragePatchEntry {
+                target: entry.target,
+                payload,
+            });
+        }
+        Ok(entries)
+    }
+    /// Validates source-owned entries against the shared exact patch invariants.
+    pub fn from_owned_entries(
+        entries: Vec<StoragePatchEntry>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StoragePatchBuildError> {
+        if policy == SourceOperationPolicy::Bounded {
+            return Self::new(entries);
+        }
+        validate_patch_with_policy(&entries, None, None, check)?;
+        Ok(Self { entries })
+    }
     /// Validates a patch without sorting or otherwise changing supplied order.
     ///
     /// Uses the [`MAX_STORAGE_PATCH_RETAINED_BYTES`] floor. Callers that know
@@ -1885,40 +2166,80 @@ fn validate_patch_with_limits(
     maximum_entries: usize,
     maximum_retained_bytes: usize,
 ) -> Result<(), StoragePatchBuildError> {
-    if entries.len() > maximum_entries {
+    validate_patch_with_policy(
+        entries,
+        Some(maximum_entries),
+        Some(maximum_retained_bytes),
+        &mut || Ok(()),
+    )
+}
+
+fn validate_patch_with_policy(
+    entries: &[StoragePatchEntry],
+    maximum_entries: Option<usize>,
+    maximum_retained_bytes: Option<usize>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), StoragePatchBuildError> {
+    if let Some(maximum_entries) = maximum_entries
+        && entries.len() > maximum_entries
+    {
         return Err(StoragePatchBuildError::TooManyEntries {
             maximum: maximum_entries,
             actual: entries.len(),
         });
     }
 
-    let mut targets = BTreeSet::<(&StorageKey, u32)>::new();
-    let mut part_counts = BTreeMap::<&StorageKey, u32>::new();
+    let mut targets = std::collections::HashSet::<(&StorageKey, u32)>::new();
+    let mut part_counts = HashMap::<&StorageKey, u32>::new();
     let mut retained_bytes = 0_usize;
     for entry in entries {
+        check()?;
+        targets
+            .try_reserve(1)
+            .map_err(|error| StorageBuildError::AllocationFailed {
+                resource: "storage patch target index",
+                reason: error.to_string(),
+            })?;
+        part_counts
+            .try_reserve(1)
+            .map_err(|error| StorageBuildError::AllocationFailed {
+                resource: "storage patch part-count index",
+                reason: error.to_string(),
+            })?;
         let part_index = entry.target.multipart.part_index;
         if !targets.insert((&entry.target.key, part_index)) {
             return Err(StoragePatchBuildError::DuplicateTarget {
-                key: entry.target.key.as_str().to_owned(),
+                key: owned::copy_text(
+                    entry.target.key.as_str(),
+                    "storage patch diagnostic key",
+                    check,
+                )?,
                 part_index,
             });
         }
         let part_count = entry.target.multipart.part_count;
         match part_counts.entry(&entry.target.key) {
-            Entry::Vacant(slot) => {
+            std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(part_count);
             }
-            Entry::Occupied(slot) if *slot.get() != part_count => {
+            std::collections::hash_map::Entry::Occupied(slot) if *slot.get() != part_count => {
                 return Err(StoragePatchBuildError::ConflictingPartCount {
-                    key: entry.target.key.as_str().to_owned(),
+                    key: owned::copy_text(
+                        entry.target.key.as_str(),
+                        "storage patch diagnostic key",
+                        check,
+                    )?,
                     expected: *slot.get(),
                     actual: part_count,
                 });
             }
-            Entry::Occupied(_) => {}
+            std::collections::hash_map::Entry::Occupied(_) => {}
         }
-        retained_bytes =
-            checked_patch_retained_bytes(retained_bytes, entry, maximum_retained_bytes)?;
+        retained_bytes = checked_patch_retained_bytes(
+            retained_bytes,
+            entry,
+            maximum_retained_bytes.unwrap_or(usize::MAX),
+        )?;
     }
     Ok(())
 }

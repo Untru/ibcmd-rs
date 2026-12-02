@@ -9,6 +9,7 @@ use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::identity::ObjectUuid;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::{
     MultipartIdentity, StorageBuildError, StorageKey, StoragePatchBuildError, StoragePatchEntry,
     StoragePatchOutcome, StoragePatchTarget, StorageProvenance,
@@ -500,13 +501,41 @@ pub fn compile_root(
     graph: &BootstrapGraph,
     profile: &SpecialEntryProfile,
 ) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    compile_root_with_policy(graph, profile, SourceOperationPolicy::Bounded, &mut || {
+        Ok(())
+    })
+}
+
+/// Compiles the same root with an explicit operation policy.
+pub fn compile_root_with_policy(
+    graph: &BootstrapGraph,
+    profile: &SpecialEntryProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
     ensure_graph_profile(graph, profile)?;
     graph.validate_special_references()?;
-    let mut plaintext = Vec::with_capacity(80);
-    plaintext.extend_from_slice(UTF8_BOM);
-    write!(&mut plaintext, "{{2,{},}}", graph.configuration_uuid())
-        .expect("writing to Vec cannot fail");
-    compiled_special_entry(SpecialEntryKind::Root, &plaintext, profile)
+    let plaintext = match policy {
+        SourceOperationPolicy::Bounded => {
+            let mut plaintext = Vec::with_capacity(80);
+            plaintext.extend_from_slice(UTF8_BOM);
+            write!(&mut plaintext, "{{2,{},}}", graph.configuration_uuid())
+                .expect("writing to Vec cannot fail");
+            plaintext
+        }
+        SourceOperationPolicy::Source => {
+            let mut plaintext = CheckedText::new(check);
+            write!(
+                &mut plaintext,
+                "\u{feff}{{2,{},}}",
+                graph.configuration_uuid()
+            )
+            .expect("text sink retains its first failure");
+            plaintext.finish()?.into_bytes()
+        }
+    };
+    compiled_special_entry_with_policy(SpecialEntryKind::Root, &plaintext, profile, policy, check)
 }
 
 /// Compiles the exact profile-backed Configuration metadata body without a
@@ -521,6 +550,26 @@ pub fn compile_configuration_body(
     profile: &SpecialEntryProfile,
     properties: &ConfigurationBodyProperties,
 ) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    compile_configuration_body_with_policy(
+        identities,
+        graph,
+        profile,
+        properties,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles the same Configuration body with checked source resource accounting.
+pub fn compile_configuration_body_with_policy(
+    identities: &BootstrapIdentities,
+    graph: &BootstrapGraph,
+    profile: &SpecialEntryProfile,
+    properties: &ConfigurationBodyProperties,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
     ensure_graph_profile(graph, profile)?;
     graph.validate_special_references()?;
     if identities.configuration_uuid() != graph.configuration_uuid() {
@@ -529,23 +578,50 @@ pub fn compile_configuration_body(
         );
     }
     validate_configuration_properties(identities, graph, properties)?;
-    let families = collect_configuration_families(identities, graph)?;
+    let families = collect_configuration_families(identities, graph, check)?;
     let section_ids = configuration_section_ids(graph, profile);
 
-    let mut plaintext = String::new();
+    let plaintext = match policy {
+        SourceOperationPolicy::Bounded => {
+            let mut plaintext = String::new();
+            render_configuration(&mut plaintext, graph, properties, &families, &section_ids);
+            plaintext.into_bytes()
+        }
+        SourceOperationPolicy::Source => {
+            let mut plaintext = CheckedText::new(check);
+            render_configuration(&mut plaintext, graph, properties, &families, &section_ids);
+            plaintext.finish()?.into_bytes()
+        }
+    };
+
+    let key = graph.configuration_uuid().to_string();
+    let bytes = raw_deflate_with_policy(&plaintext, policy, check)?;
+    Ok(StoragePatchEntry::new(
+        StoragePatchTarget::new(
+            StorageKey::new_with_policy(&key, policy, check)?,
+            MultipartIdentity::single(),
+            special_provenance(profile, "configuration-body")?,
+        ),
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
+    ))
+}
+
+fn render_configuration(
+    plaintext: &mut impl TextSink,
+    graph: &BootstrapGraph,
+    properties: &ConfigurationBodyProperties,
+    families: &[Vec<Vec<ObjectUuid>>],
+    section_ids: &[String; 7],
+) {
     plaintext.push('\u{feff}');
-    write!(
-        &mut plaintext,
-        "{{2,\r\n{{{}}},7",
-        graph.configuration_uuid()
-    )
-    .expect("writing to String cannot fail");
+    write!(plaintext, "{{2,\r\n{{{}}},7", graph.configuration_uuid())
+        .expect("writing to String cannot fail");
     for (index, section) in CONFIGURATION_SECTIONS.iter().enumerate() {
         plaintext.push_str(",\r\n{");
         plaintext.push_str(section.class_id);
         plaintext.push_str(",\r\n");
         push_configuration_section(
-            &mut plaintext,
+            plaintext,
             section,
             &section_ids[index],
             &families[index],
@@ -554,17 +630,6 @@ pub fn compile_configuration_body(
         plaintext.push('}');
     }
     plaintext.push_str(",\r\n{{0,\"\",\"\"}}\r\n}");
-
-    let key = graph.configuration_uuid().to_string();
-    let bytes = raw_deflate(plaintext.as_bytes())?;
-    Ok(StoragePatchEntry::new(
-        StoragePatchTarget::new(
-            StorageKey::new(&key)?,
-            MultipartIdentity::single(),
-            special_provenance(profile, "configuration-body")?,
-        ),
-        StoragePatchOutcome::compiled(bytes)?,
-    ))
 }
 
 fn configuration_section_ids(graph: &BootstrapGraph, profile: &SpecialEntryProfile) -> [String; 7] {
@@ -584,6 +649,7 @@ fn configuration_section_ids(graph: &BootstrapGraph, profile: &SpecialEntryProfi
 fn collect_configuration_families(
     identities: &BootstrapIdentities,
     graph: &BootstrapGraph,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<Vec<Vec<ObjectUuid>>>, SpecialEntryBuildError> {
     let mut families = CONFIGURATION_SECTIONS
         .iter()
@@ -591,6 +657,7 @@ fn collect_configuration_families(
         .collect::<Vec<_>>();
 
     for object in identities.objects() {
+        check()?;
         if object.uuid() == identities.configuration_uuid() {
             if object.kind().as_str() != "Configuration" || object.owner().is_some() {
                 return invalid_configuration(
@@ -626,6 +693,9 @@ fn collect_configuration_families(
                 kind: object.kind().as_str().to_owned(),
             });
         };
+        families[section_index][slot_index]
+            .try_reserve(1)
+            .map_err(|error| allocation("Configuration family inventory", error))?;
         families[section_index][slot_index].push(object.uuid());
     }
 
@@ -916,7 +986,7 @@ fn invalid_configuration<T>(reason: &str) -> Result<T, SpecialEntryBuildError> {
 }
 
 fn push_configuration_section(
-    output: &mut String,
+    output: &mut impl TextSink,
     section: &ConfigurationSectionLayout,
     object_id: &str,
     families: &[Vec<ObjectUuid>],
@@ -956,7 +1026,7 @@ fn push_configuration_section(
 }
 
 fn push_configuration_family_tail(
-    output: &mut String,
+    output: &mut impl TextSink,
     section: &ConfigurationSectionLayout,
     families: &[Vec<ObjectUuid>],
 ) {
@@ -975,7 +1045,7 @@ fn push_configuration_family_tail(
 }
 
 fn push_configuration_properties(
-    output: &mut String,
+    output: &mut impl TextSink,
     object_id: &str,
     properties: &ConfigurationBodyProperties,
 ) {
@@ -1314,14 +1384,31 @@ pub(crate) fn compiled_special_entry(
     plaintext: &[u8],
     profile: &SpecialEntryProfile,
 ) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
-    let bytes = raw_deflate(plaintext)?;
+    compiled_special_entry_with_policy(
+        kind,
+        plaintext,
+        profile,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+pub(crate) fn compiled_special_entry_with_policy(
+    kind: SpecialEntryKind,
+    plaintext: &[u8],
+    profile: &SpecialEntryProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
+    let bytes = raw_deflate_with_policy(plaintext, policy, check)?;
     Ok(StoragePatchEntry::new(
         StoragePatchTarget::new(
             StorageKey::new(kind.key())?,
             MultipartIdentity::single(),
             special_provenance(profile, kind.key())?,
         ),
-        StoragePatchOutcome::compiled(bytes)?,
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
     ))
 }
 
@@ -1334,6 +1421,94 @@ pub(crate) fn special_provenance(
         profile.profile_id().as_str()
     ))
 }
+
+fn raw_deflate_with_policy(
+    plaintext: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, SpecialEntryBuildError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return raw_deflate(plaintext);
+    }
+    ibcmd_module_blob::deflate_raw_with_compression_checked(
+        plaintext,
+        Compression::best(),
+        &mut || check().map_err(Into::into),
+    )
+    .map_err(|error| match error.downcast::<StorageBuildError>() {
+        Ok(error) => SpecialEntryBuildError::Storage(error),
+        Err(error) => match error.downcast::<io::Error>() {
+            Ok(error) => SpecialEntryBuildError::Deflate(error),
+            Err(error) => SpecialEntryBuildError::Deflate(io::Error::other(error.to_string())),
+        },
+    })
+}
+
+pub(crate) fn allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> StorageBuildError {
+    StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    }
+}
+
+trait TextSink: fmt::Write {
+    fn push_str(&mut self, value: &str) {
+        self.write_str(value)
+            .expect("text sink retains its first failure");
+    }
+    fn push(&mut self, value: char) {
+        self.write_char(value)
+            .expect("text sink retains its first failure");
+    }
+}
+impl TextSink for String {}
+
+/// The formatter remains infallible to its existing callers; publication must
+/// consume `finish`, which returns the first resource or cancellation failure.
+pub(crate) struct CheckedText<'a> {
+    text: String,
+    error: Option<StorageBuildError>,
+    check: &'a mut dyn FnMut() -> Result<(), StorageBuildError>,
+}
+impl<'a> CheckedText<'a> {
+    pub(crate) fn new(check: &'a mut dyn FnMut() -> Result<(), StorageBuildError>) -> Self {
+        Self {
+            text: String::new(),
+            error: None,
+            check,
+        }
+    }
+    pub(crate) fn finish(self) -> Result<String, StorageBuildError> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.text),
+        }
+    }
+    fn reserve(&mut self, additional: usize) -> Result<(), StorageBuildError> {
+        self.text
+            .try_reserve(additional)
+            .map_err(|error| allocation("Configuration service plaintext", error))
+    }
+    fn append(&mut self, value: &str) -> Result<(), StorageBuildError> {
+        (self.check)()?;
+        self.reserve(value.len())?;
+        // Input is valid UTF-8; chunk only the byte copy, not the string boundary.
+        self.text.push_str(value);
+        Ok(())
+    }
+}
+impl fmt::Write for CheckedText<'_> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        if self.error.is_none() {
+            self.error = self.append(value).err();
+        }
+        Ok(())
+    }
+}
+impl TextSink for CheckedText<'_> {}
 
 fn raw_deflate(plaintext: &[u8]) -> Result<Vec<u8>, SpecialEntryBuildError> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
@@ -1358,6 +1533,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use ibcmd_core::artifact::ProfileId;
+
     use ibcmd_core::diagnostic::{ObjectPath, PathSegment, PropertyPath};
     use ibcmd_core::identity::{LogicalIdentity, ObjectUuid};
     use ibcmd_core::model::{
@@ -1370,6 +1546,34 @@ mod tests {
     use crate::compiler::identity::{BootstrapIdentities, collect_bootstrap_identities};
 
     use super::*;
+
+    #[test]
+    fn checked_text_never_publishes_partial_cancellation_or_capacity_failure() {
+        let mut calls = 0;
+        let mut callback = || {
+            calls += 1;
+            if calls == 2 {
+                Err(StorageBuildError::Interrupted("controlled".into()))
+            } else {
+                Ok(())
+            }
+        };
+        let mut text = CheckedText::new(&mut callback);
+        write!(&mut text, "first").unwrap();
+        write!(&mut text, "second").unwrap();
+        write!(&mut text, "third").unwrap();
+        assert!(matches!(
+            text.finish(),
+            Err(StorageBuildError::Interrupted(_))
+        ));
+        assert_eq!(calls, 2, "the first failure is sticky");
+        let mut check = || Ok(());
+        let mut text = CheckedText::new(&mut check);
+        assert!(matches!(
+            text.reserve(usize::MAX),
+            Err(StorageBuildError::AllocationFailed { .. })
+        ));
+    }
 
     const CONFIGURATION_UUID: &str = "10000000-0000-4000-8000-000000000001";
     const ALL_ROOT_FAMILIES: [&str; 48] = [

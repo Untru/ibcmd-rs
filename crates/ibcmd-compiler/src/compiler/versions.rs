@@ -1,13 +1,17 @@
 //! Deterministic compiler for the native `versions` service entry.
 
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use std::collections::BTreeMap;
 
-use ibcmd_core::storage::{StoragePatch, StoragePatchEntry};
+use ibcmd_core::storage::{StorageBuildError, StoragePatch, StoragePatchEntry};
 use sha2::{Digest, Sha256};
 
 use super::graph::{BootstrapGraph, InventoryScope, SpecialEntryKind};
 use super::identity::{GenerationUuid, derive_generation_uuid_v8};
-use super::root::{SpecialEntryBuildError, compiled_special_entry, ensure_graph_profile};
+use super::root::{
+    CheckedText, SpecialEntryBuildError, allocation, compiled_special_entry,
+    compiled_special_entry_with_policy, ensure_graph_profile,
+};
 use super::version::SpecialEntryProfile;
 
 /// Compiles a complete, lexically ordered FileName-to-generation UUID map.
@@ -82,6 +86,91 @@ pub fn compile_versions(
     compiled_special_entry(SpecialEntryKind::Versions, &plaintext, profile)
 }
 
+/// Compiles the same ordered generation map without implicit source quotas.
+pub fn compile_versions_with_policy(
+    graph: &BootstrapGraph,
+    patch: &StoragePatch,
+    profile: &SpecialEntryProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
+    if policy == SourceOperationPolicy::Bounded {
+        return compile_versions(graph, patch, profile);
+    }
+    ensure_graph_profile(graph, profile)?;
+    graph.validate_special_references()?;
+    graph.validate_patch_inventory_checked(patch, InventoryScope::BeforeVersions, check)?;
+    let mut payloads = Vec::new();
+    payloads
+        .try_reserve_exact(patch.entries().len())
+        .map_err(|error| allocation("versions payload index", error))?;
+    for entry in patch.entries() {
+        check()?;
+        payloads.push((
+            entry.target().key().as_str(),
+            entry
+                .outcome()
+                .compiled_payload()
+                .expect("inventory proved compiled"),
+        ));
+    }
+    // Exact inventory validation and patch target uniqueness precede this sort.
+    payloads.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let count = payloads
+        .len()
+        .checked_add(1)
+        .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+    let mut generations = Vec::new();
+    generations
+        .try_reserve_exact(count)
+        .map_err(|error| allocation("versions generation inventory", error))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"ibcmd-bootstrap-versions-inventory-v1\0");
+    for (key, payload) in payloads {
+        check()?;
+        let generation = derive_generation_uuid_v8(
+            b"versions-entry-generation-v1",
+            &[
+                profile.profile_id().as_str().as_bytes(),
+                key.as_bytes(),
+                payload.sha256().as_bytes(),
+            ],
+        );
+        hash_field(&mut hasher, key.as_bytes());
+        hash_field(&mut hasher, generation.as_bytes());
+        generations.push((key, generation));
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let own = derive_generation_uuid_v8(
+        b"versions-self-generation-v1",
+        &[profile.profile_id().as_str().as_bytes(), &digest],
+    );
+    let header = derive_generation_uuid_v8(
+        b"versions-header-generation-v1",
+        &[profile.profile_id().as_str().as_bytes(), own.as_bytes()],
+    );
+    generations.push((SpecialEntryKind::Versions.key(), own));
+    generations.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let mut plaintext = CheckedText::new(check);
+    render_versions(
+        &mut plaintext,
+        generations.len(),
+        generations
+            .iter()
+            .map(|(key, generation)| (*key, generation)),
+        header,
+    )?;
+    let plaintext = plaintext.finish()?;
+    compiled_special_entry_with_policy(
+        SpecialEntryKind::Versions,
+        plaintext.as_bytes(),
+        profile,
+        policy,
+        check,
+    )
+}
+
 fn generation_inventory_digest(generations: &BTreeMap<String, GenerationUuid>) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"ibcmd-bootstrap-versions-inventory-v1\0");
@@ -105,35 +194,52 @@ fn serialize_versions(
     generations: &BTreeMap<String, GenerationUuid>,
     header_generation: GenerationUuid,
 ) -> Result<Vec<u8>, SpecialEntryBuildError> {
-    let mut plaintext = Vec::with_capacity(generations.len().saturating_mul(80));
-    plaintext.extend_from_slice(b"\xef\xbb\xbf{1,");
-    let pair_count =
+    let mut plaintext = String::new();
+    render_versions(
+        &mut plaintext,
+        generations.len(),
         generations
-            .len()
-            .checked_add(1)
-            .ok_or(SpecialEntryBuildError::PairCountOverflow {
-                entry: SpecialEntryKind::Versions.key(),
-            })?;
-    plaintext.extend_from_slice(pair_count.to_string().as_bytes());
-    plaintext.extend_from_slice(b",\"\",");
-    plaintext.extend_from_slice(header_generation.to_string().as_bytes());
-    for (key, generation) in generations {
-        plaintext.extend_from_slice(b",\"");
-        append_quoted_text(&mut plaintext, key);
-        plaintext.extend_from_slice(b"\",");
-        plaintext.extend_from_slice(generation.to_string().as_bytes());
-    }
-    plaintext.push(b'}');
-    Ok(plaintext)
+            .iter()
+            .map(|(key, generation)| (key.as_str(), generation)),
+        header_generation,
+    )?;
+    Ok(plaintext.into_bytes())
 }
 
-fn append_quoted_text(target: &mut Vec<u8>, value: &str) {
-    for byte in value.bytes() {
-        if byte == b'"' {
-            target.push(b'"');
+fn render_versions<'a>(
+    output: &mut impl std::fmt::Write,
+    count: usize,
+    generations: impl IntoIterator<Item = (&'a str, &'a GenerationUuid)>,
+    header_generation: GenerationUuid,
+) -> Result<(), SpecialEntryBuildError> {
+    let pair_count = count
+        .checked_add(1)
+        .ok_or(SpecialEntryBuildError::PairCountOverflow {
+            entry: SpecialEntryKind::Versions.key(),
+        })?;
+    // String is infallible; CheckedText retains failures until finish, before publication.
+    write!(output, "\u{feff}{{1,{pair_count},\"\",{header_generation}")
+        .expect("text sink retains its first failure");
+    for (key, generation) in generations {
+        output
+            .write_str(",\"")
+            .expect("text sink retains its first failure");
+        for character in key.chars() {
+            if character == '\"' {
+                output
+                    .write_char('\"')
+                    .expect("text sink retains its first failure");
+            }
+            output
+                .write_char(character)
+                .expect("text sink retains its first failure");
         }
-        target.push(byte);
+        write!(output, "\",{generation}").expect("text sink retains its first failure");
     }
+    output
+        .write_char('}')
+        .expect("text sink retains its first failure");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -239,6 +345,66 @@ mod tests {
         }
         fields.push(&text[start..bytes.len() - 1]);
         fields
+    }
+
+    #[test]
+    fn source_policy_special_rows_preserve_legacy_bytes_and_inventory_digest() {
+        use crate::compiler::root::{compile_root, compile_root_with_policy};
+        use crate::compiler::version::{compile_version, compile_version_with_policy};
+        let graph = graph();
+        let profile = SpecialEntryProfile::fixture("platform-test", 80_327);
+        let patch = compiled_patch(&graph, true);
+        let own = compile_versions_with_policy(
+            &graph,
+            &patch,
+            &profile,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(own, compile_versions(&graph, &patch, &profile).unwrap());
+        assert_eq!(
+            compile_root(&graph, &profile).unwrap(),
+            compile_root_with_policy(&graph, &profile, SourceOperationPolicy::Source, &mut || Ok(
+                ()
+            ))
+            .unwrap()
+        );
+        assert_eq!(
+            compile_version(&graph, &profile).unwrap(),
+            compile_version_with_policy(
+                &graph,
+                &profile,
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .unwrap()
+        );
+        let mut calls = 0;
+        let error = compile_versions_with_policy(
+            &graph,
+            &patch,
+            &profile,
+            SourceOperationPolicy::Source,
+            &mut || {
+                calls += 1;
+                if calls == 16 {
+                    Err(StorageBuildError::Interrupted("controlled versions".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            SpecialEntryBuildError::Storage(StorageBuildError::Interrupted(_))
+                | SpecialEntryBuildError::Graph(
+                    crate::compiler::graph::BootstrapGraphError::Storage(
+                        StorageBuildError::Interrupted(_)
+                    )
+                )
+        ));
     }
 
     #[test]

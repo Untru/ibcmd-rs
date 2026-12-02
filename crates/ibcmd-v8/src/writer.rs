@@ -110,7 +110,8 @@ pub fn write_format15<W: Write>(
         "file reserved word",
     )?;
 
-    let mut toc = Vec::with_capacity(document.elements.len() * format15::ELEMENT_ADDRESS_SIZE);
+    let mut toc = Vec::new();
+    reserve_format15(&mut toc, plan.toc.data_size as usize, "reserve TOC")?;
     for element in &plan.elements {
         write_u32(&mut toc, checked_address(element.header.pages[0].address)?);
         write_u32(
@@ -145,7 +146,8 @@ pub fn write_format15_to_vec(document: &Format15Document) -> Result<Vec<u8>, Wri
             attempted_end: plan.bytes_written,
             maximum: u64::from(format15::SENTINEL),
         })?;
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::new();
+    reserve_format15(&mut bytes, capacity, "reserve output")?;
     let report = write_format15(&mut bytes, document)?;
     debug_assert_eq!(report.bytes_written as usize, bytes.len());
     Ok(bytes)
@@ -231,6 +233,19 @@ impl fmt::Display for WriterError {
 }
 
 impl Error for WriterError {}
+
+fn reserve_format15<T>(
+    buffer: &mut Vec<T>,
+    additional: usize,
+    operation: &'static str,
+) -> Result<(), WriterError> {
+    buffer
+        .try_reserve_exact(additional)
+        .map_err(|_| WriterError::Io {
+            operation,
+            kind: std::io::ErrorKind::OutOfMemory,
+        })
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ChainPolicy {
@@ -326,7 +341,12 @@ fn plan_format15(document: &Format15Document) -> Result<Format15Plan, WriterErro
         ChainPolicy::Compact,
         "TOC",
     )?;
-    let mut elements = Vec::with_capacity(document.elements.len());
+    let mut elements = Vec::new();
+    reserve_format15(
+        &mut elements,
+        document.elements.len(),
+        "reserve element plans",
+    )?;
     for element in &document.elements {
         let header = plan_chain(
             &mut cursor,
@@ -428,7 +448,8 @@ fn plan_chain(
     } else {
         logical_size.div_ceil(page_capacity)
     };
-    let mut pages = Vec::with_capacity(page_count);
+    let mut pages = Vec::new();
+    reserve_format15(&mut pages, page_count, "reserve chain pages")?;
     let mut remaining = logical_size;
     for _ in 0..page_count {
         let data_length = remaining.min(page_capacity);
@@ -1055,6 +1076,17 @@ fn write_all16<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format15_capacity_overflow_is_a_resource_error() {
+        let mut bytes = Vec::<u8>::new();
+        assert!(matches!(
+            super::reserve_format15(&mut bytes, usize::MAX, "test reserve"),
+            Err(super::WriterError::Io {
+                kind: std::io::ErrorKind::OutOfMemory,
+                ..
+            })
+        ));
+    }
     use std::io::{Read, Write};
 
     use super::{

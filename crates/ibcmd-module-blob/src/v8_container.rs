@@ -48,12 +48,123 @@ pub fn build_v8_container(elements: &[V8Element]) -> Result<Vec<u8>> {
     ibcmd_v8::writer::write_format15_to_vec(&document).map_err(anyhow::Error::new)
 }
 
+/// Moves prepared element buffers through the existing Format15 writer.
+pub fn build_v8_container_owned_checked(
+    elements: Vec<V8Element>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    check()?;
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(elements.len())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+    for element in elements {
+        check()?;
+        owned.push(ibcmd_v8::writer::Format15Element::preserved(
+            element.header,
+            Some(element.data),
+        ));
+    }
+    let document = ibcmd_v8::writer::Format15Document::new(1, owned);
+    let length =
+        ibcmd_v8::writer::format15_serialized_len(&document).map_err(checked_writer_error)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(length)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+    let mut sink = CheckedSink {
+        bytes,
+        check,
+        failure: None,
+    };
+    let result = ibcmd_v8::writer::write_format15(&mut sink, &document);
+    if let Some(failure) = sink.failure {
+        return Err(failure);
+    }
+    result.map_err(checked_writer_error)?;
+    (sink.check)()?;
+    Ok(sink.bytes)
+}
+
+fn checked_writer_error(error: ibcmd_v8::writer::WriterError) -> anyhow::Error {
+    if matches!(
+        error,
+        ibcmd_v8::writer::WriterError::Io {
+            kind: std::io::ErrorKind::OutOfMemory,
+            ..
+        }
+    ) {
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, error).into()
+    } else {
+        anyhow::Error::new(error)
+    }
+}
+
+struct CheckedSink<'a> {
+    bytes: Vec<u8>,
+    check: &'a mut dyn FnMut() -> Result<()>,
+    failure: Option<anyhow::Error>,
+}
+impl std::io::Write for CheckedSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for chunk in bytes.chunks(8192) {
+            if let Err(error) = (self.check)() {
+                self.failure = Some(error);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            self.bytes
+                .try_reserve(chunk.len())
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+            self.bytes.extend_from_slice(chunk);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn make_v8_element_header(name: &str) -> Vec<u8> {
     ibcmd_v8::writer::make_element_header(name)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_owned_adapter_keeps_writer_error_class_and_streams_cancellation() {
+        let element = V8Element {
+            name: "native".into(),
+            header: make_v8_element_header("native"),
+            data: vec![1; 131073],
+        };
+        let old = build_v8_container(std::slice::from_ref(&element)).unwrap();
+        assert_eq!(
+            old,
+            super::build_v8_container_owned_checked(vec![element.clone()], &mut || Ok(())).unwrap()
+        );
+        let mut calls = 0;
+        let error = super::build_v8_container_owned_checked(vec![element], &mut || {
+            calls += 1;
+            if calls == 8 {
+                anyhow::bail!("cancel native write");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cancel native write");
+        let invalid = V8Element {
+            name: "bad".into(),
+            header: vec![1],
+            data: Vec::new(),
+        };
+        let old = build_v8_container(std::slice::from_ref(&invalid)).unwrap_err();
+        let new =
+            super::build_v8_container_owned_checked(vec![invalid], &mut || Ok(())).unwrap_err();
+        assert_eq!(
+            old.downcast_ref::<ibcmd_v8::writer::WriterError>(),
+            new.downcast_ref::<ibcmd_v8::writer::WriterError>()
+        );
+    }
     use super::{V8Element, build_v8_container, make_v8_element_header, parse_v8_container};
 
     const V8_MAGIC_NUMBER: u32 = ibcmd_v8::format15::SENTINEL;

@@ -38,12 +38,15 @@ mod versions;
 pub use deleted::deleted_row;
 pub use module::{
     PackedModuleBlob, module_blob_text_sha256, pack_module_blob_bytes,
-    pack_module_blob_bytes_base_free, pack_module_blob_container_bytes, unpack_module_blob_text,
-    unpack_module_container_text, unpack_plain_text_module_body,
+    pack_module_blob_bytes_base_free, pack_module_blob_bytes_base_free_checked,
+    pack_module_blob_container_bytes, unpack_module_blob_text, unpack_module_container_text,
+    unpack_plain_text_module_body,
 };
 pub use raw::{
-    PackedRawDeflatedBlob, deflate_raw, hex_sha256, inflate_raw, pack_raw_deflated_blob_from_bytes,
-    raw_deflated_first_base64_payload_sha256, raw_deflated_plain_sha256,
+    PackedRawDeflatedBlob, deflate_raw, deflate_raw_checked, deflate_raw_with_compression_checked,
+    hex_sha256, hex_sha256_checked, inflate_raw, pack_raw_deflated_blob_from_bytes,
+    pack_raw_deflated_blob_from_bytes_checked, raw_deflated_first_base64_payload_sha256,
+    raw_deflated_plain_sha256,
 };
 pub use versions::{
     PatchedVersionsBlob, VersionReplacement, patch_versions_blob_bytes,

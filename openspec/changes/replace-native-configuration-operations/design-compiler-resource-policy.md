@@ -200,3 +200,44 @@ Large inputs are generated at runtime, serialized where RAM requires it and
 never committed as large assets. Laboratory evidence goes to a new owned F:
 directory. No Cargo/native run has been made for this proposal. Free E: space
 must be checked again before implementation builds; no duplicate parent CI.
+
+
+## Component A implementation path inventory
+
+The Source choice is explicit at the new pure compiler APIs. Existing compiler
+entry points retain Bounded; no root command, source-tree filesystem reader or CF
+archive caller selects Source in A.
+
+* Core `storage.rs` and `storage/owned.rs`: owned scalar/metadata/multipart and
+  patch construction, shared invariant validation, actual retained capacity,
+  checked digest, preflight and consuming compiled output. Serde remains bounded.
+* Compiler `mod.rs`, `overlay.rs`, `bootstrap.rs`, `root.rs`, `version.rs`,
+  `versions.rs`: additive policy entry points and forwarding. Bootstrap uses the
+  existing XML `decode_source_metadata_envelope_with_policy` only for its
+  Configuration envelope when the new caller explicitly selects Source. Its old
+  Configuration decoder and registered family codecs remain unchanged. This
+  narrow A propagation does not select Source in public intake routes.
+* Compiler-families `compiler/graph.rs`: fallible inventory indexes, canonical
+  sorted output, cancellation, checked inventory validation and binary lookup in
+  the existing sorted keys with the identical owner check.
+* Compiler-families direct outcome writers
+  `families/{assets,business_object,commands,form,modules,services,simple,utility}.rs`
+  use the same native codecs; additional
+  `{catalog,document,exchange_plan,business_process,task,subsystem,enum,report,
+  data_processor,settings,charts,registers,recalculation}.rs` wrappers only forward
+  the caller's policy through the existing private profile and source coordinates.
+* Module-blob `{lib,raw,module,v8_container}.rs`: checked IO, owned headers/data,
+  callback hashing and the existing DEFLATE/Format15 writer. The caller's old
+  compression level remains explicit. V8 `writer.rs` changes only Format15
+  reservation/error conversion, preserving layout, padding, sentinels and bounds.
+* Compiler `resource_policy_tests.rs` is test-only. Large payloads are generated
+  serially at runtime; no large assets are retained in the repository.
+
+Intermediate scalar/native semantic encoders retain their existing model quotas.
+In particular, Source does not claim that all family body models are unbounded.
+The old `ModuleContainer` importer still calls the legacy Format15 reader; its
+page overlap traversal is quadratic and its owned decoding has not been replaced
+by this writer/resource increment. Large ModuleText output verification uses the
+existing StreamingReader and exact complete text, rather than that legacy reader.
+A replacement importer requires identical admission/error semantics, not a second
+parser or silently relaxed validation. These seams remain open alongside B.

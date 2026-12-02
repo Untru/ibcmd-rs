@@ -1140,6 +1140,34 @@ pub fn compile_source_asset(
     axes: &CompileAxes,
     profile: &AssetCodecProfile,
 ) -> Result<StoragePatchEntry, AssetCodecError> {
+    compile_source_asset_with_policy(
+        graph,
+        owner_uuid,
+        route,
+        payload,
+        axes,
+        profile,
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles with an explicit source resource policy; native admission is unchanged.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native coordinates and operation resources remain independent"
+)]
+pub fn compile_source_asset_with_policy(
+    graph: &BootstrapGraph,
+    owner_uuid: ObjectUuid,
+    route: &SourceAssetRoute,
+    payload: SourceAssetPayload<'_>,
+    axes: &CompileAxes,
+    profile: &AssetCodecProfile,
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<StoragePatchEntry, AssetCodecError> {
+    check()?;
     validate_coordinates(graph, axes, profile)?;
     if route.codec != profile.codec {
         return Err(AssetCodecError::CodecMismatch {
@@ -1148,7 +1176,9 @@ pub fn compile_source_asset(
         });
     }
     let bytes = match (route.codec, payload) {
-        (SourceAssetCodec::Module, SourceAssetPayload::Module(text)) => encode_module(text)?,
+        (SourceAssetCodec::Module, SourceAssetPayload::Module(text)) => {
+            encode_source_module_with_policy(text, policy, check)?
+        }
         (SourceAssetCodec::RawBinary, SourceAssetPayload::Binary(asset)) => {
             deflate_bytes(asset.bytes()).map_err(native_error)?
         }
@@ -1174,17 +1204,21 @@ pub fn compile_source_asset(
             object: owner_uuid,
             suffix: route.suffix,
         })?;
-    let provenance = StorageProvenance::new(&format!(
-        "bootstrap:{}:asset:{}:{}",
-        profile.profile_id, route.owner_family, route.relative_path
-    ))?;
+    let provenance = StorageProvenance::new_with_policy(
+        &format!(
+            "bootstrap:{}:asset:{}:{}",
+            profile.profile_id, route.owner_family, route.relative_path
+        ),
+        policy,
+        check,
+    )?;
     Ok(StoragePatchEntry::new(
         StoragePatchTarget::new(
-            target.key().clone(),
+            target.key().try_clone_owned(check)?,
             MultipartIdentity::single(),
             provenance,
         ),
-        StoragePatchOutcome::compiled(bytes)?,
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
     ))
 }
 
@@ -1228,6 +1262,42 @@ pub fn decode_source_asset_payload(
 /// `compile_source_asset` writes it; for callers that already know the row.
 pub fn encode_source_module(text: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     encode_module(text)
+}
+
+/// The same module admission and encoder with checked source-owned buffers.
+pub fn encode_source_module_with_policy(
+    text: &[u8],
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, AssetCodecError> {
+    check()?;
+    if policy == ibcmd_core::source_policy::SourceOperationPolicy::Bounded {
+        return encode_module(text);
+    }
+    str::from_utf8(text)
+        .map_err(|_| AssetCodecError::InvalidModel("module is not UTF-8".into()))?;
+    ibcmd_module_blob::pack_module_blob_bytes_base_free_checked(text, None, &mut || {
+        check().map_err(anyhow::Error::new)
+    })
+    .map(|packed| packed.blob)
+    .map_err(checked_module_error)
+}
+
+fn checked_module_error(error: anyhow::Error) -> AssetCodecError {
+    for cause in error.chain() {
+        if let Some(storage) = cause.downcast_ref::<StorageBuildError>() {
+            return AssetCodecError::Storage(storage.clone());
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::OutOfMemory
+        {
+            return AssetCodecError::Storage(StorageBuildError::AllocationFailed {
+                resource: "source module asset",
+                reason: io.to_string(),
+            });
+        }
+    }
+    native_error(error)
 }
 
 fn encode_module(text: &[u8]) -> Result<Vec<u8>, AssetCodecError> {

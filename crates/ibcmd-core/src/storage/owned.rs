@@ -1,6 +1,52 @@
 //! Owned normal-route construction without an implicit caller resource quota.
 use super::*;
 
+pub(super) fn validate_source_text(
+    value: &str,
+    field: &'static str,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), StorageBuildError> {
+    check()?;
+    if value.is_empty() {
+        return Err(StorageBuildError::EmptyText { field });
+    }
+    let mut next = 0;
+    for (offset, ch) in value.char_indices() {
+        if offset >= next {
+            check()?;
+            next = offset.saturating_add(8192);
+        }
+        if ch.is_control() {
+            return Err(StorageBuildError::ControlCharacter { field });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn copy_text(
+    value: &str,
+    field: &'static str,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, StorageBuildError> {
+    validate_source_text(value, field, check)?;
+    let mut result = String::new();
+    result
+        .try_reserve_exact(value.len())
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "owned storage text",
+            reason: error.to_string(),
+        })?;
+    let mut next = 0;
+    for ch in value.chars() {
+        if result.len() >= next {
+            check()?;
+            next = result.len().saturating_add(8192);
+        }
+        result.push(ch);
+    }
+    Ok(result)
+}
+
 impl StoragePayload {
     /// Retains caller-owned bytes without a fixed payload ceiling. Hashing is
     /// chunked so a large valid payload remains cancellable. No payload copy is
@@ -79,12 +125,14 @@ impl StorageEntry {
         check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Self, StorageBuildError> {
         Self::new(
-            self.logical_name.clone(),
-            self.logical_key.clone(),
+            self.logical_name.try_clone_owned(check)?,
+            self.logical_key.try_clone_owned(check)?,
             self.multipart,
-            OpaqueStorageMetadata::new(
+            OpaqueStorageMetadata::from_owned_with_policy(
                 copy_bytes(self.attributes(), check)?,
                 copy_bytes(self.raw_header(), check)?,
+                SourceOperationPolicy::Source,
+                check,
             )?,
             StoragePayloads::from_owned_bytes(
                 copy_bytes(self.packed_payload(), check)?,
@@ -92,7 +140,10 @@ impl StorageEntry {
                 check,
             )?,
             self.compression.clone(),
-            self.origin.clone(),
+            StorageOrigin::new(
+                self.origin.source_profile.clone(),
+                self.origin.provenance.try_clone_owned(check)?,
+            ),
         )
     }
 }
@@ -100,6 +151,236 @@ impl StorageEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_patch_digest_consumption_and_blocker_order_match_legacy() {
+        let target = |key| {
+            StoragePatchTarget::new(
+                StorageKey::new(key).unwrap(),
+                MultipartIdentity::single(),
+                StorageProvenance::new("source").unwrap(),
+            )
+        };
+        let ready = StoragePatch::new(vec![
+            StoragePatchEntry::new(
+                target("second"),
+                StoragePatchOutcome::compiled(vec![1; 32769]).unwrap(),
+            ),
+            StoragePatchEntry::new(
+                target("first"),
+                StoragePatchOutcome::compiled(vec![2]).unwrap(),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            ready.sha256(),
+            ready.sha256_checked(&mut || Ok(())).unwrap()
+        );
+        assert_eq!(
+            ready.clone().into_compiled().unwrap(),
+            ready.clone().into_compiled_checked(&mut || Ok(())).unwrap()
+        );
+        let mut calls = 0;
+        assert!(matches!(
+            ready.sha256_checked(&mut || {
+                calls += 1;
+                if calls == 5 {
+                    Err(StorageBuildError::Interrupted("controlled".into()))
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(StoragePatchBuildError::Storage(
+                StorageBuildError::Interrupted(_)
+            ))
+        ));
+        let blocked = StoragePatch::new(vec![
+            StoragePatchEntry::new(
+                target("second"),
+                StoragePatchOutcome::unsupported("unsupported").unwrap(),
+            ),
+            StoragePatchEntry::new(
+                target("first"),
+                StoragePatchOutcome::needs_base(StorageKey::new("base").unwrap(), "requires base")
+                    .unwrap(),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            blocked.sha256(),
+            blocked.sha256_checked(&mut || Ok(())).unwrap()
+        );
+        let original = blocked.preflight().unwrap_err();
+        let StoragePatchOperationError::Blocked(checked) =
+            blocked.preflight_checked(&mut || Ok(())).unwrap_err()
+        else {
+            panic!("blockers lost")
+        };
+        assert_eq!(original, checked);
+        assert!(matches!(
+            blocked.into_compiled_checked(&mut || Ok(())),
+            Err(StoragePatchOperationError::Blocked(_))
+        ));
+    }
+
+    #[test]
+    fn source_scalar_policy_keeps_syntax_and_bounded_serde_contracts() {
+        let text = "я".repeat(513);
+        let name =
+            StorageName::new_with_policy(&text, SourceOperationPolicy::Source, &mut || Ok(()))
+                .unwrap();
+        let key = StorageKey::new_with_policy(&text, SourceOperationPolicy::Source, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(name.as_str(), text);
+        assert_eq!(key.as_str(), text);
+        assert!(StorageName::new(&text).is_err());
+        assert!(StorageKey::new(&text).is_err());
+        assert!(
+            serde_json::from_str::<StorageName>(&serde_json::to_string(&name).unwrap()).is_err()
+        );
+        for text in ["", "a\n", "a\u{85}"] {
+            assert!(
+                StorageKey::new_with_policy(text, SourceOperationPolicy::Source, &mut || Ok(()))
+                    .is_err()
+            );
+        }
+        let text = "p".repeat(4097);
+        assert_eq!(
+            StorageProvenance::new_with_policy(
+                &text,
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .unwrap()
+            .as_str(),
+            text
+        );
+        assert_eq!(
+            StoragePatchReason::new_with_policy(&text, SourceOperationPolicy::Source, &mut || Ok(
+                ()
+            ))
+            .unwrap()
+            .as_str(),
+            text
+        );
+        assert!(StorageProvenance::new(&text).is_err());
+        assert!(StoragePatchReason::new(&text).is_err());
+    }
+
+    #[test]
+    fn source_metadata_keeps_exact_bytes_and_bounded_constructor_contract() {
+        let bytes = vec![7; MAX_OPAQUE_STORAGE_METADATA_BYTES + 1];
+        let metadata = OpaqueStorageMetadata::from_owned_with_policy(
+            bytes.clone(),
+            Vec::new(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(metadata.attributes(), bytes);
+        assert!(OpaqueStorageMetadata::new(bytes, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn source_parts_keep_index_count_and_bounded_serde_contracts() {
+        let part =
+            MultipartIdentity::new_with_policy(65_536, 65_537, SourceOperationPolicy::Source)
+                .unwrap();
+        assert_eq!(part.part_count(), 65_537);
+        assert!(MultipartIdentity::new(65_536, 65_537).is_err());
+        assert!(
+            serde_json::from_str::<MultipartIdentity>(&serde_json::to_string(&part).unwrap())
+                .is_err()
+        );
+        assert!(MultipartIdentity::new_with_policy(0, 0, SourceOperationPolicy::Source).is_err());
+        assert!(MultipartIdentity::new_with_policy(3, 3, SourceOperationPolicy::Source).is_err());
+    }
+
+    #[test]
+    fn source_patch_counts_owned_scalar_and_payload_capacities() {
+        let mut key = String::with_capacity(4096);
+        key.push_str("key");
+        let mut provenance = String::with_capacity(8192);
+        provenance.push_str("source");
+        let mut bytes = Vec::with_capacity(16384);
+        bytes.push(1);
+        let capacity = key.capacity() + provenance.capacity() + bytes.capacity();
+        let target = StoragePatchTarget::new(
+            StorageKey::from_owned_with_policy(key, SourceOperationPolicy::Source, &mut || Ok(()))
+                .unwrap(),
+            MultipartIdentity::single(),
+            StorageProvenance::from_owned_with_policy(
+                provenance,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap(),
+        );
+        let entry = StoragePatchEntry::new(
+            target,
+            StoragePatchOutcome::compiled_with_source_policy(
+                bytes,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap(),
+        );
+        assert_eq!(entry.retained_byte_len().unwrap(), capacity);
+        assert!(matches!(
+            validate_patch_with_policy(
+                std::slice::from_ref(&entry),
+                None,
+                Some(capacity - 1),
+                &mut || Ok(())
+            ),
+            Err(StoragePatchBuildError::RetainedBytesExceeded { .. })
+        ));
+        assert!(matches!(
+            checked_patch_retained_bytes(usize::MAX, &entry, usize::MAX),
+            Err(StoragePatchBuildError::RetainedByteCountOverflow)
+        ));
+    }
+
+    #[test]
+    fn source_patch_preserves_collision_part_count_and_cancel_refusals() {
+        let make = |index, count| {
+            StoragePatchEntry::new(
+                StoragePatchTarget::new(
+                    StorageKey::new("key").unwrap(),
+                    MultipartIdentity::new_with_policy(index, count, SourceOperationPolicy::Source)
+                        .unwrap(),
+                    StorageProvenance::new("source").unwrap(),
+                ),
+                StoragePatchOutcome::compiled(vec![1]).unwrap(),
+            )
+        };
+        assert!(matches!(
+            StoragePatch::from_owned_entries(
+                vec![make(0, 2), make(0, 2)],
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            ),
+            Err(StoragePatchBuildError::DuplicateTarget { part_index: 0, .. })
+        ));
+        assert!(matches!(
+            StoragePatch::from_owned_entries(
+                vec![make(0, 2), make(1, 3)],
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            ),
+            Err(StoragePatchBuildError::ConflictingPartCount { .. })
+        ));
+        assert!(matches!(
+            StoragePatch::from_owned_entries(
+                vec![make(0, 1)],
+                SourceOperationPolicy::Source,
+                &mut || Err(StorageBuildError::Interrupted("controlled".into()))
+            ),
+            Err(StoragePatchBuildError::Storage(
+                StorageBuildError::Interrupted(_)
+            ))
+        ));
+    }
 
     #[test]
     fn owned_hashing_can_be_cancelled_without_returning_a_partial_payload() {

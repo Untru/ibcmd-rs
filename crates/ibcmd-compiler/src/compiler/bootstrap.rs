@@ -6,7 +6,7 @@
 //! unsupported or ambiguous input prevents construction of a `StoragePatch`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
     fmt::{self, Display, Formatter},
 };
@@ -19,9 +19,10 @@ use ibcmd_core::{
     identity::ObjectUuid,
     model::{CanonicalConfiguration, CanonicalObject},
     profile::EffectiveProfile,
+    source_policy::SourceOperationPolicy,
     storage::{
-        MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
-        StoragePatchTarget, StorageProvenance,
+        MultipartIdentity, StorageBuildError, StorageKey, StoragePatch, StoragePatchEntry,
+        StoragePatchOutcome, StoragePatchTarget, StorageProvenance,
     },
     validate::{ValidatedConfiguration, validate_configuration},
     value::CanonicalValueKind,
@@ -32,8 +33,8 @@ use ibcmd_xml::{
     AttributeKind, DialectDetection, DialectRegistry, XmlDocument, XmlElement, XmlNode, XmlReader,
     bundled_dialect_registry, bundled_metadata_registry,
     metadata::{
-        decode_configuration_envelope, parse_configuration_mobile_settings,
-        validate_older_configuration_v85_defaults,
+        decode_configuration_envelope, decode_source_metadata_envelope_with_policy,
+        parse_configuration_mobile_settings, validate_older_configuration_v85_defaults,
     },
     source_tree::{SourceKind, SourceTree},
 };
@@ -44,39 +45,50 @@ use super::{
     families::{
         assets::{
             AssetCodecProfile, SourceAssetCodec, SourceAssetPayload, SourceAssetRegistry,
-            SourceAssetRoute, compile_source_asset, encode_source_module,
+            SourceAssetRoute, compile_source_asset_with_policy, encode_source_module_with_policy,
         },
-        business_process::{BusinessProcessMetadataProfile, compile_business_process_metadata},
-        catalog::{CatalogMetadataProfile, compile_catalog_metadata},
-        charts::{ChartFamily, ChartMetadataProfile, compile_chart_metadata},
-        commands::{CommandMetadataFamily, CommandMetadataProfile, compile_command_metadata},
-        data_processor::{DataProcessorMetadataProfile, compile_data_processor_metadata},
-        document::{DocumentMetadataProfile, compile_document_metadata},
-        r#enum::{EnumMetadataProfile, compile_enum_metadata},
-        exchange_plan::{ExchangePlanMetadataProfile, compile_exchange_plan_metadata},
+        business_process::{
+            BusinessProcessMetadataProfile, compile_business_process_metadata_with_policy,
+        },
+        catalog::{CatalogMetadataProfile, compile_catalog_metadata_with_policy},
+        charts::{ChartFamily, ChartMetadataProfile, compile_chart_metadata_with_policy},
+        commands::{
+            CommandMetadataFamily, CommandMetadataProfile, compile_command_metadata_with_policy,
+        },
+        data_processor::{
+            DataProcessorMetadataProfile, compile_data_processor_metadata_with_policy,
+        },
+        document::{DocumentMetadataProfile, compile_document_metadata_with_policy},
+        r#enum::{EnumMetadataProfile, compile_enum_metadata_with_policy},
+        exchange_plan::{ExchangePlanMetadataProfile, compile_exchange_plan_metadata_with_policy},
         form::{
-            FORM_FAMILY, FormMetadataProfile, compile_form_metadata, decode_form_metadata_source,
+            FORM_FAMILY, FormMetadataProfile, compile_form_metadata_with_policy,
+            decode_form_metadata_source,
         },
-        modules::{CommonModuleProfile, compile_common_module_metadata},
-        recalculation::{RecalculationMetadataProfile, compile_recalculation_metadata},
-        registers::{RegisterFamily, RegisterMetadataProfile, compile_register_metadata},
-        report::{ReportMetadataProfile, compile_report_metadata},
-        services::{ServiceFamily, ServiceMetadataProfile, compile_service_metadata},
-        settings::{SettingsStorageMetadataProfile, compile_settings_storage_metadata},
-        simple::{SimpleFamily, SimpleMetadataProfile, compile_simple_metadata},
-        subsystem::{SubsystemMetadataProfile, compile_subsystem_metadata},
-        task::{TaskMetadataProfile, compile_task_metadata},
+        modules::{CommonModuleProfile, compile_common_module_metadata_with_policy},
+        recalculation::{RecalculationMetadataProfile, compile_recalculation_metadata_with_policy},
+        registers::{
+            RegisterFamily, RegisterMetadataProfile, compile_register_metadata_with_policy,
+        },
+        report::{ReportMetadataProfile, compile_report_metadata_with_policy},
+        services::{ServiceFamily, ServiceMetadataProfile, compile_service_metadata_with_policy},
+        settings::{SettingsStorageMetadataProfile, compile_settings_storage_metadata_with_policy},
+        simple::{SimpleFamily, SimpleMetadataProfile, compile_simple_metadata_with_policy},
+        subsystem::{SubsystemMetadataProfile, compile_subsystem_metadata_with_policy},
+        task::{TaskMetadataProfile, compile_task_metadata_with_policy},
     },
     graph::{
-        BootstrapGraph, InventoryScope, ObjectStorageRoute, StorageSuffix, build_bootstrap_graph,
+        BootstrapGraph, InventoryScope, ObjectStorageRoute, StorageSuffix,
+        build_bootstrap_graph_with_policy,
     },
     identity::collect_bootstrap_identities,
     root::{
         ConfigurationBodyProperties, ConfigurationLocalizedString, ConfigurationRunMode,
-        ConfigurationScriptVariant, compile_configuration_body, compile_root,
+        ConfigurationScriptVariant, compile_configuration_body_with_policy,
+        compile_root_with_policy,
     },
-    version::{SpecialEntryProfile, compile_version},
-    versions::compile_versions,
+    version::{SpecialEntryProfile, compile_version_with_policy},
+    versions::compile_versions_with_policy,
 };
 
 /// Heap-retention headroom the compiled patch gets over its own source bytes.
@@ -230,7 +242,25 @@ pub fn compile_bootstrap_source_tree(
     xml_dialect: XmlDialect,
     target_profile: &EffectiveProfile,
 ) -> Result<BootstrapCompilation, BootstrapCompileError> {
-    compile_source_tree_mode(tree, xml_dialect, target_profile, false)
+    compile_bootstrap_source_tree_with_policy(
+        tree,
+        xml_dialect,
+        target_profile,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles an already admitted source tree under an explicit resource policy.
+/// Intake, semantic-model and codec policies are independent of this choice.
+pub fn compile_bootstrap_source_tree_with_policy(
+    tree: &SourceTree,
+    xml_dialect: XmlDialect,
+    target_profile: &EffectiveProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapCompilation, BootstrapCompileError> {
+    compile_source_tree_mode(tree, xml_dialect, target_profile, false, policy, check)
 }
 
 /// Compiles extension-owned source rows for an overlay on an active CAS image.
@@ -241,7 +271,24 @@ pub fn compile_extension_overlay_source_tree(
     xml_dialect: XmlDialect,
     target_profile: &EffectiveProfile,
 ) -> Result<BootstrapCompilation, BootstrapCompileError> {
-    compile_source_tree_mode(tree, xml_dialect, target_profile, true)
+    compile_extension_overlay_source_tree_with_policy(
+        tree,
+        xml_dialect,
+        target_profile,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles the same overlay with explicit operation resource accounting.
+pub fn compile_extension_overlay_source_tree_with_policy(
+    tree: &SourceTree,
+    xml_dialect: XmlDialect,
+    target_profile: &EffectiveProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapCompilation, BootstrapCompileError> {
+    compile_source_tree_mode(tree, xml_dialect, target_profile, true, policy, check)
 }
 
 /// Compiles the module bodies of an extension source tree for an overlay on
@@ -262,6 +309,22 @@ pub fn compile_extension_module_overlay(
     tree: &SourceTree,
     target_profile: &EffectiveProfile,
 ) -> Result<BootstrapCompilation, BootstrapCompileError> {
+    compile_extension_module_overlay_with_policy(
+        tree,
+        target_profile,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles the same module overlay with explicit operation resource accounting.
+pub fn compile_extension_module_overlay_with_policy(
+    tree: &SourceTree,
+    target_profile: &EffectiveProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapCompilation, BootstrapCompileError> {
+    check().map_err(resource_error)?;
     tree.validate()
         .map_err(|source| BootstrapCompileError::SourceTree(source.to_string()))?;
     let storage_profile = target_profile
@@ -276,6 +339,7 @@ pub fn compile_extension_module_overlay(
     let mut consumed_indexes = BTreeSet::<usize>::new();
     let mut non_source_indexes = BTreeSet::<usize>::new();
     for (source_index, source) in tree.entries().iter().enumerate() {
+        check().map_err(resource_error)?;
         let path = source.path().as_str();
         if !path.to_ascii_lowercase().ends_with(".xml") {
             continue;
@@ -315,8 +379,8 @@ pub fn compile_extension_module_overlay(
         });
     }
 
-    let assets = resolve_assets(tree, &metadata_sources, &consumed_indexes)?;
-    let mut compiled = BTreeMap::<String, StoragePatchEntry>::new();
+    let assets = resolve_assets(tree, &metadata_sources, &consumed_indexes, check)?;
+    let mut compiled = HashMap::<String, StoragePatchEntry>::new();
     for asset in &assets {
         let source = &tree.entries()[asset.source_index];
         if !matches!(asset.route.codec(), SourceAssetCodec::Module) {
@@ -327,14 +391,20 @@ pub fn compile_extension_module_overlay(
             });
         }
         let bytes =
-            encode_source_module(source.bytes()).map_err(|error| BootstrapCompileError::Asset {
-                path: source.path().as_str().to_owned(),
-                message: error.to_string(),
+            encode_source_module_with_policy(source.bytes(), policy, check).map_err(|error| {
+                BootstrapCompileError::Asset {
+                    path: source.path().as_str().to_owned(),
+                    message: error.to_string(),
+                }
             })?;
         // The row of an object's module is `<uuid><suffix>`; a caller that
         // overlays it checks the row exists in the image it overlays.
-        let key = StorageKey::new(&format!("{}{}", asset.owner_uuid, asset.route.suffix()))
-            .map_err(|error| BootstrapCompileError::Graph(error.to_string()))?;
+        let key = StorageKey::new_with_policy(
+            &format!("{}{}", asset.owner_uuid, asset.route.suffix()),
+            policy,
+            check,
+        )
+        .map_err(|error| BootstrapCompileError::Graph(error.to_string()))?;
         let provenance = StorageProvenance::new(&format!(
             "extension-overlay:module:{}:{}",
             asset.route.owner_family(),
@@ -343,25 +413,22 @@ pub fn compile_extension_module_overlay(
         .map_err(|error| BootstrapCompileError::Patch(error.to_string()))?;
         let entry = StoragePatchEntry::new(
             StoragePatchTarget::new(key, MultipartIdentity::single(), provenance),
-            StoragePatchOutcome::compiled(bytes)
+            StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)
                 .map_err(|error| BootstrapCompileError::Patch(error.to_string()))?,
         );
-        insert_compiled(&mut compiled, entry)?;
+        insert_compiled(&mut compiled, entry, check)?;
     }
 
-    let patch_retained_budget = tree
-        .entries()
-        .iter()
-        .map(|entry| entry.bytes().len())
-        .sum::<usize>()
-        .saturating_mul(BOOTSTRAP_PATCH_RETENTION_FACTOR);
-    let patch = StoragePatch::with_retained_byte_limit(
-        compiled.into_values().collect(),
+    let patch_retained_budget = source_retained_budget(tree)?;
+    let patch = build_patch(
+        sorted_compiled(compiled, check)?,
         patch_retained_budget,
+        policy,
+        check,
     )
     .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
     patch
-        .preflight()
+        .preflight_checked(check)
         .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
     Ok(BootstrapCompilation {
         target_profile: target_profile.id.clone(),
@@ -408,7 +475,10 @@ fn compile_source_tree_mode(
     xml_dialect: XmlDialect,
     target_profile: &EffectiveProfile,
     extension_overlay: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<BootstrapCompilation, BootstrapCompileError> {
+    check().map_err(resource_error)?;
     tree.validate()
         .map_err(|source| BootstrapCompileError::SourceTree(source.to_string()))?;
     let platform_build = target_profile
@@ -449,6 +519,7 @@ fn compile_source_tree_mode(
     let mut form_sources = Vec::<PendingFormSource>::new();
 
     for (source_index, source) in tree.entries().iter().enumerate() {
+        check().map_err(resource_error)?;
         if !source
             .path()
             .as_str()
@@ -472,6 +543,7 @@ fn compile_source_tree_mode(
             &dialects,
             &source_profile,
             source.path().as_str(),
+            policy,
         )?;
         if document.root().name().local() != "MetaDataObject" {
             continue;
@@ -519,7 +591,17 @@ fn compile_source_tree_mode(
                 extension_overlay,
                 &xml_dialect.to_string(),
             )?);
-            decode_configuration_envelope(&document, source_profile.clone(), object_path)
+            match policy {
+                SourceOperationPolicy::Bounded => {
+                    decode_configuration_envelope(&document, source_profile.clone(), object_path)
+                }
+                SourceOperationPolicy::Source => decode_source_metadata_envelope_with_policy(
+                    &document,
+                    source_profile.clone(),
+                    object_path,
+                    policy,
+                ),
+            }
         } else {
             let family_id = FamilyId::parse(&family).map_err(|error| {
                 BootstrapCompileError::InvalidMetadataEnvelope {
@@ -562,7 +644,8 @@ fn compile_source_tree_mode(
                 message: error.to_string(),
             }
         })?;
-        let (owner_uuid, declared_name) = resolve_form_owner(&pending.path, &metadata_sources)?;
+        let (owner_uuid, declared_name) =
+            resolve_form_owner(&pending.path, &metadata_sources, check)?;
         let object = decode_form_metadata_source(
             &document,
             &source_profile,
@@ -605,7 +688,7 @@ fn compile_source_tree_mode(
         });
     }
     let mut configuration = configuration.expect("configuration count proved a decoded projection");
-    let canonical = CanonicalConfiguration::new(objects)
+    let canonical = CanonicalConfiguration::new_with_policy(objects, policy)
         .map_err(|source| BootstrapCompileError::Canonical(source.to_string()))?;
     validate_configuration_children(&canonical, &configuration.children)?;
     if let Some(reference) = configuration.default_language.as_deref() {
@@ -627,7 +710,7 @@ fn compile_source_tree_mode(
     // before the router runs, so the router keeps refusing everything it does
     // not recognise instead of silently absorbing a form file.
     let form_bodies = resolve_form_bodies(tree, &metadata_sources, &mut consumed_indexes)?;
-    let assets = resolve_assets(tree, &metadata_sources, &consumed_indexes)?;
+    let assets = resolve_assets(tree, &metadata_sources, &consumed_indexes, check)?;
     let mut suffixes = BTreeMap::<ObjectUuid, Vec<StorageSuffix>>::new();
     for asset in &assets {
         suffixes.entry(asset.owner_uuid).or_default().push(
@@ -642,7 +725,8 @@ fn compile_source_tree_mode(
         );
     }
     for values in suffixes.values_mut() {
-        values.sort();
+        // Equal suffixes are identical and are immediately deduplicated.
+        values.sort_unstable();
         values.dedup();
     }
     // Forms are the one owned family that still occupies its own storage rows,
@@ -652,48 +736,70 @@ fn compile_source_tree_mode(
         .iter()
         .filter(|identity| identity.owner().is_none() || identity.kind().as_str() == FORM_FAMILY)
         .map(|identity| {
-            ObjectStorageRoute::new(
+            ObjectStorageRoute::with_source_policy(
                 identity.uuid(),
                 suffixes.remove(&identity.uuid()).unwrap_or_default(),
+                policy,
+                check,
             )
             .map_err(|source| BootstrapCompileError::Graph(source.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let graph = build_bootstrap_graph(&identities, target_profile.id.clone(), routes)
-        .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
+    let graph = build_bootstrap_graph_with_policy(
+        &identities,
+        target_profile.id.clone(),
+        routes,
+        policy,
+        check,
+    )
+    .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
 
     let special_profile = SpecialEntryProfile::from_effective(target_profile)
         .map_err(|error| profile_error("special entries", error))?;
-    let mut compiled = BTreeMap::<String, StoragePatchEntry>::new();
+    let mut compiled = HashMap::<String, StoragePatchEntry>::new();
     insert_compiled(
         &mut compiled,
-        compile_root(&graph, &special_profile)
+        compile_root_with_policy(&graph, &special_profile, policy, check)
             .map_err(|error| compiler_error("root", None, error))?,
+        check,
     )?;
     insert_compiled(
         &mut compiled,
-        compile_configuration_body(
+        compile_configuration_body_with_policy(
             &identities,
             &graph,
             &special_profile,
             &configuration.properties,
+            policy,
+            check,
         )
         .map_err(|error| {
             compiler_error("Configuration", Some(graph.configuration_uuid()), error)
         })?,
+        check,
     )?;
     insert_compiled(
         &mut compiled,
-        compile_version(&graph, &special_profile)
+        compile_version_with_policy(&graph, &special_profile, policy, check)
             .map_err(|error| compiler_error("version", None, error))?,
+        check,
     )?;
 
     for source in &metadata_sources {
+        check().map_err(resource_error)?;
         if source.family == "Configuration" {
             continue;
         }
-        let entry = compile_metadata(&validated, &graph, source, &axes, target_profile)?;
-        insert_compiled(&mut compiled, entry)?;
+        let entry = compile_metadata(
+            &validated,
+            &graph,
+            source,
+            &axes,
+            target_profile,
+            policy,
+            check,
+        )?;
+        insert_compiled(&mut compiled, entry, check)?;
     }
     for asset in &assets {
         let source = &tree.entries()[asset.source_index];
@@ -701,13 +807,15 @@ fn compile_source_tree_mode(
         let selected = AssetCodecProfile::from_effective_for_codec(target_profile, codec)
             .map_err(|error| profile_error("source asset", error))?;
         let entry = match codec {
-            SourceAssetCodec::Module => compile_source_asset(
+            SourceAssetCodec::Module => compile_source_asset_with_policy(
                 &graph,
                 asset.owner_uuid,
                 asset.route,
                 SourceAssetPayload::Module(source.bytes()),
                 &axes,
                 &selected,
+                policy,
+                check,
             ),
             SourceAssetCodec::RawBinary => {
                 let exact = Asset::from_bytes(source.bytes().to_vec(), "application/octet-stream")
@@ -715,13 +823,15 @@ fn compile_source_tree_mode(
                         path: source.path().as_str().to_owned(),
                         message: error.to_string(),
                     })?;
-                compile_source_asset(
+                compile_source_asset_with_policy(
                     &graph,
                     asset.owner_uuid,
                     asset.route,
                     SourceAssetPayload::Binary(&exact),
                     &axes,
                     &selected,
+                    policy,
+                    check,
                 )
             }
             _ => {
@@ -736,7 +846,7 @@ fn compile_source_tree_mode(
             path: source.path().as_str().to_owned(),
             message: error.to_string(),
         })?;
-        insert_compiled(&mut compiled, entry)?;
+        insert_compiled(&mut compiled, entry, check)?;
     }
     if !form_bodies.is_empty() {
         let selected = ManagedFormCodecProfile::from_effective(target_profile)
@@ -744,8 +854,8 @@ fn compile_source_tree_mode(
         let suffix = StorageSuffix::new(FORM_BODY_SUFFIX)
             .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
         for body in &form_bodies {
-            let entry = compile_form_body(tree, &graph, body, &suffix, &selected)?;
-            insert_compiled(&mut compiled, entry)?;
+            let entry = compile_form_body(tree, &graph, body, &suffix, &selected, policy, check)?;
+            insert_compiled(&mut compiled, entry, check)?;
         }
     }
 
@@ -753,37 +863,38 @@ fn compile_source_tree_mode(
     // source tree that produced it, which this function already holds, instead
     // of a fixed constant that has no way to know how large the input was. The
     // constant remains the floor, so small trees behave exactly as before.
-    let patch_retained_budget = tree
-        .entries()
-        .iter()
-        .map(|entry| entry.bytes().len())
-        .sum::<usize>()
-        .saturating_mul(BOOTSTRAP_PATCH_RETENTION_FACTOR);
-    let without_versions = StoragePatch::with_retained_byte_limit(
-        compiled.into_values().collect(),
+    let patch_retained_budget = source_retained_budget(tree)?;
+    let without_versions = build_patch(
+        sorted_compiled(compiled, check)?,
         patch_retained_budget,
+        policy,
+        check,
     )
     .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
     graph
-        .validate_patch_inventory(&without_versions, InventoryScope::BeforeVersions)
+        .validate_patch_inventory_checked(&without_versions, InventoryScope::BeforeVersions, check)
         .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
-    let versions = compile_versions(&graph, &without_versions, &special_profile)
-        .map_err(|error| compiler_error("versions", None, error))?;
+    let versions =
+        compile_versions_with_policy(&graph, &without_versions, &special_profile, policy, check)
+            .map_err(|error| compiler_error("versions", None, error))?;
     let mut final_entries = without_versions.into_entries();
+    final_entries.try_reserve(1).map_err(|error| {
+        resource_error(super::root::allocation("bootstrap final entries", error))
+    })?;
     final_entries.push(versions);
-    final_entries.sort_by(|left, right| {
+    final_entries.sort_unstable_by(|left, right| {
         left.target()
             .key()
             .as_str()
             .cmp(right.target().key().as_str())
     });
-    let patch = StoragePatch::with_retained_byte_limit(final_entries, patch_retained_budget)
+    let patch = build_patch(final_entries, patch_retained_budget, policy, check)
         .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
     graph
-        .validate_patch_inventory(&patch, InventoryScope::Complete)
+        .validate_patch_inventory_checked(&patch, InventoryScope::Complete, check)
         .map_err(|source| BootstrapCompileError::Graph(source.to_string()))?;
     patch
-        .preflight()
+        .preflight_checked(check)
         .map_err(|source| BootstrapCompileError::Patch(source.to_string()))?;
 
     Ok(BootstrapCompilation {
@@ -884,13 +995,14 @@ fn validate_source_dialect(
     dialects: &DialectRegistry,
     source_profile: &ProfileId,
     path: &str,
+    policy: SourceOperationPolicy,
 ) -> Result<(), BootstrapCompileError> {
-    let detection = dialects.detect(document).map_err(|source| {
-        BootstrapCompileError::InvalidMetadataEnvelope {
+    let detection = dialects
+        .detect_with_policy(document, policy)
+        .map_err(|source| BootstrapCompileError::InvalidMetadataEnvelope {
             path: path.to_owned(),
             message: format!("XML dialect detection failed: {source}"),
-        }
-    })?;
+        })?;
     let matches = match detection {
         DialectDetection::Exact { candidate, .. } => candidate.profile_id() == source_profile,
         DialectDetection::Ambiguous { candidates, .. } => candidates
@@ -909,14 +1021,72 @@ fn validate_source_dialect(
     Ok(())
 }
 
+fn resource_error(error: StorageBuildError) -> BootstrapCompileError {
+    BootstrapCompileError::Patch(error.to_string())
+}
+
+fn source_retained_budget(tree: &SourceTree) -> Result<usize, BootstrapCompileError> {
+    let bytes = tree.entries().iter().try_fold(0_usize, |total, entry| {
+        total
+            .checked_add(entry.bytes().len())
+            .ok_or_else(|| resource_error(StorageBuildError::RetainedByteCountOverflow))
+    })?;
+    // Existing bounded policy used saturating headroom. Source never consumes this budget.
+    Ok(bytes.saturating_mul(BOOTSTRAP_PATCH_RETENTION_FACTOR))
+}
+
+fn build_patch(
+    entries: Vec<StoragePatchEntry>,
+    budget: usize,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatch, ibcmd_core::storage::StoragePatchBuildError> {
+    match policy {
+        SourceOperationPolicy::Bounded => StoragePatch::with_retained_byte_limit(entries, budget),
+        SourceOperationPolicy::Source => StoragePatch::from_owned_entries(entries, policy, check),
+    }
+}
+
+fn sorted_compiled(
+    entries: HashMap<String, StoragePatchEntry>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<StoragePatchEntry>, BootstrapCompileError> {
+    check().map_err(resource_error)?;
+    let mut sorted = Vec::new();
+    sorted.try_reserve_exact(entries.len()).map_err(|error| {
+        resource_error(super::root::allocation("bootstrap sorted entries", error))
+    })?;
+    sorted.extend(entries.into_values());
+    // insert_compiled has already rejected every duplicate key.
+    sorted.sort_unstable_by(|left, right| {
+        left.target()
+            .key()
+            .as_str()
+            .cmp(right.target().key().as_str())
+    });
+    check().map_err(resource_error)?;
+    Ok(sorted)
+}
+
 fn insert_compiled(
-    entries: &mut BTreeMap<String, StoragePatchEntry>,
+    entries: &mut HashMap<String, StoragePatchEntry>,
     entry: StoragePatchEntry,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<(), BootstrapCompileError> {
-    let key = entry.target().key().as_str().to_owned();
-    if entries.insert(key.clone(), entry).is_some() {
+    check().map_err(resource_error)?;
+    let key = entry
+        .target()
+        .key()
+        .try_clone_owned(check)
+        .map_err(resource_error)?
+        .into_string();
+    if entries.contains_key(&key) {
         return Err(BootstrapCompileError::DuplicateCompiledEntry { key });
     }
+    entries.try_reserve(1).map_err(|error| {
+        resource_error(super::root::allocation("bootstrap compiled index", error))
+    })?;
+    entries.insert(key, entry);
     Ok(())
 }
 
@@ -926,6 +1096,8 @@ fn compile_metadata(
     source: &MetadataSource,
     axes: &CompileAxes,
     effective: &EffectiveProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<StoragePatchEntry, BootstrapCompileError> {
     let uuid = source.uuid;
     let family = source.family.as_str();
@@ -933,72 +1105,97 @@ fn compile_metadata(
         ($profile:ty, $compiler:path) => {{
             let selected = <$profile>::from_effective(effective)
                 .map_err(|error| profile_error(family, error))?;
-            $compiler(validated, graph, uuid, axes, &selected)
+            $compiler(validated, graph, uuid, axes, &selected, policy, check)
                 .map_err(|error| compiler_error(family, Some(uuid), error))
         }};
     }
     match family {
-        "Catalog" => select_compile!(CatalogMetadataProfile, compile_catalog_metadata),
-        "Document" => select_compile!(DocumentMetadataProfile, compile_document_metadata),
-        "Subsystem" => select_compile!(SubsystemMetadataProfile, compile_subsystem_metadata),
+        "Catalog" => select_compile!(CatalogMetadataProfile, compile_catalog_metadata_with_policy),
+        "Document" => select_compile!(
+            DocumentMetadataProfile,
+            compile_document_metadata_with_policy
+        ),
+        "Subsystem" => select_compile!(
+            SubsystemMetadataProfile,
+            compile_subsystem_metadata_with_policy
+        ),
         "ExchangePlan" => {
-            select_compile!(ExchangePlanMetadataProfile, compile_exchange_plan_metadata)
+            select_compile!(
+                ExchangePlanMetadataProfile,
+                compile_exchange_plan_metadata_with_policy
+            )
         }
         "BusinessProcess" => select_compile!(
             BusinessProcessMetadataProfile,
-            compile_business_process_metadata
+            compile_business_process_metadata_with_policy
         ),
-        "Task" => select_compile!(TaskMetadataProfile, compile_task_metadata),
+        "Task" => select_compile!(TaskMetadataProfile, compile_task_metadata_with_policy),
         "Recalculation" => {
-            select_compile!(RecalculationMetadataProfile, compile_recalculation_metadata)
+            select_compile!(
+                RecalculationMetadataProfile,
+                compile_recalculation_metadata_with_policy
+            )
         }
-        "Report" => select_compile!(ReportMetadataProfile, compile_report_metadata),
+        "Report" => select_compile!(ReportMetadataProfile, compile_report_metadata_with_policy),
         "DataProcessor" => select_compile!(
             DataProcessorMetadataProfile,
-            compile_data_processor_metadata
+            compile_data_processor_metadata_with_policy
         ),
-        "Enum" => select_compile!(EnumMetadataProfile, compile_enum_metadata),
+        "Enum" => select_compile!(EnumMetadataProfile, compile_enum_metadata_with_policy),
         "SettingsStorage" => select_compile!(
             SettingsStorageMetadataProfile,
-            compile_settings_storage_metadata
+            compile_settings_storage_metadata_with_policy
         ),
         "CommonModule" => {
-            select_compile!(CommonModuleProfile, compile_common_module_metadata)
+            select_compile!(
+                CommonModuleProfile,
+                compile_common_module_metadata_with_policy
+            )
         }
-        FORM_FAMILY => select_compile!(FormMetadataProfile, compile_form_metadata),
+        FORM_FAMILY => select_compile!(FormMetadataProfile, compile_form_metadata_with_policy),
         simple => {
             if let Some(simple) = simple_family(simple) {
                 let selected = SimpleMetadataProfile::from_effective_for_family(effective, simple)
                     .map_err(|error| profile_error(family, error))?;
-                return compile_simple_metadata(validated, graph, uuid, axes, &selected)
-                    .map_err(|error| compiler_error(family, Some(uuid), error));
+                return compile_simple_metadata_with_policy(
+                    validated, graph, uuid, axes, &selected, policy, check,
+                )
+                .map_err(|error| compiler_error(family, Some(uuid), error));
             }
             if let Some(service) = service_family(simple) {
                 let selected =
                     ServiceMetadataProfile::from_effective_for_family(effective, service)
                         .map_err(|error| profile_error(family, error))?;
-                return compile_service_metadata(validated, graph, uuid, axes, &selected)
-                    .map_err(|error| compiler_error(family, Some(uuid), error));
+                return compile_service_metadata_with_policy(
+                    validated, graph, uuid, axes, &selected, policy, check,
+                )
+                .map_err(|error| compiler_error(family, Some(uuid), error));
             }
             if let Some(register) = register_family(simple) {
                 let selected =
                     RegisterMetadataProfile::from_effective_for_family(effective, register)
                         .map_err(|error| profile_error(family, error))?;
-                return compile_register_metadata(validated, graph, uuid, axes, &selected)
-                    .map_err(|error| compiler_error(family, Some(uuid), error));
+                return compile_register_metadata_with_policy(
+                    validated, graph, uuid, axes, &selected, policy, check,
+                )
+                .map_err(|error| compiler_error(family, Some(uuid), error));
             }
             if let Some(chart) = chart_family(simple) {
                 let selected = ChartMetadataProfile::from_effective_for_family(effective, chart)
                     .map_err(|error| profile_error(family, error))?;
-                return compile_chart_metadata(validated, graph, uuid, axes, &selected)
-                    .map_err(|error| compiler_error(family, Some(uuid), error));
+                return compile_chart_metadata_with_policy(
+                    validated, graph, uuid, axes, &selected, policy, check,
+                )
+                .map_err(|error| compiler_error(family, Some(uuid), error));
             }
             if let Some(command) = command_family(simple) {
                 let selected =
                     CommandMetadataProfile::from_effective_for_family(effective, command)
                         .map_err(|error| profile_error(family, error))?;
-                return compile_command_metadata(validated, graph, uuid, axes, &selected)
-                    .map_err(|error| compiler_error(family, Some(uuid), error));
+                return compile_command_metadata_with_policy(
+                    validated, graph, uuid, axes, &selected, policy, check,
+                )
+                .map_err(|error| compiler_error(family, Some(uuid), error));
             }
             Err(BootstrapCompileError::UnsupportedMetadataFamily {
                 path: source.path.clone(),
@@ -1065,25 +1262,35 @@ fn resolve_assets(
     tree: &SourceTree,
     metadata: &[MetadataSource],
     consumed_indexes: &BTreeSet<usize>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<AssetSource>, BootstrapCompileError> {
     let registry = SourceAssetRegistry;
     let mut assets = Vec::new();
     for (source_index, source) in tree.entries().iter().enumerate() {
+        check().map_err(resource_error)?;
         if consumed_indexes.contains(&source_index) {
             continue;
         }
         let path = source.path().as_str();
-        let mut matches = Vec::<(ObjectUuid, &'static SourceAssetRoute)>::new();
-        for owner in metadata {
+        let mut matches = Vec::<(ObjectUuid, &'static SourceAssetRoute, usize)>::new();
+        for (owner_index, owner) in metadata.iter().enumerate() {
+            check().map_err(resource_error)?;
             let Some(relative) = relative_to_owner(path, &owner.owner_directory) else {
                 continue;
             };
             if let Some(route) = registry.route_by_relative_path(&owner.family, relative) {
-                matches.push((owner.uuid, route));
+                matches.try_reserve(1).map_err(|error| {
+                    resource_error(super::root::allocation("asset route candidates", error))
+                })?;
+                matches.push((owner.uuid, route, owner_index));
             }
         }
-        matches.sort_by_key(|(uuid, route)| (*uuid, route.suffix()));
-        matches.dedup();
+        // owner_index is the original insertion order, preserving the old
+        // stable tie order even for ambiguous/corrupt equal-key candidates.
+        matches.sort_unstable_by_key(|(uuid, route, owner_index)| {
+            (*uuid, route.suffix(), *owner_index)
+        });
+        matches.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
         match matches.as_slice() {
             [] => {
                 return Err(BootstrapCompileError::UnconsumedSource {
@@ -1091,28 +1298,41 @@ fn resolve_assets(
                     kind: source.kind(),
                 });
             }
-            [(owner_uuid, route)] => assets.push(AssetSource {
-                source_index,
-                owner_uuid: *owner_uuid,
-                route,
-            }),
+            [(owner_uuid, route, _)] => {
+                assets.try_reserve(1).map_err(|error| {
+                    resource_error(super::root::allocation("resolved source assets", error))
+                })?;
+                assets.push(AssetSource {
+                    source_index,
+                    owner_uuid: *owner_uuid,
+                    route,
+                });
+            }
             _ => {
                 return Err(BootstrapCompileError::AmbiguousSourceRoute {
                     path: path.to_owned(),
                     candidates: matches
                         .iter()
-                        .map(|(uuid, route)| format!("{uuid}{}", route.suffix()))
+                        .map(|(uuid, route, _)| format!("{uuid}{}", route.suffix()))
                         .collect(),
                 });
             }
         }
     }
-    assets.sort_by(|left, right| {
-        let left_key = format!("{}{}", left.owner_uuid, left.route.suffix());
-        let right_key = format!("{}{}", right.owner_uuid, right.route.suffix());
-        left_key.cmp(&right_key)
-    });
+    sort_assets(&mut assets);
     Ok(assets)
+}
+
+fn sort_assets(assets: &mut [AssetSource]) {
+    // UUID display is fixed-width canonical lower-hex; its lexical order is
+    // byte order. source_index is the original insertion order of tree files,
+    // so equal physical keys retain exactly the old stable ordering.
+    assets.sort_unstable_by(|left, right| {
+        left.owner_uuid
+            .cmp(&right.owner_uuid)
+            .then_with(|| left.route.suffix().cmp(right.route.suffix()))
+            .then_with(|| left.source_index.cmp(&right.source_index))
+    });
 }
 
 /// Resolves the metadata object that owns one `Forms/<Name>.xml` document.
@@ -1126,9 +1346,11 @@ fn resolve_assets(
 fn resolve_form_owner(
     path: &str,
     metadata: &[MetadataSource],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<(ObjectUuid, String), BootstrapCompileError> {
     let mut matches = Vec::<(ObjectUuid, String)>::new();
     for owner in metadata {
+        check().map_err(resource_error)?;
         // A form never owns a form; skipping them keeps a nested `Forms/`
         // directory from resolving to two owners at once.
         if owner.family == FORM_FAMILY {
@@ -1146,9 +1368,13 @@ fn resolve_form_owner(
         if name.is_empty() || name.contains('/') {
             continue;
         }
+        matches.try_reserve(1).map_err(|error| {
+            resource_error(super::root::allocation("form owner candidates", error))
+        })?;
         matches.push((owner.uuid, name.to_owned()));
     }
-    matches.sort();
+    // Full tuple equality makes equal sorted values indistinguishable.
+    matches.sort_unstable();
     matches.dedup();
     match matches.as_slice() {
         [] => Err(BootstrapCompileError::UnownedForm {
@@ -1222,6 +1448,8 @@ fn compile_form_body(
     body: &FormBodySource,
     suffix: &StorageSuffix,
     profile: &ManagedFormCodecProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<StoragePatchEntry, BootstrapCompileError> {
     let form_xml = tree.entries()[body.form_xml_index].bytes();
     let module = body.module_index.map(|index| tree.entries()[index].bytes());
@@ -1248,14 +1476,18 @@ fn compile_form_body(
         path: body.form_xml_path.clone(),
         message: error.to_string(),
     })?;
-    let outcome =
-        StoragePatchOutcome::compiled(bytes).map_err(|error| BootstrapCompileError::FormBody {
+    let outcome = StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check).map_err(
+        |error| BootstrapCompileError::FormBody {
             path: body.form_xml_path.clone(),
             message: error.to_string(),
-        })?;
+        },
+    )?;
     Ok(StoragePatchEntry::new(
         StoragePatchTarget::new(
-            target.key().clone(),
+            target
+                .key()
+                .try_clone_owned(check)
+                .map_err(resource_error)?,
             MultipartIdentity::single(),
             provenance,
         ),
@@ -2324,6 +2556,176 @@ mod tests {
             .get(&ProfileId::parse("platform-8.3.27.1989").unwrap())
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn asset_order_matches_legacy_stable_order_including_equal_key_ties() {
+        let route = SourceAssetRegistry
+            .route_by_relative_path("CommonModule", "Ext/Module.bsl")
+            .unwrap();
+        let mut actual = (0..262_145)
+            .map(|source_index| AssetSource {
+                source_index,
+                owner_uuid: ObjectUuid::parse(&format!(
+                    "20000000-0000-4000-8000-{:012x}",
+                    (source_index * 7919) % 1024
+                ))
+                .unwrap(),
+                route,
+            })
+            .collect::<Vec<_>>();
+        let mut expected = actual.clone();
+        expected.sort_by(|left, right| {
+            format!("{}{}", left.owner_uuid, left.route.suffix()).cmp(&format!(
+                "{}{}",
+                right.owner_uuid,
+                right.route.suffix()
+            ))
+        });
+        sort_assets(&mut actual);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|asset| asset.source_index)
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|asset| asset.source_index)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn source_policy_full_bootstrap_accepts_more_than_262144_real_modules() {
+        let _large_case = super::super::resource_policy_tests::large_resource_case_guard();
+        const MODULES: usize = 262_145;
+        let mut entries = Vec::with_capacity(MODULES + 1);
+        let mut children = String::new();
+        for index in 1..=MODULES {
+            let name = format!("M{index}");
+            children.push_str(&format!("<CommonModule>{name}</CommonModule>"));
+            let xml = COMMON_MODULE.replace("Portable", &name).replace(
+                "20000000-0000-4000-8000-000000000001",
+                &format!("20000000-0000-4000-8000-{index:012x}"),
+            );
+            entries.push(entry(&format!("CommonModules/{name}.xml"), xml.as_bytes()));
+        }
+        let root = CONFIGURATION.replace("<CommonModule>Portable</CommonModule>", &children);
+        entries.push(entry("Configuration.xml", root.as_bytes()));
+        let tree = SourceTree::new(entries).unwrap();
+        let profile = target_profile();
+        let dialect = XmlDialect::parse("2.20").unwrap();
+        // The exact same complete root keeps both old bounded frontiers. This
+        // avoids decoding every module a second time just to reach the root.
+        let document = XmlReader::from_slice(root.as_bytes()).unwrap();
+        let dialects = bundled_dialect_registry().unwrap();
+        assert!(
+            validate_source_dialect(
+                &document,
+                &dialects,
+                &ProfileId::parse("xml-2.20").unwrap(),
+                "Configuration.xml",
+                SourceOperationPolicy::Bounded
+            )
+            .is_err()
+        );
+        assert!(
+            decode_configuration_envelope(
+                &document,
+                ProfileId::parse("xml-2.20").unwrap(),
+                ObjectPath::root()
+            )
+            .is_err()
+        );
+        drop(document);
+        eprintln!(
+            "complete admitted source: {} real metadata files",
+            tree.entries().len()
+        );
+        let result = compile_bootstrap_source_tree_with_policy(
+            &tree,
+            dialect,
+            &profile,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        eprintln!(
+            "full Source compilation: {} exact rows",
+            result.patch().entries().len()
+        );
+        assert_eq!(result.source_files(), MODULES + 1);
+        assert_eq!(result.metadata_files(), MODULES + 1);
+        assert_eq!(result.patch().entries().len(), MODULES + 4);
+        let selected = CommonModuleProfile::from_effective(&profile).unwrap();
+        let mut names = BTreeSet::new();
+        for entry in result.patch().entries() {
+            let key = entry.target().key().as_str();
+            let payload = entry.outcome().compiled_payload().unwrap();
+            if key.starts_with("20000000-0000-4000-8000-") {
+                let value = super::super::families::modules::decode_common_module_blob(
+                    payload.bytes(),
+                    &selected,
+                )
+                .unwrap();
+                assert_eq!(value.uuid.to_string(), key);
+                assert!(names.insert(value.name));
+            }
+        }
+        assert_eq!(names.len(), MODULES);
+        for index in 1..=MODULES {
+            assert!(names.contains(&format!("M{index}")));
+        }
+        assert!(
+            result
+                .patch()
+                .entries()
+                .windows(2)
+                .all(|pair| pair[0].target().key().as_str() < pair[1].target().key().as_str())
+        );
+        assert_eq!(
+            result.patch().sha256_checked(&mut || Ok(())).unwrap(),
+            result.patch().sha256()
+        );
+        eprintln!("decoded every module and verified complete ordered patch digest");
+    }
+
+    #[test]
+    fn source_policy_bootstrap_keeps_exact_legacy_bytes_and_refusals() {
+        let tree = full_tree();
+        let profile = target_profile();
+        let dialect = XmlDialect::parse("2.20").unwrap();
+        let legacy = compile_bootstrap_source_tree(&tree, dialect.clone(), &profile).unwrap();
+        let own = compile_bootstrap_source_tree_with_policy(
+            &tree,
+            dialect.clone(),
+            &profile,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(own, legacy);
+        assert_eq!(own.patch().sha256(), legacy.patch().sha256());
+        let overlay = adopted_module_tree(Vec::new());
+        assert_eq!(
+            compile_extension_module_overlay(&overlay, &profile).unwrap(),
+            compile_extension_module_overlay_with_policy(
+                &overlay,
+                &profile,
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .unwrap()
+        );
+        let error = compile_bootstrap_source_tree_with_policy(
+            &tree,
+            dialect,
+            &profile,
+            SourceOperationPolicy::Source,
+            &mut || Err(StorageBuildError::Interrupted("bootstrap stop".into())),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("bootstrap stop"));
     }
 
     /// What the platform exports for an object an extension adopted: the header,
