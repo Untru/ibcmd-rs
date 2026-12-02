@@ -182,6 +182,27 @@ Run the standard Designer export into a fresh directory for this order and
 again with the list reversed. Use `verify-priority <export-dir>
 --explicit-read-only` for each result.
 
+The isolated storage-reader probe exercises the installed Language Tool
+`ProjectTranslationReader` with the bundle's YAML loader and actual
+eligibility checks. The two store entries explicitly declare the context and
+common dictionary profiles. Only the Eclipse workspace services and storage
+responses are test doubles. The single context key is an interface `NStr`
+with source `Order %1`.
+
+| Configured first store | Context response | Common response | Reader selected |
+| --- | --- | --- | --- |
+| `context:interface` | `Comanda %1` | `Rezerva %1` | `Comanda %1` |
+| `dictionary:common-interface` | `Comanda %1` | `Rezerva %1` | `Rezerva %1` |
+| `context:interface` | empty or absent | `Rezerva %1` | `Rezerva %1` |
+| `dictionary:common-interface` | `Comanda %1` | empty | `Comanda %1` |
+
+Run the probe with Java 17 and the installed EDT plugin directory from
+`bundles.info`. This is an optional reader-level observation alongside the
+separate Designer export above.
+
+```text
+java -Dfile.encoding=UTF-8 --class-path "<edt-plugin-directory>/*" StorageOrderProbe.java
+```
 The reference bundle's ordinary dictionary index
 (`StringDictionaryData`) was also checked in isolation. For a key inserted
 as `"  Заказ  "`, a lookup of `Заказ` returned `Order` with either flag.
@@ -336,7 +357,7 @@ each mode and retain only minimal synthetic evidence.
 | Surface | Measured on EDT 2026.1.2.2 |
 | --- | --- |
 | Designer import and EDT project | Imported a synthetic multilingual configuration and generated a separate external language project. Designer fixture generation and the comparison script are included. |
-| BSL interface resources | Export reconstructed contextual RU/RO `NStr` variants. The context/common conflict and empty-entry experiments concern the default export path. The explicit storage-order comparison remains open. |
+| BSL interface resources | Export reconstructed contextual RU/RO `NStr` variants. The context/common conflict and empty-entry experiments concern the default export path. The isolated reader probe resolves both eligible providers in the configured order and selects the first nonempty value. |
 | Metadata UI | Common-module and common-form synonyms externalized, as did separate item and attribute titles on the common form. A nested form synonym was stored in its parent catalog dictionary. Default Designer export kept English for the common modules and common form. Further element types need field-specific probes. |
 | Model names and BSL | `.trans` updated two module names, two method declarations and a bound call. A repeated-target experiment exposed a lossy oracle result, which ibcmd-rs must refuse. |
 | Extension identity | Imported with the base project, checked the adopted language UUID and version, and listed available storages. Translating a bound configuration/extension pair and loading the rebuilt CFE are part of #790 and #793. |

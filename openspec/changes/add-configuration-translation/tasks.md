@@ -20,7 +20,7 @@
 - [x] Capture reference results for interface localization and RU→EN model
   conversion. Record the observed coverage and the resource and platform
   probes required for release acceptance.
-- [ ] Measure configured Language Tool order with two individually proven
+- [x] Measure configured Language Tool reader order with two individually proven
   eligible providers and reverse the order on the same input.
 - [x] Include this change in the pinned strict OpenSpec check in offline CI.
 
