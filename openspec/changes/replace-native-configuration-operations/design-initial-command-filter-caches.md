@@ -59,3 +59,28 @@ filter cache value. Its independently measured controls reserve ByField
 names and introduce physical secondary indexes in addition to owner/member
 and tabular-section mappings. This envelope requires its own typed index
 planning and executor evidence; do not publish only a descriptive cache.
+
+## FilterCriterion Content and initial indexes
+
+The closed descriptor resolves Content member references before allocating any
+physical names. Bind all referenced attributes to their actual Catalog or
+Document owner and, for a tabular member, its actual section. Membership uses
+the criterion's input order as the insertion order of the native UUID hash
+map. The owner/member mappings instead follow physical owner traversal, main
+attributes before sections and section attributes in descriptor order. Cache
+records retain the member's complete type pattern, not the criterion's.
+Independent native union controls admit overlapping member and criterion
+patterns in either direction; mismatched string qualifiers without a common
+type are refused. No unknown member or incompatible pattern is published.
+
+Deduplicate physical consequences across criteria without deduplicating the
+individual criteria's mappings. For an unindexed main document attribute,
+allocate `ByField` for that member immediately after its owner's ordinary
+attributes and sections, before allocating the next owner's attributes.
+Unindexed catalog members use the existing `Fld` number, even for hierarchical
+and subordinate catalogs: the criterion contributes only the plain unique
+index, not owner/parent indexes. Unindexed tabular attributes use a plain
+nonunique index. Explicit metadata indexes remain unchanged. The original
+metadata Indexing flag remains unchanged as well; the extra index is an
+initial-only physical consequence, not an incremental Indexing edit.
+The same schema entry and physical tables feed File, PostgreSQL and MSSQL.

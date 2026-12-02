@@ -29,6 +29,7 @@ use crate::restructure::{
     schema::{DbSchema, PhysicalTable},
 };
 use anyhow::{Context as _, Result, ensure};
+use ibcmd_restructure::service_cache::filter_service_cache::BY_FIELD_KIND;
 use std::collections::BTreeMap;
 
 pub(super) struct PhysicalBootstrap {
@@ -74,6 +75,7 @@ pub(super) fn build(
     let created = create::find_created(&image)?;
     let all = collections(root);
     if created.is_empty() && enumerations.is_empty() {
+        let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
         if !generated_owners.is_empty() || !filter_owners.is_empty() {
             if !filter_owners.is_empty()
                 || generated_owners
@@ -101,6 +103,7 @@ pub(super) fn build(
                 let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
                 super::filter_criteria::append(
                     filter_owners,
+                    &filter_content,
                     &all,
                     &mut sections,
                     &mut table_names,
@@ -139,6 +142,18 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
+    let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
+    let additional_document_indexes = |item: &create::Created| {
+        item.members
+            .attributes
+            .iter()
+            .filter(|member| {
+                item.kind == ObjectKind::Document
+                    && member.indexing.unwrap_or(0) == 0
+                    && filter_content.indexes.contains(&member.uuid)
+            })
+            .count()
+    };
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -154,6 +169,7 @@ pub(super) fn build(
                 .checked_add(1)?
                 .checked_add(own)?
                 .checked_add(section_slots?)?
+                .checked_add(additional_document_indexes(item))?
                 .checked_add(usize::from(item.kind == ObjectKind::Catalog))
         })
         .and_then(|count| count.checked_add(enumerations.len()))
@@ -190,6 +206,15 @@ pub(super) fn build(
             running.allocate(&section.uuid, "LineNo")?;
             for attribute in &section.attributes {
                 running.allocate(&attribute.uuid, "Fld")?;
+            }
+        }
+        if item.kind == ObjectKind::Document {
+            for member in &item.members.attributes {
+                if member.indexing.unwrap_or(0) == 0
+                    && filter_content.indexes.contains(&member.uuid)
+                {
+                    running.allocate(&member.uuid, BY_FIELD_KIND)?;
+                }
             }
         }
     }
@@ -248,7 +273,14 @@ pub(super) fn build(
     let context = create::context(&inputs)?;
     let mut tables = vec![];
     for item in &created {
-        let (object, entry) = create::plan_created(&running, &schema, &inputs, &context, item)?;
+        let (object, entry) = create::plan_created_with_filter_indexes(
+            &running,
+            &schema,
+            &inputs,
+            &context,
+            item,
+            &filter_content.indexes,
+        )?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
     }
@@ -482,6 +514,7 @@ pub(super) fn build(
     if !filter_owners.is_empty() {
         super::filter_criteria::append(
             filter_owners,
+            &filter_content,
             &all,
             &mut sections,
             &mut table_names,

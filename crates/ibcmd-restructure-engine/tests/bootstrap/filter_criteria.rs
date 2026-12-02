@@ -49,9 +49,24 @@ pub(super) fn extend_source(
             xml=xml.replace("<ListPresentation/>","<ListPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Line one\nLine two</v8:content></v8:item></ListPresentation>")
                 .replace("<Explanation/>","<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>Line alpha&#13;\nLine beta</v8:content></v8:item></Explanation>");
         }
-        if matches!(mode, Mode::Content) && name == "CovTemplate" {
+        if matches!(mode, Mode::Content) {
             assert_eq!(xml.matches("<Content/>").count(), 1);
-            xml = xml.replace("<Content/>","<Content><xr:Item xsi:type=\"xr:MDObjectRef\">Catalog.CovTemplate.Attribute.OwnText</xr:Item></Content>");
+            let members = if name == "CovTemplate" {
+                vec![
+                    "Catalog.CovTemplate.Attribute.OwnText",
+                    "Document.CovTemplate.Attribute.OwnText",
+                ]
+            } else {
+                vec![
+                    "Catalog.CovTemplate.TabularSection.Rows.Attribute.LineText",
+                    "Document.CovTemplate.Attribute.OwnText",
+                ]
+            };
+            let content = members
+                .iter()
+                .map(|member| format!("<xr:Item xsi:type=\"xr:MDObjectRef\">{member}</xr:Item>"))
+                .collect::<String>();
+            xml = xml.replace("<Content/>", &format!("<Content>{content}</Content>"));
         }
         files.push((
             source
@@ -363,6 +378,16 @@ fn filter_criteria_reject_unrepresented_physical_consequences_and_generated_alia
             format!("{:#}", plan(&invalid, &opts).unwrap_err())
                 .contains("unmeasured auxiliary asset")
         );
+    }
+}
+
+#[test]
+fn filter_content_declares_main_and_tabular_indexes_once() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
         let with_content = member_source_input(
             profile,
             false,
@@ -370,14 +395,71 @@ fn filter_criteria_reject_unrepresented_physical_consequences_and_generated_alia
             true,
             MemberSource {
                 own_attributes: true,
+                line_length: Some(5),
                 registry_cohort: Some(false),
                 filter_criteria: Some(Mode::Content),
                 ..Default::default()
             },
         );
-        assert!(
-            format!("{:#}", plan(&with_content, &opts).unwrap_err())
-                .contains("requires a physical index plan")
+        let result = plan(&with_content, &opts).unwrap();
+        let catalog = Uuid::from_u128(1001).to_string();
+        let document = Uuid::from_u128(2001).to_string();
+        let section = Uuid::from_u128(10005).to_string();
+        assert!(result.names.number_of(&catalog, "ByField").is_none());
+        assert!(result.names.number_of(&document, "ByField").is_some());
+        assert!(result.names.number_of(&section, "ByField").is_none());
+        assert_eq!(
+            result
+                .names
+                .entries
+                .iter()
+                .filter(|entry| entry.uuid == document && entry.kind == "ByField")
+                .count(),
+            1
         );
+        for (member, unique) in [(&catalog, true), (&document, true), (&section, false)] {
+            let number = result.names.number_of(member, "Fld").unwrap();
+            let column = format!("_Fld{number}");
+            let indexes = result
+                .created_tables
+                .iter()
+                .flat_map(|table| &table.indexes)
+                .filter(|index| index.columns.first() == Some(&column))
+                .collect::<Vec<_>>();
+            assert_eq!(indexes.len(), 1, "{column}");
+            assert_eq!(indexes[0].unique, unique);
+        }
+        let row = result
+            .params
+            .iter()
+            .find(|row| row.name == CACHE_0B698DCD)
+            .unwrap();
+        let bytes = inflate(&row.bytes).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for id in [&catalog, &document, &section] {
+            assert!(text.contains(id), "missing filter membership {id}");
+        }
+
+        // The native controls reject a string qualifier mismatch even
+        // though the member and criterion have the same scalar type.
+        let first = "bbfe4447-e9df-5c29-a6a3-9be12b5b2f0b";
+        let plain = String::from_utf8(inflate(&with_content.staged_rows[first]).unwrap()).unwrap();
+        let altered = plain.replace("{\"S\",12,1}", "{\"S\",13,1}");
+        assert_ne!(plain, altered);
+        let mut invalid = with_content.clone();
+        invalid
+            .staged_rows
+            .insert(first.to_owned(), deflate(altered.as_bytes()).unwrap());
+        assert!(format!("{:#}", plan(&invalid, &opts).unwrap_err()).contains("incompatible type"));
+
+        // The descriptor reference may resolve to a metadata identity, but
+        // it must also bind to a represented physical member.
+        let replaced = plain.replace(&catalog, "e0ca5dfd-035b-57d5-954a-354c1545d456");
+        assert_ne!(plain, replaced);
+        let mut invalid = with_content.clone();
+        invalid
+            .staged_rows
+            .insert(first.to_owned(), deflate(replaced.as_bytes()).unwrap());
+        assert!(plan(&invalid, &opts).is_err());
     }
 }

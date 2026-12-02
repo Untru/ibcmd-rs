@@ -23,6 +23,8 @@
 //! for a document, whose `ByDocDate` also lists the field).
 
 use anyhow::{Context, Result, bail};
+use ibcmd_restructure::service_cache::filter_service_cache::BY_FIELD_KIND;
+use std::collections::BTreeSet;
 
 use crate::brace_list;
 use crate::metadata_model::brace::Brace;
@@ -395,6 +397,15 @@ impl Layout {
 
 /// The entry of the object's main table with its sub-tables.
 pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
+    main_entry_with_filter_indexes(input, &BTreeSet::new())
+}
+
+/// The initial descriptor traversal can supply additional physical indexes
+/// from bound filter-criterion content. It does not alter metadata Indexing.
+pub(crate) fn main_entry_with_filter_indexes(
+    input: &EntryInput<'_>,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<Brace> {
     let kind = input.kind;
     let facts = input.facts;
     let members = input.members;
@@ -582,6 +593,21 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             .cloned()
             .collect();
         layout.field_indexes(&name, mode, &others, &mut declared)?;
+        if mode == 0 && filter_indexes.contains(&attribute.uuid) {
+            // A criterion alone declares just the plain index, including
+            // hierarchical or subordinate catalogs. Documents use their
+            // separately allocated native ByField identity.
+            let index_name = if kind == Kind::Document {
+                let number = input
+                    .names
+                    .number_of(&attribute.uuid, BY_FIELD_KIND)
+                    .context("initial filter document index has no DBNames number")?;
+                format!("{BY_FIELD_KIND}{number}")
+            } else {
+                format!("{BY_FIELD_KIND}{name}")
+            };
+            declared.push(index(&index_name, true, &[&name, "ID"]));
+        }
         if kind == Kind::Document && mode == 2 {
             date_extra.push(name);
         }
@@ -625,7 +651,14 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
     // the sub-tables
     let mut subtables: Vec<Brace> = Vec::new();
     for section in &members.sections {
-        subtables.push(subtable(input.names, input.refs, kind, &table, section)?);
+        subtables.push(subtable_with_filter_indexes(
+            input.names,
+            input.refs,
+            kind,
+            &table,
+            section,
+            filter_indexes,
+        )?);
     }
 
     Ok(Brace::List(vec![
@@ -653,6 +686,17 @@ pub fn subtable(
     kind: Kind,
     owner: &str,
     section: &SectionMember,
+) -> Result<Brace> {
+    subtable_with_filter_indexes(names, refs, kind, owner, section, &BTreeSet::new())
+}
+
+fn subtable_with_filter_indexes(
+    names: &DbNames,
+    refs: &RefTables,
+    kind: Kind,
+    owner: &str,
+    section: &SectionMember,
+    filter_indexes: &BTreeSet<String>,
 ) -> Result<Brace> {
     let number = names
         .number_of(&section.uuid, "VT")
@@ -696,6 +740,11 @@ pub fn subtable(
         }
         fields.push(field(&name, false, types));
         match attribute.indexing.unwrap_or(0) {
+            0 if filter_indexes.contains(&attribute.uuid) => declared.push(index(
+                &format!("{BY_FIELD_KIND}{name}"),
+                false,
+                &[&name, "ID"],
+            )),
             0 => {}
             // the index of a sub-table is not unique (its key is the row of the owner, not the field)
             1 => declared.push(index(&format!("ByField{name}"), false, &[&name, "ID"])),

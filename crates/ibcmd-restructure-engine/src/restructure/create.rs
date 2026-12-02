@@ -20,7 +20,7 @@ use crate::restructure::caches::members::Members;
 use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::caches::root::{Collection, collection_of, collections};
 use crate::restructure::common::{COMMON_ATTRIBUTE_CLASS, CommonAttributes};
-use crate::restructure::entry::{EntryInput, Kind, RefTables, main_entry};
+use crate::restructure::entry::{EntryInput, Kind, RefTables, main_entry_with_filter_indexes};
 use crate::restructure::names::inflate;
 use crate::restructure::object::ObjectKind;
 use crate::restructure::plan::{
@@ -322,6 +322,17 @@ pub fn plan_created(
     context: &Context,
     item: &Created,
 ) -> Result<(ObjectPlan, Brace)> {
+    plan_created_with_filter_indexes(running, schema, inputs, context, item, &BTreeSet::new())
+}
+
+pub(crate) fn plan_created_with_filter_indexes(
+    running: &Running,
+    schema: &DbSchema,
+    inputs: &Inputs,
+    context: &Context,
+    item: &Created,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<(ObjectPlan, Brace)> {
     let label = item.kind.label();
     let name = &item.facts.name;
     if !item.members.others.is_empty() {
@@ -386,14 +397,17 @@ pub fn plan_created(
         }
     }
 
-    let entry = main_entry(&EntryInput {
-        kind: entry_kind(item.kind),
-        facts: &item.facts,
-        members: &item.members,
-        names: &running.names_after,
-        common: &context.common,
-        refs: &context.refs,
-    })?;
+    let entry = main_entry_with_filter_indexes(
+        &EntryInput {
+            kind: entry_kind(item.kind),
+            facts: &item.facts,
+            members: &item.members,
+            names: &running.names_after,
+            common: &context.common,
+            refs: &context.refs,
+        },
+        filter_indexes,
+    )?;
     let view = TableView::new(&entry)?;
     let object = view.name().to_owned();
     if schema.position(&object).is_some() {
