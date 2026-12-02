@@ -127,6 +127,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** undeclared, shared, missing, corrupt or ordinary-form children fail before any publication
 - **AND** all sixteen SI bodies, complete DBNames and metadata entries are compared with retained native references where available
 
+#### Scenario: Initial exchange plans have complete Node and registration state
+
+- **GIVEN** a declared ExchangePlan with a valid ThisNode identity and a complete descriptor and content graph
+- **WHEN** an initial application is planned and executed independently of the platform
+- **THEN** the measured Node table and any content-selected registration relations are allocated in native traversal order
+- **AND** native reference/object types and all service caches are generated
+- **AND** a new current-node record with the descriptor-bound predefined identity, operation values and backend-correct row-version semantics is initialized atomically on each supported backend
+- **AND** failed or unrepresented descriptor/content/seed coordinates refuse publication without skipping metadata or records
+
 #### Scenario: Malformed configuration service row
 
 - **WHEN** version or versions is malformed, compressed framing is incomplete, counts or UUIDs are invalid, or the version conflicts with the descriptor or selected platform

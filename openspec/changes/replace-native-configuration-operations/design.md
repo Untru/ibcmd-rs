@@ -209,6 +209,25 @@ builders. Initial creation has verified the complete staged descriptor
 inventory; the incremental creation contract and its guard against
 changed common attributes remain separate.
 
+## Exchange-plan initial nodes and registration relations
+
+Native first application allocates the Node tables ahead of Catalog and
+Document tables, and creates the "this node" record from the descriptor's
+declared ThisNode identity plus a newly generated record identity, current
+operation timestamp and backend-specific row-version state. The complete
+physical definition and typed seed values must be part of the same
+snapshot/transaction publication. Neither a native oracle's random IDs
+nor its timestamps are embedded as fixture-dependent production values.
+The File row-version representation, PostgreSQL integer semantics and
+MSSQL server-generated timestamp handling require independent matching
+observations and a recovery-safe typed model.
+
+The Node schema, all generated reference/object types, service rows,
+synonyms, help properties and any content-selected registration tables
+are produced together. An empty plan and a plan with populated content
+are distinct measured controls. No successful partial publication may
+skip the current-node record or the registration state.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

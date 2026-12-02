@@ -20,6 +20,8 @@ mod common_commands;
 mod common_resources;
 #[path = "bootstrap/enumerations.rs"]
 mod enumerations;
+#[path = "bootstrap/exchange_plans.rs"]
+mod exchange_plans;
 #[path = "bootstrap/filter_criteria.rs"]
 mod filter_criteria;
 #[path = "bootstrap/generated_types.rs"]
@@ -307,6 +309,10 @@ fn member_source_input(
         } else {
             enumerations::extend_source(profile, &source, &mut configuration, &mut files);
         }
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(all) = members.exchange_plans {
+        exchange_plans::extend_source(profile, &source, &mut configuration, &mut files, all);
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mixed) = members.registry_cohort {
@@ -1782,6 +1788,7 @@ struct MemberSource {
     other_owned: bool,
     styles: bool,
     roles: bool,
+    exchange_plans: Option<bool>,
 }
 
 #[test]
