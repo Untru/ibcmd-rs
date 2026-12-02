@@ -129,3 +129,29 @@ strength of a small enum-only test.
 - Legacy empty-table positive and altered-empty recovery negatives remain
   green, including the existing PostgreSQL type/index/catalog binding
   proofs. Fresh review before integration of this increment.
+
+### Initial typed model checkpoint
+
+The previous labelled CLI on disposable copies of both complete native
+enum-only stages refused `first-application schema/service generation for
+Enum is not implemented`, preserving each original file hash and creating
+no backup (RED receipt SHA-256
+`4efa4280192e512ae228eb3d6877ae0bb9c2a05f2875b36520a32d1088d632be`).
+
+The new lower portable model uses the existing DB schema and physical
+lowering, binds each seed group to the exact typed relation including all
+column widths and keys, and validates target, types, key uniqueness and
+numeric representability without sorting away descriptor order. A focused
+intermediate test was red when numeric width could drift despite identical
+column names; exact definition binding corrects that admission. The same
+reference byte helper is reused by the existing MSSQL extension value
+producer. `cargo test --locked -p ibcmd-restructure` (55 passing tests) and
+all-target clippy with warnings denied pass. The portable-model-only native
+replay compares complete raw enum schema entries and all native row bytes
+for eight enum tables in the four File oracles (12 records total), with the
+two applicable SQL profile pairs also checked: all exact. Receipt SHA-256
+`6f6ce98ef7fedf695ead38039f965fd8b26f29f8dab51dec125f76b5f42c34a6`.
+
+This is not a public Enum-apply success: the metadata/service traversal,
+three backend publication consumers, durable recovery integration and
+root-level verification are still required. No acceptance task is closed.

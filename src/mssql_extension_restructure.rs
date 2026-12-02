@@ -1230,8 +1230,7 @@ pub fn plan_from_source_trees(
             .collect();
         for (order, c) in new_values.iter().enumerate().skip(old_values.len()) {
             let uuid = uuid::Uuid::parse_str(&id(c)?)?;
-            let b = uuid.as_bytes();
-            let physical = [&b[8..16], &b[6..8], &b[4..6], &b[0..4]].concat();
+            let physical = ibcmd_restructure::initial::reference_storage_bytes(uuid.as_bytes());
             writeln!(phase,"IF EXISTS(SELECT 1 FROM dbo.{table} WITH(UPDLOCK,HOLDLOCK) WHERE _IDRRef=0x{} OR _EnumOrder={order}) THROW 57506,N'Enum value identity already exists',1; INSERT dbo.{table}(_IDRRef,_EnumOrder) VALUES(0x{},{order});",hex_upper(&physical),hex_upper(&physical)).unwrap();
         }
         if !tables.contains(&table) {
