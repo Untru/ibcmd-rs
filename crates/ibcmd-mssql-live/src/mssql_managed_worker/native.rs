@@ -2866,7 +2866,12 @@ impl NativeRuntime {
             match listeners::Snapshot::capture(ports, &protected.job, &pinned, phase) {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(error)
-                    if attempt < 2 && listeners::abandoned_listener_sample(&error, ports)? =>
+                    if attempt < 2
+                        && listeners::abandoned_listener_sample(
+                            &error,
+                            ports,
+                            self.startup_remaining()?.min(Duration::from_secs(2)),
+                        )? =>
                 {
                     // This sample has no retained owner identity and grants
                     // no authority. All returned rows come from a fresh sample.

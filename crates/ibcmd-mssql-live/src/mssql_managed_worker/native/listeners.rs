@@ -1,4 +1,5 @@
 use std::mem::{offset_of, size_of};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use windows_sys::Win32::Foundation::{
@@ -139,13 +140,28 @@ fn require_live_listener_handle(
     }
 }
 
-pub(super) fn abandoned_listener_sample(error: &anyhow::Error, ports: &[u16]) -> Result<bool> {
+pub(super) fn abandoned_listener_sample(
+    error: &anyhow::Error,
+    ports: &[u16],
+    settle: Duration,
+) -> Result<bool> {
     let Some(gone) = error.downcast_ref::<ListenerOwnerUnavailable>() else {
         return Ok(false);
     };
-    Ok(selected(ports)?
-        .iter()
-        .all(|listener| listener.pid != gone.0))
+    let deadline = Instant::now() + settle;
+    loop {
+        if selected(ports)?
+            .iter()
+            .all(|listener| listener.pid != gone.0)
+        {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
 }
 
 pub(super) fn recover_startup_helper_image(
@@ -640,7 +656,11 @@ mod tests {
         let diagnostic = format!("{failure:#}");
         ensure!(diagnostic.contains("outside the original Job"));
         ensure!(diagnostic.contains(&format!("port {port}")));
-        assert!(!abandoned_listener_sample(&failure, &[port])?);
+        assert!(!abandoned_listener_sample(
+            &failure,
+            &[port],
+            Duration::ZERO
+        )?);
         Ok(())
     }
 
@@ -652,9 +672,21 @@ mod tests {
             ERROR_ACCESS_DENIED as i32,
         ))
         .context(ListenerOwnerUnavailable(std::process::id()));
-        assert!(!abandoned_listener_sample(&failure, &[port])?);
-        drop(listener);
-        assert!(abandoned_listener_sample(&failure, &[port])?);
+        assert!(!abandoned_listener_sample(
+            &failure,
+            &[port],
+            Duration::ZERO
+        )?);
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(listener);
+        });
+        assert!(abandoned_listener_sample(
+            &failure,
+            &[port],
+            Duration::from_secs(2)
+        )?);
+        closing.join().unwrap();
         Ok(())
     }
 
