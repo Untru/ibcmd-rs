@@ -67,6 +67,9 @@ while storing 16 file pairs plus the generation header; the other 22 native
 `7b9cee1f07dd566be962e926570f8c001d61d3112ca9d31cd0adbd7023ca2875`.
 It is retained as an anomaly for separate service-grammar investigation;
 this component neither changes that reader nor normalizes the artifact.
+[Native readback](versions-count-native-readback.md) confirms that its low
+counter silently omits the last exported catalog's CDI version, so the
+refusal preserves complete inventory rather than excluding a safe dialect.
 
 ## Checked role semantics
 

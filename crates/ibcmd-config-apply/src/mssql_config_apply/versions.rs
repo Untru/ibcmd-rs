@@ -295,6 +295,32 @@ mod tests {
     }
 
     #[test]
+    fn native_readback_counter_truncation_is_refused_without_losing_entries() {
+        let expected = (0..16)
+            .map(|index| (format!("item-{index:02}"), Uuid::parse_str(V).unwrap()))
+            .collect::<Vec<_>>();
+        let pairs = expected
+            .iter()
+            .map(|(name, version)| format!(",\"{name}\",{version}"))
+            .collect::<String>();
+        let valid = format!("{{1,17,\"\",{G0}{pairs}}}");
+        let parsed = parse_versions(&deflate(&valid)).unwrap();
+        assert_eq!(parsed.count, 17);
+        assert_eq!(parsed.entries, expected);
+        // Native count16 silently drops the last CDI record, while99 fails:
+        // neither permits a different wire convention in the apply reader.
+        for count in [16, 99] {
+            let invalid = format!("{{1,{count},\"\",{G0}{pairs}}}");
+            assert!(
+                parse_versions(&deflate(&invalid))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("and the generation")
+            );
+        }
+    }
+
+    #[test]
     fn dynamic_markers_give_the_history_or_fail_closed() {
         let config = format!("\u{feff}{{1,2,{G0},{G1}}}");
         let params = format!("\u{feff}{{0,3,{V},{G0},{G1}}}");

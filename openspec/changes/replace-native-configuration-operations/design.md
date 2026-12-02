@@ -101,7 +101,10 @@ The physical object planner may consume an owned Forms collection only
 after every declared child has its validated service plan; this does not
 relax the ordinary incremental create contract. Native retained 27/85
 references are compared across all sixteen SI rows, DBNames and complete
-metadata entries. Missing native Document-form evidence remains explicit.
+metadata entries. The retained owned-form measurements cover Catalog and
+Document on both selected profiles, with forty-four complete matches and
+one explicitly refused native service-count anomaly; see
+[owned-form evidence](evidence/initial-owned-managed-forms.md).
 
 ## Alternatives
 

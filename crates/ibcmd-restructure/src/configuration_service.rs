@@ -359,6 +359,34 @@ mod tests {
             assert!(parse_versions_plain(bad.as_bytes()).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn native_readback_counter_truncation_cannot_be_admitted_as_another_dialect() {
+        // Native27 count16 with16 file pairs exports all files but truncates
+        // ConfigDumpInfo to15 entries; count99 fails. The generation is counted.
+        let names = (0..16)
+            .map(|index| format!("item-{index:02}"))
+            .collect::<Vec<_>>();
+        let pairs = names
+            .iter()
+            .map(|name| format!(",\"{name}\",{ID}"))
+            .collect::<String>();
+        let valid = format!("{{1,17,\"\",{ID}{pairs}}}");
+        let parsed = parse_versions_plain(valid.as_bytes()).unwrap();
+        assert_eq!(parsed.entries.len(), 16);
+        parsed
+            .validate_exact_inventory(&names.into_iter().collect())
+            .unwrap();
+        for count in [16, 99] {
+            let bad = format!("{{1,{count},\"\",{ID}{pairs}}}");
+            assert!(
+                parse_versions_plain(bad.as_bytes())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("pair count differs")
+            );
+        }
+    }
     #[test]
     fn native_initial_maps_omit_only_embedded_service_versions() {
         let row = format!(r#"{{1,2,"",{ID},"body",{ID}}}"#);
