@@ -293,17 +293,26 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
             break;
         }
     }
-    if census.owned.iter().any(|row| !owned.contains(&row.pid))
-        || census
-            .foreign
-            .iter()
-            .any(|row| owned.contains(&row.pid) || owned.contains(&row.parent))
-        || census.listeners.iter().any(|listener| {
-            !owned.contains(&listener.pid)
-                || !census.owned.iter().any(|row| row.pid == listener.pid)
-        })
+    if census.owned.iter().any(|row| !owned.contains(&row.pid)) {
+        bail!(
+            "private root or listener belongs to a process outside the original ancestry; no signal"
+        );
+    }
+    if census
+        .foreign
+        .iter()
+        .any(|row| owned.contains(&row.pid) || owned.contains(&row.parent))
     {
-        bail!("unknown private ancestry or selected listener; no signal");
+        bail!("incomplete owned descendant in the opaque process census; no signal");
+    }
+    for listener in &census.listeners {
+        if !all.contains(&listener.pid) {
+            bail!("listener process absent from the process snapshot; no signal");
+        }
+        if !owned.contains(&listener.pid) || !census.owned.iter().any(|row| row.pid == listener.pid)
+        {
+            bail!("listener belongs to a process outside the original ancestry; no signal");
+        }
     }
     Ok(())
 }
