@@ -269,7 +269,9 @@ pub fn generate_container_configinfo_manifest(
     let mut entries = Vec::new();
     resources::reserve(&mut entries, rows.len(), "manifest row order")?;
     entries.extend(rows.iter());
-    entries.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
+    // validate_content_rows rejects equal names, so stability cannot affect the
+    // canonical order. In-place sorting avoids an infallible scratch allocation.
+    entries.sort_unstable_by(|left, right| left.logical_name.cmp(&right.logical_name));
 
     let mut text = String::new();
     resources::reserve_text(&mut text, 256, "manifest header")?;
@@ -516,7 +518,8 @@ pub fn prepare_extension_stage(
     validate_namespaced_lengths(&namespace_prefix, &content_rows)?;
     let configinfo_plain = generate_configinfo_manifest(identity, &content_rows)?;
     let configinfo_packed = deflate_raw(&configinfo_plain)?;
-    content_rows.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
+    // Manifest generation already validated unique names in this unchanged set.
+    content_rows.sort_unstable_by(|left, right| left.logical_name.cmp(&right.logical_name));
     resources::reserve(&mut content_rows, 1, "staging configinfo row")?;
     content_rows.push(ExtensionStageRow::new("configinfo", configinfo_packed));
     validate_content_rows(&content_rows)?;
@@ -674,7 +677,8 @@ fn validate_stage_plan(
             .iter()
             .filter(|row| row.logical_name != "configinfo"),
     );
-    content.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
+    // The complete plan was checked for duplicates before selecting content.
+    content.sort_unstable_by(|left, right| left.logical_name.cmp(&right.logical_name));
     if manifest.entries.len() != content.len() {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
             "configinfo maps {} content rows but plan contains {}",
@@ -1295,6 +1299,46 @@ mod tests {
         );
         let expected_digest: [u8; 20] = Sha1::digest([1]).into();
         assert_eq!(parsed.entries[0].packed_sha1, expected_digest);
+    }
+
+    #[test]
+    fn unique_name_sorting_preserves_manifest_stage_and_sql_order() {
+        let rows = content_rows();
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        assert_eq!(
+            generate_configinfo_manifest(&identity(), &rows).unwrap(),
+            generate_configinfo_manifest(&identity(), &reversed).unwrap()
+        );
+        let first = prepare_extension_stage(EXTENSION_ID, &identity(), rows.clone()).unwrap();
+        let second = prepare_extension_stage(EXTENSION_ID, &identity(), reversed).unwrap();
+        assert_eq!(first.rows(), second.rows());
+        let snapshot = ExtensionRegistrySnapshot {
+            extension_id: EXTENSION_ID,
+            version: [0; 8],
+            zipped_info: Vec::new(),
+        };
+        assert_eq!(
+            build_configcassave_stage_sql("lab", &snapshot, &first, false, true)
+                .unwrap()
+                .sql(),
+            build_configcassave_stage_sql("lab", &snapshot, &second, false, true)
+                .unwrap()
+                .sql()
+        );
+        let mut reordered = first.clone();
+        reordered.rows.reverse();
+        assert!(build_configcassave_stage_sql("lab", &snapshot, &reordered, false, true).is_ok());
+        let mut duplicate = rows;
+        duplicate.push(duplicate[0].clone());
+        assert!(matches!(
+            generate_configinfo_manifest(&identity(), &duplicate),
+            Err(ExtensionStageError::InvalidRow(_))
+        ));
+        assert!(matches!(
+            prepare_extension_stage(EXTENSION_ID, &identity(), duplicate),
+            Err(ExtensionStageError::InvalidRow(_))
+        ));
     }
 
     #[test]

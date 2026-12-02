@@ -9,6 +9,8 @@
 //! command line or the exporter and stay in the root. The moved code keeps
 //! its `crate::…` paths; the root re-exports the module at its old path.
 
+#![forbid(unsafe_code)]
+
 pub mod cas;
 pub mod mssql_extension_stage;
 pub mod registry;

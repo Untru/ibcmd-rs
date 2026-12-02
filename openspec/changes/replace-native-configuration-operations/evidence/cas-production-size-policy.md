@@ -69,7 +69,7 @@ allocation overflow and stale source captures remain negative controls.
 Exact commands, terminal statuses, source hashes and private laboratory
 receipts are recorded in the immutable component handoff manifest.
 
-The final targeted run passed 706 tests: core 230, CAS/staging 40, SQL CAS 13,
+The initial quota-component run passed 706 tests: core 230, CAS/staging 40, SQL CAS 13,
 exact-prefix capture 7, extension export model 32, configuration apply 295,
 root SQL extension commands 77 and public File extension export 12. Six existing
 opt-in laboratory tests remained ignored. The `load::compiled::` unit filter
@@ -80,6 +80,33 @@ The policy baseline adds only two reviewed EMPTY module records and one
 reviewed context for the existing `configinfo` exclusion after fallible Vec
 reservation. Removing those three additions reconstructs the exact original
 serialized baseline; no previous fingerprint or count is replaced or increased.
+
+### Allocation-failure follow-up
+
+Independent allocation-failure testing found a remaining infallible scratch
+allocation in the three stable name sorts. The permanent regression runs each
+fault case in a subprocess of its own integration-test binary, on 262145 unique
+shuffled rows. Before correction, the normal manifest had 17825947 bytes, the
+first 2097160-byte reservation failure returned Resource, and the second such
+allocation failure aborted the Windows child with status -1073740791.
+
+All three sorts now use in-place unstable sorting after the existing uniqueness
+validation. Equal names are already refused, so stability cannot affect the
+canonical order. The normal and second-fault cases now return identical bytes
+with SHA256 `68b126690d72e118ca63733f8a47f4c76f704181d89e6850320b2ce49589512b`,
+matching the pre-correction generated manifest. The first reservation still
+returns Resource. Permutation controls also compare the manifest, prepared stage
+and rendered SQL, accept reordered valid mappings, and retain duplicate refusal.
+The earlier real SQL transport experiment is preserved rather than repeated.
+
+The fault allocator's unsafe code is isolated in its test module and only
+forwards valid System allocator pointer/layout pairs or returns null. The package
+lint is deny so that this one module can opt in; production lib.rs explicitly
+forbids unsafe code across every production module. The integration-test parent
+does not arm the allocator; each child disarms it before reporting and disposal.
+Follow-up verification passed 41 library tests and the isolated allocation
+regression, all-target crate clippy, fmt, the unchanged policy baseline and strict
+OpenSpec validation. These targeted results supplement the initial 706-test run.
 
 ## Own-client SQL transport measurement
 
