@@ -59,6 +59,12 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 4b. Connect the typed apply plan to File in `src/dropin/apply.rs` and
   `src/dropin/mod.rs`. Check source snapshots under the writer lock, publish
   all changes once and verify service/schema state. Depends on 3b and 4a.
+- [x] 4b1. Consume the represented S1 rebuild in the held-descriptor File
+  publisher, retaining complete operation/source checks and one atomic
+  service/configuration/schema/data publication. Evidence:
+  [File structural consumer](../../../docs/apply/evidence/file-structural-consumer.md),
+  independently approved after 49 offline tests and saved native27 replay.
+  This does not complete task 4b, native85 or multi-table RV semantics.
 - [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported
