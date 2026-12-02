@@ -48,6 +48,8 @@ existing pin, `cargo test --locked -j 1 -p ibcmd-config-apply --lib` passed
 269 tests (10 existing opt-in ignores). The new live test compiled without
 being executed. Formatting and the physical-adapter policy guard passed
 with no baseline change. The cross-worktree Clippy target reused stale
-dependency metadata; repeat Clippy in a dedicated clean target before a
-final reviewed checkpoint. The complete three-backend acceptance remains
-open.
+dependency metadata. A new dedicated target, pinned Rust and serial
+`cargo clippy --locked -j 1 -p ibcmd-config-apply --all-targets -- -D warnings`
+(dev debuginfo disabled to contain disk usage) completed successfully in
+13m53s, with no baseline change. The complete three-backend acceptance
+remains open.
