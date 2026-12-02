@@ -47,3 +47,36 @@ These measurements are initial planner parity, not a claim that every
 configuration or backend executor has passed the full native-free lifecycle.
 Other member families, standard fields and derived/unknown patterns remain
 open until supported by the same closed physical plan and evidence.
+
+## Independent review follow-up
+
+The strengthened permanent regression checks the complete typed filter cache,
+declared index entries, allocation order and the actual member union pattern.
+The unbounded-string source imports into the staged representation but the
+pre-review planner incorrectly accepted an unindexable physical key (red log
+`92DCA32F0D5CE9CAA462A6081B95E2568895E93FD4A99F4B7A6DBEED0350855B`).
+The corrected planner validates the actual lowered physical key components
+before publication, including both main tables and tabular sections.
+
+| Additional native control | Result | Manifest SHA-256 |
+|---|---|---|
+| 27 unbounded string | Native import refuses unsuitable member type | `33BA495AEDA0B84299FD3928330701B6B22C7F9E5C28865541D8BF958FD961D5` |
+| 85 unbounded string | Same refusal | `DEE90A16836E8CF89AE27087086635A033FBA4FC9FC647B21B242B353F9D6A39` |
+| 27 ValueStorage | Same refusal | `4210860FC5E45C6314D7B0DA8F4EB83E10ECE62A95772AC4330A39D76FDF4B7D` |
+| 85 ValueStorage | Same refusal | `22E36A3E318DD7EB1C1D9CE8905D3CF762AF226EC6AEA458BFB7ACCBD2232992` |
+| 27 IndexWithAdditionalOrder | Exact planner replay | `3B30BBA376E6F42AA961E2FBA8D8D85EC7D1BD563AB258F3F762EAB0FDA5C621` |
+| 85 IndexWithAdditionalOrder | Exact planner replay | `52780708BE2028F9BEE2CED382692929010A7F4BC044AC1FE4E22F88E3E83BD7` |
+
+All 36 historical report sets are byte-identical after the guard; the two
+additional valid controls are also exact (report hashes
+`CA882DACB8912A9C8938EEC08E35ABA09D46E7A26D40D68E133E46B3B9051E15` and
+`2D147D08DF89BDE9BBEB46260960815E6CD4C1082A4B8AAB7233BA2A4352CC00`).
+Total 60/60 valid planner controls, 960 exact SI rows. Final hashes:
+
+- General helper `F86683F49B1BC6A98A3C67F06396DDA4A02420D0EE59D307EEC6F1559C135D55`.
+- Composed helper `FDF16DFFC3E10A636FC0B026367DEBAD0690745F99AAFC79B63CB4EB0E652F6D`.
+- Replay log `E9F7401D51B8DD04D3CB19A4012405B9189379EB3DB18F63C6C2171D513CC913`.
+- Library/bootstrap tests (181 + 79 passed, one existing ignored)
+  `3237938556FA89F1AF36C1DC55BEEE87D23A6F7CCA91BF27458651D8DCFD38F8`.
+- Clippy `DEE21A22C0774524E76756AC65B0E2E1CE0904D77A57774E94152727D2D91E5C`.
+- Physical adapter policy guard passed without baseline changes.

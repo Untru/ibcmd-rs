@@ -22,7 +22,7 @@
 //! the object (`Description`, or `Code` when there is none, and `ID`, `Marked`; `Date_Time`, `ID`, `Marked`
 //! for a document, whose `ByDocDate` also lists the field).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ibcmd_restructure::service_cache::filter_service_cache::BY_FIELD_KIND;
 use std::collections::BTreeSet;
 
@@ -36,7 +36,7 @@ use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::catalog::type_entries;
 use crate::restructure::common::CommonAttributes;
 use crate::restructure::names::DbNames;
-use crate::restructure::schema::{FieldEntry, TypeEntry};
+use crate::restructure::schema::{FieldEntry, SqlType, TypeEntry, field_columns};
 
 /// Catalog or document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +218,23 @@ pub struct EntryInput<'a> {
 
 fn field(name: &str, nullable: bool, types: Vec<TypeEntry>) -> Brace {
     FieldEntry::new(name, nullable, types).to_brace()
+}
+
+/// A filter criterion always implies a physical index. The platform rejects
+/// unlimited strings and storage values as filter members; reject every LOB
+/// component after lowering the logical field, including composite fields.
+fn verify_filter_key(entry: &FieldEntry, name: &str) -> Result<()> {
+    let indexable = field_columns(entry)?.iter().all(|column| {
+        !matches!(
+            column.sql_type,
+            SqlType::VarBinaryMax | SqlType::NVarCharMax
+        )
+    });
+    ensure!(
+        indexable,
+        "filter content physical key {name} contains an unindexable unlimited field"
+    );
+    Ok(())
 }
 
 fn one(tag: &str, a: u64, b: u64, reference: &str, k: i64) -> Vec<TypeEntry> {
@@ -586,7 +603,11 @@ pub(crate) fn main_entry_with_filter_indexes(
             );
         let types = attribute_types(attribute, input.refs)?;
         let mode = attribute.indexing.unwrap_or(0);
-        fields.push(field(&name, nullable, types));
+        let entry = FieldEntry::new(&name, nullable, types);
+        if filter_indexes.contains(&attribute.uuid) {
+            verify_filter_key(&entry, &name)?;
+        }
+        fields.push(entry.to_brace());
         let others: Vec<String> = additional
             .iter()
             .filter(|other| **other != name)
@@ -738,7 +759,11 @@ fn subtable_with_filter_indexes(
                 section.name
             );
         }
-        fields.push(field(&name, false, types));
+        let entry = FieldEntry::new(&name, false, types);
+        if filter_indexes.contains(&attribute.uuid) {
+            verify_filter_key(&entry, &name)?;
+        }
+        fields.push(entry.to_brace());
         match attribute.indexing.unwrap_or(0) {
             0 if filter_indexes.contains(&attribute.uuid) => declared.push(index(
                 &format!("{BY_FIELD_KIND}{name}"),

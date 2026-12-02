@@ -6,6 +6,7 @@ pub(super) enum Mode {
     Reference,
     Standalone,
     Content,
+    ContentUnlimited,
     Multiline,
 }
 
@@ -40,16 +41,22 @@ pub(super) fn extend_source(
             )
             .into_bytes();
         let mut xml = std::fs::read_to_string(&path).unwrap();
-        if matches!(mode, Mode::Standalone | Mode::Content | Mode::Multiline) {
+        if matches!(
+            mode,
+            Mode::Standalone | Mode::Content | Mode::ContentUnlimited | Mode::Multiline
+        ) {
             let marker = "<v8:Type>cfg:DocumentRef.CovRecorder</v8:Type>";
             assert_eq!(xml.matches(marker).count(), 1);
             xml = xml.replace(marker, "<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>12</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>");
+            if matches!(mode, Mode::ContentUnlimited) {
+                xml = xml.replace("<v8:Length>12</v8:Length>", "<v8:Length>0</v8:Length>");
+            }
         }
         if matches!(mode, Mode::Multiline) && name == "CovTemplate" {
             xml=xml.replace("<ListPresentation/>","<ListPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Line one\nLine two</v8:content></v8:item></ListPresentation>")
                 .replace("<Explanation/>","<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>Line alpha&#13;\nLine beta</v8:content></v8:item></Explanation>");
         }
-        if matches!(mode, Mode::Content) {
+        if matches!(mode, Mode::Content | Mode::ContentUnlimited) {
             assert_eq!(xml.matches("<Content/>").count(), 1);
             let members = if name == "CovTemplate" {
                 vec![
@@ -383,6 +390,11 @@ fn filter_criteria_reject_unrepresented_physical_consequences_and_generated_alia
 
 #[test]
 fn filter_content_declares_main_and_tabular_indexes_once() {
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict},
+        schema::IndexEntry,
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan;
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let opts = BootstrapOptions {
             profile,
@@ -405,6 +417,17 @@ fn filter_content_declares_main_and_tabular_indexes_once() {
         let catalog = Uuid::from_u128(1001).to_string();
         let document = Uuid::from_u128(2001).to_string();
         let section = Uuid::from_u128(10005).to_string();
+        let section_id = Uuid::from_u128(10000).to_string();
+        let (catalog_owner, document_owner) = match profile {
+            BootstrapProfile::Platform83 => (
+                "e2febc47-2d9f-5ec9-b443-4206d78615a7",
+                "56bacdb0-f66e-5b95-8b34-fa7e99a32298",
+            ),
+            BootstrapProfile::Platform85 => (
+                "17af7d5b-d70f-5d41-b57b-9e0f4b0b05c4",
+                "458143c4-ae00-5c66-bfca-6302004e5e56",
+            ),
+        };
         assert!(result.names.number_of(&catalog, "ByField").is_none());
         assert!(result.names.number_of(&document, "ByField").is_some());
         assert!(result.names.number_of(&section, "ByField").is_none());
@@ -417,6 +440,69 @@ fn filter_content_declares_main_and_tabular_indexes_once() {
                 .count(),
             1
         );
+        let by_field = result.names.number_of(&document, "ByField").unwrap();
+        assert_eq!(
+            by_field,
+            result
+                .names
+                .number_of(&Uuid::from_u128(20005).to_string(), "Fld")
+                .unwrap()
+                + 1
+        );
+        let catalog_table = format!(
+            "Reference{}",
+            result.names.number_of(catalog_owner, "Reference").unwrap()
+        );
+        let document_table = format!(
+            "Document{}",
+            result.names.number_of(document_owner, "Document").unwrap()
+        );
+        let catalog_view = result
+            .schema
+            .view(result.schema.position(&catalog_table).unwrap())
+            .unwrap();
+        let document_view = result
+            .schema
+            .view(result.schema.position(&document_table).unwrap())
+            .unwrap();
+        let section_view = catalog_view
+            .subtables()
+            .unwrap()
+            .into_iter()
+            .find(|view| {
+                view.name() == format!("VT{}", result.names.number_of(&section_id, "VT").unwrap())
+            })
+            .unwrap();
+        let expected_index = |member: &str, name: String, unique| IndexEntry {
+            name,
+            unique,
+            fields: vec![
+                format!("Fld{}", result.names.number_of(member, "Fld").unwrap()),
+                "ID".into(),
+            ],
+            clustered: false,
+        };
+        let plain_name = |member: &str| {
+            format!(
+                "ByFieldFld{}",
+                result.names.number_of(member, "Fld").unwrap()
+            )
+        };
+        assert!(catalog_view.indexes().unwrap().contains(&expected_index(
+            &catalog,
+            plain_name(&catalog),
+            true
+        )));
+        assert!(document_view.indexes().unwrap().contains(&expected_index(
+            &document,
+            format!("ByField{by_field}"),
+            true
+        )));
+        assert!(section_view.indexes().unwrap().contains(&expected_index(
+            &section,
+            plain_name(&section),
+            false
+        )));
         for (member, unique) in [(&catalog, true), (&document, true), (&section, false)] {
             let number = result.names.number_of(member, "Fld").unwrap();
             let column = format!("_Fld{number}");
@@ -429,20 +515,88 @@ fn filter_content_declares_main_and_tabular_indexes_once() {
             assert_eq!(indexes.len(), 1, "{column}");
             assert_eq!(indexes[0].unique, unique);
         }
-        let row = result
-            .params
-            .iter()
-            .find(|row| row.name == CACHE_0B698DCD)
-            .unwrap();
-        let bytes = inflate(&row.bytes).unwrap();
-        let text = std::str::from_utf8(&bytes).unwrap();
-        for id in [&catalog, &document, &section] {
-            assert!(text.contains(id), "missing filter membership {id}");
-        }
+        let first = "bbfe4447-e9df-5c29-a6a3-9be12b5b2f0b";
+        let second = "e0ca5dfd-035b-57d5-954a-354c1545d456";
+        let pattern = parse_row_strict(b"{\"Pattern\",{\"S\",12,1}}").unwrap();
+        let mapping = |owner: &str, member: &str, section: Option<&str>, ty: &Brace| {
+            let mut section_ref = vec![Brace::num(0)];
+            if let Some(id) = section {
+                section_ref.push(Brace::atom(id));
+            }
+            [
+                Brace::atom(owner),
+                Brace::num(1),
+                Brace::List(vec![Brace::num(0), Brace::atom(member)]),
+                Brace::List(section_ref),
+                ty.clone(),
+            ]
+        };
+        // All member UUIDs are in the same initial hash bucket: last inserted
+        // appears first. Physical records are instead in owner/member order.
+        let expected_cache = |catalog_pattern: &Brace| {
+            let mut items = vec![
+                Brace::num(2),
+                Brace::atom(first),
+                Brace::num(2),
+                Brace::atom(&document),
+                Brace::atom(&catalog),
+                Brace::num(2),
+            ];
+            items.extend(mapping(catalog_owner, &catalog, None, catalog_pattern));
+            items.extend(mapping(document_owner, &document, None, &pattern));
+            items.extend([
+                Brace::atom(second),
+                Brace::num(2),
+                Brace::atom(&document),
+                Brace::atom(&section),
+                Brace::num(2),
+            ]);
+            items.extend(mapping(
+                catalog_owner,
+                &section,
+                Some(&section_id),
+                &pattern,
+            ));
+            items.extend(mapping(document_owner, &document, None, &pattern));
+            items.extend([pattern.clone(), pattern.clone()]);
+            Brace::List(vec![Brace::num(2), Brace::List(items)])
+        };
+        let cache = |plan: &BootstrapPlan| {
+            parse_row_strict(
+                &inflate(
+                    &plan
+                        .params
+                        .iter()
+                        .find(|row| row.name == CACHE_0B698DCD)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(cache(&result), expected_cache(&pattern));
+        let mut union = with_content.clone();
+        let plain_catalog =
+            String::from_utf8(inflate(&union.staged_rows[catalog_owner]).unwrap()).unwrap();
+        let (prefix, own_field) =
+            plain_catalog.split_at(plain_catalog.find("\"OwnText\"").unwrap());
+        let changed = format!(
+            "{prefix}{}",
+            own_field.replacen("{\"S\",12,1}", "{\"S\",12,1},\r\n{\"N\",8,0,0}", 1)
+        );
+        assert_ne!(changed, plain_catalog);
+        union
+            .staged_rows
+            .insert(catalog_owner.into(), deflate(changed.as_bytes()).unwrap());
+        let union_pattern = parse_row_strict(b"{\"Pattern\",{\"S\",12,1},{\"N\",8,0,0}}").unwrap();
+        assert_eq!(
+            cache(&plan(&union, &opts).unwrap()),
+            expected_cache(&union_pattern)
+        );
 
         // The native controls reject a string qualifier mismatch even
         // though the member and criterion have the same scalar type.
-        let first = "bbfe4447-e9df-5c29-a6a3-9be12b5b2f0b";
         let plain = String::from_utf8(inflate(&with_content.staged_rows[first]).unwrap()).unwrap();
         let altered = plain.replace("{\"S\",12,1}", "{\"S\",13,1}");
         assert_ne!(plain, altered);
@@ -461,5 +615,26 @@ fn filter_content_declares_main_and_tabular_indexes_once() {
             .staged_rows
             .insert(first.to_owned(), deflate(replaced.as_bytes()).unwrap());
         assert!(plan(&invalid, &opts).is_err());
+
+        let unlimited = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                line_length: Some(5),
+                registry_cohort: Some(false),
+                filter_criteria: Some(Mode::ContentUnlimited),
+                ..Default::default()
+            },
+        );
+        let outcome = plan(&unlimited, &opts);
+        assert!(
+            outcome.is_err(),
+            "unlimited filter member was admitted to a physical index"
+        );
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(error.contains("filter content physical key"), "{error}");
     }
 }
