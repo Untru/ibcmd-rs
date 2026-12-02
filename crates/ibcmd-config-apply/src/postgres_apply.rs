@@ -234,11 +234,16 @@ fn attempt(
     }
     for table in plan.created_tables() {
         crate::cancel::check()?;
-        for statement in renderer
-            .create_table(table, "NG")?
-            .into_iter()
-            .chain(renderer.publish_generation(table, "NG")?)
-        {
+        for statement in renderer.create_table(table, "NG")? {
+            transaction
+                .connection()
+                .query(&statement, &mut |_| Ok(()))?;
+        }
+        if let Some(group) = plan.initial_rows_for(&table.name) {
+            group.validate(table)?;
+            physical::insert_initial_records(transaction.connection(), group, &renderer, "NG")?;
+        }
+        for statement in renderer.publish_generation(table, "NG")? {
             transaction
                 .connection()
                 .query(&statement, &mut |_| Ok(()))?;
@@ -329,7 +334,13 @@ fn verify(
     }
 
     for table in plan.created_tables() {
-        physical::verify_created(connection, table, renderer)?;
+        if let Some(group) = plan.initial_rows_for(&table.name) {
+            group.validate(table)?;
+            physical::verify_created_definition(connection, table, renderer)?;
+            physical::verify_initial_records(connection, group, renderer)?;
+        } else {
+            physical::verify_created(connection, table, renderer)?;
+        }
     }
     Ok(())
 }
@@ -405,10 +416,23 @@ fn recover_on(
     }
 
     for table in &recovery.created {
-        ensure!(
-            physical::row_count(transaction.connection(), table)? == 0,
-            "new application data prevents first-apply recovery"
-        );
+        if let Some(group) = recovery
+            .initial_rows
+            .iter()
+            .find(|group| group.table().eq_ignore_ascii_case(table))
+        {
+            physical::verify_created_definition(
+                transaction.connection(),
+                group.definition(),
+                &renderer,
+            )?;
+            physical::verify_initial_records(transaction.connection(), group, &renderer)?;
+        } else {
+            ensure!(
+                physical::row_count(transaction.connection(), table)? == 0,
+                "new application data prevents first-apply recovery"
+            );
+        }
     }
     for table in &recovery.created {
         transaction.connection().query(

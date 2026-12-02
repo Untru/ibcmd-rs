@@ -7,6 +7,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_restructure::initial::{InitialTableRows, validate_initial_tables};
+use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -91,7 +93,15 @@ struct Manifest {
     physical_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     structural: Option<empty::Recovery>,
+    /// Present only in the new first-only seeded format. The descriptor
+    /// stage and typed schema must reproduce this complete vector on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_rows: Option<Vec<InitialTableRows>>,
 }
+
+const LEGACY_FIRST_FORMAT: &str = "ibcmd-postgres-first-recovery-v1";
+const PUBLICATION_FORMAT: &str = "ibcmd-postgres-publication-recovery-v2";
+const SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v1";
 
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
     let StoredTimestamp::PostgreSql(text) = value else {
@@ -155,8 +165,18 @@ pub(super) fn save(
         })
         .collect::<Result<_>>()?;
     pack.file.sync_all()?;
+    let seeded = !plan.initial_rows().is_empty();
+    ensure!(
+        !seeded || (source.validate()?.is_first_application() && structural.is_none()),
+        "initial records require a first-only recovery plan"
+    );
     let manifest = Manifest {
-        format: "ibcmd-postgres-publication-recovery-v2".into(),
+        format: if seeded {
+            SEEDED_FIRST_FORMAT
+        } else {
+            PUBLICATION_FORMAT
+        }
+        .into(),
         source_fingerprint: source.fingerprint()?,
         output_fingerprint: plan.output().fingerprint()?,
         active,
@@ -178,6 +198,7 @@ pub(super) fn save(
         physical_context: Some(context.clone()),
         physical_binding: Some(context.binding(source)?),
         structural: structural.map(|plan| plan.recovery.clone()),
+        initial_rows: seeded.then(|| plan.initial_rows().to_vec()),
     };
     // A recovery directory is complete only when this file exists and all
     // referenced binary ranges validate. No existing artifact is overwritten.
@@ -200,6 +221,7 @@ pub(super) struct Recovery {
     pub physical_context: Option<PhysicalContext>,
     pub output_schema: Vec<u8>,
     pub structural: Option<empty::Recovery>,
+    pub initial_rows: Vec<InitialTableRows>,
 }
 
 pub(super) fn seal(dir: &Path, created: &[TableState]) -> Result<()> {
@@ -263,10 +285,15 @@ fn unpack_rows(file: &mut File, source: Vec<Row>) -> Result<Vec<StoredRow>> {
 
 pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
-    let legacy = manifest.format == "ibcmd-postgres-first-recovery-v1";
+    let legacy = manifest.format == LEGACY_FIRST_FORMAT;
+    let seeded = manifest.format == SEEDED_FIRST_FORMAT;
     ensure!(
-        legacy || manifest.format == "ibcmd-postgres-publication-recovery-v2",
+        legacy || seeded || manifest.format == PUBLICATION_FORMAT,
         "unsupported PostgreSQL recovery format"
+    );
+    ensure!(
+        manifest.initial_rows.is_some() == seeded,
+        "initial record proof does not match PostgreSQL recovery format"
     );
     let mut file = File::open(dir.join("rows.pack"))?;
     let schema_storage = manifest
@@ -311,6 +338,20 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         );
     }
     let output_schema = blob(&mut file, &manifest.output_schema)?;
+    let initial_rows = if let Some(rows) = manifest.initial_rows {
+        ensure!(
+            manifest.structural.is_none(),
+            "seeded first recovery cannot contain structural operations"
+        );
+        let context = manifest
+            .physical_context
+            .as_ref()
+            .context("seeded first recovery lacks physical context")?;
+        validate_seeded_first(&source, &output_schema, context, &rows)?;
+        rows
+    } else {
+        Vec::new()
+    };
     if let Some(structural) = &manifest.structural {
         ensure!(!legacy, "legacy recovery has structural operations");
         structural.require_binding(
@@ -381,5 +422,41 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         physical_context: manifest.physical_context,
         output_schema,
         structural: manifest.structural,
+        initial_rows,
     })
+}
+
+/// The artifact cannot redefine the expected records or remove one group.
+/// Replan the immutable original staged descriptors with the bound profile;
+/// random cache generation IDs and the chosen clock do not participate in
+/// the physical schema or the configuration-generated record values.
+fn validate_seeded_first(
+    source: &ConfigurationSnapshot,
+    output_schema: &[u8],
+    context: &PhysicalContext,
+    rows: &[InitialTableRows],
+) -> Result<()> {
+    ensure!(
+        source.validate()?.is_first_application() && !rows.is_empty(),
+        "seeded PostgreSQL recovery requires generated records from a first stage"
+    );
+    let now = &source
+        .staged
+        .first()
+        .context("seeded first stage is absent")?
+        .creation;
+    let plan = crate::portable::plan_first(
+        source,
+        &BootstrapOptions {
+            profile: context.bootstrap_profile(),
+            ..Default::default()
+        },
+        now,
+    )?;
+    validate_initial_tables(plan.created_tables(), rows)?;
+    ensure!(
+        plan.output().published_schema == output_schema && plan.initial_rows() == rows,
+        "seeded PostgreSQL recovery records or schema differ from original staged descriptors"
+    );
+    Ok(())
 }

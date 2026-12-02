@@ -10,7 +10,8 @@ use std::{fmt::Write as _, fs, io::Write as _, path::Path};
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
-    schema::{create_index_sql, create_table_sql},
+    initial::{InitialTableRows, InitialValue},
+    schema::{PhysicalTable, create_index_sql, create_table_sql},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use sha2::{Digest, Sha256};
@@ -148,6 +149,92 @@ fn identifier(name: &str) -> Result<()> {
             && !name.as_bytes()[0].is_ascii_digit(),
         "invalid generated SQL identifier {name:?}"
     );
+    Ok(())
+}
+
+fn initial_value(sql: &mut String, value: &InitialValue) -> Result<()> {
+    match value {
+        InitialValue::Reference(bytes) => write!(sql, "0x{}", hex_upper(bytes))?,
+        InitialValue::UnsignedDecimal(number) => write!(sql, "{number}")?,
+    }
+    Ok(())
+}
+
+fn insert_initial_records(sql: &mut String, group: &InitialTableRows) -> Result<()> {
+    identifier(group.table())?;
+    let mut prefix = format!("INSERT INTO dbo.{} (", group.table());
+    for (index, column) in group.columns().iter().enumerate() {
+        identifier(&column.name)?;
+        if index != 0 {
+            prefix.push(',');
+        }
+        prefix.push_str(&column.name);
+    }
+    prefix.push_str(") VALUES(");
+    for row in group.rows() {
+        crate::cancel::check()?;
+        sql.push_str(&prefix);
+        for (index, value) in row.iter().enumerate() {
+            if index != 0 {
+                sql.push(',');
+            }
+            initial_value(sql, value)?;
+        }
+        sql.push_str(");\n");
+    }
+    Ok(())
+}
+
+/// Keep exact physical definitions and complete row postimages under the
+/// same transaction-held lock, including the empty legacy first plan.
+fn assert_initial_records(
+    sql: &mut String,
+    table: &PhysicalTable,
+    group: Option<&InitialTableRows>,
+    recovery: bool,
+) -> Result<()> {
+    identifier(&table.name)?;
+    if let Some(group) = group {
+        group.validate(table)?;
+    }
+    let count = group.map_or(0, |group| group.rows().len());
+    let mismatch = if recovery {
+        "recovery would discard changed application records"
+    } else {
+        "first publication table differs from initial records"
+    };
+    // Acquire the table lock before reading the catalog and keep it until
+    // commit. No service/configuration recovery writes precede these checks.
+    writeln!(
+        sql,
+        "IF (SELECT COUNT_BIG(*) FROM dbo.{} WITH(TABLOCKX,HOLDLOCK))<>{count} THROW 57304,'{mismatch}',1;",
+        table.name
+    )?;
+    assert_structure(sql, table, "");
+    if let Some(group) = group {
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(group.rows().len())?;
+        ordered.extend(group.rows());
+        ordered.sort_unstable();
+        for identical in ordered.chunk_by(|left, right| left == right) {
+            crate::cancel::check()?;
+            let row = identical[0];
+            write!(
+                sql,
+                "IF (SELECT COUNT_BIG(*) FROM dbo.{} WHERE ",
+                table.name
+            )?;
+            for (index, (column, value)) in group.columns().iter().zip(row).enumerate() {
+                identifier(&column.name)?;
+                if index != 0 {
+                    sql.push_str(" AND ");
+                }
+                write!(sql, "{}=", column.name)?;
+                initial_value(sql, value)?;
+            }
+            writeln!(sql, ")<>{} THROW 57304,'{mismatch}',1;", identical.len())?;
+        }
+    }
     Ok(())
 }
 
@@ -304,6 +391,10 @@ fn render(
             sql.push_str(&create_index_sql(&table.name, index, ""));
             sql.push('\n');
         }
+        if let Some(group) = plan.initial_rows_for(&table.name) {
+            group.validate(table)?;
+            insert_initial_records(&mut sql, group)?;
+        }
     }
     let output = plan.output();
     let now = output
@@ -315,13 +406,7 @@ fn render(
     services(&mut sql, "Files", &source.files, &output.files)?;
     schema(&mut sql, output);
     for table in plan.created_tables() {
-        assert_structure(&mut sql, table, "");
-        writeln!(
-            sql,
-            "IF EXISTS(SELECT 1 FROM dbo.{}) THROW 57304,'first publication table is not empty',1;",
-            table.name
-        )
-        .unwrap();
+        assert_initial_records(&mut sql, table, plan.initial_rows_for(&table.name), false)?;
     }
     assert_snapshot(&mut sql, output)?;
     finish(&mut sql, options.rehearse);
@@ -344,8 +429,12 @@ impl FirstPublication {
         assert_exclusive(&mut restore, options);
         restore.push_str(&self.layout.guard_sql());
         for table in self.publication.created_tables() {
-            assert_structure(&mut restore, table, "");
-            writeln!(restore,"IF EXISTS(SELECT 1 FROM dbo.{} WITH(TABLOCKX,HOLDLOCK)) THROW 57304,'recovery would discard application records',1;",table.name).unwrap();
+            assert_initial_records(
+                &mut restore,
+                table,
+                self.publication.initial_rows_for(&table.name),
+                true,
+            )?;
         }
         for (table, rows) in [
             ("Config", &self.source.active),
@@ -376,7 +465,7 @@ impl FirstPublication {
             write("restore.sql", restore.as_bytes())?;
         }
         let manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_first_publication","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&self.publication.output().fingerprint()?),"restore_sql_sha256":keeps_blobs.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"created_tables":self.publication.created_tables().iter().map(|t|&t.name).collect::<Vec<_>>(),"includes_preimage_bytes":keeps_blobs});
-        write("README.txt",b"First-publication recovery. restore.sql restores the exact pre-apply configuration, stage, service rows and schema in one checked transaction. It refuses changed configuration state or application records in new tables. Run only against the original disposable database with exclusive access. Manifest-only artifacts cannot restore bytes.\n")?;
+        write("README.txt",b"First-publication recovery. restore.sql restores the exact pre-apply configuration, stage, service rows and schema in one checked transaction. It refuses changed configuration state or any difference from the exact initial application records in new tables. Run only against the original disposable database with exclusive access. Manifest-only artifacts cannot restore bytes.\n")?;
         write("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
         Ok(())
     }
@@ -455,6 +544,49 @@ mod tests {
             options,
             dir,
         )
+    }
+
+    #[test]
+    fn generated_records_have_complete_transaction_held_postconditions() {
+        let ids = [[0x22; 16], [0x11; 16]];
+        let rows = ibcmd_restructure::initial::enumeration(53, &ids)
+            .unwrap()
+            .records;
+        let mut insert = String::new();
+        insert_initial_records(&mut insert, &rows).unwrap();
+        assert_eq!(
+            insert,
+            concat!(
+                "INSERT INTO dbo._Enum53 (_IDRRef,_EnumOrder) VALUES(0x22222222222222222222222222222222,0);\n",
+                "INSERT INTO dbo._Enum53 (_IDRRef,_EnumOrder) VALUES(0x11111111111111111111111111111111,1);\n"
+            )
+        );
+        let mut restore = String::new();
+        assert_initial_records(&mut restore, rows.definition(), Some(&rows), true).unwrap();
+        assert!(
+            restore.starts_with(
+                "IF (SELECT COUNT_BIG(*) FROM dbo._Enum53 WITH(TABLOCKX,HOLDLOCK))<>2"
+            )
+        );
+        assert!(
+            restore
+                .contains("WHERE _IDRRef=0x22222222222222222222222222222222 AND _EnumOrder=0)<>1")
+        );
+        assert!(
+            restore
+                .contains("WHERE _IDRRef=0x11111111111111111111111111111111 AND _EnumOrder=1)<>1")
+        );
+        let mut empty = String::new();
+        assert_initial_records(&mut empty, rows.definition(), None, true).unwrap();
+        assert!(
+            empty.starts_with(
+                "IF (SELECT COUNT_BIG(*) FROM dbo._Enum53 WITH(TABLOCKX,HOLDLOCK))<>0"
+            )
+        );
+        assert!(!empty.contains("WHERE _IDRRef="));
+        let mut drift = rows.definition().clone();
+        drift.name.push_str("NG");
+        assert!(assert_initial_records(&mut String::new(), &drift, Some(&rows), true).is_err());
     }
 
     #[test]
