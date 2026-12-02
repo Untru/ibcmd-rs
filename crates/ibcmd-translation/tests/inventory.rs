@@ -574,7 +574,7 @@ fn disabled_parts_skip_read_errors_and_unmapped_resources_in_both_formats() {
             TranslationSourceFormat::Edt,
             "src/CommonForms/Broken/Form.form",
             "<Form><title><key>en</key></title></Form>",
-            "src/CommonForms/Broken/Help.xml",
+            "src/CommonForms/Broken/Help/en.html",
             "src/CommonModules/Broken/Module.bsl",
             "src/Unknown/Stray.bsl",
         ),
