@@ -114,11 +114,11 @@ or whole-file byte parity.
 
 ## Remaining acceptance
 
-- Native populated migration assignment on 8.5.1 is not measured. The 8.5.1
-  permanent test proves the owned compiled lifecycle, not a native 8.5.1 oracle.
-- Multiple populated rebuilt row-version-bearing tables remain an explicit
-  refusal until cross-table native assignment order is measured. A section
-  without a generated row-version field does not establish that policy.
+- The subsequent [native File matrix](../../../openspec/changes/replace-native-configuration-operations/evidence/file-rv-default-matrix.md)
+  measures populated 8.5.1 defaults and two populated rebuilt RV roots on both
+  platforms. The bounded [multi-RV implementation](../../../openspec/changes/replace-native-configuration-operations/evidence/file-multi-rv-implementation.md)
+  removes that former refusal and retains four native-free CLI comparisons;
+  independent implementation review and integrated CI remain pending there.
 - Registered extension adoption parsing/migration and populated predefined
   transition semantics remain shared-planner/backend follow-up work. Their
   actual state is read, not replaced by empty inputs.

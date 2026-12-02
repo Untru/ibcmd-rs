@@ -55,12 +55,15 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 3b2b. Connect every structural table/data operation to backend execution
   and exact physical recovery; complete the native operation/default matrix.
   Research for two populated File RV tables on both platforms is retained in
-  [native File matrix](evidence/file-rv-default-matrix.md); candidate execution
-  and the reviewed removal of the cross-table refusal remain pending.
+  [native File matrix](evidence/file-rv-default-matrix.md); the bounded
+  implementation and its independent review are tracked in 3b2b1 below.
 - [ ] 3b2b1. Admit the measured per-table File RV rebuild using the existing
   encoder. Prove two populated roots, physical live traversal, both-platform
   defaults, complete records/keys, backup/repeat and unchanged failure behavior
   through permanent generated tests and native-free candidate CLI comparisons.
+  Implementation and four actual cycles are retained in
+  [File multi-RV evidence](evidence/file-multi-rv-implementation.md);
+  independent implementation review is pending.
 - [ ] 4a. Extend `crates/ibcmd-filedb/src/` with general table records and
   schema mutations needed by service and application tables, joining
   CONFIG-family changes in the same locked, verified private generation.
