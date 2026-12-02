@@ -284,14 +284,27 @@ impl HelperSnapshot {
         Ok(())
     }
 
+    fn matching_owner(&self, pid: u32, cim_birth: u64) -> Option<&Owner> {
+        self.owners
+            .get(&pid)
+            .filter(|owner| (cim_birth..=cim_birth.saturating_add(9)).contains(&owner.birth))
+    }
+
     pub fn proved_exit(&self, pid: u32, cim_birth: u64) -> Result<bool> {
-        let Some(owner) = self.owners.get(&pid) else {
-            return Ok(false);
-        };
-        if !(cim_birth..=cim_birth.saturating_add(9)).contains(&owner.birth) {
-            return Ok(false);
+        match self.matching_owner(pid, cim_birth) {
+            Some(owner) => owner.exited_in(self.started, filetime_now()),
+            None => Ok(false),
         }
-        owner.exited_in(self.started, filetime_now())
+    }
+
+    pub fn is_original_helper(&self, row: &super::CensusIdentity) -> bool {
+        self.matching_owner(row.pid, row.birth_filetime)
+            .is_some_and(|owner| {
+                owner
+                    .image
+                    .as_os_str()
+                    .eq_ignore_ascii_case(row.executable.as_os_str())
+            })
     }
 }
 

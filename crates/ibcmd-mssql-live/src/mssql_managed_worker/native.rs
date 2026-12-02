@@ -217,6 +217,29 @@ struct ShutdownCensus {
 
 type OwnedCensusPair = (Vec<CensusIdentity>, Vec<CensusIdentity>);
 
+#[cfg(windows)]
+struct BracketCensus {
+    census: ShutdownCensus,
+    helpers: listeners::HelperSnapshot,
+}
+
+#[cfg(windows)]
+impl BracketCensus {
+    fn into_worker_rows(self, transient: &BTreeSet<u32>) -> Vec<CensusIdentity> {
+        // Worker continuity does not depend on a proved auxiliary leaf.
+        // Keep the entire ancestry of any helper with children.
+        let parents: BTreeSet<_> = self.census.owned.iter().map(|row| row.parent).collect();
+        self.census
+            .owned
+            .into_iter()
+            .filter(|row| {
+                parents.contains(&row.pid)
+                    || (!transient.contains(&row.pid) && !self.helpers.is_original_helper(row))
+            })
+            .collect()
+    }
+}
+
 fn require_census_observer(
     census: &ShutdownCensus,
     seeds: &BTreeSet<u32>,
@@ -1228,9 +1251,9 @@ impl NativeRuntime {
         // Bracket the transition RAC list with the two owned process censuses.
         // A newly listed worker can then be bound to the second census.
         let (first, transition_processes, second) = if retiring.is_some() {
-            let first = self.census()?;
+            let first = self.transition_observation_census()?;
             let processes = parse_rac_workers(&self.rac(args("process"), false, true)?)?;
-            let second = self.census()?;
+            let second = self.transition_observation_census()?;
             (first, Some(processes), second)
         } else {
             let (first, second) = self.worker_observation_censuses()?;
@@ -2474,6 +2497,18 @@ impl NativeRuntime {
         })
     }
 
+    fn transition_observation_census(&mut self) -> Result<Vec<CensusIdentity>> {
+        #[cfg(windows)]
+        if self.protected.is_some() {
+            let ports = self.private_ports();
+            return self
+                .protected_endpoint_censuses(&ports)?
+                .map(|(_, second)| second)
+                .context("managed private endpoint is not ready during worker transition");
+        }
+        self.census()
+    }
+
     fn require_endpoint_pair(
         &mut self,
         first: &[CensusIdentity],
@@ -2554,25 +2589,25 @@ impl NativeRuntime {
         loop {
             self.startup_remaining()?;
             let before = self.startup_listener_snapshot(ports, "before first CIM")?;
-            let Some(mut first) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
+            let Some(first) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
                 continue;
             };
             let middle = self.startup_listener_snapshot(ports, "central bracket")?;
-            let Some(mut second) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
+            let Some(second) = self.startup_cim_snapshot(ports, &mut provider_retries)? else {
                 continue;
             };
             let after = self.startup_listener_snapshot(ports, "after second CIM")?;
 
             let mut transient =
-                self.classify_startup_census("first CIM", &first, &before, &middle)?;
+                self.classify_startup_census("first CIM", &first.census, &before, &middle)?;
             transient.extend(self.classify_startup_census(
                 "second CIM",
-                &second,
+                &second.census,
                 &middle,
                 &after,
             )?);
             for listener in &middle.listeners {
-                if owned_listener_row(&second, listener, "central bracket")?.is_none() {
+                if owned_listener_row(&second.census, listener, "central bracket")?.is_none() {
                     if self.startup_helper_listener(&middle, listener)
                         && middle
                             .exited_before(&after, listener.pid)
@@ -2601,14 +2636,18 @@ impl NativeRuntime {
                 .filter(|listener| !transient.contains(&listener.pid))
                 .cloned()
                 .collect::<Vec<_>>();
-            let ready = self.require_endpoint_pair(&first.owned, &stable, &second.owned)?;
+            let ready =
+                self.require_endpoint_pair(&first.census.owned, &stable, &second.census.owned)?;
             if self.only_auxiliary_dbda_transitions(&transient, &[&before, &middle, &after]) {
                 middle.require_live("central bracket", &transient)?;
                 after.require_live("second CIM", &transient)?;
                 self.startup_remaining()?;
-                first.owned.retain(|row| !transient.contains(&row.pid));
-                second.owned.retain(|row| !transient.contains(&row.pid));
-                return Ok(ready.then_some((first.owned, second.owned)));
+                return Ok(ready.then(|| {
+                    (
+                        first.into_worker_rows(&transient),
+                        second.into_worker_rows(&transient),
+                    )
+                }));
             }
             // No listener from either interrupted observation can authorize RAC.
             std::thread::sleep(Duration::from_millis(25).min(self.startup_remaining()?));
@@ -2678,12 +2717,15 @@ impl NativeRuntime {
                     };
                     let after = self.startup_listener_snapshot(ports, phase)?;
                     let transient =
-                        self.classify_startup_census(phase, &census, &before, &after)?;
+                        self.classify_startup_census(phase, &census.census, &before, &after)?;
                     if self.only_auxiliary_dbda_transitions(&transient, &[&before, &after]) {
                         after.require_live(phase, &transient)?;
                         self.startup_remaining()?;
-                        census.owned.retain(|row| !transient.contains(&row.pid));
-                        return Ok(census.owned);
+                        census
+                            .census
+                            .owned
+                            .retain(|row| !transient.contains(&row.pid));
+                        return Ok(census.census.owned);
                     }
                     std::thread::sleep(Duration::from_millis(25).min(self.startup_remaining()?));
                 }
@@ -2702,7 +2744,7 @@ impl NativeRuntime {
         &mut self,
         ports: &[u16],
         provider_retries: &mut usize,
-    ) -> Result<Option<ShutdownCensus>> {
+    ) -> Result<Option<BracketCensus>> {
         let protected = self.protected.as_ref().context("protected owner missing")?;
         let image = self.options.platform_bin.join("dbda.exe");
         let pinned = self
@@ -2722,7 +2764,7 @@ impl NativeRuntime {
         match census {
             Ok(census) => {
                 self.startup_remaining()?;
-                Ok(Some(census))
+                Ok(Some(BracketCensus { census, helpers }))
             }
             Err(mut error) => {
                 if purpose == CensusPurpose::AuthenticatedBracket
@@ -4361,6 +4403,18 @@ mod tests {
         );
         assert!(listeners::recover_startup_helper_image(pid, birth, &unrelated, &image).is_err());
         assert!(listeners::recover_startup_helper_image(pid, birth - 100, &job, &image).is_err());
+        let auxiliary = CensusIdentity {
+            pid,
+            parent: std::process::id(),
+            birth_filetime: birth,
+            executable: image.clone(),
+            command: "local test".into(),
+        };
+        assert!(snapshot.is_original_helper(&auxiliary));
+        assert!(!foreign.is_original_helper(&auxiliary));
+        let mut other_birth = auxiliary.clone();
+        other_birth.birth_filetime -= 100;
+        assert!(!snapshot.is_original_helper(&other_birth));
         assert!(
             !snapshot.proved_exit(pid, birth).unwrap(),
             "live opaque row must refuse"

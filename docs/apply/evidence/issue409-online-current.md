@@ -188,3 +188,17 @@ original image. ConfigSave stayed empty and exactly one
 `ibcmd-rs:undo:<operation>` property recorded the rollback. The private
 port range had no listening sockets after exit. The local receipt is
 `C:/oc-work/issue409-online-undo/resumed-bdb7dd01-ok-b9fda2a6/receipt.json`.
+
+A separate public control on `f449c29d` published to a fresh staged
+copy on the same SQL 16 instance. Before sending `undo`, the harness
+changed one alias payload byte and kept the row key, size and timestamps
+unchanged. The command retained the original owner at
+`guarded_undo_sql_unproved`. A separate full SQL readback matched the
+intentionally changed image in all five tables and found no undo
+witness. The private 1C listener range was empty.
+
+The two published markers both used `4026-12-02 18:23:07`, within the
+independently sampled SQL host's local time interval shifted by 2000
+years. The local receipts are
+`C:/oc-work/issue409-online-undo/resumed-f449c29d-drift/receipt.json`
+and `marker-clock.json` in the same directory.
