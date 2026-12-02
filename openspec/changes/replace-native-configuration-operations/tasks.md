@@ -131,6 +131,9 @@ and `verify-change` / `review-change` to each integrated increment.
   generating them. Prove owner binding, optional-body rules, corruption refusal,
   order controls and native-free candidate cycles. Other resource/template
   variants remain open; independent review is required.
+- [ ] 6b4. Admit the measured descriptor-only registry families through the
+  common first planner; preserve all unchanged cache/schema facts and reject
+  unmeasured child/body/dependency variants. See [registry-only design](design-registry-only-families.md).
 - [ ] 6c. Remove implementation size/count ceilings from normal CAS export and
   extension staging, including image materialization, manifest/identity,
   selected SQL capture, registry lookup and generated staging SQL. Reuse the

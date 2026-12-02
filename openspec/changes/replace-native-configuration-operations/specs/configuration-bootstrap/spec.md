@@ -35,6 +35,13 @@ an empty active configuration explicitly, without an invented previous
 generation. The executor SHALL publish configuration, schema and service
 changes as one verified operation without invoking native ibcmd.
 
+#### Scenario: Measured descriptor-only registry families
+
+- **GIVEN** the complete admitted initial stage contains measured descriptor-only DocumentNumerator, EventSubscription, FunctionalOptionsParameter, HTTPService, Interface, SessionParameter, StyleItem, WebService, WebSocketClient, XDTOPackage or supported PaletteColor roots
+- **WHEN** the planner validates the complete native descriptor envelope, owner, typed references, registry identities and absence of unmeasured owned children and assets
+- **THEN** it SHALL add their exact registry records in measured root order and class lifecycle without generating spurious DBNames/schema or other service changes
+- **AND** unresolved dependencies, malformed descriptors, competing identities or unrepresented body/child variants SHALL fail closed before any backend writes.
+
 #### Scenario: Initial language and common module
 
 - **GIVEN** an empty active configuration and a complete admitted stage with a language and a common module
