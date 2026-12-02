@@ -41,7 +41,33 @@ Windows exact-byte checks: log
 `a2a630250ceef0111d1606d0239e3eea3230219809d99f132e272490fc3104cc`.
 Affected schema crate Clippy and physical-adapter policy passed; Clippy log
 `9b63a50115df8125429b90f698bce22c972ac196b5f8529fe8a2a6c77afedce2`.
-The complete fresh File lifecycle requires a new sealed candidate run.
+## Independent observed File publication checkpoint
+
+The paired-creator change `635f317883f6cfab0eda1adb46a5579c32ba2fe6` passed
+independent review (report SHA-256
+`62490f8a5d11bc6692c6e8e3d94a415d5d065481251b118d0a49b13bc0c56e4b`).
+The clean default-feature-disabled candidate's SHA-256 was
+`f9ef37235f8b2ec871f39b38e6fa7c431d90355cd9f3d9a843aad35782b29298`.
+Its two clean-room enum cohorts, both 8.3.27.2214 and 8.5.1.1529, completed
+all three routes: existing staged copy, own create/import XML, and own
+create/load CF. All twelve publication and restored-backup reapplication
+cases match full DBSchema, DBNames, sixteen inflated SI rows and physical enum
+tables with the three generated rows. Every idle repeat leaves the entire
+database and backup byte-identical. The observer saw no native tool
+descendant and no observation error under the empty candidate PATH.
+
+Complete manifest SHA-256
+`154ef9e19567bd4599ba8112a7b339cc2ab70996cca2ea65e5bfb4596c09d743`;
+process observer `1a419b1c6856c9e32b035a8b133836a933443e40b7c288509a6e0482f8896e1c`.
+The export comparison retains ConfigDumpInfo.xml. On all four fresh XML
+imports only its independently generated `configVersion` fields differ;
+all 66 actual exported tokens were checked against both the backup's
+CONFIGSAVE and current CONFIG version maps (read-only report SHA-256
+`d3d4c118cadebd4feff4158a0ffd53e21a844c598904ae4df8bdc9206f6bbc71`).
+Saved-stage and fresh-CF enum-only exports are wholly byte-identical; the
+mixed cohort still has three managed-form XML differences in those two
+routes pending the separate form correction. No missing or extra files
+occurred. This is an enumeration checkpoint, not completed full File parity.
 
 ## Independent real SQL seeded-publication checkpoint
 
