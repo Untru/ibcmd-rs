@@ -51,3 +51,33 @@ Paths are relative to `crates/ibcmd-edt/vendor/morph1c`.
 ## Verification and limits
 
 The retained source changes and corresponding manifest hashes were reviewed independently. Their positive/rejection cases are covered by the existing workspace suites and the integration gates. This records permission for the code location and exact patch scope; it does not establish new native acceptance or authorize data-bearing fixtures. The general no-edit rule remains in force outside this scope.
+
+## Additional approved scope: PR #766 (2026-12-02)
+
+The maintainer explicitly approved the two adaptations below on 2026-12-02.
+This is limited to the behavior and source paths of commits
+[`cd6e138d`](https://github.com/Untru/ibcmd-rs/pull/766/commits/cd6e138d04cadf78756415372a841f49bc89e790)
+and [`0da6401b`](https://github.com/Untru/ibcmd-rs/pull/766/commits/0da6401b127d34c57c83c3442085c5f55ff2d299),
+as integrated at PR head `1ae2d4aadefed0c5edf49b7b34726305b0ddddfe`.
+The upstream vendor baseline and all other manifest records remain unchanged.
+
+| Path (relative to vendor/morph1c) | Approved SHA-256 |
+| --- | --- |
+| crates/core/src/spec/metadata/exchange_plan.rs | 4be0f89ac6ce09aa0f503afd8abebf82756db41aac0a8e31c0069b209e961ea4 |
+| crates/pipeline/src/ext_read/parent_distribution.rs | 39896dbed7750f859360f0ea7d0a1d84ee9dbd0a7101b8220ae237ef6c76ca1c |
+
+- ExchangePlan accepts the witnessed ordered seven-attribute block without
+  `ExchangeDate` as well as the original ordered eight-attribute block.
+  Other nonempty counts, names and orders remain rejected; the pre-existing
+  absent-block behavior is unchanged.
+- EDT 2026.2.2.21 may omit `used="true"` on every distribution item.
+  Both that spelling and the prior explicit spelling map to identical
+  Designer supplier-list bytes; mixed spellings, false and unknown values
+  remain rejected. EDT output uses the prior canonical explicit spelling.
+
+Evidence: [Windows BSP oracle](edt/358-windows-bsp.md) documents the earlier
+ExchangePlan blocker; the [PR #766 follow-up](https://github.com/Untru/ibcmd-rs/pull/766)
+records the later EDT 2026.2.2.21 witness. The host-side
+`exchange_plan_standard_attributes` and `parent_distribution` tests
+exercise synthetic positive and rejection controls. These are scoped compatibility adaptations under #773, not a claim
+of complete BSP conversion or closure of that follow-up.
