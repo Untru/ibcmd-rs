@@ -54,7 +54,6 @@ mod coverage_corpus;
 mod coverage_extension_envelope;
 mod coverage_fixture_features;
 mod coverage_observed_problems;
-mod coverage_round_trip;
 mod coverage_storage_records;
 mod default_style;
 mod direct_edt_import;
@@ -98,6 +97,8 @@ mod root_command_interface;
 mod source_parity_matrix;
 mod source_three_way_oracle;
 mod template_fonts;
+mod translation_cli;
+mod translation_profile;
 mod xml_profiles;
 
 #[test]

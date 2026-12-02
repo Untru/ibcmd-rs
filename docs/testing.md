@@ -8,11 +8,14 @@ maintain a list of tests to skip.
 
 Nothing in the gate needs SQL Server, a 1C installation, a platform
 executable or a local research corpus: the tests read `tests/fixtures` and
-build what else they need in the system temporary directory. The offline
-matrix of `.github/workflows/offline-e2e.yml` runs on Linux x86-64 and ARM64,
-Windows and macOS ARM64; its Linux and Windows lanes are required. Test
-builds keep line tables only (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`).
-The test commands of each lane:
+build what else they need in the system temporary directory. Before merge,
+`Offline E2E` requires OpenSpec (strict), Quality and the focused
+`Offline matrix (Windows)` round trip. No Linux round-trip or release build
+runs as part of this PR gate. Test builds keep line tables only
+(`CARGO_PROFILE_DEV_DEBUG=line-tables-only`).
+
+On pushes to master and manual runs, the full offline matrix uses Linux
+x86-64 and ARM64, Windows and macOS ARM64. Its test commands include:
 
 ```text
 cargo clippy --locked --workspace --exclude ibcmd-rs --all-targets -- -D warnings   # Windows; Quality on Linux
@@ -21,7 +24,12 @@ cargo test --locked -p ibcmd-rs --test '*' --no-default-features
 cargo test --locked -p ibcmd-rs --lib --no-default-features
 ```
 
-`cargo xtask ci` runs the same commands locally.
+`cargo xtask ci` runs the full local checks; `cargo xtask pr-ci` runs the
+focused comparison locally. The full hosted matrix also checks native
+micro-corpus parity and audits each release-shaped binary (including
+GLIBC on Linux, SBOM, the release boundary and packaging). Its Windows
+lane validates the corpus with both PowerShell editions. Only master
+writes the shared matrix Cargo caches; the PR job restores them.
 
 `cargo xtask affected` prints focused test commands for changed packages and
 root integration suites. For workspace package changes it also asks Cargo
@@ -36,30 +44,14 @@ and conservatively recommends root checks rather than claiming no consumers.
 The task runner has its own dependency-free workspace. Run its regression
 tests with `cargo test --locked --manifest-path xtask/Cargo.toml`.
 
-A pull request runs only the lanes its changed files can affect
-(`scripts/ci_scope.py`): Markdown that no source, test, profile or tool
-names, and `editors/`, skip every Rust step; changes confined to `src/` and
-the root's integration suites skip the crate tests; changes confined to the
-integration suites (`tests/*.rs`, `tests/support/`) and `tests/scripts/` skip
-the root library. Pushes to master and manual runs run every lane. Root
-examples are compiled by the `platform-oracle` lane below.
-
-A pull request builds the release binary and audits it (GLIBC, SBOM,
-release boundary, packaging) on Linux x86_64 only; Windows, Linux ARM64 and
-macOS check native micro-corpus parity on the debug binary of the
-integration suites instead (the same sources with `--no-default-features`,
-plus the dev-dependencies' `test-fixtures` hooks, inert unless a test sets
-them). Windows PowerShell 5.1 validates the EDT corpus on a pull request
-only when `tools/validate-edt-corpus.ps1`, its Pester test, its self-test
-fixtures (`tests/fixtures/schema-governance/`), the corpus
-(`crates/ibcmd-schema/data/`) or `offline-e2e.yml` changes; PowerShell 7
-validates it on every target. Pushes to master build and audit the release
-binary on all four targets and run Windows PowerShell 5.1 on Windows. Only
-master writes the Cargo caches; a pull request restores master's.
+Both the focused Windows PR lane and the full Windows matrix run the
+portable strict SQL trace tests without a database. The full local gate
+runs the same portable tests on Windows.
 
 The research probes and the live MSSQL tests below are behind features and
-not part of the gate. `.github/workflows/ci.yml` also compiles the root
-package with `platform-oracle` on Windows:
+not part of the gate. On master and manual runs,
+`.github/workflows/ci.yml` also compiles the root package with
+`platform-oracle` on Windows:
 
 ```text
 cargo check --locked -p ibcmd-rs --all-targets --features platform-oracle
@@ -122,6 +114,23 @@ does the same: its cargo test steps get a directory of their own,
 `ibcmd-ci-<hash of the worktree path>` in the system temporary directory
 (a Unix socket path the tests bind must stay short), which it checks
 afterwards and then removes.
+
+## Focused pull-request gate
+
+`cargo xtask pr-ci` runs the dedicated `coverage_round_trip` target with
+default features disabled. Initialize the pinned public fixtures first:
+`git submodule update --init --recursive`. The test uses the existing
+combined configuration, CFE, EPF and ERF corpus, the prescribed CF fallback
+sets, and disposable file infobases. It never invokes installed 1C or live
+SQL. It compares the native XML variant by variant, excluding
+`ConfigDumpInfo.xml` as in the corpus protocol.
+
+The same target still runs under `--test '*'` in full master and release
+verification. The Windows PR job publishes its build/test durations, the JSON verdict,
+and logs even when a regression is found. The verdict distinguishes exact
+known gaps, resolved entries, and new/changed failures. Locally, set
+`IBCMD_ROUND_TRIP_REPORT` to a new file in an existing directory to keep
+the same JSON; the test never updates the reviewed baseline.
 
 ## Research corpus suite
 

@@ -25,6 +25,8 @@ pub struct Cli {
 pub enum Commands {
     /// Convert complete configurations offline through explicit format and profile adapters.
     Convert(ConvertArgs),
+    /// Preview, apply or build offline configuration translations.
+    Translate(crate::commands::translate::TranslateArgs),
     /// Inspect, verify, export, or overlay CF without an installed 1C platform.
     Cf(CfArgs),
     /// Drop-in `ibcmd infobase`: `config export`, `config import`,

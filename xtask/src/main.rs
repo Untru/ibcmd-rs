@@ -1,9 +1,9 @@
 //! `cargo xtask`: the repository's verification loop.
 //!
 //! People, coding agents and agent hooks run the same commands through this
-//! one entry point. `ci` mirrors the required merge checks of
-//! `.github/workflows/offline-e2e.yml` (docs/release-criteria.md) as far as
-//! they run on one machine; change the two together.
+//! one entry point. `pr-ci` runs the focused pull-request round trip;
+//! `ci` mirrors the full offline matrix as far as it runs on one machine.
+//! Change these and `.github/workflows/offline-e2e.yml` together.
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
@@ -20,7 +20,8 @@ usage: cargo xtask <task> [--keep-going] [--base <rev>]
 
   check         the inner loop: format, lint, compile the root package, then
                 test the crates and root suites changed since --base
-  ci            the required merge checks that run on this machine
+  pr-ci         the focused native round trip on this host
+  ci            the full offline checks that run on this machine
   affected      print the test commands for the files changed since --base
   hook-rustfmt  format the .rs file named in an agent PostToolUse payload
   hook-stop     the lint steps of `check` for an agent Stop hook
@@ -85,6 +86,28 @@ fn main() -> ExitCode {
     let root = repository_root();
     match task.as_deref() {
         Some("check") => check(&root, base.as_deref(), keep_going),
+        Some("pr-ci") => finish(
+            run_steps(
+                &root,
+                &[Step::cargo(
+                    "PR native round trip",
+                    &[
+                        "test",
+                        "--locked",
+                        "-p",
+                        ROOT_PACKAGE,
+                        "--test",
+                        "coverage_round_trip",
+                        "--no-default-features",
+                        "--",
+                        "--nocapture",
+                    ],
+                )],
+                keep_going,
+            ),
+            "pr-ci",
+            "host round trip only; run cargo xtask ci for the full local gate",
+        ),
         Some("ci") => {
             let temp = test_temp(&root);
             let _ = fs::remove_dir_all(&temp);
@@ -289,6 +312,7 @@ fn ci_steps(root: &Path) -> Vec<Step> {
         "linux_abi_test",
         "test_issue_claim_bot",
         "test_ci_scope",
+        "test_pr_round_trip_gate",
     ] {
         let path = format!("tests/scripts/{script}.py");
         steps.push(Step::new(format!("python {script}"), python, &[path.as_str()]).needs_program());

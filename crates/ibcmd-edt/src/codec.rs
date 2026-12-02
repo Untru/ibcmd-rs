@@ -1,6 +1,7 @@
 use crate::{
-    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project, bounded,
-    interfaces, provenance,
+    Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project,
+    borrowed_languages::{self, BorrowedLanguages},
+    bounded, interfaces, provenance,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::asset::{AssetReference, MediaKind};
@@ -9,7 +10,7 @@ use ibcmd_core::model::{CanonicalConfiguration, CanonicalObject, CanonicalObject
 use ibcmd_xml::source_tree::{
     ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, publish_new_with_limits,
 };
-use morph1c_core::ir::Configuration;
+use morph1c_core::ir::{Configuration, PropertyValue, Token};
 use morph1c_core::version::FormatVersion;
 use morph1c_pipeline::{ConvertOptions, Format};
 use sha2::{Digest, Sha256};
@@ -55,11 +56,11 @@ pub(crate) fn runtime_format(value: &str) -> Result<FormatVersion, EdtError> {
     }
     morph1c_core::version::parse_v8version(&parts[..3].join(".")).map_err(EdtError::source)
 }
-fn project_version(
-    tree: &SourceTree,
+fn project_version<'a>(
+    tree: &'a SourceTree,
     o: &ConversionOptions,
     v: FormatVersion,
-) -> Result<(), EdtError> {
+) -> Result<Option<&'a str>, EdtError> {
     let entry = tree
         .entries()
         .iter()
@@ -67,17 +68,18 @@ fn project_version(
         .ok_or_else(|| EdtError::new("PROJECT.PMF missing"))?;
     project_version_bytes(entry.bytes(), o, v)
 }
-pub(crate) fn project_version_bytes(
-    bytes: &[u8],
+pub(crate) fn project_version_bytes<'a>(
+    bytes: &'a [u8],
     o: &ConversionOptions,
     v: FormatVersion,
-) -> Result<(), EdtError> {
+) -> Result<Option<&'a str>, EdtError> {
     let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
+    let base = project_base(text)?;
     let mut manifest_seen = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         if line == "Manifest-Version: 1.0" && !manifest_seen {
             manifest_seen = true;
-        } else if !line.starts_with("Runtime-Version:") {
+        } else if !line.starts_with("Base-Project:") && !line.starts_with("Runtime-Version:") {
             return Err(EdtError::new(
                 "unknown PROJECT.PMF field; cannot map project controls to XML",
             ));
@@ -108,16 +110,92 @@ pub(crate) fn project_version_bytes(
             "PROJECT.PMF Runtime-Version disagrees with explicit runtime profile",
         ));
     }
-    Ok(())
+    Ok(base)
 }
 
-fn validate_controls(tree: &SourceTree) -> Result<(), EdtError> {
-    for e in tree.entries() {
-        validate_control(e.path().as_str(), e.bytes())?;
+pub(crate) fn project_base(text: &str) -> Result<Option<&str>, EdtError> {
+    let mut bases = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Base-Project:"))
+        .map(str::trim);
+    let Some(base) = bases.next() else {
+        return Ok(None);
+    };
+    if bases.next().is_some() {
+        return Err(EdtError::new("PROJECT.PMF has duplicate Base-Project"));
+    }
+    if base.is_empty() {
+        return Err(EdtError::new("PROJECT.PMF has empty Base-Project"));
+    }
+    bounded::component(base)?;
+    Ok(Some(base))
+}
+
+pub(crate) fn validate_project_root(
+    base: Option<&str>,
+    nature: Option<EclipseNature>,
+    config: &Configuration,
+) -> Result<(), EdtError> {
+    let extension =
+        morph1c_core::spec::metadata::configuration::is_extension_root(&config.properties);
+    validate_project_intent(base, nature, extension)
+}
+
+pub(crate) fn validate_project_intent(
+    base: Option<&str>,
+    nature: Option<EclipseNature>,
+    extension: bool,
+) -> Result<(), EdtError> {
+    if base.is_some() && !extension {
+        return Err(EdtError::new(
+            "PROJECT.PMF Base-Project requires an extension configuration root",
+        ));
+    }
+    // Older converted extension projects use the generic ConfigurationNature.
+    if nature == Some(EclipseNature::Extension) && !extension {
+        return Err(EdtError::new(
+            "Eclipse project nature V8ExtensionNature requires an extension configuration root",
+        ));
     }
     Ok(())
 }
-pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError> {
+
+pub(crate) fn project_designer_script_default(config: &mut Configuration) {
+    use morph1c_core::spec::metadata::configuration::F_SCRIPT_VARIANT;
+    // EDT omits the English default. Designer requires an explicit enum.
+    let Some(root) = config
+        .objects
+        .iter_mut()
+        .find(|object| object.kind.as_str() == "Configuration")
+    else {
+        return;
+    };
+    match root
+        .properties
+        .iter_mut()
+        .find(|(id, _)| *id == F_SCRIPT_VARIANT)
+    {
+        Some((_, PropertyValue::Enum(value))) if value.as_str().is_empty() => {
+            *value = Token::new("English");
+        }
+        None => root
+            .properties
+            .push((F_SCRIPT_VARIANT, PropertyValue::Enum(Token::new("English")))),
+        _ => (),
+    }
+}
+
+fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
+    let mut nature = None;
+    for e in tree.entries() {
+        nature = nature.or(validate_control(e.path().as_str(), e.bytes())?);
+    }
+    Ok(nature)
+}
+pub(crate) fn validate_control(
+    path: &str,
+    bytes: &[u8],
+) -> Result<Option<EclipseNature>, EdtError> {
     match path {
         ".settings/org.eclipse.core.resources.prefs" => {
             let text = std::str::from_utf8(bytes).map_err(EdtError::source)?;
@@ -131,183 +209,195 @@ pub(crate) fn validate_control(path: &str, bytes: &[u8]) -> Result<(), EdtError>
                 ));
             }
         }
-        ".project" => {
-            let doc = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
-            // Eclipse controls use unqualified element names and no attributes,
-            // including namespace declarations. Do not consume a qualified
-            // lookalike by its local name and silently discard its namespace.
-            let mut pending = vec![doc.root()];
-            while let Some(element) = pending.pop() {
-                if element.name().prefix().is_some() || !element.attributes().is_empty() {
-                    return Err(EdtError::new(
-                        "unexpected qualified Eclipse project control or attributes",
-                    ));
-                }
-                pending.extend(element.children().iter().filter_map(|node| match node {
-                    ibcmd_xml::XmlNode::Element(child) => Some(child),
-                    _ => None,
-                }));
-            }
-            for node in doc.before_root().iter().chain(doc.after_root()) {
-                if !matches!(node,ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty()) {
-                    return Err(EdtError::new(
-                        "unmapped Eclipse project prolog/epilog content",
-                    ));
-                }
-            }
-            fn elements(
-                e: &ibcmd_xml::XmlElement,
-            ) -> Result<Vec<&ibcmd_xml::XmlElement>, EdtError> {
-                if !e.attributes().is_empty() {
-                    return Err(EdtError::new("unexpected Eclipse project attributes"));
-                }
-                let mut out = Vec::new();
-                for node in e.children() {
-                    match node {
-                        ibcmd_xml::XmlNode::Element(child) => out.push(child),
-                        ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty() => {}
-                        _ => return Err(EdtError::new("unexpected Eclipse project content")),
-                    }
-                }
-                Ok(out)
-            }
-            fn text(e: &ibcmd_xml::XmlElement) -> Result<String, EdtError> {
-                if !e.attributes().is_empty() {
-                    return Err(EdtError::new("unexpected Eclipse project value attributes"));
-                }
-                let mut out = String::new();
-                for n in e.children() {
-                    if let ibcmd_xml::XmlNode::Text(t) = n {
-                        out.push_str(t.value());
-                    } else {
-                        return Err(EdtError::new("unexpected Eclipse project value"));
-                    }
-                }
-                Ok(out)
-            }
-            if doc.root().name().local() != "projectDescription" {
-                return Err(EdtError::new("unexpected Eclipse project root"));
-            }
-            let mut fields = BTreeSet::new();
-            for field in elements(doc.root())? {
-                let name = field.name().local();
-                if !fields.insert(name) {
-                    return Err(EdtError::new("duplicate Eclipse project control field"));
-                }
-                match name {
-                    "name" => {
-                        let value = text(field)?;
-                        if value.is_empty() {
-                            return Err(EdtError::new("empty Eclipse project name"));
-                        }
-                        bounded::component(&value)?;
-                    }
-                    "comment" => {
-                        if !text(field)?.trim().is_empty() {
-                            return Err(EdtError::new(
-                                "project comment cannot be represented in configuration XML",
-                            ));
-                        }
-                    }
-                    "projects" => {
-                        if !elements(field)?.is_empty() {
-                            return Err(EdtError::new(
-                                "referenced Eclipse projects require explicit support",
-                            ));
-                        }
-                    }
-                    "buildSpec" => {
-                        let mut commands = BTreeSet::new();
-                        for command in elements(field)? {
-                            if command.name().local() != "buildCommand" {
-                                return Err(EdtError::new("unexpected Eclipse builder"));
-                            }
-                            let mut command_name = None;
-                            let mut arguments = false;
-                            for value in elements(command)? {
-                                match value.name().local() {
-                                    "name" if command_name.is_none() => {
-                                        command_name = Some(text(value)?)
-                                    }
-                                    "arguments" if !arguments => {
-                                        arguments = true;
-                                        if !elements(value)?.is_empty() {
-                                            return Err(EdtError::new(
-                                                "custom Eclipse builder arguments are unsupported",
-                                            ));
-                                        }
-                                    }
-                                    _ => {
-                                        return Err(EdtError::new(
-                                            "unexpected Eclipse builder field",
-                                        ));
-                                    }
-                                }
-                            }
-                            if !commands.insert(
-                                command_name
-                                    .ok_or_else(|| EdtError::new("missing builder name"))?,
-                            ) {
-                                return Err(EdtError::new("duplicate Eclipse builder"));
-                            }
-                        }
-                        if commands
-                            != ["org.eclipse.xtext.ui.shared.xtextBuilder".to_string()]
-                                .into_iter()
-                                .collect()
-                            && commands
-                                != [
-                                    "org.eclipse.xtext.ui.shared.xtextBuilder".to_string(),
-                                    "com.e1c.langtool.builder.translationBuilder".to_string(),
-                                ]
-                                .into_iter()
-                                .collect()
-                        {
-                            return Err(EdtError::new("unsupported Eclipse builder set"));
-                        }
-                    }
-                    "natures" => {
-                        let mut natures = BTreeSet::new();
-                        for nature in elements(field)? {
-                            if nature.name().local() != "nature" {
-                                return Err(EdtError::new("unexpected Eclipse nature field"));
-                            }
-                            if !natures.insert(text(nature)?) {
-                                return Err(EdtError::new("duplicate Eclipse nature"));
-                            }
-                        }
-                        if natures
-                            != [
-                                "org.eclipse.xtext.ui.shared.xtextNature".to_string(),
-                                "com._1c.g5.v8.dt.core.V8ConfigurationNature".to_string(),
-                            ]
-                            .into_iter()
-                            .collect()
-                            && natures
-                                != [
-                                    "org.eclipse.xtext.ui.shared.xtextNature".to_string(),
-                                    "com._1c.g5.v8.dt.core.V8ConfigurationNature".to_string(),
-                                    "com.e1c.langtool.TranslatingNature".to_string(),
-                                ]
-                                .into_iter()
-                                .collect()
-                        {
-                            return Err(EdtError::new("unsupported Eclipse project natures"));
-                        }
-                    }
-                    _ => return Err(EdtError::new("unknown Eclipse project control field")),
-                }
-            }
-            if !["name", "buildSpec", "natures"]
-                .iter()
-                .all(|name| fields.contains(name))
-            {
-                return Err(EdtError::new("incomplete Eclipse project description"));
-            }
-        }
+        ".project" => return Ok(eclipse_project(bytes, true)?.nature),
         _ => {}
     }
-    Ok(())
+    Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EclipseNature {
+    Configuration,
+    Extension,
+}
+
+pub(crate) struct EclipseProject {
+    pub(crate) name: String,
+    pub(crate) nature: Option<EclipseNature>,
+}
+
+// Source-only callers can omit the natures. Validate their name and declared
+// natures using the same parser as the conversion lanes.
+pub(crate) fn eclipse_project(bytes: &[u8], complete: bool) -> Result<EclipseProject, EdtError> {
+    let doc = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    // Eclipse controls use unqualified element names and no attributes,
+    // including namespace declarations. Do not consume a qualified
+    // lookalike by its local name and silently discard its namespace.
+    let mut pending = vec![doc.root()];
+    while let Some(element) = pending.pop() {
+        if element.name().prefix().is_some() || !element.attributes().is_empty() {
+            return Err(EdtError::new(
+                "unexpected qualified Eclipse project control or attributes",
+            ));
+        }
+        pending.extend(element.children().iter().filter_map(|node| match node {
+            ibcmd_xml::XmlNode::Element(child) => Some(child),
+            _ => None,
+        }));
+    }
+    for node in doc.before_root().iter().chain(doc.after_root()) {
+        if !matches!(node,ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty()) {
+            return Err(EdtError::new(
+                "unmapped Eclipse project prolog/epilog content",
+            ));
+        }
+    }
+    fn elements(e: &ibcmd_xml::XmlElement) -> Result<Vec<&ibcmd_xml::XmlElement>, EdtError> {
+        if !e.attributes().is_empty() {
+            return Err(EdtError::new("unexpected Eclipse project attributes"));
+        }
+        let mut out = Vec::new();
+        for node in e.children() {
+            match node {
+                ibcmd_xml::XmlNode::Element(child) => out.push(child),
+                ibcmd_xml::XmlNode::Text(t) if t.value().trim().is_empty() => {}
+                _ => return Err(EdtError::new("unexpected Eclipse project content")),
+            }
+        }
+        Ok(out)
+    }
+    fn text(e: &ibcmd_xml::XmlElement) -> Result<String, EdtError> {
+        if !e.attributes().is_empty() {
+            return Err(EdtError::new("unexpected Eclipse project value attributes"));
+        }
+        let mut out = String::new();
+        for n in e.children() {
+            if let ibcmd_xml::XmlNode::Text(t) = n {
+                out.push_str(t.value());
+            } else {
+                return Err(EdtError::new("unexpected Eclipse project value"));
+            }
+        }
+        Ok(out)
+    }
+    if doc.root().name().local() != "projectDescription" {
+        return Err(EdtError::new("unexpected Eclipse project root"));
+    }
+    let mut fields = BTreeSet::new();
+    let mut project_name = None;
+    let mut project_nature = None;
+    for field in elements(doc.root())? {
+        let name = field.name().local();
+        if !complete && !matches!(name, "name" | "natures") {
+            continue;
+        }
+        if !fields.insert(name) {
+            return Err(EdtError::new("duplicate Eclipse project control field"));
+        }
+        match name {
+            "name" => {
+                let value = text(field)?;
+                if value.is_empty() {
+                    return Err(EdtError::new("empty Eclipse project name"));
+                }
+                bounded::component(&value)?;
+                project_name = Some(value);
+            }
+            "comment" => {
+                if !text(field)?.trim().is_empty() {
+                    return Err(EdtError::new(
+                        "project comment cannot be represented in configuration XML",
+                    ));
+                }
+            }
+            "projects" => {
+                if !elements(field)?.is_empty() {
+                    return Err(EdtError::new(
+                        "referenced Eclipse projects require explicit support",
+                    ));
+                }
+            }
+            "buildSpec" => {
+                let mut commands = BTreeSet::new();
+                for command in elements(field)? {
+                    if command.name().local() != "buildCommand" {
+                        return Err(EdtError::new("unexpected Eclipse builder"));
+                    }
+                    let mut command_name = None;
+                    let mut arguments = false;
+                    for value in elements(command)? {
+                        match value.name().local() {
+                            "name" if command_name.is_none() => command_name = Some(text(value)?),
+                            "arguments" if !arguments => {
+                                arguments = true;
+                                if !elements(value)?.is_empty() {
+                                    return Err(EdtError::new(
+                                        "custom Eclipse builder arguments are unsupported",
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Err(EdtError::new("unexpected Eclipse builder field"));
+                            }
+                        }
+                    }
+                    if !commands
+                        .insert(command_name.ok_or_else(|| EdtError::new("missing builder name"))?)
+                    {
+                        return Err(EdtError::new("duplicate Eclipse builder"));
+                    }
+                }
+                if commands
+                    != ["org.eclipse.xtext.ui.shared.xtextBuilder".to_string()]
+                        .into_iter()
+                        .collect()
+                    && commands
+                        != [
+                            "org.eclipse.xtext.ui.shared.xtextBuilder".to_string(),
+                            "com.e1c.langtool.builder.translationBuilder".to_string(),
+                        ]
+                        .into_iter()
+                        .collect()
+                {
+                    return Err(EdtError::new("unsupported Eclipse builder set"));
+                }
+            }
+            "natures" => {
+                let mut natures = BTreeSet::new();
+                for nature in elements(field)? {
+                    if nature.name().local() != "nature" {
+                        return Err(EdtError::new("unexpected Eclipse nature field"));
+                    }
+                    if !natures.insert(text(nature)?) {
+                        return Err(EdtError::new("duplicate Eclipse nature"));
+                    }
+                }
+                let configuration = natures.remove("com._1c.g5.v8.dt.core.V8ConfigurationNature");
+                let extension = natures.remove("com._1c.g5.v8.dt.core.V8ExtensionNature");
+                natures.remove("com.e1c.langtool.TranslatingNature");
+                if !natures.remove("org.eclipse.xtext.ui.shared.xtextNature")
+                    || configuration == extension
+                    || !natures.is_empty()
+                {
+                    return Err(EdtError::new("unsupported Eclipse project natures"));
+                }
+                project_nature = Some(if extension {
+                    EclipseNature::Extension
+                } else {
+                    EclipseNature::Configuration
+                });
+            }
+            _ => return Err(EdtError::new("unknown Eclipse project control field")),
+        }
+    }
+    if complete && !(fields.contains("buildSpec") && fields.contains("natures")) {
+        return Err(EdtError::new("incomplete Eclipse project description"));
+    }
+    let name = project_name.ok_or_else(|| EdtError::new("missing Eclipse project name"))?;
+    Ok(EclipseProject {
+        name,
+        nature: project_nature,
+    })
 }
 
 /// Stage only a validated, immutable snapshot. Borrowed readers never see the
@@ -611,6 +701,20 @@ pub(crate) fn write_project_controls(
     Ok(())
 }
 
+pub(crate) fn validate_xml_to_edt_root(bytes: &[u8]) -> Result<(), EdtError> {
+    use ibcmd_xml::metadata::{PackageIntent, inspect_package_intent};
+
+    let document = ibcmd_xml::XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    if inspect_package_intent(&document).map_err(EdtError::source)?
+        == Some(PackageIntent::Extension)
+    {
+        return Err(EdtError::new(
+            "XML to EDT extension conversion is unsupported",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn xml_to_edt(
     source: &SourceTree,
     o: &ConversionOptions,
@@ -632,6 +736,13 @@ pub(crate) fn xml_to_edt(
         return Err(EdtError::new(
             "XML input occupies reserved provenance namespace",
         ));
+    }
+    if let Some(root) = source
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Configuration.xml")
+    {
+        validate_xml_to_edt_root(root.bytes())?;
     }
     let stage = tempfile::Builder::new()
         .prefix("ibcmd-edt-")
@@ -694,16 +805,29 @@ pub(crate) fn xml_to_edt(
 
 pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Conversion, EdtError> {
     let v = options(o)?;
-    project_version(project.tree(), o, v)?;
+    let base = project_version(project.tree(), o, v)?;
     bounded::validate_tree(project.tree())?;
-    validate_controls(project.tree())?;
+    let nature = validate_controls(project.tree())?;
     let stage = tempfile::Builder::new()
         .prefix("ibcmd-edt-")
         .tempdir()
         .map_err(EdtError::source)?;
     let src = stage.path().join("project");
     publish_new_with_limits(project.tree(), &src, large_limits()).map_err(EdtError::source)?;
-    let config = read_codec(Format::Edt, &src.join("src"), v)?;
+    let edt_root = src.join("src");
+    let borrowed = if base.is_some() {
+        let bytes = std::fs::read(edt_root.join(borrowed_languages::CONFIGURATION))
+            .map_err(EdtError::source)?;
+        BorrowedLanguages::read(&bytes)?
+    } else {
+        BorrowedLanguages::default()
+    };
+    if let Some(bytes) = &borrowed.codec_input {
+        std::fs::write(edt_root.join(borrowed_languages::CONFIGURATION), bytes)
+            .map_err(EdtError::source)?;
+    }
+    let mut config = read_codec(Format::Edt, &edt_root, v)?;
+    validate_project_root(base, nature, &config)?;
     let iface_files =
         interfaces::collect_from_tree(project.tree(), interfaces::EDT_PREFIX, &config)?;
     let rebuilt = render_with_interfaces(
@@ -719,8 +843,14 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .iter()
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
             .map(|(p, e)| {
-                e.with_path(SourcePath::new(p).map_err(EdtError::source)?)
-                    .map_err(EdtError::source)
+                let path = SourcePath::new(p).map_err(EdtError::source)?;
+                if p == borrowed_languages::CONFIGURATION
+                    && let Some(bytes) = &borrowed.codec_input
+                {
+                    SourceEntry::from_bytes(path, bytes.clone()).map_err(EdtError::source)
+                } else {
+                    e.with_path(path).map_err(EdtError::source)
+                }
             })
             .collect::<Result<Vec<_>, _>>()?,
     )
@@ -739,7 +869,10 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     {
         if !matches!(
             e.path().as_str(),
-            "DT-INF/PROJECT.PMF" | ".project" | ".settings/org.eclipse.core.resources.prefs"
+            "DT-INF/PROJECT.PMF"
+                | ".project"
+                | ".settings/org.eclipse.core.resources.prefs"
+                | crate::TRANSLATION_STORAGES_PATH
         ) && !e.path().as_str().starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(e.path().as_str())
         {
@@ -753,13 +886,6 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             disposition: Disposition::Converted,
         });
     }
-    let rendered = render_with_interfaces(
-        Format::Designer,
-        &config,
-        &stage.path().join("xml"),
-        v,
-        &iface_files,
-    )?;
     let tree = match provenance::restore(project.tree(), o, &config)? {
         Some(original) => {
             // Payload and manifest are untrusted. Hashes alone cannot establish
@@ -804,7 +930,18 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             }
             original
         }
-        None => rendered,
+        None => {
+            project_designer_script_default(&mut config);
+            let destination = stage.path().join("xml");
+            let rendered =
+                render_with_interfaces(Format::Designer, &config, &destination, v, &iface_files)?;
+            if base.is_some() {
+                borrowed.write_designer(&destination)?;
+                bounded::read_tree(&destination, large_limits())?
+            } else {
+                rendered
+            }
+        }
     };
     let canonical = canonical(&tree, o)?;
     Ok(Conversion {
