@@ -781,7 +781,7 @@ impl NativeManagedWorker {
             ONLINE_SQL_VERSION,
         )?;
         let stamp = client.query_scalar(
-            "SELECT CONVERT(varchar(27),CONVERT(datetime2(0),DATEADD(year,2000,SYSUTCDATETIME())),121);", &[]
+            "SELECT CONVERT(varchar(27),CONVERT(datetime2(0),DATEADD(year,2000,SYSDATETIME())),121);", &[]
         )?;
         let stamp = stamp
             .as_ref()

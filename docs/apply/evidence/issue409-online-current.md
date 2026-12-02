@@ -153,3 +153,20 @@ ConfigSave, ConfigCAS и ConfigCASSave пусты у обоих близнецо
 [scripts/apply-lab/online-observer](../../../scripts/apply-lab/online-observer).
 Сохранённый `run.ps1` дополнительно запущен дважды на той же БД после
 публикации. Оба независимых журнала подтвердили 61409 и rc 0.
+
+## Physical marker timestamps on 8.3.27.2342
+
+A restored copy of the native staged backup had five ConfigSave rows, no
+dynamic marker and no client sessions. 1C 8.3.27.2342 `config apply
+--dynamic=force` returned 0 and consumed all five staged rows. The MSSQL
+17.0.1155.3 Windows host reported local time 17:27:13–17:27:19 on
+2026-12-02 and UTC time 14:27:13–14:27:19. The raw `datetime2(0)`
+`Creation` and `Modified` values were `4026-12-02 17:27:19` in
+Config.DynamicallyUpdated and `4026-12-02 17:27:18` in
+Params.DynamicallyUpdated. The published aliases copied their original
+ConfigSave timestamps (23:23:34–23:23:35 on 4026-12-01).
+
+The managed 2342 ONLINE undo plan uses the SQL host's local clock with
+the 2000-year offset for this marker stamp. Publication and the guarded
+postimage share one stamp. The measurement used 1C and SQL Server on
+the same Windows host.
