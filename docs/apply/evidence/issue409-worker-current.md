@@ -495,3 +495,13 @@ change and then disappear. The run retained the original owner at
 sentinel 2 reads. For this failure, the launcher now discards the entire
 interrupted capture only when a fresh TCP scan no longer lists that PID. It
 still requires the next complete capture to prove every selected listener.
+
+On the `c608a7f3` retest, the client opened the licensed 2342 server and
+polled sentinel 1 over the worker's own scoped IPv6 address. Both sides
+of the same TCP connection were in the local Windows connection table.
+The observer's initial TCP filter recognized only the conventional loopback
+addresses. The revised filter matches the two kernel sockets using the same
+address, verified against the host's currently assigned addresses, plus the
+original PID, executable and poll-path checks. Running the revised query
+against that still-live run returned the original client with its creation
+time and exact poll path verified.

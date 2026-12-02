@@ -304,8 +304,11 @@ impl NativeRuntime {
         let raw = self.shell(format!(r#"
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$loop=@('127.0.0.1','::1')
-$s=@(Get-NetTCPConnection -State Established | Where-Object {{ $_.LocalAddress -in $loop -and $_.RemoteAddress -in $loop }} | Select-Object -First 4097)
+# The 2342 registry can advertise a scoped local IPv6 interface address.
+$local=@(Get-NetIPAddress -AddressState Preferred | Select-Object -First 257 -ExpandProperty IPAddress)
+if($local.Count -gt 256){{throw 'managed observer local address census bound'}}
+$local+=@('127.0.0.1','::1')
+$s=@(Get-NetTCPConnection -State Established | Where-Object {{ $_.LocalAddress -eq $_.RemoteAddress -and $_.LocalAddress -in $local }} | Select-Object -First 4097)
 if($s.Count -gt 4096){{throw 'managed observer socket census bound'}}
 $worker=@($s | Where-Object {{ $_.OwningProcess -eq {worker} -and $_.LocalPort -ge {} -and $_.LocalPort -le {} }})
 $owner=@($s | Where-Object {{
