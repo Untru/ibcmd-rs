@@ -1,0 +1,131 @@
+# Initial publication can contain generated application records (#817)
+
+## Evidence and scope
+
+The first native application of a configuration does not always leave all
+new application tables empty. Independent public, generated Enum fixtures
+with zero and three child values were measured on 8.3.27.2214 and
+8.5.1.1529 (both an enum-only configuration and a mixed configuration with
+Catalog, Document, owned forms and common resources). Values are inserted
+in descriptor order at ordinal 0, 1, 2. They are configuration-generated
+records, not an existing user's application data. Repeated native apply
+keeps the same rows and all sixteen inflated SI payloads.
+
+The logical table entry has two nonnullable fields, ID typed as a reference
+to the enumeration table itself and EnumOrder as `N(10,0)` (not an integer
+type marker). `ByOrder` is unique and covers EnumOrder followed by ID; the
+reference identity is a unique primary key. A File reference value uses
+RFC UUID bytes `[8..16], [6..8], [4..6], [0..4]`. The empty enum still has
+its table and caches. The exact serialized schema and key/record facts
+were read from the native outputs, not inferred from the XML.
+
+Both profiles allocate all initial physical root names in metadata order:
+Reference, Document, then Enum; the member allocations follow, and the
+existing native singleton constants reservation follows the remaining
+physical allocation. Enum values themselves do not allocate DBNames
+numbers. Registry records are the enum owner followed by its value
+children in descriptor order, with their schema-declared class; TypeIndex,
+NamesTables, TypeSets, HelpProps, Synonyms and the XDTO valueType with an
+empty enumeration plus each declared named value are part of the same
+initial traversal. These cache facts are distinct from storage defaults.
+
+Retained complete File native evidence (SHA-256):
+
+`17d3fe6a193ce09afb34f8459718b305e1b874d22314d73b7d7a471df9c649be`.
+
+Independent SQL native import/load → apply → repeat on the same generated
+empty and nonempty enums also established identical reference bytes and
+ordinal values on both PostgreSQL and MSSQL profiles. PostgreSQL uses
+`bytea NOT NULL`, `numeric(10,0) NOT NULL`, the unique ID primary index and
+unique `(EnumOrder, ID)` btree. MSSQL uses `binary(16) NOT NULL`,
+`numeric(10,0) NOT NULL`, a clustered ID primary index and the unique
+nonclustered `(EnumOrder, ID)` index. Both repeat states are identical to
+their first states, and all disposable SQL databases were dropped after
+snapshot verification. A previously verified own binary initialized the
+empty SQL databases; native import/load and apply are the oracle operations.
+Native 8.5.1.1529 MSSQL XML import returned success but omitted the root
+and version rows, and native apply created no enum tables despite success.
+This incomplete reference is not a successful oracle. Using the exact
+CF saved natively from the corresponding native File configuration, the
+independent MSSQL 8.5.1.1529 load and apply produced the expected schema,
+indexes and all three rows. The incomplete XML behavior must not become a
+target for the tool to reproduce. SQL evidence receipt SHA-256:
+
+`4820f7155c0cdc89096199b110a4d958f0590280af49528287f5e4be54b6d867`.
+
+This design is a staged increment under the existing full #817 change.
+The full metadata family, populated modification, extension, Unicode
+collation and complete all-backend acceptance tasks remain open. Do not
+admit unmeasured Enum forms, assets or other descriptor variants on the
+strength of a small enum-only test.
+
+## Decisions
+
+1. Use the existing bootstrap descriptor/semantic owners and shared
+   physical schema/DBNames/cache serializers, not a new reflection parser
+   or a backend-specific list of names. Add only measured Enum semantics;
+   read members from the schema-owned EnumValues collection. Validate all
+   owner/child UUIDs and aliases, generated types, assets and references;
+   any uncovered semantic layout refuses before publication. Preserve
+   existing incremental Catalog/Document and extension behavior.
+2. Extend the shared first publication plan with **typed initial rows**
+   bound to the complete created physical table definitions. Existing
+   empty-table plans represent no rows; the seed model must validate the
+   target, complete column layout, type, width, row/key uniqueness and
+   exact contents before a backend sees it. Initially only the measured
+   reference/ordinal value shape is admitted. Other seed-producing families
+   may extend the same type using measured native facts. Use one reusable
+   canonical UUID-to-reference encoding, consistent with the existing
+   MSSQL extension producer, and do not copy a second codec into each backend.
+   Do not transport opaque SQL, XML paths, or raw native table pages as the
+   seed plan. Physical ceilings follow actual fields and representability.
+3. File uses the existing guarded `Mutation::Define`/general-table writer
+   with generated typed records instead of `rows: &[]`; schema, records,
+   indexes, all configuration/services and backup publish in the same
+   private generation. Reopen and verify exact typed rows/keys, and exact
+   old file recovery. Existing atomicity and path custody stay mandatory.
+4. PostgreSQL uses the existing typed renderer and transaction, creates
+   the generation with exact column/index types, inserts typed seeds and
+   verifies the final full relation definitions and exact row multiset
+   under locks. First recovery must bind the generated row postimage to the
+   durable artifact and complete created generation/catalog proof; legacy
+   empty-table artifacts retain their original exact validation. Unknown,
+   missing, unbound or changed data/definition proof refuses prior to any
+   destructive operation. Recovery may remove exact generated rows and
+   their new table but never mutated or extra application rows.
+5. MSSQL uses the same plan with typed physical SQL lowering (not SQL
+   translated from another backend). Generate exact seeds after creating
+   the table and its indexes; compare complete expected and actual row
+   values in both directions (including counts) within the guarded first
+   transaction. Recovery SQL locks the created table, checks exact structure
+   and exact seed postimage, and refuses any drift or unrelated rows before
+   it restores service/configuration preimages or drops anything. Existing
+   empty-plan recovery must still refuse *any* inserted records.
+6. Do not expose first Enum capability via public apply until all three
+   executors consume and verify the typed rows; planner-only parity is not
+   whole-cycle acceptance. Wrong, duplicate, missing or unsupported seeds
+   are negative tests. A native-only reference can be generated in an owned
+   lab; the compiled production candidate must never launch native 1C/Java
+   and should have an empty PATH for the actual acceptance cycles.
+
+## Verification
+
+- Failing-first permanent generated cases for an empty Enum, ordered
+  nonempty Enum, mixed physical root order, invalid/duplicate identities,
+  wrong seed target/type/duplicate key, and unrepresented assets. Verify
+  complete raw schema, DBNames, all sixteen SI payloads and File storage
+  against the four independent native snapshots retained in the lab; add
+  any uncovered variant to the synthesized public Coverage corpus as
+  appropriate and preserve baseline. For SQL use independent native
+  before/after/repeat references and compare exact physical definitions and
+  generated rows, not just counts or configuration XML.
+- Actual candidate create/import or load/apply/export/repeat and recovery
+  from fresh disposable File/PostgreSQL/MSSQL databases on both profiles.
+  Compare all logical and physical postconditions, generated records and
+  exported sources with independent native expectations; no native process
+  in candidate runs. Use the existing labelled-binary receipts and required
+  gates. Fault injection/changed rows/new rows/stale source must leave the
+  complete previous generation or current exact postimage unchanged.
+- Legacy empty-table positive and altered-empty recovery negatives remain
+  green, including the existing PostgreSQL type/index/catalog binding
+  proofs. Fresh review before integration of this increment.
