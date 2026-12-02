@@ -87,3 +87,13 @@ a rehearsal or absent proof SHALL NOT create an executable recovery script.
 - **WHEN** a first publication or its destructive recovery validates the physical environment
 - **THEN** it refuses before mutations without changing callbacks or grants
 - **AND** database VIEW DEFINITION and security/role visibility, and server-wide definition/security visibility supported by that DBMS version, are explicit credentials requirements
+
+
+#### Scenario: Later offset or extension rows invalidate first recovery
+
+- **GIVEN** the first-publication recovery was sealed with its original YearOffset row cardinality/value and empty extension-state tables
+- **WHEN** a later YearOffset value/cardinality or any applied/staged extension row differs
+- **THEN** the same reusable transaction-held row guard used for publication rejects recovery before persistent writes
+- **AND** all original configuration, schema, application and later extension rows remain unchanged
+- **AND** both a present offset value and an absent offset row are compared exactly
+- **AND** historical v1 script files remain unchanged, without claiming the additional v2 row-state guarantees

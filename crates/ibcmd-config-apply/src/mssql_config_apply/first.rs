@@ -376,13 +376,7 @@ fn render_mode(
         sql.push_str(&original.precondition_sql(&options.database)?);
     }
     assert_exclusive(&mut sql, options);
-    sql.push_str("DECLARE @ibcmd817_offset_touch int;\nSELECT TOP (1) @ibcmd817_offset_touch=Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK);\n");
-    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>{}{} THROW 57304,'_YearOffset changed since the plan was made',1;",usize::from(offset.is_some()),offset.map(|n|format!(" OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={n})")).unwrap_or_default()).unwrap();
-    // An empty main Config cannot bootstrap against pre-existing extensions.
-    // These dependencies are checked again while their locks are held.
-    for table in layout::EXTENSION_TABLES {
-        writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL BEGIN SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1; END;").unwrap();
-    }
+    layout::assert_row_state(&mut sql, offset);
     sql.push_str(&layout.guard_sql());
     for table in plan.created_tables() {
         identifier(&table.name)?;
@@ -567,6 +561,58 @@ mod tests {
             !directory.join("restore.sql").exists(),
             "an executable recovery was published without transaction-held physical generation proof"
         );
+    }
+
+    #[test]
+    fn recovery_rechecks_locked_offset_and_empty_extension_rows_before_any_write() {
+        let (mut first, options, scratch) = fixture();
+        for (offset, name, expected) in [
+            (
+                Some(2000),
+                "present",
+                "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>1 OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset=2000)",
+            ),
+            (
+                None,
+                "absent",
+                "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>0",
+            ),
+        ] {
+            first.offset = offset;
+            let dir = scratch.join(name);
+            first
+                .write_recovery(&options, &dir, "row-state-contract")
+                .unwrap();
+            let proof = catalog::GeneratedProof {
+                digest: "a".repeat(64),
+                names: first
+                    .publication
+                    .created_tables()
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect(),
+                query: "SELECT REPLICATE('a',64),0".into(),
+            };
+            recovery::seal(&first, &options, &dir, "row-state-contract", &proof).unwrap();
+            let restore = fs::read_to_string(dir.join("restore.sql")).unwrap();
+            let first_write = restore.find("DELETE FROM dbo.Config;").unwrap();
+            let check = restore.find(expected).expect(
+                "destructive recovery lacks the exact transaction-held YearOffset row-state guard",
+            );
+            assert!(check < first_write);
+            assert!(
+                restore[..check].contains("Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK)")
+            );
+            for table in layout::EXTENSION_TABLES {
+                let expected = format!(
+                    "IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state'"
+                );
+                assert!(
+                    restore.find(&expected).is_some_and(|at| at < first_write),
+                    "missing locked empty extension precondition: {table}"
+                );
+            }
+        }
     }
 
     #[test]

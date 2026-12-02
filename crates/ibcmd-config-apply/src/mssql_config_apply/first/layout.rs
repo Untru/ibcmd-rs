@@ -1,6 +1,7 @@
 //! Bind physical storage definitions as well as configuration row preimages.
 
 use anyhow::{Result, ensure};
+use std::fmt::Write as _;
 
 use super::super::model::{quote_ident, quote_string};
 use crate::{mssql_platform_profile::MssqlStorageVerification, sql::SqlClient};
@@ -38,6 +39,19 @@ pub(super) fn require_empty_extensions(client: &dyn SqlClient, database: &str) -
         }
     }
     Ok(())
+}
+
+/// The same locked row preconditions protect first publication and every
+/// destructive recovery of that publication. Catalog identity alone does
+/// not establish unchanged offset or empty later extension staging.
+pub(super) fn assert_row_state(sql: &mut String, offset: Option<i64>) {
+    sql.push_str("DECLARE @ibcmd817_offset_touch int;\nSELECT TOP (1) @ibcmd817_offset_touch=Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK);\n");
+    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo._YearOffset)<>{}{} THROW 57304,'_YearOffset changed since the plan was made',1;",usize::from(offset.is_some()),offset.map(|n|format!(" OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={n})")).unwrap_or_default()).unwrap();
+    // An empty main Config cannot bootstrap against pre-existing extensions.
+    // These dependencies are checked again while their locks are held.
+    for table in EXTENSION_TABLES {
+        writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL BEGIN SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1; END;").unwrap();
+    }
 }
 
 fn query(catalog: &super::catalog::Catalog) -> Result<String> {

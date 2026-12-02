@@ -1,4 +1,4 @@
-# SQL Server first-publication recovery вЂ” physical proof (#817)
+# SQL Server first-publication recovery Р Р†Р вЂљРІР‚Сњ physical proof (#817)
 
 The first-publication adapter now seals destructive recovery from the physical
 postimage observed inside the still-open publication transaction. An unverified
@@ -91,3 +91,32 @@ Primary SQL Server contracts:
 [partitions](https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-partitions-transact-sql?view=sql-server-ver17),
 [XACT_STATE](https://learn.microsoft.com/en-us/sql/t-sql/functions/xact-state-transact-sql?view=sql-server-ver17),
 [COMMIT](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/commit-transaction-transact-sql?view=sql-server-ver17).
+
+
+## Follow-up: locked first-publication row state
+
+The fresh independent review found that physical catalog identity did not bind
+YearOffset or later extension rows. A permanent generated-SQL test first failed
+because destructive recovery lacked the exact YearOffset guard. The existing
+publication guard is now one reusable implementation used by publication and
+restoration: it takes TABLOCKX/HOLDLOCK, compares the exact original YearOffset
+row cardinality/value (including absence), and requires all six applied/staged
+extension-state tables to remain empty before any persistent write.
+
+Both-profile follow-up tests execute only the read/lock/assert prefix followed
+by ROLLBACK for benign offset/ConfigCASSave drift; no destructive artifact
+statement is reachable in those negative controls. A verification-only complete
+row serialization compares every actual table before and after each refusal.
+The ordinary first/repeat/complete restoration contract follows on the same
+owned synthetic cases. Historical v1 scripts retain their original behavior;
+the additional v2 row-state guarantee is not retroactively claimed for them.
+
+
+The follow-up passed 272 config-apply library tests (12 explicit online opt-ins
+excluded from that offline invocation), Clippy for all targets, formatting,
+strict OpenSpec validation and the unchanged physical policy baseline. Both
+actual profile cases passed all row-state negative controls and complete normal
+recovery. Their receipt SHA-256 is
+`2f1bbd9ba151266be696848e295ad5776a637e0500d208168b78fa36a4297b42`;
+the sealed test executable SHA-256 is
+`4bcfcecc53282e52097a6a6b06cf02f3f6526ccbd0509e766c668e8fd65bf85d`.

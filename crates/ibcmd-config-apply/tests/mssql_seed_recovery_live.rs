@@ -10,7 +10,11 @@ use ibcmd_mssql_live::{
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use ibcmd_sql::{ScriptVariables, SqlExec, SqlOptions};
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+};
 #[derive(Debug)]
 struct UnusedActivation;
 impl MainActivationRowSource for UnusedActivation {
@@ -23,6 +27,34 @@ impl MainActivationRowSource for UnusedActivation {
     ) -> Result<Vec<MainStorageRow>> {
         anyhow::bail!("a first publication must not invoke existing activation")
     }
+}
+
+// Complete per-row binary XML is a verification-only serialization of every
+// actual table/column, sorted in memory without relying on physical scan order.
+fn all_database_rows(
+    client: &dyn ibcmd_sql::SqlClient,
+    database: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let quoted = database.replace(']', "]]");
+    let tables = client
+        .query_rows(
+            &format!("SELECT name FROM [{quoted}].sys.tables WHERE is_ms_shipped=0 ORDER BY name"),
+            &[],
+        )
+        .unwrap();
+    let mut result = BTreeMap::new();
+    for table in tables {
+        let name = table.text(0).unwrap();
+        let escaped = name.replace(']', "]]");
+        let rows=client.query_rows(&format!("USE [{quoted}]; SET QUOTED_IDENTIFIER ON; SELECT CONVERT(nvarchar(max),(SELECT r.* FOR XML PATH('row'),ELEMENTS XSINIL,BINARY BASE64,TYPE)) FROM dbo.[{escaped}] r"),&[]).unwrap();
+        let mut values = rows
+            .into_iter()
+            .map(|r| r.text(0).unwrap().to_owned())
+            .collect::<Vec<_>>();
+        values.sort();
+        result.insert(name.to_owned(), values);
+    }
+    result
 }
 
 #[test]
@@ -146,6 +178,55 @@ fn genuine_seed_first_rehearsal_apply_repeat_metadata_refusal_and_exact_recovery
     );
     let restore = fs::read_to_string(artifact.join("restore.sql")).unwrap();
     let prefix = format!("USE [{database}];");
+    // Execute only the read/lock/assert prefix, ending in ROLLBACK. Even a
+    // failed admission test cannot reach the artifact's persistent writes.
+    let admission = restore.split_once("DELETE FROM dbo.Config;").unwrap().0;
+    let admission = format!(
+        "{admission}ROLLBACK TRANSACTION; END TRY BEGIN CATCH IF @@TRANCOUNT>0 ROLLBACK TRANSACTION; THROW; END CATCH;"
+    );
+    client
+        .run_script(&admission, ScriptVariables::Refuse)
+        .unwrap();
+    let offset = client
+        .query_rows(&format!("{prefix}SELECT Offset FROM dbo._YearOffset"), &[])
+        .unwrap();
+    assert_eq!(offset.len(), 1);
+    let offset = offset[0].i64(0).unwrap();
+    client
+        .execute(
+            &format!("{prefix}UPDATE dbo._YearOffset SET Offset={};", offset + 1),
+            &[],
+        )
+        .unwrap();
+    let drifted = all_database_rows(client, &database);
+    let error = client
+        .run_script(&admission, ScriptVariables::Refuse)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("_YearOffset changed since the plan was made"),
+        "{error:#}"
+    );
+    assert_eq!(drifted, all_database_rows(client, &database));
+    client
+        .execute(
+            &format!("{prefix}UPDATE dbo._YearOffset SET Offset={offset};"),
+            &[],
+        )
+        .unwrap();
+    client.execute(&format!("{prefix}INSERT dbo.ConfigCASSave(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'ibcmd-row-state-contract','4026-12-02T10:00:00','4026-12-02T10:00:00',0,1,0x00,0);"),&[]).unwrap();
+    let drifted = all_database_rows(client, &database);
+    let error = client
+        .run_script(&admission, ScriptVariables::Refuse)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("first publication found existing extension state"),
+        "{error:#}"
+    );
+    assert_eq!(drifted, all_database_rows(client, &database));
+    client.execute(&format!("{prefix}DELETE FROM dbo.ConfigCASSave WHERE FileName=N'ibcmd-row-state-contract' AND PartNo=0;"),&[]).unwrap();
+    client
+        .run_script(&admission, ScriptVariables::Refuse)
+        .unwrap();
     // A benign index annotation is real persistent metadata, not row drift.
     let index = plan
         .created_tables()
@@ -184,5 +265,5 @@ fn genuine_seed_first_rehearsal_apply_repeat_metadata_refusal_and_exact_recovery
             .fingerprint()
             .unwrap()
     );
-    fs::write(dir.join("api-contract-passed.json"),serde_json::to_vec_pretty(&serde_json::json!({"profile":profile,"rehearsal_no_executable_recovery":true,"first_seed_exact":true,"repeat_unchanged":true,"metadata_refusal":true,"recovery_configuration_exact":true,"verified_commit_receipt":true})).unwrap()).unwrap();
+    fs::write(dir.join("api-contract-passed.json"),serde_json::to_vec_pretty(&serde_json::json!({"profile":profile,"rehearsal_no_executable_recovery":true,"first_seed_exact":true,"repeat_unchanged":true,"metadata_refusal":true,"offset_row_state_refusal":true,"extension_row_state_refusal":true,"row_state_full_database_preserved":true,"recovery_configuration_exact":true,"verified_commit_receipt":true})).unwrap()).unwrap();
 }

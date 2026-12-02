@@ -50,6 +50,7 @@ pub(super) fn seal(
     let mut restore = transaction(&options.database)?;
     assert_snapshot(&mut restore, first.publication.output())?;
     assert_exclusive(&mut restore, options);
+    layout::assert_row_state(&mut restore, first.offset);
     restore.push_str(&first.layout.guard_sql());
     // Acquire the complete generated relation lockset before the full catalog
     // comparison, and before the first service/application DELETE or DROP.
