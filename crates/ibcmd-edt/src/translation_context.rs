@@ -13,6 +13,7 @@ pub enum TranslationResourceKind {
     Metadata,
     Form,
     Module,
+    Template,
 }
 
 /// A resource in the namespace used by external dictionaries. The address
@@ -36,13 +37,13 @@ pub fn translation_resource(
         return Err(EdtError::new("translation owner is empty"));
     }
     if format == TranslationSourceFormat::DesignerXml
-        && let Some((parent, form)) = designer_form_descriptor(source.as_str())
+        && let Some((parent, prefix)) = designer_nested_descriptor(source.as_str())
     {
         return Ok(Some(TranslationResource {
             owner: owner.to_owned(),
             kind: TranslationResourceKind::Metadata,
             dictionary_path: SourcePath::new(parent).map_err(EdtError::source)?,
-            key_prefix: Some(nested_form_key_prefix(form)),
+            key_prefix: Some(prefix),
         }));
     }
     let mapped = match format {
@@ -68,13 +69,23 @@ pub fn nested_form_key_prefix(form: &str) -> String {
     format!("Form.{form}")
 }
 
-fn designer_form_descriptor(path: &str) -> Option<(String, &str)> {
+/// Logical prefix for a template declaration embedded in its owner's metadata.
+pub fn nested_template_key_prefix(template: &str) -> String {
+    format!("Template.{template}")
+}
+
+fn designer_nested_descriptor(path: &str) -> Option<(String, String)> {
     let parts = path.split('/').collect::<Vec<_>>();
-    if let [collection, parent, "Forms", file] = parts.as_slice()
+    if let [collection, parent, kind @ ("Forms" | "Templates"), file] = parts.as_slice()
         && metadata_collection(collection)
-        && let Some(form) = file.strip_suffix(".xml").filter(|name| !name.is_empty())
+        && let Some(name) = file.strip_suffix(".xml").filter(|name| !name.is_empty())
     {
-        return Some((format!("{collection}/{parent}/{parent}"), form));
+        let prefix = if *kind == "Forms" {
+            nested_form_key_prefix(name)
+        } else {
+            nested_template_key_prefix(name)
+        };
+        return Some((format!("{collection}/{parent}/{parent}"), prefix));
     }
     None
 }
@@ -110,7 +121,7 @@ pub fn translation_resources<'a>(
 }
 
 fn edt_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
-    use TranslationResourceKind::{Form, Metadata, Module};
+    use TranslationResourceKind::{Form, Metadata, Module, Template};
     if path == "Configuration/Configuration.mdo" {
         return Some((Metadata, "Configuration/Configuration".into()));
     }
@@ -130,6 +141,9 @@ fn edt_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
     if file == "Form.form" && is_form_directory(&parts) {
         return Some((Form, format!("{directory}/Form")));
     }
+    if matches!(file, "Template.mxlx" | "Template.dcs") && is_template_directory(&parts) {
+        return Some((Template, format!("{directory}/Template")));
+    }
     let module = file.strip_suffix(".bsl")?;
     if is_module(&parts, module) {
         Some((Module, format!("{directory}/{module}")))
@@ -139,7 +153,7 @@ fn edt_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
 }
 
 fn designer_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
-    use TranslationResourceKind::{Form, Metadata, Module};
+    use TranslationResourceKind::{Form, Metadata, Module, Template};
     if path == "Configuration.xml" {
         return Some((Metadata, "Configuration/Configuration".into()));
     }
@@ -158,6 +172,9 @@ fn designer_resource(path: &str) -> Option<(TranslationResourceKind, String)> {
         return Some((Metadata, format!("{collection}/{name}/{name}")));
     }
     match parts.as_slice() {
+        [directory @ .., "Ext", "Template.xml"] if is_template_directory(directory) => {
+            Some((Template, format!("{}/Template", directory.join("/"))))
+        }
         [directory @ .., "Ext", "Form.xml"] if is_form_directory(directory) => {
             Some((Form, format!("{}/Form", directory.join("/"))))
         }
@@ -196,6 +213,14 @@ fn is_form_directory(segments: &[&str]) -> bool {
     match segments {
         ["CommonForms", _] => true,
         [collection, _, "Forms", _] => metadata_collection(collection),
+        _ => false,
+    }
+}
+
+fn is_template_directory(segments: &[&str]) -> bool {
+    match segments {
+        ["CommonTemplates", _] => true,
+        [collection, _, "Templates", _] => metadata_collection(collection),
         _ => false,
     }
 }

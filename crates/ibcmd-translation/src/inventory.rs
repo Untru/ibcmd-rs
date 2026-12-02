@@ -1,10 +1,11 @@
+use crate::template::{self, TemplateProblem};
 use crate::{
     DictionaryProject, Domain, KeyCase, Lookup, NstrOptions, NstrStatus, Outcome, Storage,
     TranslationEntry, preview_nstr, resolve,
 };
 use ibcmd_edt::{
     TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
-    translation_resources,
+    nested_template_key_prefix, translation_resources,
 };
 use ibcmd_xml::source_tree::{SourceKind, SourcePath, SourceTree};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
@@ -14,7 +15,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-const DESIGNER_DATA_CORE: &str = "http://v8.1c.ru/8.1/data/core";
+pub(crate) const DESIGNER_DATA_CORE: &str = "http://v8.1c.ru/8.1/data/core";
+
+const NESTED_METADATA_SCOPES: &[(&str, &str)] = &[("Form.", "Forms"), ("Template.", "Templates")];
 
 pub struct PreviewOptions<'a> {
     pub format: TranslationSourceFormat,
@@ -193,19 +196,19 @@ pub(crate) fn preview_selected(
             || resource
                 .key_prefix
                 .as_deref()
-                .is_some_and(|prefix| nested_form_in_scope(context, prefix, options.scopes));
-        let contains_scoped_forms = !resource_in_scope
+                .is_some_and(|prefix| nested_metadata_in_scope(context, prefix, options.scopes));
+        let contains_scoped_metadata = !resource_in_scope
             && resource.kind == TranslationResourceKind::Metadata
             && options.format == TranslationSourceFormat::Edt
             && options.domain == Domain::Interface
-            && {
-                let directory = nested_form_directory(context);
+            && NESTED_METADATA_SCOPES.iter().any(|&(_, collection)| {
+                let directory = nested_metadata_directory(context, collection);
                 options
                     .scopes
                     .iter()
                     .any(|scope| in_scope(scope, &[&directory]))
-            };
-        if !resource_in_scope && !contains_scoped_forms {
+            });
+        if !resource_in_scope && !contains_scoped_metadata {
             continue;
         }
         if resource.kind == TranslationResourceKind::Module {
@@ -220,7 +223,7 @@ pub(crate) fn preview_selected(
                 file.path(),
                 context,
                 PreviewStatus::Unsupported,
-                "model form symbols have no verified extraction",
+                "nested metadata and form symbols have no verified model extraction",
             ));
             continue;
         }
@@ -264,13 +267,13 @@ pub(crate) fn preview_selected(
                     }
                 }
             }
-            Err(reason) => entries.push(file_diagnostic(
-                owner,
-                file.path(),
-                context,
-                PreviewStatus::ReadError,
-                &reason,
-            )),
+            Err(problem) => {
+                let (status, reason) = match &problem {
+                    TemplateProblem::Read(message) => (PreviewStatus::ReadError, message.as_str()),
+                    TemplateProblem::Unsupported(message) => (PreviewStatus::Unsupported, *message),
+                };
+                entries.push(file_diagnostic(owner, file.path(), context, status, reason));
+            }
         }
     }
     entries.sort_by(|a, b| {
@@ -430,18 +433,22 @@ fn unmapped_resource_detail(
         .then_some("resource layout has no dictionary address")
 }
 
-fn nested_form_directory(context: &str) -> String {
+fn nested_metadata_directory(context: &str, collection: &str) -> String {
     let owner = context.rsplit_once('/').map_or(context, |(owner, _)| owner);
-    format!("{owner}/Forms")
+    format!("{owner}/{collection}")
 }
 
-fn nested_form_in_scope(context: &str, prefix: &str, scopes: &[&str]) -> bool {
-    prefix.strip_prefix("Form.").is_some_and(|form| {
-        in_scope(
-            &format!("{}/{form}", nested_form_directory(context)),
-            scopes,
-        )
-    })
+fn nested_metadata_in_scope(context: &str, prefix: &str, scopes: &[&str]) -> bool {
+    NESTED_METADATA_SCOPES
+        .iter()
+        .any(|&(key_prefix, collection)| {
+            prefix.strip_prefix(key_prefix).is_some_and(|name| {
+                in_scope(
+                    &format!("{}/{name}", nested_metadata_directory(context, collection)),
+                    scopes,
+                )
+            })
+        })
 }
 
 fn file_diagnostic(
@@ -472,10 +479,10 @@ fn file_diagnostic(
 type Fields = BTreeMap<String, BTreeMap<String, String>>;
 
 #[derive(Clone, Default)]
-struct NamespaceScope<'a>(Rc<BTreeMap<&'a str, &'a str>>);
+pub(crate) struct NamespaceScope<'a>(Rc<BTreeMap<&'a str, &'a str>>);
 
 impl<'a> NamespaceScope<'a> {
-    fn with_element(&self, element: &'a XmlElement) -> Self {
+    pub(crate) fn with_element(&self, element: &'a XmlElement) -> Self {
         let mut scope = self.clone();
         for attribute in element.attributes() {
             if let AttributeKind::Namespace(prefix) = attribute.kind() {
@@ -486,13 +493,19 @@ impl<'a> NamespaceScope<'a> {
         scope
     }
 
-    fn matches(&self, element: &'a XmlElement, expected: Option<&str>) -> bool {
+    pub(crate) fn matches(&self, element: &XmlElement, expected: Option<&str>) -> bool {
         let prefix = element.name().prefix();
-        let scope = self.with_element(element);
-        let uri = scope
-            .0
-            .get(prefix.unwrap_or_default())
-            .copied()
+        let uri = element
+            .attributes()
+            .iter()
+            .rev()
+            .find_map(|attribute| match attribute.kind() {
+                AttributeKind::Namespace(declared) if declared.as_deref() == prefix => {
+                    Some(attribute.value())
+                }
+                _ => None,
+            })
+            .or_else(|| self.0.get(prefix.unwrap_or_default()).copied())
             .filter(|uri| !uri.is_empty());
         uri == expected && (expected.is_some() || prefix.is_none())
     }
@@ -503,7 +516,7 @@ fn read_fields(
     options: &PreviewOptions<'_>,
     resource: &TranslationResource,
     resource_in_scope: bool,
-) -> Result<Fields, String> {
+) -> Result<Fields, TemplateProblem> {
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
     let mut fields = Fields::new();
@@ -528,9 +541,9 @@ fn read_fields(
             }
             if options.format == TranslationSourceFormat::Edt {
                 for member in children(properties) {
-                    if let Some(prefix) = nested_edt_form_prefix(member)?
+                    if let Some(prefix) = nested_edt_metadata_prefix(member)?
                         && (resource_in_scope
-                            || nested_form_in_scope(
+                            || nested_metadata_in_scope(
                                 resource.dictionary_path.as_str(),
                                 &prefix,
                                 options.scopes,
@@ -563,7 +576,7 @@ fn read_fields(
         }
         (TranslationResourceKind::Form, Domain::Interface) => {
             if root.name().local() != "Form" {
-                return Err("expected a Form document".into());
+                return Err("expected a Form document".to_owned().into());
             }
             let root_scope = NamespaceScope::default().with_element(root);
             add_fields(&mut fields, options.format, root, None, &root_scope)?;
@@ -584,23 +597,40 @@ fn read_fields(
                 }
             }
         }
+        (TranslationResourceKind::Template, Domain::Interface) => {
+            for (key, property) in template::fields(root)?.fields {
+                let mut variants = BTreeMap::new();
+                read_wrapped_variants(&mut variants, property.element, &property.scope, &key)?;
+                if !variants.is_empty() && fields.insert(key.clone(), variants).is_some() {
+                    return Err(format!("multiple localized template properties for {key}").into());
+                }
+            }
+        }
+        (TranslationResourceKind::Template, Domain::Model) => {
+            return Err(TemplateProblem::Unsupported(
+                "template model symbols have no verified extraction",
+            ));
+        }
         _ => (),
     }
     Ok(fields)
 }
 
-pub(crate) fn nested_edt_form_prefix(element: &XmlElement) -> Result<Option<String>, String> {
-    if element.name().local() != "forms"
-        || !children(element).any(|field| canonical_field(field.name().local()).is_some())
-    {
+pub(crate) fn nested_edt_metadata_prefix(element: &XmlElement) -> Result<Option<String>, String> {
+    let prefix: fn(&str) -> String = match element.name().local() {
+        "forms" => nested_form_key_prefix,
+        "templates" => nested_template_key_prefix,
+        _ => return Ok(None),
+    };
+    if !children(element).any(|field| canonical_field(field.name().local()).is_some()) {
         return Ok(None);
     }
     let name = child(element, "name")
         .map(leaf_text)
         .transpose()?
         .filter(|name| !name.is_empty())
-        .ok_or("localized form descriptor has no name")?;
-    Ok(Some(nested_form_key_prefix(&name)))
+        .ok_or("localized nested descriptor has no name")?;
+    Ok(Some(prefix(&name)))
 }
 
 pub(crate) fn metadata_properties(

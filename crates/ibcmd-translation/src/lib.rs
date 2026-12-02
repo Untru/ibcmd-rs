@@ -4,6 +4,7 @@ mod bsl;
 mod inventory;
 mod properties;
 mod settings;
+mod template;
 mod xml_apply;
 
 pub use bsl::{
