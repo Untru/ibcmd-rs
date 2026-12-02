@@ -1303,7 +1303,7 @@ impl OwnedRuntime for NativeRuntime {
         {
             bail!("unproved original administration/collector forbids owned shutdown");
         }
-        const STOP_WAIT: Duration = Duration::from_secs(5);
+        let stop_wait = self.options.timeout.min(Duration::from_secs(5));
         // Attestation uses multiple authenticated reads. Each original child
         // has its own command deadline; exhausting one still retains it.
         // No process is signaled until the entire original graph is proved.
@@ -1379,7 +1379,7 @@ impl OwnedRuntime for NativeRuntime {
             anchor
                 .as_mut()
                 .context("original shutdown anchor handle absent")?
-                .stop_exact(row, &expected, STOP_WAIT)
+                .stop_exact(row, &expected, stop_wait)
                 .context("owned shutdown anchor stop")?;
             journal.append("cold_direct_stop_confirmed", &expected)?;
         }
@@ -1399,7 +1399,7 @@ impl OwnedRuntime for NativeRuntime {
             if let Some(row) = rows.iter().find(|row| row.pid == pid) {
                 journal.append("cold_direct_stop_intent", &handle.identity)?;
                 handle
-                    .stop_exact(row, STOP_WAIT)
+                    .stop_exact(row, stop_wait)
                     .context("owned shutdown descendant stop")?;
                 journal.append("cold_direct_stop_confirmed", &handle.identity)?;
             } else {
@@ -1413,7 +1413,7 @@ impl OwnedRuntime for NativeRuntime {
             anchor
                 .as_mut()
                 .context("original shutdown anchor absent")?
-                .completed(STOP_WAIT)
+                .completed(stop_wait)
                 .context("owned shutdown pipe proof")?;
         }
         self.cold = true;
