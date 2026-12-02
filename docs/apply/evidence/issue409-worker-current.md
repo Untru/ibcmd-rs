@@ -451,3 +451,25 @@ four rows. The worker command stopped at `ras_spawn_confirmed` before
 registration. All 15 active and staged rows matched the pre-run snapshot
 including their binary bodies. No marker-2 client poll was observed in
 this attempt.
+
+## Public thin-client admission on 8.3.27.2342
+
+The `fcae82db` release candidate used the dedicated SQL Server
+16.0.1000.6 instance and ports 21840–21891. The public CLI reached its
+owned thin-client readiness gate. The observer controller was replaced
+before client launch to correct its Windows PowerShell output encoding
+and to check the private RAS, agent and registry endpoints plus one
+actual working-process listener. The original CLI remained PID 42008.
+
+The 2342 thin client started as PID 23084 and the fixture infobase login
+was submitted on its private desktop. That client opened the native
+licensing wizard reporting “Не обнаружена лицензия на запуск сервера”.
+No first client poll was recorded. An independent SQL readback still
+matched all 11 Config and 4 ConfigSave rows, including their binary
+payload hashes and headers. This run reached client admission before SQL
+publication. The current-license dependency prevents the managed
+same-session replacement test from advancing.
+
+Receipts are in
+`C:/oc-work/issue409-worker-current/public-cli-2342/runtime-503bf75b-2ec2-4064-8666-2d5c7ca4251b/controller.jsonl`
+and `C:/oc-work/issue409-sql/startup-control/read-21840-client-window.log`.
