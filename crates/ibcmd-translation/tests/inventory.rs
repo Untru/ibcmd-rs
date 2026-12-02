@@ -253,6 +253,121 @@ fn preview_reports_conflicts_read_errors_and_unsupported_files() {
 }
 
 #[test]
+fn preview_reports_unmapped_help_and_template_payloads_in_both_formats() {
+    for (format, help, page, template, picture) in [
+        (
+            TranslationSourceFormat::Edt,
+            "src/Catalogs/Orders/Help/Help.help",
+            "src/Catalogs/Orders/Help/en.html",
+            "src/CommonTemplates/Sheet/Template.mxlx",
+            "src/CommonPictures/Help/Picture.png",
+        ),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders/Ext/Help.xml",
+            "Catalogs/Orders/Ext/Help/en.html",
+            "CommonTemplates/Sheet/Ext/Template.xml",
+            "CommonPictures/Help/Ext/Picture/Picture.png",
+        ),
+    ] {
+        let sources = [
+            (help, "<Help/>", "help content has no dictionary address"),
+            (
+                page,
+                "<html>Untranslated help</html>",
+                "help content has no dictionary address",
+            ),
+            (template, "<Document/>", "template"),
+        ];
+        let mut entries = sources
+            .iter()
+            .map(|(path, bytes, _)| entry(path, bytes))
+            .collect::<Vec<_>>();
+        entries.push(entry(picture, "opaque picture data"));
+        let tree = SourceTree::new(entries).unwrap();
+        let mut options = interface_options(format);
+        let report = preview(&tree, &[], &options).unwrap();
+        assert_eq!(
+            report.entries.len(),
+            sources.len(),
+            "{format:?}: {report:?}"
+        );
+        for (path, bytes, detail) in sources {
+            let diagnostic = report
+                .entries
+                .iter()
+                .find(|item| item.location.source_path == path)
+                .unwrap();
+            assert_eq!(diagnostic.status, PreviewStatus::Unsupported);
+            assert!(
+                diagnostic
+                    .detail
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with(detail)),
+                "{diagnostic:?}",
+            );
+            let original = tree
+                .entries()
+                .iter()
+                .find(|file| file.path().as_str() == path)
+                .unwrap();
+            assert_eq!(original.bytes(), bytes.as_bytes());
+        }
+        options.scopes = &["CommonTemplates/Sheet"];
+        let scoped = preview(&tree, &[], &options).unwrap();
+        assert_eq!(scoped.entries.len(), 1);
+        assert_eq!(scoped.entries[0].location.source_path, template);
+    }
+}
+
+#[test]
+fn preview_rejects_duplicate_language_or_value_elements_in_both_formats() {
+    for (format, path, lang_tag, value_tag) in [
+        (
+            TranslationSourceFormat::Edt,
+            "src/CommonForms/Orders/Form.form",
+            "key",
+            "value",
+        ),
+        (
+            TranslationSourceFormat::DesignerXml,
+            "CommonForms/Orders/Ext/Form.xml",
+            "lang",
+            "content",
+        ),
+    ] {
+        for repeated in [lang_tag, value_tag] {
+            let scalar = |tag, value| match format {
+                TranslationSourceFormat::Edt => format!("<{tag}>{value}</{tag}>"),
+                TranslationSourceFormat::DesignerXml => format!("<v8:{tag}>{value}</v8:{tag}>"),
+            };
+            let pair = format!(
+                "{}{}{}",
+                scalar(lang_tag, "en"),
+                scalar(value_tag, "First"),
+                scalar(repeated, "Duplicate"),
+            );
+            let xml = match format {
+                TranslationSourceFormat::Edt => format!("<Form><title>{pair}</title></Form>"),
+                TranslationSourceFormat::DesignerXml => format!(
+                    "<Form xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><Title><v8:item>{pair}</v8:item></Title></Form>"
+                ),
+            };
+            let tree = SourceTree::new(vec![entry(path, &xml)]).unwrap();
+            let report = preview(&tree, &[], &interface_options(format)).unwrap();
+            assert_eq!(report.entries.len(), 1);
+            let diagnostic = &report.entries[0];
+            assert_eq!(diagnostic.status, PreviewStatus::ReadError);
+            assert_eq!(diagnostic.location.source_path, path);
+            assert_eq!(
+                diagnostic.detail.as_deref(),
+                Some(format!("multiple localized {repeated} elements in Title").as_str()),
+            );
+        }
+    }
+}
+
+#[test]
 fn module_inventory_preserves_context_source_and_navigation_in_both_formats() {
     let temp = tempfile::tempdir().unwrap();
     write(
