@@ -859,15 +859,15 @@ impl OwnedRuntime for NativeRuntime {
 
     fn register(&mut self) -> Result<Uuid> {
         #[cfg(windows)]
-        if let Some(protected) = &self.protected {
-            protected.network.verify()?;
-            let current = self.observe()?;
-            if !self.exact_startup_worker(current.worker.as_ref())
-                || !current.registrations.is_empty()
-                || !current.loaded.is_empty()
-            {
-                bail!("protected startup authority changed before registration");
+        if self.protected.is_some() {
+            let previous = self.startup_deadline;
+            self.startup_deadline = Some(super::command::deadline(previous, self.options.timeout)?);
+            let result = self.register_protected();
+            self.startup_deadline = previous;
+            if result.is_err() {
+                self.failed = true;
             }
+            return result;
         }
         let raw = self.rac(
             vec![
@@ -1394,11 +1394,121 @@ impl NativeRuntime {
     }
 
     #[cfg(windows)]
+    fn register_protected(&mut self) -> Result<Uuid> {
+        self.protected
+            .as_ref()
+            .context("protected owner absent")?
+            .network
+            .verify()?;
+        let before = self.observe()?;
+        self.require_registration_observation(&before, &BTreeSet::new())?;
+        let worker = self.infobase_worker_endpoint(before.worker)?;
+        let operation = infobase_com::Operation::Register(infobase_com::Registration {
+            server: self.options.database_server.clone(),
+            database: self.binding.database.clone(),
+            sql_user: self.options.database_user.clone(),
+            sql_password: self.options.database_password.clone(),
+        });
+        let result = self.call_protected_worker(worker.2, None, None, operation)?;
+        if !matches!(result, infobase_com::Outcome::Registered) {
+            bail!("original COM registration response shape");
+        }
+
+        // COM does not return the RAC UUID. An empty-before, sole-after
+        // authenticated inventory on the original lifetime binds that UUID.
+        let raw = self.rac(
+            vec![
+                "infobase".into(),
+                "summary".into(),
+                "list".into(),
+                format!("--cluster={}", self.binding.cluster),
+            ],
+            false,
+            true,
+        )?;
+        let rows = blocks(&raw)?;
+        let [row] = &rows[..] else {
+            bail!("sole managed registration receipt absent");
+        };
+        let name = row
+            .get("name")
+            .context("registered infobase name missing")?;
+        let unquoted = name
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'));
+        if name != &self.binding.database && unquoted != Some(self.binding.database.as_str()) {
+            bail!("managed registration name changed");
+        }
+        let id = Uuid::parse_str(
+            row.get("infobase")
+                .context("registered infobase UUID missing")?,
+        )?;
+        if id.is_nil() {
+            bail!("registered infobase UUID nil");
+        }
+        let after = self.observe()?;
+        self.require_registration_observation(&after, &BTreeSet::from([id]))?;
+        if self.infobase_worker_endpoint(after.worker)? != worker {
+            bail!("owned infobase worker changed during registration");
+        }
+        self.binding.infobase = id;
+        Ok(id)
+    }
+
+    #[cfg(windows)]
+    fn require_registration_observation(
+        &self,
+        observation: &Observation,
+        registrations: &BTreeSet<Uuid>,
+    ) -> Result<()> {
+        if self.failed
+            || !self.binding.infobase.is_nil()
+            || !self.admitted_load.is_empty()
+            || observation.binding != self.binding
+            || &observation.registrations != registrations
+            || !observation.loaded.is_empty()
+            || !observation.password_only_admins_exact
+            || !observation.authenticated_inventory_exact
+            || !observation.lease_original_handle_exact
+            || observation.unknown_administration
+            || !self.exact_startup_worker(observation.worker.as_ref())
+        {
+            bail!("protected startup authority changed around registration");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     fn read_protected_registration(
         &mut self,
         user: Option<&str>,
         password: Option<&str>,
     ) -> Result<ManagedPhysicalRegistration> {
+        let worker = self.loaded_infobase_endpoint()?;
+        let result =
+            self.call_protected_worker(worker.2, user, password, infobase_com::Operation::Read);
+        if self.failed {
+            return result.and_then(|_| anyhow::bail!("unproved original infobase operation"));
+        }
+        if self.loaded_infobase_endpoint()? != worker {
+            self.failed = true;
+            bail!("owned infobase worker changed during administrative read");
+        }
+        let infobase_com::Outcome::Read(receipt) = result? else {
+            bail!("original COM read response shape");
+        };
+        receipt.require_target(&self.options.database_server, &self.binding.database)?;
+        Ok(receipt)
+    }
+
+    #[cfg(windows)]
+    fn call_protected_worker(
+        &mut self,
+        port: u16,
+        user: Option<&str>,
+        password: Option<&str>,
+        operation: infobase_com::Operation,
+    ) -> Result<infobase_com::Outcome> {
         if self.failed
             || self
                 .protected
@@ -1407,13 +1517,12 @@ impl NativeRuntime {
         {
             bail!("unproved original infobase operation");
         }
-        let worker = self.infobase_worker_endpoint()?;
         let protected = self.protected.as_mut().context("protected owner absent")?;
         protected.connector.check()?;
         protected.caller.check()?;
         let request = infobase_com::Request {
             dll: protected.connector.path.clone(),
-            port: worker.2,
+            port,
             cluster_user: self.administrator.clone(),
             cluster_password: self.password.clone(),
             infobase_user: user.unwrap_or_default().into(),
@@ -1421,8 +1530,8 @@ impl NativeRuntime {
         };
         let permit = protected
             .network
-            .admit_image([worker.2], &protected.caller.path)?;
-        match infobase_com::Call::spawn(request) {
+            .admit_image([port], &protected.caller.path)?;
+        match infobase_com::Call::spawn(request, operation) {
             Ok(call) => protected.pending_com = Some(call),
             Err(error) => {
                 if let Err(revoke) = protected.network.revoke_image(&permit) {
@@ -1451,20 +1560,22 @@ impl NativeRuntime {
             self.failed = true;
             return Err(error);
         }
-        if self.infobase_worker_endpoint()? != worker {
-            self.failed = true;
-            bail!("owned infobase worker changed during administrative read");
-        }
-        let receipt = result?;
-        receipt.require_target(&self.options.database_server, &self.binding.database)?;
-        Ok(receipt)
+        result
     }
 
     #[cfg(windows)]
-    fn infobase_worker_endpoint(&mut self) -> Result<(Uuid, ProcessIdentity, u16)> {
+    fn loaded_infobase_endpoint(&mut self) -> Result<(Uuid, ProcessIdentity, u16)> {
         let observed = self.observe()?;
         require_sole_target_inventory(&observed, &self.binding, &self.admitted_load)?;
-        let (worker, identity) = observed.worker.context("owned infobase worker missing")?;
+        self.infobase_worker_endpoint(observed.worker)
+    }
+
+    #[cfg(windows)]
+    fn infobase_worker_endpoint(
+        &mut self,
+        observed: Option<WorkingProcess>,
+    ) -> Result<(Uuid, ProcessIdentity, u16)> {
+        let (worker, identity) = observed.context("owned infobase worker missing")?;
         let raw = self.rac(
             vec![
                 "process".into(),

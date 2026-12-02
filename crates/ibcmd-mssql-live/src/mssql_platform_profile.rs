@@ -321,12 +321,14 @@ pub(crate) struct ManagedPhysicalRegistration {
     pub dbms: String,
     pub server: String,
     pub database: String,
+    pub scheduled_jobs_denied: bool,
 }
 
 #[cfg(windows)]
 impl ManagedPhysicalRegistration {
     pub(crate) fn require_target(&self, server: &str, database: &str) -> Result<()> {
-        if self.name != database
+        if !self.scheduled_jobs_denied
+            || self.name != database
             || self.dbms != "MSSQLServer"
             || !self.database.eq_ignore_ascii_case(database)
             || normalized_sql_server(&self.server) != normalized_sql_server(server)
@@ -345,6 +347,7 @@ fn managed_worker_physical_mapping_requires_all_authenticated_fields() {
         dbms: "MSSQLServer".into(),
         server: "tcp:127.0.0.1,14409".into(),
         database: "managedib".into(),
+        scheduled_jobs_denied: true,
     };
     assert!(
         registration
@@ -356,6 +359,13 @@ fn managed_worker_physical_mapping_requires_all_authenticated_fields() {
             .require_target("127.0.0.1,14408", "ManagedIB")
             .is_err()
     );
+    registration.scheduled_jobs_denied = false;
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_err()
+    );
+    registration.scheduled_jobs_denied = true;
     registration.database.clear();
     assert!(
         registration

@@ -47,6 +47,37 @@ const INFOBASE_DBMS: usize = 11;
 const INFOBASE_DB_SERVER: usize = 13;
 const INFOBASE_DB_NAME: usize = 15;
 
+const CREATE_INFOBASE_INFO: usize = 10;
+const CREATE_INFOBASE: usize = 11;
+const SET_DB_USER: usize = 18;
+const SET_DB_PASSWORD: usize = 20;
+const SET_LOCALE: usize = 24;
+const GET_SCHEDULED_JOBS_DENIED: usize = 39;
+const SET_SCHEDULED_JOBS_DENIED: usize = 40;
+
+pub(super) struct Registration {
+    pub server: String,
+    pub database: String,
+    pub sql_user: String,
+    pub sql_password: String,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        scrub(unsafe { self.sql_password.as_bytes_mut() });
+    }
+}
+
+pub(super) enum Operation {
+    Read,
+    Register(Registration),
+}
+
+pub(super) enum Outcome {
+    Read(ManagedPhysicalRegistration),
+    Registered,
+}
+
 pub(super) struct Request {
     pub dll: PathBuf,
     pub port: u16,
@@ -67,16 +98,17 @@ impl Drop for Request {
 
 pub(super) struct Call {
     thread: Option<JoinHandle<()>>,
-    receive: Receiver<Result<ManagedPhysicalRegistration>>,
+    receive: Receiver<Result<Outcome>>,
 }
 
 impl Call {
-    pub fn spawn(input: Request) -> Result<Self> {
+    pub fn spawn(input: Request, operation: Operation) -> Result<Self> {
         let (send, receive) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("managed-infobase-com".into())
             .spawn(move || {
-                let result = read(&input);
+                let result = administer(&input, &operation);
+                drop(operation);
                 drop(input);
                 let _ = send.send(result);
             })
@@ -89,7 +121,7 @@ impl Call {
 
     /// The outer error means the original operation is unproved. Its caller
     /// keeps this Call and the original network permission, with no retry.
-    pub fn complete(&mut self, deadline: Instant) -> Result<Result<ManagedPhysicalRegistration>> {
+    pub fn complete(&mut self, deadline: Instant) -> Result<Result<Outcome>> {
         ensure!(
             Instant::now() < deadline,
             "infobase administrative deadline"
@@ -125,7 +157,7 @@ impl Call {
     }
 }
 
-fn read(request: &Request) -> Result<ManagedPhysicalRegistration> {
+fn administer(request: &Request, operation: &Operation) -> Result<Outcome> {
     ensure!(
         cfg!(target_arch = "x86_64"),
         "measured infobase administration requires x64"
@@ -167,6 +199,50 @@ fn read(request: &Request) -> Result<ManagedPhysicalRegistration> {
         &request.cluster_user,
         &request.cluster_password,
     )?;
+    match operation {
+        Operation::Read => read(&worker, request).map(Outcome::Read),
+        Operation::Register(registration) => {
+            register(&worker, registration)?;
+            Ok(Outcome::Registered)
+        }
+    }
+}
+
+fn register(worker: &Com, registration: &Registration) -> Result<()> {
+    let descriptor: unsafe extern "system" fn(RawCom, ComOut) -> HRESULT =
+        unsafe { std::mem::transmute(worker.slot(CREATE_INFOBASE_INFO)?) };
+    let mut target = Com::default();
+    checked(
+        unsafe { descriptor(worker.0, &mut target.0) },
+        "create infobase descriptor",
+    )?;
+    for (field, value) in [
+        (INFOBASE_NAME + 1, registration.database.as_str()),
+        (INFOBASE_DBMS + 1, "MSSQLServer"),
+        (INFOBASE_DB_SERVER + 1, registration.server.as_str()),
+        (INFOBASE_DB_NAME + 1, registration.database.as_str()),
+        (SET_DB_USER, registration.sql_user.as_str()),
+        (SET_DB_PASSWORD, registration.sql_password.as_str()),
+        (SET_LOCALE, "ru_RU"),
+    ] {
+        target.set_property(field, value)?;
+    }
+    let scheduled: unsafe extern "system" fn(RawCom, i16) -> HRESULT =
+        unsafe { std::mem::transmute(target.slot(SET_SCHEDULED_JOBS_DENIED)?) };
+    checked(
+        unsafe { scheduled(target.0, -1) },
+        "deny scheduled jobs for managed infobase",
+    )?;
+    let create: unsafe extern "system" fn(RawCom, RawCom, i32) -> HRESULT =
+        unsafe { std::mem::transmute(worker.slot(CREATE_INFOBASE)?) };
+    // Mode zero registers an existing database; it does not create one.
+    checked(
+        unsafe { create(worker.0, target.0, 0) },
+        "register existing managed infobase",
+    )
+}
+
+fn read(worker: &Com, request: &Request) -> Result<ManagedPhysicalRegistration> {
     worker.credentials(
         ADD_AUTHENTICATION,
         &request.infobase_user,
@@ -207,6 +283,7 @@ fn read(request: &Request) -> Result<ManagedPhysicalRegistration> {
         dbms: item.property(INFOBASE_DBMS)?,
         server: item.property(INFOBASE_DB_SERVER)?,
         database: item.property(INFOBASE_DB_NAME)?,
+        scheduled_jobs_denied: item.boolean(GET_SCHEDULED_JOBS_DENIED)?,
     })
 }
 
@@ -274,6 +351,32 @@ impl Com {
             unsafe { call(self.0, user.0, password.0) },
             "native COM credential call",
         )
+    }
+
+    fn set_property(&self, slot: usize, value: &str) -> Result<()> {
+        let call: unsafe extern "system" fn(RawCom, BSTR) -> HRESULT =
+            unsafe { std::mem::transmute(self.slot(slot)?) };
+        let value = Bstr::new(value)?;
+        checked(
+            unsafe { call(self.0, value.0) },
+            "set infobase descriptor field",
+        )
+    }
+
+    fn boolean(&self, slot: usize) -> Result<bool> {
+        let call: unsafe extern "system" fn(RawCom, *mut i16) -> HRESULT =
+            unsafe { std::mem::transmute(self.slot(slot)?) };
+        let mut result = 0;
+        checked(
+            unsafe { call(self.0, &mut result) },
+            "read infobase Boolean field",
+        )?;
+        match result {
+            // 2342 returns 1 for this getter; COM VARIANT_TRUE is -1.
+            -1 | 1 => Ok(true),
+            0 => Ok(false),
+            _ => anyhow::bail!("unexpected native Boolean {result}"),
+        }
     }
 
     fn property(&self, slot: usize) -> Result<String> {
