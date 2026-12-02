@@ -120,10 +120,23 @@ The existing CommonPicture SourceAssetRegistry route owns picture binding.
 CommonTemplate suffix and kind-dependent source files remain with the existing
 template-body owner; a fabricated fixed RawBinary route does not replace it.
 Pure text/binary payload helpers move from the compiler coordinator into a narrow
-compiler-families module used by both the compiler and bootstrap. TemplateKind,
-profile dispatch and TemplateBody stay with their current owner. Error variants,
+compiler-families module used by both the compiler and bootstrap. The template
+kind vocabulary and the strict MOXCEL reader also live there; the existing
+compiler paths re-export them next to the writers and TemplateBody. The
+native DCS document-boundary reader is shared as well. Error variants,
 messages and byte output remain compatible. Named Rust schema facts own moved
 parser bounds and selectors; no generated schema JSON or new dependency is needed.
+
+An independent pair of empty and populated template controls on each platform
+changes only the registry for the added descriptors, not the contents of the
+other fifteen SI rows, DBNames or Schema. Every declared template type can
+therefore admit an absent body. A present MXL body must pass the same strict
+MOXCEL framing reader as the compiler; a present DCS schema must pass the
+native counted document envelope and its existing XML document-role analyzer.
+The separate populated AddIn controls confirm the existing binary envelope.
+Build the StyleItem name map from the verified configuration identity graph;
+never treat an unknown body as text or promote a guessed codec. Retained
+packed bodies are not altered by the initial plan.
 
 Before service generation changes, permanent generated/public capability tests
 must fail for the actual unsupported resource family. Independent 27/85 native

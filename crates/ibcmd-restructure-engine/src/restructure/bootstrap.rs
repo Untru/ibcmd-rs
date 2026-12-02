@@ -590,6 +590,20 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
         )
         .with_context(|| format!("invalid initial metadata identity {}", record.uuid))?;
     }
+    let style_reference_types: BTreeMap<_, _> = kinds
+        .iter()
+        .filter(|(_, kind)| *kind == StyleLayout::ITEM_KIND)
+        .map(|(id, kind)| {
+            let name = context
+                .names
+                .name(id)
+                .and_then(|name| name.split_once('.'))
+                .filter(|(prefix, _)| *prefix == kind)
+                .map(|(_, name)| name)
+                .context("declared StyleItem name is missing")?;
+            Ok((id.clone(), name.to_owned()))
+        })
+        .collect::<Result<_>>()?;
     let mut asset_rows = Vec::new();
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
@@ -611,7 +625,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                 .get(owner)
                 .with_context(|| format!("staged row {name} has no metadata owner"))?;
             if let Some(resource) = common_resources.get(owner) {
-                resources::validate(kind, resource, suffix, staged[name])
+                resources::validate(kind, resource, suffix, staged[name], &style_reference_types)
                     .with_context(|| format!("invalid common resource body {name}"))?;
                 asset_rows.push(name.clone());
                 continue;
