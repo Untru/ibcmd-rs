@@ -1187,6 +1187,10 @@ pub fn retained_diagnostic(error: &anyhow::Error) -> Option<String> {
             "cold endpoint attestation",
         ),
         ("owned shutdown graph census", "cold graph census"),
+        ("owned shutdown graph identity", "cold graph identity"),
+        ("owned shutdown target inventory", "cold target inventory"),
+        ("owned shutdown descendant handle", "cold descendant handle"),
+        ("owned shutdown membership", "cold membership"),
         (
             "owned shutdown before-signal census",
             "cold before-signal census",
@@ -1654,25 +1658,46 @@ impl OwnedRuntime for NativeRuntime {
         // has its own command deadline; exhausting one still retains it.
         // No process is signaled until the entire original graph is proved.
         let observation = self.observe().context("owned shutdown attestation")?;
-        require_sole_target_inventory(&observation, &self.binding, &self.admitted_load)?;
+        require_sole_target_inventory(&observation, &self.binding, &self.admitted_load)
+            .context("owned shutdown target inventory")?;
         self.require_private_endpoint()
             .context("owned shutdown endpoint attestation")?;
-        let first = self
+        let deadline = Instant::now() + self.options.timeout;
+        let mut first = self
             .shutdown_census()
             .context("owned shutdown graph census")?;
-        let second = self
-            .shutdown_census()
-            .context("owned shutdown graph census")?;
-        let a = self.descendants(&first)?;
+        let second = loop {
+            super::child::require_deadline(deadline).context("owned shutdown graph identity")?;
+            let second = self
+                .shutdown_census()
+                .context("owned shutdown graph census")?;
+            let previous = self.descendants(&first)?;
+            let current = self.descendants(&second)?;
+            match require_shutdown_graph(
+                &previous,
+                &current,
+                &self.options.platform_bin,
+                &self.console_tool.path,
+                &self.binding,
+            ) {
+                Ok(()) => {
+                    super::child::require_deadline(deadline)
+                        .context("owned shutdown graph identity")?;
+                    break second;
+                }
+                Err(error)
+                    if error.is::<ShutdownMembershipChanged>() && Instant::now() < deadline =>
+                {
+                    // A changing graph cannot authorize shutdown. Take a fresh pair.
+                    first = self
+                        .shutdown_census()
+                        .context("owned shutdown graph census")?;
+                }
+                Err(error) => return Err(error).context("owned shutdown graph identity"),
+            }
+        };
         let b = self.descendants(&second)?;
         self.console_tool.check()?;
-        require_shutdown_graph(
-            &a,
-            &b,
-            &self.options.platform_bin,
-            &self.console_tool.path,
-            &self.binding,
-        )?;
         journal.append(
             "cold_console_lifecycle_tool",
             (&self.console_tool.path, &self.console_tool.digest),
@@ -1689,8 +1714,11 @@ impl OwnedRuntime for NativeRuntime {
         }
         for row in &b {
             if row.pid != self.binding.agent.pid && row.pid != self.binding.ras.pid {
-                self.shutdown_handles
-                    .insert(row.pid, KernelProcess::bind_for_shutdown(row)?);
+                self.shutdown_handles.insert(
+                    row.pid,
+                    KernelProcess::bind_for_shutdown(row)
+                        .context("owned shutdown descendant handle")?,
+                );
             }
         }
         journal.append(
@@ -1710,7 +1738,8 @@ impl OwnedRuntime for NativeRuntime {
             let rows = self
                 .shutdown_census()
                 .context("owned shutdown before-signal census")?;
-            self.require_shutdown_members(&rows)?;
+            self.require_shutdown_members(&rows)
+                .context("owned shutdown membership")?;
             self.console_tool.check()?;
             let row = rows
                 .iter()
@@ -3337,6 +3366,17 @@ impl authentication::Io for NativeAdminIo<'_> {
     }
 }
 
+#[derive(Debug)]
+struct ShutdownMembershipChanged;
+
+impl std::fmt::Display for ShutdownMembershipChanged {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("shutdown process set changed between observations")
+    }
+}
+
+impl std::error::Error for ShutdownMembershipChanged {}
+
 fn require_shutdown_graph(
     first: &[&CensusIdentity],
     second: &[&CensusIdentity],
@@ -3344,14 +3384,17 @@ fn require_shutdown_graph(
     console: &Path,
     binding: &LifetimeBinding,
 ) -> Result<()> {
-    if first.len() != second.len() || second.len() < 2 || second.len() > 64 {
+    if !(2..=64).contains(&first.len()) || !(2..=64).contains(&second.len()) {
         bail!("complete bounded original shutdown graph required");
+    }
+    if first.len() != second.len() {
+        return Err(ShutdownMembershipChanged.into());
     }
     for row in second {
         let old = first
             .iter()
             .find(|old| old.pid == row.pid)
-            .context("shutdown graph drift")?;
+            .ok_or(ShutdownMembershipChanged)?;
         if row.parent != old.parent
             || row.birth_filetime != old.birth_filetime
             || row.command != old.command

@@ -521,3 +521,13 @@ replacement wait now discards that incomplete sample and repeats the whole
 authenticated observation within its original deadline. This leaves an
 unclassified connection ineligible for admission. The original owner and
 committed lab database were preserved for diagnosis.
+
+The public `6c28c02a` retest used 8.3.27.2342 and a separate SQL Server
+2022 database on build 16.0.1220.3. The journal confirmed publication,
+replacement of worker PID 10664 by PID 34640, and continuation of RAC
+session `2b784a0e-a5ce-4041-9bc1-979f2593aed0` in thin-client PID 13208.
+The server call count advanced from 104 to 565. The observer verified three
+post-replacement polls and exited normally. The journal then recorded
+`cold_shutdown_intent` and `cold_shutdown_unproved`, with no stop intent
+for either anchor. The CLI retained its original process, so cluster
+shutdown remains unproved.
