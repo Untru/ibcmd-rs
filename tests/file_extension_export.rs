@@ -219,6 +219,251 @@ fn empty_and_corrupt_registry_do_not_become_partial_inventory() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn postgres_registry_queries_hold_one_snapshot_and_refuse_unclassified_states() {
+    use ibcmd_schema::extension_registry::{
+        ExtensionRegistryLayout as L, SqlExtensionStorageLayout as S,
+    };
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+    fn send(stream: &mut TcpStream, tag: u8, bytes: &[u8]) {
+        stream.write_all(&[tag]).unwrap();
+        stream
+            .write_all(&((bytes.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(bytes).unwrap();
+    }
+    fn row(stream: &mut TcpStream, values: &[&str]) {
+        let mut body = (values.len() as u16).to_be_bytes().to_vec();
+        for value in values {
+            body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            body.extend_from_slice(value.as_bytes());
+        }
+        send(stream, b'D', &body);
+    }
+    let lab = Scratch(std::env::temp_dir().join(format!(
+        "ibcmd-pg-extension-registry-{}",
+        uuid::Uuid::new_v4()
+    )));
+    fs::create_dir(&lab.0).unwrap();
+    let defaults = lab.0.join("empty.toml");
+    fs::write(&defaults, b"").unwrap();
+    for scenario in ["valid", "topology", "drift", "ngs", "corrupt"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = listener.local_addr().unwrap().to_string();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("registry listener: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut start = vec![0; u32::from_be_bytes(length) as usize - 4];
+            stream.read_exact(&mut start).unwrap();
+            send(&mut stream, b'R', &0u32.to_be_bytes());
+            send(&mut stream, b'Z', b"I");
+            let mut queries = Vec::new();
+            loop {
+                let mut header = [0; 5];
+                match stream.read_exact(&mut header) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(error) => panic!("registry wire read: {error}"),
+                };
+                let mut bytes =
+                    vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+                stream.read_exact(&mut bytes).unwrap();
+                if header[0] == b'X' {
+                    break;
+                }
+                assert_eq!(header[0], b'Q');
+                let query = String::from_utf8(bytes[..bytes.len() - 1].to_vec()).unwrap();
+                match query.as_str() {
+                    q if q.starts_with("SELECT count(*)=2 AND NOT EXISTS") => row(
+                        &mut stream,
+                        &[if scenario == "topology" { "f" } else { "t" }],
+                    ),
+                    q if q.starts_with("SELECT c.relname::text,a.attnum") => {
+                        for table in ["_extensionsinfo", "_extensionsinfongs"] {
+                            for (ordinal, (name, namespace, kind, modifier)) in
+                                S::POSTGRES_REGISTRY_COLUMNS.iter().enumerate()
+                            {
+                                let width = if scenario == "drift" && *name == "_extname" {
+                                    modifier + 1
+                                } else {
+                                    *modifier
+                                };
+                                row(
+                                    &mut stream,
+                                    &[
+                                        table,
+                                        &(ordinal + 1).to_string(),
+                                        name,
+                                        namespace,
+                                        kind,
+                                        &width.to_string(),
+                                        "1",
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                    "SELECT count(*) FROM ONLY public._extensionsinfongs" => {
+                        row(&mut stream, &[if scenario == "ngs" { "1" } else { "0" }])
+                    }
+                    q if q.starts_with("SELECT count(*),coalesce(max(octet_length") => {
+                        row(&mut stream, &["1", "13", "100", "34"])
+                    }
+                    q if q.starts_with("SELECT encode(_idrref,'hex')") => {
+                        let mut packed = L::MAGIC.to_vec();
+                        packed.extend([0; L::DIGEST_BYTES]);
+                        let mut body = vec![0; L::MIN_BODY_HEADER_BYTES];
+                        body[..L::UNSAFE_ENABLED_HEADER.len()]
+                            .copy_from_slice(&L::UNSAFE_ENABLED_HEADER);
+                        body[L::SAFE_MODE] = 0x82;
+                        body[L::SECURITY_PROFILE] = L::EMPTY_STRING_MARKER;
+                        body[L::SECURITY_PROFILE + 1] = L::UTF8_MARKER;
+                        body[L::SECURITY_PROFILE + 2] = 1;
+                        packed.extend(body);
+                        packed.push(b'x');
+                        packed.extend([L::UTF8_MARKER, 3, b'1', b'.', b'0', 0x82, 0x82, 0x20]);
+                        let hex = if scenario == "corrupt" {
+                            "ff".to_owned()
+                        } else {
+                            packed
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        };
+                        row(
+                            &mut stream,
+                            &[
+                                &"01".repeat(16),
+                                "CoverageProbe",
+                                "1",
+                                "0",
+                                "1",
+                                "f",
+                                &hex,
+                                L::EMPTY_FILE_MASTER_NODE,
+                            ],
+                        );
+                    }
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                    | "SET LOCAL search_path=pg_catalog,public"
+                    | "SET LOCAL row_security=off"
+                    | "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE"
+                    | "ROLLBACK"
+                    | "COMMIT" => {}
+                    _ => panic!("unexpected registry query {query}"),
+                }
+                send(&mut stream, b'C', b"OK\0");
+                send(
+                    &mut stream,
+                    b'Z',
+                    if matches!(query.as_str(), "COMMIT" | "ROLLBACK") {
+                        b"I"
+                    } else {
+                        b"T"
+                    },
+                );
+                queries.push(query);
+            }
+            queries
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .current_dir(&lab.0)
+            .env("PATH", "")
+            .env("IBCMD_RS_CONFIG", &defaults)
+            .env_remove("IBCMD_DB_PSW")
+            .args([
+                "infobase",
+                "config",
+                "extension",
+                "list",
+                "--dbms=PostgreSQL",
+                &format!("--db-server={server}"),
+                "--db-name=synthetic",
+                "--db-user=synthetic",
+            ])
+            .output()
+            .unwrap();
+        let queries = worker.join().unwrap();
+        assert_eq!(
+            &queries[..4],
+            [
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                "SET LOCAL search_path=pg_catalog,public",
+                "SET LOCAL row_security=off",
+                "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE"
+            ]
+        );
+        assert!(queries[4].starts_with("SELECT count(*)=2 AND NOT EXISTS"));
+        if scenario == "valid" {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let end = if cfg!(windows) { "\r\n" } else { "\n" };
+            assert_eq!(
+                output.stdout,
+                format!(
+                    "{}{}",
+                    concat!(
+                        "name                         : \"CoverageProbe\"\n",
+                        "version                      : \"1.0\"\n",
+                        "active                       : yes\n",
+                        "purpose                      : patch\n",
+                        "safe-mode                    : yes\n",
+                        "security-profile-name        : \n",
+                        "unsafe-action-protection     : yes\n",
+                        "used-in-distributed-infobase : no\n",
+                        "scope                        : infobase\n",
+                        "hash-sum                     : \"AAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n\n"
+                    ),
+                    end
+                )
+                .into_bytes()
+            );
+            assert_eq!(queries.last().unwrap(), "COMMIT");
+            assert_eq!(queries.len(), 10);
+        } else {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert_eq!(queries.last().unwrap(), "ROLLBACK");
+            assert_eq!(
+                queries.len(),
+                match scenario {
+                    "topology" => 6,
+                    "drift" => 7,
+                    "ngs" => 8,
+                    "corrupt" => 10,
+                    _ => unreachable!(),
+                }
+            );
+        }
+    }
+}
 #[test]
 fn missing_extension_does_not_publish_a_tree_or_change_the_database() {
     let root = setup("missing", "applied");
