@@ -55,6 +55,11 @@
   [design](design-extension-create.md). The pure descriptor graph now
   matches all eighteen measured native roots and roles after the explicit
   identity/name/footer normalization; [evidence](evidence/native-extension-create-descriptors-20261203.md).
+- [ ] 7-extension-update. Implement measured local active-registry flag and
+  named security-profile mutations, exact native physical epoch transitions,
+  atomic File/PG/MSSQL protection and precommit readback. Prove current and
+  rejected states without altering the CAS graph or licensing data.
+  See [design](design-extension-update.md).
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.
