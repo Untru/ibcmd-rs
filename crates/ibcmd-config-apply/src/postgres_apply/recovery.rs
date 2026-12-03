@@ -655,8 +655,15 @@ fn validate_first_record_proof(
     let now = current_clock.as_ref().unwrap_or(staged_clock);
     let plan = crate::portable::plan_first(source, &options, now)?;
     require_record_proof(plan.initial_rows(), rows, seeded)?;
+    // A downgraded or historical recovery format that omits a seed now
+    // known to be required is not a complete proof of this first stage.
+    // Treat an absent core proof exactly like an absent new-table proof.
+    require_record_proof(
+        plan.existing_initial_rows(),
+        existing_rows.unwrap_or(&[]),
+        existing_rows.is_some(),
+    )?;
     if let Some(existing_rows) = existing_rows {
-        require_record_proof(plan.existing_initial_rows(), existing_rows, true)?;
         ibcmd_restructure::initial::validate_existing_initial_tables(output_schema, existing_rows)?;
     }
     if seeded || existing_rows.is_some() {
