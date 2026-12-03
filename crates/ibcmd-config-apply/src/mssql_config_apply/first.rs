@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, fmt::Write as _, fs, io::Write as _, path::Path
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
-    initial::{InitialTableRows, InitialValue},
+    initial::{InitialDateTime, InitialTableRows, InitialValue},
     schema::{
         PhysicalTable, SqlType, create_first_publication_table_sql, create_index_sql,
         mssql_publication::first_core_lock_transition_required,
@@ -56,9 +56,10 @@ pub(super) fn plan(
     ensure!(offsets.len() <= 1, "_YearOffset contains more than one row");
     let offset = offsets.first().map(|r| r.i64(0)).transpose()?;
     let offset_value = offset.unwrap_or(0);
-    let clock = client.query_rows(&format!("SELECT CONVERT(varchar(33), DATEADD(year, {offset_value}, CONVERT(datetime2(0), SYSDATETIME())),126)"), &[])?;
+    let clock = client.query_rows(&format!("DECLARE @ibcmd817_clock datetime2(0)=CONVERT(datetime2(0), SYSDATETIME()); SELECT CONVERT(varchar(33), DATEADD(year, {offset_value}, @ibcmd817_clock),126), CONVERT(varchar(33), @ibcmd817_clock,126)"), &[])?;
     ensure!(clock.len() == 1, "publication clock did not return one row");
     let now = StoredTimestamp::SqlServer(clock[0].text(0)?.to_owned());
+    let logical_clock = InitialDateTime::from_sql_clock(clock[0].text(1)?)?;
     let profile = match options.platform_profile {
         crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150
         | crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529 => {
@@ -73,7 +74,7 @@ pub(super) fn plan(
             ..Default::default()
         },
         &now,
-        offset_value,
+        Some(logical_clock),
     )?;
     publication.require_no_structural_operations()?;
     let layout = layout::Layout::read(
@@ -978,6 +979,11 @@ mod tests {
                 restore[..check].contains("Offset FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK)")
             );
             for table in layout::EXTENSION_TABLES {
+                let absence = format!("IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57304");
+                assert!(
+                    restore.find(&absence).is_some_and(|at| at < first_write),
+                    "missing physical CAS preimage existence check: {table}"
+                );
                 let expected = format!(
                     "IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state'"
                 );

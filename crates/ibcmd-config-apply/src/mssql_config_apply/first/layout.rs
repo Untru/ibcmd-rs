@@ -132,15 +132,13 @@ pub(super) fn require_empty_extensions(client: &dyn SqlClient, database: &str) -
         let object = quote_string(&format!("{db}.dbo.{table}"));
         let rows = client.query_rows(&format!("IF OBJECT_ID(N'{object}',N'U') IS NOT NULL SELECT COUNT_BIG(*) FROM {db}.dbo.{table}"), &[])?;
         ensure!(
-            rows.len() <= 1,
-            "extension-state census returned multiple rows"
+            rows.len() == 1,
+            "first publication has no unique physical extension-state census for {table}"
         );
-        if let Some(row) = rows.first() {
-            ensure!(
-                row.i64(0)? == 0,
-                "first publication found existing extension state in {table}"
-            );
-        }
+        ensure!(
+            rows[0].i64(0)? == 0,
+            "first publication found existing extension state in {table}"
+        );
     }
     Ok(())
 }
@@ -154,7 +152,7 @@ pub(super) fn assert_row_state(sql: &mut String, offset: Option<i64>) {
     // An empty main Config cannot bootstrap against pre-existing extensions.
     // These dependencies are checked again while their locks are held.
     for table in EXTENSION_TABLES {
-        writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL BEGIN SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1; END;").unwrap();
+        writeln!(sql, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57304,'first publication extension-state table missing',1; SELECT TOP(1) @ibcmd817_offset_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57304,'first publication found existing extension state',1;").unwrap();
     }
 }
 

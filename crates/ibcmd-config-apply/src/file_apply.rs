@@ -91,7 +91,7 @@ pub fn apply_with_name_allocation(
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
     let plan = if state.is_first_application() {
         initial::require_environment(&mut session, &source.configuration)?;
-        plan_first_with_empty_extension_store(&source.configuration, &options, &now, 0)?
+        plan_first_with_empty_extension_store(&source.configuration, &options, &now, None)?
     } else {
         let context = read_change_context(&mut session, &source, profile)?
             .with_name_allocation(name_allocation);

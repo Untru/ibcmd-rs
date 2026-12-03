@@ -174,7 +174,7 @@ fn attempt(
                 transaction.snapshot(),
                 &options.bootstrap,
                 &clock,
-                0,
+                None,
             )?
         } else {
             let (source, connection) = transaction.snapshot_connection();

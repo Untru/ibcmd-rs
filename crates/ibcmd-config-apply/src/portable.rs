@@ -240,47 +240,13 @@ pub(crate) fn plan_first_with_empty_extension_store(
     source: &ConfigurationSnapshot,
     options: &BootstrapOptions,
     now: &StoredTimestamp,
-    database_year_offset: i64,
+    sql_server_logical_clock: Option<InitialDateTime>,
 ) -> Result<PublicationPlan> {
     let mut plan = plan_first(source, options, now)?;
     // Native's physical publication path performs the empty CAS sweep. A
     // mere name reservation / descriptor-only stage does not trigger it.
     if !plan.created_tables.is_empty() || !plan.existing_initial_rows.is_empty() {
-        let logical = match now {
-            StoredTimestamp::File(bytes) => {
-                ensure!(
-                    database_year_offset == 0,
-                    "File clock has a SQL year offset"
-                );
-                InitialDateTime::from_bcd(*bytes)?
-            }
-            StoredTimestamp::PostgreSql(text) => {
-                ensure!(
-                    database_year_offset == 0,
-                    "PostgreSQL clock has a SQL Server year offset"
-                );
-                InitialDateTime::from_sql_clock(text)?
-            }
-            StoredTimestamp::SqlServer(text) => InitialDateTime::from_sql_clock(text)?
-                .with_year_offset(
-                    database_year_offset
-                        .checked_neg()
-                        .context("invalid publication year offset")?,
-                )?,
-        };
-        let mut marker = vec![protocol::EXTENSION_GC_CLOCK_TAG];
-        marker.extend(logical.native_local_ticks()?.to_le_bytes());
-        let logical_text = logical.sql_text().replace(['-', 'T', ':'], "");
-        let services = [
-            ServiceRow {
-                name: protocol::CAS_GC_INFO.into(),
-                bytes: format!("\u{feff}{{0,{logical_text}}}").into_bytes(),
-            },
-            ServiceRow {
-                name: protocol::EXTENSION_GC_MARKER.into(),
-                bytes: marker,
-            },
-        ];
+        let services = empty_gc_services(now, sql_server_logical_clock)?;
         merge_services(&mut plan.output.files, &services, now)?;
         plan.output.validate()?;
         plan.output.fingerprint()?;
@@ -288,6 +254,44 @@ pub(crate) fn plan_first_with_empty_extension_store(
     plan.preserved_platform_state
         .retain(|entry| *entry != protocol::GC_STATE_UNPROVEN);
     Ok(plan)
+}
+
+fn empty_gc_services(
+    now: &StoredTimestamp,
+    sql_server_logical_clock: Option<InitialDateTime>,
+) -> Result<[ServiceRow; 2]> {
+    let logical = match now {
+        StoredTimestamp::File(bytes) => {
+            ensure!(
+                sql_server_logical_clock.is_none(),
+                "File clock has a SQL Server calendar sample"
+            );
+            InitialDateTime::from_bcd(*bytes)?
+        }
+        StoredTimestamp::PostgreSql(text) => {
+            ensure!(
+                sql_server_logical_clock.is_none(),
+                "PostgreSQL clock has a SQL Server calendar sample"
+            );
+            InitialDateTime::from_sql_clock(text)?
+        }
+        StoredTimestamp::SqlServer(_) => {
+            sql_server_logical_clock.context("SQL Server GC needs the sampled logical calendar")?
+        }
+    };
+    let mut marker = vec![protocol::EXTENSION_GC_CLOCK_TAG];
+    marker.extend(logical.native_local_ticks()?.to_le_bytes());
+    let logical_text = logical.sql_text().replace(['-', 'T', ':'], "");
+    Ok([
+        ServiceRow {
+            name: protocol::CAS_GC_INFO.into(),
+            bytes: format!("\u{feff}{{0,{logical_text}}}").into_bytes(),
+        },
+        ServiceRow {
+            name: protocol::EXTENSION_GC_MARKER.into(),
+            bytes: marker,
+        },
+    ])
 }
 
 fn same_backend(left: &StoredTimestamp, right: &StoredTimestamp) -> bool {
@@ -354,6 +358,19 @@ fn merge_services(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_sql_uses_logical_clock_even_if_shifted_calendar_clamps_a_leap_day() {
+        let physical = StoredTimestamp::SqlServer("4025-02-28T11:43:15".into());
+        let logical = InitialDateTime::new([2024, 2, 29, 11, 43, 15]).unwrap();
+        let services = empty_gc_services(&physical, Some(logical)).unwrap();
+        assert_eq!(services[0].bytes, "\u{feff}{0,20240229114315}".as_bytes());
+        assert_eq!(
+            &services[1].bytes[1..],
+            &logical.native_local_ticks().unwrap().to_le_bytes()
+        );
+        assert!(empty_gc_services(&physical, None).is_err());
+    }
 
     #[test]
     fn service_parts_carry_total_size_and_preserve_unrelated_rows() {

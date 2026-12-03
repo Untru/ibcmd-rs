@@ -33,3 +33,9 @@ offset under locks. The two Files rows are included with the other service
 rows in publication and recovery. Existing or nonempty CAS garbage
 collection and opaque platform-specific identity/licensing state remain
 separate; no deletion of unknown data or oracle identity copying occurs.
+
+Independent review extended custody to an explicit existence check for every
+SQL Server extension-store table: missing is not proof of empty. SQL Server
+also reads both logical and shifted header calendars from one bound clock
+sample; subtracting a year offset from an already shifted calendar would
+lose leap-day information if SQL's `DATEADD` clamped February 29.
