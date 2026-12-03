@@ -602,7 +602,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     };
 
     // Default roles; field 12 keeps the first of them.
-    let roles_node = list(item(t, 39)?)?;
+    use ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout as RolesLayout;
+    let roles_node = list(item(t, RolesLayout::REFERENCES)?)?;
     if atom(item(roles_node, 0)?)? != "0" {
         bail!("the default roles list does not open with 0");
     }
@@ -638,7 +639,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         roles.push(name);
     }
     let main_role = role_uuids.first().map_or(NIL_UUID, String::as_str);
-    expect(t, 12, main_role)?;
+    expect(t, RolesLayout::FIRST_ROLE, main_role)?;
 
     // Use purposes.
     let purposes = list(item(t, 33)?)?;

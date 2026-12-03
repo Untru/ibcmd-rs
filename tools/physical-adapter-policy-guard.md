@@ -175,6 +175,14 @@ path: `141bb3eb8dce1bd7cb7f0477f893d0e98d2e920fdd384fbb8d1c6311d39817a8` to
 `3d272659525c543c2c5a548b0eec5ba3c5561a10d5023edb09bb1d094603420e`, count one.
 Every other record, the two stale ones included, is unchanged.
 
+The Configuration default-Role pair patch adds
+`crates/ibcmd-metadata-blob/src/configuration_default_roles.rs` with an empty
+occurrence list. Both native coordinates, the design-time class and the
+source vocabulary are schema-owned; source names use the existing portable
+path-segment validator. All 458 pre-existing file records (including stale
+fingerprints) remain unchanged. No permission for a new fingerprint is
+introduced by the scope addition.
+
 Step 5f-2 of #559 moves the native form writer into `crates/ibcmd-form-writer/src/`.
 The six whole files (`dynamic_list.rs`, `form_chart.rs`, `form_planner.rs`
 from `crates/ibcmd-metadata-blob/src/`, and `form/load_8_5_1.rs`,

@@ -2499,6 +2499,235 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
 }
 
 #[test]
+fn default_role_source_stage_clears_the_pair_and_removes_the_bound_role() {
+    use ibcmd_filedb::{ConfigRow, FileDb};
+    use ibcmd_restructure::{brace, configuration_service::inflate_complete_row};
+    use ibcmd_schema::configuration_root::{
+        ConfigurationDefaultRolesLayout as Roles, ConfigurationTextPropertiesLayout as Layout,
+    };
+
+    fn packed(rows: &[ConfigRow], key: &str) -> Vec<u8> {
+        let mut parts = rows
+            .iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(key))
+            .collect::<Vec<_>>();
+        parts.sort_by_key(|row| row.part_no);
+        assert!(!parts.is_empty(), "missing native row {key}");
+        parts
+            .iter()
+            .flat_map(|row| row.binary.iter().copied())
+            .collect()
+    }
+
+    for (platform_version, fixture_version) in
+        [("8.3.27.2214", "8.3.27.2214"), ("8.5.1.1529", "8.5.1.1150")]
+    {
+        let dir = scratch("own-default-role-source-stage");
+        let db = dir.join("base");
+        let platform = std::ffi::OsString::from(format!("--platform={platform_version}"));
+        let mut data = std::ffi::OsString::from("--data=");
+        data.push(dir.join("data"));
+        let connection = [db_path(&db), platform.clone(), data];
+        let run_config = |command: &str, extra: &[std::ffi::OsString]| {
+            let mut args = vec!["infobase".into(), "config".into(), command.into()];
+            args.extend(connection.iter().cloned());
+            args.extend(extra.iter().cloned());
+            run_without_platform(&args)
+        };
+        let mut create = vec!["infobase".into(), "create".into()];
+        create.extend(connection.iter().cloned());
+        create.extend(["--locale=en_US".into(), "--create-database".into()]);
+        ok(&run_without_platform(&create));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/1c-fixtures/coverage/{fixture_version}/corpus-role-object-rights/native"
+        ));
+        let source = dir.join("source");
+        for (relative, bytes) in files(&fixture) {
+            if relative == "ConfigDumpInfo.xml" {
+                continue;
+            }
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let root_file = source.join("Configuration.xml");
+        let config = fs::read_to_string(&root_file).unwrap();
+        let role = ibcmd_metadata_blob::xml::MetadataXml::parse(
+            &fs::read(source.join("Roles/CovObjectRights.xml")).unwrap(),
+        )
+        .unwrap();
+        let role = role
+            .object()
+            .unwrap()
+            .attr("uuid")
+            .unwrap()
+            .to_ascii_lowercase();
+        let rights = format!("{role}.0");
+        let root_key = ibcmd_metadata_blob::xml::MetadataXml::parse(config.as_bytes())
+            .unwrap()
+            .object()
+            .unwrap()
+            .attr("uuid")
+            .unwrap()
+            .to_ascii_lowercase();
+        let default_roles = "<DefaultRoles>\r\n\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">Role.CovObjectRights</xr:Item>\r\n\t\t\t</DefaultRoles>";
+        assert_eq!(config.matches("<DefaultRoles/>").count(), 1);
+        fs::write(&root_file, config.replace("<DefaultRoles/>", default_roles)).unwrap();
+        ok(&run_config("import", &[source.into_os_string()]));
+        ok(&run_config(
+            "apply",
+            &["--force".into(), "--dynamic=disable".into()],
+        ));
+        let mut active = FileDb::open(&db).unwrap();
+        let before = active.config_rows("CONFIG").unwrap();
+        let params = active.config_rows("PARAMS").unwrap();
+        let files_before = active.config_rows("FILES").unwrap();
+        let names = active
+            .tables()
+            .map(|table| table.name.clone())
+            .filter(|name| !matches!(name.as_str(), "CONFIG" | "CONFIGSAVE" | "PARAMS" | "FILES"))
+            .collect::<Vec<_>>();
+        let unrelated = names
+            .iter()
+            .map(|name| (name.clone(), active.rows(name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        assert!(active.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let root_row =
+            brace::parse_row(&inflate_complete_row(&packed(&before, &root_key)).unwrap()).unwrap();
+        let before_fields = root_row
+            .at(&Layout::PROPERTIES_PATH)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert_eq!(
+            before_fields[Roles::FIRST_ROLE].as_atom(),
+            Some(role.as_str())
+        );
+        assert_eq!(
+            before_fields[Roles::REFERENCES]
+                .at(&[2, 2, 1])
+                .unwrap()
+                .as_atom(),
+            Some(role.as_str())
+        );
+        drop(active);
+
+        let base = dir.join("active.cf");
+        ok(&run_config(
+            "save",
+            &["--db".into(), base.clone().into_os_string()],
+        ));
+        let base_bytes = fs::read(&base).unwrap();
+        let tree = dir.join("edit");
+        ok(&run_without_platform(&[
+            "cf".into(),
+            "export".into(),
+            base.clone().into_os_string(),
+            tree.clone().into_os_string(),
+            platform.clone(),
+        ]));
+        let root_path = tree.join("Configuration.xml");
+        let original = fs::read_to_string(&root_path).unwrap();
+        assert_eq!(original.matches(default_roles).count(), 1);
+        let cleared = original.replace(default_roles, "<DefaultRoles/>");
+        fs::write(&root_path, &cleared).unwrap();
+        ok(&run_config("import", &[tree.clone().into_os_string()]));
+        let mut stage = FileDb::open(&db).unwrap();
+        let staged = stage.config_rows("CONFIGSAVE").unwrap();
+        let cleared_root =
+            brace::parse_row(&inflate_complete_row(&packed(&staged, &root_key)).unwrap()).unwrap();
+        let actual = cleared_root
+            .at(&Layout::PROPERTIES_PATH)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert_eq!(actual[Roles::FIRST_ROLE].as_atom(), Some(brace::NIL_UUID));
+        assert_eq!(
+            actual[Roles::REFERENCES],
+            brace::Brace::list(vec![brace::Brace::num(0), brace::Brace::num(0)])
+        );
+        for (i, (old, new)) in before_fields.iter().zip(actual).enumerate() {
+            if i != Roles::FIRST_ROLE && i != Roles::REFERENCES {
+                assert_eq!(old, new, "unrelated property {i}");
+            }
+        }
+        assert_eq!(stage.config_rows("CONFIG").unwrap(), before);
+        drop(stage);
+
+        // Remove the now-unreferenced role from the source entirely, then
+        // prove direct CF readback and the actual pending File deletion set.
+        assert_eq!(
+            cleared
+                .matches("\t\t\t<Role>CovObjectRights</Role>\r\n")
+                .count(),
+            1
+        );
+        let removed = cleared.replace("\t\t\t<Role>CovObjectRights</Role>\r\n", "");
+        fs::write(&root_path, &removed).unwrap();
+        fs::remove_file(tree.join("Roles/CovObjectRights.xml")).unwrap();
+        fs::remove_dir_all(tree.join("Roles/CovObjectRights")).unwrap();
+        let cf = dir.join("removed.cf");
+        ok(&run_without_platform(&[
+            "cf".into(),
+            "load".into(),
+            tree.clone().into_os_string(),
+            cf.clone().into_os_string(),
+            "--base".into(),
+            base.clone().into_os_string(),
+            platform.clone(),
+        ]));
+        let result = dir.join("exported");
+        ok(&run_without_platform(&[
+            "cf".into(),
+            "export".into(),
+            cf.into_os_string(),
+            result.clone().into_os_string(),
+            platform.clone(),
+        ]));
+        assert_same_tree(&tree, &result, &["ConfigDumpInfo.xml"]);
+        assert_eq!(fs::read(&base).unwrap(), base_bytes);
+        ok(&run_config("import", &[tree.clone().into_os_string()]));
+        let mut stage = FileDb::open(&db).unwrap();
+        let staged = stage.config_rows("CONFIGSAVE").unwrap();
+        let deleted = ibcmd_module_blob::parse_deleted_plain(
+            &inflate_complete_row(&packed(&staged, "deleted")).unwrap(),
+        )
+        .unwrap();
+        let deleted = deleted
+            .into_iter()
+            .map(|(key, _)| key.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            deleted.contains(&role) && deleted.contains(&rights),
+            "missing Role deletion: {deleted:?}"
+        );
+        assert_eq!(stage.config_rows("CONFIG").unwrap(), before);
+        assert_eq!(stage.config_rows("PARAMS").unwrap(), params);
+        assert_eq!(stage.config_rows("FILES").unwrap(), files_before);
+        for (name, rows) in unrelated {
+            assert_eq!(stage.rows(&name).unwrap(), rows);
+        }
+        drop(stage);
+        // A dangling default after removal is refused without replacing the
+        // valid stage or its independent File backup.
+        fs::write(
+            &root_path,
+            removed.replace("<DefaultRoles/>", default_roles),
+        )
+        .unwrap();
+        let image = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        assert!(
+            !run_config("import", &[tree.into_os_string()])
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), image);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+    }
+}
+
+#[test]
 fn existing_file_style_change_roundtrips_on_both_exact_profiles_without_platform_tools() {
     use ibcmd_filedb::{ConfigRow, FileDb, TableDefinition};
     const STYLE: &str = "CovErpParityStyle";

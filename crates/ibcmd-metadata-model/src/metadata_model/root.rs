@@ -471,7 +471,8 @@ pub(super) fn configuration_class_ids() -> impl Iterator<Item = &'static str> {
     })
 }
 
-const DESIGN_TIME_REFERENCE_CLASS_ID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
+const DESIGN_TIME_REFERENCE_CLASS_ID: &str =
+    ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout::REFERENCE_CLASS_ID;
 const USE_PURPOSE_CLASS_ID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
 const PERMISSION_CLASS_ID: &str = "e4c53f94-e5f7-4a34-8c10-218bd811cae1";
 const SHARE_REQUEST_TYPE_CLASS_ID: &str = "f251d17e-94e0-4f9b-974e-d642cf9cb6e4";

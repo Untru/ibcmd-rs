@@ -6,6 +6,25 @@
 /// The measured DefaultLanguage reference within the Configuration properties tuple.
 pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
 
+/// The measured ordered default-Role references in V67/V68/V76. The
+/// first UUID repeats the first list member (or nil for an empty list).
+pub struct ConfigurationDefaultRolesLayout;
+
+impl ConfigurationDefaultRolesLayout {
+    pub const SOURCE_PROPERTY: &'static str = "DefaultRoles";
+    pub const SOURCE_ITEM: &'static str = "Item";
+    pub const SOURCE_REFERENCE_TYPE: &'static str = "xr:MDObjectRef";
+    pub const KIND: &'static str = "Role";
+    pub const FOLDER: &'static str = "Roles";
+    pub const REFERENCE_PREFIX: &'static str = "Role.";
+    pub const FIRST_ROLE: usize = 12;
+    pub const REFERENCES: usize = 39;
+    pub const LIST_TAG: &'static str = "0";
+    pub const REFERENCE_MARKER: &'static str = "#";
+    pub const REFERENCE_CLASS_ID: &'static str = "157fa490-4ce9-11d4-9415-008048da11f9";
+    pub const TARGET_TAG: &'static str = "1";
+}
+
 /// Text properties common to the measured native Configuration tuples. The
 /// detailed/brief order is the physical order, not their Designer XML order.
 /// The native reader/writer independently witness these coordinates on
@@ -13,6 +32,7 @@ pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
 pub struct ConfigurationTextPropertiesLayout;
 
 impl ConfigurationTextPropertiesLayout {
+    pub const KIND: &'static str = "Configuration";
     pub const SOURCE_PROPERTIES: &'static str = "Properties";
     pub const SOURCE_VERSION: &'static str = "Version";
     pub const LOCALIZED_ITEM: &'static str = "item";

@@ -27,6 +27,7 @@
 //! and their literals stay in the guard's baseline. A file added here is in
 //! the slice at once and fails the guard until its record is reviewed.
 
+mod configuration_default_roles;
 mod interface_assets;
 mod predefined_names;
 pub use predefined_names::DescriptorPredefinedNames;
@@ -1380,7 +1381,9 @@ pub fn pack_simple_metadata_blob_from_xml_with_source(
             let command_group = parse_command_group_xml_properties(xml, source)?;
             patch_command_group_metadata_text(text, &command_group)?
         }
-        "Configuration" => patch_configuration_source_metadata(text, &properties, xml)?,
+        ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout::KIND => {
+            patch_configuration_source_metadata(text, &properties, xml, source)?
+        }
         _ => patch_simple_metadata_header_text(text, &properties)?,
     };
     let plain = patched.into_bytes();
@@ -6675,17 +6678,36 @@ fn patch_configuration_source_metadata(
     text: String,
     properties: &SimpleMetadataXmlProperties,
     xml: &[u8],
+    source_context: Option<&MetadataSourceContext>,
 ) -> Result<String> {
     use crate::xml::MetadataXml;
     use ibcmd_restructure::brace::{self, Brace};
-    use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as Layout;
+    use ibcmd_schema::{
+        configuration_root::{
+            ConfigurationDefaultRolesLayout as Roles, ConfigurationTextPropertiesLayout as Layout,
+        },
+        role_rights::RoleRightsXml,
+    };
     let patched = patch_configuration_metadata_text(text, properties)?;
     let document = MetadataXml::parse(xml)?;
-    let Some(source) = document.object()?.child(Layout::SOURCE_PROPERTIES) else {
+    let object = document.object()?;
+    let Some(source) = object.child(Layout::SOURCE_PROPERTIES) else {
         return Ok(patched);
     };
     let version = source.child(Layout::SOURCE_VERSION);
+    // Explicit compatibility callers without a source context and extension
+    // descriptors retain the previous patch contract; main source intake
+    // resolves Role references through the same edited source snapshot.
+    let default_roles = source_context
+        .filter(|_| {
+            !source
+                .children
+                .iter()
+                .any(|child| RoleRightsXml::EXTENSION_MARKERS.contains(&child.name.as_str()))
+        })
+        .zip(source.child(Roles::SOURCE_PROPERTY));
     if version.is_none()
+        && default_roles.is_none()
         && !Layout::LOCALIZED
             .iter()
             .any(|(name, _)| source.child(name).is_some())
@@ -6739,6 +6761,13 @@ fn patch_configuration_source_metadata(
                     *stored = replacement;
                 }
             }
+        }
+        if let Some((context, roles)) = default_roles {
+            anyhow::ensure!(
+                source.children_named(Roles::SOURCE_PROPERTY).count() == 1,
+                "Configuration declares duplicate DefaultRoles properties"
+            );
+            configuration_default_roles::patch(fields, object, roles, context)?;
         }
     }
     String::from_utf8(brace::serialize_row(&row)).context("configuration row is not UTF-8")

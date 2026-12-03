@@ -27,3 +27,29 @@ new database or laboratory write was needed for this comparison.
 
 These are initial-state controls; they do not prove the active security
 transition when an existing role assignment or membership changes.
+
+## Failing-first compiler and source patch
+
+At the test-only commit `c5ef8038a`, run:
+
+```text
+cargo test --locked -p ibcmd-compiler --lib default_role
+```
+
+Both tests failed correctly: the stored first Role field was the nil UUID
+despite a nonempty ordered default list (typed first publication), and the
+existing source patch retained nil instead of the newly selected first
+Role. After the correction both tests passed. The same two tests then
+passed with additional controls for duplicated Role names and UUIDs,
+wrong or missing declared targets, malformed XML and malformed stored
+first-identity/count preimages. All unrelated property trees are equal;
+clearing the edited list restores the original complete root tree. Both
+Bounded and Source typed compilation produce the ordered pair.
+
+The physical-adapter policy guard passed with exactly one added empty file
+scope; the 458 previous baseline records are structurally unchanged. The
+existing portable source-name validator is reused, not a role-specific
+path restriction. Full metadata-blob library regression: 239/239 passed;
+metadata-model root and root-adjacent roundtrip tests: 10/10 passed.
+Full candidate CLI, broad checks and native existing membership/security
+acceptance remain separate verification steps.

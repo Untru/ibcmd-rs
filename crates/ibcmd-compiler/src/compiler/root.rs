@@ -22,7 +22,8 @@ use super::version::{SpecialEntryProfile, SpecialEntryProfileError};
 
 const UTF8_BOM: &[u8; 3] = b"\xef\xbb\xbf";
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-const DESIGN_TIME_REFERENCE_CLASS_UUID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
+const DESIGN_TIME_REFERENCE_CLASS_UUID: &str =
+    ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout::REFERENCE_CLASS_ID;
 const USE_PURPOSE_CLASS_UUID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
 const COMPATIBILITY_OPTION_CLASS_UUID: &str = "e4c53f94-e5f7-4a34-8c10-218bd811cae1";
 const MAX_CONFIGURATION_LANGUAGE_BYTES: usize = 64;
@@ -1072,7 +1073,7 @@ fn push_configuration_properties(
     fields.raw(&uuid_or_nil(properties.default_style));
     fields.raw(&uuid_or_nil(properties.default_language));
     fields.raw(NIL_UUID);
-    fields.raw(NIL_UUID);
+    fields.raw(&uuid_or_nil(properties.default_roles.first().copied()));
     // Tuple field 13. Corpus-proven to carry `IncludeHelpInContents`; this
     // compiler has always written `ScriptVariant`'s legacy code here, so the
     // legacy byte only survives when no evidenced value was supplied (and
@@ -1869,6 +1870,7 @@ mod tests {
             Arc::new(HashMap::from([
                 (root.join("Roles/First.xml"), descriptor("First", first)),
                 (root.join("Roles/Second.xml"), descriptor("Second", second)),
+                (root.join("Roles/Alias.xml"), descriptor("Alias", second)),
                 (
                     root.join("Roles/Wrong.xml"),
                     descriptor("DifferentName", second),
@@ -1927,6 +1929,10 @@ mod tests {
             (members, item("Catalog.First")),
             ("<Role>First</Role><Role>First</Role>", item("Role.First")),
             ("<Role>Wrong</Role>", item("Role.Wrong")),
+            (
+                "<Role>Second</Role><Role>Alias</Role>",
+                item("Role.Second") + &item("Role.Alias"),
+            ),
             (members, "<Unexpected>Role.First</Unexpected>".into()),
         ] {
             assert!(
@@ -1937,6 +1943,30 @@ mod tests {
                 )
                 .is_err(),
                 "invalid default roles: {members} / {roles}"
+            );
+        }
+
+        // Invalid redundant UUID or counted preimage cannot be silently fixed
+        // by accepting an otherwise valid edited source.
+        use ibcmd_restructure::brace::{self, Brace};
+        for (slot, invalid) in [
+            (12, Brace::atom(first.to_string())),
+            (39, Brace::list(vec![Brace::num(0), Brace::num(1)])),
+        ] {
+            let mut malformed = before.clone();
+            let mut tuple = &mut malformed;
+            for index in [3, 1, 1] {
+                tuple = &mut tuple.as_list_mut().unwrap()[index];
+            }
+            tuple.as_list_mut().unwrap()[slot] = invalid;
+            let packed = ibcmd_module_blob::deflate_raw(&brace::serialize_row(&malformed)).unwrap();
+            assert!(
+                pack_simple_metadata_blob_from_xml_with_source(
+                    &packed,
+                    root_xml(members, &ordered).as_bytes(),
+                    Some(&context)
+                )
+                .is_err()
             );
         }
     }
