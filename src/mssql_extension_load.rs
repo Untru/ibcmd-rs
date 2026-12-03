@@ -195,6 +195,14 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
     let mut prepared = Vec::with_capacity(selected.len());
     let mut unchanged = Vec::<String>::new();
     for extension in selected {
+        if !ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(
+            &extension.zipped_info,
+        ) {
+            bail!(
+                "named security profile staging is not measured: {:?}",
+                extension.name
+            );
+        }
         let input_dir = if args.all_extensions {
             args.input_dir.join(&extension.name)
         } else {
@@ -488,6 +496,13 @@ pub(crate) fn activate_staged_extension_verified(
             bail!("worker activation is not supported for extensions; use online or exclusive")
         }
     };
+    if !ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(&extension.zipped_info)
+    {
+        bail!(
+            "named security profile activation is not measured: {:?}",
+            extension.name
+        );
+    }
     let namespace = extension_namespace_prefix(extension.physical_registry_id);
     let prefix = format!("{namespace}__");
     let selected_stage = crate::mssql_dump::fetch_extension_activation_rows_unbounded(

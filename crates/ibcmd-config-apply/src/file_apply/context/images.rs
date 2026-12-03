@@ -117,6 +117,14 @@ fn registry(session: &WriteSession, rows: &[Row]) -> Result<Vec<Extension>> {
             }
             let decoded = decode_file_extension_zipped_info(info)
                 .with_context(|| format!("extension {name:?} registry envelope"))?;
+            // Preserve the former measured File adoption envelope admission.
+            // The list/info reader recognizes both independent flag values
+            // and named profiles; that is not a new main-apply contract.
+            ensure!(
+                decoded.unsafe_action_protection
+                    && ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(info),
+                "extension {name:?} has an unmeasured adoption registry profile"
+            );
             Ok(Extension {
                 name: name.clone(),
                 prefix: format!("{}__", extension_namespace_prefix(id)),

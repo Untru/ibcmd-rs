@@ -123,6 +123,13 @@ pub fn decode_file_extension_zipped_info(
     decode_extension_zipped_info(bytes)
 }
 
+/// Existing direct publication/adoption paths were measured only for this
+/// exact empty wire field. Inventory decoding broader string values does not
+/// expand a write admission contract. Call after complete envelope decoding.
+pub fn has_empty_security_profile_marker(bytes: &[u8]) -> bool {
+    bytes.get(ENVELOPE_PREFIX_BYTES + L::SECURITY_PROFILE) == Some(&L::EMPTY_STRING_MARKER)
+}
+
 /// Exact encoded Version range, derived by the same complete decoder. A
 /// variable security profile shifts the following metadata and Version fields.
 pub fn extension_registry_version_range(
