@@ -1096,6 +1096,111 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
 }
 
 #[test]
+fn existing_file_synonym_publishes_the_registry_without_restructuring() {
+    use ibcmd_config_apply::restructure::{
+        bootstrap::BootstrapProfile,
+        caches::registry::{REGISTRY_ROW, set_synonyms},
+        names::deflate,
+    };
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict, serialize_row},
+        configuration_service::inflate_complete_row,
+        service_cache::SI_VERSIONS,
+    };
+
+    fn update_header(node: &mut Brace, owner: &str) -> bool {
+        let Some(items) = node.as_list_mut() else {
+            return false;
+        };
+        if items.first().and_then(Brace::as_atom) == Some("3")
+            && items
+                .get(1)
+                .and_then(Brace::as_list)
+                .and_then(|identity| identity.get(2))
+                .and_then(Brace::as_atom)
+                == Some(owner)
+        {
+            items[3] = Brace::list(vec![
+                Brace::num(1),
+                Brace::str("en"),
+                Brace::str("Updated synthetic synonym"),
+            ]);
+            return true;
+        }
+        items.iter_mut().any(|child| update_header(child, owner))
+    }
+
+    let scratch = fixture("default-button");
+    let owner = "00dcfeab-7ba1-4a50-996e-4fd693dd0514";
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut active = db.config_rows("CONFIG").unwrap();
+    let params = db.config_rows("PARAMS").unwrap();
+    drop(db);
+    let descriptor = active
+        .iter_mut()
+        .find(|row| row.file_name == owner)
+        .unwrap();
+    let mut native = parse_row_strict(&inflate_complete_row(&descriptor.binary).unwrap()).unwrap();
+    assert!(update_header(&mut native, owner));
+    descriptor.binary = deflate(&serialize_row(&native)).unwrap();
+    descriptor.data_size = descriptor.binary.len() as u64;
+    let versions = active
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    versions.binary =
+        ibcmd_module_blob::patch_versions_blob_bytes(&versions.binary, &[owner.into()], false)
+            .unwrap()
+            .blob;
+    versions.data_size = versions.binary.len() as u64;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &active)
+        .unwrap();
+    let previous = params
+        .iter()
+        .find(|row| row.file_name.eq_ignore_ascii_case(REGISTRY_ROW))
+        .unwrap();
+    let (expected, changed) = set_synonyms(
+        &inflate_complete_row(&previous.binary).unwrap(),
+        &[(
+            owner.to_owned(),
+            vec![("en".into(), "Updated synthetic synonym".into())],
+        )],
+    )
+    .unwrap();
+    assert_eq!(changed, 1);
+    let result =
+        ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85))
+            .unwrap();
+    assert!(!result.nothing_to_apply);
+    let mut published = FileDb::open(&scratch.0).unwrap();
+    assert!(published.config_rows("CONFIGSAVE").unwrap().is_empty());
+    let after = published.config_rows("PARAMS").unwrap();
+    let registry = after
+        .iter()
+        .find(|row| row.file_name.eq_ignore_ascii_case(REGISTRY_ROW))
+        .unwrap();
+    assert_eq!(inflate_complete_row(&registry.binary).unwrap(), expected);
+    let old_versions = params
+        .iter()
+        .find(|row| row.file_name.eq_ignore_ascii_case(SI_VERSIONS))
+        .unwrap();
+    let new_versions = after
+        .iter()
+        .find(|row| row.file_name.eq_ignore_ascii_case(SI_VERSIONS))
+        .unwrap();
+    assert_ne!(old_versions.binary, new_versions.binary);
+    assert!(
+        params
+            .iter()
+            .filter(|row| !row.file_name.eq_ignore_ascii_case(SI_VERSIONS)
+                && !row.file_name.eq_ignore_ascii_case(REGISTRY_ROW))
+            .all(|row| after.contains(row))
+    );
+}
+
+#[test]
 fn existing_plain_module_requires_a_complete_deflate_stream() {
     use ibcmd_config_apply::restructure::bootstrap::{BootstrapProfile, validate_module_payload};
     let text = b"\xEF\xBB\xBFProcedure P()\r\nEndProcedure";
