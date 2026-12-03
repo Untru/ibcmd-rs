@@ -105,6 +105,24 @@ and security transitions SHALL retain their independent admission checks.
 - **WHEN** a root leaf edit is proposed
 - **THEN** the edit SHALL reject the old registry instead of silently repairing it
 
+### Requirement: Retained registry-only root leaf changes use the ordinary publication
+
+For a retained root descriptor whose complete old and staged layout is
+verified to have no distinct runtime, security or storage transition, the
+existing-generation apply planner SHALL use the source-bound registry
+projection and complete ordinary service epoch. The root membership,
+default Roles, application schema and data SHALL be preserved. Admission
+SHALL require a conclusive harmless descriptor verdict and genuine locked
+backend facts; unsupported body, security, registration, extension or
+structural changes SHALL NOT use this route.
+
+#### Scenario: A retained EventSubscription changes its event
+
+- **GIVEN** an ordinary applied configuration with a verified subscription, declared source and handler
+- **WHEN** an import changes its event without changing its identity, storage or body inventory
+- **THEN** exclusive apply SHALL promote the exact staged generation, consume the stage, and preserve the unrelated registry and application data
+- **AND** the configuration SHALL export and re-import without loss on each supported backend and profile
+
 ### Requirement: A root registry projection is bound to the complete staged generation
 
 The portable planner SHALL bind the exact active and effective logical row

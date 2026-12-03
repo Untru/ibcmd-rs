@@ -72,6 +72,14 @@ impl StructuralFacts {
         self.require_empty_extension_scope(source, binding, "existing EDS service projection")
     }
 
+    pub(super) fn require_retained_root_leaf_scope(
+        &self,
+        source: &ConfigurationSnapshot,
+        binding: &str,
+    ) -> Result<()> {
+        self.require_empty_extension_scope(source, binding, "retained registry-only root leaf")
+    }
+
     fn require_empty_extension_scope(
         &self,
         source: &ConfigurationSnapshot,

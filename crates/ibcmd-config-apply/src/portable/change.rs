@@ -101,7 +101,19 @@ pub fn plan_change(
     let (verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
     let display = super::display::admit(source, &verdict)?;
-    let needs_structural = display.is_none();
+    let registry_leaf = if display.is_none() && lifecycle.is_none() && !changed_templates {
+        super::root_registry::admit_retained_leaves(source, context.profile, &verdict)?
+    } else {
+        None
+    };
+    if registry_leaf.is_some() {
+        context
+            .structural_facts
+            .as_ref()
+            .context("retained registry-only root leaf needs genuine locked backend facts")?
+            .require_retained_root_leaf_scope(source, &context.publication_binding)?;
+    }
+    let needs_structural = display.is_none() && registry_leaf.is_none();
     ensure!(
         !changed_templates || (!needs_structural && lifecycle.is_none()),
         "changed existing Template or Style body cannot mix with an unmeasured structural or lifecycle publication"
@@ -172,7 +184,7 @@ pub fn plan_change(
             verdict.reasons
         );
         ensure!(
-            display.is_some(),
+            display.is_some() || registry_leaf.is_some(),
             "metadata property changes need a complete shared transition"
         );
         ensure!(
@@ -243,6 +255,24 @@ pub fn plan_change(
     }
     if let Some(changes) = &display {
         super::display::publish(&mut output, changes, now)?;
+    }
+    if let Some(proof) = &registry_leaf {
+        // The projection is tied to the exact locked source. The ordinary
+        // cache epoch below regenerates the known service version map.
+        ensure!(
+            proof.source_fingerprint() == context.source,
+            "retained root leaf proof is stale"
+        );
+        let service = &proof.registry.registry;
+        if params.stored(&service.name).as_ref() != Some(&service.bytes) {
+            super::structural::replace(
+                &mut output.params,
+                &service.name,
+                &service.bytes,
+                true,
+                now,
+            )?;
+        }
     }
     super::help_props::publish(&mut output, &staged, context.profile, now)?;
     publish_cache_epoch(&source.params, &mut output.params, now)?;

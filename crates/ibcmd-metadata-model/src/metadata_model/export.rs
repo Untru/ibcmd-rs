@@ -321,11 +321,17 @@ impl ExportContext {
     /// tree used by the descriptor compiler.
     pub fn from_source(root: &Path, version: &str) -> Result<Self> {
         let descriptors = super::DescriptorContext::new(root, version)?;
-        Ok(Self {
+        Ok(Self::from_descriptors(&descriptors))
+    }
+
+    /// Use the exact same descriptor inventory as the compiler, including
+    /// preloaded and closed source contexts.
+    pub fn from_descriptors(descriptors: &super::DescriptorContext) -> Self {
+        Self {
             names: NameIndex::from_config_index(&descriptors.index),
-            version: version.to_owned(),
-            compat: super::objects::parts::compatibility(&descriptors),
-        })
+            version: descriptors.version.clone(),
+            compat: super::objects::parts::compatibility(descriptors),
+        }
     }
 
     /// The XML is written in dialect `2.21` rather than `2.20`.

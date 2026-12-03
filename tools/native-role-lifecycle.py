@@ -27,6 +27,18 @@ CONTROL_MANIFEST = 'ffe301d03a7b96cc4fae7baf14b7f43cbb329142929a3c5f39b4fd5fa866
 REGISTRY_COHORT = ('registry-family-native-cohort-30026a003d', '1e7885aca063e88f99a46a7dc48a8656e387c81aa3e0350b2fd241dbf5d3867b')
 REGISTRY_AUX27 = ('registry-family-native-cohort-37336d2ea3', 'bf2f182585a37d6ad8661db584c187e180dac93e32a9db82fc33c34d490a7e0e')
 REGISTRY_CASES = ('root-leaf-add', 'root-leaf-remove')
+RETAINED_DESCRIPTORS = {
+    'retain-event-change': ('EventSubscriptions/CovEvent_OnWrite.xml', b'<Event>OnWrite</Event>', b'<Event>BeforeWrite</Event>'),
+    'retain-style-item-change': ('StyleItems/CovStyleColorTomato.xml', b'web:Tomato', b'web:Linen'),
+    'retain-http-service-change': ('HTTPServices/CovRootURL_billing.xml', b'<RootURL>billing</RootURL>', b'<RootURL>billing-v2</RootURL>'),
+    'retain-web-service-change': ('WebServices/CovTemplate.xml', b'<SessionMaxAge>20</SessionMaxAge>', b'<SessionMaxAge>21</SessionMaxAge>'),
+    'retain-interface-change': ('Interfaces/CovTemplate.xml', b'<Switchable>true</Switchable>', b'<Switchable>false</Switchable>'),
+    'retain-functional-parameter-change': ('FunctionalOptionsParameters/CovTemplate.xml', b'<Use>\r\n\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">Document.CovRecorder</xr:Item>\r\n\t\t\t</Use>', b'<Use/>'),
+    'retain-xdto-change': ('XDTOPackages/CovTemplate.xml', b'<Namespace>http://www.sample-package.org</Namespace>', b'<Namespace>http://www.sample-package.org/v2</Namespace>'),
+    'retain-session-parameter-change': ('SessionParameters/CovTemplate.xml', b'<v8:Length>10</v8:Length>', b'<v8:Length>11</v8:Length>'),
+    'retain-numerator-change': ('DocumentNumerators/CovNumberLength_11.xml', b'<NumberLength>11</NumberLength>', b'<NumberLength>12</NumberLength>'),
+    'retain-palette-change': ('PaletteColors/CovTemplate.xml', b'<Color>#000000</Color>', b'<Color>#123456</Color>'),
+}
 REGISTRY_FOLDERS = frozenset(('DocumentNumerators', 'EventSubscriptions', 'FunctionalOptionsParameters', 'HTTPServices', 'Interfaces', 'SessionParameters', 'StyleItems', 'WebServices', 'WebSocketClients', 'XDTOPackages', 'PaletteColors'))
 ROLE = 'CovObjectRights'
 RENAMED = 'RoleLifecycleRenamed'
@@ -138,6 +150,13 @@ def registry_cohort_plans(lab):
             changed = verified_delta(case, old_entry['source'], new_entry['source'])
             print(profile, case, len(changed), 'controlled source paths')
             yield profile, case, old, new, old_entry, new_entry, None
+        for case, (relative, _, _) in RETAINED_DESCRIPTORS.items():
+            if case == 'retain-palette-change' and profile == PROFILES[0]:
+                assert relative not in b['source']
+                continue
+            changed = verified_delta(case, b['source'], planned_source(case, mixed, b))
+            print(profile, case, len(changed), 'controlled source paths')
+            yield profile, case, mixed, mixed, b, b, None
 
 
 def replace_bytes_once(data, old, new):
@@ -226,7 +245,11 @@ def retained_empty_role_body(target, donor):
 def planned_source(case, target, target_entry, role_donor=None):
     """Validate the exact future source edits without creating directories."""
     expected = dict(target_entry['source'])
-    if case in ('add-empty', 'remove-rights-body'):
+    if case in RETAINED_DESCRIPTORS:
+        relative, old, new = RETAINED_DESCRIPTORS[case]
+        data = (target / 'source' / relative).read_bytes()
+        expected[relative] = hashlib.sha256(replace_bytes_once(data, old, new)).hexdigest()
+    elif case in ('add-empty', 'remove-rights-body'):
         assert expected.pop(f'Roles/{ROLE}/Ext/Rights.xml')
     elif case in ('rename-rights', 'rename-default'):
         for path, marker, replacement, renamed in (
@@ -273,6 +296,10 @@ def source_delta(before, expected):
 
 
 def verified_delta(case, before, expected):
+    if case in RETAINED_DESCRIPTORS:
+        changed = sorted(k for k in before.keys() | expected.keys() if before.get(k) != expected.get(k))
+        assert before.keys() == expected.keys() and changed == [RETAINED_DESCRIPTORS[case][0]], changed
+        return changed
     if case not in REGISTRY_CASES:
         return source_delta(before, expected)
     assert before['Configuration.xml'] != expected['Configuration.xml']
@@ -291,7 +318,11 @@ def verified_delta(case, before, expected):
 
 def prepare_source(case, target, source, role_donor=None):
     shutil.copytree(target / 'source', source)
-    if case in ('add-empty', 'remove-rights-body'):
+    if case in RETAINED_DESCRIPTORS:
+        relative, old, new = RETAINED_DESCRIPTORS[case]
+        path = source / relative
+        path.write_bytes(replace_bytes_once(path.read_bytes(), old, new))
+    elif case in ('add-empty', 'remove-rights-body'):
         # Keep the Role descriptor/member and omit its optional rights
         # sidecar. Delete only the exact file in this new owned copy.
         (source / f'Roles/{ROLE}/Ext/Rights.xml').unlink()

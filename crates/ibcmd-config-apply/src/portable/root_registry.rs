@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_apply_check::apply_check::{ObjectOp, Verdict};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::service_cache::{configuration_rows as rows, rows::REGISTRY};
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
-    project_existing_root_registry,
+    is_registry_only_root_leaf_kind, project_existing_root_registry,
 };
 
 use super::check::Rows;
@@ -29,6 +30,89 @@ impl RootRegistryStageProjection {
     pub fn source_fingerprint(&self) -> [u8; 32] {
         self.source_fingerprint
     }
+}
+
+/// Nonstructural retained leaf candidates still need the complete source
+/// projection. A harmless checker result alone is not a service plan.
+pub(crate) fn retained_leaf_candidate(verdict: &Verdict) -> bool {
+    if verdict.needs_restructuring
+        || !verdict.is_conclusive()
+        || verdict.stats.unreadable != 0
+        || verdict.stats.format_upgrades != 0
+        || verdict.stats.added_files != 0
+        || verdict.stats.removed_files != 0
+        || verdict.stats.eds_service_changes != 0
+    {
+        return false;
+    }
+    let mut changed = verdict
+        .objects
+        .iter()
+        .filter(|object| object.changes != 0)
+        .peekable();
+    changed.peek().is_some()
+        && changed.all(|object| {
+            object.op == ObjectOp::Changed
+                && object.class.is_none()
+                && is_registry_only_root_leaf_kind(&object.kind)
+        })
+}
+
+/// Bind the exact changed descriptor census to the full stored leaf graph.
+/// This route admits neither membership, default roles, nor runtime state.
+pub(crate) fn admit_retained_leaves(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    verdict: &Verdict,
+) -> Result<Option<RootRegistryStageProjection>> {
+    if !retained_leaf_candidate(verdict) {
+        return Ok(None);
+    }
+    let proof = project_root_registry_stage(source, profile)?;
+    ensure!(
+        proof.added_rows.is_empty()
+            && proof.removed_rows.is_empty()
+            && proof.deleted_entries.is_empty()
+            && proof.registry.added.is_empty()
+            && proof.registry.removed.is_empty()
+            && !proof.registry.root_nonmembership_changed
+            && proof.registry.default_roles.is_none(),
+        "retained registry-only edit changes root membership or service scope"
+    );
+    let checked = verdict
+        .objects
+        .iter()
+        .filter(|object| object.changes != 0)
+        .map(|object| (object.file_name.to_ascii_lowercase(), object.kind.as_str()))
+        .collect::<BTreeSet<_>>();
+    let projected = proof
+        .registry
+        .modified
+        .iter()
+        .map(|change| {
+            ensure!(
+                change.before == change.after
+                    && change.before.service == RootLeafService::RegistryOnly
+                    && change.descriptor_changed
+                    && !change.body_changed,
+                "retained registry-only edit changes owner or a distinct service"
+            );
+            Ok((change.before.uuid.clone(), change.before.kind.as_str()))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    ensure!(
+        checked == projected,
+        "retained root leaf checker and projection inventories differ"
+    );
+    let old = Rows::new(&source.active);
+    let staged = Rows::new(&source.staged);
+    for name in [rows::ROOT, rows::VERSION] {
+        ensure!(
+            !staged.contains(name) || old.same_payload(&staged, name),
+            "retained registry-only edit changes configuration service {name}"
+        );
+    }
+    Ok(Some(proof))
 }
 
 /// Bind the proposed cache edit to complete active/staged logical rows and
@@ -200,4 +284,54 @@ pub fn project_root_registry_stage(
         removed_rows,
         deleted_entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_apply_check::apply_check::ObjectChange;
+
+    fn change(kind: &str) -> ObjectChange {
+        ObjectChange {
+            object: format!("{kind}.TestLeaf"),
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            file_name: "11111111-1111-4111-8111-111111111111".into(),
+            kind: kind.into(),
+            op: ObjectOp::Changed,
+            class: None,
+            changes: 1,
+        }
+    }
+
+    #[test]
+    fn retained_leaf_admission_does_not_accept_mixed_security_runtime_or_structural_changes() {
+        let mut verdict = Verdict::new("rows");
+        assert!(!retained_leaf_candidate(&verdict));
+        verdict.objects.push(change("EventSubscription"));
+        assert!(retained_leaf_candidate(&verdict));
+        for kind in [
+            "Role",
+            "WebSocketClient",
+            "ScheduledJob",
+            "Catalog",
+            "Configuration",
+        ] {
+            verdict.objects.push(change(kind));
+            assert!(!retained_leaf_candidate(&verdict), "mixed {kind}");
+            verdict.objects.pop();
+        }
+        verdict.objects.push(change("StyleItem"));
+        assert!(retained_leaf_candidate(&verdict));
+        verdict.objects[1].op = ObjectOp::Added;
+        assert!(!retained_leaf_candidate(&verdict));
+        verdict.objects[1].op = ObjectOp::Changed;
+        verdict.incomplete = true;
+        assert!(!retained_leaf_candidate(&verdict));
+        verdict.incomplete = false;
+        verdict.stats.format_upgrades = 1;
+        assert!(!retained_leaf_candidate(&verdict));
+        verdict.stats.format_upgrades = 0;
+        verdict.stats.eds_service_changes = 1;
+        assert!(!retained_leaf_candidate(&verdict));
+    }
 }

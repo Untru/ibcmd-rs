@@ -183,7 +183,8 @@ fn compile_source_rows_offline_inner(
     let child_context = std::sync::OnceLock::<
         std::result::Result<crate::metadata_model::export::ExportContext, String>,
     >::new();
-    let in_base = |xml: &PathBuf| -> Result<bool> {
+    let mut complete_leaf_context = None;
+    let mut in_base = |xml: &PathBuf| -> Result<bool> {
         if fresh.contains(&relative(xml)) {
             return Ok(false);
         }
@@ -230,6 +231,47 @@ fn compile_source_rows_offline_inner(
         // families); its row is always patched.
         if properties.kind == "Configuration" {
             return Ok(true);
+        }
+        if !adopted
+            && ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
+                &properties.kind,
+            )
+        {
+            // The legacy header patch cannot express the complete properties
+            // of descriptor-only leaves (e.g. EventSubscription.Event).
+            // Recompile only where the entire old AST can be reconstructed;
+            // an unrepresented native field still belongs to the base.
+            use crate::metadata_model::{compile_descriptor, export};
+            use ibcmd_restructure::brace::parse_row_strict;
+            if complete_leaf_context.is_none() {
+                let root = resources.read(&source_root.join("Configuration.xml"))?;
+                let version = source_xml_version_from_bytes(&root)?
+                    .context("Configuration.xml declares no source version")?;
+                let walked = super::source_listing::walk(source_root);
+                let files = super::empty_stage::read_descriptor_xmls_with_resources(
+                    &super::empty_stage::descriptor_xmls_of(source_root, &walked.files),
+                    resources,
+                )?;
+                let compiler = crate::metadata_model::DescriptorContext::with_files(
+                    source_root,
+                    &version,
+                    &files,
+                )?;
+                let decoder = export::ExportContext::from_descriptors(&compiler);
+                complete_leaf_context = Some((compiler, decoder));
+            }
+            let (compiler, decoder) = complete_leaf_context.as_ref().expect("initialized context");
+            let attempt = || -> Result<bool> {
+                let stored = parse_row_strict(row.as_bytes())?;
+                let old = export::decode_object(&properties.kind, &stored, decoder)?;
+                let old_xml = export::write_document(&old, &compiler.version);
+                let roundtrip =
+                    compile_descriptor(&properties.kind, xml, old_xml.as_bytes(), compiler)?;
+                Ok(parse_row_strict(&roundtrip)? == stored)
+            };
+            if resources.classify(attempt())?.unwrap_or(false) {
+                return Ok(false);
+            }
         }
         if same_children(&bytes, row) {
             // The stored-row patch changes headers, not attribute types,

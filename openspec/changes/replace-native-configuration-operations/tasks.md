@@ -233,6 +233,11 @@ and `verify-change` / `review-change` to each integrated increment.
   keeps identity and registry neighbours for rename and distinguishes
   optional Rights body addition/removal from root membership. The separate
   Role security and WebSocket runtime obligations remain explicit.
+  [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
+  fixes the complete descriptor source overlay and ordinary portable
+  publication on both exact File profiles; the native existing reference,
+  PostgreSQL live execution and MSSQL admission remain open. The expanded
+  native lifecycle plan also includes the retained event edit.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)

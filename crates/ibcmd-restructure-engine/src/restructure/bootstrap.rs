@@ -32,6 +32,14 @@ mod owned_descriptors;
 mod owned_forms;
 mod physical;
 mod registry_only;
+
+/// Root leaf descriptors whose measured layout has no separate body or
+/// first-publication runtime record. This is a family classifier, not a
+/// permission to apply an existing change.
+pub fn is_registry_only_root_leaf_kind(kind: &str) -> bool {
+    registry_only::admitted(kind)
+        && kind != ibcmd_restructure::service_cache::WebSocketClientLayout::KIND
+}
 mod resources;
 mod roles;
 mod root_assets;
