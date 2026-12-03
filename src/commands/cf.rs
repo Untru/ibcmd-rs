@@ -2484,6 +2484,49 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn source_resource_cases_reach_public_diagnostics_without_changing_legacy_refusals() {
+        let args = CfBootstrapArgs {
+            source_dir: PathBuf::from("synthetic-source"),
+            output: PathBuf::from("synthetic.cf"),
+            platform: None,
+            source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
+            target_profile: "platform-8.3.27.2214".to_owned(),
+            profile_dir: None,
+            revision: CfRevision::Format15,
+            storage_version: 5,
+            page_size: None,
+            reserved: 0,
+            base_free: true,
+        };
+        let mut mismatches = Vec::new();
+        for case in crate::resource_diagnostics::test_cases::cases() {
+            let umbrella = format!("synthetic refusal: {:#}", case.error);
+            let report = bootstrap_failure_with_resource(
+                &args,
+                "base_free_compile_failed",
+                umbrella.clone(),
+                case.error.as_ref(),
+            );
+            let diagnostics = report.report().errors();
+            assert_eq!(diagnostics[0].code, "base_free_compile_failed");
+            assert_eq!(diagnostics[0].message, umbrella);
+            let secondary = diagnostics.get(1).map(|entry| entry.code);
+            if secondary != case.expected
+                || diagnostics.len() != 1 + usize::from(case.expected.is_some())
+            {
+                mismatches.push((case.label, secondary, case.expected));
+            }
+            let bounded = bootstrap_failure(&args, "base_free_compile_failed", umbrella.clone());
+            assert_eq!(bounded.report().errors().len(), 1);
+            assert_eq!(bounded.report().errors()[0].message, umbrella);
+        }
+        assert!(
+            mismatches.is_empty(),
+            "incorrect public Source resource diagnostics: {mismatches:?}"
+        );
+    }
+
     // The wall clock alone can collide when parallel tests hit the same
     // timer tick; a per-process sequence keeps the names unique.
     fn temp_nonce() -> String {

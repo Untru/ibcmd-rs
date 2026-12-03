@@ -137,6 +137,32 @@ mod tests {
     use anyhow::anyhow;
 
     #[test]
+    fn source_resource_cases_abort_stage_without_reclassifying_semantic_or_bounded_refusals() {
+        let resources = StageResources::source(&|| Ok(()));
+        let mut mismatches = Vec::new();
+        for case in crate::resource_diagnostics::test_cases::cases() {
+            let aborted = resources.classify::<()>(Err(case.error)).is_err();
+            if aborted != case.expected.is_some() {
+                mismatches.push(case.label);
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "incorrect Source stage classification: {mismatches:?}"
+        );
+        for case in crate::resource_diagnostics::test_cases::cases() {
+            assert!(
+                StageResources::bounded()
+                    .classify::<()>(Err(case.error))
+                    .unwrap()
+                    .is_err(),
+                "bounded stage changed: {}",
+                case.label
+            );
+        }
+    }
+
+    #[test]
     fn authored_stage_preserves_typed_resource_refusals_through_legacy_fallbacks() {
         let resources = StageResources::source(&|| Ok(()));
         let ordinary: Result<()> = Err(anyhow!("unrecognized semantic layout"));
