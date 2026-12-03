@@ -540,7 +540,23 @@ impl InformationRegister {
     ) -> Result<()> {
         let mut properties = Vec::new();
         let mut keys = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut unique = |name: &str| -> Result<()> {
+            ensure!(
+                names.insert(name.to_lowercase()),
+                "duplicate information register XDTO property {name:?}"
+            );
+            Ok(())
+        };
+        if self.periodic {
+            unique("Period")?;
+        }
+        if self.subordinate {
+            unique("Recorder")?;
+            unique("Active")?;
+        }
         for m in self.physical_members() {
+            unique(&m.header.name)?;
             let pattern = tables.expanded_pattern(&m.pattern)?;
             properties.push(register_property(&m.header.name, &pattern, false, refs)?);
             if m.kind == MemberKind::Dimension {
@@ -548,6 +564,7 @@ impl InformationRegister {
             }
         }
         for attribute in common.applying(&self.header.uuid) {
+            unique(&attribute.name)?;
             let property = register_property(
                 &attribute.name,
                 &tables.expanded_pattern(&attribute.pattern)?,

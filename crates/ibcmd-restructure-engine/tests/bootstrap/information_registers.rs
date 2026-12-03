@@ -10,6 +10,18 @@ pub(super) enum Mode {
     Types,
     Option,
     Shared,
+    Indexed,
+    Master,
+    PeriodicRecorder,
+    MultiRecorder,
+    MissingRecorder,
+    LobDimension,
+    ReservedProperty,
+    SharedCollision,
+    PeriodicOption,
+    RecorderOption,
+    NonBooleanOption,
+    OptionDimension,
 }
 
 pub(super) fn extend_source(
@@ -29,7 +41,16 @@ pub(super) fn extend_source(
     let mut children = String::new();
     let folder = public.join("InformationRegisters");
     let names = match mode {
-        Mode::Plain | Mode::Shared => vec!["CovTemplate".to_owned()],
+        Mode::Plain
+        | Mode::Shared
+        | Mode::Indexed
+        | Mode::Master
+        | Mode::LobDimension
+        | Mode::ReservedProperty
+        | Mode::SharedCollision => vec!["CovTemplate".to_owned()],
+        Mode::PeriodicRecorder | Mode::MultiRecorder | Mode::MissingRecorder => {
+            vec!["CovRsBeta".to_owned()]
+        }
         Mode::All => {
             let mut names = std::fs::read_dir(&folder)
                 .unwrap()
@@ -70,23 +91,106 @@ pub(super) fn extend_source(
         .into_iter()
         .map(str::to_owned)
         .collect(),
-        Mode::Option => vec!["CovNetworkOptions".to_owned()],
+        Mode::Option
+        | Mode::PeriodicOption
+        | Mode::RecorderOption
+        | Mode::NonBooleanOption
+        | Mode::OptionDimension => {
+            vec!["CovNetworkOptions".to_owned()]
+        }
     };
     for name in names {
         children.push_str(&format!(
             "<InformationRegister>{name}</InformationRegister>"
         ));
+        let mut xml = std::fs::read_to_string(folder.join(format!("{name}.xml"))).unwrap();
+        match mode {
+            Mode::Indexed => {
+                xml = xml.replace(
+                    "<Indexing>DontIndex</Indexing>",
+                    "<Indexing>Index</Indexing>",
+                )
+            }
+            Mode::Master => xml = xml.replace("<Master>false</Master>", "<Master>true</Master>"),
+            Mode::PeriodicRecorder | Mode::PeriodicOption | Mode::ReservedProperty => {
+                xml = xml.replace(
+                    "<InformationRegisterPeriodicity>Nonperiodical",
+                    "<InformationRegisterPeriodicity>Day",
+                )
+            }
+            Mode::RecorderOption => {
+                xml = xml.replace("<WriteMode>Independent", "<WriteMode>RecorderSubordinate")
+            }
+            Mode::LobDimension => {
+                xml = xml.replace("<v8:Length>10</v8:Length>", "<v8:Length>0</v8:Length>")
+            }
+            Mode::SharedCollision => {
+                xml = xml.replace("<Name>CovDimension</Name>", "<Name>CovAutoUse_Use</Name>")
+            }
+            Mode::NonBooleanOption => {
+                xml = xml.replace(
+                    "<v8:Type>xs:boolean</v8:Type>",
+                    "<v8:Type>xs:string</v8:Type>",
+                )
+            }
+            _ => {}
+        }
+        if mode == Mode::ReservedProperty {
+            xml = xml.replace("<Name>CovDimension</Name>", "<Name>Period</Name>");
+        }
+        if matches!(mode, Mode::PeriodicOption | Mode::RecorderOption) {
+            xml = xml
+                .replace(
+                    "<MainFilter>true</MainFilter>",
+                    "<MainFilter>false</MainFilter>",
+                )
+                .replace(
+                    "<DenyIncompleteValues>false</DenyIncompleteValues>",
+                    "<DenyIncompleteValues>true</DenyIncompleteValues>",
+                );
+        }
         files.push((
             source.join(format!("InformationRegisters/{name}.xml")),
-            Arc::new(std::fs::read(folder.join(format!("{name}.xml"))).unwrap()),
+            Arc::new(xml.into_bytes()),
         ));
     }
-    if matches!(mode, Mode::Recorders | Mode::All) {
+    if matches!(
+        mode,
+        Mode::Recorders
+            | Mode::All
+            | Mode::PeriodicRecorder
+            | Mode::MultiRecorder
+            | Mode::RecorderOption
+    ) {
         children.push_str("<Document>CovRsRecorder</Document>");
+        let mut xml = std::fs::read_to_string(public.join("Documents/CovRsRecorder.xml")).unwrap();
+        if matches!(
+            mode,
+            Mode::PeriodicRecorder | Mode::MultiRecorder | Mode::RecorderOption
+        ) {
+            xml = xml.replace(
+                "<xr:Item xsi:type=\"xr:MDObjectRef\">InformationRegister.CovRsDelta</xr:Item>",
+                "",
+            );
+            if mode == Mode::RecorderOption {
+                xml = xml.replace(
+                    "InformationRegister.CovRsBeta",
+                    "InformationRegister.CovNetworkOptions",
+                );
+            }
+        }
         files.push((
             source.join("Documents/CovRsRecorder.xml"),
-            Arc::new(std::fs::read(public.join("Documents/CovRsRecorder.xml")).unwrap()),
+            Arc::new(xml.into_bytes()),
         ));
+    }
+    if mode == Mode::MultiRecorder {
+        let (_, body) = files
+            .iter_mut()
+            .find(|(path, _)| path == &source.join("Documents/CovTemplate.xml"))
+            .unwrap();
+        let xml=String::from_utf8(body.as_ref().clone()).unwrap().replace("<RegisterRecords/>","<RegisterRecords><xr:Item xsi:type=\"xr:MDObjectRef\">InformationRegister.CovRsBeta</xr:Item></RegisterRecords>");
+        *body = Arc::new(xml.into_bytes());
     }
     if matches!(mode, Mode::Types | Mode::All) {
         children.push_str("<DefinedType>CovResourceType</DefinedType>");
@@ -150,14 +254,28 @@ pub(super) fn extend_source(
             ));
         }
     }
-    if mode == Mode::Option {
-        let xml = std::fs::read_to_string(public.join("FunctionalOptions/CovNetworkOption.xml"))
-            .unwrap()
-            .replace("Catalog.CovNetworkAlpha", "Catalog.CovTemplate")
-            .replace(
-                "<xr:Object>Catalog.CovNetworkConsumer.Attribute.Mixed</xr:Object>",
-                "",
+    if matches!(
+        mode,
+        Mode::Option
+            | Mode::PeriodicOption
+            | Mode::RecorderOption
+            | Mode::NonBooleanOption
+            | Mode::OptionDimension
+    ) {
+        let mut xml =
+            std::fs::read_to_string(public.join("FunctionalOptions/CovNetworkOption.xml"))
+                .unwrap()
+                .replace("Catalog.CovNetworkAlpha", "Catalog.CovTemplate")
+                .replace(
+                    "<xr:Object>Catalog.CovNetworkConsumer.Attribute.Mixed</xr:Object>",
+                    "",
+                );
+        if mode == Mode::OptionDimension {
+            xml = xml.replace(
+                "InformationRegister.CovNetworkOptions.Resource.Enabled",
+                "InformationRegister.CovNetworkOptions.Dimension.CovDimension",
             );
+        }
         children.push_str("<FunctionalOption>CovNetworkOption</FunctionalOption>");
         files.push((
             source.join("FunctionalOptions/CovNetworkOption.xml"),
@@ -182,6 +300,8 @@ fn initial_information_registers_cover_plain_members_periodic_totals_and_recorde
             Mode::Types,
             Mode::Option,
             Mode::Shared,
+            Mode::PeriodicOption,
+            Mode::RecorderOption,
         ] {
             let mixed = mode != Mode::Plain;
             let input = member_source_input(
@@ -361,4 +481,75 @@ fn initial_information_registers_cover_plain_members_periodic_totals_and_recorde
         "initial register refusal: {}",
         failures.join("; ")
     );
+}
+
+#[test]
+fn register_metadata_with_unmeasured_or_ambiguous_physical_effects_is_refused() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (mode, expected) in [
+            (Mode::Indexed, "indexed information register member"),
+            (Mode::Master, "master information register dimension"),
+            (
+                Mode::PeriodicRecorder,
+                "unmeasured periodical recorder register",
+            ),
+            (
+                Mode::MultiRecorder,
+                "recorder membership has no measured physical layout",
+            ),
+            (
+                Mode::MissingRecorder,
+                "recorder membership has no measured physical layout",
+            ),
+            (
+                Mode::LobDimension,
+                "information register dimension physical key",
+            ),
+            (
+                Mode::ReservedProperty,
+                "duplicate information register XDTO property",
+            ),
+            (
+                Mode::SharedCollision,
+                "duplicate information register XDTO property",
+            ),
+            (
+                Mode::NonBooleanOption,
+                "functional option requires a boolean store",
+            ),
+            (
+                Mode::OptionDimension,
+                "functional option location has no represented physical store",
+            ),
+        ] {
+            let mixed = matches!(
+                mode,
+                Mode::MultiRecorder | Mode::NonBooleanOption | Mode::OptionDimension
+            );
+            let input = member_source_input(
+                profile,
+                false,
+                mixed.then_some(1),
+                mixed,
+                MemberSource {
+                    information_registers: Some(mode),
+                    common_attributes: (mode == Mode::SharedCollision)
+                        .then_some(common_attributes::Mode::Automatic),
+                    ..Default::default()
+                },
+            );
+            let error = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{profile:?}/{mode:?}: {error:#}"
+            );
+        }
+    }
 }
