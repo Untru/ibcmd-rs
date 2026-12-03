@@ -72,6 +72,19 @@ contracts SHALL remain separate and retain their declared behavior.
 - **THEN** Source policy reaches intake, compilation, materialization and readback
 - **AND** complete content and atomic publication are verified with the same codecs
 
+#### Scenario: Main base-free infobase import preserves complete high-expansion text
+
+- **GIVEN** supported main configuration metadata with a complete valid raw
+  TextDocument exceeding the former codec expansion quota, and a disposable
+  empty File/PostgreSQL/MSSQL infobase
+- **WHEN** ordinary configuration import compiles and independently verifies
+  the full base-free stage with the existing compiler
+- **THEN** its adapter selects Source policy, retains all exact stored rows and
+  complete text and publishes through the existing protected backend route
+- **AND** corrupt or cancelled input leaves the previous stage and backup
+  unchanged, while an explicitly bounded compatibility call still refuses
+  its declared quota.
+
 #### Scenario: Corrupt or cancelled public load preserves the previous stage
 
 - **GIVEN** an existing target and previous stage or output

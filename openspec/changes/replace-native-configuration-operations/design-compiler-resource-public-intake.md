@@ -268,6 +268,42 @@ A actual >512 MiB compiler proof remains a dependency; do not claim public
 
 Measured component receipt: [ordinary base-free bootstrap Source policy](evidence/public-base-free-bootstrap-source-policy.md).
 
+## B2.3: ordinary main configuration base-free database staging
+
+The live File and PostgreSQL `infobase config import` routes share
+`file_infobase::plan_stage_on_target` and currently call the compatibility
+`base_free_entries`. MSSQL `stage_source_objects_base_free` (also used by
+ordinary `infobase config import`) separately invokes bounded
+`prepare_empty_stage`. Both miss the already reviewed Source family/codec
+behavior in B2.2.
+
+Select Source explicitly for these normal whole-configuration base-free
+adapters in portable builds. Reuse the existing checked stage resource
+context, exact row inventory, duplicate checks, sorted File/PG entries,
+original MSSQL row order, native multipart representation and existing
+strict export/readback guard. Propagate cancellation before any stage
+publication; do not reclassify resource failure as a semantic compiler
+fallback. Keep the bounded compatibility entrypoints and research-only
+oracle route separate.
+
+The actual high-expansion TextDocument from B2.2 is a compact RED witness:
+the previous File/PG shared planner and MSSQL script-only path reject its
+complete valid bytes in the bounded raw codec inverse. The lasting public
+tests create two own disposable File targets for both selected runtimes and
+stage/read back the complete text, then apply/export and repeat. A separate
+MSSQL script-only run uses the actual bulk writer with strict verification
+and independently reads its complete BCP payload. Live SQL acceptance is
+separate and must use fresh owned targets. Negative controls retain the
+previous database stage/backup and existing output on late malformed source;
+bounded codec tests keep their existing ratio refusal. No >512 MiB source
+or large new laboratory cache is necessary for this measured witness.
+
+This slice removes the implicit ResourcePolicy selection at those exact
+base-free source adapters; it does not lift semantic encoder limits, make
+all existing BTreeMap/listing allocations fallible, change partial/selected
+import or enable existing-base CF overlay, CFE/EPF/ERF or export frontiers.
+Do not claim the entire compiler resource policy complete based on B2.3.
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index

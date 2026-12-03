@@ -183,7 +183,10 @@ and `verify-change` / `review-change` to each integrated increment.
   [Multiple native EDS owners](evidence/initial-multiple-nested-eds-owners-20261203.md):
   complete DBNames, NamesTables, XDTO and 12 owner streams on both profiles
   match in the permanent initial planner test and all four live File XML/CF
-  cycles. Expanded SQL replay and existing-state mutation evidence remain open.
+  cycles. [Existing File source and stage lifecycle](evidence/nested-eds-existing-change-red-20261203.md)
+  passes eight exact retained-stage controls plus both previously refused
+  original XML appended-field cycles. Expanded SQL replay and other existing
+  metadata mutations remain open.
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.
@@ -254,6 +257,11 @@ and `verify-change` / `review-change` to each integrated increment.
   Proposal: [compiler resource policy](design-compiler-resource-policy.md).
   Public slices: [intake/publication B](design-compiler-resource-public-intake.md).
   B1 component evidence: [normal CF-load Source intake](evidence/cf-load-source-resource-policy.md).
+- [ ] 6d-B2.3. Select the reviewed Source stage resource policy in ordinary
+  main base-free database imports (File/PostgreSQL shared planner and MSSQL
+  bulk stage). Prove the real high-expansion TextDocument path with strict
+  stage verification, complete packed/decoded readback and unchanged
+  refusal controls; prove live owned SQL separately.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and
