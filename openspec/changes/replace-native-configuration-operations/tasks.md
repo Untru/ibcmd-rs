@@ -208,6 +208,13 @@ and `verify-change` / `review-change` to each integrated increment.
   uses checked reservations. Both formats and policies passed 45 tests and
   independent review; measured fragmented indexing improved 21–24%.
   Evidence: [fallible V8 claims](evidence/v8-fallible-claim-index.md).
+- [ ] 6f. Implement HelpSearch file codecs, initial document extraction and
+  language-specific native lexical semantics. Bind document fingerprints to
+  staged help version identities, validate complete range/varint structure,
+  compare actual native Docs/Vocabulary/Postings, preserve the partial update
+  and transaction/recovery boundaries, and prove search behavior without
+  the platform. Empty-index generation has a measured initial implementation;
+  populated indexes and complete linguistic/incremental acceptance remain open.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

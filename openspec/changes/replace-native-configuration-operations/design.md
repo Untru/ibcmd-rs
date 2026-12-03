@@ -591,6 +591,31 @@ NameTables and inverse Task property map, plus the XDTO reference and
 object phases. Keep unsupported member, numbering and body variants
 closed pending direct native evidence.
 
+## HelpSearch files
+
+First and subsequent HelpSearch publication must not copy native index files
+or rely on an installed platform. Separate the stored three-stream format
+from the lexical analyzer: measured native document identities contain the
+little-endian staged help version UUID followed by four zero bytes; document
+IDs are ordered; Docs and Vocabulary are UTF-16LE CRLF records; Vocabulary
+ranges partition the raw binary Postings payload; postings contain canonical
+big-endian seven-bit varints for document IDs, **byte length** of each
+position stream, and delta-encoded positions. The Docs numeric field is the
+maximum number of occurrences of any indexed term in that document. All
+arithmetic and parsing must derive bounds from the representation, not a
+fixed input-size policy.
+
+Native index analysis includes HTML textual content and explicit title,
+language-specific page availability, metadata fallback titles, and linguistic
+word-form expansion. Implement the storage codec independently of linguistic
+rules so the same representation can be verified for all backends. Measure
+the lexical and title rules on both target profiles; do not interpret an
+exact storage codec or literal vocabulary as proof of morphological-search
+equivalence. Empty indexes are generated only for the evidenced trigger,
+not as a substitute for the contents of a help document. Keep incomplete
+linguistic and incremental/recovery obligations explicit until actual
+native-free search and complete publication have been proved.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed
