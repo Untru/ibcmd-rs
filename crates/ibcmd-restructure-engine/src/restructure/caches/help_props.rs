@@ -246,6 +246,25 @@ impl HelpProps {
         })
     }
 
+    /// Account charts expose the quick-choice property only when enabled,
+    /// followed by the actual generated reference identity.
+    pub fn account_chart_entry(facts: &ObjectFacts) -> Result<Entry> {
+        let mut props = Vec::new();
+        match facts.number("QuickChoice")? {
+            0 => {}
+            1 => props.push((
+                "10".into(),
+                Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+            )),
+            _ => bail!("invalid account chart QuickChoice flag"),
+        }
+        props.push(ref_type_property(facts)?);
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
     /// The entry of a document as the platform writes it, without property 24: `19` the `Posting`
     /// code, `20` the `RealTimePosting` code, `0` the help reference, `3` the `Ref` type
     /// (measured on all 25 documents of the БСП corpus).

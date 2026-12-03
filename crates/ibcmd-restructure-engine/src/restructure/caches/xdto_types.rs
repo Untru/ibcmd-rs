@@ -28,6 +28,7 @@ use crate::restructure::names::{deflate, inflate};
 use ibcmd_1c_text::{escape_xml_text, platform_base64_token};
 use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
 use ibcmd_restructure::descriptor::LineNumberLength;
+use ibcmd_restructure::schema::account_chart_layout as account_layout;
 use ibcmd_restructure::schema::characteristic_chart_layout as chart_layout;
 
 const PREFIX: &str = "{2,1,\r\n{\r\n";
@@ -846,6 +847,7 @@ pub enum Family {
     Document,
     ExchangePlan,
     CharacteristicChart,
+    AccountChart,
 }
 
 impl Family {
@@ -855,6 +857,7 @@ impl Family {
             Family::Document => "DocumentRef",
             Family::ExchangePlan => "ExchangePlanRef",
             Family::CharacteristicChart => chart_layout::REFERENCE_XDTO,
+            Family::AccountChart => account_layout::REFERENCE_XDTO,
         }
     }
 
@@ -864,6 +867,7 @@ impl Family {
             Family::Document => "DocumentObject",
             Family::ExchangePlan => "ExchangePlanObject",
             Family::CharacteristicChart => chart_layout::OBJECT_XDTO,
+            Family::AccountChart => account_layout::OBJECT_XDTO,
         }
     }
 
@@ -873,6 +877,7 @@ impl Family {
             Family::Document => "DocumentTabularSectionRow",
             Family::ExchangePlan => "ExchangePlanTabularSectionRow",
             Family::CharacteristicChart => chart_layout::SECTION_ROW_XDTO,
+            Family::AccountChart => account_layout::SECTION_ROW_XDTO,
         }
     }
 }
@@ -897,6 +902,25 @@ pub fn characteristic_chart_standard_properties(name: &str, hierarchical: bool) 
             }
             XdtoPropertyKind::TypeDescription => {
                 core_property(property.name, "TypeDescription", property.optional)
+            }
+        })
+        .collect()
+}
+
+pub fn account_chart_standard_properties(name: &str, ordered: bool) -> Vec<String> {
+    use account_layout::XdtoKind;
+    let reference_type = format!("{}.{name}", account_layout::REFERENCE_XDTO);
+    account_layout::STANDARD_XDTO_PROPERTIES
+        .iter()
+        .filter(|property| ordered || !property.ordered_only)
+        .map(|property| match property.kind {
+            XdtoKind::Boolean => primitive_property(property.name, "xs:boolean", property.optional),
+            XdtoKind::String => primitive_property(property.name, "xs:string", property.optional),
+            XdtoKind::OwnReference => {
+                reference_property(property.name, &reference_type, property.optional)
+            }
+            XdtoKind::AccountType => {
+                namespaced_property(property.name, "AccountType", ENTERPRISE, property.optional)
             }
         })
         .collect()
@@ -964,6 +988,17 @@ pub fn reference_property(name: &str, type_name: &str, lower_bound_zero: bool) -
 
 /// A property of the enterprise core type library.
 fn core_property(name: &str, type_name: &str, lower_bound_zero: bool) -> String {
+    namespaced_property(name, type_name, CORE, lower_bound_zero)
+}
+
+/// One typed property in a measured built-in namespace. The core and
+/// enterprise libraries share the same native XML framing.
+fn namespaced_property(
+    name: &str,
+    type_name: &str,
+    namespace: &str,
+    lower_bound_zero: bool,
+) -> String {
     let lower = if lower_bound_zero {
         " lowerBound=\"0\""
     } else {
@@ -971,7 +1006,7 @@ fn core_property(name: &str, type_name: &str, lower_bound_zero: bool) -> String 
     };
     let name = escape_xml_text(name);
     format!(
-        "\t\t\t<property xmlns:d4p1=\"{CORE}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
+        "\t\t\t<property xmlns:d4p1=\"{namespace}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
     )
 }
 

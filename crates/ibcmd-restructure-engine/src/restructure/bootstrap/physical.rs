@@ -63,6 +63,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub information_registers: &'a [super::information_registers::InformationRegister],
     pub accumulation_registers: &'a [super::accumulation_registers::AccumulationRegister],
     pub characteristic_charts: &'a [super::characteristic_charts::Chart],
+    pub account_charts: &'a [super::account_charts::AccountChart],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -175,6 +176,7 @@ pub(super) fn build(
         information_registers,
         accumulation_registers,
         characteristic_charts,
+        account_charts,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -238,7 +240,8 @@ pub(super) fn build(
                             .any(|owner| owner.header.uuid == *id)
                         || characteristic_charts
                             .iter()
-                            .any(|owner| owner.facts.uuid == *id)),
+                            .any(|owner| owner.facts.uuid == *id)
+                        || account_charts.iter().any(|owner| owner.facts.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
@@ -257,6 +260,9 @@ pub(super) fn build(
     for chart in characteristic_charts {
         chart.bind(&common)?;
     }
+    for chart in account_charts {
+        chart.bind(&common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
@@ -264,6 +270,7 @@ pub(super) fn build(
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
         && characteristic_charts.is_empty()
+        && account_charts.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -520,6 +527,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
         .and_then(|count| count.checked_add(characteristic_charts.len()))
+        .and_then(|count| count.checked_add(account_charts.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -537,6 +545,9 @@ pub(super) fn build(
     // incremental creation allocator has a separate, retained contract.
     for exchange in exchange_plans {
         running.allocate(&exchange.facts.uuid, NODE_KIND)?;
+    }
+    for chart in account_charts {
+        chart.allocate_main(&mut running)?;
     }
     for item in &created {
         running.allocate(&item.uuid, item.kind.table_kind())?;
@@ -603,6 +614,9 @@ pub(super) fn build(
     }
     if pending_external_parameters {
         allocate_external_parameters(&mut running)?;
+    }
+    for chart in account_charts {
+        chart.require_existing_shared_names(&running.names_after, &common)?;
     }
     for journal in journals {
         journal.allocate(&mut running, &common)?;
@@ -726,6 +740,9 @@ pub(super) fn build(
     }
     for sequence in sequences {
         sequence.append_names(&running.names_after, &mut table_names)?;
+    }
+    for chart in account_charts {
+        chart.append_names(&running.names_after, &mut table_names)?;
     }
     for exchange in exchange_plans {
         let facts = &exchange.facts;
@@ -855,6 +872,15 @@ pub(super) fn build(
     )?;
     append_bot_queues(bots, &running.names_after, &mut schema, &mut tables)?;
     let mut initial_rows = Vec::new();
+    for chart in account_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     for exchange in exchange_plans {
         let number = running
             .names_after
@@ -972,6 +998,17 @@ pub(super) fn build(
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
     let refs = RefNames::build(&table_names);
+    for chart in account_charts {
+        xdto.push(chart.xdto(&common, &refs)?);
+    }
+    super::account_charts::append_caches(
+        account_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
     let exchange_section = if !exchange_plans.is_empty() {
         service.insert(
             ibcmd_restructure::service_cache::CACHE_C77BC206,
