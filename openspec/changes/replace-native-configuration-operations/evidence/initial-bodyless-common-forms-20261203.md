@@ -33,11 +33,22 @@ body and unrepresented present ordinary body.
 | Native readback XML files on final independent publication copies | 238 / 238 |
 | Live PG/MSSQL composed rehearse, apply, repeat and guarded recovery | 4 / 4 |
 | Bootstrap test binary | 122 / 122 |
+| CommonForm-specific test binary | 24 / 24 |
+| Scoped xtask check after the inventory regression correction | 4 / 4 |
 
 The reviewer independently returned APPROVE, reran all six read-only
 native comparisons byte-identically, ran the 122-test bootstrap binary,
 checked the six actual File reports and passed the architecture policy
 guard without new allowances.
+
+The full affected suite exposed its previous assumption that every
+managed declaration necessarily has a body. Native first-publication
+controls disprove that assumption. The reviewed test-only follow-up
+`7c044a4e530258bd1d27e6823df3227096e9bc80` preserves the refusal when
+`versions` still lists a missing body and asserts exact sixteen SI
+payloads when the inventory consistently omits it. It passed all 24
+CommonForm-specific tests and independent re-review; no production
+admission change or test suppression was necessary.
 
 SQL controls used native PostgreSQL staging and verified synthetic native
 File ConfigSave staging on MSSQL, not end-to-end SQL XML import
