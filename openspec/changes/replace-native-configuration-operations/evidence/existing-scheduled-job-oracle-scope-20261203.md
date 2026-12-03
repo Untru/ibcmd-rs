@@ -69,3 +69,42 @@ No native process or new laboratory directory was created for this read-only
 comparison. The separate existing-state oracle is outstanding; only then
 extend the shared typed job descriptor and application-record plan across
 File/PostgreSQL/MSSQL. Existing job and data preservation remain mandatory.
+
+## Prepared first-phase driver
+
+`tools/native-existing-scheduledjob-oracle.py` pins the above three manifests,
+both native executable hashes, and the historical read-only physical File
+reader. It checks each complete donor source tree, applied database and raw
+snapshot before deriving a single job-descriptor edit. The five independent
+cases per profile are multiline description/key, textshape description,
+retry count/period, predefined off, and ordinary to disabled predefined.
+Unlike separate first applies, each case stages and applies against its own
+copy of the exact previously applied database. The command preserves the
+full before/staged/applied/repeat images and rows locally, reports job row
+identity and per-cell hashes, table/definition hashes, service row hashes,
+command receipts and complete output-tree hashes. It rechecks the original
+controls and edited input after the execution; an unreadable relation is
+not represented as zero rows.
+
+```powershell
+python -B tools/native-existing-scheduledjob-oracle.py `
+  --lab-root $lab --native27 $native27 --native85 $native85
+# Add --execute only when the read-only preflight is eligible.
+# Optional repeatable --profile and --case select independent measurements.
+```
+
+The read-only preflight succeeded for all ten source edits and verified the
+exact binary identities. The snapshot census on the two original controls
+read 71 table definitions and one job relation per profile. Same-snapshot
+comparison found no differences; the independent multiline controls compare
+as different job instances, which is why they are not a same-stage oracle.
+No native execution was attempted. The previously measured 805.7 MB runtime
+caches drive a conservative **1.5 GiB allowance for each new profile cache**
+and 64 MiB per selected case, all in addition to the existing 15 GiB reserve.
+The 10-case budget was 3,892,314,112 bytes and the preflight had free space
+16,178,667,520 bytes: it correctly reported `eligible: false`. All new caches
+and observations will be retained on F; none is shared with a previous run.
+This is a driver for the uncustomized first phase only. Runtime-overridden
+instances, schedule body changes, additions/removals/rename, unrelated
+populated relations, malformed stage refusal and SQL are still separate
+required evidence.

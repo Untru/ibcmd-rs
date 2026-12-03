@@ -363,6 +363,30 @@ clean-room CommonModule, exports the canonical tree, edits only its BSL,
 then checks the full staged template, applies, compares both module and
 template bytes and repeats. Both selected platform profiles are required.
 
+## B2.6: ordinary main CF load and infobase configuration save
+
+Select Source for the normal public `infobase config save` adapter on all
+three backends, while retaining bounded compatibility for the historical
+row-source/research function. Validate selected stored rows, complete native
+frames, ordered headers and output reopen before publishing. Preserve the
+existing ordinary Main/Database selection, output alias refusal, overwrite
+behavior, exact source/backup invariants and cancellation. A File integration
+test on both profiles shall save a high-expansion staged body, apply, save the
+active body, stage a second edit, and verify that `--db` still saves the prior
+active rows. Compare every selected packed part and logical archive entry.
+
+Select Source for public `cf load --base` only when checked native archive
+identity provides affirmative main-configuration proof (`root`, its named
+Configuration descriptor, `version`, `versions`). Keep external carriers,
+unmeasured layouts and explicit compatibility APIs bounded; do not infer
+archive kind from an extension or resource failure, and do not fall back
+after a typed interruption/allocation error. Check the full retained and
+changed row graph, native header preservation, and failure-before-publication
+with high-expansion module-only and compiled edits in Format15 and Format16.
+Index/sidecar publication must also preserve the old bound index and output
+state on any Source resource or publication failure. Live SQL save acceptance
+and other distinct source frontiers remain required.
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index

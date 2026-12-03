@@ -55,6 +55,9 @@
   [design](design-extension-create.md). The pure descriptor graph now
   matches all eighteen measured native roots and roles after the explicit
   identity/name/footer normalization; [evidence](evidence/native-extension-create-descriptors-20261203.md).
+  [Owned lifecycle oracle plan](evidence/extension-lifecycle-oracle-plan-20261203.md)
+  binds the 36 exact backend/profile/purpose probe cases; actual native
+  acceptance and production lifecycle publication remain open.
 - [ ] 7-extension-update. Implement measured local active-registry flag and
   named security-profile mutations, exact native physical epoch transitions,
   atomic File/PG/MSSQL protection and precommit readback. Prove current and
@@ -205,8 +208,13 @@ and `verify-change` / `review-change` to each integrated increment.
   [source intake](evidence/existing-role-source-intake-20261203.md) and
   [stage guard](evidence/role-stage-source-guard-20261203.md) cover both
   profiles; the [exact File donor replay](evidence/role-existing-file-replay-plan-20261203.md)
-  is prepared but needs its disk reserve. Native existing membership changes
+  is prepared subject to its disk reserve. The [own File CLI lifecycle](evidence/role-existing-file-cli-regression-20261203.md)
+  passes both profiles, including unchanged data and malformed reference refusal.
+  Native existing membership changes
   remain open in [the Role structural matrix](evidence/role-structural-oracle-plan-20261203.md).
+  Existing Style body changes have [typed admission and both File CLI proofs](evidence/existing-style-copy-admission-20261203.md),
+  including exact retained dependency and selected SQL guard; same-stage
+  native and actual SQL execution remain open.
   Existing ScheduledJob lifecycle remains open: exact independent native
   first controls isolate the descriptor and runtime-instance differences.
   [Existing job oracle scope](evidence/existing-scheduled-job-oracle-scope-20261203.md)
@@ -312,6 +320,15 @@ and `verify-change` / `review-change` to each integrated increment.
   [Module overlay evidence](evidence/main-source-overlay-b25-20261203.md):
   both profile File cycles now pass, with exact native-frame and version
   control tests. Live SQL and specialized full compiler acceptance stay open.
+- [ ] 6d-B2.6. Select explicit Source resources in ordinary main CF load
+  over a positively identified main archive and in normal configuration
+  save on File/PostgreSQL/MSSQL. Prove retained high-expansion rows, native
+  framing and failure atomicity; keep bounded external/research and explicit
+  compatibility routes unaffected. [Direct CF-load evidence](evidence/public-cf-load-main-source-policy-20261203.md)
+  passes generated Format15/16 carrier checks, whole row and source roundtrip
+  and native archive kind witnesses. [Config-save evidence](evidence/public-config-save-source-policy-20261203.md)
+  covers the two exact File runtime profiles; live SQL, remaining resource
+  frontiers and the full integration gate stay open.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and
