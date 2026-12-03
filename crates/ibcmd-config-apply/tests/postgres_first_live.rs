@@ -764,6 +764,7 @@ fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
     };
     let rehearsal = postgres_apply::apply(&client, &options)?;
     ensure!(rehearsal.rehearsal && !rehearsal.executed && !rehearsal.nothing_to_apply);
+    ensure!(!rehearsal.preserved_platform_state.is_empty());
     ensure!(client.with_session(read)?.fingerprint()? == before);
     ensure!(postgres_apply::recover(&client, rehearsal.recovery_dir.as_ref().unwrap()).is_err());
 
@@ -790,6 +791,7 @@ fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
 
     let applied = postgres_apply::apply(&client, &options)?;
     ensure!(applied.executed && !applied.nothing_to_apply);
+    ensure!(applied.preserved_platform_state == rehearsal.preserved_platform_state);
     let output = client.with_session(read)?;
     ensure!(output.staged.is_empty() && !output.active.is_empty());
     output.validate()?;

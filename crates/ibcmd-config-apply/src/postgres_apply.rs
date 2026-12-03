@@ -47,6 +47,7 @@ pub struct Report {
     pub rebuilt_tables: usize,
     pub recovery_dir: Option<PathBuf>,
     pub warnings: Vec<String>,
+    pub preserved_platform_state: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retained_generation: Option<String>,
 }
@@ -119,6 +120,7 @@ fn attempt(
         rebuilt_tables: 0,
         recovery_dir: None,
         warnings: Vec::new(),
+        preserved_platform_state: Vec::new(),
         retained_generation: None,
     };
     if report.nothing_to_apply {
@@ -327,6 +329,11 @@ fn attempt(
     report.params_rows = plan.output().params.len();
     report.files_rows = plan.output().files.len();
     report.warnings = plan.warnings().to_vec();
+    report.preserved_platform_state = plan
+        .preserved_platform_state()
+        .iter()
+        .map(|state| (*state).to_owned())
+        .collect();
     if options.rehearse {
         drop(transaction);
     } else {
