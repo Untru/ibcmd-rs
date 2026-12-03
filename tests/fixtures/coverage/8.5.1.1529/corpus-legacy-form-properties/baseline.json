@@ -1,10 +1,16 @@
 {
   "equal": [
+    "CovLegacyButtonTextColorPalette",
     "CovLegacyChildrenAlign",
     "CovLegacyGroupTitleFont",
+    "CovLegacyLabelDecorationBackColorPalette",
+    "CovLegacyLabelDecorationTextColorPalette",
     "CovLegacyLabelDecorationTitleLevel2",
+    "CovLegacyLabelFieldTextColorPalette",
     "CovLegacyLabelFieldTitleLevel4",
+    "CovLegacyPictureDecorationPictureColorPalette",
     "CovLegacyPropertyTemplate",
+    "CovLegacyUsualGroupBackColorPalette",
     "CovLegacyUsualGroupTitleLevel2",
     "CovLegacyVerticalSingle",
     "configuration"

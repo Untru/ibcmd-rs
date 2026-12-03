@@ -1,10 +1,37 @@
 //! Palette namespace lexical policy for XML exported to older source dialects.
 
-use crate::node::{AttributeKind, XmlElement, XmlNode};
+use crate::node::{Attribute, AttributeKind, XmlDocument, XmlElement, XmlNode};
 use crate::{LexicalPolicy, XmlReader, XmlWriter};
 
 const PALETTE_URI: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
 const DECLARATION: &str = " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"";
+
+/// The 2.21 metadata writer adds this default root declaration. Only add it
+/// to an input when no lexical or decoded use or alternate binding exists;
+/// never reinterpret an unbound or foreign palette value.
+pub(crate) fn add_missing_unused_root_palette(document: &XmlDocument) -> Option<XmlElement> {
+    fn has_binding(element: &XmlElement) -> bool {
+        element
+            .attributes()
+            .iter()
+            .any(|a| matches!(a.kind(), AttributeKind::Namespace(Some(prefix)) if prefix == "pal"))
+            || element
+                .children()
+                .iter()
+                .any(|n| matches!(n, XmlNode::Element(child) if has_binding(child)))
+    }
+    let root = document.root();
+    if has_binding(root)
+        || element_uses_palette(root)
+        || nodes_use_palette(document.before_root())
+        || nodes_use_palette(document.after_root())
+    {
+        return None;
+    }
+    let mut attributes = root.attributes().to_vec();
+    attributes.push(Attribute::namespace(Some("pal".into()), PALETTE_URI));
+    Some(root.rewritten(attributes, root.children().to_vec(), None))
+}
 
 /// Drops only the exact palette declaration emitted by newer native writers,
 /// and only when the validated XML has no possible use of its `pal:` prefix.

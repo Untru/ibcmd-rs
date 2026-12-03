@@ -1,0 +1,17 @@
+{
+  "equal": [
+    "CovNestedEDS",
+    "CovNestedEDS_BinaryUUID",
+    "CovNestedEDS_CubeDimension",
+    "CovNestedEDS_CubeResources",
+    "CovNestedEDS_Full",
+    "CovNestedEDS_MultiKeyObject",
+    "CovNestedEDS_MultiKeyRecord",
+    "CovNestedEDS_OlapNondefault",
+    "CovNestedEDS_PrimitiveColumns",
+    "CovNestedEDS_TableObject",
+    "CovNestedEDS_TableRecord",
+    "CovNestedEDS_ZeroKeyObject",
+    "configuration"
+  ]
+}

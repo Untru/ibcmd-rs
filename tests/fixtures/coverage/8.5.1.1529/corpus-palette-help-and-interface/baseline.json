@@ -1,5 +1,7 @@
 {
   "equal": [
-    "CovPaletteStyleTemplate"
+    "CovPaletteStyleTemplate",
+    "CovPaletteViolet",
+    "configuration"
   ]
 }

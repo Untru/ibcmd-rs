@@ -598,6 +598,12 @@ impl TreeComparer {
         .ok()
     }
 
+    fn native_expected(&self, relative: &str, source: &[u8]) -> Option<Vec<u8>> {
+        self.native_dcs_expected(relative, source).or_else(|| {
+            ibcmd_xml::external_data_source_import::normalize_eds_child_import(relative, source)
+        })
+    }
+
     /// The path of a produced file relative to the output root, `/`-separated.
     fn relative(&self, path: &Path) -> Option<String> {
         let relative = path.strip_prefix(&self.output_root).ok()?;
@@ -655,26 +661,34 @@ impl FileSink for TreeComparer {
                 sha256: Some(known),
             }) if *known == sha256_hex(bytes) => {
                 // Even byte-identical results must not carry a known
-                // noncanonical DCS spelling into the staged export. The
+                // noncanonical native spelling into the staged export. The
                 // digest already binds `bytes` to the source, so no reopen.
-                self.native_dcs_expected(&relative, bytes)
+                self.native_expected(&relative, bytes)
                     .and_then(|expected| compare_content(&relative, bytes, &expected))
                     .map(|leaves| Difference::Changed { leaves })
             }
-            Some(_) => {
+            Some(file) => {
                 let tree_path = relative
                     .split('/')
                     .fold(self.tree_root.clone(), |path, part| path.join(part));
                 let tree_bytes = fs::read(&tree_path)
                     .with_context(|| format!("failed to read {}", tree_path.display()))?;
-                // Only DCS schema Template.xml inputs can be normalized by
-                // the configuration's measured native import policy. The
-                // actual staged export is never rewritten for comparison.
-                let canonical_dcs = self.native_dcs_expected(&relative, &tree_bytes);
+                if let Some(known) = &file.sha256 {
+                    anyhow::ensure!(
+                        *known == sha256_hex(&tree_bytes),
+                        "source changed during staged verification: {relative}"
+                    );
+                }
+                // Only inputs bound to the source census may be rewritten by
+                // a measured native rule. Never rewrite the actual export.
+                let canonical = file
+                    .sha256
+                    .as_ref()
+                    .and_then(|_| self.native_expected(&relative, &tree_bytes));
                 compare_content(
                     &relative,
                     bytes,
-                    canonical_dcs.as_deref().unwrap_or(&tree_bytes),
+                    canonical.as_deref().unwrap_or(&tree_bytes),
                 )
                 .map(|leaves| Difference::Changed { leaves })
             }
@@ -1507,6 +1521,39 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn external_table_canonicalization_is_bound_to_its_key_cardinality() {
+        let path = "ExternalDataSources/Fixture/Tables/Entry.xml";
+        let source = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><Table><Properties><Name>Entry</Name><TableDataType>ObjectData</TableDataType><KeyFields><xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.A</xr:Field><xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.B</xr:Field></KeyFields></Properties></Table></MetaDataObject>"#;
+        let canonical = source.replace(
+            "<TableDataType>ObjectData</TableDataType>",
+            "<TableDataType>NonobjectData</TableDataType>",
+        );
+        let (verified, _root) = comparer(&[(path, source.as_bytes())], &[]);
+        produce(&verified, path, canonical.as_bytes());
+        assert!(verified.finish().unwrap().differences.is_empty());
+        for actual in [source.to_owned(), canonical.replace(".Field.B", ".Field.C")] {
+            let (refused, _root) = comparer(&[(path, source.as_bytes())], &[]);
+            produce(&refused, path, actual.as_bytes());
+            assert_eq!(refused.finish().unwrap().differences.len(), 1);
+        }
+        let single = source.replace(
+            "<xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.B</xr:Field>",
+            "",
+        );
+        let (refused, _root) = comparer(&[(path, single.as_bytes())], &[]);
+        produce(
+            &refused,
+            path,
+            single.replace("ObjectData", "NonobjectData").as_bytes(),
+        );
+        assert_eq!(refused.finish().unwrap().differences.len(), 1);
+        let wrong_path = "Catalogs/Entry.xml";
+        let (refused, _root) = comparer(&[(wrong_path, source.as_bytes())], &[]);
+        produce(&refused, wrong_path, canonical.as_bytes());
+        assert_eq!(refused.finish().unwrap().differences.len(), 1);
     }
 
     #[test]

@@ -560,6 +560,27 @@ fn compile_descriptor_with_dimension_ids(
     .then(|| ibcmd_xml::source_defaults::normalize_compact_metadata(xml))
     .flatten();
     let xml = completed.as_deref().unwrap_or(xml);
+    let native_eds = if matches!(
+        kind,
+        ibcmd_schema::external_data_source_children::TABLE_KIND
+            | ibcmd_schema::external_data_source_children::CUBE_KIND
+            | ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND
+    ) {
+        xml_path
+            .strip_prefix(&context.root)
+            .ok()
+            .and_then(|relative| {
+                let relative = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>()?
+                    .join("/");
+                ibcmd_xml::external_data_source_import::normalize_eds_child_import(&relative, xml)
+            })
+    } else {
+        None
+    };
+    let xml = native_eds.as_deref().unwrap_or(xml);
     validate_orphan_characteristics_source(kind, xml, context)?;
     let configuration_document = if kind == "Configuration" {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;

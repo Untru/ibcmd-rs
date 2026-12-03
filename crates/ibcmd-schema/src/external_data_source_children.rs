@@ -24,10 +24,13 @@ pub const XML_INTERNAL_INFO: &str = "InternalInfo";
 pub const XML_TYPE_NAME: &str = "Type";
 pub const XML_TYPE_ATTRIBUTE: &str = "type";
 pub const XML_SCHEMA_INSTANCE_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub const XML_SCHEMA_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
 pub const XML_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
 pub const XML_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
+pub const XML_READABLE_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/readable";
 
 pub const TABLE_DATA_TYPE_PROPERTY: &str = "TableDataType";
+pub const TABLE_KEY_FIELDS_PROPERTY: &str = "KeyFields";
 pub const TABLE_DATA_TYPE_OBJECT: &str = "ObjectData";
 pub const TABLE_DATA_TYPE_RECORD: &str = "NonobjectData";
 pub const TABLE_DATA_TYPE_CODES: &[(&str, i64)] =
@@ -41,6 +44,19 @@ pub fn normalize_table_data_type(source: &str, key_count: usize) -> &str {
     } else {
         source
     }
+}
+
+/// Direct built-in external field types on which native import normalizes an
+/// explicitly empty string FillValue to undefined. Unknown named/composite
+/// type sets are not inferred from a spelling or from absence of a string.
+pub fn direct_nonstring_fill_type(namespace: &str, local: &str) -> bool {
+    matches!(
+        (namespace, local),
+        (
+            XML_SCHEMA_NAMESPACE,
+            "decimal" | "boolean" | "dateTime" | "base64Binary"
+        ) | (XML_CORE_NAMESPACE, "UUID")
+    )
 }
 
 /// Service-cache projection measured on the 2214 and 1529 compact EDS

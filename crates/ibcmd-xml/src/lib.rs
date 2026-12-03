@@ -11,6 +11,7 @@ pub mod dcs_storage;
 pub mod dcs_template;
 mod dialect;
 pub mod extension_root;
+pub mod external_data_source_import;
 mod form_choice_parameters;
 mod help_html_entities;
 pub mod help_search_text;
