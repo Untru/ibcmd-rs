@@ -177,3 +177,37 @@ refreshes SI and mobile state, preserves unrelated Files and proves repeat
 by full database hash. All 15 snapshot tests and 32 File snapshot tests pass.
 The separate direct MSSQL generation gate and live exact-stage replay across
 both profiles/backends still require proof.
+
+## Exact-build MSSQL admission checkpoint
+
+The additional scoped MSSQL plan accepts only the proven retained root
+Comment and coherent hidden identity regeneration. It validates the actual
+complete selected descriptor parts against row metadata hashes, retained
+inventory (normalizing the three implicit service names), the exact native
+root-footer-only refresh, and the empty consumed deletion marker. Unrelated
+descriptor/body changes and unknown format upgrades are refused. The route
+hint is typed checker evidence, not the text of a diagnostic. The ordinary
+publication still requires its existing structural gate, exclusive storage
+lock, no registration/extension/dynamic/lifecycle work, complete selected
+preimage CAS, and transactional service rewrite/recovery machinery.
+
+Read-only scope tests with the eight exact frozen same-stage File controls
+accepted both root-Comment and both native-full hidden-regeneration stages;
+they refused both unrelated Configuration-only and both identical-generation
+stages as outside this EDS-specific scope. All four accepted stages had
+conclusive in-place checker verdicts. The native-full stages removed only
+three implicit service entries from the declared versions map and had exactly
+one proved unsigned Configuration footer refresh; no metadata inventory
+changed. Scope tests separately reject changed raw metadata digest, missing
+consumed deletion proof, unrelated descriptor changes and fake diagnostic
+text attempting to select the scope.
+
+The new `mssql.config.apply.existing-eds` profile capability remains
+**undeclared** pending independent live native MSSQL same-stage evidence.
+These read-only File-derived planner tests do not assert MSSQL 8.5 execution
+parity or enable a hidden production bypass.
+
+The scoped checkpoint passed 320 config-apply library tests (13 existing
+ignored), 130 apply-check library tests (6 existing ignored), and 20 native
+MSSQL platform-profile tests; no failures. The physical-adapter policy
+guard passed with one additional empty module record and no new occurrence.

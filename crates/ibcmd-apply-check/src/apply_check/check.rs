@@ -843,7 +843,7 @@ pub(super) fn compare_descriptor(
                     change:
                         "only the native-generated DimensionTable hidden field identities changed"
                             .into(),
-                    evidence: super::model::NoteEvidence::Other,
+                    evidence: super::model::NoteEvidence::NativeDimensionFieldRegeneration,
                 });
                 return;
             }

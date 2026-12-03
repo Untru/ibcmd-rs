@@ -31,6 +31,9 @@ pub const CAPABILITY_CONFIG_APPLY_INITIAL: &str = "mssql.config.apply.initial";
 pub const CAPABILITY_CONFIG_APPLY_EXISTING_CATALOG: &str = "mssql.config.apply.existing-catalog";
 /// Measured retained Catalog/Document Help and owner display publication.
 pub const CAPABILITY_CONFIG_APPLY_EXISTING_HELP: &str = "mssql.config.apply.existing-help";
+/// Retained EDS root Comment and hidden DimensionTable identity regeneration.
+/// Declare only after the independent native MSSQL same-stage proof.
+pub const CAPABILITY_CONFIG_APPLY_EXISTING_EDS: &str = "mssql.config.apply.existing-eds";
 /// The dynamic (online) `config apply` of the drop-in (`--dynamic=force`): a small delta stage
 /// published as a generation while sessions are connected, with the writes the platform's own
 /// `force` makes besides (`docs/apply/dropin-dynamic.md`).
@@ -125,6 +128,10 @@ impl MssqlNativePlatformProfile {
 
     pub fn require_existing_help_apply_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_HELP)
+    }
+
+    pub fn require_existing_eds_apply_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_EDS)
     }
 
     /// The dynamic apply requires that its generation, its change registrations and

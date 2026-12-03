@@ -28,6 +28,7 @@ mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
 mod existing_catalog;
+mod existing_eds;
 mod existing_help;
 mod first;
 pub mod gate;
@@ -70,6 +71,7 @@ use sqlgen::{
 
 enum LimitedExistingScope {
     Catalog(existing_catalog::ExistingCatalog),
+    Eds(Box<crate::apply_check::Verdict>),
     Help(Box<crate::apply_check::Verdict>),
     HelpFold,
 }
@@ -1071,6 +1073,11 @@ pub fn plan_with_gate(
                 options
                     .platform_profile
                     .require_existing_help_apply_supported()
+            })
+            .or_else(|_| {
+                options
+                    .platform_profile
+                    .require_existing_eds_apply_supported()
             })?;
     }
     let replaced = read_row_metas(
@@ -1499,6 +1506,12 @@ pub fn plan_with_gate(
             .and_then(|()| existing_catalog::admit(&check, &staged, &active, &consumed));
         match catalog {
             Ok(scope) => Some(LimitedExistingScope::Catalog(scope)),
+            Err(_) if existing_eds::candidate(&check) => {
+                options
+                    .platform_profile
+                    .require_existing_eds_apply_supported()?;
+                Some(LimitedExistingScope::Eds(Box::new(check)))
+            }
             Err(catalog_error) => {
                 options
                     .platform_profile
@@ -1548,6 +1561,7 @@ pub fn plan_with_gate(
         anyhow::ensure!(
             match scope {
                 LimitedExistingScope::Catalog(existing_catalog::ExistingCatalog::Comment)
+                | LimitedExistingScope::Eds(_)
                 | LimitedExistingScope::Help(_)
                 | LimitedExistingScope::HelpFold => structure.is_none(),
                 LimitedExistingScope::Catalog(
@@ -1735,11 +1749,21 @@ pub fn plan_with_gate(
             profile,
             &mut params_rewrites,
             match &limited_scope {
-                Some(LimitedExistingScope::Help(check)) => Some(existing_help::ScopedAdmission {
-                    check,
-                    staged: &staged,
-                    active: &active,
-                }),
+                Some(LimitedExistingScope::Help(check)) => Some(
+                    existing_help::OrdinaryScope::Help(existing_help::ScopedAdmission {
+                        check,
+                        staged: &staged,
+                        active: &active,
+                    }),
+                ),
+                Some(LimitedExistingScope::Eds(check)) => Some(existing_help::OrdinaryScope::Eds(
+                    existing_eds::ScopedAdmission {
+                        check,
+                        staged: &staged,
+                        active: &active,
+                        consumed: &consumed,
+                    },
+                )),
                 _ => None,
             },
         )
@@ -1748,7 +1772,10 @@ pub fn plan_with_gate(
         existing_help::plan_structural_epoch(client, database, &mut params_rewrites)
             .context("plan structural SI service publication")?
     } else {
-        let help_scope = matches!(limited_scope, Some(LimitedExistingScope::Help(_)));
+        let help_scope = matches!(
+            limited_scope,
+            Some(LimitedExistingScope::Help(_) | LimitedExistingScope::Eds(_))
+        );
         anyhow::ensure!(
             !help_scope,
             "exact 1529 Help admission requires ordinary exclusive publication"

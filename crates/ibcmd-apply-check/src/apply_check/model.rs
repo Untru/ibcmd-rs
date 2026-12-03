@@ -141,6 +141,7 @@ pub enum NoteEvidence {
     #[default]
     Other,
     RootRestamped,
+    NativeDimensionFieldRegeneration,
     Descriptor {
         kind: String,
         path: Vec<Seg>,

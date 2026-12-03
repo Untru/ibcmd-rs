@@ -129,12 +129,52 @@ fn require_changed_version(active: &VersionsRow, staged: &VersionsRow, id: &str)
     Ok(())
 }
 
+#[derive(Default)]
+struct Changes {
+    owners: BTreeSet<Uuid>,
+    affected: BTreeSet<Uuid>,
+    exact_scope_rows: BTreeSet<String>,
+    outside_exact_scope: bool,
+}
+
+/// The measured comment-only control changes the root's own header, not an
+/// arbitrary inline attribute/function display header.
+fn root_comment_only(
+    before: &ibcmd_restructure::brace::Brace,
+    after: &ibcmd_restructure::brace::Brace,
+) -> bool {
+    use ibcmd_restructure::{brace::Brace, descriptor::MetadataHeaderLayout as Header};
+    fn header(row: &mut Brace) -> Option<&mut Vec<Brace>> {
+        let mut node = row;
+        for slot in layout::HEADER_PATH {
+            node = node.as_list_mut()?.get_mut(slot)?;
+        }
+        node.as_list_mut()
+    }
+    let mut old = before.clone();
+    let mut new = after.clone();
+    let (Some(old_comment), Some(new_comment)) = (
+        header(&mut old).and_then(|h| h.get_mut(Header::COMMENT)),
+        header(&mut new).and_then(|h| h.get_mut(Header::COMMENT)),
+    ) else {
+        return false;
+    };
+    if old_comment.as_str().is_none()
+        || new_comment.as_str().is_none()
+        || old_comment == new_comment
+    {
+        return false;
+    }
+    *new_comment = old_comment.clone();
+    old == new
+}
+
 fn changes(
     active: &Rows<'_>,
     effective: &Rows<'_>,
     old: &VersionsRow,
     new: &VersionsRow,
-) -> Result<(BTreeSet<Uuid>, BTreeSet<Uuid>)> {
+) -> Result<Changes> {
     let roots = root_ids(active)?;
     let next_roots = root_ids(effective)?;
     ensure!(
@@ -142,7 +182,7 @@ fn changes(
         "EDS root lifecycle requires its typed service transition"
     );
     if roots.is_empty() {
-        return Ok((BTreeSet::new(), BTreeSet::new()));
+        return Ok(Changes::default());
     }
     let before_graph = graph(active, &roots)?;
     let after_graph = graph(effective, &next_roots)?;
@@ -156,7 +196,10 @@ fn changes(
         .iter()
         .map(|id| Uuid::parse_str(id))
         .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-    let mut changed = BTreeSet::new();
+    let mut result = Changes {
+        owners,
+        ..Changes::default()
+    };
     for (id, kind, root) in roots.iter().map(|id| (id, layout::KIND, id)).chain(
         before_graph
             .values()
@@ -183,7 +226,8 @@ fn changes(
                     "regenerated EDS hidden field reuses a different old identity"
                 );
             }
-            changed.insert(Uuid::parse_str(root)?);
+            result.affected.insert(Uuid::parse_str(root)?);
+            result.exact_scope_rows.insert(id.clone());
         } else {
             // A retained descriptor's exact display-only changes are already
             // covered by the generic registry transition. Do not rewrite EDB
@@ -193,9 +237,32 @@ fn changes(
                 super::display::compare(&before, &after, &mut display)?,
                 "EDS descriptor {id} needs its typed owner/registry/XDTO transition"
             );
+            if kind == layout::KIND && display.is_empty() && root_comment_only(&before, &after) {
+                require_changed_version(old, new, id)?;
+                result.exact_scope_rows.insert(id.clone());
+            } else {
+                result.outside_exact_scope = true;
+            }
         }
     }
-    Ok((owners, changed))
+    Ok(result)
+}
+
+/// Additional exact-build MSSQL admission is intentionally narrower than the
+/// shared semantic service planner: only the measured retained EDS root
+/// Comment and coherent hidden-field regeneration are eligible.
+pub(crate) fn exact_scope_rows(
+    active: &[StoredRow],
+    effective: &[StoredRow],
+    old: &VersionsRow,
+    new: &VersionsRow,
+) -> Result<BTreeSet<String>> {
+    let changes = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
+    ensure!(
+        !changes.outside_exact_scope && !changes.exact_scope_rows.is_empty(),
+        "existing EDS exact-build scope requires a measured root Comment or hidden identity regeneration"
+    );
+    Ok(changes.exact_scope_rows)
 }
 
 pub(crate) struct Rewrite {
@@ -231,7 +298,11 @@ pub(crate) fn plan(
     old: &VersionsRow,
     new: &VersionsRow,
 ) -> Result<Vec<Rewrite>> {
-    let (owners, changed) = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
+    let Changes {
+        owners,
+        affected: changed,
+        ..
+    } = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
     if changed.is_empty() {
         return Ok(Vec::new());
     }
@@ -320,7 +391,7 @@ pub(super) fn publish(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ibcmd_metadata_model::metadata_model::{
         DescriptorContext, compile_descriptor,
@@ -329,7 +400,7 @@ mod tests {
     use ibcmd_restructure::names::deflate;
     use std::{path::PathBuf, sync::Arc};
 
-    fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
+    pub(crate) fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
         StoredRow {
             name: name.into(),
             part: 0,
@@ -341,8 +412,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_regenerated_dimension_owners_refresh_the_vector() {
+    pub(crate) fn fixture() -> (Vec<StoredRow>, String, String) {
         let matrix =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/eds-matrix");
         let anchor = PathBuf::from("eds-existing-clean-room");
@@ -407,6 +477,26 @@ mod tests {
             let bytes = std::fs::read(matrix.join(format!("{stem}.txt"))).unwrap();
             active.push(row(&id, deflate(&bytes).unwrap()));
         }
+        active.push(row(
+            configuration_rows::VERSION,
+            deflate(b"{106,0}").unwrap(),
+        ));
+        (active, root, dimension_id)
+    }
+
+    pub(crate) fn regenerate_hidden(dimension: &mut StoredRow) {
+        let plain = inflate_complete_row(&dimension.bytes).unwrap();
+        let mut text = String::from_utf8(plain).unwrap();
+        for id in dimension_table_builtin_field_ids(&text).unwrap() {
+            text = text.replace(&id, &Uuid::new_v4().to_string());
+        }
+        dimension.bytes = deflate(text.as_bytes()).unwrap();
+        dimension.data_size = dimension.bytes.len() as u64;
+    }
+
+    #[test]
+    fn only_regenerated_dimension_owners_refresh_the_vector() {
+        let (active, root, dimension_id) = fixture();
         let owner = Uuid::parse_str(&root).unwrap();
         let generation = Uuid::new_v4();
         let old = VersionsRow {
@@ -437,13 +527,7 @@ mod tests {
             .iter_mut()
             .find(|r| r.name == dimension_id)
             .unwrap();
-        let plain = inflate_complete_row(&dimension.bytes).unwrap();
-        let mut text = String::from_utf8(plain).unwrap();
-        for id in dimension_table_builtin_field_ids(&text).unwrap() {
-            text = text.replace(&id, &Uuid::new_v4().to_string());
-        }
-        dimension.bytes = deflate(text.as_bytes()).unwrap();
-        dimension.data_size = dimension.bytes.len() as u64;
+        regenerate_hidden(dimension);
         assert!(
             plan(&active, &effective, &files, &old, &next).is_err(),
             "changed stored descriptor needs a fresh bound version"

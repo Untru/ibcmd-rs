@@ -60,6 +60,11 @@ pub(super) struct ScopedAdmission<'a> {
     pub(super) active: &'a HashMap<(String, i32), RowMeta>,
 }
 
+pub(super) enum OrdinaryScope<'a> {
+    Help(ScopedAdmission<'a>),
+    Eds(super::existing_eds::ScopedAdmission<'a>),
+}
+
 fn admit_inventory(
     scope: &ScopedAdmission<'_>,
     assets: &BTreeSet<String>,
@@ -385,6 +390,9 @@ fn read_inputs(
         history_names,
     } = selection;
     let mut selected = descriptor_names(active_versions, staged_versions)?;
+    if include_eds {
+        selected.insert(configuration_rows::DELETED.into());
+    }
     let mut active = read_named_rows(client, database, SelectedTable::Config, &selected)?;
     let mut staged = read_named_rows(client, database, SelectedTable::ConfigSave, &selected)?;
     for (table, values, expected) in [
@@ -487,7 +495,7 @@ pub(super) fn plan(
     staged_versions: &VersionsRow,
     profile: BootstrapProfile,
     params_rewrites: &mut Vec<ParamsRewrite>,
-    scope: Option<ScopedAdmission<'_>>,
+    scope: Option<OrdinaryScope<'_>>,
 ) -> Result<HelpPublication> {
     let HelpInputs {
         snapshot,
@@ -511,14 +519,18 @@ pub(super) fn plan(
         guard,
         ..HelpPublication::default()
     };
-    if let Some(scope) = scope {
-        admit_scope(
+    match scope {
+        Some(OrdinaryScope::Help(scope)) => admit_scope(
             &scope,
             &snapshot,
             &typed_assets,
             active_versions,
             staged_versions,
-        )?;
+        )?,
+        Some(OrdinaryScope::Eds(scope)) => {
+            super::existing_eds::admit(&scope, &snapshot, active_versions, staged_versions)?
+        }
+        None => {}
     }
     let mut logical_params = BTreeMap::new();
     for rewrite in params_rewrites.iter() {
