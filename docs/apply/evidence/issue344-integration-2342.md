@@ -53,6 +53,36 @@ database on the dedicated loopback SQL Server 16.0.1220.3 instance. The
 controller verified all 15 active and staged physical headers and body hashes
 against the previously measured fixture before allowing the run.
 
+Run the tested release binary from an elevated Windows session against a
+disposable, marker-free copy of that 11-active/4-staged fixture. Use a fresh
+managed parent directory, unoccupied ports, and test-only SQL and infobase
+credentials supplied through process environment variables. The SQL trust
+option below applies to the dedicated loopback test instance.
+
+```powershell
+& $ibcmdRs mssql-activate-staged-main --mode worker `
+  --platform-profile platform-8.3.27.2342 --allow-non-lab --sqlcmd-trust-cert `
+  --server 'tcp:127.0.0.1,14409' --database $disposableDatabase `
+  --sql-user $sqlUser --sql-pwd-env IBCMD409_SQL_PWD `
+  --managed-worker-parent $freshParent --managed-platform-bin $platform2342Bin `
+  --managed-powershell $windowsPowerShell `
+  --managed-agent-port 23940 --managed-cluster-port 23941 --managed-ras-port 23945 `
+  --managed-worker-first 23960 --managed-worker-last 23991 `
+  --managed-timeout-seconds 120 --managed-startup-timeout-seconds 900 `
+  --managed-registration-user $registrationUser --managed-registration-pwd-env IBCMD409_REGISTRATION_PWD `
+  --managed-infobase-user $infobaseUser --managed-infobase-pwd-env IBCMD409_IB_PWD `
+  --managed-observe-thin-client
+```
+
+The test controller waits for `observer-ready.json`, binds its nonce, target,
+private endpoints and CLI PID, and starts one thin client built with the same
+8.3.27.2342 platform. It supplies the announced poll path via `/C` and starts
+the fixture's built-in observer. Once `observer-complete.json` matches the
+original nonce, CLI PID and client PID, the controller sends a close request
+to that client's window and waits for both the client and CLI to exit. It
+then checks the full SQL postimage and the private listener inventory. See the
+[pinned WORKER protocol and fixture evidence](https://github.com/ShapaPro/ibcmd-rs/blob/be1a3f12db5630d9817c592afdc56efecf0cc320/docs/apply/evidence/issue409-worker-current.md).
+
 The CLI returned 0 and reported `handoff_proved=true`,
 `publication=Committed`. The controller retained the original thin client and
 verified the same RAC session after replacing its worker. It recorded three
