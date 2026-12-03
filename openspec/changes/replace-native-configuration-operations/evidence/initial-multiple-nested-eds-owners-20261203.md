@@ -45,6 +45,33 @@ candidate; no named fixture-specific rule was added.
 
 `cargo test --locked -p ibcmd-restructure-engine --test bootstrap
 initial_multiple_nested_eds_owners_match_native_virtual_names_and_xdto_order`
-passes; the complete bootstrap suite passes **201/201**. Live backend
-acceptance of the corrected sealed binary and existing-state EDS mutations
-remain separate requirements.
+passes; the complete bootstrap suite passes **201/201**. Engine all-target
+Clippy (`-D warnings`) and the physical adapter policy guard pass.
+
+## Corrected sealed File replay
+
+Integrated executable `0cd8e36a546be24182cbe14752ee903eeebc46fd`,
+embedded `dirty=false`, SHA-256
+`e96ca15fef4767cb51f465d71723176baf0fcc642748b514001aeceabd1358ed`.
+No native executable is available to the candidate environment. All four
+own create → import/load → apply → export → repeat apply/export cases are
+successful against the previously frozen independent File oracle:
+
+| Profile | Input | DBNames/SI | EDB owners | Export |
+| --- | --- | ---: | ---: | --- |
+| 8.3.27.2214 | original XML | 17/17 | 12/12 | 29/30 exact; independent version IDs only |
+| 8.3.27.2214 | saved native CF | 17/17 | 12/12 | 30/30 byte exact |
+| 8.5.1.1529 | original XML | 17/17 | 12/12 | 29/30 exact; independent version IDs only |
+| 8.5.1.1529 | saved native CF | 17/17 | 12/12 | 30/30 byte exact |
+
+DBSchema and complete EDB owner-vector identities match all four cases;
+the vector generation binds the actual configuration. XML versions are
+compared after replacing only each independently assigned 40-hex
+`configVersion` value. Repeated apply/export retains the exact database
+state and exact exported source in every case. The source and oracle inputs
+are unchanged. Immutable run index SHA-256:
+`88d364ffcf6d2feb2e8398913733a4d4694bd615b284edfee7865252c10cc742`.
+
+The PostgreSQL/MSSQL first-publication replay for this expanded twelve-root
+fixture and existing-state mutations remain separate requirements. No SQL
+physical parity is asserted here.

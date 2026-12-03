@@ -174,8 +174,8 @@ and `verify-change` / `review-change` to each integrated increment.
   records, identity/reference validation and native-free backend acceptance.
   [Multiple native EDS owners](evidence/initial-multiple-nested-eds-owners-20261203.md):
   complete DBNames, NamesTables, XDTO and 12 owner streams on both profiles
-  match in the permanent initial planner test; the corrected live replay
-  and existing-state mutation evidence remain open.
+  match in the permanent initial planner test and all four live File XML/CF
+  cycles. Expanded SQL replay and existing-state mutation evidence remain open.
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.
