@@ -61,6 +61,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub journals: &'a [super::document_journals::Journal],
     pub nonpersistent: &'a [super::nonpersistent::Nonpersistent],
     pub information_registers: &'a [super::information_registers::InformationRegister],
+    pub accumulation_registers: &'a [super::accumulation_registers::AccumulationRegister],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -171,6 +172,7 @@ pub(super) fn build(
         journals,
         nonpersistent,
         information_registers,
+        accumulation_registers,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -228,6 +230,9 @@ pub(super) fn build(
                         || journals.iter().any(|owner| owner.header.uuid == *id)
                         || information_registers
                             .iter()
+                            .any(|owner| owner.header.uuid == *id)
+                        || accumulation_registers
+                            .iter()
                             .any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
@@ -241,11 +246,15 @@ pub(super) fn build(
     for register in information_registers {
         register.bind(&created, &common)?;
     }
+    for register in accumulation_registers {
+        register.bind(&created, &common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
+        && accumulation_registers.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -395,6 +404,9 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || information_registers
                     .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || accumulation_registers
+                    .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
@@ -409,10 +421,15 @@ pub(super) fn build(
                 && sequences
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid));
+            let accumulation_index = attribute.indexing == 1
+                && accumulation_registers
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
             count
                 .checked_add(usize::from(field))?
                 .checked_add(usize::from(index))?
-                .checked_add(usize::from(sequence_index))
+                .checked_add(usize::from(sequence_index))?
+                .checked_add(usize::from(accumulation_index))
         })
         .context("initial common attribute allocation overflow")?;
     let exchange_member_allocations = exchange_plans
@@ -445,6 +462,17 @@ pub(super) fn build(
             count.checked_add(register.allocation_count()?)
         })
         .context("initial information register allocation overflow")?;
+    let accumulation_register_allocations = accumulation_registers
+        .iter()
+        .try_fold(
+            usize::from(
+                accumulation_registers
+                    .iter()
+                    .any(|register| register.turnover()),
+            ),
+            |count, register| count.checked_add(register.allocation_count()?),
+        )
+        .context("initial accumulation register allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -481,6 +509,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(information_register_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(integration_allocations))
+        .and_then(|count| count.checked_add(accumulation_register_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -610,6 +639,12 @@ pub(super) fn build(
     for register in information_registers {
         register.allocate(&mut running, &common)?;
     }
+    for register in accumulation_registers {
+        register.allocate(&mut running, &common)?;
+    }
+    for register in accumulation_registers {
+        register.allocate_option(&mut running)?;
+    }
     for sequence in sequences {
         sequence.allocate(&mut running, &common)?;
     }
@@ -665,6 +700,9 @@ pub(super) fn build(
         journal.append_names(&running.names_after, &mut table_names)?;
     }
     for register in information_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
+    }
+    for register in accumulation_registers {
         register.append_names(&running.names_after, &mut table_names)?;
     }
     for sequence in sequences {
@@ -857,6 +895,28 @@ pub(super) fn build(
             &context.common,
             &mut schema,
             &mut tables,
+        )?;
+    }
+    let mut first_turnover = true;
+    for register in accumulation_registers {
+        register.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            first_turnover,
+            &mut schema,
+            &mut tables,
+        )?;
+        if register.turnover() {
+            first_turnover = false;
+        }
+    }
+    for register in accumulation_registers {
+        register.append_option(
+            &running.names_after,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
         )?;
     }
     for sequence in sequences {
@@ -1192,7 +1252,16 @@ pub(super) fn build(
         &mut synonyms,
         &mut help.entries,
     )?;
+    // The generated-type class walk inserts Sequence before AccumulationRegister,
+    // unlike the physical allocation, NamesTables and XDTO walks.
     super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
+    super::accumulation_registers::append_caches(
+        accumulation_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+    )?;
     super::document_journals::append_caches(
         journals,
         &journal_patterns,
@@ -1309,16 +1378,24 @@ pub(super) fn build(
             .collect(),
     };
     service.insert(rows::TYPE_INDEX, index.render());
-    let register_owners = information_registers
+    let mut register_owners: Vec<_> = information_registers
         .iter()
         .map(|register| register.recorder_owner(&created))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
         .collect();
+    for register in accumulation_registers {
+        register_owners.push(register.recorder_owner(&created)?);
+    }
+    let recorder_order = created
+        .iter()
+        .filter(|doc| doc.kind == ObjectKind::Document)
+        .map(|doc| doc.uuid.clone())
+        .collect::<Vec<_>>();
     service.insert(
         rows::OWNER_MAP,
-        OwnerMap::initial_relations(register_owners, owner_entries)?.render(),
+        OwnerMap::initial_relations(register_owners, owner_entries, &recorder_order)?.render(),
     );
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
@@ -1342,6 +1419,9 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
     for register in information_registers {
+        register.append_xdto(&created, &context.refs, &refs, &context.common, &mut model)?;
+    }
+    for register in accumulation_registers {
         register.append_xdto(&created, &context.refs, &refs, &context.common, &mut model)?;
     }
     for sequence in sequences {

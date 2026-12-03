@@ -75,6 +75,7 @@ pub(super) struct VerifiedDescriptor {
     pub journal: Option<super::document_journals::Journal>,
     pub nonpersistent: Option<super::nonpersistent::Nonpersistent>,
     pub information_register: Option<super::information_registers::InformationRegister>,
+    pub accumulation_register: Option<super::accumulation_registers::AccumulationRegister>,
     style: bool,
     role: bool,
 }
@@ -98,6 +99,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::document_journals::KIND
         || super::nonpersistent::admitted(kind)
         || kind == super::information_registers::KIND
+        || kind == super::accumulation_registers::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -277,6 +279,7 @@ pub(super) fn verify(
                     || kind == super::document_journals::KIND
                     || super::nonpersistent::admitted(kind)
                     || kind == super::information_registers::KIND
+                    || kind == super::accumulation_registers::KIND
                 {
                     (None, None)
                 } else {
@@ -294,6 +297,7 @@ pub(super) fn verify(
                     || kind == super::document_journals::KIND
                     || super::nonpersistent::admitted(kind)
                     || kind == super::information_registers::KIND
+                    || kind == super::accumulation_registers::KIND
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -433,6 +437,16 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let accumulation_register = (candidate.kind == super::accumulation_registers::KIND)
+            .then(|| {
+                super::accumulation_registers::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -452,6 +466,7 @@ pub(super) fn verify(
                         journal,
                         nonpersistent,
                         information_register,
+                        accumulation_register,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

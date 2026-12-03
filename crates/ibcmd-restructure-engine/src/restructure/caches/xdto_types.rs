@@ -431,6 +431,49 @@ impl XdtoModel {
         Ok(())
     }
 
+    pub(crate) fn append_initial_accumulation_register(
+        &mut self,
+        name: &str,
+        balance: bool,
+        recorder: Option<&str>,
+        properties: &[String],
+    ) -> Result<()> {
+        ensure!(
+            is_ncname(&format!("AccumulationRegisterRecord.{name}")),
+            "invalid accumulation register XDTO name"
+        );
+        let recorder = if let Some(recorder) = recorder {
+            let type_name = format!("DocumentRef.{recorder}");
+            ensure!(
+                is_ncname(&type_name),
+                "invalid accumulation register XDTO recorder name"
+            );
+            reference_property("Recorder", &type_name, false)
+        } else {
+            "\t\t\t<property name=\"Recorder\" nillable=\"true\"/>\r\n".to_owned()
+        };
+        let name = escape_xml_text(name);
+        let at = self
+            .xml
+            .find("\t</package>")
+            .context("initial XDTO model has no package end")?;
+        let mut text =
+            format!("\t\t<objectType name=\"AccumulationRegisterRecord.{name}\">\r\n{recorder}");
+        text.push_str(&primitive_property("Period", "xs:dateTime", false));
+        if balance {
+            text.push_str(&format!("\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"RecordType\" type=\"d4p1:AccumulationRecordType\"/>\r\n"));
+        }
+        text.push_str(&primitive_property("Active", "xs:boolean", false));
+        for property in properties {
+            text.push_str(property);
+        }
+        text.push_str(&format!("\t\t</objectType>\r\n\t\t<objectType name=\"AccumulationRegisterRecordSet.{name}\">\r\n\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"Record\" type=\"d4p1:AccumulationRegisterRecord.{name}\" lowerBound=\"0\" upperBound=\"999999999\"/>\r\n\t\t</objectType>\r\n\t\t<objectType name=\"AccumulationRegisterRecordKey.{name}\">\r\n{recorder}"));
+        text.push_str(&primitive_property("LineNumber", "xs:decimal", false));
+        text.push_str("\t\t</objectType>\r\n");
+        self.xml.insert_str(at, &text);
+        Ok(())
+    }
+
     /// Reads an inflated row.
     pub fn parse(row_text: &[u8]) -> Result<Self> {
         let (bom, text) = match row_text.strip_prefix(&[0xEF, 0xBB, 0xBF]) {

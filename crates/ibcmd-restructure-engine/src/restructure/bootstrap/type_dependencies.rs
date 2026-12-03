@@ -10,8 +10,8 @@ use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
 
 use super::{
-    constants::Constant, generated_types::Generated, information_registers::InformationRegister,
-    nonpersistent::Nonpersistent, sequences::Sequence,
+    accumulation_registers::AccumulationRegister, constants::Constant, generated_types::Generated,
+    information_registers::InformationRegister, nonpersistent::Nonpersistent, sequences::Sequence,
 };
 
 /// Maintains the native order of direct uses (descriptor traversal) and of
@@ -49,6 +49,7 @@ impl Dependencies {
         sequences: &[Sequence],
         nonpersistent: &[Nonpersistent],
         information_registers: &[InformationRegister],
+        accumulation_registers: &[AccumulationRegister],
         generated: &[Generated],
     ) -> Result<Self> {
         let declared = generated
@@ -156,6 +157,14 @@ impl Dependencies {
                 add_use(&member.header.uuid, refs);
             }
             add_use(&register.header.uuid, owner_refs);
+        }
+        for register in accumulation_registers {
+            for member in &register.members {
+                ensure!(
+                    pattern_refs(&member.pattern)?.is_empty(),
+                    "accumulation register defined-type dependency has no measured service contract"
+                );
+            }
         }
         Ok(Self { uses, dependants })
     }

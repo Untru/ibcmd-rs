@@ -736,7 +736,9 @@ pub(super) fn insert_initial_records(
                 InitialValue::Boolean(value) => Some(value.to_string()),
                 InitialValue::EmptyString | InitialValue::EmptyFixedString => Some(String::new()),
                 InitialValue::Text(value) => Some(value.clone()),
-                InitialValue::DateTime(value) => Some(value.sql_text()),
+                InitialValue::DateTime(value) | InitialValue::LogicalDateTime(value) => {
+                    Some(value.sql_text())
+                }
                 InitialValue::EmptyDateTime => Some("0001-01-01T00:00:00".to_owned()),
                 InitialValue::InitialRowVersion => Some("0".to_owned()),
             });
@@ -859,7 +861,7 @@ pub(super) fn verify_initial_records(
                     row.take_binary(index)?.as_slice()
                         == ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES
                 }
-                InitialValue::DateTime(value) => {
+                InitialValue::DateTime(value) | InitialValue::LogicalDateTime(value) => {
                     ibcmd_restructure::initial::InitialDateTime::from_sql_clock(
                         &row.take_text(index)?,
                     )? == *value

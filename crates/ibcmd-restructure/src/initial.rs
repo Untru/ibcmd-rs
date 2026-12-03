@@ -45,6 +45,8 @@ pub enum InitialValue {
     Blob(Vec<u8>),
     UndefinedValueStorage,
     DateTime(InitialDateTime),
+    /// Logical configuration date, not a pre-shifted publication clock.
+    LogicalDateTime(InitialDateTime),
     /// Native empty date: zero packed File date, year 1 in PostgreSQL and
     /// year 1 plus the database's measured YearOffset in SQL Server.
     EmptyDateTime,
@@ -144,6 +146,16 @@ impl InitialDateTime {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
     }
 
+    pub fn with_year_offset(self, offset: i64) -> Result<Self> {
+        let mut parts = self.0;
+        let year = i64::from(parts[0])
+            .checked_add(offset)
+            .filter(|year| (1..=9999).contains(year))
+            .context("logical date is outside the database calendar")?;
+        parts[0] = year as u16;
+        Self::new(parts)
+    }
+
     pub fn bcd(self) -> [u8; 7] {
         let [year, month, day, hour, minute, second] = self.0;
         [year / 100, year % 100, month, day, hour, minute, second]
@@ -191,7 +203,9 @@ impl InitialValue {
             (Self::EmptyFixedString, SqlType::NChar(1..)) => true,
             (Self::Blob(_), SqlType::VarBinaryMax) => true,
             (Self::UndefinedValueStorage, SqlType::VarBinaryMax) => true,
-            (Self::DateTime(value), SqlType::DateTime2) => value.is_valid(),
+            (Self::DateTime(value) | Self::LogicalDateTime(value), SqlType::DateTime2) => {
+                value.is_valid()
+            }
             (Self::EmptyDateTime, SqlType::DateTime2) => true,
             (Self::UndefinedType, SqlType::Binary(1)) => true,
             (Self::ConstantRecordKey, SqlType::Binary(1)) => true,

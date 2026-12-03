@@ -474,6 +474,57 @@ Standalone/multiple/channel-specific native comparisons and the actual
 three-backend lifecycle are additional acceptance evidence, not implied by
 these full-composition field and cache witnesses.
 
+### Initial AccumulationRegister movement and aggregate relations
+
+Generate the closed six-slot Record/Manager/Selection/List/RecordSet/
+RecordKey descriptor graph and bind every accumulation register to its
+declared recorder documents. Recorder relations use a typed reference
+for one document and a reference discriminator for multiple documents.
+The recorder-owner cache composes each document's UUID-sorted local
+register map in measured hash order and then the global map in the
+same measured hash order; each register key is inserted once and its
+owners remain in document declaration order. This reproduces collision
+and rehash controls without altering the independently measured IR graph.
+
+Movement relations use Period, Recorder, LineNo, Active and RecordKind
+(balance only), then dimensions, resources, attributes and applicable
+common fields. Native period and recorder indexes cover document keys.
+Plain indexed dimensions and attributes allocate distinct ByDims and
+ByProperty identities; shared indexed fields reuse a separate shared
+ByProperty identity. Additional-order indexing has no AR relation
+index effect. The balance totals relation includes all dimensions,
+widened resource types and optional Splitter. Turnover ordinary totals
+exist only for dimensions enabled in totals; turnover aggregate
+relations have their measured global dimensions table, per-owner grid,
+options, per-dimension dictionaries, delta, integer-dimension buffer and
+state tables. All start empty. Resource numeric precision widens by six
+without losing scale; a measured boolean resource produces numeric(6,0)
+in totals. Unindexable totals or dictionary keys are refused.
+
+Publish AccumRgOpt for every register in a separate pass after all
+movement/totals/aggregate identities. Splitting-enabled registers
+require their measured deterministic options row, with stored GUID,
+booleans, decimal values and logical calendar sentinel. Convert that
+sentinel as a logical date before publication; do not treat it as the
+runtime publication clock. File is measured directly; SQL Server uses
+the existing verified YearOffset storage rule and PostgreSQL the
+unshifted logical calendar. Native SQL option-row readback remains a
+separate live-backend proof.
+Splitting combined with an ordinary indexed member or an applicable
+plain-indexed common attribute has no measured relation contract and
+is refused before allocation. An index on a common attribute excluded
+from the splitting register does not activate that guard. Exact
+two-profile native controls for the valid applicable-index
+combination, including totals/option schema and seed readback, remain
+required before admitting the combination.
+Names and virtual balance/turnover names, six-slot TypeIndex,
+RecordSet type set, recorder map, presentation and XDTO
+Record/RecordSet/RecordKey types follow the complete graph.
+Physical allocation, schema, NamesTables and XDTO visit information
+registers, accumulation registers and sequences in that order. The
+TypeIndex class walk instead inserts Sequence before AccumulationRegister.
+Unrepresented owned assets and physical effects remain closed.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed
