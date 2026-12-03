@@ -697,6 +697,97 @@ fn external_data_source_roots_generate_three_slots_and_empty_parameter_relation(
 }
 
 #[test]
+fn initial_external_data_sources_publish_the_native_service_inventory() {
+    use ibcmd_restructure::configuration_service::parse_versions_plain;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for (family, count, prefix) in [
+            (None, 0, vec![]),
+            (Some("ExternalDataSource"), 1, vec![0x42]),
+            (Some("ExternalDataSourceMultiple"), 12, vec![0x4b, 12]),
+        ] {
+            let input = member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    generated_type_standalone: family,
+                    ..Default::default()
+                },
+            );
+            let result = plan(&input, &options).unwrap();
+            let mut ids = family
+                .map(|_| descriptor_names(&input, "ExternalDataSource"))
+                .unwrap_or_default();
+            ids.sort();
+            assert_eq!(ids.len(), count);
+            let sources: BTreeMap<_, _> = result
+                .files
+                .iter()
+                .filter(|row| row.name.starts_with("EDB_"))
+                .map(|row| (row.name.as_str(), row.bytes.as_slice()))
+                .collect();
+            assert_eq!(sources.len(), count, "{profile:?}/{family:?}");
+            let vector = result
+                .files
+                .iter()
+                .find(|row| row.name == "{B938CB6A-A220-433D-9459-39751741348C}");
+            if count == 0 {
+                assert!(vector.is_none());
+                continue;
+            }
+            let mut expected = prefix;
+            for id in ids {
+                let name = format!("EDB_{id}_00000000-0000-0000-0000-000000000000");
+                assert_eq!(
+                    inflate(sources[name.as_str()]).unwrap(),
+                    "\u{feff}{1,\r\n{0,\r\n{0}\r\n}\r\n}".as_bytes()
+                );
+                assert_eq!(
+                    sources[name.as_str()],
+                    &[
+                        0x7b, 0xbf, 0x7b, 0x7f, 0xb5, 0xa1, 0x0e, 0x2f, 0x57, 0xb5, 0x01, 0x98,
+                        0xa8, 0xe5, 0xe5, 0x02, 0x21, 0x00
+                    ]
+                );
+                expected.push(0x95);
+                expected.extend(Uuid::parse_str(&id).unwrap().to_bytes_le());
+            }
+            let versions =
+                parse_versions_plain(&inflate(&input.staged_rows["versions"]).unwrap()).unwrap();
+            expected.extend([0x81, 0x95]);
+            expected.extend(Uuid::parse_str(&versions.generation).unwrap().to_bytes_le());
+            expected.push(0x20);
+            assert_eq!(vector.unwrap().bytes, expected, "{profile:?}/{family:?}");
+        }
+    }
+}
+
+#[test]
+fn external_source_registry_cannot_be_overwritten_on_an_empty_active_configuration() {
+    let options = options();
+    let mut input = member_source_input(
+        options.profile,
+        false,
+        None,
+        false,
+        MemberSource {
+            generated_type_standalone: Some("ExternalDataSource"),
+            ..Default::default()
+        },
+    );
+    input
+        .files
+        .insert("{b938cb6a-a220-433d-9459-39751741348c}".into(), vec![0]);
+    let error = plan(&input, &options).unwrap_err();
+    assert!(format!("{error:#}").contains("existing external source registry"));
+}
+
+#[test]
 fn external_data_source_rejects_nonempty_or_auxiliary_metadata_and_late_slot_aliases() {
     use ibcmd_restructure::{
         brace::{Brace, serialize_row},

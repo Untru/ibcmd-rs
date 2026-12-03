@@ -1,5 +1,27 @@
 ## ADDED Requirements
 
+### Requirement: External-source first-publication Files registry
+
+The shared first-configuration plan SHALL derive every external-source
+owner from the validated root collection and generate its native empty
+state and the ordered owner vector with the staged configuration generation.
+No external data-source connection is opened. The backend SHALL publish the
+rows atomically with configuration and schema and include them in recovery.
+Unknown wire-width or existing incompatible registry state SHALL be refused
+before publication instead of manufacturing a partial registry.
+
+#### Scenario: First publication with external sources
+
+- **GIVEN** a validated first configuration with one or more external-source owners
+- **WHEN** the platform-independent first-configuration plan is built
+- **THEN** each owner has exactly one empty-state Files record and the vector contains exactly those canonical UUIDs and the configuration generation
+- **AND** the same typed records are consumed by File, PostgreSQL and MSSQL publication
+
+#### Scenario: No external-source metadata
+
+- **WHEN** the root contains no external-source owners
+- **THEN** the first planner does not create any external-source registry rows
+
 ### Requirement: File first apply publishes through the own CLI
 
 The File `infobase config apply` route SHALL read its source under the File

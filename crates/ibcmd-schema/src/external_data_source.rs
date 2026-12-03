@@ -18,6 +18,23 @@ pub const PARAMETERS_FIELDS: &[(&str, &str, u64, u64, bool)] = &[
 ];
 pub const PARAMETERS_INDEX_NAME: &str = "ByUsrExtDataSrc";
 pub const PARAMETERS_INDEX_FIELDS: &[&str] = &["UserId", "ExtDataSrcId"];
+/// Files service rows written for external-source roots by first publication.
+/// These record keys identify the source owner and the nil extension owner.
+pub const FILE_OWNER_PREFIX: &str = "EDB_";
+pub const FILE_OWNER_VECTOR: &str = "{B938CB6A-A220-433D-9459-39751741348C}";
+pub const INITIAL_OWNER_STATE: &str = "\u{feff}{1,\r\n{0,\r\n{0}\r\n}\r\n}";
+
+/// Typed owner-vector wire layout. Native controls on both supported builds
+/// prove inline 1..9, byte 10..255, and word counts beginning at 256.
+pub mod owner_vector {
+    pub const SMALL_COUNT_BASE: u8 = 0x41;
+    pub const SMALL_COUNT_MAX: usize = 9;
+    pub const BYTE_COUNT_TAG: u8 = 0x4b;
+    pub const WORD_COUNT_TAG: u8 = 0x4d;
+    pub const UUID_TAG: u8 = 0x95;
+    pub const GENERATION_TAG: u8 = 0x81;
+    pub const END_TAG: u8 = 0x20;
+}
 pub const OUTER_ARITY: usize = 6;
 pub const BODY_ARITY: usize = 10;
 pub const RECORD_CODE: &str = "2";

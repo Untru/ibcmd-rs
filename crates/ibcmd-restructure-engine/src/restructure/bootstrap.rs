@@ -17,6 +17,7 @@ mod constants;
 mod document_journals;
 mod enumerations;
 mod exchange_plans;
+mod external_sources;
 mod filter_criteria;
 mod forms;
 mod functional_options;
@@ -217,6 +218,12 @@ pub fn plan_with_clock(
         !files.contains_key(&protocol::MOBILE_VERSIONS.to_ascii_lowercase()),
         "bootstrap found an existing mobile generation"
     );
+    ensure!(
+        !files
+            .keys()
+            .any(|name| external_sources::is_registry_file(name)),
+        "bootstrap found an existing external source registry"
+    );
     for service in [
         configuration_rows::ROOT,
         configuration_rows::VERSION,
@@ -336,6 +343,8 @@ pub fn plan_with_clock(
         .context("ConfigSave.versions")?;
     let staged_versions = parse_versions_plain(&versions)?;
     staged_versions.validate_initial_inventory(&staged.keys().cloned().collect())?;
+    let external_source_files =
+        external_sources::plan(&root_facts.children, &staged_versions.generation)?;
     let default_help_language = root_facts.default_language_uuid.clone();
     let mut records = vec![NewRecord {
         uuid: uuid.clone(),
@@ -1354,6 +1363,7 @@ pub fn plan_with_clock(
         name: protocol::MOBILE_VERSIONS.into(),
         bytes: format!("\u{feff}{{1,{}}}", options.mobile_generation).into_bytes(),
     }];
+    files.extend(external_source_files);
     let mut preserved_platform_state = vec![
         "Params .ui licensing records",
         "Params.ibparams.inf and locale.inf instance identities",
