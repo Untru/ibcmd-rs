@@ -25,17 +25,21 @@ $ErrorActionPreference = 'Stop'
 $lab = 'F:\ibcmd\lab\model\empty'
 $sqlcmd = 'C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\180\Tools\Binn\SQLCMD.EXE'
 $date = Get-Date -Format 'yyyyMMdd'
+. "$PSScriptRoot/../platform-lab/profile-formats.ps1"
+$formats = Get-PlatformXmlFormats
 $corpora = @{
-    bsp8327 = @{ Build = '8.3.27.2214'; Ver = '2.20'; Consts = 'F:\ibcmd\lab\roundtrip\bsp_always_used_constants.txt'
+    bsp8327 = @{ Build = '8.3.27.2214'; Consts = 'F:\ibcmd\lab\roundtrip\bsp_always_used_constants.txt'
         Ref = 'F:\ibcmd\lab\parity\ibcmd_rs_bsp_8327_native_20260919_20260921_export_recheck_2\native' }
-    uha8327 = @{ Build = '8.3.27.2214'; Ver = '2.20'
+    uha8327 = @{ Build = '8.3.27.2214'
         Ref = 'E:\ibcmd_lab\parity\ibcmd_rs_uha_8327_native_20260919_20260919_uha_8327_85head\native' }
-    bsp85 = @{ Build = '8.5.1.1150'; Ver = '2.21'
+    bsp85 = @{ Build = '8.5.1.1150'
         Ref = 'F:\ibcmd\lab\v85\ibcmd_rs_bsp_85_src_20260922_20260922_bsp85_r2\native' }
-    uha85 = @{ Build = '8.5.1.1150'; Ver = '2.21'
+    uha85 = @{ Build = '8.5.1.1150'
         Ref = 'F:\ibcmd\lab\v85\native\uha_20260923\native' }
 }
 $c = $corpora[$Corpus]
+if (-not $formats.ContainsKey($c.Build)) { throw "No XML format declared for $($c.Build)" }
+$xml = $formats[$c.Build]
 $ibcmd = "C:\Program Files\1cv8\$($c.Build)\bin\ibcmd.exe"
 $db = "ibcmd_rs_empty_${Corpus}_${Mode}_${date}_$Tag"
 $run = Join-Path $lab $db
@@ -80,7 +84,7 @@ if ($Mode -eq 'native') {
     # An empty database has no always-used constants: no IBCMD_RS_ALWAYS_USED_CONSTANTS.
     Remove-Item Env:IBCMD_RS_ALWAYS_USED_CONSTANTS -ErrorAction SilentlyContinue
     $stage = @('mssql-stage-source-objects', '--database', $db, '--source-root', $c.Ref,
-        '--source-version', $c.Ver, '--sqlcmd', $sqlcmd, '--replace-config-save', '--allow-non-lab',
+        '--source-version', $xml, '--sqlcmd', $sqlcmd, '--replace-config-save', '--allow-non-lab',
         '--base-free') + $ExtraStageArgs
     Step 'ours_stage_base_free' { & $Exe @stage }
     Step 'native_apply' { & $ibcmd infobase config apply @na --force --dynamic=disable }

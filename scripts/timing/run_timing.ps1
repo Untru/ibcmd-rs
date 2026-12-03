@@ -41,26 +41,28 @@ $admin = -join ([char[]](0x0410, 0x0434, 0x043C, 0x0438, 0x043D, 0x0438, 0x0441,
 $usual = -join ([char[]](0x043E, 0x0431, 0x044B, 0x0447, 0x043D, 0x043E, 0x0435))
 $app = -join ([char[]](0x043F, 0x0440, 0x0438, 0x043B, 0x043E, 0x0436, 0x0435, 0x043D, 0x0438, 0x0435))
 
+. "$PSScriptRoot/../platform-lab/profile-formats.ps1"
+$formats = Get-PlatformXmlFormats
 $corpora = @{
     bsp8327 = @{ Build = '8.3.27.2214'; Db = 'ibcmd_rs_bsp_8327_native_20260919'
         Bak = 'F:\ibcmd\lab\dbbak\bsp_native_20260923.bak'; Data = 'BSP_Service'; Log = 'BSP_Service_log'
         Ref = 'F:\ibcmd\lab\parity\ibcmd_rs_bsp_8327_native_20260919_20260921_export_recheck_2\native'
-        Ver = '2.20'; User = $admin; Consts = 'F:\ibcmd\lab\roundtrip\bsp_always_used_constants.txt'
+        User = $admin; Consts = 'F:\ibcmd\lab\roundtrip\bsp_always_used_constants.txt'
         Rows = 'F:/ibcmd/lab/rawrows/bsp/Config' }
     uha8327 = @{ Build = '8.3.27.2214'; Db = 'ibcmd_rs_uha_8327_parity2_20260920'
         Bak = 'F:\ibcmd\lab\dbbak\uha_parity2_20260924.bak'; Data = 'uha'; Log = 'uha_log'
         Ref = 'E:\ibcmd_lab\parity\ibcmd_rs_uha_8327_native_20260919_20260919_uha_8327_85head\native'
-        Ver = '2.20'; User = ''; Consts = 'F:\ibcmd\lab\roundtrip\uha_always_used_constants.txt'
+        User = ''; Consts = 'F:\ibcmd\lab\roundtrip\uha_always_used_constants.txt'
         Rows = 'F:/ibcmd/lab/rawrows/uha/Config' }
     bsp85 = @{ Build = '8.5.1.1150'; Db = 'ibcmd_rs_bsp_85_src_20260922'
         Bak = 'F:\ibcmd\lab\v85\realcycle\dbbak\ibcmd_rs_bsp_85_src_20260922_20260924.bak'; Data = 'bsp'; Log = 'bsp_log'
         Ref = 'F:\ibcmd\lab\v85\ibcmd_rs_bsp_85_src_20260922_20260922_bsp85_r2\native'
-        Ver = '2.21'; User = "$admin ($usual $app)"; Consts = 'F:\ibcmd\lab\v85\rawrows\bsp_always_used_constants.txt'
+        User = "$admin ($usual $app)"; Consts = 'F:\ibcmd\lab\v85\rawrows\bsp_always_used_constants.txt'
         Rows = 'F:/ibcmd/lab/v85/rawrows/bsp/Config' }
     uha85 = @{ Build = '8.5.1.1150'; Db = 'ibcmd_rs_uha_85_src_20260922'
         Bak = 'F:\ibcmd\lab\v85\realcycle\dbbak\ibcmd_rs_uha_85_src_20260922_20260924.bak'; Data = 'uha'; Log = 'uha_log'
         Ref = 'F:\ibcmd\lab\v85\native\uha_20260923\native'
-        Ver = '2.21'; User = ''; Consts = 'F:\ibcmd\lab\v85\rawrows\uha_always_used_constants.txt'
+        User = ''; Consts = 'F:\ibcmd\lab\v85\rawrows\uha_always_used_constants.txt'
         Rows = 'F:/ibcmd/lab/v85/rawrows/uha/Config' }
 }
 
@@ -108,6 +110,8 @@ $passes = if ($Phase -eq 'load') { @('native', 'ours') } else { @('all') }
 foreach ($pass in $passes) {
 foreach ($name in $Corpus) {
     $c = $corpora[$name]
+    if (-not $formats.ContainsKey($c.Build)) { throw "No XML format declared for $($c.Build)" }
+    $xml = $formats[$c.Build]
     $ibcmd = "C:\Program Files\1cv8\$($c.Build)\bin\ibcmd.exe"
     $logs = Join-Path $lab "logs\$Phase`_$name`_$Tag"
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
@@ -132,7 +136,7 @@ foreach ($name in $Corpus) {
             if (Test-Path -LiteralPath $out) { throw "exists: $out" }
             $r = Timed (Join-Path $logs 'ours_export.log') {
                 & $exe mssql-dump-config --database $c.Db --server localhost --sqlcmd $sqlcmd --bcp-executable $bcp `
-                    -o $out --overwrite --extract-module-text --extract-metadata-xml --source-version $c.Ver --no-binary-rows }
+                    -o $out --overwrite --extract-module-text --extract-metadata-xml --source-version $xml --no-binary-rows }
             $files = (Get-ChildItem -LiteralPath $out -Recurse -File | Measure-Object).Count
             Record $name 'ibcmd-rs' 'export' $r[0] $r[1] "files=$files (incl. manifest)"
         }
@@ -152,7 +156,7 @@ foreach ($name in $Corpus) {
         if ($UseRowsCache) { $env:IBCMD_RS_BASE_ROWS_DIR = $c.Rows } else { Remove-Item Env:IBCMD_RS_BASE_ROWS_DIR -ErrorAction SilentlyContinue }
         $scripts = Join-Path $lab "out\ours_scripts_$family\stage_source_objects.sql"
         New-Item -ItemType Directory -Force -Path (Split-Path $scripts) | Out-Null
-        $stageArgs = @('mssql-stage-source-objects', '--database', $db, '--source-root', $c.Ref, '--source-version', $c.Ver,
+        $stageArgs = @('mssql-stage-source-objects', '--database', $db, '--source-root', $c.Ref, '--source-version', $xml,
             '--sqlcmd', $sqlcmd, '--replace-config-save', '--allow-non-lab', '--script-output', $scripts) + $ExtraStageArgs
         $r = Timed (Join-Path $logs 'ours_stage.log') { & $exe @stageArgs }
         Remove-Item Env:IBCMD_RS_NATIVE_FORM_WRITER, Env:IBCMD_RS_ALWAYS_USED_CONSTANTS -ErrorAction SilentlyContinue
