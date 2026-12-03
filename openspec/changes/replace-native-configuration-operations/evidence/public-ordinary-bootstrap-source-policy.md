@@ -115,3 +115,75 @@ extension and external intake, Source tree publication, and CF/EDT conversion
 are still explicitly separate frontiers. This ordinary route does not close
 task 6d, the whole B2 contract, or #817; independent review and integrated
 gates are still required.
+
+## Independent-review correction (both P2 findings)
+
+The independent review of `28df4130f00600491eefd58b484f3e470eb236e2`
+requested two focused corrections. Test-only checkpoint
+`64bc9e3a94ea998116f38784897c4098a162d95c` preserves the genuine failure;
+corrected production is `b1bae952483a12ceafde0187d94fab0e2b61027a` and
+`310970430840c4883fc4fa81d9ffd6f1ac98f2d8` adds a test-only parent-resource
+disk inventory assertion.
+
+* Normal Format16 Source publication now maps all three reachable writer
+  OutOfMemory boundaries (primary writer, nested semantic-preamble Format15
+  writer, and preamble output) to the existing typed storage resource cause.
+  Bounded still wraps the original Format16 error; ordinary IO, actual layout
+  ceiling and address errors retain that wrapper in both policies. A direct
+  deterministic test of constructed writer errors failed before the correction
+  with `cannot generate Format16 preamble: Format15 writer reserve semantic
+  preamble failed: out of memory` (exit 101). No physical OOM or allocator
+  injection was attempted; this tests exact error translation.
+* Native parent-resource prefix recognition compares borrowed bytes, treating
+  slash/backslash as the historical normalization did, while retaining exact
+  case, provenance prefix, root ownership and nonempty-tail requirements.
+  Ordinary slash classifier uses borrowed ASCII case-insensitive component,
+  extension and suffix comparisons, preserving original precedence and the
+  raw public classifier's supplied slash spelling. The SourceEntry XML suffix
+  check shares the same borrowed helper. These production decisions no longer
+  allocate proportional lowercase/replaced path copies. SourcePath itself
+  still performs only the existing fallibly reserved normalization; explicitly
+  Bounded normalization retains its compatibility behavior. Source file
+  capacity is now reserved from the held regular no-follow file metadata,
+  not the preceding directory-entry observation.
+* The path compatibility test passes on the pre-correction checkpoint and
+  corrected code (intentional behavior preservation, not a claimed failing
+  RED). It checks all 46 metadata collection components in three case
+  spellings, root/interior and near-miss locations; module/form/template/binary
+  precedence, XML suffix admission and opaque parent-resource cases. An
+  additional test enumerates mixed native separators for 14 ordinary scope,
+  provenance, case, and suffix examples against historical slash conversion.
+  Both policy disk inventories match for opaque attachments, including the
+  existing parent-only operational-directory exception. The correction uses
+  no unsafe allocator or new dependency.
+
+Revised scoped verification on the corrected production tree:
+
+| Exact command/check | Result |
+|---|---|
+| `cargo test --locked -p ibcmd-cf --lib source_writer16_preserves_typed_allocation_errors_at_every_writer_boundary` (RED checkpoint) | failed as described above |
+| `cargo test --locked -p ibcmd-xml --lib path_classification_preserves_ascii_case_and_precedence` (pre-correction) | 1 passed |
+| `cargo test --locked -p ibcmd-cf -p ibcmd-v8 -p ibcmd-core` | CF 36 unit + 1 integration, V8 40 unit + 5 integration, core 240 passed |
+| `cargo test --locked -p ibcmd-xml --lib source_tree:: -- --skip explicit_source_limits_publish_large_file_without_changing_defaults` | 29 passed (small controls) |
+| `cargo clippy --locked -p ibcmd-core -p ibcmd-xml -p ibcmd-cf -p ibcmd-v8 -p ibcmd-compiler --all-targets -- -D warnings` | passed |
+
+The exact small-test filter is only a laboratory disk-reserve decision,
+**not** a change to test admission or ignored tests. The excluded large XML
+filesystem control and full >32 MiB public CLI regression were both already
+passed on the measured production `ceeb0a5e` and independently repeated for
+`28df4130`. They have not yet been rerun on the correction: the shared F:
+laboratory reserve is approximately 20.27 GiB during concurrent owned File
+experiments. Keep the 20 GiB floor; repeat these controls at the integrated
+gate once stable headroom is available. No new large inputs or native/SQL
+experiment was run by this correction.
+
+Immutable follow-up command log hashes (SHA-256):
+
+| Log | Hash |
+|---|---|
+| Writer RED | `032de0ca6738965ed7299ac392bea81eadcd71125b24d1c87e55c26d492782e0` |
+| Path compatibility before correction | `96b685a9f6c4b05622df79103483eaa973f8f99c3ddb561d18a9996161075685` |
+| Selected path GREEN | `3dda01be7099cf488fd632b61b79555a59b964df6119901f23926d796f101ac5` |
+| CF/V8/core GREEN | `013ad8445ee081a29b1ee3e666a22e61aaa2b49cd675c7dedca5d7d427bbd448` |
+| Small source-tree GREEN | `2af35bde0971ef39a02741f4294ee824a90f8b9e25a4ca98b7c3776f990f2a95` |
+| Clippy | `6094dccdf320b5927e6707568be3d09ac8e46f156902ed4e3ebe2f7bfe9bd489` |
