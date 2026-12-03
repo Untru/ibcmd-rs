@@ -18,7 +18,8 @@
 //! configuration as a whole is then, through `cf bootstrap`, run on the class
 //! sets it was built from, so that the writers' output is still compared
 //! wherever they can write it; a class set that a written combined
-//! configuration holds is not run again.
+//! configuration holds is not run again unless its own expected gap is still
+//! listed. Each such baseline entry gets its own measurement.
 //!
 //! Every variant must come back byte for byte, except the known gaps listed
 //! with their issue in `tests/fixtures/coverage/round-trip.json`. A set the
@@ -602,10 +603,14 @@ fn sources(set: &Path, manifest: &Value) -> Vec<PathBuf> {
 /// same rows with the same base-free compiler: measured on the corpus, its
 /// class sets would bring 7 more lines under comparison for 67 s more
 /// processor time (`docs/test-audit.md`). A set that is also part of a combined
-/// configuration the route writes is compared there already.
+/// configuration the route writes is compared there already, except for
+/// explicitly listed baseline cases. They must still be measured independently
+/// to establish whether a previously listed gap actually disappeared when the
+/// combined configuration first becomes writable.
 fn fallback_jobs(
     measured: &BTreeMap<(Route, String), Outcome>,
     jobs: &[(Route, PathBuf, Value)],
+    expected: &Value,
 ) -> Vec<(Route, PathBuf, Value)> {
     let combined = |refused: bool| {
         jobs.iter()
@@ -625,9 +630,22 @@ fn fallback_jobs(
             .collect::<std::collections::BTreeSet<_>>()
     };
     let written = combined(false);
-    combined(true)
+    let refused = combined(true);
+    let cases = refused
+        .iter()
+        .filter(|job| !written.contains(*job))
+        .cloned()
+        .chain(
+            written
+                .iter()
+                .chain(&refused)
+                .filter(|(route, set)| expected[route.key()].get(set_key(set)).is_some())
+                .cloned(),
+        )
+        .collect::<std::collections::BTreeSet<_>>();
+    cases
         .into_iter()
-        .filter(|job| !written.contains(job))
+        .filter(|(route, set)| !measured.contains_key(&(*route, set_key(set))))
         .map(|(route, set)| job(route, set))
         .collect()
 }
@@ -856,9 +874,10 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
         .flat_map(|set| Route::ALL.map(|route| job(route, set.clone())))
         .filter(|(_, set, manifest)| is_combined(set, manifest))
         .collect();
+    let expected = expectations();
     let mut measured = measure_all(&jobs);
-    measured.extend(measure_all(&fallback_jobs(&measured, &jobs)));
-    let mut report = check(&measured, &expectations());
+    measured.extend(measure_all(&fallback_jobs(&measured, &jobs, &expected)));
+    let mut report = check(&measured, &expected);
     let measured_combined = jobs.iter().filter_map(|(route, set, manifest)| {
         measured
             .get(&(*route, set_key(set)))
@@ -907,6 +926,26 @@ fn modern_chart_and_spreadsheet_sets_round_trip_through_file_infobase() {
             assert!(actual[&path] == bytes, "{set}/{path} differs");
         }
     }
+}
+
+#[test]
+fn successful_combined_does_not_skip_individual_listed_baseline_sets() {
+    let combined = coverage_root().join("8.5.1.1529").join("combined");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(combined.join("manifest.json")).unwrap()).unwrap();
+    let class_sets = sources(&combined, &manifest);
+    assert!(class_sets.len() > 1);
+    let listed = class_sets[0].clone();
+    let jobs = vec![(Route::CfBootstrap, combined.clone(), manifest)];
+    let measured = BTreeMap::from([(
+        (Route::CfBootstrap, set_key(&combined)),
+        Outcome::Compared(BTreeMap::new()),
+    )]);
+    let expected =
+        serde_json::json!({"xml-cf-xml":{(set_key(&listed)):{"gaps":{"Test":"#817: before"}}}});
+    let additional = fallback_jobs(&measured, &jobs, &expected);
+    assert_eq!(additional.len(), 1);
+    assert_eq!(additional[0].1, listed);
 }
 
 #[test]
