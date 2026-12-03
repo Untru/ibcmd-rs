@@ -2543,6 +2543,156 @@ fn save(db: &Path, cf: &Path, database_configuration: bool) -> Output {
 }
 
 #[test]
+fn public_file_config_save_preserves_high_expansion_stage_and_database_rows() {
+    use ibcmd_core::{
+        artifact::StorageProfileId, limits::ResourceLimits, source_policy::SourceOperationPolicy,
+    };
+    use ibcmd_v8::format::Revision;
+
+    for (platform, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("public-save-high-expansion");
+        let (source, body) = base_free_text_template_source(&dir, platform, fixture);
+        let base = dir.join("base");
+        let platform_arg: std::ffi::OsString = format!("--platform={platform}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            "--create-database".into(),
+        ]));
+        let import = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                source.clone().into_os_string(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
+        let save_cf = |target: &Path, database: bool| {
+            let before_image = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let backup = ibcmd_filedb::backup_file(&base);
+            let before_backup = fs::read(&backup).ok();
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                "save".into(),
+                db_path(&base),
+                platform_arg.clone(),
+            ];
+            if database {
+                args.push("--db".into());
+            }
+            args.push(target.as_os_str().to_owned());
+            let result = run_without_platform(&args);
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), before_image);
+            assert_eq!(fs::read(&backup).ok(), before_backup);
+            result
+        };
+        let assert_cf = |cf: &Path, table: &str, text: &[u8]| {
+            let archive = ibcmd_cf::archive::decode_packed_archive_with_policy(
+                fs::File::open(cf).unwrap(),
+                ResourceLimits::for_input_bytes(fs::metadata(cf).unwrap().len()),
+                StorageProfileId::parse("storage:save-source-test").unwrap(),
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(archive.metadata().revision(), Revision::Format15);
+            assert_eq!(
+                archive.metadata().storage_version() as usize,
+                archive.entries().len()
+            );
+            assert!(
+                archive
+                    .entries()
+                    .windows(2)
+                    .all(|pair| pair[0].name() < pair[1].name())
+            );
+            let packed = archive
+                .entries()
+                .iter()
+                .map(|entry| (entry.name(), entry.payload()))
+                .collect::<BTreeMap<_, _>>();
+            let physical = ibcmd_filedb::FileDb::open(&base)
+                .unwrap()
+                .config_rows(table)
+                .unwrap();
+            let mut groups = BTreeMap::<String, Vec<ibcmd_filedb::ConfigRow>>::new();
+            for part in physical {
+                groups.entry(part.file_name.clone()).or_default().push(part);
+            }
+            for (name, mut parts) in groups {
+                parts.sort_unstable_by_key(|part| part.part_no);
+                let bytes = parts
+                    .iter()
+                    .flat_map(|part| part.binary.iter().copied())
+                    .collect::<Vec<_>>();
+                assert!(
+                    parts
+                        .iter()
+                        .enumerate()
+                        .all(|(index, part)| part.part_no as usize == index
+                            && part.data_size as usize == bytes.len())
+                );
+                assert_eq!(
+                    packed.get(name.as_str()).copied(),
+                    Some(bytes.as_slice()),
+                    "{platform} {table} {name}"
+                );
+            }
+            let body = packed[TEXT_TEMPLATE_KEY];
+            assert!(text.len() > 200 * body.len());
+            assert_eq!(ibcmd_module_blob::inflate_raw(body).unwrap(), text);
+        };
+
+        let large = high_expansion_text();
+        fs::write(&body, &large).unwrap();
+        ok(&import());
+        let main = dir.join("saved-main.cf");
+        fs::write(&main, b"previous output").unwrap();
+        ok(&save_cf(&main, false));
+        assert_cf(&main, "CONFIGSAVE", &large);
+
+        ok(&apply());
+        let active = dir.join("saved-active.cf");
+        ok(&save_cf(&active, true));
+        assert_cf(&active, "CONFIG", &large);
+        ok(&save_cf(&main, false));
+        assert_cf(&main, "CONFIG", &large);
+        assert_eq!(fs::read(&main).unwrap(), fs::read(&active).unwrap());
+
+        // While a later complete stage is present, --db must still save the
+        // previous large active body; the main route publishes the new one.
+        let mut edited = large.clone();
+        *edited.last_mut().unwrap() = b'Y';
+        fs::write(&body, &edited).unwrap();
+        ok(&import());
+        ok(&save_cf(&main, false));
+        assert_cf(&main, "CONFIGSAVE", &edited);
+        ok(&save_cf(&active, true));
+        assert_cf(&active, "CONFIG", &large);
+        assert!(!save_cf(&base.join("1Cv8.1CD"), false).status.success());
+    }
+}
+
+#[test]
 fn a_file_infobase_is_saved_as_a_cf_of_its_configuration() {
     // #352: the .cf holds the rows the file stores; its export is the
     // platform's export of the file (`tiny-xml`).
