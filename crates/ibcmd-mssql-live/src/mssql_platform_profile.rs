@@ -1252,6 +1252,17 @@ pub fn verify_initial_mssql_storage_profile(
     verify_mssql_storage_fingerprints(claimed, client, database)
 }
 
+/// A narrow independently measured first dynamic Help capability must prove
+/// the same SQL fingerprints without implying general exclusive apply.
+pub fn verify_dynamic_help_mssql_storage_profile(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
+    claimed.require_dynamic_help_apply_supported()?;
+    verify_mssql_storage_fingerprints(claimed, client, database)
+}
+
 fn verify_mssql_storage_fingerprints(
     claimed: MssqlNativePlatformProfile,
     client: &dyn crate::sql::SqlClient,

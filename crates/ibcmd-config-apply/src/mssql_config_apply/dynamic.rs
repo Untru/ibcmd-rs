@@ -1228,11 +1228,19 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     }
 
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
-        options.platform_profile,
-        client,
-        database,
-    )?;
+    let storage = if limited_help {
+        crate::mssql_platform_profile::verify_dynamic_help_mssql_storage_profile(
+            options.platform_profile,
+            client,
+            database,
+        )?
+    } else {
+        crate::mssql_platform_profile::verify_mssql_storage_profile(
+            options.platform_profile,
+            client,
+            database,
+        )?
+    };
     timings.storage_check_ms = ms(started);
     let mut report = blank_report(options, &storage, ApplyMode::Dynamic);
 
