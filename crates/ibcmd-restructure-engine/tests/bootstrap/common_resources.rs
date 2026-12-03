@@ -440,6 +440,94 @@ fn empty_help_search_files_follow_native_initial_rebuild_threshold_and_language(
 }
 
 #[test]
+fn initial_populated_help_search_binds_owner_versions_and_literal_positions() {
+    use ibcmd_restructure::{
+        configuration_service::parse_versions_plain,
+        help_search::{self, HelpSearchIndex},
+    };
+    for (profile, language) in [
+        (BootstrapProfile::Platform83, "ru"),
+        (BootstrapProfile::Platform85, "en"),
+    ] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = object_input(profile, false, Some(1));
+        let mut owner_rows = Vec::new();
+        for (kind, html) in [
+            (
+                "Catalog",
+                "<html><head><title>Coverage</title></head><body>coverage target</body></html>",
+            ),
+            ("Document", "<html><head></head><body>help</body></html>"),
+        ] {
+            let owner = descriptor_names(&input, kind).remove(0);
+            let name = format!("{owner}.1");
+            let body = format!(
+                "\u{feff}{{5,1,\"{language}\",\r\n{},0}}",
+                ibcmd_1c_text::platform_base64_token(html.as_bytes())
+            );
+            input
+                .staged_rows
+                .insert(name.clone(), deflate(body.as_bytes()).unwrap());
+            owner_rows.push((owner, name));
+        }
+        regenerate_versions(&mut input);
+        assert!(
+            input.staged_rows.len() <= 20,
+            "help body, not long-path count, must trigger rebuild"
+        );
+        let versions =
+            parse_versions_plain(&inflate(&input.staged_rows["versions"]).unwrap()).unwrap();
+        let plan = plan(&input, &opts).unwrap();
+        let file = |prefix: &str| {
+            let name = format!("{prefix}_{language}.bin");
+            inflate(
+                &plan
+                    .files
+                    .iter()
+                    .find(|row| row.name == name)
+                    .expect("native HelpSearch row absent")
+                    .bytes,
+            )
+            .unwrap()
+        };
+        let index = HelpSearchIndex {
+            documents: file("userDocs"),
+            vocabulary: file("userVocabulary"),
+            postings: file("userPostings"),
+        };
+        let documents = help_search::decode(&index).unwrap();
+        assert_eq!(documents.len(), 2);
+        for (at, doc) in documents.iter().enumerate() {
+            assert_eq!(doc.id, at as u32 + 1);
+            let (owner, name) = &owner_rows[at];
+            assert_eq!(
+                doc.version_le,
+                Uuid::parse_str(&versions.entries[name])
+                    .unwrap()
+                    .to_bytes_le()
+            );
+            assert_eq!(
+                doc.url,
+                format!("v8config://mdobject/id{owner}/038b5c85-fb1c-4082-9c4c-e69f8928bf3a")
+            );
+        }
+        assert_eq!(documents[0].title, "Coverage");
+        assert_eq!(
+            documents[0].positions,
+            BTreeMap::from([("coverage".into(), vec![0, 1]), ("target".into(), vec![2])])
+        );
+        assert_eq!(documents[1].title, "Документ CovTemplate");
+        assert_eq!(
+            documents[1].positions,
+            BTreeMap::from([("help".into(), vec![0])])
+        );
+    }
+}
+
+#[test]
 fn initial_catalog_additional_index_preserves_new_generation_schema() {
     use ibcmd_restructure::{brace::Brace, schema::TableView};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
