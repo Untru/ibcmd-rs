@@ -98,9 +98,14 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require their shared change-registration transition"
     );
-    let (verdict, lifecycle) = check_change_with_lifecycle(source, context.profile)?;
+    let (verdict, lifecycle, changed_templates) =
+        check_change_with_lifecycle(source, context.profile)?;
     let display = super::display::admit(source, &verdict)?;
     let needs_structural = display.is_none();
+    ensure!(
+        !changed_templates || (!needs_structural && lifecycle.is_none()),
+        "changed existing Template body cannot mix with an unmeasured structural or lifecycle publication"
+    );
     let eds_required = verdict.stats.eds_service_changes != 0;
     if eds_required {
         ensure!(

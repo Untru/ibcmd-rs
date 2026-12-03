@@ -404,6 +404,7 @@ struct InputSelection<'a> {
     include_mobile: bool,
     include_eds: bool,
     include_role_rights: bool,
+    include_templates: bool,
     history_names: &'a BTreeSet<String>,
 }
 
@@ -420,6 +421,7 @@ fn read_inputs(
         include_mobile,
         include_eds,
         include_role_rights,
+        include_templates,
         history_names,
     } = selection;
     let mut selected = descriptor_names(active_versions, staged_versions)?;
@@ -513,6 +515,21 @@ fn read_inputs(
         active_names.extend(active_rights);
         selected.extend(rights);
     }
+    if include_templates {
+        attach_template_inputs(
+            client,
+            database,
+            active_versions,
+            staged_versions,
+            profile,
+            &mut active,
+            &mut staged,
+            &mut active_names,
+            &mut selected,
+            true,
+            false,
+        )?;
+    }
     // Keep physical alias names/headers intact for CAS. Only the semantic
     // projection below renames them in memory.
     let history_rows = read_named_rows(client, database, SelectedTable::Config, history_names)?;
@@ -557,6 +574,117 @@ fn read_inputs(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attach_template_inputs(
+    client: &dyn SqlClient,
+    database: &str,
+    active_versions: &VersionsRow,
+    staged_versions: &VersionsRow,
+    profile: BootstrapProfile,
+    active: &mut Vec<StoredRow>,
+    staged: &mut Vec<StoredRow>,
+    active_names: &mut BTreeSet<String>,
+    selected: &mut BTreeSet<String>,
+    allow_changed: bool,
+    has_dynamic_history: bool,
+) -> Result<()> {
+    let admission = crate::portable::templates::TemplateAdmission::new(
+        profile,
+        active_versions,
+        staged_versions,
+    )?;
+    let names = admission.retained_body_names(active, staged)?;
+    ensure!(
+        names.is_disjoint(selected),
+        "template/other selected asset route collision"
+    );
+    let staged_templates = read_named_rows(client, database, SelectedTable::ConfigSave, &names)?;
+    let active_templates = admission.required_active_names(&names, &staged_templates);
+    active.extend(read_named_rows(
+        client,
+        database,
+        SelectedTable::Config,
+        &active_templates,
+    )?);
+    staged.extend(staged_templates);
+    admission.validate_selected(active, staged, &names, allow_changed, has_dynamic_history)?;
+    active_names.extend(active_templates);
+    selected.extend(names);
+    Ok(())
+}
+
+/// Do not let an existing Template body escape the typed ordinary copy
+/// proof through a mixed structural/owner/dynamic publication. Existing
+/// measured new/removed owner logic remains separate.
+pub(super) fn plan_nonordinary_template_guard(
+    client: &dyn SqlClient,
+    database: &str,
+    active_versions: &VersionsRow,
+    staged_versions: &VersionsRow,
+    profile: BootstrapProfile,
+    staged_metas: &[RowMeta],
+    has_dynamic_history: bool,
+) -> Result<String> {
+    if !template_stage_possible(active_versions, staged_versions, staged_metas) {
+        return Ok(String::new());
+    }
+    let mut selected = descriptor_names(active_versions, staged_versions)?;
+    let mut active_names = selected.clone();
+    let mut active = read_named_rows(client, database, SelectedTable::Config, &selected)?;
+    let mut staged = read_named_rows(client, database, SelectedTable::ConfigSave, &selected)?;
+    for (table, values, expected) in [
+        ("Config", &active, active_versions),
+        ("ConfigSave", &staged, staged_versions),
+    ] {
+        let map = logical_stored_row(table, values, configuration_rows::VERSIONS)?
+            .context("selected template versions missing")?;
+        ensure!(
+            &parse_versions_plain(&inflate_complete_row(&map)?)? == expected,
+            "{table} versions changed during template planning"
+        );
+    }
+    attach_template_inputs(
+        client,
+        database,
+        active_versions,
+        staged_versions,
+        profile,
+        &mut active,
+        &mut staged,
+        &mut active_names,
+        &mut selected,
+        false,
+        has_dynamic_history,
+    )?;
+    let mut guard = guard_named_rows(SelectedTable::Config, &active_names, &active)?;
+    guard.push_str(&guard_named_rows(
+        SelectedTable::ConfigSave,
+        &selected,
+        &staged,
+    )?);
+    Ok(guard)
+}
+
+fn template_stage_possible(
+    active_versions: &VersionsRow,
+    staged_versions: &VersionsRow,
+    staged_metas: &[RowMeta],
+) -> bool {
+    use ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix;
+    use ibcmd_restructure::service_cache::{COMMON_TEMPLATE_KIND, TEMPLATE_KIND};
+    let possible = |name: &str| matches!(classify_name(name),RowName::Body{suffix,..} if [body_row_suffix(COMMON_TEMPLATE_KIND),body_row_suffix(TEMPLATE_KIND)].contains(&Some(suffix)));
+    let old_versions = active_versions
+        .entries
+        .iter()
+        .map(|(name, id)| (name.to_ascii_lowercase(), *id))
+        .collect::<BTreeMap<_, _>>();
+    staged_metas.iter().any(|r| possible(&r.name))
+        || staged_versions.entries.iter().any(|(name, id)| {
+            possible(name) && old_versions.get(&name.to_ascii_lowercase()) != Some(id)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan(
     client: &dyn SqlClient,
     database: &str,
@@ -565,6 +693,7 @@ pub(super) fn plan(
     profile: BootstrapProfile,
     params_rewrites: &mut Vec<ParamsRewrite>,
     scope: Option<OrdinaryScope<'_>>,
+    staged_metas: &[RowMeta],
 ) -> Result<HelpPublication> {
     let HelpInputs {
         snapshot,
@@ -582,6 +711,11 @@ pub(super) fn plan(
             include_mobile: false,
             include_eds: true,
             include_role_rights: true,
+            include_templates: template_stage_possible(
+                active_versions,
+                staged_versions,
+                staged_metas,
+            ),
             history_names: &BTreeSet::new(),
         },
     )?;
@@ -729,6 +863,7 @@ fn read_projected_history(
             include_mobile: true,
             include_eds: false,
             include_role_rights: false,
+            include_templates: false,
             history_names: &history_names,
         },
     )?;
@@ -1064,6 +1199,7 @@ pub(super) fn plan_first_dynamic(
             include_mobile: true,
             include_eds: false,
             include_role_rights: false,
+            include_templates: false,
             history_names: &BTreeSet::new(),
         },
     )?;

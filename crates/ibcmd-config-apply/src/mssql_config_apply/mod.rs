@@ -1790,6 +1790,19 @@ pub fn plan_with_gate(
     // Only the ordinary exclusive existing configuration is measured here.
     // Dynamic folding and structural/owned-object lifecycle have their own
     // effective-row semantics and must not reuse this physical overlay proof.
+    let ordinary_existing = history.generations.is_empty()
+        && special.is_empty()
+        && structure.is_none()
+        && removals.rows.is_empty()
+        && new.is_empty()
+        && created.is_empty();
+    let bootstrap_profile = match options.platform_profile {
+        MssqlNativePlatformProfile::Platform8_5_1_1150
+        | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+        }
+        _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
+    };
     let mut help = if let Some(body_name) = help_fold_body {
         anyhow::ensure!(
             structure.is_none() && removals.rows.is_empty() && new.is_empty() && created.is_empty(),
@@ -1820,26 +1833,13 @@ pub fn plan_with_gate(
         fold.guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfoNGS WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestruct WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestructNGS WITH (UPDLOCK,HOLDLOCK)) THROW 57316, 'Help fold registration/extension preimage drifted', 1;\n");
         mobile_before = fold.mobile_before.take();
         fold
-    } else if history.generations.is_empty()
-        && special.is_empty()
-        && structure.is_none()
-        && removals.rows.is_empty()
-        && new.is_empty()
-        && created.is_empty()
-    {
-        let profile = match options.platform_profile {
-            MssqlNativePlatformProfile::Platform8_5_1_1150
-            | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
-                ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
-            }
-            _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
-        };
+    } else if ordinary_existing {
         existing_help::plan(
             client,
             database,
             &active_versions,
             &staged_versions,
-            profile,
+            bootstrap_profile,
             &mut params_rewrites,
             match &limited_scope {
                 Some(LimitedExistingScope::Help(check)) => Some(
@@ -1859,6 +1859,7 @@ pub fn plan_with_gate(
                 )),
                 _ => None,
             },
+            &staged,
         )
         .context("plan existing Help service publication")?
     } else if history.generations.is_empty() && special.is_empty() && structure.is_some() {
@@ -1875,6 +1876,19 @@ pub fn plan_with_gate(
         );
         existing_help::HelpPublication::default()
     };
+
+    if !ordinary_existing {
+        help.guard
+            .push_str(&existing_help::plan_nonordinary_template_guard(
+                client,
+                database,
+                &active_versions,
+                &staged_versions,
+                bootstrap_profile,
+                &staged,
+                !history.generations.is_empty() || !special.is_empty(),
+            )?);
+    }
 
     anyhow::ensure!(
         help.eds_service_reconciled == eds_service_required,

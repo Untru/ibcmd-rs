@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
-use ibcmd_compiler_families::compiler::bodies::{dcs_frame, mxl, template_kind::TemplateKind};
+use ibcmd_compiler_families::compiler::bodies::{
+    dcs_frame, mxl, style::Layout as StyleLayout, template_kind::TemplateKind,
+};
 use ibcmd_compiler_families::compiler::families::{
     assets::{
         SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, analyze_help_search_plaintext,
@@ -14,13 +16,20 @@ use ibcmd_metadata_model::metadata_model::{
     bodies_flowchart::validate_graphical_template,
     bodies_rows::body_row_suffix,
     brace::{NIL_UUID, parse_row_strict},
-    common::{CommonResourceServiceFacts, common_resource_service_facts},
-    export::ExportContext,
+    common::{
+        CommonResourceServiceFacts, common_resource_service_facts, exact_template_service_facts,
+        validate_registry_identity,
+    },
+    export::{ExportContext, object_names},
+    root::export::configuration_service_facts,
 };
 use ibcmd_restructure::{
-    configuration_service::{ConfigurationVersions, inflate_complete_row},
+    configuration_service::{ConfigurationVersions, inflate_complete_row, parse_root_plain},
     help_search::{self, HelpDocument},
-    service_cache::{self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, TEMPLATE_KIND},
+    service_cache::{
+        self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, TEMPLATE_KIND,
+        configuration_rows,
+    },
 };
 use uuid::Uuid;
 
@@ -84,12 +93,204 @@ pub(super) fn validate(
                 TemplateKind::GraphicalSchema => {
                     validate_graphical_template(&inflate_complete_row(blob)?)?
                 }
-                other => bail!("initial template body codec for {other} is unsupported"),
+                other => bail!("template body codec for {other} is unsupported"),
             }
         }
         _ => bail!("not an admitted common resource"),
     }
     Ok(())
+}
+
+struct BoundTemplate {
+    kind: &'static str,
+    scoped_name: String,
+    ancestry: Vec<String>,
+    facts: CommonResourceServiceFacts,
+    template_type: TemplateKind,
+}
+
+/// The complete template owner graph of one captured main generation.
+/// Every body name is derived from actual Configuration and ChildObjects
+/// membership plus the schema-owned body route, never from a `.0` suffix
+/// or a version UUID alone. Retain exact owner ancestry for transitions.
+pub struct ExistingTemplateInventory {
+    templates: BTreeMap<String, BoundTemplate>,
+    styles: BTreeMap<String, String>,
+}
+
+impl ExistingTemplateInventory {
+    pub fn from_effective(
+        packed: &BTreeMap<String, Vec<u8>>,
+        profile: super::BootstrapProfile,
+    ) -> Result<Self> {
+        let stored = super::normalized("template descriptor inventory", packed)?;
+        let load = |id: &str| -> Result<_> {
+            let bytes = stored
+                .get(id)
+                .with_context(|| format!("template owner descriptor {id} is missing"))?;
+            parse_row_strict(&inflate_complete_row(bytes)?)
+        };
+        let configuration = parse_root_plain(&inflate_complete_row(
+            stored
+                .get(configuration_rows::ROOT)
+                .context("template inventory has no root row")?,
+        )?)?
+        .configuration_uuid;
+        let root = load(&configuration)?;
+        let facts = configuration_service_facts(&root)?;
+        ensure!(
+            facts.uuid == configuration,
+            "template inventory root identity differs from descriptor"
+        );
+        let root_id = Uuid::parse_str(&facts.uuid)?;
+        let module_group = Uuid::parse_str(&facts.module_group_uuid)?;
+        ensure!(
+            !root_id.is_nil() && !module_group.is_nil() && root_id != module_group,
+            "invalid template inventory Configuration ownership"
+        );
+        let mut context = profile.context(facts.compatibility)?;
+        context.names.add(&object_names("Configuration", &root)?);
+        let mut declared = BTreeSet::from([configuration.clone(), facts.module_group_uuid.clone()]);
+        let mut parents = BTreeMap::new();
+        let mut template_kinds = BTreeMap::new();
+        let mut styles = BTreeMap::new();
+        for (kind, ids) in &facts.children {
+            for id in ids {
+                ensure!(
+                    declared.insert(id.clone()),
+                    "duplicate template owner descriptor identity"
+                );
+                let tree = load(id)?;
+                let names = object_names(kind, &tree)?;
+                ensure!(
+                    names.uuid == *id,
+                    "template owner identity differs from named row"
+                );
+                let short = names
+                    .full_name
+                    .strip_prefix(&format!("{kind}."))
+                    .context("template owner scope differs from family")?;
+                validate_registry_identity(short, &[])?;
+                if kind == COMMON_TEMPLATE_KIND {
+                    template_kinds.insert(id.clone(), COMMON_TEMPLATE_KIND);
+                }
+                if kind == StyleLayout::ITEM_KIND {
+                    styles.insert(id.clone(), short.to_owned());
+                }
+                parents.insert(id.clone(), configuration.clone());
+                context.names.add(&names);
+            }
+        }
+        let owned = super::owned_descriptors::bind_strict(
+            &facts.children,
+            &stored,
+            &mut context,
+            &mut declared,
+        )?;
+        for node in owned {
+            if node.kind == TEMPLATE_KIND {
+                template_kinds.insert(node.id.clone(), TEMPLATE_KIND);
+            }
+            ensure!(
+                parents.insert(node.id, node.owner).is_none(),
+                "template owner graph has duplicate parent identity"
+            );
+        }
+        context.names.validate_unique_logical_names()?;
+        let mut templates = BTreeMap::new();
+        for (id, kind) in template_kinds {
+            let tree = load(&id)?;
+            let facts = exact_template_service_facts(kind, &tree, &context)?;
+            ensure!(
+                facts.header.uuid == id,
+                "template descriptor UUID differs from declared owner"
+            );
+            let template_type =
+                TemplateKind::parse(facts.template_type.context("template type is missing")?)?;
+            let scoped_name = context
+                .names
+                .name(&id)
+                .context("template has no owner scope")?
+                .to_owned();
+            let mut ancestry = Vec::new();
+            let mut owner = id.as_str();
+            while owner != configuration {
+                owner = parents
+                    .get(owner)
+                    .context("template body has no declared owner")?;
+                ancestry.push(owner.to_owned());
+            }
+            let suffix = body_row_suffix(kind).context("template family has no body route")?;
+            ensure!(
+                templates
+                    .insert(
+                        format!("{id}.{suffix}"),
+                        BoundTemplate {
+                            kind,
+                            scoped_name,
+                            ancestry,
+                            facts,
+                            template_type
+                        }
+                    )
+                    .is_none(),
+                "duplicate template body route"
+            );
+        }
+        Ok(Self { templates, styles })
+    }
+
+    pub fn body_names(&self) -> impl Iterator<Item = &String> {
+        self.templates.keys()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.templates.contains_key(name)
+    }
+
+    pub fn kind(&self, name: &str) -> Option<&'static str> {
+        self.templates.get(name).map(|body| body.kind)
+    }
+
+    /// Only retained identity/type/owner transitions are admitted here. A
+    /// byte-identical body and unchanged binding introduce no new frame;
+    /// otherwise validate complete raw streams against the old and effective
+    /// descriptor types (including independent DCS style bindings).
+    pub fn validate_transition(
+        &self,
+        effective: &Self,
+        name: &str,
+        kind: &str,
+        suffix: &str,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<()> {
+        let before = self
+            .templates
+            .get(name)
+            .context("active row is not a declared Template body")?;
+        let after = effective
+            .templates
+            .get(name)
+            .context("effective row is not a declared Template body")?;
+        ensure!(
+            before.kind == kind && after.kind == kind && body_row_suffix(kind) == Some(suffix),
+            "template body kind or suffix differs from exact typed route"
+        );
+        ensure!(
+            before.scoped_name == after.scoped_name
+                && before.ancestry == after.ancestry
+                && before.template_type == after.template_type,
+            "existing template owner, name or type changed"
+        );
+        if old != new {
+            validate(kind, &before.facts, suffix, old, &self.styles)
+                .context("active template body preimage")?;
+            validate(kind, &after.facts, suffix, new, &effective.styles)
+                .context("effective template body")?;
+        }
+        Ok(())
+    }
 }
 
 /// Catalog and Document help is stored in its declared owner asset. The body

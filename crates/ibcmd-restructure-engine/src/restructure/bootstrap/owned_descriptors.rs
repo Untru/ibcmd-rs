@@ -5,7 +5,10 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{metadata_model::brace::parse_row_strict, restructure::plan::row_bytes};
+use crate::{
+    metadata_model::brace::{Brace, parse_row_strict},
+    restructure::plan::row_bytes,
+};
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     common::validate_registry_identity,
@@ -17,6 +20,7 @@ pub(super) struct OwnedDescriptor {
     pub kind: &'static str,
     pub id: String,
     pub path: PathBuf,
+    pub owner: String,
 }
 
 fn folder(kind: &str) -> Result<&'static str> {
@@ -36,6 +40,41 @@ pub(super) fn bind(
     staged: &BTreeMap<String, &Vec<u8>>,
     context: &mut ExportContext,
     declared: &mut BTreeSet<String>,
+) -> Result<Vec<OwnedDescriptor>> {
+    bind_with_loader(children, context, declared, |id| {
+        staged
+            .get(id)
+            .map(|row| parse_row_strict(&row_bytes(row)))
+            .transpose()
+    })
+}
+
+/// Existing-body publication consumes complete native compressed descriptor
+/// streams. Keep the graph walk shared; the bootstrap's prior storage intake
+/// and the exact existing-operation intake have different framing contracts.
+pub(super) fn bind_strict(
+    children: &[(String, Vec<String>)],
+    stored: &BTreeMap<String, &Vec<u8>>,
+    context: &mut ExportContext,
+    declared: &mut BTreeSet<String>,
+) -> Result<Vec<OwnedDescriptor>> {
+    bind_with_loader(children, context, declared, |id| {
+        stored
+            .get(id)
+            .map(|row| {
+                parse_row_strict(
+                    &ibcmd_restructure::configuration_service::inflate_complete_row(row)?,
+                )
+            })
+            .transpose()
+    })
+}
+
+fn bind_with_loader(
+    children: &[(String, Vec<String>)],
+    context: &mut ExportContext,
+    declared: &mut BTreeSet<String>,
+    mut load: impl FnMut(&str) -> Result<Option<Brace>>,
 ) -> Result<Vec<OwnedDescriptor>> {
     let mut seen = BTreeSet::new();
     let mut pending = Vec::new();
@@ -62,10 +101,7 @@ pub(super) fn bind(
     let mut result = Vec::new();
     pending.reverse();
     while let Some((owner, scope, owner_path)) = pending.pop() {
-        let row = staged
-            .get(&owner)
-            .context("owner descriptor missing from staged inventory")?;
-        let tree = parse_row_strict(&row_bytes(row))?;
+        let tree = load(&owner)?.context("owner descriptor missing from staged inventory")?;
         let children = owned_objects_strict(&tree)
             .with_context(|| format!("invalid owned descriptor collection {owner}"))?;
         for (kind, id) in children {
@@ -73,10 +109,8 @@ pub(super) fn bind(
                 seen.insert(id.clone()),
                 "owned descriptor {id} has duplicate ownership or a cycle"
             );
-            let row = staged
-                .get(&id)
+            let tree = load(&id)?
                 .with_context(|| format!("owner {owner} lists missing {kind} descriptor {id}"))?;
-            let tree = parse_row_strict(&row_bytes(row))?;
             let names = owned_object_names(kind, &tree, &scope)?;
             ensure!(
                 names.uuid == id,
@@ -105,7 +139,12 @@ pub(super) fn bind(
                 context.names.add(&names);
             }
             pending.push((id.clone(), names.full_name, path.clone()));
-            result.push(OwnedDescriptor { kind, id, path });
+            result.push(OwnedDescriptor {
+                kind,
+                id,
+                path,
+                owner: owner.clone(),
+            });
         }
     }
     Ok(result)

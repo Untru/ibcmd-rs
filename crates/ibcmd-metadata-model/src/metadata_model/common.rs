@@ -828,6 +828,42 @@ pub fn owned_template_service_facts(row: &Brace) -> Result<CommonResourceService
     forms_export::owned_template_service_facts(row)
 }
 
+/// Existing template publication must not interpret an unrepresented hidden
+/// descriptor field as a body-type decision. Use the same schema enum and
+/// native descriptor writer to check exact typed reconstruction.
+pub fn exact_template_service_facts(
+    kind: &str,
+    row: &Brace,
+    context: &crate::metadata_model::export::ExportContext,
+) -> Result<CommonResourceServiceFacts> {
+    use ibcmd_schema::metadata_kind::{COMMON_TEMPLATE_KIND, TEMPLATE_KIND};
+    let facts = match kind {
+        COMMON_TEMPLATE_KIND => common_resource_service_facts(kind, row, context)?,
+        TEMPLATE_KIND => owned_template_service_facts(row)?,
+        _ => bail!("not an exact template descriptor family"),
+    };
+    let name = facts.template_type.context("template type is missing")?;
+    let code = TEMPLATE_TYPES
+        .iter()
+        .find(|(known, _)| *known == name)
+        .context("template kind is not in schema")?
+        .1;
+    let model = Template {
+        header: facts.header.clone(),
+        template_type: code,
+    };
+    let rebuilt = if kind == COMMON_TEMPLATE_KIND {
+        model.to_common_brace()
+    } else {
+        model.to_owned_brace()
+    };
+    anyhow::ensure!(
+        rebuilt == *row,
+        "template descriptor carries an unrepresented stored field"
+    );
+    Ok(facts)
+}
+
 // ---------------------------------------------------------------------------
 // Templates
 // ---------------------------------------------------------------------------

@@ -43,6 +43,10 @@ impl<'a> Rows<'a> {
         })
     }
 
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.rows.contains_key(&name.to_lowercase())
+    }
+
     pub(super) fn overlay(
         &self,
         pending: &Self,
@@ -62,7 +66,7 @@ impl<'a> Rows<'a> {
         self.stored(name).map(|row| row_bytes(&row))
     }
 
-    fn same_payload(&self, other: &Self, name: &str) -> bool {
+    pub(super) fn same_payload(&self, other: &Self, name: &str) -> bool {
         let key = name.to_lowercase();
         let (Some(old), Some(new)) = (self.rows.get(&key), other.rows.get(&key)) else {
             return false;
@@ -99,7 +103,7 @@ impl<'a> Rows<'a> {
             .collect()
     }
 
-    fn packed_descriptor_inventory(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+    pub(super) fn packed_descriptor_inventory(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         self.rows
             .keys()
             .filter(|name| {
@@ -109,8 +113,7 @@ impl<'a> Rows<'a> {
             .map(|name| {
                 Ok((
                     name.clone(),
-                    self.stored(name)
-                        .context("indexed Role descriptor vanished")?,
+                    self.stored(name).context("indexed descriptor vanished")?,
                 ))
             })
             .collect()
@@ -129,6 +132,7 @@ struct Provider<'a> {
     staged: Rows<'a>,
     effective: Rows<'a>,
     roles: RoleInventories,
+    templates: super::templates::TemplateAdmission,
 }
 
 struct RoleInventories {
@@ -216,7 +220,7 @@ pub(crate) fn role_body_names(
     Ok(names)
 }
 
-fn version_entries(map: &VersionsRow) -> Result<BTreeMap<String, uuid::Uuid>> {
+pub(super) fn version_entries(map: &VersionsRow) -> Result<BTreeMap<String, uuid::Uuid>> {
     let entries = map
         .entries
         .iter()
@@ -325,6 +329,16 @@ impl RowProvider for Provider<'_> {
         };
         // The metadata checker already resolved a known copy-only role. A
         // byte-identical active preimage introduces no new payload to admit.
+        if super::templates::is_template_kind(owner_kind) {
+            return self.templates.validate(
+                &self.old,
+                &self.staged,
+                &self.effective,
+                name,
+                owner_kind,
+                suffix,
+            );
+        }
         if self.old.same_payload(&self.staged, name) {
             return Ok(());
         }
@@ -385,13 +399,17 @@ impl RowProvider for Provider<'_> {
 /// This is admission only. A safe structural verdict does not supply cache,
 /// registration, schema or data mutations; publication planning must add those.
 pub fn check_change(source: &ConfigurationSnapshot, profile: BootstrapProfile) -> Result<Verdict> {
-    check_change_with_lifecycle(source, profile).map(|(verdict, _)| verdict)
+    check_change_with_lifecycle(source, profile).map(|(verdict, _, _)| verdict)
 }
 
 pub(super) fn check_change_with_lifecycle(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
-) -> Result<(Verdict, Option<super::help_search::HelpAssetLifecycle>)> {
+) -> Result<(
+    Verdict,
+    Option<super::help_search::HelpAssetLifecycle>,
+    bool,
+)> {
     let state = source.validate()?;
     let ActiveConfiguration::Applied(active) = state.active else {
         anyhow::bail!("existing apply requires an applied source configuration");
@@ -418,6 +436,7 @@ pub(super) fn check_change_with_lifecycle(
         staged: pending,
         effective,
         roles: RoleInventories::new(profile),
+        templates: super::templates::TemplateAdmission::new(profile, &active, &staged)?,
     };
     let lifecycle = super::help_search::prove_asset_lifecycle(
         &provider.old,
@@ -487,12 +506,298 @@ pub(super) fn check_change_with_lifecycle(
         });
         verdict.needs_restructuring = !verdict.reasons.is_empty();
     }
-    Ok((verdict, lifecycle))
+    Ok((verdict, lifecycle, provider.templates.changed()))
 }
 
 #[cfg(test)]
 #[path = "../../tests/support/role_rights.rs"]
 mod role_fixture;
+
+#[cfg(test)]
+#[path = "../../tests/support/templates.rs"]
+mod template_fixture;
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+    use crate::snapshot::StoredTimestamp;
+    fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
+        let stamp = StoredTimestamp::SqlServer("2026-01-01T00:00:00".into());
+        StoredRow {
+            name: name.into(),
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp,
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        }
+    }
+    fn rows(packed: &BTreeMap<String, Vec<u8>>) -> Vec<StoredRow> {
+        packed
+            .iter()
+            .map(|(name, bytes)| row(name, bytes.clone()))
+            .collect()
+    }
+    fn versions(packed: &BTreeMap<String, Vec<u8>>, changed: &[String]) -> VersionsRow {
+        let bytes = if changed.is_empty() {
+            packed["versions"].clone()
+        } else {
+            ibcmd_module_blob::patch_versions_blob_bytes(&packed["versions"], changed, false)
+                .unwrap()
+                .blob
+        };
+        crate::mssql_config_apply::versions::parse_versions(&bytes).unwrap()
+    }
+    #[test]
+    fn existing_template_copy_gate_accepts_complete_high_expansion_text() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let template_fixture::TemplateStage {
+                packed,
+                common,
+                owned,
+                catalog,
+                changed,
+            } = template_fixture::template_stage(profile);
+            assert!(packed.contains_key(&catalog));
+            let active = packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect::<Vec<_>>();
+            let stage = vec![row(&common, changed.clone()), row(&owned, changed)];
+            let before =
+                crate::mssql_config_apply::versions::parse_versions(&packed["versions"]).unwrap();
+            let after = crate::mssql_config_apply::versions::parse_versions(
+                &ibcmd_module_blob::patch_versions_blob_bytes(
+                    &packed["versions"],
+                    &[common.clone(), owned.clone()],
+                    false,
+                )
+                .unwrap()
+                .blob,
+            )
+            .unwrap();
+            let old = Rows::new(&active);
+            let staged = Rows::new(&stage);
+            let effective = old.overlay(&staged, &BTreeSet::new());
+            let provider = Provider {
+                old,
+                staged,
+                effective,
+                roles: RoleInventories::new(profile),
+                templates: super::super::templates::TemplateAdmission::new(
+                    profile, &before, &after,
+                )
+                .unwrap(),
+            };
+            provider
+                .validate_copy_body(&common, "CommonTemplate", "0")
+                .unwrap();
+            provider
+                .validate_copy_body(&owned, "Template", "0")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn template_owner_type_suffix_and_complete_streams_are_bound_on_both_generations() {
+        use ibcmd_restructure_engine::restructure::bootstrap::ExistingTemplateInventory;
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let template_fixture::TemplateStage {
+                packed,
+                common,
+                owned,
+                catalog,
+                changed,
+            } = template_fixture::template_stage(profile);
+            let inventory = ExistingTemplateInventory::from_effective(&packed, profile).unwrap();
+            assert_eq!(
+                inventory.body_names().cloned().collect::<BTreeSet<_>>(),
+                BTreeSet::from([common.clone(), owned.clone()])
+            );
+            for (name, kind) in [(&common, "CommonTemplate"), (&owned, "Template")] {
+                let old = &packed[name];
+                inventory
+                    .validate_transition(&inventory, name, kind, "0", old, &changed)
+                    .unwrap();
+                // Re-edit over a published, highly compressible active body.
+                inventory
+                    .validate_transition(&inventory, name, kind, "0", &changed, old)
+                    .unwrap();
+                inventory
+                    .validate_transition(&inventory, name, kind, "0", &changed, &changed)
+                    .unwrap();
+                let trailing = [changed.as_slice(), b"junk"].concat();
+                for malformed in [&changed[..changed.len() - 1], trailing.as_slice()] {
+                    assert!(
+                        inventory
+                            .validate_transition(&inventory, name, kind, "0", old, malformed)
+                            .is_err()
+                    );
+                    assert!(
+                        inventory
+                            .validate_transition(&inventory, name, kind, "0", malformed, old)
+                            .is_err()
+                    );
+                }
+                assert!(
+                    inventory
+                        .validate_transition(&inventory, name, kind, "1", old, &changed)
+                        .is_err()
+                );
+                let wrong = if kind == "Template" {
+                    "CommonTemplate"
+                } else {
+                    "Template"
+                };
+                assert!(
+                    inventory
+                        .validate_transition(&inventory, name, wrong, "0", old, &changed)
+                        .is_err()
+                );
+            }
+            assert!(
+                inventory
+                    .validate_transition(
+                        &inventory,
+                        &format!("{catalog}.0"),
+                        "Template",
+                        "0",
+                        &changed,
+                        &changed
+                    )
+                    .is_err()
+            );
+            let wrong_type = template_fixture::template_stage_variant(profile, "BinaryData", None);
+            let wrong_type =
+                ExistingTemplateInventory::from_effective(&wrong_type.packed, profile).unwrap();
+            assert!(
+                inventory
+                    .validate_transition(
+                        &wrong_type,
+                        &common,
+                        "CommonTemplate",
+                        "0",
+                        &packed[&common],
+                        &changed
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("type changed")
+            );
+            let wrong_parent = template_fixture::template_stage_variant(
+                profile,
+                "TextDocument",
+                Some("4252c769-9f26-4385-a172-8043c221e856"),
+            );
+            assert_eq!(wrong_parent.owned, owned);
+            assert_ne!(wrong_parent.catalog, catalog);
+            let wrong_parent =
+                ExistingTemplateInventory::from_effective(&wrong_parent.packed, profile).unwrap();
+            assert!(
+                inventory
+                    .validate_transition(
+                        &wrong_parent,
+                        &owned,
+                        "Template",
+                        "0",
+                        &packed[&owned],
+                        &changed
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("owner")
+            );
+            let mut corrupt = packed.clone();
+            corrupt
+                .get_mut(&catalog)
+                .unwrap()
+                .extend_from_slice(b"trailing");
+            assert!(ExistingTemplateInventory::from_effective(&corrupt, profile).is_err());
+        }
+    }
+
+    #[test]
+    fn selected_sql_template_parts_and_absences_require_exact_versions_and_scope() {
+        use super::super::templates::TemplateAdmission;
+        use crate::snapshot::mssql::{SelectedTable, guard_named_rows};
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let template_fixture::TemplateStage {
+                packed,
+                common,
+                owned,
+                changed,
+                ..
+            } = template_fixture::template_stage(profile);
+            let before = versions(&packed, &[]);
+            let after = versions(&packed, std::slice::from_ref(&common));
+            let active = rows(&packed);
+            let cut = changed.len() / 2;
+            let mut a = row(&common, changed[..cut].to_vec());
+            let mut b = row(&common, changed[cut..].to_vec());
+            a.data_size = changed.len() as u64;
+            b.data_size = changed.len() as u64;
+            b.part = 1;
+            let stage = vec![a, b];
+            let admission = TemplateAdmission::new(profile, &before, &after).unwrap();
+            let names = admission.retained_body_names(&active, &stage).unwrap();
+            assert_eq!(names, BTreeSet::from([common.clone(), owned.clone()]));
+            assert_eq!(
+                admission.required_active_names(&names, &stage),
+                BTreeSet::from([common.clone()])
+            );
+            admission
+                .validate_selected(&active, &stage, &names, true, false)
+                .unwrap();
+            assert!(
+                admission
+                    .validate_selected(&active, &stage, &names, false, false)
+                    .is_err()
+            );
+            assert!(
+                admission
+                    .validate_selected(&active, &stage, &names, true, true)
+                    .is_err()
+            );
+            assert!(
+                admission
+                    .validate_selected(&active, &[], &names, true, false)
+                    .is_err()
+            );
+            let same_versions = TemplateAdmission::new(profile, &before, &before).unwrap();
+            assert!(
+                same_versions
+                    .validate_selected(&active, &stage, &names, true, false)
+                    .is_err()
+            );
+            let unchanged = vec![row(&common, packed[&common].clone())];
+            same_versions
+                .validate_selected(&active, &unchanged, &names, false, false)
+                .unwrap();
+            let mut absent_old = active.clone();
+            absent_old.retain(|r| r.name != common);
+            assert!(
+                admission
+                    .validate_selected(&absent_old, &stage, &names, true, false)
+                    .is_err()
+            );
+            let guard = guard_named_rows(SelectedTable::ConfigSave, &names, &stage).unwrap();
+            assert!(
+                guard.contains(&common)
+                    && guard.contains(&owned)
+                    && guard.contains("HASHBYTES('SHA2_256'")
+                    && guard.contains("Creation")
+                    && guard.contains("Attributes")
+            );
+            assert!(guard_named_rows(SelectedTable::ConfigSave, &names, &stage[..1]).is_err());
+            assert!(
+                admission
+                    .validate_selected(&active, &stage[..1], &names, true, false)
+                    .is_err()
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod role_tests {

@@ -151,6 +151,12 @@ pub(crate) fn logical_stored_row(
     Ok(logical_row(&group_rows(table, rows)?, &name.to_lowercase()))
 }
 
+/// Selected backend fact readers must still prove every physical group
+/// before interpreting its logical payload, even outside a full snapshot.
+pub(crate) fn require_complete_rows(table: &str, rows: &[StoredRow]) -> Result<()> {
+    group_rows(table, rows).map(|_| ())
+}
+
 fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
     let bytes = logical_row(groups, "versions")
         .with_context(|| format!("{table} holds no versions row"))?;
