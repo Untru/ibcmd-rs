@@ -27,6 +27,7 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
+mod existing_catalog;
 mod first;
 pub mod gate;
 pub mod model;
@@ -233,6 +234,10 @@ fn restructure_gate<'a>(
     sql: &'a SqlExec,
     options: &ConfigApplyOptions,
 ) -> Result<Box<dyn StructuralGate + 'a>> {
+    let mut plan_options = crate::restructure::plan::PlanOptions::default();
+    if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529 {
+        plan_options.name_allocation = crate::restructure::plan::NameAllocation::Platform85_1529;
+    }
     match kind {
         AllowRestructure::S1 => Ok(Box::new(gate::FirstThen::new(
             Box::new(ApplyCheckGate::new(
@@ -243,7 +248,7 @@ fn restructure_gate<'a>(
                 crate::restructure::s1::S1Gate::new(
                     sql,
                     options.conservative_gate(),
-                    crate::restructure::plan::PlanOptions::default(),
+                    plan_options,
                     options.read_adoptions,
                 )
                 .xml_version(xml_version_of(options.platform_profile))
@@ -1025,9 +1030,17 @@ pub fn plan_with_gate(
         plan.report.timings = timings;
         return Ok(plan);
     }
-    // An initial-only profile can inspect storage and return an empty-stage
-    // no-op, but it cannot publish a change to an existing configuration.
-    options.platform_profile.require_config_apply_supported()?;
+    // A separate measured scope does not imply the full existing-publication
+    // capability. An initial-only profile without it still refuses here.
+    let limited_existing = options
+        .platform_profile
+        .require_config_apply_supported()
+        .is_err();
+    if limited_existing {
+        options
+            .platform_profile
+            .require_existing_catalog_apply_supported()?;
+    }
     let replaced = read_row_metas(
         client,
         &format!(
@@ -1370,6 +1383,35 @@ pub fn plan_with_gate(
         }
     }
 
+    let limited_scope = if limited_existing {
+        anyhow::ensure!(
+            !has_change_registrations
+                && history.generations.is_empty()
+                && special.is_empty()
+                && removals.is_empty()
+                && new.is_empty()
+                && !judged_deleted
+                && dropped_rows.is_empty()
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ExtensionsInfo', N'U') IS NULL THEN 0 ELSE (SELECT COUNT_BIG(*) FROM {db}.dbo._ExtensionsInfo) END"
+                    )
+                )? == 0,
+            "exact 1529 existing Catalog apply has unmeasured registrations, removals, new objects, dynamic state or extensions"
+        );
+        let check = crate::apply_check::check_staged(
+            sql,
+            database,
+            xml_version_of(options.platform_profile),
+        )?;
+        Some(existing_catalog::admit(
+            &check, &staged, &active, &consumed,
+        )?)
+    } else {
+        None
+    };
+
     // The structural gate.
     // The owners' descriptors that differ from the active ones by references only: to the new objects
     // and from the removed ones. The names the apply deletes itself (the removed objects' rows and the
@@ -1401,6 +1443,17 @@ pub fn plan_with_gate(
     // A gate that lets a restructuring through hands over the structure work: T-SQL for this
     // transaction and the cache rows it makes stale (docs/apply/own-apply.md, "Restructuring").
     let structure = structural_gate.take_structure();
+    if let Some(scope) = limited_scope {
+        anyhow::ensure!(
+            match scope {
+                existing_catalog::ExistingCatalog::Comment => structure.is_none(),
+                existing_catalog::ExistingCatalog::AddOwnAttributes =>
+                    structure.as_ref().is_some_and(|phase| phase.name_allocation
+                        == crate::restructure::plan::NameAllocation::Platform85_1529),
+            },
+            "exact 1529 existing Catalog admission does not match the planned structural publication"
+        );
+    }
     // The catalogs and documents the structure phase creates (S1-F): the phase answers for the objects and
     // their rows (the analysis above knows a new form or template only), this apply moves the rows like any
     // staged row and registers the objects like a new form.

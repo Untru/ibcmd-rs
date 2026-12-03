@@ -96,6 +96,7 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
     let sql = plan.phase_sql("@now")?;
     Ok(StructurePhase {
         sql,
+        name_allocation: plan.name_allocation,
         consumed_staged_rows: usize::from(inputs.staged.deleted.is_some()),
         params_rewrites,
         tables: plan

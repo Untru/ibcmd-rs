@@ -340,6 +340,7 @@ pub(crate) fn check_planned(
                 property: String::new(),
                 change: "the root row differs in the final block of its payload only: the 8.5 platform re-stamps it on every write"
                     .to_string(),
+                evidence: super::model::NoteEvidence::RootRestamped,
             }),
             root_row::RootRelation::Different => verdict.push_reason(reason(
                 ReasonClass::Structure,
@@ -591,6 +592,7 @@ pub(crate) fn check_planned(
                         change: content_relation(&role_name, old, staged)
                             .unwrap_or_default()
                             .to_string(),
+                        evidence: super::model::NoteEvidence::Other,
                     });
                 }
                 Some(old) => verdict.push_reason(reason(
@@ -678,6 +680,7 @@ pub(crate) fn check_planned(
                             file_name: name.clone(),
                             property: role.name.to_string(),
                             change: "removed".to_string(),
+                            evidence: super::model::NoteEvidence::Other,
                         }),
                         Some(class) => verdict.push_reason(reason(
                             class,
@@ -918,6 +921,7 @@ fn same_tree(
                 property: String::new(),
                 change: "the row is in another record format; the descriptor is the same"
                     .to_string(),
+                evidence: super::model::NoteEvidence::Other,
             });
         }
         RowProof::Unavailable => {

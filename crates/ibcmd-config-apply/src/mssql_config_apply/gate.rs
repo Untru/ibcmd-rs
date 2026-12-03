@@ -159,6 +159,8 @@ pub struct GateInput<'a> {
 pub struct StructurePhase {
     #[serde(skip)]
     pub sql: String,
+    #[serde(skip)]
+    pub name_allocation: crate::restructure::plan::NameAllocation,
     /// Staged rows the phase answers for (the stage's `deleted` row, which lists the attributes the
     /// stage removes): the apply consumes them like an empty `deleted` list -- they are not moved into
     /// `Config` and go with the rest of `ConfigSave` -- but only when a phase says it has judged them.

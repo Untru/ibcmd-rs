@@ -28,7 +28,9 @@ fn stage(fields: [Vec<u128>; 2]) -> BootstrapInput {
             })
             .collect(),
     };
-    input.params.insert("DBNames".into(), names.to_row().unwrap());
+    input
+        .params
+        .insert("DBNames".into(), names.to_row().unwrap());
     input
 }
 
@@ -76,6 +78,50 @@ fn inputs(old: &BootstrapInput, new: &BootstrapInput) -> Inputs {
     }
 }
 
+fn published(
+    input: &Inputs,
+    result: &Plan,
+    active: &BootstrapInput,
+    staged: &BootstrapInput,
+) -> Inputs {
+    let mut next = input.clone();
+    next.schema = result.new_schema.clone();
+    next.main_names = result.new_names_row.clone();
+    for cache in &result.caches {
+        let row = next
+            .cache_rows
+            .iter_mut()
+            .find(|row| row.0 == cache.row_name)
+            .unwrap();
+        row.1 = cache.row.clone();
+    }
+    next.root_row = active.staged_rows["root"].clone();
+    next.staged = image(active, staged);
+    next
+}
+
+fn only_addition(result: &Plan, number: u64, maximum: u64) -> DbNames {
+    let additions = result.additions().collect::<Vec<_>>();
+    assert_eq!(additions.len(), 1);
+    assert_eq!(additions[0].number, number);
+    let names = DbNames::parse(&result.new_names_text).unwrap();
+    assert_eq!(names.max, maximum);
+    assert_eq!(names.entries.last().unwrap().number, number);
+    let schema =
+        ibcmd_restructure_engine::restructure::schema::DbSchema::parse(&result.new_schema).unwrap();
+    let fields = schema
+        .named(&result.objects[0].object)
+        .unwrap()
+        .fields()
+        .unwrap();
+    assert!(
+        fields
+            .iter()
+            .any(|field| field.name == format!("Fld{number}"))
+    );
+    names
+}
+
 #[test]
 fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
     let old = stage([vec![], vec![]]);
@@ -90,4 +136,116 @@ fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
     let field = names.entries.last().unwrap();
     assert_eq!(field.uuid, Uuid::from_u128(1001).to_string());
     assert_eq!(field.number, 55);
+
+    let second = stage([vec![], vec![1001, 1002]]);
+    let input = published(&input, &exact, &new, &second);
+    let result = advance(&input, NameAllocation::Platform85_1529);
+    only_addition(&result, 56, 57);
+
+    let first_other_owner = stage([vec![1003], vec![1001, 1002]]);
+    let input = published(&input, &result, &second, &first_other_owner);
+    let result = advance(&input, NameAllocation::Platform85_1529);
+    only_addition(&result, 58, 58);
+
+    // Native retains the deleted entry during the removal. Its next apply
+    // allocates a new name before cleaning the now-historical ledger entry.
+    // The existing planner still does not model that exact 1529 cleanup.
+    let removed = stage([vec![1003], vec![1002]]);
+    let input = published(&input, &result, &first_other_owner, &removed);
+    assert!(
+        incremental(
+            &input,
+            &PlanOptions {
+                name_allocation: NameAllocation::Platform85_1529,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    let result = advance(&input, NameAllocation::AppendOnly);
+    let third = stage([vec![1003], vec![1002, 1004]]);
+    let input = published(&input, &result, &removed, &third);
+    assert!(
+        incremental(
+            &input,
+            &PlanOptions {
+                name_allocation: NameAllocation::Platform85_1529,
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("historical DBNames cleanup")
+    );
+    let result = advance(&input, NameAllocation::AppendOnly);
+    let mut names = only_addition(&result, 59, 59);
+    let fourth = stage([vec![1003], vec![1002, 1004, 1005]]);
+    let mut input = published(&input, &result, &third, &fourth);
+    // Form the already-cleaned native preimage, rather than pretending this
+    // planner performed the still-unimplemented historical-ledger cleanup.
+    names
+        .entries
+        .retain(|entry| entry.uuid != Uuid::from_u128(1001).to_string());
+    assert_eq!(
+        names.number_of(&Uuid::from_u128(1001).to_string(), "Fld"),
+        None
+    );
+    input.main_names = names.to_row().unwrap();
+    let historical = advance(&input, NameAllocation::Platform85_1529);
+    only_addition(&historical, 55, 59);
+    let append_only = advance(&input, NameAllocation::AppendOnly);
+    only_addition(&append_only, 60, 60);
+}
+
+#[test]
+fn exact_1529_measured_mature_catalog_ledger_reuses_reserved_names_too() {
+    let old = stage([vec![2001], vec![2002]]);
+    let new = stage([vec![2001], vec![2002, 2003]]);
+    let input = inputs(&old, &new);
+    let result = advance(&input, NameAllocation::Platform85_1529);
+    only_addition(&result, 57, 59);
+    let next = stage([vec![2001], vec![2002, 2003, 2004]]);
+    let input = published(&input, &result, &new, &next);
+    let result = advance(&input, NameAllocation::Platform85_1529);
+    only_addition(&result, 58, 59);
+}
+
+#[test]
+fn exact_1529_does_not_reuse_an_unproven_ledger_hole() {
+    let old = stage([vec![3001], vec![]]);
+    let new = stage([vec![3001], vec![3002]]);
+    let input = inputs(&old, &new);
+    let options = PlanOptions {
+        name_allocation: NameAllocation::Platform85_1529,
+        ..Default::default()
+    };
+    for corrupt in [0, 1, 2, 3, 4] {
+        let mut changed = input.clone();
+        let mut names = DbNames::parse_row(&changed.main_names).unwrap();
+        match corrupt {
+            // An actual physical field of the unchanged catalog, missing only
+            // in DBNames: not a free number.
+            0 => names
+                .entries
+                .retain(|entry| entry.uuid != Uuid::from_u128(3001).to_string()),
+            // A missing number in the system prefix, not a reserved application slot.
+            1 => {
+                names.entries.remove(0);
+            }
+            // A trailing header reservation has not been measured.
+            2 => names.max += 1,
+            // Duplicate global allocation (regardless of UUID or kind).
+            3 => names.entries.push(NameEntry {
+                uuid: Uuid::from_u128(3003).to_string(),
+                kind: "Fld".into(),
+                number: names.entries.last().unwrap().number,
+            }),
+            _ => changed.extensions.registered = 1,
+        }
+        changed.main_names = names.to_row().unwrap();
+        assert!(
+            incremental(&changed, &options).is_err(),
+            "accepted corrupt/unmeasured preimage {corrupt}"
+        );
+    }
 }
