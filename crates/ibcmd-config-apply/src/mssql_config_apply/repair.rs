@@ -606,7 +606,8 @@ pub fn repair(
         }
         client.run_script_with_precommit(&work, ScriptVariables::Refuse, &mut |session| {
             first::repair_storage_admission(session, &snapshot_tables())?;
-            crate::cancel::check()
+            crate::cancel::check()?;
+            Ok(())
         })?;
         return Ok(report);
     };
@@ -731,7 +732,8 @@ pub fn repair(
             "repair changed the ordinary physical catalogue"
         );
         session.query_rows(&snapshot::mssql::guard_sql(&output)?, &[])?;
-        crate::cancel::check()
+        crate::cancel::check()?;
+        Ok(())
     };
     client.run_script_with_precommit(&work, ScriptVariables::Refuse, &mut before_commit)?;
     report.nothing_to_repair = false;
