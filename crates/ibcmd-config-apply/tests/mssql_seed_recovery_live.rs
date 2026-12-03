@@ -426,8 +426,23 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
                     .context("Sequence relation count overflow")?
         );
     }
-    let check_sequence_tables = || -> Result<()> {
-        for table in &sequence_tables {
+    let journal_tables = plan
+        .created_tables()
+        .iter()
+        .filter(|table| {
+            table
+                .name
+                .strip_prefix("_DocumentJournal")
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+        .collect::<Vec<_>>();
+    if let Ok(expected) = std::env::var("IBCMD_TEST_SQL_SEED_JOURNAL_COUNT") {
+        ensure!(journal_tables.len() == expected.parse::<usize>()?);
+    }
+    let check_registration_tables = || -> Result<()> {
+        for table in sequence_tables.iter().chain(&journal_tables) {
             ensure!(plan.initial_rows_for(&table.name).is_none());
             let counts = client.query_rows(
                 &format!(
@@ -490,14 +505,14 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let restore = fs::read_to_string(artifact.join("restore.sql"))?;
     let initial = rows()?;
     check_bot_queues()?;
-    check_sequence_tables()?;
+    check_registration_tables()?;
     let after = snapshot::mssql::read(client, &database)?.fingerprint()?;
     ensure!(
         mssql_config_apply::apply_staged_configuration(&sql, &options)?.nothing_to_apply
             && rows()? == initial
     );
     check_bot_queues()?;
-    check_sequence_tables()?;
+    check_registration_tables()?;
     let table = &tables[0];
     client.execute(&format!("{prefix}UPDATE {table} SET _RecordKey=0x32"), &[])?;
     ensure!(

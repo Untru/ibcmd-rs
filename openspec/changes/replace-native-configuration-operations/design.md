@@ -350,6 +350,12 @@ native column type cache and ByDoc/ByDocDate/ByField index shapes. Preserve
 declared generated types, registry/presentation flags and the shared
 document relationship cache together with sequences. Initial journal tables
 are empty; validate each owned descriptor and asset before publication.
+Unreferenced managed forms share the existing complete owner/form graph and
+bundle validator. Native 8.5 embedded additions use a distinct revision 6
+frame: the revision 5 members followed by one quoted source-addition link.
+Validate that exact additional member and all embedded roles, not an open
+record length range. Unindexed applicable common attributes reuse their
+physical field numbers, as measured on the full combined configuration.
 
 ## Alternatives
 

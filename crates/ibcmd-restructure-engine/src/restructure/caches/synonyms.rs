@@ -66,6 +66,7 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     ibcmd_restructure::service_cache::COMMON_FORM_KIND,
     "Catalog",
     "Document",
+    ibcmd_restructure::schema::document_journal_layout::KIND,
     "Enum",
 ];
 

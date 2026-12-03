@@ -57,6 +57,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub bots: &'a [String],
     pub constants: &'a [super::constants::Constant],
     pub sequences: &'a [super::sequences::Sequence],
+    pub journals: &'a [super::document_journals::Journal],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -108,6 +109,7 @@ pub(super) fn build(
         bots,
         constants,
         sequences,
+        journals,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -147,12 +149,16 @@ pub(super) fn build(
                     .keys()
                     .all(|id| created.iter().any(|owner| owner.uuid == *id)
                         || exchange_plans.iter().any(|owner| owner.facts.uuid == *id)
-                        || sequences.iter().any(|owner| owner.header.uuid == *id)),
+                        || sequences.iter().any(|owner| owner.header.uuid == *id)
+                        || journals.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
     for sequence in sequences {
         sequence.bind(&created)?;
+    }
+    for journal in journals {
+        journal.bind(&created)?;
     }
     if created.is_empty()
         && enumerations.is_empty()
@@ -287,6 +293,9 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.facts.uuid))
                 || sequences
                     .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || journals
+                    .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
@@ -322,6 +331,12 @@ pub(super) fn build(
             count.checked_add(2)?.checked_add(owner.dimensions.len())
         })
         .context("initial Sequence allocation overflow")?;
+    let journal_allocations = journals
+        .iter()
+        .try_fold(0usize, |count, journal| {
+            count.checked_add(journal.allocation_count()?)
+        })
+        .context("initial DocumentJournal allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -354,6 +369,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(bots.len()))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(sequence_allocations))
+        .and_then(|count| count.checked_add(journal_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -423,6 +439,9 @@ pub(super) fn build(
         if registration_owners.contains(item.uuid.as_str()) {
             running.allocate(&item.uuid, &format!("{}ChngR", item.kind.table_kind()))?;
         }
+    }
+    for journal in journals {
+        journal.allocate(&mut running, &common)?;
     }
     allocate_bots(bots, &mut running)?;
     for exchange in exchange_plans {
@@ -515,6 +534,9 @@ pub(super) fn build(
             }
             .entry()?,
         );
+    }
+    for journal in journals {
+        journal.append_names(&running.names_after, &mut table_names)?;
     }
     for sequence in sequences {
         sequence.append_names(&running.names_after, &mut table_names)?;
@@ -611,6 +633,17 @@ pub(super) fn build(
             )?);
             schema.insert_rebuilt(entry);
         }
+    }
+    let mut journal_patterns = Vec::new();
+    for journal in journals {
+        journal.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            &mut schema,
+            &mut tables,
+            &mut journal_patterns,
+        )?;
     }
     append_bot_queues(bots, &running.names_after, &mut schema, &mut tables)?;
     let mut initial_rows = Vec::new();
@@ -989,7 +1022,41 @@ pub(super) fn build(
     // Native TypeIndex insertion puts the Enum class before the Node class,
     // the Constant class before the exchange's owned tabular section class.
     sections.extend(exchange_section);
-    super::sequences::append_caches(sequences, &mut sections, &mut sets, service)?;
+    super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
+    super::document_journals::append_caches(
+        journals,
+        &journal_patterns,
+        &all,
+        &mut sections,
+        &mut synonyms,
+        service,
+    )?;
+    if !sequences.is_empty() || !journals.is_empty() {
+        use ibcmd_restructure::brace::serialize_row;
+        use ibcmd_restructure::service_cache::CACHE_59274B8D;
+        let mut relations = vec![
+            Brace::num(0),
+            Brace::atom(
+                sequences
+                    .len()
+                    .checked_add(journals.len())
+                    .context("document relationship count overflow")?,
+            ),
+        ];
+        relations.extend(sequences.iter().map(|item| {
+            Brace::List(vec![
+                Brace::atom(&item.header.uuid),
+                Brace::atom(item.first_document()),
+            ])
+        }));
+        relations.extend(journals.iter().map(|item| {
+            Brace::List(vec![
+                Brace::atom(&item.header.uuid),
+                Brace::atom(item.first_document()),
+            ])
+        }));
+        service.insert(CACHE_59274B8D, serialize_row(&Brace::List(relations)));
+    }
     super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     let exchange_sections = exchange_plans
         .iter()

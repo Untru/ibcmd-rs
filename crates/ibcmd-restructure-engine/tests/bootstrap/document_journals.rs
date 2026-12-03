@@ -14,6 +14,13 @@ pub(super) enum Mode {
     Empty,
     EmptyColumn,
     Composition,
+    Shared,
+    Form,
+    ForeignColumn,
+    DuplicateColumn,
+    LobColumn,
+    IndexedLobColumn,
+    IndexedShared,
 }
 
 pub(super) fn extend_source(
@@ -44,16 +51,27 @@ pub(super) fn extend_source(
     }
     if matches!(
         mode,
-        Mode::Column | Mode::Indexed | Mode::AdditionalOrder | Mode::EmptyColumn
+        Mode::Column
+            | Mode::Indexed
+            | Mode::AdditionalOrder
+            | Mode::EmptyColumn
+            | Mode::ForeignColumn
+            | Mode::DuplicateColumn
+            | Mode::LobColumn
+            | Mode::IndexedLobColumn
     ) {
-        xml = xml.replace("Document.CovRecorder", "Document.CovTemplate");
+        if mode != Mode::ForeignColumn {
+            xml = xml.replace("Document.CovRecorder", "Document.CovTemplate");
+        }
         let indexing = match mode {
-            Mode::Indexed => "Index",
+            Mode::Indexed | Mode::IndexedLobColumn => "Index",
             Mode::AdditionalOrder => "IndexWithAdditionalOrder",
             _ => "DontIndex",
         };
         let refs = if mode == Mode::EmptyColumn {
             String::new()
+        } else if mode == Mode::DuplicateColumn {
+            reference("Document.CovTemplate.Attribute.OwnText").repeat(2)
         } else {
             reference("Document.CovTemplate.Attribute.OwnText")
         };
@@ -65,6 +83,39 @@ pub(super) fn extend_source(
             "<ChildObjects/>",
             &format!("<ChildObjects>{column}</ChildObjects>"),
         );
+        if matches!(mode, Mode::LobColumn | Mode::IndexedLobColumn) {
+            let (_, bytes) = files
+                .iter_mut()
+                .find(|(path, _)| path == &source.join("Documents/CovTemplate.xml"))
+                .unwrap();
+            let original = String::from_utf8(bytes.as_ref().clone()).unwrap();
+            let modified =
+                original.replace("<v8:Length>12</v8:Length>", "<v8:Length>0</v8:Length>");
+            assert_ne!(modified, original);
+            *bytes = Arc::new(modified.into_bytes());
+        }
+    }
+    if mode == Mode::Form {
+        let version = match profile {
+            BootstrapProfile::Platform83 => "2.20",
+            BootstrapProfile::Platform85 => "2.21",
+        };
+        let template=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain/Catalogs/CorpusList/Forms/ListForm.xml");
+        let form = std::fs::read_to_string(template)
+            .unwrap()
+            .replace(
+                "c099c30b-8a08-45b0-be7d-9594366e78a5",
+                &Uuid::from_u128(0x93_0200).to_string(),
+            )
+            .replace("version=\"2.20\"", &format!("version=\"{version}\""));
+        xml = xml.replace(
+            "<ChildObjects/>",
+            "<ChildObjects><Form>ListForm</Form></ChildObjects>",
+        );
+        files.push((
+            source.join("DocumentJournals/CovTemplate/Forms/ListForm.xml"),
+            Arc::new(form.into_bytes()),
+        ));
     }
     *configuration = String::from_utf8(configuration.clone())
         .unwrap()
@@ -90,6 +141,11 @@ fn input(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
             registry_cohort: Some(false),
             document_journals: Some(mode),
             sequences: (mode == Mode::Composition).then_some(sequences::Mode::Plain),
+            common_attributes: match mode {
+                Mode::Shared => Some(common_attributes::Mode::Automatic),
+                Mode::IndexedShared => Some(common_attributes::Mode::Indexed),
+                _ => None,
+            },
             ..Default::default()
         },
     )
@@ -110,6 +166,9 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
             Mode::Indexed,
             Mode::AdditionalOrder,
             Mode::Composition,
+            Mode::Shared,
+            Mode::Form,
+            Mode::LobColumn,
         ] {
             let input = input(profile, mode);
             let result = match plan(&input, &options) {
@@ -134,6 +193,18 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
             };
             assert_eq!(table.indexes.len(), expected);
             assert!(table.indexes.iter().all(|i| i.unique));
+            if mode == Mode::Shared {
+                let field = result
+                    .names
+                    .number_of(&Uuid::from_u128(0x820002).to_string(), "Fld")
+                    .unwrap();
+                assert!(
+                    table
+                        .columns
+                        .iter()
+                        .any(|col| col.name.eq_ignore_ascii_case(&format!("_Fld{field}")))
+                );
+            }
             assert!(result.initial_rows.iter().all(|g| g.table() != name));
             let cache = |key: &str| {
                 inflate(
@@ -146,6 +217,17 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
                 )
                 .unwrap()
             };
+            if mode == Mode::Form {
+                let form = Uuid::from_u128(0x93_0200).to_string();
+                let registry = ibcmd_restructure_engine::si::parse(&cache(rows::REGISTRY)).unwrap();
+                assert!(
+                    registry
+                        .records
+                        .iter()
+                        .any(|record| record.uuid == form && record.parent == owner)
+                );
+                assert!(result.asset_rows.contains(&format!("{form}.0")));
+            }
             let names = NamesTables::parse(&cache(rows::NAMES_TABLES)).unwrap();
             let named = names
                 .entries
@@ -165,18 +247,44 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
                 [0, 1, 2]
             );
             assert!(String::from_utf8_lossy(&cache(CACHE_59274B8D)).contains(&owner));
-            if matches!(mode, Mode::Column | Mode::Indexed | Mode::AdditionalOrder) {
+            if matches!(
+                mode,
+                Mode::Column | Mode::Indexed | Mode::AdditionalOrder | Mode::LobColumn
+            ) {
                 let id = Uuid::from_u128(0x93_0100).to_string();
                 assert!(result.names.number_of(&id, "Fld").is_some());
                 assert!(String::from_utf8_lossy(&cache(CACHE_215D232C)).contains(&id));
                 assert_eq!(
                     result.names.number_of(&id, "ByField").is_some(),
-                    mode != Mode::Column
+                    matches!(mode, Mode::Indexed | Mode::AdditionalOrder)
                 );
             }
         }
-        for mode in [Mode::Empty, Mode::EmptyColumn] {
-            assert!(plan(&input(profile, mode), &options).is_err());
+        for (mode, expected) in [
+            (Mode::Empty, "requires a registered document"),
+            (Mode::EmptyColumn, "column requires a reference"),
+            (
+                Mode::ForeignColumn,
+                "not an attribute of a registered document",
+            ),
+            (
+                Mode::DuplicateColumn,
+                "duplicate DocumentJournal column reference",
+            ),
+            (
+                Mode::IndexedLobColumn,
+                "DocumentJournal indexed column physical key",
+            ),
+            (
+                Mode::IndexedShared,
+                "indexed DocumentJournal common attribute is not yet measured",
+            ),
+        ] {
+            let error = plan(&input(profile, mode), &options).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{mode:?}: {error:#}"
+            );
         }
     }
     assert!(

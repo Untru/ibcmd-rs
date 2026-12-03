@@ -7,6 +7,7 @@
 mod command_groups;
 mod common_commands;
 mod constants;
+mod document_journals;
 mod enumerations;
 mod exchange_plans;
 mod filter_criteria;
@@ -281,12 +282,17 @@ pub fn plan_with_clock(
         }
     }
     for (kind, objects) in &root_facts.children {
-        if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) {
+        if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) && kind != document_journals::KIND
+        {
             continue;
         }
         for object in objects {
             let tree = parse_row(&row_bytes(staged[object]))?;
-            owned.bind_owner(kind, object, &tree, &staged, &mut context, &mut declared)?;
+            if kind == document_journals::KIND {
+                owned.bind_journal_owner(object, &tree, &staged, &mut context, &mut declared)?;
+            } else {
+                owned.bind_owner(kind, object, &tree, &staged, &mut context, &mut declared)?;
+            }
         }
     }
     let subsystem_roots = root_facts
@@ -327,6 +333,7 @@ pub fn plan_with_clock(
     let mut bots = Vec::new();
     let mut constants = Vec::new();
     let mut sequences = Vec::new();
+    let mut journals = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -416,6 +423,20 @@ pub fn plan_with_clock(
                         );
                         records.extend(sequence.records(&mut classes, &uuid)?);
                         sequences.push(sequence);
+                        continue;
+                    }
+                    if let Some(journal) = verified.journal {
+                        ensure!(
+                            journal.header.uuid == object,
+                            "DocumentJournal identity differs from staged owner"
+                        );
+                        records.extend(journal.records(&mut classes, &uuid)?);
+                        records.extend(owned.records(
+                            &object,
+                            ibcmd_restructure::schema::document_journal_layout::FORM_CLASS,
+                            &mut classes,
+                        )?);
+                        journals.push(journal);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -688,6 +709,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for journal in &journals {
+        let owner = Uuid::parse_str(&journal.header.uuid)?;
+        for id in &journal.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial DocumentJournal generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -872,6 +906,7 @@ pub fn plan_with_clock(
             bots: &bots,
             constants: &constants,
             sequences: &sequences,
+            journals: &journals,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,

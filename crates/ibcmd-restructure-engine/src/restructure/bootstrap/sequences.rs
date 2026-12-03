@@ -8,14 +8,14 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
-    brace::{Brace, NIL_UUID, serialize_row},
+    brace::{Brace, NIL_UUID},
     schema::{
         DbSchema, FieldEntry, PhysicalTable, TableView, physical_tables, sequence_entries,
         sequence_layout as l,
     },
-    service_cache::{CACHE_59274B8D, DOCUMENT_KIND, TYPE_SET_ORDER},
+    service_cache::{DOCUMENT_KIND, TYPE_SET_ORDER},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use crate::{
@@ -218,6 +218,9 @@ pub(super) fn decode(
 }
 
 impl Sequence {
+    pub(super) fn first_document(&self) -> &str {
+        &self.recorders[0].id
+    }
     pub(super) fn records(
         &self,
         classes: &mut Vec<String>,
@@ -461,7 +464,6 @@ pub(super) fn append_caches(
     items: &[Sequence],
     sections: &mut Vec<Section>,
     sets: &mut TypeSets,
-    service: &mut BTreeMap<&'static str, Vec<u8>>,
 ) -> Result<()> {
     if items.is_empty() {
         return Ok(());
@@ -493,15 +495,5 @@ pub(super) fn append_caches(
                 .collect::<Vec<_>>(),
         )?;
     }
-    let mut relations = vec![Brace::num(0), Brace::atom(items.len())];
-    for item in items {
-        // Reversed and multiple-document controls establish the native first
-        // declared recorder, not the physical or hash ordering of documents.
-        relations.push(Brace::List(vec![
-            Brace::atom(&item.header.uuid),
-            Brace::atom(&item.recorders[0].id),
-        ]));
-    }
-    service.insert(CACHE_59274B8D, serialize_row(&Brace::List(relations)));
     Ok(())
 }

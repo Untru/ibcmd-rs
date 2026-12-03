@@ -134,6 +134,63 @@ pub fn type_pattern_items(
     Ok(keyed.into_iter().map(|(_, item)| item).collect())
 }
 
+/// Combine complete stored patterns in the same type-id order used by the XML
+/// compiler. A primitive with competing qualifiers needs its own verified
+/// qualifier merge rule; it cannot be emitted twice in a physical field.
+pub fn union_exact_patterns(patterns: &[Brace]) -> Result<Brace> {
+    let mut keyed: Vec<(String, Brace)> = Vec::new();
+    let mut positions = std::collections::BTreeMap::<(String, String), usize>::new();
+    for pattern in patterns {
+        let items = pattern
+            .as_list()
+            .ok_or_else(|| anyhow!("type union is not a pattern"))?;
+        if items.len() < 2 || items[0].as_str() != Some("Pattern") {
+            bail!("type union has an incomplete pattern");
+        }
+        for item in &items[1..] {
+            let fields = item
+                .as_list()
+                .ok_or_else(|| anyhow!("type union item is not a list"))?;
+            let tag = fields.first().and_then(Brace::as_str);
+            let key = match tag {
+                Some("B") => BOOLEAN_KEY,
+                Some("S") => STRING_KEY,
+                Some("D") => DATE_KEY,
+                Some("N") => NUMBER_KEY,
+                Some("L") => NULL_KEY,
+                Some("R") => BINARY_KEY,
+                Some("#") => fields
+                    .get(1)
+                    .and_then(Brace::as_atom)
+                    .ok_or_else(|| anyhow!("type union reference has no identity"))?,
+                _ => bail!("type union item is unrepresented"),
+            };
+            let identity = (
+                tag.ok_or_else(|| anyhow!("type union has no item tag"))?
+                    .to_owned(),
+                key.to_owned(),
+            );
+            if let Some(&at) = positions.get(&identity) {
+                if keyed[at].1 != *item {
+                    bail!("type union has competing primitive qualifiers");
+                }
+            } else {
+                positions.insert(identity, keyed.len());
+                keyed.push((key.to_owned(), item.clone()));
+            }
+        }
+    }
+    if keyed.is_empty() {
+        bail!("type union is empty");
+    }
+    keyed.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(Brace::List(
+        std::iter::once(Brace::str("Pattern"))
+            .chain(keyed.into_iter().map(|(_, item)| item))
+            .collect(),
+    ))
+}
+
 fn type_id_item(id: String) -> (String, Brace) {
     let item = brace_list![Brace::str("#"), Brace::uuid(&id)];
     (id, item)
@@ -845,6 +902,39 @@ pub(crate) mod tests {
     use super::super::xml::parse_element_tree;
     use super::*;
     use ibcmd_metadata_blob::MetadataSourceContext;
+
+    #[test]
+    fn journal_column_pattern_union_preserves_distinct_types_and_refuses_unmeasured_qualifiers() {
+        let pattern = |item: Brace| Brace::List(vec![Brace::str("Pattern"), item]);
+        let boolean = pattern(Brace::List(vec![Brace::str("B")]));
+        let string = |length| {
+            pattern(Brace::List(vec![
+                Brace::str("S"),
+                Brace::num(length),
+                Brace::num(1),
+            ]))
+        };
+        let result = union_exact_patterns(&[string(12), boolean.clone(), string(12)]).unwrap();
+        assert_eq!(
+            result,
+            super::super::brace::parse_row(br#"{"Pattern",{"B"},{"S",12,1}}"#).unwrap()
+        );
+        assert!(
+            union_exact_patterns(&[string(12), string(20)])
+                .unwrap_err()
+                .to_string()
+                .contains("competing primitive qualifiers")
+        );
+        let equal_sort_key = pattern(Brace::List(vec![Brace::str("#"), Brace::atom(BOOLEAN_KEY)]));
+        assert_eq!(
+            union_exact_patterns(&[boolean, equal_sort_key])
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
 
     pub(crate) const VALUTA_TYPE: &str = "41dbb66b-ff77-4b8f-aaf8-0ca2012d3a6f";
     pub(crate) const ENUM_TYPE: &str = "31af3c5b-3472-4ad9-86b2-453cc31d397e";

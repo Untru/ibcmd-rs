@@ -602,9 +602,24 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
                     .context("Sequence relation count overflow")?
         );
     }
-    let check_sequence_tables = || -> Result<()> {
+    let journal_tables = staged
+        .created_tables()
+        .iter()
+        .filter(|table| {
+            table
+                .name
+                .strip_prefix("_DocumentJournal")
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+        .collect::<Vec<_>>();
+    if let Ok(expected) = std::env::var("IBCMD_RS_PG_TEST_JOURNAL_COUNT") {
+        ensure!(journal_tables.len() == expected.parse::<usize>()?);
+    }
+    let check_registration_tables = || -> Result<()> {
         client.with_session(|c| {
-            for table in &sequence_tables {
+            for table in sequence_tables.iter().chain(&journal_tables) {
                 let name = table.name.to_ascii_lowercase();
                 ensure!(staged.initial_rows_for(&table.name).is_none());
                 let mut counts = Vec::new();
@@ -663,11 +678,11 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
         .context("sealed constant recovery artifact")?;
     let initial = rows()?;
     check_bot_queues()?;
-    check_sequence_tables()?;
+    check_registration_tables()?;
     let after = client.with_session(read)?.fingerprint()?;
     ensure!(postgres_apply::apply(&client, &options)?.nothing_to_apply && rows()? == initial);
     check_bot_queues()?;
-    check_sequence_tables()?;
+    check_registration_tables()?;
     let table = &tables[0];
     let cast = renderer.column_type(groups[0].columns().last().unwrap())?;
     run(&format!(

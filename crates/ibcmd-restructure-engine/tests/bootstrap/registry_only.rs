@@ -63,23 +63,30 @@ fn closed_graph_resolves_separate_forms_before_service_family_admission() {
         );
         // Naming the owned descriptor is a separate prerequisite, not silent
         // admission of a family with unimplemented physical/service facts.
-        let error = format!(
-            "{:#}",
-            plan(
-                &input,
-                &BootstrapOptions {
-                    profile,
-                    ..options()
-                }
-            )
-            .unwrap_err()
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
         );
-        assert!(
-            error.contains(&format!(
-                "schema/service generation for {kind} is not implemented"
-            )),
-            "{error}"
-        );
+        if kind == "Report" {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(
+                error.contains("schema/service generation for Report is not implemented"),
+                "{error}"
+            );
+        } else {
+            let result = result.unwrap();
+            let owner = descriptor_names(&input, kind).remove(0);
+            assert!(result.names.number_of(&owner, "DocumentJournal").is_some());
+            assert!(
+                result
+                    .asset_rows
+                    .iter()
+                    .any(|name| name == "dfca4e7a-ba31-5c1a-9b4f-2b35b0c708c6.0")
+            );
+        }
         let owner = descriptor_names(&input, kind).remove(0);
         use ibcmd_metadata_model::metadata_model::export::names::owned_groups;
         use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
@@ -118,9 +125,12 @@ fn closed_graph_resolves_separate_forms_before_service_family_admission() {
         duplicate
             .staged_rows
             .insert(owner, deflate(&serialize_row(&tree)).unwrap());
+        let error = format!("{:#}", plan(&duplicate, &opts).unwrap_err());
         assert!(
-            format!("{:#}", plan(&duplicate, &opts).unwrap_err())
-                .contains("duplicate ownership or a cycle")
+            error.contains("duplicate ownership or a cycle")
+                || error.contains("more than one metadata owner")
+                || error.contains("duplicate owned"),
+            "{error}"
         );
     }
 }

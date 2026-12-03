@@ -72,6 +72,7 @@ pub(super) struct VerifiedDescriptor {
     pub functional_option: Option<super::functional_options::FunctionalOption>,
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
     pub sequence: Option<super::sequences::Sequence>,
+    pub journal: Option<super::document_journals::Journal>,
     style: bool,
     role: bool,
 }
@@ -92,6 +93,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == ibcmd_restructure::schema::bot_queue::KIND
         || kind == COMMON_FORM_KIND
         || kind == super::sequences::KIND
+        || kind == super::document_journals::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -266,7 +268,10 @@ pub(super) fn verify(
                     (Some(generated_types::decode(family, identities)?), None)
                 } else if kind == filter_service_cache::KIND {
                     (None, Some(identities))
-                } else if kind == super::constants::KIND || kind == super::sequences::KIND {
+                } else if kind == super::constants::KIND
+                    || kind == super::sequences::KIND
+                    || kind == super::document_journals::KIND
+                {
                     (None, None)
                 } else {
                     ensure!(
@@ -280,6 +285,7 @@ pub(super) fn verify(
             ensure!(
                 kind == SUBSYSTEM_KIND
                     || kind == super::sequences::KIND
+                    || kind == super::document_journals::KIND
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -377,6 +383,16 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let journal = (candidate.kind == super::document_journals::KIND)
+            .then(|| {
+                super::document_journals::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -393,6 +409,7 @@ pub(super) fn verify(
                         functional_option,
                         common_form,
                         sequence,
+                        journal,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

@@ -146,7 +146,7 @@ impl FormControlFramingSchema {
                 c.numbers(9)?;
                 children = c.slot..c.slot;
             }
-            5 => {
+            5 | 6 => {
                 c.members(&[Number, Quoted, Record, Record, Number, Number, Number])?;
                 options = c.optional_record(None)?;
                 c.optional_record(Some(ContextMenu))?;
@@ -154,6 +154,13 @@ impl FormControlFramingSchema {
                 c.members(&[Number, Record])?;
                 children = c.pairs()?;
                 c.numbers(3)?;
+                // 8.5 table additions retain a quoted source-addition
+                // link after the classic three-member tail. The native
+                // selected-rows action panel and its ordinary additions
+                // both use this complete revision; rev 5 has no link.
+                if family == 6 {
+                    c.member(Quoted)?;
+                }
             }
             55 => {
                 // Fixed table head is already typed by FormTableSchema. Its
@@ -526,5 +533,67 @@ impl<F: FnMut(usize) -> FormControlMemberKind> Cursor<'_, F> {
             self.embedded.push((slot, kind));
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_revision_six_addition_has_one_quoted_link_tail() {
+        let mut fields = vec![
+            "6",
+            "{0}",
+            "0",
+            "0",
+            "0",
+            "0",
+            "\"Addition\"",
+            "{1,0}",
+            "{1,0}",
+            "1",
+            "1",
+            "0",
+            "1",
+            "{1,0}",
+            "1",
+            "{0}",
+            "1",
+            "{0}",
+            "2",
+            "{1,0}",
+            "0",
+            "3",
+            "3",
+            "0",
+            "\"SourceAddition\"",
+        ];
+        let read = |fields: &[&str]| {
+            FormControlFramingSchema::from_raw_layout(fields, |slot| match fields.get(slot) {
+                Some(value) if value.starts_with('{') => FormControlMemberKind::Record,
+                Some(value) if value.starts_with('"') => FormControlMemberKind::Quoted,
+                Some(value) if value.parse::<i64>().is_ok() => FormControlMemberKind::Number,
+                _ => FormControlMemberKind::Other,
+            })
+        };
+        let schema = read(&fields).expect("native revision 6 addition frame");
+        assert_eq!(schema.family(), 6);
+        assert_eq!(schema.options_slot(), Some(13));
+        assert_eq!(
+            schema.embedded_controls(),
+            &[
+                (15, FormEmbeddedControlKind::ContextMenu),
+                (17, FormEmbeddedControlKind::ExtendedTooltip)
+            ]
+        );
+        fields[24] = "0";
+        assert!(read(&fields).is_none());
+        fields.pop();
+        assert!(read(&fields).is_none());
+        fields[0] = "5";
+        assert!(read(&fields).is_some());
+        fields.push("\"Extra\"");
+        assert!(read(&fields).is_none());
     }
 }

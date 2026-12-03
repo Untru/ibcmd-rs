@@ -16,6 +16,7 @@ pub mod configuration_root;
 pub mod configuration_v85_projection;
 pub mod dcs_parameter_names;
 pub mod defined_type;
+pub mod document_journal;
 pub mod extension_adoption;
 pub mod extension_registry;
 pub mod extension_schema;

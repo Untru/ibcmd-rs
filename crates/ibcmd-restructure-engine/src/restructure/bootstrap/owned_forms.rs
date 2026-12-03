@@ -42,12 +42,56 @@ impl InitialOwnedForms {
         declared: &mut BTreeSet<String>,
     ) -> Result<()> {
         let collection = owned_forms(kind, tree)?;
+        self.bind_identities(
+            owner,
+            collection.class,
+            collection.identities,
+            staged,
+            context,
+            declared,
+        )
+    }
+
+    pub fn bind_journal_owner(
+        &mut self,
+        owner: &str,
+        tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
+        staged: &BTreeMap<String, &Vec<u8>>,
+        context: &mut ExportContext,
+        declared: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let ids = ibcmd_metadata_model::metadata_model::export::names::owned_objects_strict(tree)?
+            .into_iter()
+            .filter_map(|(kind, id)| {
+                (kind == ibcmd_restructure::schema::document_journal_layout::FORM_KIND)
+                    .then_some(id)
+            })
+            .collect();
+        self.bind_identities(
+            owner,
+            ibcmd_restructure::schema::document_journal_layout::FORM_CLASS,
+            ids,
+            staged,
+            context,
+            declared,
+        )
+    }
+
+    fn bind_identities(
+        &mut self,
+        owner: &str,
+        class: &'static str,
+        identities: Vec<String>,
+        staged: &BTreeMap<String, &Vec<u8>>,
+        context: &mut ExportContext,
+        declared: &mut BTreeSet<String>,
+    ) -> Result<()> {
         let owner_name = context
             .names
             .name(owner)
             .context("owned form parent has no name")?
             .to_owned();
-        for id in collection.identities {
+        for id in identities {
             ensure!(
                 declared.insert(id.clone()),
                 "owned form {id} has more than one metadata owner"
@@ -75,7 +119,7 @@ impl InitialOwnedForms {
             context.names.add(&names);
             self.forms.push(OwnedForm {
                 owner: owner.to_owned(),
-                class: collection.class,
+                class,
                 facts,
             });
         }
