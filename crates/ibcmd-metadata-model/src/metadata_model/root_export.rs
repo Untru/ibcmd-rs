@@ -12,7 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
-pub use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout;
+pub use ibcmd_schema::configuration_root::{
+    ConfigurationDefaultRolesLayout, ConfigurationTextPropertiesLayout,
+};
 
 use super::{
     ConfigurationShape, DESIGN_TIME_REFERENCE_CLASS_ID, FUNCTIONALITIES, SECTIONS,
@@ -225,10 +227,10 @@ pub fn configuration_default_role_ids(row: &Brace) -> Result<Vec<String>> {
         .objects
         .iter()
         .filter(|(kind, _)| *kind == Layout::KIND);
-    if let Some((_, ids)) = groups.next() {
-        if groups.next().is_some() || ids.iter().any(|id| !declared.insert(id.as_str())) {
-            bail!("default Role target membership is ambiguous");
-        }
+    if let Some((_, ids)) = groups.next()
+        && (groups.next().is_some() || ids.iter().any(|id| !declared.insert(id.as_str())))
+    {
+        bail!("default Role target membership is ambiguous");
     }
     let source = list(item(root.tuple, Layout::REFERENCES)?)?;
     let [tag, count, entries @ ..] = source else {

@@ -48,3 +48,34 @@ completed the previously pending 8.5.1.1529 body edit on the same sealed
 old candidate as the 27 run: nine commands, exact 17/17 schema/cache
 payloads and retained physical data, strict repeat. It does not certify
 the newly developed retained membership/rename/security publication.
+
+## Actual prepared File stages and integration checks
+
+The first real CLI regression uncovered another independent issue: a
+deletion-only source edit (remove the optional Rights body while retaining
+its Role descriptor) updated the versions inventory without renewing its
+generation. The locked projection then refused with `staged generation
+reuses an active generation with a changed history or versions map`. The
+common CF edit writer now allocates a new generation for both a row edit
+and a deletion-only edit; a true no-change edit retains the original map.
+The snapshot consistency check is unchanged.
+
+On Rust 1.95, `cargo test --locked -p ibcmd-restructure-engine --test
+bootstrap registry_only::` passed 9 tests, and `cargo test --locked -p
+ibcmd-config-apply --test first_publication` passed 7 with the explicit
+native-manifest test ignored. `cargo test --locked -p ibcmd-restructure-engine
+--lib si::classes` passed all 11. The root integration tests
+`file_infobase::existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage`
+(previously red on the actual removal-only import) and
+`file_infobase::default_role_source_stage_clears_the_pair_and_removes_the_bound_role`
+each passed, exercising both platform profiles without platform commands.
+Both prove the complete prepared generation against a real disposable File
+database, not actual structural/security publication.
+
+The Cargo-built `role_registry_first_pair` example (SHA-256
+`6e3d47217a3037e983423b3503032ab62be76bd7587251236e557844f363cf13`)
+repeated all eight independent saved first-state controls, four per
+profile: mixed cohort, empty-to-rights Role, empty-to-default Role and
+retained Rights body. Every comparison matched the entire native registry
+in both directions; the same-stage native assigned-user oracle is still
+required before enabling structural Role publication.

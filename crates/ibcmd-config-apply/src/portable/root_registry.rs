@@ -162,14 +162,13 @@ pub fn project_root_registry_stage(
             RootLeafService::RoleSecurity { has_body: before },
             RootLeafService::RoleSecurity { has_body: after },
         ) = (&change.before.service, &change.after.service)
+            && before != after
         {
-            if before != after {
-                let body = format!("{}.{}", change.before.uuid, Role::BODY_SUFFIX);
-                if *after {
-                    added_bodies.insert(body);
-                } else {
-                    removed_bodies.insert(body);
-                }
+            let body = format!("{}.{}", change.before.uuid, Role::BODY_SUFFIX);
+            if *after {
+                added_bodies.insert(body);
+            } else {
+                removed_bodies.insert(body);
             }
         }
     }

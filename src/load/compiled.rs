@@ -519,7 +519,10 @@ fn write_edit_with_policy(
     };
     if let Some(base_versions) = base_payload("versions") {
         let changes = rows.keys().cloned().collect::<Vec<_>>();
-        let mut versions = if changes.is_empty() {
+        // Removing the last body of an otherwise unchanged descriptor is
+        // still a new configuration generation. Never publish a changed
+        // inventory under the active generation's identity.
+        let mut versions = if changes.is_empty() && dropped.is_empty() {
             base_versions
         } else if policy == SourceOperationPolicy::Source {
             let plain =

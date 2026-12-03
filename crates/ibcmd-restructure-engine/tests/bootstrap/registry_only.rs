@@ -545,10 +545,10 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
 #[test]
 fn ordered_defaults_bind_the_redundant_identity_and_only_mask_their_two_fields() {
     use ibcmd_metadata_model::metadata_model::root::export::{
-        ConfigurationTextPropertiesLayout as Root, configuration_default_role_ids,
+        ConfigurationDefaultRolesLayout as Layout, ConfigurationTextPropertiesLayout as Root,
+        configuration_default_role_ids,
     };
     use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
-    use ibcmd_restructure::schema::configuration_root::ConfigurationDefaultRolesLayout as Layout;
     use ibcmd_restructure_engine::restructure::bootstrap::{
         ExistingRootRegistryInput, project_existing_root_registry,
     };
