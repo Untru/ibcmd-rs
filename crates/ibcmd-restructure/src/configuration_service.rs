@@ -257,15 +257,15 @@ fn versions_entries(pairs: &[Brace]) -> Result<BTreeMap<String, String>> {
     Ok(entries)
 }
 
-/// The measured archived CF envelope can declare a count two below the
-/// complete serialized pair list, while containing every non-service row.
-/// Native load consumes exactly the declared pairs and supplies zero versions
-/// for the omitted two rows and embedded root/version, plus a fresh versions
-/// row identity. Ordinary database rows must still use the exact count.
+/// Native CF load converts a complete ordinary archive inventory into the
+/// database's version map, preserving counted identities, defaulting absent
+/// root/version identities to zero, and generating a fresh versions identity.
+/// The measured unexpanded archive can declare two fewer pairs than its
+/// serialized list; native load then assigns zero to those two trailing rows.
 ///
-/// A well-formed existing version map is retained byte-for-byte (`None`). A
-/// different incomplete count, malformed pair, or unmatched archive inventory
-/// is rejected rather than guessed. This is only for CF load, never apply.
+/// For a correctly counted but unclassified inventory, retain the archive map
+/// for the existing apply validation (`None`). Other inconsistent counts and
+/// malformed pairs are errors. Ordinary database parsing remains strict.
 pub fn convert_cf_versions_for_database(
     bytes: &[u8],
     archive_names: &BTreeSet<String>,
@@ -281,11 +281,9 @@ pub fn convert_cf_versions_for_database(
     let generation = uuid(generation, "configuration generation")?;
     let mut entries = versions_entries(pairs)?;
     let complete_count = pairs.len() / 2 + 1;
-    if count == complete_count {
-        return Ok(None);
-    }
+    let incomplete = count != complete_count;
     ensure!(
-        count > 0 && count.checked_add(2) == Some(complete_count),
+        !incomplete || (count > 0 && count.checked_add(2) == Some(complete_count)),
         "CF versions has an unclassified pair count"
     );
     let physical = archive_names
@@ -297,21 +295,29 @@ pub fn convert_cf_versions_for_database(
         "CF contains case-colliding row names"
     );
     ensure!(
-        EMBEDDED
-            .iter()
-            .all(|name| physical.contains(*name) && !entries.contains_key(*name)),
+        !incomplete || EMBEDDED.iter().all(|name| !entries.contains_key(*name)),
         "incomplete CF versions requires omitted embedded service entries"
     );
-    ensure!(
-        entries.keys().map(String::as_str).eq(physical
-            .iter()
+    let complete_inventory = EMBEDDED.iter().all(|name| physical.contains(*name))
+        && entries.keys().all(|name| physical.contains(name))
+        && entries
+            .keys()
             .map(String::as_str)
-            .filter(|name| !EMBEDDED.contains(name))),
-        "incomplete CF versions inventory differs from archived rows"
-    );
+            .filter(|name| !EMBEDDED.contains(name))
+            .eq(physical
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !EMBEDDED.contains(name)));
+    if !complete_inventory {
+        ensure!(
+            !incomplete,
+            "incomplete CF versions inventory differs from archived rows"
+        );
+        return Ok(None);
+    }
     // The archive's serialized order, not sorted map iteration, determines
     // which version identities native load has consumed at its count boundary.
-    for pair in pairs.rchunks_exact(2).take(2) {
+    for pair in pairs.rchunks_exact(2).take(complete_count - count) {
         let name = pair[0].as_str().context("validated CF versions name")?;
         *entries
             .get_mut(&name.to_ascii_lowercase())
@@ -322,11 +328,17 @@ pub fn convert_cf_versions_for_database(
         "CF versions row generation",
     )?;
     ensure!(
-        new_service_version != NIL_UUID && new_service_version != generation,
+        new_service_version != NIL_UUID
+            && new_service_version != generation
+            && entries.get(VERSIONS) != Some(&new_service_version),
         "CF versions row identity must be fresh"
     );
-    entries.insert(ROOT.to_owned(), NIL_UUID.to_owned());
-    entries.insert(VERSION.to_owned(), NIL_UUID.to_owned());
+    entries
+        .entry(ROOT.to_owned())
+        .or_insert_with(|| NIL_UUID.to_owned());
+    entries
+        .entry(VERSION.to_owned())
+        .or_insert_with(|| NIL_UUID.to_owned());
     entries.insert(VERSIONS.to_owned(), new_service_version);
     let mut fields = vec![
         Brace::num(1),
@@ -521,6 +533,31 @@ mod tests {
         assert_eq!(complete.entries["root"], NIL_UUID);
         assert_eq!(complete.entries["version"], NIL_UUID);
         assert_eq!(complete.entries["versions"], FRESH);
+        // Native live load of a base-free compiled CF retains the two
+        // existing embedded versions and regenerates its versions identity.
+        const OLD_VERSIONS: &str = "33333333-3333-4333-8333-333333333333";
+        let expanded = format!(
+            "{{1,7,\"\",{ID},\"c\",{ID},\"a\",{ID},\"b\",{ID},\"root\",{ID},\"version\",{OLD_VERSIONS},\"versions\",{OLD_VERSIONS}}}"
+        );
+        let expanded_plain = convert_cf_versions_for_database(expanded.as_bytes(), &names, FRESH)
+            .unwrap()
+            .unwrap();
+        let expanded_map = parse_versions_plain(&expanded_plain).unwrap();
+        expanded_map.validate_exact_inventory(&names).unwrap();
+        assert_eq!(expanded_map.entries["root"], ID);
+        assert_eq!(expanded_map.entries["version"], OLD_VERSIONS);
+        assert_eq!(expanded_map.entries["versions"], FRESH);
+        assert!(
+            convert_cf_versions_for_database(expanded.as_bytes(), &names, OLD_VERSIONS).is_err()
+        );
+        // The ordinary fixed-shape conversion does not interpret other
+        // correctly counted maps, which keep their previous validation.
+        let unclassified = names.iter().cloned().chain(["extra".into()]).collect();
+        assert!(
+            convert_cf_versions_for_database(row(4).as_bytes(), &unclassified, FRESH)
+                .unwrap()
+                .is_none()
+        );
         for bad in [
             row(0),
             row(1),

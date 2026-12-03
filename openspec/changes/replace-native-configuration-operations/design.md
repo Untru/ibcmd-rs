@@ -268,11 +268,15 @@ The retained public Coverage archives on both platforms have a measured
 two-pair deficit in the serialized count, with every non-service physical
 row present in the archived pairs. Native load consumes the declared count,
 assigns the two unconsumed trailing rows zero versions, adds zero-version
-`root` and `version`, and generates a fresh `versions` identity. Live CF
-load reproduces only this evidenced conversion after proving the complete
-pair grammar and exact physical inventory; all other payloads remain packed
-byte-for-byte. Correctly counted archives retain their previous load bytes.
-The ordinary `Config`/`ConfigSave` reader still rejects inconsistent counts.
+`root` and `version`, and generates a fresh `versions` identity. Correctly
+counted complete archives use the same database conversion, preserving all
+counted entries except the regenerated `versions` itself. Existing counted
+root/version identities survive, as confirmed by native loading of a
+base-free compiled CF across all three backends. Live CF conversion requires
+complete pair grammar and exact physical inventory; all other payloads
+remain packed byte-for-byte. Other correctly counted inventories retain
+their existing validation path. The ordinary `Config`/`ConfigSave` reader
+still rejects inconsistent counts.
 
 ### First ScheduledJob tables and predefined seeds
 

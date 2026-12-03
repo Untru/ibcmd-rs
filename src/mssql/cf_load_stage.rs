@@ -11,8 +11,8 @@
 //! the raw-deflate stream a `Config` row stores, which the platform keeps byte
 //! for byte through `config load`, `config apply` and `config save --db`
 //! (`tests/fixtures/native-evidence/8.3.27.2214/dcs-form-attributes-conditional-appearance/manifest.json`,
-//! `reattested`). The live loader separately converts a measured incomplete
-//! archive `versions` counter to the complete database row. A row over the platform's part size is cut into parts
+//! `reattested`). The live loader separately converts the archived
+//! `versions` map to the complete database row. A row over the platform's part size is cut into parts
 //! (`write_bulk_stage_rows`, `CONFIG_ROW_PART_BYTES`), each part carrying the
 //! whole row's `DataSize`, as its own import writes it. The file replaces the
 //! whole main configuration, so the apply script is the base-free stage's: it
@@ -167,8 +167,8 @@ pub fn cf_stage_rows_with_check(
 /// The rows `config load` stages from the file at `path`: its elements but
 /// an archived `deleted` (a platform's `config save` of an unapplied import
 /// writes the stage's list into the file); the load stages the list for its
-/// own target instead. At this archive-to-database boundary only, a measured
-/// incomplete version map is converted using its complete archive inventory.
+/// own target instead. At this archive-to-database boundary only, the ordinary
+/// version map is converted using its complete archive inventory.
 pub fn cf_load_rows(path: &Path) -> Result<Vec<CfStageRow>> {
     let mut rows = cf_stage_rows(path)?;
     rows.retain(|row| row.file_name != super::override_stage::DELETED_ROW);
