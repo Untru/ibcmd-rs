@@ -329,6 +329,30 @@ pub fn parse_optional_bom(input: &[u8]) -> Result<NativeValue, NativeError> {
     }
 }
 
+/// Materialize a complete Help asset after its raw-DEFLATE stream has been
+/// checked by the caller. The grammar is a root list with one nested list
+/// around each base64 atom; its depth is fixed by that grammar, not by an
+/// arbitrary document size or expansion ratio.
+pub(super) fn parse_help_body(input: &[u8]) -> Result<NativeValue, NativeError> {
+    let mut parser = NativeParser::new(input);
+    parser.max_depth = 2;
+    parser.offset = if input.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    parser.whitespace();
+    if parser.input.get(parser.offset) != Some(&b'{') {
+        return Err(NativeError::InvalidToken);
+    }
+    let value = parser.value(0)?;
+    parser.whitespace();
+    if parser.offset != input.len() {
+        return Err(NativeError::TrailingBytes);
+    }
+    Ok(value)
+}
+
 /// Validate a complete source row against a family-proved nesting shape before
 /// materializing its tree. Uses the canonical lexical scanner, retains no body,
 /// and imposes no plaintext-byte ceiling. Default/cohort APIs stay unchanged.

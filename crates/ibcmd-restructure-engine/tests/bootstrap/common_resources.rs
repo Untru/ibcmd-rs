@@ -331,15 +331,30 @@ fn initial_catalog_document_help_bodies_preserve_native_help_reference() {
                 row.name
             );
         }
-        input.staged_rows.insert(
-            format!("{}.1", owners[0]),
-            deflate(body.replacen("{5,1,", "{5,2,", 1).as_bytes()).unwrap(),
+        let key = format!("{}.1", owners[0]);
+        for invalid in [
+            body.replacen("{5,1,", "{5,2,", 1),
+            body.replace("\"Pic1\"", "\"ru\""),
+            body.replacen("#base64:", "#base64:!", 1),
+            format!("{body}{{0}}"),
+        ] {
+            input
+                .staged_rows
+                .insert(key.clone(), deflate(invalid.as_bytes()).unwrap());
+            regenerate_versions(&mut input);
+            assert!(plan(&input, &opts).is_err(), "invalid help body accepted");
+        }
+        let html = format!("<html><body>{}</body></html>", "test ".repeat(128 * 1024));
+        let large = format!(
+            "\u{feff}{{5,1,\"ru\",\r\n{},0}}",
+            ibcmd_1c_text::platform_base64_token(html.as_bytes())
         );
+        let compressed = deflate(large.as_bytes()).unwrap();
+        assert!(large.len() > compressed.len() * 200);
+        input.staged_rows.insert(key.clone(), compressed);
         regenerate_versions(&mut input);
-        assert!(
-            plan(&input, &opts).is_err(),
-            "wrong help page count accepted"
-        );
+        let result = plan(&input, &opts).unwrap();
+        assert!(result.asset_rows.contains(&key));
     }
 }
 

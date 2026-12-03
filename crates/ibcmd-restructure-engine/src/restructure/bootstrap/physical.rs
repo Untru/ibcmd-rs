@@ -1363,13 +1363,19 @@ pub(super) fn build(
                     object: facts.uuid.clone(),
                     owners: facts.references("Owners")?,
                 });
-                help.entries.push(HelpProps::catalog_entry(facts, false)?);
+                help.entries.push(HelpProps::catalog_entry(
+                    facts,
+                    super::resources::has_help(staged, kind, &facts.uuid),
+                )?);
                 (
                     Family::Catalog,
                     standard_properties(&facts.name, catalog_shape(facts)?),
                 )
             } else {
-                help.entries.push(HelpProps::document_entry(facts, false)?);
+                help.entries.push(HelpProps::document_entry(
+                    facts,
+                    super::resources::has_help(staged, kind, &facts.uuid),
+                )?);
                 (
                     Family::Document,
                     document_standard_properties(&facts.name, document_shape(facts)?),

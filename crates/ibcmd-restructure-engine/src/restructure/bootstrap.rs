@@ -40,7 +40,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
 use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
-use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetCodec, SourceAssetRegistry, SourceAssetRole,
+};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
     common::{Header, Localized},
@@ -1074,6 +1076,15 @@ pub fn plan_with_clock(
             if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
                 // Registry verification has already checked the complete
                 // native rights body and all its references.
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if route.role() == SourceAssetRole::Help
+                && route.codec() == SourceAssetCodec::Help
+                && matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+            {
+                resources::validate_help(staged[name])
+                    .with_context(|| format!("invalid initial help body {name}"))?;
                 asset_rows.push(name.clone());
                 continue;
             }

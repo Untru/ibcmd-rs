@@ -21,8 +21,8 @@ use ibcmd_core::version::PlatformBuild;
 use super::super::CompileAxes;
 use super::super::graph::{BootstrapGraph, StorageSuffix};
 use super::native::{
-    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_optional_bom,
-    parse_without_bom, required_list, required_text, required_token, serialize_without_bom, text,
+    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_help_body,
+    parse_optional_bom, required_list, required_text, required_token, serialize_without_bom, text,
     token,
 };
 use ibcmd_module_blob::{pack_module_blob_bytes_base_free, unpack_module_container_text};
@@ -1366,7 +1366,13 @@ fn encode_help(help: &HelpAssets) -> Result<Vec<u8>, AssetCodecError> {
 
 fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
-    let value = parse_without_bom(&plain).map_err(native_error)?;
+    decode_help_plaintext(&plain)
+}
+
+/// Decode a complete, previously inflated Help row. Native rows may include a
+/// BOM and wrapped base64; preserve the exact page/file bytes.
+pub fn decode_help_plaintext(plain: &[u8]) -> Result<HelpAssets, AssetCodecError> {
+    let value = parse_help_body(plain).map_err(native_error)?;
     let fields = required_list(&value, "Help body").map_err(native_error)?;
     if fields.len() < 3 {
         return Err(AssetCodecError::InvalidModel(
@@ -1442,7 +1448,9 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
 
 fn decode_base64_field(value: &NativeValue) -> Result<Vec<u8>, AssetCodecError> {
     let fields = exact_list(value, 1, "base64 field").map_err(native_error)?;
-    decode_base64_token(&fields[0])
+    let wrapped = required_token(&fields[0], "base64 token").map_err(native_error)?;
+    let unwrapped = token(wrapped.replace(['\r', '\n'], ""));
+    decode_base64_token(&unwrapped)
 }
 
 fn base64_token(bytes: &[u8]) -> NativeValue {
