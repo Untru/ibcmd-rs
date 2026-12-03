@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, NO_ERROR,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -114,6 +115,17 @@ struct Owner {
 #[derive(Debug)]
 struct ListenerOwnerUnavailable(u32);
 
+#[derive(Debug)]
+pub(super) struct ListenerSnapshotChanged;
+
+impl std::fmt::Display for ListenerSnapshotChanged {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("listener ownership changed during handle capture")
+    }
+}
+
+impl std::error::Error for ListenerSnapshotChanged {}
+
 impl std::fmt::Display for ListenerOwnerUnavailable {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -210,10 +222,17 @@ pub(super) fn job_pid_diagnostic(
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
     };
 
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
     if raw.is_null() {
         return JobPidState::Unavailable;
     }
@@ -234,10 +253,12 @@ pub(super) fn job_pid_diagnostic(
     if !(cim_birth..=cim_birth.saturating_add(9)).contains(&filetime_ticks(birth)) {
         return JobPidState::BirthMismatch;
     }
-    match (
-        job.contains(handle.as_raw_handle()),
-        filetime_ticks(end) != 0,
-    ) {
+    let exited = match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => true,
+        WAIT_TIMEOUT => false,
+        _ => return JobPidState::Unavailable,
+    };
+    match (job.contains(handle.as_raw_handle()), exited) {
         (Ok(true), false) => JobPidState::LiveOriginal,
         (Ok(true), true) => JobPidState::ExitedOriginal,
         (Ok(false), false) => JobPidState::LiveOutside,
@@ -390,6 +411,17 @@ impl Snapshot {
                 Ok((pid, owner))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
+        let confirmed = selected(ports)?;
+        let keys = |rows: &[Listener]| {
+            rows.iter()
+                .map(|row| (row.port, row.pid))
+                .collect::<BTreeSet<_>>()
+        };
+        if keys(&listeners) != keys(&confirmed)
+            || owners.values().any(|owner| owner.birth > started)
+        {
+            return Err(ListenerSnapshotChanged.into());
+        }
         let completed = filetime_now();
         ensure!(started <= completed, "listener capture clock reversed");
         Ok(Self {
@@ -696,10 +728,11 @@ mod tests {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-        let mut child = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
-            .args(["/d", "/c", "exit", "0"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+        let mut child =
+            std::process::Command::new(super::super::system_directory()?.join("cmd.exe"))
+                .args(["/d", "/c", "exit", "0"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
         let pid = child.id();
         assert!(child.wait()?.success());
         let error = require_live_listener_handle(child.as_raw_handle(), pid).unwrap_err();

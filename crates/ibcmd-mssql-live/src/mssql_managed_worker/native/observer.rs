@@ -119,15 +119,27 @@ impl NativeRuntime {
         };
         let sessions_query = scoped("session");
         let connections_query = scoped("connection");
-        let sessions = blocks(&self.rac(sessions_query, false, true)?)?;
+        let sessions = blocks(&self.rac(sessions_query.clone(), false, true)?)?;
         let connections = blocks(&self.rac(connections_query, false, true)?)?;
-        thin_session(
-            &sessions,
-            &connections,
-            self.binding.infobase,
-            worker,
-            &self.options.infobase_user,
-        )
+        let confirmed = blocks(&self.rac(sessions_query, false, true)?)?;
+        let read = |sessions: &[BTreeMap<String, String>]| {
+            thin_session(
+                sessions,
+                &connections,
+                self.binding.infobase,
+                worker,
+                &self.options.infobase_user,
+            )
+        };
+        let (Some((before, calls_before)), Some((after, calls_after))) =
+            (read(&sessions)?, read(&confirmed)?)
+        else {
+            return Ok(None);
+        };
+        if before != after || calls_after < calls_before {
+            bail!("managed thin session changed during connection read");
+        }
+        Ok(Some((after, calls_after)))
     }
 
     pub(super) fn recheck_thin_client(&mut self, worker: &WorkingProcess) -> Result<()> {

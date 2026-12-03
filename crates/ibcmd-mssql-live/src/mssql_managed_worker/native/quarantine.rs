@@ -28,7 +28,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     FILE_SHARE_WRITE,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -45,17 +47,29 @@ pub(super) fn installed_vendor_bin() -> Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
+    let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    if hr < 0 && hr != windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE {
+        bail!(
+            "Windows Program Files COM initialization failed: 0x{:08X}",
+            hr as u32
+        );
+    }
+    let initialized_here = hr >= 0;
     let mut path = null_mut();
     let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFilesX64, 0, null_mut(), &mut path) };
-    if hr < 0 || path.is_null() {
-        bail!("Windows Program Files directory is unproved");
-    }
-    let len = (0..32768).find(|&at| unsafe { *path.add(at) == 0 });
-    let value =
-        len.map(|len| OsString::from_wide(unsafe { std::slice::from_raw_parts(path, len) }));
+    let value = if hr >= 0 && !path.is_null() {
+        (0..32768)
+            .find(|&at| unsafe { *path.add(at) == 0 })
+            .map(|len| OsString::from_wide(unsafe { std::slice::from_raw_parts(path, len) }))
+    } else {
+        None
+    };
     unsafe { CoTaskMemFree(path.cast()) };
+    if initialized_here {
+        unsafe { CoUninitialize() };
+    }
     Ok(
-        PathBuf::from(value.context("Windows Program Files path exceeds bound")?)
+        PathBuf::from(value.context("Windows Program Files directory is unproved")?)
             .join("1cv8")
             .join("8.3.27.2342")
             .join("bin"),

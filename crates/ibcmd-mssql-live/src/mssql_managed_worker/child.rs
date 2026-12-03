@@ -769,6 +769,8 @@ mod shutdown_pipe_tests {
         let mut original = OriginalChild::spawn_suspended(&executable, &arguments, None).unwrap();
         assert!(original.alive().unwrap());
         original.start_in_job(&job).unwrap();
+        use std::os::windows::io::AsRawHandle;
+        assert!(job.contains(original.child.as_raw_handle()).unwrap());
         let (exit, _, stderr) = original.completed(Duration::from_secs(8)).unwrap();
         assert_eq!(exit, 0);
         assert!(stderr.is_empty());

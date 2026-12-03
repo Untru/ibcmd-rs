@@ -46,6 +46,13 @@ class ClientWatchdog:
             if self._client.poll() is not None:
                 return
             now = time.monotonic()
+            try:
+                current = self._journal.stat()
+            except OSError:
+                current = None
+            if current is not None and (current.st_dev, current.st_ino) == identity and current.st_size > length:
+                length = current.st_size
+                deadline = now + self._timeout
             if now >= deadline:
                 self.expired.set()
                 # Use the original Popen handle. A PID read from a file, process
@@ -55,10 +62,3 @@ class ClientWatchdog:
                 except ProcessLookupError:
                     pass
                 return
-            try:
-                current = self._journal.stat()
-            except OSError:
-                continue
-            if (current.st_dev, current.st_ino) == identity and current.st_size > length:
-                length = current.st_size
-                deadline = now + self._timeout

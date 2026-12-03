@@ -174,17 +174,17 @@ unproved. The separate first switch run completed its deregistration.
 handoff and fresh-client visibility reproduced. The existing session lost
 application-level responses and did not observe the new sentinel.
 
-## Worker inventory handling
+## Historical worker inventory handling
 
-The Rust managed observation inserts every `infobase` UUID into its loaded
-set. A future 2342 implementation needs explicit classification for the
+The implementation at the time inserted every `infobase` UUID into its loaded
+set. Bringing up 2342 required explicit classification for the
 observed nil-infobase `RAS` and `AgentStandardCall` management rows. The lab
 control had one authenticated test registration, a stable process UUID bound
 to the native executable and private listener, and exact management application
 names with zero `conn-id` and `session-number`. The observed idle thin-client
 session had a nil process UUID. Its separate nonnil infobase connection rows
-established worker attribution. These observations apply to 2342, and the
-current creator admits only 2214. No production exception is included.
+established worker attribution. The creator at that revision admitted only
+2214. The later 2342 result is recorded under Public WORKER acceptance below.
 
 Windows authentication is available to the native registration command when
 its database username/password switches are absent. The Rust creator still

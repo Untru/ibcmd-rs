@@ -4,11 +4,35 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from client_watchdog import ClientWatchdog
 
 
 class ClientWatchdogTest(unittest.TestCase):
+    def test_growth_at_first_poll_after_old_deadline_is_accepted(self):
+        client = Mock()
+        client.poll.return_value = None
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "heartbeat.log"
+            journal.write_text("initial\n", encoding="utf-8")
+            watch = ClientWatchdog(client, journal, timeout=1, poll_interval=0.6)
+            ticks = iter(range(3))
+
+            def wait(_):
+                tick = next(ticks)
+                if tick == 1:
+                    with journal.open("a", encoding="utf-8") as output:
+                        output.write("heartbeat\n")
+                return tick == 2
+
+            with patch.object(watch._closed, "wait", side_effect=wait), patch(
+                "client_watchdog.time.monotonic", side_effect=[0, 0.6, 1.2]
+            ):
+                watch._watch()
+            client.terminate.assert_not_called()
+            self.assertFalse(watch.expired.is_set())
+
     def start_child(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         self.addCleanup(self.stop_child, child)

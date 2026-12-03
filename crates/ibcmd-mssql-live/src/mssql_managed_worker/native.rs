@@ -571,7 +571,7 @@ fn is_incomplete_shutdown_helper(failure: &CensusCollectorFailure) -> bool {
 
 fn completed_census_refusal(
     original: &mut OriginalChild,
-    recognized: fn(&CensusCollectorFailure) -> bool,
+    recognized: impl Fn(&CensusCollectorFailure) -> bool,
 ) -> bool {
     original.require_command_current().is_ok()
         && original.direct_exit_proved()
@@ -581,6 +581,40 @@ fn completed_census_refusal(
                 && census_refusal_token(stdout)
                     .as_ref()
                     .is_some_and(recognized)
+        })
+}
+
+fn is_retained_shutdown_helper_refusal(
+    failure: &CensusCollectorFailure,
+    handles: &BTreeMap<u32, KernelProcess>,
+    agent: u32,
+    platform: &Path,
+) -> bool {
+    let CensusCollectorFailure::Incomplete {
+        role: "selected process",
+        pid,
+        fields: 1..=3,
+        birth: Some(birth),
+        provenance:
+            Some(IncompleteCimProvenance {
+                image: CimImage::Dbda,
+                selection: 1,
+                parent,
+                ..
+            }),
+    } = failure
+    else {
+        return false;
+    };
+    *parent == agent
+        && handles.get(pid).is_some_and(|handle| {
+            let identity = &handle.identity;
+            identity.parent == agent
+                && (*birth..=birth.saturating_add(9)).contains(&identity.birth_100ns)
+                && identity
+                    .executable
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&platform.join("dbda.exe").to_string_lossy())
         })
 }
 
@@ -1601,6 +1635,7 @@ impl OwnedRuntime for NativeRuntime {
             retire_after_preflight(
                 runtime,
                 deadline,
+                Instant::now,
                 |runtime| {
                     // The orchestrator just verified the complete post-commit observation.
                     // Give the one dispatch fresh endpoint and retained worker checks.
@@ -1866,9 +1901,15 @@ impl NativeRuntime {
                     Err(error)
                         if !runtime.failed
                             && (missing_shutdown_listener_pid(&error).is_some()
-                                || error
-                                    .downcast_ref()
-                                    .is_some_and(is_incomplete_shutdown_helper)) =>
+                                || error.downcast_ref().is_some_and(|failure| {
+                                    is_incomplete_shutdown_helper(failure)
+                                        || is_retained_shutdown_helper_refusal(
+                                            failure,
+                                            &runtime.shutdown_handles,
+                                            runtime.binding.agent.pid,
+                                            &runtime.options.platform_bin,
+                                        )
+                                })) =>
                     {
                         // A fresh complete census must prove every listener and
                         // process. An incomplete sample supplies no authority.
@@ -2087,6 +2128,15 @@ impl NativeRuntime {
             Ok(census)
         })();
         if let Err(error) = &result {
+            let retryable_helper = |failure: &CensusCollectorFailure| {
+                is_incomplete_shutdown_helper(failure)
+                    || is_retained_shutdown_helper_refusal(
+                        failure,
+                        &self.shutdown_handles,
+                        self.binding.agent.pid,
+                        &self.options.platform_bin,
+                    )
+            };
             if purpose == CensusPurpose::ColdShutdown
                 && !self.failed
                 && self.collectors.len() == original_index + 1
@@ -2094,12 +2144,10 @@ impl NativeRuntime {
                 && ((missing_shutdown_listener_pid(error).is_some()
                     && self.census_observers[slot].bound.is_some()
                     && self.collectors[original_index].terminal_proved())
-                    || (error
-                        .downcast_ref()
-                        .is_some_and(is_incomplete_shutdown_helper)
+                    || (error.downcast_ref().is_some_and(&retryable_helper)
                         && completed_census_refusal(
                             &mut self.collectors[original_index],
-                            is_incomplete_shutdown_helper,
+                            retryable_helper,
                         )))
             {
                 return result;
@@ -2826,6 +2874,13 @@ impl NativeRuntime {
             if self.only_auxiliary_dbda_transitions(&transient, &[&before, &middle, &after]) {
                 middle.require_live("central bracket", &transient)?;
                 after.require_live("second CIM", &transient)?;
+                if stable
+                    .iter()
+                    .any(|listener| !after.listeners.contains(listener))
+                {
+                    self.startup_remaining()?;
+                    continue;
+                }
                 self.startup_remaining()?;
                 return Ok(ready.then(|| {
                     (
@@ -3031,6 +3086,7 @@ impl NativeRuntime {
             self.startup_remaining()?;
             match listeners::Snapshot::capture(ports, &protected.job, &pinned, phase) {
                 Ok(snapshot) => return Ok(snapshot),
+                Err(error) if attempt < 2 && error.is::<listeners::ListenerSnapshotChanged>() => {}
                 Err(error)
                     if attempt < 2
                         && listeners::abandoned_listener_sample(
@@ -3773,12 +3829,13 @@ fn require_sole_target_inventory(
 fn retire_after_preflight<T>(
     runtime: &mut T,
     deadline: Instant,
+    now: impl Fn() -> Instant,
     preflight: impl FnOnce(&mut T) -> Result<()>,
     dispatch: impl FnOnce(&mut T) -> Result<()>,
 ) -> Result<()> {
-    super::child::require_deadline(deadline)?;
+    anyhow::ensure!(now() < deadline, "managed child deadline; no signal sent");
     preflight(runtime)?;
-    super::child::require_deadline(deadline)?;
+    anyhow::ensure!(now() < deadline, "managed child deadline; no signal sent");
     dispatch(runtime)
 }
 
@@ -3823,7 +3880,7 @@ fn require_working_image(row: &CensusIdentity, expected: &Path, barrier: u64) ->
     Ok(())
 }
 
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Listener {
     port: u16,
@@ -4440,13 +4497,15 @@ mod tests {
     fn retire_does_not_dispatch_after_preflight_exhausts_its_budget() {
         let mut calls = Vec::new();
         let budget = Duration::from_millis(40);
-        let deadline = Instant::now() + budget;
+        let now = std::cell::Cell::new(Instant::now());
+        let deadline = now.get() + budget;
         let result = retire_after_preflight(
             &mut calls,
             deadline,
+            || now.get(),
             |calls| {
                 calls.push("attest");
-                std::thread::sleep(budget);
+                now.set(deadline);
                 Ok(())
             },
             |calls| {
