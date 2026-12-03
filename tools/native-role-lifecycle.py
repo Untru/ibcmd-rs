@@ -27,6 +27,13 @@ CONTROL_MANIFEST = 'ffe301d03a7b96cc4fae7baf14b7f43cbb329142929a3c5f39b4fd5fa866
 REGISTRY_COHORT = ('registry-family-native-cohort-30026a003d', '1e7885aca063e88f99a46a7dc48a8656e387c81aa3e0350b2fd241dbf5d3867b')
 REGISTRY_AUX27 = ('registry-family-native-cohort-37336d2ea3', 'bf2f182585a37d6ad8661db584c187e180dac93e32a9db82fc33c34d490a7e0e')
 REGISTRY_CASES = ('root-leaf-add', 'root-leaf-remove')
+REGISTRY_ONLY_CASES = ('root-leaf-registry-only-add', 'root-leaf-registry-only-remove')
+REGISTRY_ONLY_KINDS = {
+    'EventSubscriptions':'EventSubscription', 'FunctionalOptionsParameters':'FunctionalOptionsParameter',
+    'HTTPServices':'HTTPService', 'Interfaces':'Interface', 'StyleItems':'StyleItem',
+    'WebServices':'WebService', 'XDTOPackages':'XDTOPackage', 'PaletteColors':'PaletteColor',
+}
+OTHER_REGISTRY_KINDS = {'DocumentNumerators':'DocumentNumerator', 'SessionParameters':'SessionParameter', 'WebSocketClients':'WebSocketClient'}
 RETAINED_DESCRIPTORS = {
     'retain-event-change': ('EventSubscriptions/CovEvent_OnWrite.xml', b'<Event>OnWrite</Event>', b'<Event>BeforeWrite</Event>'),
     'retain-style-item-change': ('StyleItems/CovStyleColorTomato.xml', b'web:Tomato', b'web:Linen'),
@@ -150,6 +157,11 @@ def registry_cohort_plans(lab):
             changed = verified_delta(case, old_entry['source'], new_entry['source'])
             print(profile, case, len(changed), 'controlled source paths')
             yield profile, case, old, new, old_entry, new_entry, None
+        for case,old,old_entry in ((REGISTRY_ONLY_CASES[0],auxiliary,a),(REGISTRY_ONLY_CASES[1],mixed,b)):
+            expected=planned_source(case,mixed,b)
+            changed=verified_delta(case,old_entry['source'],expected)
+            print(profile,case,len(changed),'controlled source paths')
+            yield profile,case,old,mixed,old_entry,b,None
         for case, (relative, _, _) in RETAINED_DESCRIPTORS.items():
             if case == 'retain-palette-change' and profile == PROFILES[0]:
                 assert relative not in b['source']
@@ -162,6 +174,26 @@ def registry_cohort_plans(lab):
 def replace_bytes_once(data, old, new):
     assert data.count(old) == 1, old
     return data.replace(old, new, 1)
+
+
+def filtered_registry_source(case,target,expected):
+    """Isolate only registry-only kinds with existing harmless checker rules.
+    The other descriptor families and WebSocket runtime remain independent.
+    Never claim this filtered tree is a previously applied native state."""
+    assert case in REGISTRY_ONLY_CASES
+    omitted=OTHER_REGISTRY_KINDS if case==REGISTRY_ONLY_CASES[0] else REGISTRY_ONLY_KINDS
+    root=(target/'source/Configuration.xml').read_bytes()
+    removed=[]
+    for relative in sorted(expected):
+        parts=Path(relative).parts
+        if parts[0] not in omitted: continue
+        assert len(parts)==2 and Path(relative).suffix=='.xml'
+        kind=omitted[parts[0]]
+        member=Path(relative).stem
+        root=replace_bytes_once(root,f'\t\t\t<{kind}>{member}</{kind}>\r\n'.encode(),b'')
+        removed.append(relative)
+    assert removed
+    return root,removed
 
 
 def rename_reference(case, relative, data, old, new):
@@ -245,7 +277,12 @@ def retained_empty_role_body(target, donor):
 def planned_source(case, target, target_entry, role_donor=None):
     """Validate the exact future source edits without creating directories."""
     expected = dict(target_entry['source'])
-    if case in RETAINED_DESCRIPTORS:
+    if case in REGISTRY_ONLY_CASES:
+        root,removed=filtered_registry_source(case,target,expected)
+        expected['Configuration.xml']=hashlib.sha256(root).hexdigest()
+        for relative in removed:
+            assert expected.pop(relative)
+    elif case in RETAINED_DESCRIPTORS:
         relative, old, new = RETAINED_DESCRIPTORS[case]
         data = (target / 'source' / relative).read_bytes()
         expected[relative] = hashlib.sha256(replace_bytes_once(data, old, new)).hexdigest()
@@ -300,25 +337,33 @@ def verified_delta(case, before, expected):
         changed = sorted(k for k in before.keys() | expected.keys() if before.get(k) != expected.get(k))
         assert before.keys() == expected.keys() and changed == [RETAINED_DESCRIPTORS[case][0]], changed
         return changed
-    if case not in REGISTRY_CASES:
+    if case not in REGISTRY_CASES and case not in REGISTRY_ONLY_CASES:
         return source_delta(before, expected)
     assert before['Configuration.xml'] != expected['Configuration.xml']
     old = set(before) - {'Configuration.xml'}
     new = set(expected) - {'Configuration.xml'}
     assert all(before[path] == expected[path] for path in old & new)
     added, removed = new - old, old - new
-    if case == REGISTRY_CASES[0]:
+    if case in (REGISTRY_CASES[0],REGISTRY_ONLY_CASES[0]):
         assert added and not removed
     else:
         assert removed and not added
     paths = added | removed
-    assert all(len(Path(path).parts) == 2 and Path(path).parts[0] in REGISTRY_FOLDERS and Path(path).suffix == '.xml' for path in paths)
+    folders=REGISTRY_ONLY_KINDS if case in REGISTRY_ONLY_CASES else REGISTRY_FOLDERS
+    assert all(len(Path(path).parts) == 2 and Path(path).parts[0] in folders and Path(path).suffix == '.xml' for path in paths)
     return sorted(paths | {'Configuration.xml'})
 
 
 def prepare_source(case, target, source, role_donor=None):
     shutil.copytree(target / 'source', source)
-    if case in RETAINED_DESCRIPTORS:
+    if case in REGISTRY_ONLY_CASES:
+        root,removed=filtered_registry_source(case,target,tree(source))
+        (source/'Configuration.xml').write_bytes(root)
+        for relative in removed:
+            path=source/relative
+            assert path.resolve().is_relative_to(source.resolve()) and path.is_file()
+            path.unlink()
+    elif case in RETAINED_DESCRIPTORS:
         relative, old, new = RETAINED_DESCRIPTORS[case]
         path = source / relative
         path.write_bytes(replace_bytes_once(path.read_bytes(), old, new))
@@ -447,7 +492,7 @@ def main():
     parser.add_argument('--native85', type=Path, required=True)
     parser.add_argument('--execute', action='store_true', help='run native references; default is read-only plan')
     parser.add_argument('--matrix', choices=('roles', 'registry', 'all'), default='roles', help='choose Role, descriptor-only registry cohort, or both')
-    parser.add_argument('--case', action='append', choices=sorted({case for case, *_ in CASES} | set(FIRST_CASES) | {RETAINED_BODY_CASE} | set(REGISTRY_CASES) | set(RETAINED_DESCRIPTORS)), help='run only these isolated cases (repeatable); default is the complete selected matrix')
+    parser.add_argument('--case', action='append', choices=sorted({case for case, *_ in CASES} | set(FIRST_CASES) | {RETAINED_BODY_CASE} | set(REGISTRY_CASES) | set(REGISTRY_ONLY_CASES) | set(RETAINED_DESCRIPTORS)), help='run only these isolated cases (repeatable); default is the complete selected matrix')
     parser.add_argument('--profile', action='append', choices=PROFILES, help='select one or both exact profiles; default is both')
     args = parser.parse_args()
     lab = args.lab_root.resolve(strict=True)

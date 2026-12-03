@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_apply_check::apply_check::{ObjectOp, Verdict};
+use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
 use ibcmd_module_blob::DeletedEntryKind;
-use ibcmd_restructure::service_cache::{configuration_rows as rows, rows::REGISTRY};
+use ibcmd_restructure::service_cache::{
+    CONFIGURATION_KIND, configuration_rows as rows, rows::REGISTRY,
+};
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
     is_registry_only_root_leaf_kind, project_existing_root_registry,
@@ -111,6 +113,141 @@ pub(crate) fn admit_retained_leaves(
             !staged.contains(name) || old.same_payload(&staged, name),
             "retained registry-only edit changes configuration service {name}"
         );
+    }
+    Ok(Some(proof))
+}
+
+/// Membership needs a different physical delta than a retained leaf edit.
+/// A nonempty deletion marker is the only checker reason that this route
+/// can resolve, and only after binding it to the complete removed census.
+pub(crate) fn registry_membership_candidate(verdict: &Verdict) -> bool {
+    if verdict.incomplete
+        || verdict.stats.unreadable != 0
+        || verdict.stats.format_upgrades != 0
+        || verdict.stats.eds_service_changes != 0
+        || !verdict.reasons.iter().all(deletion_marker_reason)
+        || verdict.needs_restructuring == verdict.reasons.is_empty()
+    {
+        return false;
+    }
+    let mut root = 0;
+    let mut membership = 0;
+    let mut removals = 0;
+    for object in verdict.objects.iter().filter(|object| object.changes != 0) {
+        if object.class.is_some() {
+            return false;
+        }
+        if object.kind == CONFIGURATION_KIND && object.op == ObjectOp::Changed {
+            root += 1;
+        } else if is_registry_only_root_leaf_kind(&object.kind) {
+            if object.op != ObjectOp::Changed {
+                membership += 1;
+            }
+            if object.op == ObjectOp::Removed {
+                removals += 1;
+            }
+        } else {
+            return false;
+        }
+    }
+    root == 1 && membership != 0 && (verdict.reasons.is_empty() || removals != 0)
+}
+
+fn deletion_marker_reason(reason: &ibcmd_apply_check::apply_check::Reason) -> bool {
+    reason.rule == RuleId::DeletedRowNotEmpty
+        && reason.file_name.eq_ignore_ascii_case(rows::DELETED)
+}
+
+pub(crate) fn admit_registry_membership(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    verdict: &mut Verdict,
+) -> Result<Option<RootRegistryStageProjection>> {
+    if !registry_membership_candidate(verdict) {
+        return Ok(None);
+    }
+    let proof = project_root_registry_stage(source, profile)?;
+    ensure!(
+        !proof.registry.root_nonmembership_changed && proof.registry.default_roles.is_none(),
+        "registry-only membership also changes Configuration properties"
+    );
+    let owner_ids =
+        |changes: &[ibcmd_restructure_engine::restructure::bootstrap::RootLeafChange]| {
+            changes
+                .iter()
+                .map(|change| change.uuid.clone())
+                .collect::<BTreeSet<_>>()
+        };
+    ensure!(
+        proof.added_rows == owner_ids(&proof.registry.added)
+            && proof.removed_rows == owner_ids(&proof.registry.removed),
+        "registry-only membership contains a distinct physical lifecycle"
+    );
+    ensure!(
+        proof
+            .registry
+            .added
+            .iter()
+            .chain(&proof.registry.removed)
+            .all(|change| { change.service == RootLeafService::RegistryOnly }),
+        "root membership has a distinct security or runtime obligation"
+    );
+    let old = Rows::new(&source.active);
+    let root = ibcmd_restructure::configuration_service::parse_root_plain(
+        &old.complete_content(rows::ROOT)?
+            .context("root pointer missing")?,
+    )?
+    .configuration_uuid
+    .to_ascii_lowercase();
+    let mut projected = BTreeMap::from([(root, (CONFIGURATION_KIND, ObjectOp::Changed))]);
+    for (changes, op) in [
+        (&proof.registry.added, ObjectOp::Added),
+        (&proof.registry.removed, ObjectOp::Removed),
+    ] {
+        for change in changes {
+            ensure!(
+                projected
+                    .insert(change.uuid.clone(), (change.kind.as_str(), op))
+                    .is_none(),
+                "duplicate projected root member"
+            );
+        }
+    }
+    for change in &proof.registry.modified {
+        ensure!(
+            change.before == change.after
+                && change.before.service == RootLeafService::RegistryOnly
+                && change.descriptor_changed
+                && !change.body_changed,
+            "registry-only membership mixes a distinct retained leaf transition"
+        );
+        ensure!(
+            projected
+                .insert(
+                    change.before.uuid.clone(),
+                    (change.before.kind.as_str(), ObjectOp::Changed)
+                )
+                .is_none(),
+            "duplicate projected retained member"
+        );
+    }
+    for object in verdict.objects.iter().filter(|object| object.changes != 0) {
+        ensure!(
+            projected.remove(&object.file_name.to_ascii_lowercase())
+                == Some((object.kind.as_str(), object.op)),
+            "registry-only membership checker names an unproved object {}",
+            object.file_name
+        );
+    }
+    ensure!(
+        projected.is_empty(),
+        "registry-only membership checker misses projected objects"
+    );
+    if !proof.removed_rows.is_empty() {
+        verdict
+            .reasons
+            .retain(|reason| !deletion_marker_reason(reason));
+        verdict.needs_restructuring = !verdict.reasons.is_empty();
     }
     Ok(Some(proof))
 }
@@ -333,5 +470,47 @@ mod tests {
         verdict.stats.format_upgrades = 0;
         verdict.stats.eds_service_changes = 1;
         assert!(!retained_leaf_candidate(&verdict));
+    }
+
+    #[test]
+    fn membership_admission_cannot_resolve_an_unrelated_checker_reason_or_service() {
+        use ibcmd_apply_check::apply_check::{Reason, ReasonClass};
+        let mut verdict = Verdict::new("rows");
+        let mut event = change("EventSubscription");
+        event.op = ObjectOp::Added;
+        verdict.objects.extend([change("Configuration"), event]);
+        assert!(registry_membership_candidate(&verdict));
+        for kind in ["Role", "WebSocketClient", "Catalog", "ScheduledJob"] {
+            let mut other = change(kind);
+            other.op = ObjectOp::Added;
+            verdict.objects.push(other);
+            assert!(!registry_membership_candidate(&verdict), "mixed {kind}");
+            verdict.objects.pop();
+        }
+        verdict.objects[1].op = ObjectOp::Removed;
+        assert!(registry_membership_candidate(&verdict));
+        verdict.push_reason(Reason {
+            class: ReasonClass::Unknown,
+            rule: RuleId::DeletedRowNotEmpty,
+            file_name: rows::DELETED.into(),
+            ..Reason::default()
+        });
+        assert!(registry_membership_candidate(&verdict));
+        verdict.objects[1].op = ObjectOp::Added;
+        assert!(!registry_membership_candidate(&verdict));
+        verdict.objects[1].op = ObjectOp::Removed;
+        verdict.push_reason(Reason {
+            class: ReasonClass::Unknown,
+            rule: RuleId::RowUnknown,
+            file_name: rows::DELETED.into(),
+            ..Reason::default()
+        });
+        assert!(!registry_membership_candidate(&verdict));
+        verdict.reasons.pop();
+        verdict.incomplete = true;
+        assert!(!registry_membership_candidate(&verdict));
+        verdict.incomplete = false;
+        verdict.objects[0].class = Some(ReasonClass::Structure);
+        assert!(!registry_membership_candidate(&verdict));
     }
 }

@@ -135,7 +135,7 @@ class Owned:
 
 
 class Case:
-    def __init__(self, args, root, cache, backend, profile, case, source, entry):
+    def __init__(self, args, root, cache, backend, profile, case, source, entry, target, target_entry):
         reserve()
         self.args, self.backend, self.profile = args, backend, profile
         self.run = root / f'{backend}-{profile}-{case}'
@@ -145,6 +145,7 @@ class Case:
         self.temp.mkdir()
         self.native = args.native27 if profile == fixture.PROFILES[0] else args.native85
         self.source, self.entry, self.case = source, entry, case
+        self.target, self.target_entry = target, target_entry
         self.native_db, self.own_db = Owned(backend), Owned(backend)
         self.env = dict(os.environ, TEMP=str(self.temp), TMP=str(self.temp), LANG='en_US.UTF-8', PGPORT=PG_PORT, PGCONNECTTIMEOUT='5', PGCLIENTENCODING='UTF8')
         self.receipt = {'backend': backend, 'profile': profile, 'case': case, 'source_identities': entry['source'], 'native_sha256': fixture.sha(self.native), 'steps': [], 'snapshots': {}, 'cleanup': {}, 'owned_targets': {label:{'database':db.name,'directory':str(db.directory) if backend=='mssql' else None} for label,db in [('native',self.native_db),('candidate',self.own_db)]}}
@@ -267,13 +268,24 @@ class Case:
         self.config('native-initial-apply',src,'config','apply','--dynamic=disable','--force')
         before = self.snapshot('before',src)
         edit = self.run/'edited'
-        self.config('native-export-before',src,'config','export',edit)
-        relative,old,new=fixture.RETAINED_DESCRIPTORS[self.case]
-        original=fixture.tree(edit)
-        p=edit/relative
-        p.write_bytes(fixture.replace_bytes_once(p.read_bytes(),old,new))
+        original_source=self.run/'native-before-export'
+        self.config('native-export-before',src,'config','export',original_source)
+        source_tree=lambda path:{n:h for n,h in fixture.tree(path).items() if n!='ConfigDumpInfo.xml'}
+        original=source_tree(original_source)
+        membership=self.case in fixture.REGISTRY_ONLY_CASES
+        if membership:
+            fixture.prepare_source(self.case,self.target,edit)
+            require(source_tree(edit)=={n:h for n,h in fixture.planned_source(self.case,self.target,self.target_entry).items() if n!='ConfigDumpInfo.xml'}, 'unexpected materialized membership source')
+        else:
+            shutil.copytree(original_source,edit)
+            relative,old,new=fixture.RETAINED_DESCRIPTORS[self.case]
+            p=edit/relative
+            p.write_bytes(fixture.replace_bytes_once(p.read_bytes(),old,new))
         edited=fixture.tree(edit)
-        require(fixture.verified_delta(self.case,original,edited)==[relative], 'unexpected source delta')
+        changed=fixture.verified_delta(self.case,original,source_tree(edit))
+        if not membership:
+            require(changed==[relative], 'unexpected source delta')
+        self.receipt['changed_source_paths']=changed
         self.receipt['edited_source']=edited
         self.config('native-import-edit',src,'config','import',edit)
         staged=self.snapshot('native-stage',src)
@@ -312,16 +324,18 @@ class Case:
         self.receipt['candidate_vs_native']=compare
         self.receipt['candidate_repeat']=differences(candidate,second)
         self.receipt['candidate_stage_empty']=stage_empty(candidate)
-        source_tree=lambda path:{n:h for n,h in fixture.tree(path).items() if n!='ConfigDumpInfo.xml'}
         self.receipt['source_equal']=source_tree(self.run/'native-export')==source_tree(self.run/'candidate-export')=={n:h for n,h in edited.items() if n!='ConfigDumpInfo.xml'}
         # Standalone own-source preparation as well as the cloned native
         # stage: reverse precisely the same property from the candidate's
         # canonical export and verify the complete initial source tree.
         reverse=self.run/'candidate-reverse-source'
-        shutil.copytree(self.run/'candidate-export',reverse)
-        path=reverse/relative
-        path.write_bytes(fixture.replace_bytes_once(path.read_bytes(),new,old))
-        require(source_tree(reverse)=={n:h for n,h in original.items() if n!='ConfigDumpInfo.xml'}, 'reverse source differs outside the controlled property')
+        if membership:
+            shutil.copytree(original_source,reverse)
+        else:
+            shutil.copytree(self.run/'candidate-export',reverse)
+            path=reverse/relative
+            path.write_bytes(fixture.replace_bytes_once(path.read_bytes(),new,old))
+        require(source_tree(reverse)==original, 'reverse source differs outside the controlled change')
         self.config('candidate-reverse-import',dst,'config','import',reverse,own=True)
         prepared=self.snapshot('candidate-reverse-stage',dst)
         self.receipt['reverse_preparation']=differences(second,prepared)
@@ -331,6 +345,10 @@ class Case:
         self.config('candidate-reverse-export',dst,'config','export',self.run/'candidate-reverse-export',own=True)
         self.receipt['reverse_application']=differences(second,reverted)
         self.receipt['own_source_roundtrip']=source_tree(self.run/'candidate-reverse-export')==source_tree(reverse) and self.receipt['reverse_preparation_only_stage'] and not self.receipt['reverse_application']['nonservice_tables_changed'] and self.receipt['reverse_application']['catalog_equal'] and stage_empty(reverted)
+        if membership:
+            restored=differences(before,reverted)
+            self.receipt['reverse_registry_equal']=REGISTRY not in {name for name,_ in restored['service_payload_changes']['params']}
+            self.receipt['own_source_roundtrip'] &= self.receipt['reverse_registry_equal'] and not restored['nonservice_tables_changed'] and restored['catalog_equal']
         params_changed={name for name,_ in compare['service_payload_changes']['params']}
         self.receipt['registry_equal']=REGISTRY not in params_changed
         self.receipt['dbnames_equal']=not params_changed.intersection({'dbnames','dbnamesversion-dbnames'})
@@ -339,6 +357,7 @@ class Case:
         # (including service clocks and randomly renewed epochs) is classified.
         self.receipt['strict_pass']=self.receipt['stable_roundtrip'] and not compare['tables_changed'] and not self.receipt['native_repeat']['tables_changed'] and self.receipt['native_repeat']['catalog_equal'] and self.receipt['candidate_repeat']['catalog_equal']
         require(fixture.tree(self.source/'source')==self.entry['source'], 'frozen source changed')
+        require(fixture.tree(self.target/'source')==self.target_entry['source'], 'frozen target changed')
         self.record()
 
     def cleanup(self):
@@ -362,7 +381,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend',choices=('mssql','postgres','all'),default='all')
     parser.add_argument('--profile',action='append',choices=fixture.PROFILES)
-    parser.add_argument('--case',action='append',choices=sorted(fixture.RETAINED_DESCRIPTORS))
+    parser.add_argument('--matrix',choices=('retained','membership','all'),default='retained')
+    parser.add_argument('--case',action='append',choices=sorted(set(fixture.RETAINED_DESCRIPTORS)|set(fixture.REGISTRY_ONLY_CASES)))
     parser.add_argument('--binary',type=Path)
     parser.add_argument('--binary-sha256')
     parser.add_argument('--native27',type=Path,required=True)
@@ -388,7 +408,9 @@ def main():
     if 'mssql' in backends:
         require(args.sqlcmd is not None and Path(args.sqlcmd).is_file() and PS.is_file() and (ROOT/'sql').resolve(strict=True).is_relative_to(ROOT.resolve()), 'MSSQL administrative tools or owned F directory absent')
         args.sqlcmd=Path(args.sqlcmd).resolve(strict=True)
-    plans=[p for p in fixture.registry_cohort_plans(ROOT) if p[1] in fixture.RETAINED_DESCRIPTORS and (not args.profile or p[0] in args.profile) and (not args.case or p[1] in args.case)]
+    selected=set(fixture.RETAINED_DESCRIPTORS if args.matrix!='membership' else ())
+    if args.matrix!='retained': selected.update(fixture.REGISTRY_ONLY_CASES)
+    plans=[p for p in fixture.registry_cohort_plans(ROOT) if p[1] in selected and (not args.profile or p[0] in args.profile) and (not args.case or p[1] in args.case)]
     require(plans and (not args.case or set(args.case)<={p[1] for p in plans}), 'no matching frozen cases')
     count=len(plans)*len(backends)
     kept=count*24*MIB+(len(plans)*64*MIB if args.keep_stage_backup and 'mssql' in backends else 0)
@@ -410,9 +432,9 @@ def main():
         if not any(p[0]==profile for p in plans): continue
         with tempfile.TemporaryDirectory(prefix='native-cache-',dir=root) as cache:
             for backend in backends:
-                for p,case,source,_,entry,_,_ in plans:
+                for p,case,source,target,entry,target_entry,_ in plans:
                     if p!=profile: continue
-                    job=Case(args,root,Path(cache),backend,profile,case,source,entry)
+                    job=Case(args,root,Path(cache),backend,profile,case,source,entry,target,target_entry)
                     try:
                         job.run_case()
                     except Exception as error:

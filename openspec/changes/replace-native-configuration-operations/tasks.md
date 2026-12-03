@@ -248,6 +248,11 @@ and `verify-change` / `review-change` to each integrated increment.
   validates the 38 retained property cases and physical comparison format;
   it captures paired native/own cloned stages and reverse own XML imports
   without creating SQL files outside F. Live execution remains open.
+  [Ordinary registry-only membership](evidence/existing-registry-membership-20261204.md)
+  adds shared insertion/removal admission and exact SQL row binding,
+  passes both File CLI profiles and four synthetic SQL/portable stage
+  snapshots. Four isolated native File and eight cloned SQL cases are
+  now planned; native/live reference verification remains open.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)

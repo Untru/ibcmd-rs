@@ -130,6 +130,31 @@ structural changes SHALL NOT use this route.
 - **THEN** it SHALL bind the complete physical preimage to its staged and replaced row censuses, revalidate configuration, schema, registration and extension state in its transaction, and compose the exact registry projection into the existing service epoch
 - **AND** a changed preimage, distinct service obligation or unproved profile SHALL fail before the transaction changes the stored configuration
 
+### Requirement: Ordinary registry-only membership changes publish the exact staged generation
+
+The shared existing-generation planner SHALL admit root leaf additions and
+removals only when the complete checked object delta and the source-bound
+registry projection identify the same registry-only descriptors, the root
+has no unrelated property change, and the exact physical addition/removal
+and deletion inventories match those identities. Only the specifically
+proved deletion marker may be resolved from the conservative checker.
+Each executor SHALL require genuine locked ordinary-publication facts and
+preserve application rows, schema, unrelated registry records and distinct
+security, runtime and extension state.
+
+#### Scenario: A registry-only leaf is added and removed
+
+- **GIVEN** an ordinary applied configuration with a complete, consistent registry and version inventory
+- **WHEN** an exclusive apply publishes a declared registry-only root leaf addition or removal
+- **THEN** the active descriptors, ordered registry membership and cache generation SHALL correspond to the exact stage, with no remaining deletion marker
+- **AND** an export, reverse import and apply SHALL preserve unrelated rows and schema and restore the original registry membership
+
+#### Scenario: The membership change includes a different service obligation
+
+- **GIVEN** a stage that also changes a Role, WebSocketClient runtime record, unrelated Configuration properties, or any unproved stored row
+- **WHEN** the registry-only membership admission is evaluated
+- **THEN** it SHALL NOT authorize this mixed transition or discard any unrelated checker reason
+
 ### Requirement: A root registry projection is bound to the complete staged generation
 
 The portable planner SHALL bind the exact active and effective logical row

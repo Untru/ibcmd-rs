@@ -98,11 +98,18 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require their shared change-registration transition"
     );
-    let (verdict, lifecycle, changed_templates) =
+    let (mut verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
     let display = super::display::admit(source, &verdict)?;
     let registry_leaf = if display.is_none() && lifecycle.is_none() && !changed_templates {
-        super::root_registry::admit_retained_leaves(source, context.profile, &verdict)?
+        match super::root_registry::admit_retained_leaves(source, context.profile, &verdict)? {
+            Some(proof) => Some(proof),
+            None => super::root_registry::admit_registry_membership(
+                source,
+                context.profile,
+                &mut verdict,
+            )?,
+        }
     } else {
         None
     };
@@ -110,7 +117,7 @@ pub fn plan_change(
         context
             .structural_facts
             .as_ref()
-            .context("retained registry-only root leaf needs genuine locked backend facts")?
+            .context("registry-only root leaf needs genuine locked backend facts")?
             .require_retained_root_leaf_scope(source, &context.publication_binding)?;
     }
     let needs_structural = display.is_none() && registry_leaf.is_none();
@@ -151,6 +158,9 @@ pub fn plan_change(
     };
     if structural.is_none() {
         if lifecycle.is_none()
+            && registry_leaf
+                .as_ref()
+                .is_none_or(|proof| proof.removed_rows.is_empty())
             && let Some(deleted) = pending.content(configuration_rows::DELETED)
         {
             ensure!(
@@ -175,7 +185,9 @@ pub fn plan_change(
                 .collect::<BTreeSet<_>>()
         };
         ensure!(
-            lifecycle.is_some() || inventory(&active) == inventory(&staged),
+            lifecycle.is_some()
+                || registry_leaf.is_some()
+                || inventory(&active) == inventory(&staged),
             "an existing object/asset lifecycle needs its registration and service transition"
         );
         ensure!(
@@ -215,6 +227,9 @@ pub fn plan_change(
             && lifecycle
                 .as_ref()
                 .is_none_or(|proof| !proof.removed.contains(&row.name.to_ascii_lowercase()))
+            && registry_leaf
+                .as_ref()
+                .is_none_or(|proof| !proof.removed_rows.contains(&row.name.to_ascii_lowercase()))
     });
     output.active.append(&mut output.staged);
     output
@@ -261,7 +276,7 @@ pub fn plan_change(
         // cache epoch below regenerates the known service version map.
         ensure!(
             proof.source_fingerprint() == context.source,
-            "retained root leaf proof is stale"
+            "root leaf proof is stale"
         );
         let service = &proof.registry.registry;
         if params.stored(&service.name).as_ref() != Some(&service.bytes) {

@@ -18,7 +18,10 @@ mod root_registry;
 mod structural;
 pub use change::{ChangeContext, plan_change, plan_dynamic_help};
 pub use root_registry::{RootRegistryStageProjection, project_root_registry_stage};
-pub(crate) use root_registry::{admit_retained_leaves, retained_leaf_candidate};
+pub(crate) use root_registry::{
+    admit_registry_membership, admit_retained_leaves, registry_membership_candidate,
+    retained_leaf_candidate,
+};
 pub(crate) use structural::StructuralFacts;
 
 use std::collections::BTreeMap;

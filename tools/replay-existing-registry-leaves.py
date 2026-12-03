@@ -19,6 +19,8 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
+parser.add_argument('--matrix', choices=('retained','membership','all'), default='retained',
+                    help='select retained descriptor edits, isolated membership cohorts, or both')
 args = parser.parse_args()
 lab = args.lab_root.resolve(strict=True)
 assert lab.is_dir() and os.name == 'nt' and lab.drive.upper() == 'F:'
@@ -53,12 +55,15 @@ def registry_bytes(snapshot):
 def tree(root):
     return {p: h for p, h in native.tree(root).items() if p != 'ConfigDumpInfo.xml'}
 
-plans = [p for p in native.registry_cohort_plans(lab) if p[1] in native.RETAINED_DESCRIPTORS]
+selected = set(native.RETAINED_DESCRIPTORS if args.matrix != 'membership' else ())
+if args.matrix != 'retained':
+    selected.update(native.REGISTRY_ONLY_CASES)
+plans = [p for p in native.registry_cohort_plans(lab) if p[1] in selected]
 if not args.execute:
     print('Validated', len(plans), 'frozen source cases; no writes')
     raise SystemExit(0)
 check_space()
-run = lab / ('own-retained-registry-matrix-' + uuid.uuid4().hex)
+run = lab / ('own-'+args.matrix+'-registry-matrix-' + uuid.uuid4().hex)
 run.mkdir()
 build_info = subprocess.run([str(binary), 'build-info'], env=env, capture_output=True, check=True, timeout=30)
 receipt = {'build_info': json.loads(build_info.stdout), 'binary_sha256': native.sha(binary), 'reader_sha256': native.sha(reader), 'driver_sha256': native.sha(driver), 'fixture_cases': len(plans), 'cases': []}
@@ -66,7 +71,7 @@ receipt = {'build_info': json.loads(build_info.stdout), 'binary_sha256': native.
 def save():
     (run/'manifest.json').write_text(json.dumps(receipt,indent=2,ensure_ascii=False),encoding='utf-8')
 
-for profile, case, old, _, old_entry, _, _ in plans:
+for profile, case, old, target, old_entry, target_entry, _ in plans:
     check_space()
     row = {'profile': profile, 'case': case, 'input_sha256': old_entry['applied_sha256'], 'steps': []}
     receipt['cases'].append(row)
@@ -101,13 +106,22 @@ for profile, case, old, _, old_entry, _, _ in plans:
         try:
             before=snapshot('before')
             source=root/'edit'
-            config('export',source)
-            initial=tree(source)
-            relative,prior,next_value=native.RETAINED_DESCRIPTORS[case]
-            path=source/relative
-            path.write_bytes(native.replace_bytes_once(path.read_bytes(),prior,next_value))
-            expected=tree(source)
-            assert native.verified_delta(case,initial,expected) == [relative]
+            initial_source=root/'initial'
+            config('export',initial_source)
+            initial=tree(initial_source)
+            membership=case in native.REGISTRY_ONLY_CASES
+            if membership:
+                native.prepare_source(case,target,source)
+                expected=tree(source)
+                assert expected=={p:h for p,h in native.planned_source(case,target,target_entry).items() if p!='ConfigDumpInfo.xml'}
+                row['changed_source_paths']=native.verified_delta(case,initial,expected)
+            else:
+                shutil.copytree(initial_source,source)
+                relative,prior,next_value=native.RETAINED_DESCRIPTORS[case]
+                path=source/relative
+                path.write_bytes(native.replace_bytes_once(path.read_bytes(),prior,next_value))
+                expected=tree(source)
+                assert native.verified_delta(case,initial,expected) == [relative]
             config('import',source)
             staged_image=native.sha(db)
             try:
@@ -117,7 +131,8 @@ for profile, case, old, _, old_entry, _, _ in plans:
                 raise
             after=snapshot('after')
             row['data_and_schema_exact']=tables(before)==tables(after)
-            row['registry_exact']=registry_bytes(before)==registry_bytes(after)
+            registry_check='registry_transition' if membership else 'registry_exact'
+            row[registry_check]=registry_bytes(before)!=registry_bytes(after) if membership else registry_bytes(before)==registry_bytes(after)
             row['stage_empty']=not after['services']['CONFIGSAVE']
             config('export',root/'readback')
             actual=tree(root/'readback')
@@ -126,12 +141,27 @@ for profile, case, old, _, old_entry, _, _ in plans:
             applied_image=native.sha(db)
             config('apply','--force','--dynamic=disable')
             row['repeat_exact']=native.sha(db)==applied_image
-            row['strict_pass']=all(row[name] for name in ('data_and_schema_exact','registry_exact','stage_empty','xml_exact','repeat_exact'))
+            required=['data_and_schema_exact',registry_check,'stage_empty','xml_exact','repeat_exact']
+            if membership:
+                config('import',initial_source)
+                config('apply','--force','--dynamic=disable')
+                reverse=snapshot('reverse')
+                row['reverse_data_schema_exact']=tables(before)==tables(reverse)
+                row['reverse_registry_exact']=registry_bytes(before)==registry_bytes(reverse)
+                row['reverse_stage_empty']=not reverse['services']['CONFIGSAVE']
+                config('export',root/'reverse-export')
+                row['reverse_xml_exact']=tree(root/'reverse-export')==initial
+                reverse_image=native.sha(db)
+                config('apply','--force','--dynamic=disable')
+                row['reverse_repeat_exact']=native.sha(db)==reverse_image
+                required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
+            row['strict_pass']=all(row[name] for name in required)
         except Exception as e:
             row['strict_pass']=False
             row['error']=str(e)
         finally:
             assert native.sha(old/'applied.1CD')==old_entry['applied_sha256']
+            assert native.tree(old/'source')==old_entry['source'] and native.tree(target/'source')==target_entry['source']
     save()
     print(profile,case,'PASS' if row['strict_pass'] else 'FAIL',row.get('error','')[-250:],flush=True)
 receipt['complete']=True

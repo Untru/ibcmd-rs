@@ -1115,6 +1115,45 @@ pub fn plan_with_gate(
         ),
     )? == 1;
 
+    let active: HashMap<(String, i32), RowMeta> = replaced
+        .iter()
+        .cloned()
+        .map(|row| (row.key(), row))
+        .collect();
+    let config_marker = read_blob(client, database, "Config", "DynamicallyUpdated")?;
+    let params_marker = read_blob(client, database, "Params", "DynamicallyUpdated")?;
+    let bootstrap_profile = match options.platform_profile {
+        MssqlNativePlatformProfile::Platform8_5_1_1150
+        | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+        }
+        _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
+    };
+    // Prove ordinary root membership before the legacy form/template removal
+    // and insertion analyzers. Only the complete shared projection can
+    // account for a root leaf; the hint alone never grants admission.
+    let registry_leaf = if matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    ) && !has_change_registrations
+        && special.is_empty()
+        && config_marker.is_none()
+        && params_marker.is_none()
+        && existing_registry_leaf::candidate(client, database, &staged, &active)?
+    {
+        let proof =
+            existing_registry_leaf::plan(client, database, bootstrap_profile, &staged, &active)?;
+        if proof.is_some() && limited_existing {
+            options
+                .platform_profile
+                .require_existing_registry_leaf_apply_supported()?;
+        }
+        proof
+    } else {
+        None
+    };
+
     // The stage's list of removals (`deleted`). The native apply never deletes a row that a staged
     // row does not replace; a removal travels in this list. The list is answered name by name:
     //
@@ -1133,7 +1172,21 @@ pub fn plan_with_gate(
     // the list names removals and the gate said it judges them
     let mut judged_deleted = false;
     let mut removals = removals::Removals::default();
-    if staged
+    if let Some(proof) = &registry_leaf
+        && !proof.removed_rows.is_empty()
+    {
+        removals.rows = proof.removed_rows.clone();
+        removals.accounted = removals
+            .rows
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        consumed.insert("deleted".to_owned());
+        consumed_note = Some(format!(
+            "{} exact registry-only root descriptors removed",
+            removals.rows.len()
+        ));
+    } else if staged
         .iter()
         .any(|row| row.name.eq_ignore_ascii_case("deleted"))
     {
@@ -1242,11 +1295,6 @@ pub fn plan_with_gate(
     require_schema_settled(client, &db)?;
     timings.inventory_ms = ms(started);
 
-    let active: HashMap<(String, i32), RowMeta> = replaced
-        .iter()
-        .cloned()
-        .map(|row| (row.key(), row))
-        .collect();
     let staged_bytes: i64 = staged.iter().map(|row| row.byte_len).sum();
     let mut stage = StageSummary {
         rows: staged.len(),
@@ -1317,8 +1365,6 @@ pub fn plan_with_gate(
     let active_versions = versions::parse_versions_plain(
         &ibcmd_restructure::configuration_service::inflate_complete_row(&active_versions)?,
     )?;
-    let config_marker = read_blob(client, database, "Config", "DynamicallyUpdated")?;
-    let params_marker = read_blob(client, database, "Params", "DynamicallyUpdated")?;
     let history =
         versions::parse_dynamic_history(config_marker.as_deref(), params_marker.as_deref())?;
     let fold_profile = matches!(
@@ -1482,13 +1528,17 @@ pub fn plan_with_gate(
 
     // New rows: a form or template an existing object gains, or a body row.
     let started = Instant::now();
-    let analysis = objects::analyze(&objects::AnalysisInput {
-        client,
-        database,
-        staged: &staged,
-        active: &active,
-        has_change_registrations,
-    })?;
+    let analysis = if registry_leaf.is_some() {
+        objects::Analysis::default()
+    } else {
+        objects::analyze(&objects::AnalysisInput {
+            client,
+            database,
+            staged: &staged,
+            active: &active,
+            has_change_registrations,
+        })?
+    };
     let new = analysis.new;
     let mut analysis_blockers = analysis.blockers;
     // New objects are measured on 8.3.27 only: their registrations, node rule and
@@ -1530,13 +1580,6 @@ pub fn plan_with_gate(
         }
     }
 
-    let bootstrap_profile = match options.platform_profile {
-        MssqlNativePlatformProfile::Platform8_5_1_1150
-        | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
-            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
-        }
-        _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
-    };
     let registry_possible = matches!(
         options.platform_profile,
         MssqlNativePlatformProfile::Platform8_3_27_2214
@@ -1547,21 +1590,17 @@ pub fn plan_with_gate(
         && params_marker.is_none()
         && history.generations.is_empty()
         && special.is_empty()
-        && removals.is_empty()
+        && (removals.is_empty() || registry_leaf.is_some())
         && new.is_empty()
         && !judged_deleted
         && dropped_rows.is_empty()
         && consumed
             .iter()
             .all(|name| name == configuration_rows::DELETED);
-    let mut registry_leaf = if !limited_existing
-        && registry_possible
-        && existing_registry_leaf::candidate(client, database, &staged, &active)?
-    {
-        existing_registry_leaf::plan(client, database, bootstrap_profile, &staged, &active)?
-    } else {
-        None
-    };
+    anyhow::ensure!(
+        registry_leaf.is_none() || registry_possible,
+        "registry-only root leaf requires an ordinary exclusive stage"
+    );
     let limited_scope = if limited_existing && identical_generation.is_some() {
         options
             .platform_profile
@@ -1588,6 +1627,8 @@ pub fn plan_with_gate(
             "typed Help fold requires a conclusive in-place comparison"
         );
         Some(LimitedExistingScope::HelpFold)
+    } else if limited_existing && registry_leaf.is_some() {
+        Some(LimitedExistingScope::RegistryLeaf)
     } else if limited_existing {
         anyhow::ensure!(
             !has_change_registrations
@@ -1610,7 +1651,9 @@ pub fn plan_with_gate(
             database,
             xml_version_of(options.platform_profile),
         )?;
-        if crate::portable::retained_leaf_candidate(&check) {
+        if crate::portable::retained_leaf_candidate(&check)
+            || crate::portable::registry_membership_candidate(&check)
+        {
             options
                 .platform_profile
                 .require_existing_registry_leaf_apply_supported()?;
@@ -1618,17 +1661,7 @@ pub fn plan_with_gate(
                 registry_possible,
                 "retained root leaf requires an ordinary exclusive stage"
             );
-            registry_leaf = Some(
-                existing_registry_leaf::plan(
-                    client,
-                    database,
-                    bootstrap_profile,
-                    &staged,
-                    &active,
-                )?
-                .context("exact-build retained root leaf scope was not proved")?,
-            );
-            Some(LimitedExistingScope::RegistryLeaf)
+            anyhow::bail!("exact-build root leaf scope was not proved");
         } else {
             let catalog = options
                 .platform_profile
@@ -1678,12 +1711,22 @@ pub fn plan_with_gate(
         .cloned()
         .chain(dropped_rows.iter().map(|name| name.to_ascii_lowercase()))
         .collect();
+    let accepted_new_rows = new
+        .rows
+        .iter()
+        .chain(
+            registry_leaf
+                .iter()
+                .flat_map(|proof| proof.added_rows.iter()),
+        )
+        .cloned()
+        .collect();
     let mut verdict = structural_gate.check(&GateInput {
         client,
         database,
         staged: &staged,
         active: &active,
-        accepted_new_rows: &new.rows,
+        accepted_new_rows: &accepted_new_rows,
         accepted_owner_descriptors: &accepted_owners,
         new_object_kinds: &new.kinds,
         consumed_rows: &consumed,
@@ -1865,7 +1908,7 @@ pub fn plan_with_gate(
     let ordinary_existing = history.generations.is_empty()
         && special.is_empty()
         && structure.is_none()
-        && removals.rows.is_empty()
+        && (removals.rows.is_empty() || registry_leaf.is_some())
         && new.is_empty()
         && created.is_empty();
     let mut help = if let Some(body_name) = help_fold_body {

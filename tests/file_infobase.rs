@@ -3057,6 +3057,192 @@ fn existing_event_subscription_change_preserves_registry_and_application_rows() 
 }
 
 #[test]
+fn existing_registry_leaf_membership_inserts_and_removes_exact_registry_records() {
+    use ibcmd_filedb::FileDb;
+    use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
+    const PATH: &str = "EventSubscriptions/CovEvent_OnWrite.xml";
+    let data_census = |db: &mut FileDb| {
+        let names = db
+            .tables()
+            .map(|table| table.name.clone())
+            .filter(|name| !["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"].contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        names
+            .into_iter()
+            .map(|name| (name.clone(), db.rows(&name).unwrap()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    for (version, fixture, profile) in [
+        (
+            "8.3.27.2214",
+            "empty-xml-8.3.27",
+            BootstrapProfile::Platform83,
+        ),
+        (
+            "8.5.1.1529",
+            "empty-xml-8.5.1",
+            BootstrapProfile::Platform85,
+        ),
+    ] {
+        let dir = scratch("own-root-leaf-membership");
+        let seed = dir.join("seed");
+        let db = dir.join("base");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let root = input.get_mut("Configuration.xml").unwrap();
+        let xml = String::from_utf8(root.clone()).unwrap();
+        assert_eq!(xml.matches("\t\t</ChildObjects>").count(), 1);
+        *root=xml.replace("\t\t</ChildObjects>","\t\t\t<CommonModule>CovHandlers</CommonModule>\r\n\t\t\t<Document>CovRecorder</Document>\r\n\t\t</ChildObjects>").into_bytes();
+        for path in [
+            "CommonModules/CovHandlers.xml",
+            "CommonModules/CovHandlers/Ext/Module.bsl",
+            "Documents/CovRecorder.xml",
+        ] {
+            input.insert(path.into(), fs::read(public.join(path)).unwrap());
+        }
+        for (relative, bytes) in input {
+            let path = seed.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        let mut state: std::ffi::OsString = "--data=".into();
+        state.push(dir.join("data"));
+        let command = |name: &str, extra: &[std::ffi::OsString]| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                name.into(),
+                db_path(&db),
+                platform.clone(),
+                state.clone(),
+            ];
+            args.extend(extra.iter().cloned());
+            run_without_platform(&args)
+        };
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform.clone(),
+            state.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        let apply = || command("apply", &["--force".into(), "--dynamic=disable".into()]);
+        ok(&command("import", &[seed.into_os_string()]));
+        ok(&apply());
+        let initial = dir.join("initial");
+        ok(&command("export", &[initial.clone().into_os_string()]));
+        let original = files(&initial);
+        let mut old_db = FileDb::open(&db).unwrap();
+        let before = data_census(&mut old_db);
+        drop(old_db);
+        let read_snapshot = || {
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            ibcmd_config_apply::snapshot::file::read(&mut session)
+                .unwrap()
+                .configuration
+        };
+        let before_snapshot = read_snapshot();
+        let registry = |snapshot: &ibcmd_config_apply::snapshot::ConfigurationSnapshot| {
+            let mut parts = snapshot
+                .params
+                .iter()
+                .filter(|r| {
+                    r.name
+                        .eq_ignore_ascii_case(ibcmd_restructure::service_cache::rows::REGISTRY)
+                })
+                .collect::<Vec<_>>();
+            parts.sort_by_key(|r| r.part);
+            parts
+                .into_iter()
+                .flat_map(|r| r.bytes.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let before_registry = registry(&before_snapshot);
+        let edit = dir.join("added");
+        for (relative, bytes) in &original {
+            if relative != "ConfigDumpInfo.xml" {
+                let path = edit.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        }
+        let root = edit.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        let marker = "\t\t\t<Document>CovRecorder</Document>";
+        assert_eq!(xml.matches(marker).count(), 1);
+        fs::write(
+            &root,
+            xml.replace(
+                marker,
+                &format!(
+                    "\t\t\t<EventSubscription>CovEvent_OnWrite</EventSubscription>\r\n{marker}"
+                ),
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(edit.join("EventSubscriptions")).unwrap();
+        fs::copy(public.join(PATH), edit.join(PATH)).unwrap();
+        ok(&command("import", &[edit.clone().into_os_string()]));
+        let staged = read_snapshot();
+        let projection =
+            ibcmd_config_apply::portable::project_root_registry_stage(&staged, profile).unwrap();
+        assert_eq!(projection.registry.added.len(), 1);
+        assert!(projection.registry.removed.is_empty());
+        assert_eq!(projection.registry.added[0].kind, "EventSubscription");
+        assert_ne!(projection.registry.registry.bytes, before_registry);
+        assert_eq!(staged.active, before_snapshot.active);
+        assert_eq!(staged.params, before_snapshot.params);
+        ok(&apply());
+        let applied = read_snapshot();
+        assert_eq!(registry(&applied), projection.registry.registry.bytes);
+        assert!(applied.staged.is_empty());
+        assert_eq!(applied.published_schema, before_snapshot.published_schema);
+        assert_eq!(applied.schema_storage, before_snapshot.schema_storage);
+        let mut applied_db = FileDb::open(&db).unwrap();
+        assert_eq!(data_census(&mut applied_db), before);
+        drop(applied_db);
+        let added_export = dir.join("added-export");
+        ok(&command("export", &[added_export.clone().into_os_string()]));
+        assert_same_tree(&edit, &added_export, &["ConfigDumpInfo.xml"]);
+        ok(&command("import", &[initial.clone().into_os_string()]));
+        let removed = read_snapshot();
+        let projection =
+            ibcmd_config_apply::portable::project_root_registry_stage(&removed, profile).unwrap();
+        assert_eq!(projection.registry.removed.len(), 1);
+        assert!(projection.registry.added.is_empty());
+        assert_eq!(projection.registry.registry.bytes, before_registry);
+        ok(&apply());
+        let final_snapshot = read_snapshot();
+        assert_eq!(registry(&final_snapshot), before_registry);
+        assert!(final_snapshot.staged.is_empty());
+        assert_eq!(
+            final_snapshot.published_schema,
+            before_snapshot.published_schema
+        );
+        assert_eq!(
+            final_snapshot.schema_storage,
+            before_snapshot.schema_storage
+        );
+        let mut final_db = FileDb::open(&db).unwrap();
+        assert_eq!(data_census(&mut final_db), before);
+        drop(final_db);
+        let export = dir.join("removed-export");
+        ok(&command("export", &[export.clone().into_os_string()]));
+        assert_same_tree(&initial, &export, &["ConfigDumpInfo.xml"]);
+        let before_repeat = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before_repeat);
+    }
+}
+
+#[test]
 fn existing_file_style_change_roundtrips_on_both_exact_profiles_without_platform_tools() {
     use ibcmd_filedb::{ConfigRow, FileDb, TableDefinition};
     const STYLE: &str = "CovErpParityStyle";

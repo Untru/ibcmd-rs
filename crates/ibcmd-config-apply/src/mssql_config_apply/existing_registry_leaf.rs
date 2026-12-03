@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::model::{RowMeta, RowName, classify_name, hex_lower, quote_ident};
 use crate::{
-    portable::{admit_retained_leaves, check_change},
+    portable::{admit_registry_membership, admit_retained_leaves, check_change},
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
         mssql::{self, SelectedTable},
@@ -27,6 +27,8 @@ use crate::{
 
 pub(super) struct BoundRegistryEdit {
     pub(super) descriptors: BTreeSet<String>,
+    pub(super) added_rows: BTreeSet<String>,
+    pub(super) removed_rows: Vec<String>,
     pub(super) registry: ServiceRow,
     pub(super) old_registry: Vec<u8>,
     pub(super) header_changes: usize,
@@ -60,7 +62,7 @@ pub(super) fn candidate(
             matches!(classify_name(&row.name), RowName::Descriptor(_))
                 && active
                     .get(&row.key())
-                    .is_some_and(|old| old.sha256 != row.sha256)
+                    .is_none_or(|old| old.sha256 != row.sha256)
         })
         .map(|row| row.name.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
@@ -81,11 +83,34 @@ pub(super) fn candidate(
         &root.configuration_uuid,
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
-    Ok(changed.iter().any(|id| {
+    if changed.iter().any(|id| {
         kinds
             .get(id)
             .is_some_and(|kind| is_registry_only_root_leaf_kind(kind))
-    }))
+    }) {
+        return Ok(true);
+    }
+    if !changed.contains(&root.configuration_uuid.to_ascii_lowercase()) {
+        return Ok(false);
+    }
+    let stage = mssql::read_named_rows(
+        client,
+        database,
+        SelectedTable::ConfigSave,
+        &BTreeSet::from([root.configuration_uuid.clone()]),
+    )?;
+    let Some(next) = logical_stored_row("ConfigSave", &stage, &root.configuration_uuid)? else {
+        return Ok(false);
+    };
+    let next = crate::metadata_model::export::names::root_kinds(
+        &ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&next)?)?,
+    );
+    Ok(kinds
+        .iter()
+        .any(|(id, kind)| !next.contains_key(id) && is_registry_only_root_leaf_kind(kind))
+        || next
+            .iter()
+            .any(|(id, kind)| !kinds.contains_key(id) && is_registry_only_root_leaf_kind(kind)))
 }
 
 const EXTENSION_STATE_TABLES: &[&str] = &[
@@ -169,8 +194,12 @@ fn bind(
     staged: &[RowMeta],
     active: &HashMap<(String, i32), RowMeta>,
 ) -> Result<Option<BoundRegistryEdit>> {
-    let check = check_change(source, profile)?;
-    let Some(proof) = admit_retained_leaves(source, profile, &check)? else {
+    let mut check = check_change(source, profile)?;
+    let proof = match admit_retained_leaves(source, profile, &check)? {
+        Some(proof) => Some(proof),
+        None => admit_registry_membership(source, profile, &mut check)?,
+    };
+    let Some(proof) = proof else {
         return Ok(None);
     };
     for state in source.schema_storage.iter().filter(|state| state.id != 0) {
@@ -238,12 +267,31 @@ fn bind(
     );
     let old_registry = logical_stored_row("Params", &source.params, REGISTRY)?
         .context("retained root leaf registry absent")?;
-    let descriptors = proof
+    let mut descriptors = proof
         .registry
         .modified
         .iter()
         .map(|change| change.before.uuid.clone())
-        .collect();
+        .collect::<BTreeSet<_>>();
+    if !proof.added_rows.is_empty() || !proof.removed_rows.is_empty() {
+        let root = logical_stored_row("Config", &source.active, configuration_rows::ROOT)?
+            .context("registry membership root missing")?;
+        descriptors.insert(
+            parse_root_plain(&inflate_complete_row(&root)?)?
+                .configuration_uuid
+                .to_ascii_lowercase(),
+        );
+    }
+    let removed_rows = source
+        .active
+        .iter()
+        .filter(|row| proof.removed_rows.contains(&row.name.to_ascii_lowercase()))
+        .map(|row| row.name.clone())
+        .collect::<Vec<_>>();
+    ensure!(
+        removed_rows.len() == proof.removed_rows.len(),
+        "SQL root membership removal requires one physical descriptor part per identity"
+    );
     let header_changes = proof
         .registry
         .modified
@@ -254,6 +302,8 @@ fn bind(
     append_empty_scope_guard(&mut guard);
     Ok(Some(BoundRegistryEdit {
         descriptors,
+        added_rows: proof.added_rows,
+        removed_rows,
         registry: proof.registry.registry,
         old_registry,
         header_changes,
@@ -277,12 +327,12 @@ mod tests {
     };
     use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
     use sha2::{Digest, Sha256};
-    use std::{fs, io::Read, path::PathBuf, sync::Arc};
+    use std::{collections::BTreeMap, fs, io::Read, path::PathBuf, sync::Arc};
 
-    fn style_edit_stage(
+    fn first_packed(
         profile: BootstrapProfile,
-        header_change: bool,
-    ) -> (ConfigurationSnapshot, String) {
+        packed: BTreeMap<String, Vec<u8>>,
+    ) -> ConfigurationSnapshot {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/file-infobase/tiny.1CD.gz");
         let path =
@@ -297,8 +347,6 @@ mod tests {
         let mut session = ibcmd_filedb::open_for_write(&scratch).unwrap();
         let mut initial = file::read(&mut session).unwrap().configuration;
         drop(session);
-        let style = style_fixture::style_stage(profile);
-        assert_ne!(style.packed[&style.body], style.changed);
         let stamp = initial.active[0].modified.clone();
         let row = |name: String, bytes: Vec<u8>| StoredRow {
             name,
@@ -310,8 +358,7 @@ mod tests {
             bytes,
         };
         initial.active.clear();
-        initial.staged = style
-            .packed
+        initial.staged = packed
             .into_iter()
             .map(|(name, bytes)| row(name, bytes))
             .collect();
@@ -321,7 +368,7 @@ mod tests {
         initial
             .files
             .retain(|r| !r.name.eq_ignore_ascii_case("MobileVersions.dat"));
-        let first = plan_first(
+        plan_first(
             &initial,
             &BootstrapOptions {
                 profile,
@@ -329,8 +376,27 @@ mod tests {
             },
             &stamp,
         )
-        .unwrap();
-        let mut source = first.output().clone();
+        .unwrap()
+        .output()
+        .clone()
+    }
+
+    fn style_edit_stage(
+        profile: BootstrapProfile,
+        header_change: bool,
+    ) -> (ConfigurationSnapshot, String) {
+        let style = style_fixture::style_stage(profile);
+        assert_ne!(style.packed[&style.body], style.changed);
+        let mut source = first_packed(profile, style.packed);
+        let row = |name: String, bytes: Vec<u8>| StoredRow {
+            name,
+            part: 0,
+            creation: source.active[0].creation.clone(),
+            modified: source.active[0].modified.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        };
         let (runtime, dialect) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20"),
             BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21"),
@@ -384,6 +450,152 @@ mod tests {
         (source, style.item)
     }
 
+    fn membership_stage(
+        profile: BootstrapProfile,
+        add: bool,
+    ) -> (ConfigurationSnapshot, String, String) {
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let item_path = "StyleItems/CovStyleColorTomato.xml";
+        let anchor = PathBuf::from("registry-membership-sql");
+        let pack = |present: bool| {
+            let mut xml = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap();
+            if present {
+                xml = xml.replace(
+                    "</ChildObjects>",
+                    "<StyleItem>CovStyleColorTomato</StyleItem></ChildObjects>",
+                );
+            }
+            let mut files = vec![
+                (
+                    anchor.join("Configuration.xml"),
+                    Arc::new(xml.as_bytes().to_vec()),
+                ),
+                (
+                    anchor.join("Languages/Русский.xml"),
+                    Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+                ),
+            ];
+            if present {
+                files.push((
+                    anchor.join(item_path),
+                    Arc::new(fs::read(public.join(item_path)).unwrap()),
+                ));
+            }
+            let context = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+            let facts = root::configuration_facts(xml.as_bytes()).unwrap();
+            let mut packed = BTreeMap::from([
+                ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+                (
+                    "version".into(),
+                    deflate(&root::version_row(&facts).unwrap()).unwrap(),
+                ),
+            ]);
+            for entry in context.index.objects.values() {
+                let bytes = &files
+                    .iter()
+                    .find(|(path, _)| path == &entry.path)
+                    .unwrap()
+                    .1;
+                packed.insert(
+                    entry.uuid.clone(),
+                    deflate(
+                        &compile_descriptor(&entry.kind, &entry.path, bytes, &context).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            (
+                packed,
+                facts.uuid,
+                context
+                    .index
+                    .uuid_of("StyleItem.CovStyleColorTomato")
+                    .map(str::to_owned),
+            )
+        };
+        let (mut old, config, old_item) = pack(!add);
+        let (next, next_config, new_item) = pack(add);
+        assert_eq!(config, next_config);
+        let item = old_item.or(new_item).unwrap();
+        let names = old.keys().cloned().collect::<Vec<_>>();
+        old.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        let mut source = first_packed(profile, old);
+        let previous = logical_stored_row("Config", &source.active, "versions")
+            .unwrap()
+            .unwrap();
+        let mut versions = ibcmd_restructure::configuration_service::parse_versions_plain(
+            &inflate_complete_row(&previous).unwrap(),
+        )
+        .unwrap();
+        versions
+            .entries
+            .insert(config.clone(), uuid::Uuid::new_v4().to_string());
+        if add {
+            assert!(
+                versions
+                    .entries
+                    .insert(item.clone(), uuid::Uuid::new_v4().to_string())
+                    .is_none()
+            );
+        } else {
+            assert!(versions.entries.remove(&item).is_some());
+        }
+        let names = versions.entries.keys().cloned().collect::<Vec<_>>();
+        let mut ids = std::iter::once(uuid::Uuid::new_v4().to_string())
+            .chain(versions.entries.values().cloned());
+        let versions = deflate(&root::versions_row(&names, || ids.next().unwrap())).unwrap();
+        assert!(ids.next().is_none());
+        let deleted = if add {
+            deflate(b"0").unwrap()
+        } else {
+            ibcmd_module_blob::deleted_row(std::slice::from_ref(&item)).unwrap()
+        };
+        let mut staged = BTreeMap::from([
+            (config.clone(), next[&config].clone()),
+            ("versions".into(), versions),
+            ("deleted".into(), deleted),
+        ]);
+        if add {
+            staged.insert(item.clone(), next[&item].clone());
+        }
+        let clock = StoredTimestamp::SqlServer("4026-12-04T01:02:03".into());
+        source.staged = staged
+            .into_iter()
+            .map(|(name, bytes)| StoredRow {
+                name,
+                part: 0,
+                creation: clock.clone(),
+                modified: clock.clone(),
+                attributes: 0,
+                data_size: bytes.len() as u64,
+                bytes,
+            })
+            .collect();
+        for row in source
+            .active
+            .iter_mut()
+            .chain(&mut source.params)
+            .chain(&mut source.files)
+        {
+            row.creation = clock.clone();
+            row.modified = clock.clone();
+        }
+        (source, config, item)
+    }
+
     fn meta(row: &StoredRow) -> RowMeta {
         RowMeta {
             name: row.name.clone(),
@@ -394,6 +606,90 @@ mod tests {
             creation: "4026-12-04 01:02:03.000".into(),
             modified: "4026-12-04 01:02:03.000".into(),
             sha256: super::super::model::hex_lower(&Sha256::digest(&row.bytes)),
+        }
+    }
+
+    #[test]
+    fn existing_registry_membership_binds_sql_rows_and_shared_postgres_publication() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for add in [true, false] {
+                let (mut source, config, item) = membership_stage(profile, add);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                let proof = bind(&source, profile, &staged, &active).unwrap().unwrap();
+                assert_eq!(proof.descriptors, BTreeSet::from([config]));
+                if add {
+                    assert_eq!(proof.added_rows, BTreeSet::from([item.clone()]));
+                    assert!(proof.removed_rows.is_empty());
+                } else {
+                    assert_eq!(proof.removed_rows, vec![item.clone()]);
+                    assert!(proof.added_rows.is_empty());
+                }
+                assert_ne!(proof.registry.bytes, proof.old_registry);
+                assert!(proof.guard.contains("Config snapshot preimage changed"));
+                let mut drifted = staged.clone();
+                drifted[0].sha256.clear();
+                assert!(bind(&source, profile, &drifted, &active).is_err());
+                if !add {
+                    let mut missing = source.clone();
+                    missing.staged.retain(|row| row.name != "deleted");
+                    assert!(bind(&missing, profile, &staged, &active).is_err());
+                }
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic locked membership facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                assert!(plan_change(&source, &context, &stamp).is_err());
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(
+                    logical_stored_row("Params", &plan.output().params, REGISTRY)
+                        .unwrap()
+                        .unwrap(),
+                    proof.registry.bytes
+                );
+                assert_eq!(plan.output().active.iter().any(|row| row.name == item), add);
+                assert!(!plan.output().active.iter().any(|row| row.name == "deleted"));
+            }
         }
     }
 
