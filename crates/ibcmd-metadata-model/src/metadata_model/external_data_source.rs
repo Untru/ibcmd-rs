@@ -1,4 +1,4 @@
-//! The empty ExternalDataSource native layout, both directions. The canonical
+//! The ExternalDataSource root native layout, both directions. The canonical
 //! XML adapter admits namespaces/identities; the schema owns physical slots.
 
 use std::collections::BTreeSet;
@@ -8,7 +8,7 @@ use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_schema::external_data_source as schema;
-use ibcmd_xml::{XmlReader, decode_empty_external_data_source, metadata::MetadataEnvelope};
+use ibcmd_xml::{XmlReader, decode_external_data_source_root, metadata::MetadataEnvelope};
 
 use super::brace::{Brace, NIL_UUID, parse_row};
 use super::common::Header;
@@ -35,7 +35,7 @@ struct Record {
 /// Exact original source admission precedes the legacy local-name DOM.
 pub(crate) fn validate_source(xml: &[u8], version: &str) -> Result<MetadataEnvelope> {
     let document = XmlReader::from_slice(xml)?;
-    Ok(decode_empty_external_data_source(
+    Ok(decode_external_data_source_root(
         &document,
         ProfileId::parse(&format!("xml-{version}"))?,
         ObjectPath::root(),
@@ -56,12 +56,12 @@ pub(crate) fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Re
     // calls compile_admitted directly, without losing inherited namespaces.
     let bytes = write_document(object.element, &context.version);
     let document = XmlReader::from_slice(bytes.as_bytes())?;
-    let canonical = decode_empty_external_data_source(
+    let canonical = decode_external_data_source_root(
         &document,
         ProfileId::parse(&format!("xml-{}", context.version))?,
         ObjectPath::root(),
     )?;
-    compile_admitted(object, &canonical)
+    compile_admitted(object, &canonical, context)
 }
 
 /// Encode the same canonical envelope admitted from the original source.
@@ -69,6 +69,7 @@ pub(crate) fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Re
 pub(crate) fn compile_admitted(
     object: &ObjectXml<'_>,
     canonical: &MetadataEnvelope,
+    context: &DescriptorContext,
 ) -> Result<Brace> {
     let head = Header::of(object)?;
     if head.uuid != canonical.root().identity().uuid().to_string() || head.name != object.name {
@@ -96,21 +97,129 @@ pub(crate) fn compile_admitted(
             .unwrap_or_default(),
     )
     .ok_or_else(|| anyhow!("ExternalDataSource unknown DataLockControlMode"))?;
-    if object
-        .child_objects()
-        .is_some_and(|children| !children.children.is_empty())
-    {
-        bail!("ExternalDataSource children are exported but not compiled yet");
+    let full_name = format!("{}.{}", schema::KIND, head.name);
+    let mut identities = BTreeSet::from([head.uuid.clone()]);
+    for (type_id, value_id) in &generated {
+        identities.insert(type_id.clone());
+        identities.insert(value_id.clone());
     }
+    let mut cubes = Vec::new();
+    let mut tables = Vec::new();
+    let mut functions = Vec::new();
+    let canonical_functions: BTreeSet<_> = canonical
+        .descendants()
+        .iter()
+        .map(|function| function.identity().uuid().to_string())
+        .collect();
+    if let Some(children) = object.child_objects() {
+        for child in &children.children {
+            match child.name.as_str() {
+                kind @ (child_schema::TABLE_KIND | child_schema::CUBE_KIND) => {
+                    let name = &child.text;
+                    let full = format!("{full_name}.{kind}.{name}");
+                    let entry = context
+                        .index
+                        .objects
+                        .get(&full)
+                        .ok_or_else(|| anyhow!("ExternalDataSource unresolved child {full}"))?;
+                    let collection = if kind == child_schema::TABLE_KIND {
+                        child_schema::TABLE_COLLECTION
+                    } else {
+                        child_schema::CUBE_COLLECTION
+                    };
+                    let expected_path = object
+                        .path
+                        .with_extension("")
+                        .join(collection)
+                        .join(format!("{name}.xml"));
+                    if !ibcmd_1c_text::is_source_path_segment(name)
+                        || entry.kind != kind
+                        || entry.name != *name
+                        || entry.path != expected_path
+                    {
+                        bail!("ExternalDataSource child identity/path differs: {full}");
+                    }
+                    let child_id = uuid(&entry.uuid)?;
+                    if !identities.insert(child_id.clone()) {
+                        bail!("ExternalDataSource duplicate child identity: {full}");
+                    }
+                    if kind == child_schema::TABLE_KIND {
+                        tables.push(child_id);
+                    } else {
+                        cubes.push(child_id);
+                    }
+                }
+                schema::function::KIND => {
+                    let function_head = Header::of_child(child)?;
+                    let child_id = uuid(&function_head.uuid)?;
+                    if !canonical_functions.contains(&child_id)
+                        || !identities.insert(child_id.clone())
+                    {
+                        bail!("ExternalDataSource Function identity differs");
+                    }
+                    if !ibcmd_1c_text::is_source_path_segment(&function_head.name) {
+                        bail!("ExternalDataSource Function name is not a source name");
+                    }
+                    functions.push(compile_function(child, &child_id, context)?);
+                }
+                other => bail!("ExternalDataSource unmeasured child {other}"),
+            }
+        }
+    }
+    anyhow::ensure!(
+        functions.len() == canonical_functions.len(),
+        "ExternalDataSource Function inventory differs from source envelope"
+    );
     Ok(Record {
         head,
         generated,
         lock_mode,
-        cubes: Vec::new(),
-        tables: Vec::new(),
-        functions: Vec::new(),
+        cubes,
+        tables,
+        functions,
     }
     .to_brace())
+}
+
+fn compile_function(element: &Element, uuid: &str, context: &DescriptorContext) -> Result<Brace> {
+    use schema::function as layout;
+    let props = element
+        .child("Properties")
+        .ok_or_else(|| anyhow!("ExternalDataSource Function lacks Properties"))?;
+    let body = super::attribute::attribute_body(uuid, props, context)?;
+    let returns = super::parse_bool(props.child_text("ReturnValue").unwrap_or_default())?;
+    let expression = super::native_text(
+        props
+            .child_text("ExpressionInDataSource")
+            .unwrap_or_default(),
+    );
+    let flags = Brace::List(
+        layout::EXPRESSION_FLAGS
+            .into_iter()
+            .map(Brace::num)
+            .collect(),
+    );
+    let tail = brace_list![
+        Brace::num(layout::EXPRESSION_CODE),
+        Brace::str(&expression),
+        Brace::str(expression),
+        flags
+    ];
+    Ok(brace_list![
+        brace_list![
+            Brace::num(layout::WRAPPER_CODE),
+            body,
+            Brace::flag(returns),
+            tail
+        ],
+        Brace::num(layout::ITEM_TRAILER)
+    ])
+}
+
+fn collection(id: &str, values: impl ExactSizeIterator<Item = Brace>) -> Brace {
+    let mut fields = vec![Brace::uuid(id), Brace::num(values.len() as i64)];
+    fields.extend(values);
+    Brace::List(fields)
 }
 
 impl Record {
@@ -126,11 +235,18 @@ impl Record {
         body.push(Brace::num(0));
         body.push(Brace::num(self.lock_mode));
         let mut outer = vec![Brace::num(1), Brace::List(body), Brace::num(3)];
-        outer.extend(
-            schema::EMPTY_COLLECTIONS
-                .iter()
-                .map(|id| brace_list![Brace::uuid(id), Brace::num(0)]),
-        );
+        outer.push(collection(
+            child_schema::ROOT_CUBES_COLLECTION,
+            self.cubes.iter().map(|id| Brace::uuid(id)),
+        ));
+        outer.push(collection(
+            child_schema::ROOT_FORMULAS_COLLECTION,
+            self.functions.iter().cloned(),
+        ));
+        outer.push(collection(
+            child_schema::ROOT_TABLES_COLLECTION,
+            self.tables.iter().map(|id| Brace::uuid(id)),
+        ));
         Brace::List(outer)
     }
 
@@ -419,4 +535,135 @@ pub fn export_source(text: &str, expected_uuid: &str, version: &str) -> Result<(
     let result = write_document(&record.element(&NameIndex::default())?, version);
     validate_source(result.as_bytes(), version)?;
     Ok((record.head.name, result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::PathBuf, sync::Arc};
+
+    const OWNER: &str = "a0000000-0000-4000-8000-000000000001";
+    const TABLE: &str = "a0000000-0000-4000-8000-000000000002";
+    const CUBE: &str = "a0000000-0000-4000-8000-000000000003";
+    const FUNCTION: &str = "a0000000-0000-4000-8000-000000000004";
+
+    fn source(version: &str) -> String {
+        let mut info = String::new();
+        for (index, category) in schema::GENERATED_CATEGORIES.iter().enumerate() {
+            let stem = category.name_stem;
+            let kind = category.category;
+            let type_id = 10 + index * 2;
+            let value_id = type_id + 1;
+            info.push_str(&format!(r#"<xr:GeneratedType category="{kind}" name="{stem}.Measured"><xr:TypeId>a0000000-0000-4000-8000-{type_id:012x}</xr:TypeId><xr:ValueId>a0000000-0000-4000-8000-{value_id:012x}</xr:ValueId></xr:GeneratedType>"#));
+        }
+        format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="{version}"><ExternalDataSource uuid="{OWNER}"><InternalInfo>{info}</InternalInfo><Properties><Name>Measured</Name><Synonym/><Comment/><DataLockControlMode>Automatic</DataLockControlMode></Properties><ChildObjects><Table>Rows</Table><Cube>Facts</Cube><Function uuid="{FUNCTION}"><Properties><Name>Compute</Name><Synonym/><Comment/><ReturnValue>true</ReturnValue><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type><ExpressionInDataSource/></Properties></Function></ChildObjects></ExternalDataSource></MetaDataObject>"#
+        )
+    }
+
+    fn compile_source(version: &str, xml: &str, include_table: bool) -> Result<Brace> {
+        let root = PathBuf::from("generated-eds-root");
+        let owner = root.join("ExternalDataSources/Measured.xml");
+        let mut files = vec![(owner.clone(), Arc::new(xml.as_bytes().to_vec()))];
+        for (kind, name, uuid) in [("Table", "Rows", TABLE), ("Cube", "Facts", CUBE)] {
+            if kind == "Table" && !include_table {
+                continue;
+            }
+            let path = root.join(format!("ExternalDataSources/Measured/{kind}s/{name}.xml"));
+            let bytes = format!(r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{version}"><{kind} uuid="{uuid}"><Properties><Name>{name}</Name></Properties></{kind}></MetaDataObject>"#).into_bytes();
+            files.push((path, Arc::new(bytes)));
+        }
+        let context = DescriptorContext::with_files(&root, version, &files)?;
+        let raw = super::super::compile_descriptor(
+            "ExternalDataSource",
+            &owner,
+            xml.as_bytes(),
+            &context,
+        )?;
+        parse_row(&raw)
+    }
+
+    #[test]
+    fn nonempty_root_matches_both_native_collection_and_function_layouts() {
+        // Identity substitution in the native 2214/1529 structure. The complete
+        // native function default body is the shared attribute body, not a guessed payload.
+        let expected = format!(
+            r#"{{1,{{2,{{0,{{3,{{1,0,{OWNER}}},"Measured",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}}},a0000000-0000-4000-8000-00000000000a,a0000000-0000-4000-8000-00000000000b,a0000000-0000-4000-8000-00000000000c,a0000000-0000-4000-8000-00000000000d,a0000000-0000-4000-8000-00000000000e,a0000000-0000-4000-8000-00000000000f,0,0}},3,{{{},1,{CUBE}}},{{{},1,{{{{0,{{27,{{2,{{3,{{1,0,{FUNCTION}}},"Compute",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},{{"Pattern",{{"S",10,1}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,00000000-0000-0000-0000-000000000000,2,0,{{5006,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"S",""}},0,0,0}},1,{{0,"","",{{0,0,0}}}}}},0}}}},{{{},1,{TABLE}}}}}"#,
+            child_schema::ROOT_CUBES_COLLECTION,
+            child_schema::ROOT_FORMULAS_COLLECTION,
+            child_schema::ROOT_TABLES_COLLECTION
+        );
+        let expected = parse_row(expected.as_bytes()).unwrap();
+        for version in ["2.20", "2.21"] {
+            let xml = source(version);
+            assert_eq!(compile_source(version, &xml, true).unwrap(), expected);
+            assert!(compile_source(version, &xml, false).is_err());
+        }
+    }
+
+    #[test]
+    fn function_expression_and_return_value_match_measured_native_variants() {
+        for version in ["2.20", "2.21"] {
+            let xml = source(version)
+                .replace("<v8:AllowedLength>Variable", "<v8:AllowedLength>Fixed")
+                .replace(
+                    "<ExpressionInDataSource/>",
+                    "<ExpressionInDataSource>CAST('seed' AS VARCHAR(10))</ExpressionInDataSource>",
+                );
+            let record = Record::from_brace(&compile_source(version, &xml, true).unwrap()).unwrap();
+            let actual = &record.functions[0];
+            let expected = format!(
+                r#"{{{{0,{{27,{{2,{{3,{{1,0,{FUNCTION}}},"Compute",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},{{"Pattern",{{"S",10,0}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,00000000-0000-0000-0000-000000000000,2,0,{{5006,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"S",""}},0,0,0}},1,{{0,"CAST('seed' AS VARCHAR(10))","CAST('seed' AS VARCHAR(10))",{{0,0,0}}}}}},0}}"#
+            );
+            assert_eq!(actual, &parse_row(expected.as_bytes()).unwrap());
+
+            let xml = source(version)
+                .replace("<ReturnValue>true", "<ReturnValue>false")
+                .replace("<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>", "<v8:Type>xs:boolean</v8:Type>");
+            let record = Record::from_brace(&compile_source(version, &xml, true).unwrap()).unwrap();
+            let expected = format!(
+                r#"{{{{0,{{27,{{2,{{3,{{1,0,{FUNCTION}}},"Compute",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},{{"Pattern",{{"B"}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,00000000-0000-0000-0000-000000000000,2,0,{{5006,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"S",""}},0,0,0}},0,{{0,"","",{{0,0,0}}}}}},0}}"#
+            );
+            assert_eq!(
+                &record.functions[0],
+                &parse_row(expected.as_bytes()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn root_admission_refuses_unrepresented_children_properties_and_type_bindings() {
+        let xml = source("2.20");
+        for invalid in [
+            xml.replace("<Table>Rows</Table>", "<Unknown>Rows</Unknown>"),
+            xml.replace(
+                "<Table>Rows</Table>",
+                "<Table>Rows</Table><Table>rows</Table>",
+            ),
+            xml.replace(
+                "<Table>Rows</Table>",
+                "<Table xmlns='urn:foreign'>Rows</Table>",
+            ),
+            xml.replace("<Table>Rows</Table>", "<Table future='1'>Rows</Table>"),
+            xml.replace("<ReturnValue>true", "<ReturnValue>unknown"),
+            xml.replace(
+                "<Name>Compute</Name>",
+                "<Name>Compute</Name><Future>keep</Future>",
+            ),
+            xml.replace(
+                "<v8:Type>xs:string",
+                "<v8:Type xmlns:xs='urn:foreign'>xs:string",
+            ),
+            xml.replace("<v8:AllowedLength>Variable", "<v8:AllowedLength>Unknown"),
+            xml.replace("<v8:Length>10", "<v8:Length>-1"),
+            xml.replace("</v8:Length>", "</v8:Length><v8:Future/>"),
+            xml.replace("<v8:Type>xs:string", "<v8:Type>xs:boolean"),
+            xml.replace(FUNCTION, OWNER),
+        ] {
+            assert!(
+                compile_source("2.20", &invalid, true).is_err(),
+                "unexpected admission: {invalid}"
+            );
+        }
+    }
 }

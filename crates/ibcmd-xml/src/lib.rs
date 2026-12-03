@@ -94,7 +94,7 @@ pub use metadata::{
     CctTemplateChildrenError, CharacteristicsXmlError, MetadataDecodeError, MetadataEncodeError,
     MetadataEnvelope, MetadataFamilyCodec, MetadataOrderError, MetadataRegistry,
     MetadataRegistryError, append_cct_template_children, bundled_metadata_registry,
-    decode_empty_external_data_source, decode_metadata_envelope,
+    decode_empty_external_data_source, decode_external_data_source_root, decode_metadata_envelope,
     decode_metadata_envelope_with_dialect, decode_source_metadata_envelope,
     decode_source_metadata_envelope_with_policy, order_metadata_features,
     order_produced_type_values, register_business_process_codec, register_catalog_codec,

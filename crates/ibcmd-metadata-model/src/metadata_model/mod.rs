@@ -615,7 +615,7 @@ pub fn compile_descriptor(
     let tree = if kind == ibcmd_schema::external_data_source_children::TABLE_KIND {
         external_data_source_children_compile::compile_table(&object, xml, context)?
     } else if let Some(canonical) = external_data_source.as_ref() {
-        external_data_source::compile_admitted(&object, canonical)?
+        external_data_source::compile_admitted(&object, canonical, context)?
     } else {
         compile_object(&object, context)?
     };

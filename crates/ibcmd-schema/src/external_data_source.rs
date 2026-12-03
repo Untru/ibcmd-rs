@@ -53,6 +53,17 @@ pub const EMPTY_COLLECTIONS: [&str; 3] = [
     "e3403acd-1c95-421b-87e4-4dfa29d38b52",
 ];
 
+/// The native root's inline Function record uses the ordinary typed
+/// attribute body and an expression tail with both text projections. Native
+/// File imports on 8.3.27.2214 and 8.5.1.1529 agree on this wrapper.
+pub mod function {
+    pub const KIND: &str = "Function";
+    pub const WRAPPER_CODE: i64 = 0;
+    pub const EXPRESSION_CODE: i64 = 0;
+    pub const EXPRESSION_FLAGS: [i64; 3] = [0, 0, 0];
+    pub const ITEM_TRAILER: i64 = 0;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GeneratedCategory {
     pub category: &'static str,
