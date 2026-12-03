@@ -217,8 +217,12 @@ and `verify-change` / `review-change` to each integrated increment.
   document indexes are implemented; all 16 current/historical Coverage indexes
   matched byte-for-byte on both profiles and database collations. See
   [initial HelpSearch publication](evidence/help-search-initial-publication-20261203.md).
+  Existing master invalidation is implemented in the portable plan; four real
+  native-free File stage publications and repeat/recovery matched all 24
+  inflated master streams: [evidence](evidence/help-search-existing-publication-20261203.md).
   Native linguistic expansion, additional Help owners, process locales,
-  incremental and real backend acceptance remain open.
+  per-shard/index lifecycle, wide incremental and SQL backend acceptance
+  remain open.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

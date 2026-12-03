@@ -48,6 +48,17 @@ pub fn help_search_document_url(owner: &str) -> String {
     format!("v8config://mdobject/id{owner}/{HELP_PAGE_UUID}")
 }
 
+pub fn help_search_document_owner(url: &str) -> Option<&str> {
+    let (owner, page) = url
+        .strip_prefix("v8config://mdobject/id")?
+        .split_once('/')?;
+    if page == HELP_PAGE_UUID && ibcmd_1c_text::is_uuid_like_ascii(owner.as_bytes()) {
+        Some(owner)
+    } else {
+        None
+    }
+}
+
 /// The native reference process uses Russian metadata-kind display names
 /// regardless of database collation or the configuration's default language.
 /// Other process UI locales still need dedicated native measurements.

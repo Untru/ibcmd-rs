@@ -132,7 +132,12 @@ impl RowProvider for Provider<'_> {
             SourceAssetCodec::CommandInterface => {
                 parse_command_interface_plaintext(&plain)?;
             }
-            SourceAssetCodec::RawBinary | SourceAssetCodec::Picture | SourceAssetCodec::Help => {
+            SourceAssetCodec::Help => {
+                ibcmd_compiler_families::compiler::families::assets::validate_help_plaintext(
+                    &plain,
+                )?;
+            }
+            SourceAssetCodec::RawBinary | SourceAssetCodec::Picture => {
                 decode_source_asset_payload(&blob, route.codec())?;
             }
             _ => match route.role() {

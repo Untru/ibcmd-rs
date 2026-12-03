@@ -969,7 +969,7 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
             binary,
         };
         let help_body = |base64: &str| {
-            let body = format!("\u{feff}{{5,1,\"ru\",\r\n{{#base64:{base64}}},0}}");
+            let body = format!("\u{feff}{{5,1,\"en\",\r\n{{#base64:{base64}}},0}}");
             deflate(body.as_bytes()).unwrap()
         };
         let mut db = FileDb::open(&scratch.0).unwrap();
@@ -1009,7 +1009,7 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
             positions: BTreeMap::from([("old".into(), vec![0]), ("text".into(), vec![1])]),
         };
         let index = help_search::encode(std::slice::from_ref(&document)).unwrap();
-        let names = help_search_file_names("ru").collect::<Vec<_>>();
+        let names = help_search_file_names("en").collect::<Vec<_>>();
         files.retain(|row| !names.contains(&row.file_name));
         files.extend(
             names
@@ -1019,7 +1019,7 @@ fn existing_help_index_discards_only_documents_with_stale_help_versions() {
                 .map(|(name, payload)| row(name, deflate(&payload).unwrap())),
         );
         let shard = row(
-            "userDocs_ru_0123456789abcdef0123456789abcdef01234567.bin".into(),
+            "userDocs_en_0123456789abcdef0123456789abcdef01234567.bin".into(),
             vec![4, 1, 8],
         );
         files.push(shard.clone());

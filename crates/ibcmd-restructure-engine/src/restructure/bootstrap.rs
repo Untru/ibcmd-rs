@@ -1402,6 +1402,28 @@ pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Resolve language codes from declared configuration descriptors using the
+/// same native reader as first publication. Callers need only load languages.
+pub fn help_search_language_codes(
+    root: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts,
+    profile: BootstrapProfile,
+    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<BTreeSet<String>> {
+    let context = profile.context(root.compatibility)?;
+    let mut codes = BTreeSet::new();
+    for (_, identities) in root
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == LANGUAGE_KIND)
+    {
+        for identity in identities {
+            let (_, code) = decoded_header(LANGUAGE_KIND, &load(identity)?, &context)?;
+            codes.insert(code.context("declared Language has no code")?);
+        }
+    }
+    Ok(codes)
+}
+
 fn decoded_header(
     kind: &str,
     blob: &[u8],

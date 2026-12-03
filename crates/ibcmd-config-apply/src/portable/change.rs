@@ -179,6 +179,9 @@ pub fn plan_change(
     if let Some(structure) = &structural {
         super::structural::publish(&mut output, structure, now)?;
     }
+    let help =
+        super::help_search::plan_master_invalidation(source, &active, &staged, context.profile)?;
+    super::merge_services(&mut output.files, &help, now)?;
     output.validate()?;
     output.fingerprint()?;
     Ok(PublicationPlan {

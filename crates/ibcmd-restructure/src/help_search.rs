@@ -22,6 +22,29 @@ pub struct HelpSearchIndex {
     pub postings: Vec<u8>,
 }
 
+/// Filter a complete master index without changing the IDs or term positions
+/// of surviving documents. `None` means the stored bytes can be retained.
+pub fn retain_documents(
+    index: &HelpSearchIndex,
+    mut keep: impl FnMut(&HelpDocument) -> Result<bool>,
+) -> Result<Option<HelpSearchIndex>> {
+    let documents = decode(index)?;
+    let count = documents.len();
+    let mut retained = Vec::new();
+    retained
+        .try_reserve(count)
+        .context("HelpSearch retained-document allocation failed")?;
+    for document in documents {
+        if keep(&document)? {
+            retained.push(document);
+        }
+    }
+    if retained.len() == count {
+        return Ok(None);
+    }
+    Ok(Some(encode(&retained)?))
+}
+
 /// Read the complete native master index. Every vocabulary byte range and
 /// posting must bind to a real document; no incomplete prefix is returned.
 pub fn decode(index: &HelpSearchIndex) -> Result<Vec<HelpDocument>> {
@@ -475,5 +498,24 @@ mod tests {
         .unwrap();
         bad.documents = utf16(&text.replacen("1\t2\t", "1\t3\t", 1));
         assert!(decode(&bad).is_err());
+    }
+
+    #[test]
+    fn invalidation_retains_original_document_ids_and_repartitions_terms() {
+        let docs = [
+            doc(1, &[("a", &[0]), ("onlyfirst", &[1])]),
+            doc(9, &[("a", &[2, 8]), ("other", &[3])]),
+            doc(129, &[("other", &[0])]),
+        ];
+        let index = encode(&docs).unwrap();
+        assert_eq!(retain_documents(&index, |_| Ok(true)).unwrap(), None);
+        let retained = retain_documents(&index, |doc| Ok(doc.id != 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained, encode(&docs[1..]).unwrap());
+        assert_eq!(decode(&retained).unwrap(), docs[1..]);
+        let mut invalid = index;
+        invalid.postings.push(0x80);
+        assert!(retain_documents(&invalid, |_| Ok(false)).is_err());
     }
 }
