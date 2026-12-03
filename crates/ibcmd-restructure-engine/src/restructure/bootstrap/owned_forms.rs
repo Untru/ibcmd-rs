@@ -6,10 +6,13 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::parse_row_strict as parse_row,
-    common::{FormServiceFacts, owned_form_service_facts},
+    common::{FormServiceFacts, owned_form_service_facts_for},
     export::{ExportContext, owned_object_names},
 };
-use ibcmd_restructure::{configuration_service::inflate_complete_row, descriptor::owned_forms};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row,
+    descriptor::{OwnedFormEnvelope, owned_forms},
+};
 
 use crate::{
     restructure::{
@@ -27,7 +30,7 @@ pub(super) struct OwnedForm {
 
 struct FormFamily {
     class: &'static str,
-    with_presentation: bool,
+    envelope: OwnedFormEnvelope,
 }
 
 #[derive(Default)]
@@ -51,7 +54,13 @@ impl InitialOwnedForms {
             owner,
             FormFamily {
                 class: collection.class,
-                with_presentation: super::nonpersistent::admitted(kind),
+                envelope: if super::nonpersistent::admitted(kind) {
+                    OwnedFormEnvelope::Presentation
+                } else if kind == ibcmd_restructure::schema::business_task_layout::TASK {
+                    OwnedFormEnvelope::Direct
+                } else {
+                    OwnedFormEnvelope::Versioned
+                },
             },
             collection.identities,
             staged,
@@ -79,7 +88,7 @@ impl InitialOwnedForms {
             owner,
             FormFamily {
                 class: ibcmd_restructure::schema::document_journal_layout::FORM_CLASS,
-                with_presentation: false,
+                envelope: OwnedFormEnvelope::Versioned,
             },
             ids,
             staged,
@@ -111,7 +120,7 @@ impl InitialOwnedForms {
                 .get(&id)
                 .with_context(|| format!("owner {owner} lists missing Form descriptor {id}"))?;
             let tree = parse_row(&inflate_complete_row(row)?)?;
-            let mut facts = owned_form_service_facts(&tree, context, family.with_presentation)?;
+            let mut facts = owned_form_service_facts_for(&tree, context, family.envelope)?;
             ensure!(
                 facts.header.uuid.eq_ignore_ascii_case(&id),
                 "owned Form descriptor identity differs from owner declaration"

@@ -219,6 +219,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an index on a common attribute excluded from that splitting register SHALL NOT by itself trigger the refusal
 - **AND** invalid recorder bindings, unindexable mandatory keys and unrepresented schema or owned asset effects SHALL fail before publication.
 
+#### Scenario: First publication of coupled business processes and tasks
+
+- **GIVEN** complete measured BusinessProcess and Task descriptors with their declared task/route-point graph
+- **WHEN** the first publication plans complete metadata, physical relations and owned staged assets
+- **THEN** it SHALL generate the native process, route-point and task relations in measured order, retaining typed inverse Process/Point references and addressing indexes
+- **AND** the route-point rows SHALL be generated from verified raw item identities and declared orders, not copied from an oracle
+- **AND** the registry, NamesTables, family type sets, inverse Task properties and XDTO types SHALL represent the same declared graph
+- **AND** unbound or unsupported reference layouts, malformed flowchart item framing or unrepresented owned assets SHALL fail before publication.
+
 #### Scenario: First publication of independent and recorder-subordinate information registers
 
 - **GIVEN** the verified stage declares information registers, their dimension, resource, attribute and command metadata, and any required recorder documents

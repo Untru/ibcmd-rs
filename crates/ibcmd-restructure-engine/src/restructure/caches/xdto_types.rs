@@ -87,7 +87,15 @@ fn object_block(definition: &InitialObject<'_>) -> String {
 }
 
 fn reference_line(family: Family, name: &str) -> String {
-    let reference = family.reference();
+    value_type_line(family.reference(), name)
+}
+fn point_reference_line(name: &str) -> String {
+    value_type_line(
+        ibcmd_restructure::schema::business_task_layout::POINT_REF,
+        name,
+    )
+}
+fn value_type_line(reference: &str, name: &str) -> String {
     let name = escape_xml_text(name);
     format!(
         "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
@@ -323,6 +331,9 @@ impl XdtoModel {
                 "duplicate initial XDTO object"
             );
             types.push_str(&reference_line(object.family, object.name));
+            if object.family == Family::BusinessProcess {
+                types.push_str(&point_reference_line(object.name));
+            }
         }
         for enumeration in enumerations {
             ensure!(
@@ -878,6 +889,8 @@ pub enum Family {
     CalculationChart,
     CharacteristicChart,
     AccountChart,
+    BusinessProcess,
+    Task,
 }
 
 impl Family {
@@ -889,6 +902,8 @@ impl Family {
             Family::CalculationChart => "ChartOfCalculationTypesRef",
             Family::CharacteristicChart => chart_layout::REFERENCE_XDTO,
             Family::AccountChart => account_layout::REFERENCE_XDTO,
+            Family::BusinessProcess => "BusinessProcessRef",
+            Family::Task => "TaskRef",
         }
     }
 
@@ -900,6 +915,8 @@ impl Family {
             Family::CalculationChart => "ChartOfCalculationTypesObject",
             Family::CharacteristicChart => chart_layout::OBJECT_XDTO,
             Family::AccountChart => account_layout::OBJECT_XDTO,
+            Family::BusinessProcess => "BusinessProcessObject",
+            Family::Task => "TaskObject",
         }
     }
 
@@ -911,6 +928,8 @@ impl Family {
             Family::CalculationChart => "ChartOfCalculationTypesTabularSectionRow",
             Family::CharacteristicChart => chart_layout::SECTION_ROW_XDTO,
             Family::AccountChart => account_layout::SECTION_ROW_XDTO,
+            Family::BusinessProcess => "BusinessProcessTabularSectionRow",
+            Family::Task => "TaskTabularSectionRow",
         }
     }
 }
@@ -1123,8 +1142,7 @@ pub fn primitive_property(name: &str, xsd_type: &str, lower_bound_zero: bool) ->
     };
     format!("\t\t\t<property name=\"{name}\" type=\"{xsd_type}\"{lower}/>\r\n")
 }
-
-fn nillable_property(name: &str, nullable: bool) -> String {
+pub(crate) fn nillable_property(name: &str, nullable: bool) -> String {
     let name = escape_xml_text(name);
     let lower = if nullable { " lowerBound=\"0\"" } else { "" };
     format!("\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n")
@@ -1221,10 +1239,25 @@ impl RefNames {
             if kind_names(kind).is_none() || kind == "DocumentJournal" {
                 continue;
             }
-            by_type.insert(
-                table.type_id.to_ascii_lowercase(),
-                format!("{kind}Ref.{name}"),
-            );
+            let reference = if kind
+                == ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS
+                && entry.a == 2
+                && entry.b == 0
+            {
+                let Some(owner) = name.strip_suffix(&format!(
+                    ".{}",
+                    ibcmd_restructure::schema::business_task_layout::POINTS_SUFFIX
+                )) else {
+                    continue;
+                };
+                format!(
+                    "{}.{owner}",
+                    ibcmd_restructure::schema::business_task_layout::POINT_REF
+                )
+            } else {
+                format!("{kind}Ref.{name}")
+            };
+            by_type.insert(table.type_id.to_ascii_lowercase(), reference);
         }
         Self { by_type }
     }

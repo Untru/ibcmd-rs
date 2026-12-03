@@ -468,7 +468,7 @@ fn calculation_register_localized_cache_retains_native_line_breaks() {
 }
 
 #[test]
-fn calculation_characteristic_and_account_charts_follow_native_family_phases() {
+fn mixed_initial_physical_families_follow_native_family_phases() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let input = member_source_input(
             profile,
@@ -479,6 +479,7 @@ fn calculation_characteristic_and_account_charts_follow_native_family_phases() {
                 calculation_families: Some(Mode::AllShared),
                 characteristic_charts: Some(characteristic_charts::Mode::AllShared),
                 account_charts: Some(account_charts::Mode::AllShared),
+                business_task: Some(business_task::Mode::Full),
                 common_attributes: Some(common_attributes::Mode::Automatic),
                 ..Default::default()
             },
@@ -501,10 +502,23 @@ fn calculation_characteristic_and_account_charts_follow_native_family_phases() {
         let accounts = numbers("ChartOfAccounts", "Acc");
         let kinds = numbers(CHART, "CKinds");
         let regs = numbers(REGISTER, "CRg");
+        let processes = numbers("BusinessProcess", "BPr");
+        let points = numbers("BusinessProcess", "BPrPoints");
+        let tasks = numbers("Task", "Task");
         assert_eq!(chrcs.len(), 16);
         assert_eq!(accounts.len(), 16);
         assert_eq!(kinds.len(), 12);
         assert_eq!(regs.len(), 4);
+        assert_eq!(processes.len(), 17);
+        assert_eq!(tasks.len(), 14);
+        assert!(
+            processes
+                .iter()
+                .zip(&points)
+                .all(|(process, point)| point == &(process + 1))
+        );
+        assert!(kinds.iter().max() < processes.iter().min());
+        assert!(points.iter().max() < tasks.iter().min());
         assert!(chrcs.iter().max() < kinds.iter().min());
         assert!(accounts.iter().max() < chrcs.iter().min());
         assert!(kinds.iter().max() < regs.iter().min());
@@ -529,6 +543,9 @@ fn calculation_characteristic_and_account_charts_follow_native_family_phases() {
         };
         assert!(first("ChartOfCharacteristicTypes") < first(CHART));
         assert!(first("ChartOfCharacteristicTypes") < first("ChartOfAccounts"));
+        assert!(first("ChartOfCharacteristicTypes") < first("BusinessProcess"));
+        assert!(first("BusinessProcess") < first("Task"));
+        assert!(first("Task") < first("ChartOfAccounts"));
         assert!(first("ChartOfAccounts") < first(CHART));
         assert!(first(CHART) < first(REGISTER));
         let xml = XdtoModel::parse(
@@ -549,6 +566,17 @@ fn calculation_characteristic_and_account_charts_follow_native_family_phases() {
         );
         assert!(xml.find("ChartOfAccountsRef.") < xml.find("ChartOfCharacteristicTypesRef."));
         assert!(xml.find("ChartOfAccountsObject.") < xml.find("ChartOfCharacteristicTypesObject."));
+        for (first, second) in [
+            ("BusinessProcessRef.", "TaskRef."),
+            ("TaskRef.", "ChartOfAccountsRef."),
+            ("BusinessProcessObject.", "TaskObject."),
+            ("TaskObject.", "ChartOfAccountsObject."),
+        ] {
+            assert!(
+                xml.find(first).unwrap() < xml.find(second).unwrap(),
+                "{first} must precede {second}"
+            );
+        }
         assert!(
             xml.find("ChartOfCharacteristicTypesObject.")
                 < xml.find("ChartOfCalculationTypesObject.")

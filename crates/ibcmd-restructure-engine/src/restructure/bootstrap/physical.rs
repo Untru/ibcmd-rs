@@ -66,6 +66,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub calculation_registers: &'a [super::calculation_families::Register],
     pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub account_charts: &'a [super::account_charts::AccountChart],
+    pub business_task: &'a [super::business_task::Owner],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -181,6 +182,7 @@ pub(super) fn build(
         calculation_registers,
         characteristic_charts,
         account_charts,
+        business_task,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -259,7 +261,8 @@ pub(super) fn build(
                             .any(|owner| owner.facts.uuid == *id)
                         || calculation_registers
                             .iter()
-                            .any(|owner| owner.header.uuid == *id)),
+                            .any(|owner| owner.header.uuid == *id)
+                        || business_task.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
@@ -287,6 +290,7 @@ pub(super) fn build(
     for register in calculation_registers {
         register.bind(calculation_charts, &created, &common)?;
     }
+    super::business_task::bind(business_task, &common)?;
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
@@ -297,6 +301,7 @@ pub(super) fn build(
         && calculation_registers.is_empty()
         && characteristic_charts.is_empty()
         && account_charts.is_empty()
+        && business_task.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -455,6 +460,9 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.facts.uuid))
                 || calculation_registers
                     .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || business_task
+                    .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
@@ -527,6 +535,12 @@ pub(super) fn build(
             count.checked_add(chart.allocation_count())
         })
         .context("initial calculation allocation count overflow")?;
+    let business_allocations = business_task
+        .iter()
+        .try_fold(0usize, |count, owner| {
+            count.checked_add(owner.allocation_count()?)
+        })
+        .context("initial process/task allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -567,6 +581,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(calculation_allocations))
         .and_then(|count| count.checked_add(characteristic_charts.len()))
         .and_then(|count| count.checked_add(account_charts.len()))
+        .and_then(|count| count.checked_add(business_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -602,6 +617,9 @@ pub(super) fn build(
     }
     for chart in calculation_charts {
         chart.allocate_main(&mut running)?;
+    }
+    for owner in business_task {
+        owner.allocate_main(&mut running)?;
     }
     // Native allocates one global parameter table at the catalog/document
     // boundary, not per source root. This also covers a missing catalog or
@@ -726,6 +744,9 @@ pub(super) fn build(
     for chart in characteristic_charts {
         chart.require_existing_shared_names(&running.names_after, &common)?;
     }
+    for owner in business_task {
+        owner.allocate_members(&mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -788,6 +809,9 @@ pub(super) fn build(
     }
     for sequence in sequences {
         sequence.append_names(&running.names_after, &mut table_names)?;
+    }
+    for owner in business_task {
+        owner.append_names(&running.names_after, &mut table_names)?;
     }
     for chart in account_charts {
         chart.append_names(&running.names_after, &mut table_names)?;
@@ -1057,6 +1081,16 @@ pub(super) fn build(
             &mut tables,
         )?;
     }
+    for owner in business_task {
+        owner.append_tables(
+            business_task,
+            &running.names_after,
+            &context,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
+    }
     super::scheduled_jobs::append_tables(
         scheduled_jobs,
         &running.names_after,
@@ -1073,6 +1107,11 @@ pub(super) fn build(
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
     let refs = RefNames::build(&context_names);
+    // Native publishes BusinessProcess/Point and Task types before account
+    // charts, exchange plans, and ordinary reference owners in both passes.
+    for owner in business_task {
+        xdto.push(owner.xdto(business_task, &context.refs, &refs, &context.common)?);
+    }
     for chart in account_charts {
         xdto.push(chart.xdto(&common, &refs)?);
     }
@@ -1412,6 +1451,14 @@ pub(super) fn build(
         &mut sections,
         &mut sets,
         &mut synonyms,
+    )?;
+    super::business_task::append_caches(
+        business_task,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help.entries,
     )?;
     super::document_journals::append_caches(
         journals,

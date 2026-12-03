@@ -84,9 +84,19 @@ impl RefTables {
                 tables
                     .by_type
                     .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
-                tables
-                    .by_object
-                    .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                // The same BusinessProcess owner also has a Points
+                // reference table; only its primary relation is the
+                // main table of the object. Both type ids remain bound.
+                if entry.a == 1 && entry.b == 0 {
+                    tables
+                        .by_object
+                        .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                } else {
+                    tables
+                        .by_object
+                        .entry(entry.object.to_ascii_lowercase())
+                        .or_insert_with(|| table.sql.clone());
+                }
             }
         }
         tables

@@ -165,9 +165,30 @@ pub fn owned_form_record(row: &Brace) -> Result<OwnedFormRecord<'_>> {
     owned_form_record_for(row, false)
 }
 
+/// Owner-specific outer form descriptor envelopes.
+#[derive(Clone, Copy)]
+pub enum OwnedFormEnvelope {
+    Versioned,
+    Presentation,
+    Direct,
+}
+
 /// Validate the exact presentation-bearing envelope of a Report or
 /// DataProcessor form rather than treating it as a physical-owner form.
 pub fn owned_form_record_for(row: &Brace, with_presentation: bool) -> Result<OwnedFormRecord<'_>> {
+    owned_form_record_with_envelope(
+        row,
+        if with_presentation {
+            OwnedFormEnvelope::Presentation
+        } else {
+            OwnedFormEnvelope::Versioned
+        },
+    )
+}
+pub fn owned_form_record_with_envelope(
+    row: &Brace,
+    envelope: OwnedFormEnvelope,
+) -> Result<OwnedFormRecord<'_>> {
     const VERSION: usize = 0;
     const PAYLOAD: usize = 1;
     const TAIL: usize = 2;
@@ -189,6 +210,7 @@ pub fn owned_form_record_for(row: &Brace, with_presentation: bool) -> Result<Own
     let outer = root[PAYLOAD]
         .as_list()
         .context("owned form has no versioned wrapper")?;
+    let with_presentation = matches!(envelope, OwnedFormEnvelope::Presentation);
     let wrapper = if with_presentation {
         ensure!(
             outer.len() == 2 && outer[VERSION].as_atom() == Some("1"),
@@ -220,14 +242,18 @@ pub fn owned_form_record_for(row: &Brace, with_presentation: bool) -> Result<Own
     } else {
         outer
     };
-    ensure!(
-        wrapper.len() == if with_presentation { 3 } else { 2 }
-            && wrapper[VERSION].as_atom() == Some("0"),
-        "unsupported owned form wrapper"
-    );
-    let record = wrapper[RECORD]
-        .as_list()
-        .context("owned form has no record")?;
+    let record = if matches!(envelope, OwnedFormEnvelope::Direct) {
+        outer
+    } else {
+        ensure!(
+            wrapper.len() == if with_presentation { 3 } else { 2 }
+                && wrapper[VERSION].as_atom() == Some("0"),
+            "unsupported owned form wrapper"
+        );
+        wrapper[RECORD]
+            .as_list()
+            .context("owned form has no record")?
+    };
     let expected = match record.first().and_then(Brace::as_atom) {
         Some("13") => 5,
         Some("14") => 6,

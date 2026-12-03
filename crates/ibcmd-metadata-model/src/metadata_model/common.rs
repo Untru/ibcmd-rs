@@ -2198,7 +2198,23 @@ pub fn owned_form_service_facts(
     context: &super::export::ExportContext,
     with_presentation: bool,
 ) -> Result<FormServiceFacts> {
-    let framing = ibcmd_restructure::descriptor::owned_form_record_for(row, with_presentation)?;
+    use ibcmd_restructure::descriptor::OwnedFormEnvelope;
+    owned_form_service_facts_for(
+        row,
+        context,
+        if with_presentation {
+            OwnedFormEnvelope::Presentation
+        } else {
+            OwnedFormEnvelope::Versioned
+        },
+    )
+}
+pub fn owned_form_service_facts_for(
+    row: &Brace,
+    context: &super::export::ExportContext,
+    envelope: ibcmd_restructure::descriptor::OwnedFormEnvelope,
+) -> Result<FormServiceFacts> {
+    let framing = ibcmd_restructure::descriptor::owned_form_record_with_envelope(row, envelope)?;
     anyhow::ensure!(
         context.is_xml_2_21() || framing.interface_compatibility_mode.is_none(),
         "owned Form interface mode requires the modern descriptor profile"

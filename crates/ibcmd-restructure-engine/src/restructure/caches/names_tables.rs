@@ -19,6 +19,13 @@ use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 /// The SQL name of the table a row of `kind` objects lives in and the Russian name of the kind.
 /// Measured on the БСП corpus (`docs/apply/derived-caches.md`): one entry per object.
 pub fn kind_names(kind: &str) -> Option<(&'static str, &'static str)> {
+    use ibcmd_restructure::schema::business_task_layout as bt;
+    if kind == bt::BUSINESS_PROCESS {
+        return Some((bt::RUSSIAN_PROCESS, bt::PROCESS_TABLE));
+    }
+    if kind == bt::TASK {
+        return Some((bt::RUSSIAN_TASK, bt::TASK_TABLE));
+    }
     Some(match kind {
         "Catalog" => ("Справочник", "Reference"),
         "Document" => ("Документ", "Document"),

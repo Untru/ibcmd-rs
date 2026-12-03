@@ -552,6 +552,33 @@ blocks following chart objects. No application rows are seeded. Unmeasured
 recalculation objects, action-period register effects, chart members or
 external source graphs need separate straightforward native evidence.
 
+### Initial BusinessProcess and Task joint publication
+
+BusinessProcess and Task are physically coupled by the declared Task
+reference of each process. Bind the closed owner graph first. Allocate
+BPr/BPrPoints relation identities in process declaration order (one
+pair per process), then Task relation identities. Their owned member
+and first-use common field numbers follow native physical traversal.
+Generate typed singleton or composite inverse process/route-point
+fields only for tasks bound to a process; an unbound task does not
+receive those fields or indexes. The process HeadTask is the measured
+optional composite reference regardless of the number of task families.
+
+Route-point tables contain deterministic reference IDs in native reference
+byte order and their declared TabOrder. Read the complete typed point
+headers from the already staged Flowchart body, sort by TabOrder with
+stable declaration-order ties, and never copy oracle data. The raw
+item count and trailing counter are distinct; accept only measured
+framing, preserve the stored body, and reject unknown or malformed
+item or reference semantics before allocating. Addressing attributes
+participate in the measured combined physical index, and owned forms
+reuse the established validated managed-form route.
+
+Publish the corresponding registry, generated slots, family type sets,
+NameTables and inverse Task property map, plus the XDTO reference and
+object phases. Keep unsupported member, numbering and body variants
+closed pending direct native evidence.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

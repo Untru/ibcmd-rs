@@ -77,6 +77,8 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     ibcmd_restructure::schema::account_chart_layout::KIND,
     ibcmd_restructure::schema::calculation_layout::CHART_KIND,
     ibcmd_restructure::schema::calculation_layout::REGISTER_KIND,
+    ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS,
+    ibcmd_restructure::schema::business_task_layout::TASK,
 ];
 
 /// One section: key and the value's node, in row order.

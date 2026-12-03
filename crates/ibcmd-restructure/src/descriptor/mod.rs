@@ -7,8 +7,8 @@ mod enumeration;
 pub use enumeration::enumeration_values;
 mod owned_form;
 pub use owned_form::{
-    OwnedFormRecord, OwnedForms, owned_form_record, owned_form_record_for, owned_forms,
-    validate_complete_member_collections,
+    OwnedFormEnvelope, OwnedFormRecord, OwnedForms, owned_form_record, owned_form_record_for,
+    owned_form_record_with_envelope, owned_forms, validate_complete_member_collections,
 };
 
 /// How a family wraps a tabular section record `{11,...}`.
@@ -891,8 +891,9 @@ static BUSINESS_PROCESS: Layout = Layout {
     ],
 };
 
-/// Task, tag 33, 52 slots, six collections. Slots 13 and 14 are nil in
-/// every row but one (BSP 8.5 `ЗадачаИсполнителя`), and no XML carries them.
+/// Task, tag 33, 52 slots, six collections. The two reserved UUID positions
+/// have no XML representation. Native CF promotion may preserve their atoms;
+/// first-publication equality handles only the measured dormant positions.
 static TASK: Layout = Layout {
     slots: &[
         Tag(33, 33, 33),

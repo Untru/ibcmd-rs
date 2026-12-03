@@ -9,6 +9,7 @@
 pub mod account_chart;
 pub mod accumulation_register;
 pub mod bot_queue;
+pub mod business_task;
 pub mod calculation_families;
 pub mod characteristic_chart;
 pub mod characteristics;

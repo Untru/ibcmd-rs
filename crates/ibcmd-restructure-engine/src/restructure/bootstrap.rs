@@ -6,6 +6,7 @@
 
 mod account_charts;
 mod accumulation_registers;
+mod business_task;
 mod calculation_families;
 mod characteristic_charts;
 mod command_groups;
@@ -291,6 +292,7 @@ pub fn plan_with_clock(
         if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
             && kind != document_journals::KIND
             && !nonpersistent::admitted(kind)
+            && !business_task::admitted(kind)
         {
             continue;
         }
@@ -349,6 +351,7 @@ pub fn plan_with_clock(
     let mut calculation_registers = Vec::new();
     let mut characteristic_charts = Vec::new();
     let mut account_charts = Vec::new();
+    let mut business_task_owners = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -541,6 +544,22 @@ pub fn plan_with_clock(
                         );
                         records.push(register.record(&mut classes, &uuid)?);
                         calculation_registers.push(register);
+                        continue;
+                    }
+                    if let Some(owner) = verified.business_task {
+                        ensure!(
+                            owner.header.uuid == object,
+                            "process/task identity differs from staged owner"
+                        );
+                        records.extend(owner.records(&mut classes, &uuid)?);
+                        if owner.is_task() {
+                            records.extend(owned.records(
+                                &object,
+                                ibcmd_restructure::schema::business_task_layout::TASK_FORM_CLASS,
+                                &mut classes,
+                            )?);
+                        }
+                        business_task_owners.push(owner);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -906,6 +925,44 @@ pub fn plan_with_clock(
             );
         }
     }
+    for item in &business_task_owners {
+        if item.is_task() {
+            let tree = parse_row(&row_bytes(staged[&item.header.uuid]))?;
+            for id in ibcmd_metadata_model::metadata_model::objects::task_reserved_uuids(&tree)? {
+                let raw = id.hyphenated().to_string();
+                let builtin =
+                    ibcmd_metadata_model::metadata_model::types::builtin_type_qname(&raw).is_some();
+                ensure!(
+                    !registry_identities.contains(&id)
+                        && !declared_identities.contains(&id)
+                        && !initial_type_owners.contains_key(&id)
+                        && context.names.name(&raw).is_none()
+                        && context.names.type_name(&raw).is_none()
+                        && !business_task_owners
+                            .iter()
+                            .any(|owner| owner.owns_route_point(id))
+                        && !classes.contains(&raw)
+                        && kind_of_class(&raw).is_none()
+                        && !protocol::TYPE_SET_ORDER.contains(&raw.as_str())
+                        && !protocol::GLOBAL_PROPERTY_IDS.contains(&raw.as_str())
+                        && raw != protocol::TYPE_PATTERN_CLASS
+                        && !builtin,
+                    "Task reserved UUID aliases a registered metadata or service identity"
+                );
+            }
+        }
+        let owner = Uuid::parse_str(&item.header.uuid)?;
+        for id in &item.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial process/task generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -992,6 +1049,18 @@ pub fn plan_with_clock(
             if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
                 // Registry verification has already checked the complete
                 // native rights body and all its references.
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if route.role() == SourceAssetRole::Flowchart
+                && kind == ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS
+            {
+                ensure!(
+                    business_task_owners
+                        .iter()
+                        .any(|item| item.header.uuid == owner && item.has_flowchart()),
+                    "unvalidated business process flowchart asset"
+                );
                 asset_rows.push(name.clone());
                 continue;
             }
@@ -1110,6 +1179,7 @@ pub fn plan_with_clock(
             calculation_registers: &calculation_registers,
             characteristic_charts: &characteristic_charts,
             account_charts: &account_charts,
+            business_task: &business_task_owners,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,
@@ -1132,6 +1202,11 @@ pub fn plan_with_clock(
                 .iter()
                 .map(|(_, facts, _)| facts.uuid.as_str())
                 .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+                .chain(
+                    business_task_owners
+                        .iter()
+                        .map(|item| item.header.uuid.as_str()),
+                )
                 .collect(),
             post_reference_order: &[protocol::DATA_PROCESSOR_KIND, protocol::REPORT_KIND]
                 .into_iter()
