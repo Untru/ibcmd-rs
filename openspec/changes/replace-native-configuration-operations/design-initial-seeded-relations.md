@@ -184,3 +184,34 @@ native inflated XDTO SI on both profiles (1,121 bytes; SHA-256
 alongside negative identity and value-order checks. Incremental XDTO
 generation remains unchanged. Complete initial registry traversal and
 backend publication are still separate requirements.
+
+### Predefined WebSocket clients in an existing core relation (#817)
+
+The initial native apply has another typed record target: the core
+`_WebSocketClients` relation already exists before configuration publication.
+The combined public Coverage 5c77 witness has no rows at create or load,
+then has one row for the sole predefined WebSocketClient, with no generated
+relation or DBNames allocation. Two independently generated controls on
+8.3.27.2214 and 8.5.1.1529 establish multiple predefined owners, nondefault
+connection values, duplicate headers and a byte-identical no-op repeat.
+
+The portable plan shall carry the existing-table seed group separately
+from newly created relations. Bind it to the complete schema-owned native
+system relation; the nullable IB user cell is measured as the empty string.
+The actual backend shall validate the relation identity, typed definition and
+empty first-publication preimage under its existing publication lock. Seed
+rows and the configuration/schema/services shall publish atomically. A
+failed check or transaction shall leave both preimages unchanged. The
+existing SQL recovery artifacts shall bind and verify the complete seeded
+postimage and exact original relation before restoring the empty preimage;
+the File backup restores the entire prepublication file. Do not recreate or
+drop the core relation. An already applied configuration remains outside
+this initial transition and requires its own update semantics.
+
+The native connection payload carries a versioned value-storage envelope,
+raw UTF-8 BOM brace text with the timeout, user, password, proxy/authentication
+flags and the typed string map. Header keys are case-sensitive and the last
+exact duplicate wins. The native map order depends on insertion/placement;
+logical header-map equality and complete native framing must be preserved,
+with byte order measured separately. Generated instance UUIDs derive from
+the publication generation and owner identity, as for scheduled jobs.

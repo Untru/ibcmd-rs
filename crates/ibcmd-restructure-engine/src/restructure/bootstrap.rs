@@ -35,6 +35,7 @@ mod seeds;
 mod sequences;
 mod subsystems;
 mod type_dependencies;
+mod websocket_clients;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -144,6 +145,9 @@ pub struct BootstrapPlan {
     /// Complete configuration-generated records in newly created relations.
     /// Executors must consume these together with the exact created definitions.
     pub initial_rows: Vec<InitialTableRows>,
+    /// Configuration-generated records in an already existing core relation.
+    /// These are independent of newly created application relations.
+    pub existing_initial_rows: Vec<InitialTableRows>,
     /// Declared module assets whose bytes the apply moves unchanged. They
     /// do not contribute schema or service-cache entries. This includes
     /// protected modules; this planner does not rewrite their payloads.
@@ -372,6 +376,12 @@ pub fn plan_with_clock(
         &context,
         &subsystem_nodes,
         &owned_descriptors,
+    )?;
+    let existing_initial_rows = websocket_clients::records(
+        &root_facts.children,
+        &staged,
+        &schema,
+        options.mobile_generation,
     )?;
     let mut subsystem_owners = Vec::new();
     let mut generated_owners = Vec::new();
@@ -1385,6 +1395,7 @@ pub fn plan_with_clock(
         files,
         created_tables: physical.tables,
         initial_rows: physical.initial_rows,
+        existing_initial_rows,
         asset_rows,
         preserved_platform_state,
     })

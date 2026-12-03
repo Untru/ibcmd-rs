@@ -70,6 +70,8 @@ mod scheduled_jobs;
 mod sequences;
 #[path = "bootstrap/subsystems.rs"]
 mod subsystems;
+#[path = "bootstrap/websocket_clients.rs"]
+mod websocket_clients;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -535,6 +537,10 @@ fn member_source_input(
     }
     if members.physical_help_dependencies {
         physical_help_dependencies::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if members.websocket_clients {
+        websocket_clients::extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mode) = members.publication_gaps {
@@ -1997,6 +2003,7 @@ struct MemberSource {
     publication_gaps: Option<publication_gaps::Mode>,
     defined_xdto: bool,
     physical_help_dependencies: bool,
+    websocket_clients: bool,
 }
 
 #[test]

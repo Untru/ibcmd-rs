@@ -1,6 +1,7 @@
 //! Bind physical storage definitions as well as configuration row preimages.
 
 use anyhow::{Result, ensure};
+use ibcmd_restructure::service_cache::WebSocketClientLayout as Wsc;
 use std::fmt::Write as _;
 
 use super::super::model::{quote_ident, quote_string};
@@ -70,6 +71,7 @@ fn query(catalog: &super::catalog::Catalog) -> Result<String> {
         "_ExtensionsInfoNGS",
         "_ExtensionsRestruct",
         "_ExtensionsRestructNGS",
+        Wsc::PHYSICAL_CORE_TABLE,
     ]
     .map(str::to_owned);
     Ok(format!(
@@ -116,7 +118,10 @@ impl Layout {
         let mut body = String::from(
             "DECLARE @identity_touch int; SELECT TOP(1) @identity_touch=IBVersion FROM dbo.IBVersion WITH(TABLOCKX,HOLDLOCK);\n",
         );
-        for table in std::iter::once("_YearOffset").chain(EXTENSION_TABLES.iter().copied()) {
+        for table in std::iter::once("_YearOffset")
+            .chain(EXTENSION_TABLES.iter().copied())
+            .chain(std::iter::once(Wsc::PHYSICAL_CORE_TABLE))
+        {
             body.push_str(&format!("IF OBJECT_ID(N'dbo.{table}',N'U') IS NOT NULL SELECT TOP(1) @identity_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK);\n"));
         }
         body.push_str(&crate::mssql_platform_profile::storage_column_precondition_sql());

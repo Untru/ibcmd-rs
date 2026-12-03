@@ -412,6 +412,36 @@ pub(super) struct TableState {
     digest: [u8; 32],
 }
 
+/// Existing core seed targets must be empty, retained physical relations.
+/// This checks the saved preimage and retains its complete definition for
+/// the postimage check under the same lock set.
+pub(super) fn seed_preimages(
+    states: &[TableState],
+    groups: &[InitialTableRows],
+) -> Result<Vec<TableState>> {
+    groups
+        .iter()
+        .map(|group| {
+            let before = states
+                .iter()
+                .find(|state| state.name.eq_ignore_ascii_case(group.table()))
+                .context("existing PostgreSQL core seed table is absent")?;
+            ensure!(
+                before.rows == 0,
+                "existing PostgreSQL core seed preimage is not empty"
+            );
+            Ok(before.clone())
+        })
+        .collect()
+}
+
+pub(super) fn seed_names(groups: &[InitialTableRows]) -> Vec<String> {
+    groups
+        .iter()
+        .map(|group| group.table().to_ascii_lowercase())
+        .collect()
+}
+
 pub(super) fn state(connection: &mut PgConnection, name: &str) -> Result<TableState> {
     let definition = definition(connection, name)?;
     let (rows, digest) = row_digest(

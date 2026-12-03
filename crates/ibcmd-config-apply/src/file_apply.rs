@@ -232,6 +232,31 @@ fn apply_plan_guarded(
             tables::initial_records(definition, plan.initial_rows_for(&definition.name))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut existing_records = Vec::new();
+    for group in plan.existing_initial_rows() {
+        let definition = tables::definition(
+            &ibcmd_restructure::schema::DbSchema::parse(&output.published_schema)?,
+            group.definition(),
+        )?;
+        // The native File catalog stores physical names in uppercase; the
+        // portable DBSchema definition preserves the mixed-case SQL name.
+        let actual_name = group.table().to_ascii_uppercase();
+        let actual = session
+            .table(&actual_name)
+            .context("File initial core seed table is absent")?;
+        ensure!(
+            actual.fields == definition.fields && actual.indexes == definition.indexes,
+            "File existing core seed definition differs from the measured schema"
+        );
+        ensure!(
+            session.rows(&actual_name)?.is_empty(),
+            "File initial core seed preimage is not empty"
+        );
+        existing_records.push((
+            actual_name,
+            tables::initial_records(&definition, Some(group))?,
+        ));
+    }
     let mut mutations = vec![
         Mutation::Config {
             table: "CONFIG",
@@ -268,6 +293,9 @@ fn apply_plan_guarded(
     }
     if let Some(application) = &application {
         mutations.extend(application.mutations());
+    }
+    for (table, rows) in &existing_records {
+        mutations.push(Mutation::Rows { table, rows });
     }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());

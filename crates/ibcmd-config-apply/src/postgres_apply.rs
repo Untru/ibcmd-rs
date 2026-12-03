@@ -270,6 +270,14 @@ fn attempt(
     let current = read(transaction.connection())?;
     plan.require_source(&current)?;
     context.verify(transaction.connection(), &[])?;
+    context.verify_seeds(transaction.connection(), plan.existing_initial_rows())?;
+    for group in plan.existing_initial_rows() {
+        physical::verify_created_definition(
+            transaction.connection(),
+            group.definition(),
+            &renderer,
+        )?;
+    }
     // This complete artifact is durable before DDL or row publication.
     let recovery = recovery::save(
         &options.recovery_root,
@@ -316,6 +324,9 @@ fn attempt(
                 .connection()
                 .query(&statement, &mut |_| Ok(()))?;
         }
+    }
+    for group in plan.existing_initial_rows() {
+        physical::insert_initial_records(transaction.connection(), group, &renderer, "")?;
     }
     physical::write(transaction.connection(), plan.output())?;
     verify(
@@ -416,11 +427,17 @@ fn verify(
         .map(|p| p.recovery.created.clone())
         .or_else(|| structural.map(|p| p.created.clone()))
         .unwrap_or(names);
-    let replaced = populated
+    let mut replaced = populated
         .map(|p| p.recovery.names())
         .or_else(|| structural.map(|p| p.replaced()))
         .unwrap_or_default();
+    replaced.extend(physical::seed_names(plan.existing_initial_rows()));
     context.verify_transition(connection, &names, &replaced)?;
+    context.verify_seeds(connection, plan.existing_initial_rows())?;
+    for group in plan.existing_initial_rows() {
+        physical::verify_created_definition(connection, group.definition(), renderer)?;
+        physical::verify_initial_records(connection, group, renderer)?;
+    }
     if let Some(structure) = structural {
         structure.verify(connection, renderer)?;
     }
@@ -483,13 +500,16 @@ fn recover_on(
         .map(|plan| plan.names())
         .unwrap_or_default();
     physical::require_recreation_proofs(&recovery.preserved, &replaced)?;
+    let seeded = physical::seed_names(&recovery.existing_initial_rows);
+    let changed = replaced.iter().cloned().chain(seeded).collect::<Vec<_>>();
     if let Some(context) = &recovery.physical_context {
-        context.verify_transition(transaction.connection(), &recovery.created, &replaced)?;
+        context.verify_transition(transaction.connection(), &recovery.created, &changed)?;
+        context.verify_seeds(transaction.connection(), &recovery.existing_initial_rows)?;
     }
     let retained = recovery
         .preserved
         .iter()
-        .filter(|table| !replaced.contains(&table.name))
+        .filter(|table| !changed.contains(&table.name))
         .cloned()
         .collect::<Vec<_>>();
     physical::verify_untouched(transaction.connection(), &retained)?;
@@ -497,6 +517,18 @@ fn recover_on(
     // Reject missing or changed destructive-target proofs before a typed
     // recovery witness can create even its disposable probe relation.
     physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
+    physical::verify_metadata(
+        transaction.connection(),
+        &physical::seed_preimages(&recovery.preserved, &recovery.existing_initial_rows)?,
+    )?;
+    for group in &recovery.existing_initial_rows {
+        physical::verify_created_definition(
+            transaction.connection(),
+            group.definition(),
+            &renderer,
+        )?;
+        physical::verify_initial_records(transaction.connection(), group, &renderer)?;
+    }
     if let Some(structure) = &recovery.structural {
         let touched = recovery
             .created
@@ -535,6 +567,15 @@ fn recover_on(
     for table in &recovery.created {
         transaction.connection().query(
             &format!("DROP TABLE {}", physical::qualified(table)?),
+            &mut |_| Ok(()),
+        )?;
+    }
+    for group in &recovery.existing_initial_rows {
+        transaction.connection().query(
+            &format!(
+                "DELETE FROM {}",
+                physical::qualified(&group.table().to_ascii_lowercase())?
+            ),
             &mut |_| Ok(()),
         )?;
     }

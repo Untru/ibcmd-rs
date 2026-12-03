@@ -22,6 +22,35 @@ impl WebSocketClientLayout {
     pub const MODULE_SUFFIX: &'static str = ".0";
     pub const MODULE_SOURCE: &'static str = "Ext/Module.bsl";
 
+    // First publication creates predefined instances in this existing core
+    // relation, identically on 8.3.27.2214 and 8.5.1.1529.
+    pub const CORE_TABLE: &'static str = "WebSocketClients";
+    pub const PHYSICAL_CORE_TABLE: &'static str = "_WebSocketClients";
+    pub const CORE_COLUMNS: [&'static str; 8] = [
+        "_ID",
+        "_WSCKey",
+        "_MetadataID",
+        "_ServerURL",
+        "_Predefined",
+        "_ConnectionParameters",
+        "_IBUserName",
+        "_AutoConnect",
+    ];
+    pub const KEY_LENGTH: u32 = 100;
+    pub const URL_LENGTH: u32 = 255;
+    pub const USER_NAME_COLUMN: &'static str = "_IBUserName";
+    pub const USER_NAME_LENGTH: u32 = 100;
+
+    /// Typed value storage for the initial connection settings. The payload
+    /// is BOM-prefixed brace text framed by markers and its byte length.
+    pub const CONNECTION_TYPE_UUID: &'static str = "8705f691-03df-49e1-a063-2ac0010cfe7e";
+    pub const CONNECTION_STORAGE_PREFIX: [u8; 2] = [1, 1];
+    pub const CONNECTION_STORAGE_TAG: &'static str = "#";
+    pub const CONNECTION_VERSION: i64 = 1;
+    pub const CONNECTION_RESERVED: i64 = 0;
+    pub const CONNECTION_PROXY_DEFAULTS: [i64; 5] = [3, 0, 0, 1, 0];
+    pub const MAP_STRING_TAG: &'static str = "S";
+
     pub const fn identity() -> (&'static str, &'static str) {
         (Self::KIND, Self::FOLDER)
     }
