@@ -394,9 +394,9 @@ fn calculation_initial_graph_rejects_missing_recorder_and_generated_alias() {
             ..options()
         };
         let missing = staged(profile, Mode::MissingRecorder);
-        let err = plan(&missing, &opts)
-            .err()
-            .expect("missing recorder accepted");
+        let Err(err) = plan(&missing, &opts) else {
+            panic!("missing recorder accepted");
+        };
         assert!(
             format!("{err:#}").contains("calculation register has no declared recorder"),
             "{err:#}"
