@@ -189,6 +189,13 @@ pub fn plan(
         return Err("the index records no versions".to_owned());
     }
     let new = stored_config_versions(entries).ok_or("the file records no versions")?;
+    if old
+        .values()
+        .chain(new.values())
+        .any(|version| !ibcmd_xml::config_dump_info::has_stored_version(version))
+    {
+        return Err("unversioned stored rows require a complete export".into());
+    }
     let old_ids = old.keys().collect::<BTreeSet<_>>();
     let new_ids = new.keys().collect::<BTreeSet<_>>();
     if old_ids != new_ids {
@@ -219,6 +226,13 @@ pub fn update_incrementally(
     let index = index::read_tree_index(tree).context("the tree index went away")?;
     let old_versions = indexed_versions(tree, &index);
     let new_versions = stored_config_versions(&entries).context("the file records no versions")?;
+    anyhow::ensure!(
+        old_versions
+            .values()
+            .chain(new_versions.values())
+            .all(|version| ibcmd_xml::config_dump_info::has_stored_version(version)),
+        "unversioned stored rows require a complete export"
+    );
     let mut summary = UpdateSummary {
         mode: if changed.is_empty() {
             "unchanged"

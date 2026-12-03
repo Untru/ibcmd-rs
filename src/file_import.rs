@@ -410,7 +410,11 @@ fn prepare_locked(
                             .get(a)
                             .zip(now_entries.get(b))
                             .is_some_and(|(old, now)| {
-                                old.name == now.name && old.config_version == now.config_version
+                                old.name == now.name
+                                    && ibcmd_xml::config_dump_info::has_stored_version(
+                                        &old.config_version,
+                                    )
+                                    && old.config_version == now.config_version
                             })
                 });
                 if !unchanged {

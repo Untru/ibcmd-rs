@@ -171,11 +171,22 @@ pub(super) fn write_config_dump_info(
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
     inventory: ConfigDumpInfoInventory<'_>,
 ) -> Result<bool> {
-    let versions = without_unstored_nil_versions(
+    let mut versions = without_unstored_nil_versions(
         parse_versions_blob(versions_blob, versions_blob_origin)?,
         inventory.file_names,
     );
     validate_versions_inventory(&versions, inventory.file_names, versions_blob_origin)?;
+    // The inventory still contains the physical row. Only the XML attribute
+    // is absent when the native versions map has a nil UUID for it. CAS
+    // digest-based extension export has its own writer below.
+    if versions_blob_origin != VersionsBlobOrigin::ExtensionConfigInfo {
+        let nil = config_version(Uuid::nil());
+        for entry in &mut versions {
+            if entry.version == nil {
+                entry.version.clear();
+            }
+        }
+    }
     write_config_dump_info_entries(
         output,
         output_dir,
