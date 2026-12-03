@@ -1799,9 +1799,13 @@ pub fn plan_with_gate(
             "the pre-image of the rebuilt tables: the old tables are dropped inside the transaction, so a committed restructuring is taken back from a SQL Server backup (the recovery artifact keeps the Config rows and the cache rows only)".to_owned(),
         );
     }
+    if help.guard.is_empty() {
+        report.not_written.extend([
+            "the complete Params .si service epoch for this nonordinary transition".to_owned(),
+            "the help/search index in Files for this nonordinary transition".to_owned(),
+        ]);
+    }
     report.not_written.extend([
-        "Params .si service-information rows and siVersions, except the main row, the properties row and their versions when a new or removed form or template changes the records, a restructuring changes a cache, or a synonym changes (the native apply re-encodes every .si row with a new version; the content is unchanged otherwise)".to_owned(),
-        "the help/search index in Files (userDocs_ru*, userPostings_ru*, userVocabulary_ru*)".to_owned(),
         "the extension CAS garbage collection (ConfigCAS, Files CAS_GC_Info, extd_props_cached/gc.mrk)".to_owned(),
         "scratch rows of the extension restructure (_ExtensionsRestructNGS)".to_owned(),
     ]);

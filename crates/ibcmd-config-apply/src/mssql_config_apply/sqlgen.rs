@@ -902,14 +902,41 @@ fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Resul
             .context("missing Help service preimage")?;
         let table = rewrite.table.sql_name();
         let name = quote_string(&first.name);
-        writeln!(sql, "DELETE FROM dbo.{table} WHERE FileName=N'{name}';").unwrap();
+        // Unchanged payloads need only the fresh header. Keep their exact
+        // physical parts and avoid transmitting the same cache bytes again.
+        let unchanged = rewrite
+            .before
+            .iter()
+            .flat_map(|row| &row.bytes)
+            .eq(rewrite.new_bytes.iter());
+        let modified = "CONVERT(datetime2(0),@now)";
+        if unchanged {
+            let creation = if rewrite.set_creation {
+                "Creation=CONVERT(datetime2(0),@now),"
+            } else {
+                ""
+            };
+            writeln!(
+                sql,
+                "UPDATE dbo.{table} SET {creation}Modified={modified} WHERE FileName=N'{name}';"
+            )
+            .unwrap();
+        } else {
+            writeln!(sql, "DELETE FROM dbo.{table} WHERE FileName=N'{name}';").unwrap();
+        }
         throw(
             sql,
             &format!("@@ROWCOUNT <> {}", rewrite.before.len()),
             code::FILES_DRIFTED,
             "the Help service part count changed",
         );
-        let parts: Vec<&[u8]> = if rewrite.new_bytes.is_empty() {
+        let parts: Vec<&[u8]> = if unchanged {
+            rewrite
+                .before
+                .iter()
+                .map(|row| row.bytes.as_slice())
+                .collect()
+        } else if rewrite.new_bytes.is_empty() {
             vec![&[]]
         } else {
             rewrite.new_bytes.chunks(CONFIG_ROW_PART_BYTES).collect()
@@ -920,7 +947,6 @@ fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Resul
             // The verified native Params/Files storage has datetime2(0)
             // columns; the shared publication clock has microseconds. Bind
             // the persisted rounded value, not the wider SQL variable.
-            let modified = "CONVERT(datetime2(0),@now)";
             let creation = if rewrite.set_creation {
                 modified.to_owned()
             } else {
@@ -931,13 +957,15 @@ fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Resul
             };
             let attributes = i16::from_le_bytes(u16::try_from(prior.attributes)?.to_le_bytes());
             let part = i32::try_from(part)?;
-            writeln!(sql, "INSERT dbo.{table}(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}',{creation},{modified},{attributes},{total},0x{},{part});", hex_upper(bytes)).unwrap();
-            throw(
-                sql,
-                "@@ROWCOUNT <> 1",
-                code::FILES_WRITE,
-                "a Help service part was not written",
-            );
+            if !unchanged {
+                writeln!(sql, "INSERT dbo.{table}(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}',{creation},{modified},{attributes},{total},0x{},{part});", hex_upper(bytes)).unwrap();
+                throw(
+                    sql,
+                    "@@ROWCOUNT <> 1",
+                    code::FILES_WRITE,
+                    "a Help service part was not written",
+                );
+            }
             throw(
                 sql,
                 &format!(
@@ -1413,6 +1441,43 @@ mod tests {
             "CONVERT(datetime2(0),N'4026-12-03T01:02:03',126),CONVERT(datetime2(0),@now)"
         ));
         assert!(sql.contains("Modified=CONVERT(datetime2(0),@now)"));
+        assert!(sql.contains("the Help service postimage has unexpected parts"));
+    }
+
+    #[test]
+    fn unchanged_logical_service_renews_only_headers_with_complete_postimage_check() {
+        let first = StoredRow {
+            name: ibcmd_restructure::service_cache::rows::REGISTRY.into(),
+            part: 0,
+            creation: StoredTimestamp::SqlServer("4026-12-03T01:02:03".into()),
+            modified: StoredTimestamp::SqlServer("4026-12-03T01:02:04".into()),
+            attributes: 0,
+            data_size: 4,
+            bytes: vec![1, 2],
+        };
+        let mut second = first.clone();
+        second.part = 1;
+        second.bytes = vec![3, 4];
+        let name = first.name.clone();
+        let mut input = inputs();
+        input.help_service_rewrites.push(
+            LogicalServiceRewrite::new(
+                LogicalServiceTable::Params,
+                vec![first, second],
+                vec![1, 2, 3, 4],
+                true,
+            )
+            .unwrap(),
+        );
+        let sql = render_apply_script(&input).unwrap();
+        assert!(sql.contains(&format!("UPDATE dbo.Params SET Creation=CONVERT(datetime2(0),@now),Modified=CONVERT(datetime2(0),@now) WHERE FileName=N'{name}'")));
+        assert!(!sql.contains(&format!("DELETE FROM dbo.Params WHERE FileName=N'{name}'")));
+        assert!(!sql.contains(&format!("INSERT dbo.Params(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}'")));
+        assert_eq!(
+            sql.matches("CONVERT(bigint,DataSize)=4 AND DATALENGTH(BinaryData)=2")
+                .count(),
+            2
+        );
         assert!(sql.contains("the Help service postimage has unexpected parts"));
     }
 

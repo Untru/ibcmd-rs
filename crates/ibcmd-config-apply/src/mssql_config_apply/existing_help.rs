@@ -8,10 +8,11 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::families::assets::validate_help_plaintext;
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    service_cache::{HELP_SEARCH_FILE_PREFIXES, SI_VERSIONS, configuration_rows, rows},
+    service_cache::{
+        CACHE_ORDER, HELP_SEARCH_FILE_PREFIXES, SI_VERSIONS, configuration_rows, rows,
+    },
 };
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
-use uuid::Uuid;
 
 use super::{
     model::{RowMeta, RowName, classify_name, hex_upper},
@@ -255,38 +256,73 @@ fn source_parts(table: &str, source: &[StoredRow], name: &str) -> Result<Vec<Sto
     Ok(before)
 }
 
-/// Compose the renewed service version with registry/search-info edits of the
-/// same stage, preserving the original physical CAS preimage.
-fn renew_help_props_version(
+/// Consume a previously planned cache write only after its exact preimage
+/// agrees with the complete selected physical service. This makes the epoch
+/// and earlier registry/help changes a single write, not competing rewrites.
+fn compose_cache_row(
     params: &[StoredRow],
     rewrites: &mut Vec<ParamsRewrite>,
-) -> Result<LogicalServiceRewrite> {
-    let previous = source_parts("Params", params, SI_VERSIONS)?;
+    name: &str,
+) -> Result<(Vec<StoredRow>, Vec<u8>)> {
+    let previous = source_parts("Params", params, name)?;
     let packed =
-        logical_stored_row("Params", &previous, SI_VERSIONS)?.context("missing siVersions")?;
+        logical_stored_row("Params", &previous, name)?.context("missing service preimage")?;
     let base = if let Some(at) = rewrites
         .iter()
-        .position(|r| r.file_name.eq_ignore_ascii_case(SI_VERSIONS))
+        .position(|r| r.file_name.eq_ignore_ascii_case(name))
     {
         let existing = rewrites.remove(at);
         ensure!(
             previous.len() == 1
+                && !rewrites
+                    .iter()
+                    .any(|r| r.file_name.eq_ignore_ascii_case(name))
                 && existing.old_data_size == i64::try_from(previous[0].data_size)?
                 && existing
                     .old_sha256_hex
                     .eq_ignore_ascii_case(&hex_upper(&Sha256::digest(&packed))),
-            "siVersions Help preimage differs from composed plan"
+            "{name} service preimage differs from composed plan"
         );
         existing.new_bytes
     } else {
         packed
     };
-    LogicalServiceRewrite::new(
+    Ok((previous, base))
+}
+
+fn compose_cache_epoch(
+    params: &[StoredRow],
+    rewrites: &mut Vec<ParamsRewrite>,
+    mut changed_help: Option<Vec<u8>>,
+) -> Result<Vec<LogicalServiceRewrite>> {
+    let (before, planned_map) = compose_cache_row(params, rewrites, SI_VERSIONS)?;
+    // Every known class is reissued; earlier version-only edits are
+    // subsumed, but malformed composed maps are never silently discarded.
+    si::validate_cache_versions(&planned_map)?;
+    let original_map =
+        logical_stored_row("Params", &before, SI_VERSIONS)?.context("siVersions source missing")?;
+    let renewed = si::renew_cache_versions(&original_map)?;
+    let mut services = vec![LogicalServiceRewrite::new(
         LogicalServiceTable::Params,
-        previous,
-        si::set_si_version(&base, rows::HELP_PROPS, Uuid::new_v4())?,
+        before,
+        renewed,
         false,
-    )
+    )?];
+    for &name in CACHE_ORDER {
+        let (before, mut payload) = compose_cache_row(params, rewrites, name)?;
+        if name == rows::HELP_PROPS
+            && let Some(help) = changed_help.take()
+        {
+            payload = help;
+        }
+        services.push(LogicalServiceRewrite::new(
+            LogicalServiceTable::Params,
+            before,
+            payload,
+            true,
+        )?);
+    }
+    Ok(services)
 }
 
 pub(super) fn plan(
@@ -319,7 +355,6 @@ pub(super) fn plan(
         .map(|name| name.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     let mut assets = typed_assets.clone();
-    let refresh_help_props = !assets.is_empty();
     if master_has_documents(&files)? {
         assets.extend(help_search::asset_names(&active)?);
     }
@@ -341,7 +376,12 @@ pub(super) fn plan(
         &assets,
     )?);
     selected.extend(assets);
-    let selected_params = BTreeSet::from([rows::HELP_PROPS.to_owned(), SI_VERSIONS.to_owned()]);
+    let selected_params = CACHE_ORDER
+        .iter()
+        .copied()
+        .chain([SI_VERSIONS])
+        .map(str::to_owned)
+        .collect();
     let params = read_named_rows(client, database, SelectedTable::Params, &selected_params)?;
     let mut publication = HelpPublication::default();
     for (table, names, rows) in [
@@ -386,42 +426,15 @@ pub(super) fn plan(
         &effective(&snapshot.active, &snapshot.staged),
         staged_versions,
         profile,
-        before_help.clone(),
+        before_help,
     )?;
-    // Native MSSQL publishes HelpProps afresh (new Creation/Modified and
-    // service version) even when the content is identical, on all six
-    // measured selected phases and the separate no-help Catalog control.
-    if refresh_help_props {
-        let help = changed_help
-            .or(before_help)
-            .context("effective HelpProps missing")?;
-        let before = source_parts("Params", &snapshot.params, rows::HELP_PROPS)?;
-        if let Some(prior) = params_rewrites
-            .iter()
-            .find(|r| r.file_name.eq_ignore_ascii_case(rows::HELP_PROPS))
-        {
-            let packed = logical_stored_row("Params", &before, rows::HELP_PROPS)?
-                .context("previous HelpProps missing")?;
-            ensure!(
-                before.len() == 1
-                    && prior.old_data_size == i64::try_from(before[0].data_size)?
-                    && prior
-                        .old_sha256_hex
-                        .eq_ignore_ascii_case(&hex_upper(&Sha256::digest(&packed))),
-                "HelpProps preimage differs from composed plan"
-            );
-        }
-        params_rewrites.retain(|r| !r.file_name.eq_ignore_ascii_case(rows::HELP_PROPS));
-        publication.rewrites.push(LogicalServiceRewrite::new(
-            LogicalServiceTable::Params,
-            before,
-            help,
-            true,
-        )?);
-        publication
-            .rewrites
-            .push(renew_help_props_version(&snapshot.params, params_rewrites)?);
-    }
+    // Native ordinary publications recreate every known SI cache header,
+    // including unchanged payloads; siVersions only renews Modified.
+    publication.rewrites.extend(compose_cache_epoch(
+        &snapshot.params,
+        params_rewrites,
+        changed_help,
+    )?);
     for service in
         help_search::plan_master_invalidation(&snapshot, active_versions, staged_versions, profile)?
     {
@@ -439,6 +452,65 @@ pub(super) fn plan(
 mod tests {
     use super::*;
     use crate::apply_check::ObjectChange;
+    use uuid::Uuid;
+
+    #[test]
+    fn cache_epoch_composes_bound_registry_and_help_payloads_and_preserves_other_writes() {
+        use crate::snapshot::StoredTimestamp;
+        let ts = StoredTimestamp::SqlServer("4026-12-03T10:00:00".into());
+        let row = |name: &str, bytes: Vec<u8>| StoredRow {
+            name: name.into(),
+            part: 0,
+            creation: ts.clone(),
+            modified: ts.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        };
+        let mut text = format!("\u{feff}{{0,{}", CACHE_ORDER.len());
+        let mut params = Vec::new();
+        for (i, name) in CACHE_ORDER.iter().enumerate() {
+            text.push_str(&format!(",\"{name}\",{}", Uuid::from_u128(100 + i as u128)));
+            params.push(row(name, vec![i as u8]));
+        }
+        text.push('}');
+        params.push(row(SI_VERSIONS, text.clone().into_bytes()));
+        let registry = params.iter().find(|r| r.name == rows::REGISTRY).unwrap();
+        let update = ParamsRewrite {
+            file_name: rows::REGISTRY.into(),
+            old_data_size: registry.data_size as i64,
+            old_sha256_hex: hex_upper(&Sha256::digest(&registry.bytes)),
+            new_bytes: vec![42],
+            set_creation: true,
+        };
+        let mut unrelated = update.clone();
+        unrelated.file_name = "unrelated".into();
+        let mut rewrites = vec![update.clone(), unrelated.clone()];
+        let planned = compose_cache_epoch(&params, &mut rewrites, Some(vec![43])).unwrap();
+        assert_eq!(rewrites.len(), 1);
+        assert_eq!(rewrites[0].file_name, unrelated.file_name);
+        assert_eq!(planned.len(), CACHE_ORDER.len() + 1);
+        for p in &planned {
+            let name = p.before[0].name.as_str();
+            assert_eq!(
+                p.before[0],
+                *params.iter().find(|r| r.name == name).unwrap()
+            );
+            assert_eq!(p.set_creation, name != SI_VERSIONS);
+            match name {
+                rows::REGISTRY => assert_eq!(p.new_bytes, [42]),
+                rows::HELP_PROPS => assert_eq!(p.new_bytes, [43]),
+                SI_VERSIONS => {
+                    assert!(si::validate_cache_versions(&p.new_bytes).is_ok());
+                    assert_ne!(p.new_bytes, text.as_bytes());
+                }
+                _ => assert_eq!(p.new_bytes, p.before[0].bytes),
+            }
+        }
+        let mut bad = update;
+        bad.old_sha256_hex = "bad".into();
+        assert!(compose_cache_epoch(&params, &mut vec![bad], None).is_err());
+    }
 
     fn row(name: &str) -> RowMeta {
         RowMeta {

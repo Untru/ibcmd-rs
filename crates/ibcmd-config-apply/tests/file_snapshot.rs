@@ -358,6 +358,40 @@ fn an_existing_configuration_snapshot_does_not_blanket_refuse_extension_storage(
     ));
 }
 
+fn assert_service_epoch(before: &[ConfigRow], after: &[ConfigRow], edited: &[&str]) {
+    use ibcmd_restructure::service_cache::{CACHE_ORDER, SI_VERSIONS};
+    let find = |rows: &[ConfigRow], name: &str| {
+        rows.iter()
+            .position(|r| r.file_name.eq_ignore_ascii_case(name) && r.part_no == 0)
+            .unwrap()
+    };
+    let old_map = &before[find(before, SI_VERSIONS)];
+    let next_map = &after[find(after, SI_VERSIONS)];
+    ibcmd_config_apply::mssql_config_apply::si::validate_cache_versions(&old_map.binary).unwrap();
+    ibcmd_config_apply::mssql_config_apply::si::validate_cache_versions(&next_map.binary).unwrap();
+    assert_ne!(old_map.binary, next_map.binary);
+    assert_eq!(old_map.creation, next_map.creation);
+    for &name in CACHE_ORDER {
+        let old = &before[find(before, name)];
+        let next = &after[find(after, name)];
+        assert_eq!(next.creation, next_map.modified);
+        assert_eq!(next.modified, next_map.modified);
+        if !edited.contains(&name) {
+            assert_eq!(old.binary, next.binary);
+        }
+        assert_eq!(old.attributes, next.attributes);
+    }
+    assert!(
+        before
+            .iter()
+            .filter(|r| !r.file_name.eq_ignore_ascii_case(SI_VERSIONS)
+                && !CACHE_ORDER
+                    .iter()
+                    .any(|name| r.file_name.eq_ignore_ascii_case(name)))
+            .all(|row| after.contains(row))
+    );
+}
+
 #[test]
 fn an_existing_file_module_change_uses_shared_admission_and_advances_mobile_state() {
     use ibcmd_config_apply::restructure::bootstrap::BootstrapProfile;
@@ -376,7 +410,7 @@ fn an_existing_file_module_change_uses_shared_admission_and_advances_mobile_stat
     let mut after = FileDb::open(&scratch.0).unwrap();
     assert_eq!(after.config_rows("CONFIG").unwrap(), stage);
     assert!(after.config_rows("CONFIGSAVE").unwrap().is_empty());
-    assert_eq!(after.config_rows("PARAMS").unwrap(), params_before);
+    assert_service_epoch(&params_before, &after.config_rows("PARAMS").unwrap(), &[]);
     let mobile = after
         .config_rows("FILES")
         .unwrap()
@@ -1290,13 +1324,7 @@ fn existing_file_synonym_publishes_the_registry_without_restructuring() {
         .find(|row| row.file_name.eq_ignore_ascii_case(SI_VERSIONS))
         .unwrap();
     assert_ne!(old_versions.binary, new_versions.binary);
-    assert!(
-        params
-            .iter()
-            .filter(|row| !row.file_name.eq_ignore_ascii_case(SI_VERSIONS)
-                && !row.file_name.eq_ignore_ascii_case(REGISTRY_ROW))
-            .all(|row| after.contains(row))
-    );
+    assert_service_epoch(&params, &after, &[REGISTRY_ROW]);
 }
 
 #[test]

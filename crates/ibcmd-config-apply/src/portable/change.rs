@@ -3,8 +3,11 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_restructure::service_cache::configuration_rows;
-use ibcmd_restructure_engine::restructure::{bootstrap::BootstrapProfile, plan::NameAllocation};
+use ibcmd_restructure::service_cache::{CACHE_ORDER, SI_VERSIONS, configuration_rows};
+use ibcmd_restructure_engine::{
+    restructure::{bootstrap::BootstrapProfile, plan::NameAllocation},
+    si,
+};
 use uuid::Uuid;
 
 use super::{
@@ -12,7 +15,9 @@ use super::{
     check::{Rows, check_change_with_lifecycle},
     same_backend,
 };
-use crate::snapshot::{ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp};
+use crate::snapshot::{
+    ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
+};
 
 /// Only backend readers in this crate construct the facts. A configuration
 /// fingerprint is not evidence that application/registration tables were read.
@@ -202,6 +207,9 @@ pub fn plan_change(
         super::display::publish(&mut output, changes, now)?;
     }
     super::help_props::publish(&mut output, &staged, context.profile, now)?;
+    if structural.is_none() {
+        publish_cache_epoch(&source.params, &mut output.params, now)?;
+    }
     let help =
         super::help_search::plan_master_invalidation(source, &active, &staged, context.profile)?;
     super::merge_services(&mut output.files, &help, now)?;
@@ -219,6 +227,44 @@ pub fn plan_change(
         warnings,
         structural,
     })
+}
+
+/// The complete ordinary service epoch is distinct from the payload edits
+/// above. Use the exact preimage's version map, preserving its wire spelling;
+/// every earlier per-cache version becomes obsolete in the new epoch.
+fn publish_cache_epoch(
+    source: &[StoredRow],
+    output: &mut Vec<StoredRow>,
+    now: &StoredTimestamp,
+) -> Result<()> {
+    let original = logical_stored_row("Params", source, SI_VERSIONS)?
+        .context("service epoch preimage missing")?;
+    let composed = logical_stored_row("Params", output, SI_VERSIONS)?
+        .context("composed service epoch missing")?;
+    si::validate_cache_versions(&composed)?;
+    let new_map = si::renew_cache_versions(&original)?;
+    for &name in CACHE_ORDER {
+        // plan_change has already validated the complete source groups and
+        // validates the full output before publication. Avoid reassembling
+        // each large unchanged service solely to check its presence.
+        let present = |rows: &[StoredRow]| {
+            rows.iter()
+                .any(|r| r.part == 0 && r.name.eq_ignore_ascii_case(name))
+        };
+        ensure!(
+            present(source) && present(output),
+            "service epoch is missing known cache {name}"
+        );
+    }
+    for row in output.iter_mut().filter(|r| {
+        CACHE_ORDER
+            .iter()
+            .any(|name| r.name.eq_ignore_ascii_case(name))
+    }) {
+        row.creation = now.clone();
+        row.modified = now.clone();
+    }
+    super::structural::replace(output, SI_VERSIONS, &new_map, false, now)
 }
 
 fn replace_mobile(rows: &mut Vec<StoredRow>, bytes: &[u8], now: &StoredTimestamp) -> Result<()> {
@@ -249,4 +295,61 @@ fn replace_mobile(rows: &mut Vec<StoredRow>, bytes: &[u8], now: &StoredTimestamp
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_epoch_preserves_cache_payload_and_unrelated_physical_rows() {
+        let old = StoredTimestamp::File([1; 7]);
+        let now = StoredTimestamp::File([2; 7]);
+        let row = |name: &str, bytes: Vec<u8>| StoredRow {
+            name: name.into(),
+            part: 0,
+            creation: old.clone(),
+            modified: old.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        };
+        let mut map = format!("\u{feff}{{0,{}", CACHE_ORDER.len());
+        let mut source = Vec::new();
+        for (at, name) in CACHE_ORDER.iter().enumerate() {
+            map.push_str(&format!(
+                ",\"{name}\",{}",
+                Uuid::from_u128(100 + at as u128)
+            ));
+            source.push(row(name, vec![at as u8]));
+        }
+        map.push('}');
+        source.push(row(SI_VERSIONS, map.into_bytes()));
+        source.push(row("opaque-platform.ui", vec![0xaa]));
+        let mut output = source.clone();
+        // Simulate a prior service payload edit. It stays in the new epoch.
+        output[0].bytes[0] = 0xfd;
+        publish_cache_epoch(&source, &mut output, &now).unwrap();
+        assert_eq!(output[0].bytes, [0xfd]);
+        for &name in CACHE_ORDER {
+            let before = source.iter().find(|r| r.name == name).unwrap();
+            let after = output.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(after.creation, now);
+            assert_eq!(after.modified, now);
+            if name != CACHE_ORDER[0] {
+                assert_eq!(before.bytes, after.bytes);
+            }
+        }
+        let after_versions = output.iter().find(|r| r.name == SI_VERSIONS).unwrap();
+        assert_eq!(after_versions.creation, old);
+        assert_eq!(after_versions.modified, now);
+        assert!(si::validate_cache_versions(&after_versions.bytes).is_ok());
+        assert_ne!(
+            after_versions.bytes,
+            source.iter().find(|r| r.name == SI_VERSIONS).unwrap().bytes
+        );
+        assert!(output.contains(source.last().unwrap()));
+        output.retain(|row| row.name != CACHE_ORDER[1]);
+        assert!(publish_cache_epoch(&source, &mut output, &now).is_err());
+    }
 }
