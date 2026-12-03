@@ -515,4 +515,67 @@ mod tests {
         let error = cf_stage_rows(&damaged).unwrap_err().to_string();
         assert!(error.contains("element version"), "{error}");
     }
+
+    #[test]
+    fn cf_load_converts_archived_versions_counter_to_complete_database_inventory() {
+        use ibcmd_restructure::configuration_service::{
+            inflate_complete_row, parse_versions_plain,
+        };
+        const ROOT: &str = "11111111-1111-4111-8111-111111111111";
+        const FIRST: &str = "22222222-2222-4222-8222-222222222222";
+        const LAST: &str = "33333333-3333-4333-8333-333333333333";
+        const GENERATION: &str = "44444444-4444-4444-8444-444444444444";
+        const VERSION: &str = "55555555-5555-4555-8555-555555555555";
+        const NIL: &str = "00000000-0000-0000-0000-000000000000";
+        let dir = scratch("archive-versions");
+        let small = |text: &str| deflate(text.as_bytes(), Compression::default());
+        let plain = format!(
+            "\u{feff}{{1,2,\"\",{GENERATION},\"{FIRST}\",{VERSION},\"{LAST}\",{VERSION},\"{ROOT}\",{VERSION}}}"
+        );
+        let entries = [
+            ("root", small(&format!("{{2,{ROOT},}}"))),
+            ("version", small("{{216,0,{80327,0}}}")),
+            ("versions", small(&plain)),
+            (FIRST, small("{}")),
+            (LAST, small("{}")),
+            (ROOT, small("{}")),
+        ];
+        let document = Format15Document::new(
+            6,
+            entries
+                .iter()
+                .map(|(name, bytes)| Format15Element::named(name, Some(bytes.clone())))
+                .collect(),
+        );
+        let cf = dir.join("archive.cf");
+        fs::write(&cf, write_format15_to_vec(&document).unwrap()).unwrap();
+        // Archived rows are retained as evidence; the database conversion is
+        // the common live load path, before staging any backend's rows.
+        let archived = cf_stage_rows(&cf).unwrap();
+        assert!(parse_versions_plain(plain.as_bytes()).is_err());
+        let staged = cf_load_rows(&cf).unwrap();
+        for (a, b) in archived.iter().zip(&staged) {
+            assert_eq!(a.file_name, b.file_name);
+            if a.file_name != "versions" {
+                assert_eq!(a.blob, b.blob);
+            }
+        }
+        let row = staged
+            .iter()
+            .find(|row| row.file_name == "versions")
+            .unwrap();
+        let parsed = parse_versions_plain(&inflate_complete_row(&row.blob).unwrap()).unwrap();
+        assert_eq!(parsed.generation, GENERATION);
+        parsed
+            .validate_exact_inventory(&staged.iter().map(|row| row.file_name.clone()).collect())
+            .unwrap();
+        assert_eq!(parsed.entries[FIRST], VERSION);
+        assert_eq!(parsed.entries[LAST], NIL);
+        assert_eq!(parsed.entries[ROOT], NIL);
+        assert_eq!(parsed.entries["root"], NIL);
+        assert_eq!(parsed.entries["version"], NIL);
+        assert_ne!(parsed.entries["versions"], NIL);
+        assert_ne!(parsed.entries["versions"], GENERATION);
+        assert_eq!(cf_stage_rows(&cf).unwrap(), archived);
+    }
 }
