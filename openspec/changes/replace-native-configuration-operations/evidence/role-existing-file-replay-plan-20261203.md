@@ -103,3 +103,39 @@ profile is not reported as matrix acceptance. A read-only preflight on
 The selected run was eligible at that instant, not executed. Check the
 current free space and re-run preflight with the sealed candidate before
 execution; measure the other profile separately or run both when eligible.
+
+## Actual own File replay — 8.3.27.2214
+
+The exact sealed candidate `a2c42bd410c496ccb47fe6fdaa5464f0979be95f`
+(dirty=false, SHA-256
+`574f5a3ca27d009975b80bb72e5ff3628c80f26bc57decede2443d3e4b9edd2e`)
+passed the selected 8.3.27.2214 run. Local immutable manifest:
+`existing-role-rights-file-v2-a2c42bd41-de08d88e/manifest.json`, SHA-256
+`c7725863e3037e424edbbb4b71120854ec657a146a7d0e629257e67baba76613`.
+Replay script SHA-256
+`e9e8d6df2ae477bb258ae64d09f1268d5e4650d44fc09b39f87bb4722259d8da`.
+All nine own snapshot/export/import/apply/readback/repeat commands exited 0.
+The retained receipt records `all_required_profiles=false` and
+`strict_pass=true` for the single case.
+
+| Invariant | Result |
+| --- | --- |
+| Native raw Rights plaintext (new donor) | exact `da58a059b0f3c53e4e2115c527b2c85c512b1d5c7014d11121b0552eedb8d60c` |
+| Canonical own export of native new donor | exact `cb13fb61e056bb03b95623c7a8d4ad06bd1d8a6e90e435e3813772da1a8ca652` |
+| Typed source-to-canonical receipt | all XML/plaintext/canonical hashes matched |
+| All staged Config parts and headers promoted | exact; ConfigSave empty |
+| DBSchema + SI/DBNames payloads | exact DBSchema, 17/17 SI/DBNames |
+| Unrelated Config payloads, Params/Files, nonservice data and license rows | unchanged |
+| Ordinary service epoch | 16 fresh SI IDs; fresh mobile head, prior history retained |
+| Complete output source inventory | 47 files; no missing/extra; only intended Rights differs from authored edit before canonicalization (excluding derived generation info) |
+| Repeat apply including stored data | byte-identical |
+| Frozen donor and edited-source integrity | passed |
+
+Only the independently native-created first-apply donors provide the raw
+oracle. Native **existing** membership/security transitions and same-stage
+comparison, live SQL, and the exact 8.5.1.1529 donor replay remain open; the
+own generated regression already covers the two runtime profiles. After the
+27 run, read-only 85 preflight had 16,168,935,424 free bytes against the
+unchanged 16,106,127,360 reserve plus 63,170,934 selected estimated peak.
+It correctly refused eligibility by 362,870 bytes. No second case was
+started and no native executable was used by this candidate replay.
