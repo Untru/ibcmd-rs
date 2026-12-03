@@ -147,6 +147,14 @@ pub fn infobase_help(program: &str) -> String {
             extension info --name=<name>
                 Информация об одном расширении по точному имени из того же реестра.
 
+            extension update --name=<name>
+                Атомарное изменение параметров активного локального расширения;
+                подготовленные и неизвестные состояния отклоняются без записи.
+                --active=<yes|no> --safe-mode=<yes|no>
+                --security-profile-name=<name> --unsafe-action-protection=<yes|no>
+                --used-in-distributed-infobase=<yes|no>
+                --scope=infobase (смена на data-separation не поддерживается)
+
             repair
                 Восстановление измеренных состояний основной конфигурации
                 File, PostgreSQL и MSSQLServer без платформы; незавершенное первое создание поколения
@@ -496,7 +504,6 @@ mod tests {
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension create",
-            "ibcmd infobase config extension update",
             "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
@@ -507,6 +514,7 @@ mod tests {
         assert!(help.contains("extension info --name=<name>"));
         assert!(!help.contains("ibcmd infobase config extension list"));
         assert!(!help.contains("ibcmd infobase config extension info"));
+        assert!(!help.contains("ibcmd infobase config extension update"));
         // create is served: described with its options, not listed as refused
         assert!(!help.contains("ibcmd infobase create"));
         for word in [

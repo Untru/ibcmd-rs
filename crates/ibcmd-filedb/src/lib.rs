@@ -48,7 +48,9 @@ use std::path::{Path, PathBuf};
 pub use config::ConfigRow;
 pub use descr::{Field, FieldKind, IndexDefinition, IndexField, Table, TableDefinition};
 pub use error::{Error, Result};
-pub use extensions::ExtensionRegistryRow;
+pub use extensions::{
+    ExtensionRegistryRow, ExtensionRegistryWriteEntry, ExtensionRegistryWriteSnapshot,
+};
 pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
 pub use read_limits::ReadLimits;
@@ -569,6 +571,12 @@ impl WriteSession {
             .get(table)
             .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
         general::read(&mut self.pager(&self.file)?, table)
+    }
+
+    /// Exact active registry with native record generation and complete
+    /// physical row preimage, through this unchanged writer lock.
+    pub fn extension_registry_write_snapshot(&mut self) -> Result<ExtensionRegistryWriteSnapshot> {
+        extensions::read_write_snapshot(&mut self.pager(&self.file)?, &self.tables, self.collation)
     }
 
     /// Validate existing general indexes through the descriptor holding the lock.

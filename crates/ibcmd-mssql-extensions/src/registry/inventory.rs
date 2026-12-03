@@ -105,17 +105,15 @@ fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
-/// `None` means the requested exact name is absent. An empty list is
-/// `Some("")`. Validate the entire input before rendering any visible bytes.
-pub fn render_native_registry(
-    mut entries: Vec<NativeRegistryEntry>,
-    exact_name: Option<&str>,
-    windows: bool,
-) -> Result<Option<String>, RegistryInventoryError> {
+/// Reject ambiguous identities, exact names and same-purpose ordering slots
+/// before reading or modifying a selected registry entry.
+pub fn validate_native_registry_inventory(
+    entries: &[NativeRegistryEntry],
+) -> Result<(), RegistryInventoryError> {
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut orders = BTreeSet::new();
-    for entry in &entries {
+    for entry in entries {
         if !ids.insert(entry.id)
             || !names.insert(&entry.name)
             || !orders.insert((entry.purpose, entry.order))
@@ -125,7 +123,17 @@ pub fn render_native_registry(
             ));
         }
     }
-    drop(names);
+    Ok(())
+}
+
+/// `None` means the requested exact name is absent. An empty list is
+/// `Some("")`. Validate the entire input before rendering any visible bytes.
+pub fn render_native_registry(
+    mut entries: Vec<NativeRegistryEntry>,
+    exact_name: Option<&str>,
+    windows: bool,
+) -> Result<Option<String>, RegistryInventoryError> {
+    validate_native_registry_inventory(&entries)?;
     entries.sort_by_key(|entry| (entry.purpose, entry.order));
     if let Some(name) = exact_name {
         entries.retain(|entry| entry.name == name);

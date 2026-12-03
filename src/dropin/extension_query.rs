@@ -108,7 +108,7 @@ fn read(common: &Common) -> Result<Vec<NativeRegistryEntry>> {
 
 /// Bound the actual wire envelopes and scalar widths, not CAS bodies. Row
 /// count uses checked allocation rather than silently truncating the result.
-fn reserve_entries(
+pub(super) fn reserve_entries(
     count: i64,
     max_name: i64,
     max_blob: i64,
@@ -175,7 +175,7 @@ fn mssql(sql: &SqlExec, database: &str) -> Result<Vec<NativeRegistryEntry>> {
     result.context("extension inventory did not read a held SQL snapshot")
 }
 
-fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
+pub(super) fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
     let mut seen = BTreeSet::new();
     session.read_rows("SELECT OBJECT_NAME(c.object_id),CONVERT(bigint,c.column_id),c.name,t.name,CONVERT(bigint,c.max_length),CONVERT(bigint,c.precision),CONVERT(bigint,c.scale),CONVERT(bigint,CASE WHEN c.is_nullable=0 AND c.is_computed=0 AND c.is_identity=0 AND c.is_sparse=0 AND c.is_hidden=0 AND c.is_filestream=0 AND c.generated_always_type=0 AND c.user_type_id=c.system_type_id AND t.is_user_defined=0 THEN 1 ELSE 0 END) FROM sys.columns c JOIN sys.types t ON t.user_type_id=c.user_type_id WHERE c.object_id IN (OBJECT_ID(N'dbo._ExtensionsInfo',N'U'),OBJECT_ID(N'dbo._ExtensionsInfoNGS',N'U'))", &[], &mut |row| {
         ensure!(row.values.len()==8, "invalid extension registry catalog result");
@@ -233,7 +233,7 @@ fn postgres(target: &PgTarget) -> Result<Vec<NativeRegistryEntry>> {
     })
 }
 
-fn postgres_layout(connection: &mut PgConnection) -> Result<()> {
+pub(super) fn postgres_layout(connection: &mut PgConnection) -> Result<()> {
     let mut admitted = None;
     connection.query("SELECT count(*)=2 AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) OR inhrelid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass)) FROM pg_catalog.pg_class WHERE oid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) AND relkind='r' AND NOT relrowsecurity AND NOT relforcerowsecurity", &mut |row| {
         ensure!(row.len()==1 && admitted.is_none(), "invalid extension registry admission result");
@@ -259,16 +259,16 @@ fn postgres_layout(connection: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-fn pg_text(row: &[Option<Vec<u8>>], column: usize) -> Result<&str> {
+pub(super) fn pg_text(row: &[Option<Vec<u8>>], column: usize) -> Result<&str> {
     let bytes = row
         .get(column)
         .and_then(Option::as_deref)
         .context("missing extension registry field")?;
     Ok(std::str::from_utf8(bytes)?)
 }
-fn pg_number(row: &[Option<Vec<u8>>], column: usize) -> Result<i64> {
+pub(super) fn pg_number(row: &[Option<Vec<u8>>], column: usize) -> Result<i64> {
     Ok(pg_text(row, column)?.parse()?)
 }
-fn pg_binary(row: &[Option<Vec<u8>>], column: usize) -> Result<Vec<u8>> {
+pub(super) fn pg_binary(row: &[Option<Vec<u8>>], column: usize) -> Result<Vec<u8>> {
     Ok(decode_bytea(pg_text(row, column)?.as_bytes())?)
 }

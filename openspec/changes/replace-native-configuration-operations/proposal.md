@@ -28,5 +28,8 @@ recovery states; extension routes also require the external `rac` program.
 - Add local read-only `config extension list` and `info --name` using the
   existing extension registry model and protected File/SQL snapshots. These
   commands report the active registry, not the prepared extension XML.
+- Add guarded local `config extension update` for the measured active
+  registry property transitions, keeping its CAS graph and unrelated rows
+  intact. SQL live acceptance and unclassified generation modes remain open.
 - Preserve release boundaries, baselines and all mandatory checks. A refusal
   remains a refusal, not a completed independence requirement.

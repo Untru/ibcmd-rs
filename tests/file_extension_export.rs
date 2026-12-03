@@ -81,6 +81,153 @@ fn named_extensions_match_native_in_active_and_prepared_states() {
 }
 
 #[test]
+fn extension_property_update_is_atomic_and_preserves_every_other_file_row() {
+    use ibcmd_filedb::{Cell, FileDb, Row};
+    use ibcmd_mssql_extensions::registry::decode_extension_zipped_info;
+    let lab = setup("property-update", "applied");
+    let image = lab.0.join("1Cv8.1CD");
+    let original = fs::read(&image).unwrap();
+    let capture = || {
+        let mut db = FileDb::open(&lab.0).unwrap();
+        let tables = db.tables().map(|t| t.name.clone()).collect::<Vec<_>>();
+        tables
+            .into_iter()
+            .map(|name| {
+                let rows = db.rows(&name).unwrap();
+                (name, rows)
+            })
+            .collect::<BTreeMap<String, Vec<Row>>>()
+    };
+    let before = capture();
+    let query = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env("PATH", "")
+            .args([
+                "infobase",
+                "config",
+                "extension",
+                "update",
+                "--name=ТестРасширение",
+            ])
+            .args(extra)
+            .arg(format!("--db-path={}", lab.0.display()))
+            .output()
+            .unwrap()
+    };
+    let flags = [
+        "--active=no",
+        "--safe-mode=no",
+        "--unsafe-action-protection=no",
+        "--security-profile-name=ТестПрофиль",
+        "--used-in-distributed-infobase=yes",
+    ];
+    let result = query(&flags);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let after = capture();
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>()
+    );
+    for (name, rows) in &before {
+        if name != "_EXTENSIONSINFO" {
+            assert_eq!(rows, &after[name], "{name}");
+        }
+    }
+    let rows_before = &before["_EXTENSIONSINFO"];
+    let rows_after = &after["_EXTENSIONSINFO"];
+    for (old, new) in rows_before.iter().zip(rows_after) {
+        let [
+            _,
+            _,
+            Cell::String(name),
+            _,
+            _,
+            _,
+            Cell::Binary(blob),
+            _,
+            _,
+            Cell::RowVersion(previous),
+        ] = old.as_slice()
+        else {
+            panic!("fixture registry shape")
+        };
+        if name != "ТестРасширение" {
+            assert_eq!(old, new);
+            continue;
+        }
+        let [
+            _,
+            _,
+            _,
+            Cell::DateTime(clock),
+            _,
+            _,
+            Cell::Binary(updated),
+            _,
+            Cell::Bool(distributed),
+            Cell::RowVersion(version),
+        ] = new.as_slice()
+        else {
+            panic!("postimage registry shape")
+        };
+        assert_eq!(clock.0, [0; 7]);
+        assert!(*distributed);
+        let old_info = decode_extension_zipped_info(blob).unwrap();
+        let new_info = decode_extension_zipped_info(updated).unwrap();
+        assert_eq!(old_info.active_cas_root, new_info.active_cas_root);
+        assert_eq!(old_info.version, new_info.version);
+        assert!(!new_info.active && !new_info.safe_mode && !new_info.unsafe_action_protection);
+        assert_eq!(new_info.security_profile_name, "ТестПрофиль");
+        assert_eq!(&previous[..8], &version[..8]);
+        assert_ne!(previous, version);
+        let previous_counter = u32::from_le_bytes(previous[8..12].try_into().unwrap());
+        assert_eq!(&updated[27..31], &previous_counter.to_be_bytes());
+    }
+    assert_eq!(
+        fs::read(lab.0.join("1Cv8.1CD.ibcmd-rs.bak")).unwrap(),
+        original
+    );
+    let post = fs::read(&image).unwrap();
+    let repeat = query(&flags);
+    assert!(
+        repeat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeat.stderr)
+    );
+    assert_eq!(fs::read(&image).unwrap(), post);
+    for refused in [
+        vec!["--scope=data-separation"],
+        vec!["--active=maybe"],
+        vec!["--active=yes", "--active=no"],
+    ] {
+        let result = query(&refused);
+        assert!(!result.status.success());
+        assert_eq!(fs::read(&image).unwrap(), post);
+    }
+    let pending = setup("property-update-pending", "mixed");
+    let bytes = fs::read(pending.0.join("1Cv8.1CD")).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args([
+            "infobase",
+            "config",
+            "extension",
+            "update",
+            "--name=ТестРасширение",
+            "--active=no",
+        ])
+        .arg(format!("--db-path={}", pending.0.display()))
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read(pending.0.join("1Cv8.1CD")).unwrap(), bytes);
+}
+
+#[test]
 fn native_registry_queries_report_active_digest_in_prepared_and_applied_states() {
     // Exact native stdout on the already committed clean-room snapshots.
     let entry = |name: &str, hash: &str| {

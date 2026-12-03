@@ -59,7 +59,9 @@
   named security-profile mutations, exact native physical epoch transitions,
   atomic File/PG/MSSQL protection and precommit readback. Prove current and
   rejected states without altering the CAS graph or licensing data.
-  See [design](design-extension-update.md).
+  See [design](design-extension-update.md) and
+  [measured update evidence](evidence/native-extension-update-20261203.md).
+  SQL live candidate replay and native repeat/profile-clear parity remain open.
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.

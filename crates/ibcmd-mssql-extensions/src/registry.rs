@@ -4,8 +4,14 @@ mod inventory;
 mod update;
 use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
 pub use ibcmd_schema::extension_registry::{ExtensionServiceIndexProfile, ExtensionServiceRole};
-pub use inventory::{NativeRegistryEntry, RegistryInventoryError, render_native_registry};
-pub use update::{RegistryPropertyUpdate, RegistryPropertyPlan, RegistryUpdateError, plan_registry_property_update};
+pub use inventory::{
+    NativeRegistryEntry, RegistryInventoryError, render_native_registry,
+    validate_native_registry_inventory,
+};
+pub use update::{
+    FileRegistryEpoch, RegistryPropertyPlan, RegistryPropertyUpdate, RegistryUpdateError,
+    file_registry_update_epoch, plan_registry_property_update,
+};
 pub fn empty_file_master_node(value: &str) -> bool {
     value == L::EMPTY_FILE_MASTER_NODE
 }

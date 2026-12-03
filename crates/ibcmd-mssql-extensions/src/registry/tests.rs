@@ -1,6 +1,6 @@
 use super::*;
 
-fn envelope(header: [u8; 3], utf16: bool) -> Vec<u8> {
+pub(super) fn envelope(header: [u8; 3], utf16: bool) -> Vec<u8> {
     let mut bytes = L::MAGIC.to_vec();
     bytes.extend([7; L::DIGEST_BYTES]);
     let mut body = vec![0; L::MIN_BODY_HEADER_BYTES];

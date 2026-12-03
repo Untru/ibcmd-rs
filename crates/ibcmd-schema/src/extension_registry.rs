@@ -234,6 +234,10 @@ impl ExtensionServiceIndexProfile {
 }
 
 impl ExtensionRegistryLayout {
+    /// Storage formats admitted by the two measured local update profiles.
+    pub fn supports_property_update_manifest(format: u32) -> bool {
+        matches!(format, 80_327 | 80_501)
+    }
     pub const EMPTY_FILE_MASTER_NODE: &'static str = "0:00000000000000000000000000000000";
     pub fn file_number(name: &str, value: u32) -> bool {
         match name {
@@ -261,6 +265,14 @@ impl ExtensionRegistryLayout {
     pub const MAGIC: [u8; 4] = [0x43, 0xc2, 0x9a, 0x14];
     pub const DIGEST_BYTES: usize = 20;
     pub const PREFIX_BYTES: usize = Self::MAGIC.len() + Self::DIGEST_BYTES;
+    /// Big-endian prior native rowversion, preceding safe-mode in the body.
+    pub const PRIOR_ROW_VERSION: std::ops::Range<usize> = 3..11;
+    /// File physical row version consists of creation and current halves,
+    /// each containing a little-endian records-object counter and ordinal.
+    pub const FILE_VERSION_HALF_BYTES: usize = 8;
+    pub const FILE_VERSION_COUNTER_BYTES: usize = 4;
+    pub const BOOL_FALSE: u8 = 0x81;
+    pub const BOOL_TRUE: u8 = 0x82;
     pub const SAFE_MODE: usize = 11;
     pub const SECURITY_PROFILE: usize = 12;
     pub const TRAILER_ACTIVE: usize = 0;

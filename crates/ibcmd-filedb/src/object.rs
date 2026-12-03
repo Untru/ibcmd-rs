@@ -43,6 +43,10 @@ impl Object {
         Self::INITIAL_COUNTER.wrapping_add(1)
     }
 
+    pub(crate) fn change_counter(&self) -> u32 {
+        self.counter
+    }
+
     /// Allocates an unwritten object; the first content rewrite owns generation one.
     pub(crate) fn allocate(pager: &mut Pager<'_>) -> Result<Self> {
         let mut object = Self {

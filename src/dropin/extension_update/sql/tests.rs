@@ -1,0 +1,580 @@
+use super::*;
+use crate::dropin::parse::Common;
+use crate::sql::{SqlRow, SqlValue};
+use ibcmd_mssql_extensions::{
+    mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
+    },
+    registry::RegistryPropertyUpdate,
+};
+use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as S;
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn fixture(profile: u32, epoch: Epoch) -> (RegistryRows, BTreeMap<String, Vec<CasPart>>) {
+    let configuration = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+    let content = crate::module_blob::deflate_raw(b"synthetic complete child payload").unwrap();
+    let manifest = generate_container_configinfo_manifest(
+        &ConfigInfoIdentity {
+            storage_format: profile,
+            configuration_id: configuration,
+            descriptor: b"opaque fixture descriptor".to_vec(),
+        },
+        &[ExtensionStageRow::new(
+            configuration.to_string(),
+            content.clone(),
+        )],
+    )
+    .unwrap();
+    let packed = crate::module_blob::deflate_raw(&manifest).unwrap();
+    let root = CasHash::for_packed_bytes(&packed);
+    let mut cas = BTreeMap::new();
+    for bytes in [packed, content] {
+        let name = CasHash::for_packed_bytes(&bytes).to_hex();
+        cas.insert(
+            name.clone(),
+            vec![CasPart {
+                name,
+                part: 0,
+                size: bytes.len() as u64,
+                attributes: 0,
+                bytes,
+            }],
+        );
+    }
+    let mut blob = L::MAGIC.to_vec();
+    blob.extend(root.as_bytes());
+    blob.extend(L::UNSAFE_ENABLED_HEADER);
+    blob.extend(1u64.to_be_bytes());
+    blob.extend([
+        L::BOOL_TRUE,
+        L::EMPTY_STRING_MARKER,
+        L::UTF8_MARKER,
+        1,
+        b'x',
+        L::EMPTY_STRING_MARKER,
+        L::BOOL_TRUE,
+        L::BOOL_TRUE,
+        0x20,
+    ]);
+    let rows = [([1; 16], "CoverageProbe", 1), ([2; 16], "OtherProbe", 2)]
+        .into_iter()
+        .map(|(id, name, order)| {
+            (
+                id,
+                RegistryRow {
+                    id,
+                    name: name.into(),
+                    order,
+                    purpose: 0,
+                    scope: 1,
+                    distributed: false,
+                    blob: blob.clone(),
+                    master: L::EMPTY_FILE_MASTER_NODE.into(),
+                    update_time: "2026-01-02T03:04:05".into(),
+                    epoch,
+                },
+            )
+        })
+        .collect();
+    (rows, cas)
+}
+
+fn request() -> ExtensionUpdateRequest {
+    ExtensionUpdateRequest {
+        common: Common::default(),
+        name: "CoverageProbe".into(),
+        properties: RegistryPropertyUpdate {
+            active: Some(false),
+            safe_mode: Some(false),
+            security_profile_name: Some("ТестПрофиль".into()),
+            used_in_distributed_infobase: Some(true),
+            ..Default::default()
+        },
+        scope: None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scenario {
+    Valid,
+    Pending,
+    Catalog,
+    CorruptCas,
+    PostimageDrift,
+    ShortUpdate,
+}
+
+fn sr(values: Vec<SqlValue>) -> SqlRow {
+    SqlRow {
+        result_set: 0,
+        values,
+    }
+}
+fn text(s: impl Into<String>) -> SqlValue {
+    SqlValue::Text(s.into())
+}
+fn binary(s: impl AsRef<[u8]>) -> SqlValue {
+    SqlValue::Binary(s.as_ref().to_vec())
+}
+
+struct MockMssql {
+    rows: RegistryRows,
+    cas: BTreeMap<String, Vec<CasPart>>,
+    scenario: Scenario,
+    updated: bool,
+}
+impl SqlSession for MockMssql {
+    fn read_rows(
+        &mut self,
+        q: &str,
+        params: &[SqlParam<'_>],
+        each: &mut dyn FnMut(SqlRow) -> Result<()>,
+    ) -> Result<()> {
+        use SqlValue::Int as I;
+        if q.starts_with("SELECT OBJECT_NAME(c.object_id)") {
+            for table in ["_ExtensionsInfo", "_ExtensionsInfoNGS"] {
+                for (n, (name, kind, width, precision, scale)) in
+                    S::MSSQL_REGISTRY_COLUMNS.iter().enumerate()
+                {
+                    each(sr(vec![
+                        text(table),
+                        I((n + 1) as i64),
+                        text(*name),
+                        text(*kind),
+                        I(if self.scenario == Scenario::Catalog {
+                            width + 1
+                        } else {
+                            *width
+                        }),
+                        I(*precision),
+                        I(*scale),
+                        I(1),
+                    ]))?;
+                }
+            }
+        } else if q.starts_with("SELECT CONVERT(bigint,CASE WHEN NOT EXISTS") {
+            each(sr(vec![I(i64::from(self.scenario != Scenario::Pending))]))?;
+        } else if q.starts_with("SELECT CONVERT(bigint,SchemaID)") {
+            each(sr(vec![
+                I(0),
+                I(crate::restructure::storage::STATUS_IDLE),
+                binary(crate::restructure::storage::EMPTY_GENERATION),
+                binary(crate::restructure::storage::EMPTY_GENERATION),
+                binary(crate::restructure::storage::EMPTY_GENERATION),
+            ]))?;
+        } else if q.starts_with("SELECT CONVERT(varbinary(max),SerializedData)") {
+            each(sr(vec![binary(
+                crate::restructure::storage::EMPTY_GENERATION,
+            )]))?;
+        } else if q.starts_with("SELECT CONVERT(bigint,Offset)") {
+            each(sr(vec![I(2000)]))?;
+        } else if q.starts_with("SELECT COUNT_BIG(*),COALESCE(MAX(DATALENGTH(_ExtName))") {
+            each(sr(vec![I(self.rows.len() as i64), I(40), I(200), I(68)]))?;
+        } else if q.starts_with("SELECT CONVERT(varbinary(max),_IDRRef)") {
+            for row in self.rows.values() {
+                let Epoch::Ms(epoch) = row.epoch else {
+                    unreachable!()
+                };
+                each(sr(vec![
+                    binary(row.id),
+                    text(&row.name),
+                    I(row.order),
+                    I(row.purpose),
+                    I(row.scope),
+                    binary([u8::from(row.distributed)]),
+                    binary(&row.blob),
+                    text(&row.master),
+                    text(&row.update_time),
+                    binary(epoch),
+                ]))?;
+            }
+        } else if q.starts_with("SELECT CONVERT(nvarchar(max),FileName)") {
+            let [SqlParam::Text(name)] = params else {
+                panic!("unbound CAS lookup")
+            };
+            if self.scenario != Scenario::CorruptCas {
+                for row in self.cas.get(*name).into_iter().flatten() {
+                    each(sr(vec![
+                        text(&row.name),
+                        I(i64::from(row.part)),
+                        I(row.size as i64),
+                        I(i64::from(row.attributes)),
+                        binary(&row.bytes),
+                    ]))?;
+                }
+            }
+        } else if q.starts_with("UPDATE dbo._ExtensionsInfo") {
+            assert!(q.contains("WHERE _IDRRef=@P1 AND _Version=@P2"));
+            let [
+                SqlParam::Binary(id),
+                SqlParam::Binary(version),
+                SqlParam::Binary(blob),
+                SqlParam::U8(distributed),
+                SqlParam::Text(date),
+            ] = params
+            else {
+                panic!("unbound registry update")
+            };
+            let row = self
+                .rows
+                .get_mut(&<[u8; 16]>::try_from(*id).unwrap())
+                .unwrap();
+            let Epoch::Ms(epoch) = row.epoch else {
+                unreachable!()
+            };
+            assert_eq!(epoch, *version);
+            assert_eq!(*date, "2001-01-01T00:00:00");
+            let expected = plan(&request(), &row.blob, epoch, row.distributed)?;
+            assert_eq!(expected.zipped_info, *blob);
+            assert_eq!(
+                u8::from(expected.used_in_distributed_infobase),
+                *distributed
+            );
+            self.updated = true;
+            if self.scenario != Scenario::ShortUpdate {
+                let next = 3u64.to_be_bytes();
+                row.blob = blob.to_vec();
+                row.distributed = *distributed == 1;
+                row.update_time = (*date).into();
+                row.epoch = Epoch::Ms(next);
+                if self.scenario == Scenario::PostimageDrift {
+                    self.rows.get_mut(&[2; 16]).unwrap().name = "Unexpected".into();
+                }
+                each(sr(vec![binary(next)]))?;
+            }
+        } else {
+            panic!("unexpected SQL Server extension update query: {q}")
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn mssql_precommit_rejects_drift_and_only_accepts_exact_postimage() {
+    let work = mssql_work("synthetic_test").unwrap();
+    for relation in MSSQL_RELATIONS {
+        assert!(work.contains(&format!("dbo.[{relation}]")));
+    }
+    assert!(work.contains("dbo.[_ExtensionsInfo] WITH (TABLOCKX,HOLDLOCK)"));
+    assert!(work.contains("sys.security_predicates") && work.contains("sys.triggers"));
+    for profile in [80327, 80501] {
+        for scenario in [
+            Scenario::Valid,
+            Scenario::Pending,
+            Scenario::Catalog,
+            Scenario::CorruptCas,
+            Scenario::PostimageDrift,
+            Scenario::ShortUpdate,
+        ] {
+            let (rows, cas) = fixture(profile, Epoch::Ms(2u64.to_be_bytes()));
+            let before = rows.clone();
+            let mut session = MockMssql {
+                rows,
+                cas,
+                scenario,
+                updated: false,
+            };
+            let result = ms_change(&mut session, &request());
+            assert_eq!(
+                result.is_ok(),
+                scenario == Scenario::Valid,
+                "{profile}/{scenario:?}: {result:?}"
+            );
+            assert_eq!(
+                session.updated,
+                matches!(
+                    scenario,
+                    Scenario::Valid | Scenario::PostimageDrift | Scenario::ShortUpdate
+                )
+            );
+            if scenario == Scenario::Valid {
+                assert_eq!(session.rows[&[2; 16]], before[&[2; 16]]);
+                assert_eq!(session.rows[&[1; 16]].epoch, Epoch::Ms(3u64.to_be_bytes()));
+            }
+        }
+    }
+}
+
+#[test]
+fn mssql_same_value_update_does_not_allocate_a_rowversion() {
+    let (rows, cas) = fixture(80327, Epoch::Ms(2u64.to_be_bytes()));
+    let before = rows.clone();
+    let mut session = MockMssql {
+        rows,
+        cas,
+        scenario: Scenario::Valid,
+        updated: false,
+    };
+    let mut req = request();
+    req.properties = RegistryPropertyUpdate {
+        active: Some(true),
+        ..Default::default()
+    };
+    ms_change(&mut session, &req).unwrap();
+    assert!(!session.updated);
+    assert_eq!(session.rows, before);
+}
+
+fn send(stream: &mut TcpStream, tag: u8, body: &[u8]) {
+    stream.write_all(&[tag]).unwrap();
+    stream
+        .write_all(&((body.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(body).unwrap();
+}
+fn wire_row(stream: &mut TcpStream, values: &[&str]) {
+    let mut body = (values.len() as u16).to_be_bytes().to_vec();
+    for value in values {
+        body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        body.extend_from_slice(value.as_bytes());
+    }
+    send(stream, b'D', &body);
+}
+
+fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<String>, RegistryRows) {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("extension PG listener: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut start = [0; 4];
+    stream.read_exact(&mut start).unwrap();
+    let mut startup = vec![0; u32::from_be_bytes(start) as usize - 4];
+    stream.read_exact(&mut startup).unwrap();
+    send(&mut stream, b'R', &0u32.to_be_bytes());
+    send(&mut stream, b'Z', b"I");
+    let (mut rows, cas) = fixture(profile, Epoch::Pg(2));
+    let original = rows.clone();
+    let mut queries = Vec::new();
+    loop {
+        let mut head = [0; 5];
+        match stream.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => panic!("extension PG wire read: {e}"),
+        };
+        let mut body = vec![0; u32::from_be_bytes(head[1..].try_into().unwrap()) as usize - 4];
+        stream.read_exact(&mut body).unwrap();
+        if head[0] == b'X' {
+            break;
+        }
+        assert_eq!(head[0], b'Q');
+        let query = String::from_utf8(body[..body.len() - 1].to_vec()).unwrap();
+        let mut tag = "SELECT 1";
+        if query == "BEGIN ISOLATION LEVEL REPEATABLE READ" {
+            tag = "BEGIN";
+        } else if query.starts_with("SET LOCAL") {
+            tag = "SET";
+        } else if query.starts_with("LOCK TABLE") {
+            tag = "LOCK TABLE";
+        } else if query.starts_with("SELECT count(*)=12") {
+            wire_row(
+                &mut stream,
+                &[if scenario == Scenario::Catalog {
+                    "f"
+                } else {
+                    "t"
+                }],
+            );
+        } else if query.starts_with("SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger")
+            || query.starts_with("SELECT count(*)=2 AND NOT EXISTS")
+        {
+            wire_row(&mut stream, &["t"]);
+        } else if query.starts_with("SELECT c.relname::text,a.attnum") {
+            for table in ["_extensionsinfo", "_extensionsinfongs"] {
+                for (n, (name, ns, kind, width)) in S::POSTGRES_REGISTRY_COLUMNS.iter().enumerate()
+                {
+                    wire_row(
+                        &mut stream,
+                        &[
+                            table,
+                            &(n + 1).to_string(),
+                            name,
+                            ns,
+                            kind,
+                            &width.to_string(),
+                            "1",
+                        ],
+                    );
+                }
+            }
+        } else if query
+            .starts_with("SELECT NOT EXISTS(SELECT 1 FROM ONLY public._extensionsinfongs")
+        {
+            wire_row(
+                &mut stream,
+                &[if scenario == Scenario::Pending {
+                    "f"
+                } else {
+                    "t"
+                }],
+            );
+        } else if query.starts_with("SELECT schemaid::bigint") {
+            let empty = hex(crate::restructure::storage::EMPTY_GENERATION);
+            wire_row(&mut stream, &["0", "100", &empty, &empty, &empty]);
+        } else if query.starts_with("SELECT encode(serializeddata,'hex')") {
+            wire_row(
+                &mut stream,
+                &[&hex(crate::restructure::storage::EMPTY_GENERATION)],
+            );
+        } else if query.starts_with("SELECT count(*),coalesce(max(octet_length") {
+            wire_row(&mut stream, &["2", "32", "200", "34"]);
+        } else if query.starts_with("SELECT encode(_idrref,'hex')") {
+            for row in rows.values() {
+                let Epoch::Pg(epoch) = row.epoch else {
+                    unreachable!()
+                };
+                wire_row(
+                    &mut stream,
+                    &[
+                        &hex(&row.id),
+                        &row.name,
+                        &row.order.to_string(),
+                        &row.purpose.to_string(),
+                        &row.scope.to_string(),
+                        if row.distributed { "t" } else { "f" },
+                        &hex(&row.blob),
+                        &row.master,
+                        &row.update_time,
+                        &epoch.to_string(),
+                    ],
+                );
+            }
+        } else if query.starts_with("SELECT filename::text,partno::bigint") {
+            let name = query
+                .split("WHERE filename='")
+                .nth(1)
+                .unwrap()
+                .split('\'')
+                .next()
+                .unwrap();
+            if scenario != Scenario::CorruptCas {
+                for row in cas.get(name).into_iter().flatten() {
+                    wire_row(
+                        &mut stream,
+                        &[
+                            &row.name,
+                            &row.part.to_string(),
+                            &row.size.to_string(),
+                            &row.attributes.to_string(),
+                            &hex(&row.bytes),
+                        ],
+                    );
+                }
+            }
+        } else if query.starts_with("UPDATE ONLY public._extensionsinfo") {
+            let selected = rows.get_mut(&[1; 16]).unwrap();
+            let expected = plan(&request(), &selected.blob, 2u64.to_be_bytes(), false).unwrap();
+            assert!(query.contains(&format!("decode('{}','hex')", hex(&expected.zipped_info))));
+            assert!(query.contains(&format!(
+                "WHERE _idrref=decode('{}','hex') AND _version=2",
+                hex(&[1; 16])
+            )));
+            assert!(query.contains("_version=3"));
+            if scenario == Scenario::ShortUpdate {
+                tag = "UPDATE 0";
+            } else {
+                tag = "UPDATE 1";
+                selected.blob = expected.zipped_info;
+                selected.distributed = true;
+                selected.update_time = "0001-01-01 00:00:00".into();
+                selected.epoch = Epoch::Pg(3);
+                if scenario == Scenario::PostimageDrift {
+                    rows.get_mut(&[2; 16]).unwrap().name = "Unexpected".into();
+                }
+            }
+        } else if query == "COMMIT" {
+            tag = "COMMIT";
+        } else if query == "ROLLBACK" {
+            tag = "ROLLBACK";
+            rows = original.clone();
+        } else {
+            panic!("unexpected PostgreSQL extension update query: {query}");
+        }
+        let mut completion = tag.as_bytes().to_vec();
+        completion.push(0);
+        send(&mut stream, b'C', &completion);
+        send(
+            &mut stream,
+            b'Z',
+            if matches!(query.as_str(), "COMMIT" | "ROLLBACK") {
+                b"I"
+            } else {
+                b"T"
+            },
+        );
+        queries.push(query);
+    }
+    (queries, rows)
+}
+
+#[test]
+fn postgres_wire_commits_exact_postimage_and_rolls_back_invalid_state() {
+    for profile in [80327, 80501] {
+        for scenario in [
+            Scenario::Valid,
+            Scenario::Pending,
+            Scenario::Catalog,
+            Scenario::CorruptCas,
+            Scenario::PostimageDrift,
+            Scenario::ShortUpdate,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let worker = thread::spawn(move || mock_pg(listener, profile, scenario));
+            let target = PgTarget::new(&addr, "synthetic", Some("synthetic"), None).unwrap();
+            let result = postgres(&target, &request());
+            let (queries, rows) = worker.join().unwrap();
+            assert_eq!(
+                result.is_ok(),
+                scenario == Scenario::Valid,
+                "{profile}/{scenario:?}: {result:?}"
+            );
+            assert!(queries[0].starts_with("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+            assert!(queries[1].contains("row_security=off"));
+            assert!(queries[2].contains("ACCESS EXCLUSIVE MODE NOWAIT"));
+            let (original, _) = fixture(profile, Epoch::Pg(2));
+            if scenario == Scenario::Valid {
+                assert_eq!(queries.last().unwrap(), "COMMIT");
+                assert_eq!(rows[&[2; 16]], original[&[2; 16]]);
+                assert_eq!(rows[&[1; 16]].epoch, Epoch::Pg(3));
+            } else {
+                assert_eq!(queries.last().unwrap(), "ROLLBACK");
+                assert_eq!(rows, original);
+            }
+        }
+    }
+}
+
+#[test]
+fn postgres_same_value_update_does_not_execute_update() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let worker = thread::spawn(move || mock_pg(listener, 80501, Scenario::Valid));
+    let target = PgTarget::new(&addr, "synthetic", Some("synthetic"), None).unwrap();
+    let mut req = request();
+    req.properties = RegistryPropertyUpdate {
+        active: Some(true),
+        ..Default::default()
+    };
+    postgres(&target, &req).unwrap();
+    let (queries, rows) = worker.join().unwrap();
+    assert!(!queries.iter().any(|q| q.starts_with("UPDATE")));
+    assert_eq!(queries.last().unwrap(), "COMMIT");
+    assert_eq!(rows, fixture(80501, Epoch::Pg(2)).0);
+}
