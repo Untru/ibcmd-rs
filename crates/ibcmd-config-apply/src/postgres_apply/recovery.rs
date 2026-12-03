@@ -101,6 +101,8 @@ struct Manifest {
     /// stage and typed schema must reproduce this complete vector on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initial_rows: Option<Vec<InitialTableRows>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    existing_initial_rows: Option<Vec<InitialTableRows>>,
     /// Clock and generation needed to replan the generated Node identities.
     /// Both are bound to the exact live configuration postimage at recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +114,7 @@ const PUBLICATION_FORMAT: &str = "ibcmd-postgres-publication-recovery-v2";
 const RESIDENT_FORMAT: &str = "ibcmd-postgres-retained-recovery-v3";
 const SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v1";
 const NODE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v2";
+const CORE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v3";
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -244,11 +247,12 @@ pub(super) fn save(
         .collect::<Result<_>>()?;
     pack.file.sync_all()?;
     let seeded = !plan.initial_rows().is_empty();
-    let node_seed_parameters = needs_node_parameters(plan.initial_rows())
+    let core_seeded = !plan.existing_initial_rows().is_empty();
+    let node_seed_parameters = (needs_node_parameters(plan.initial_rows()) || core_seeded)
         .then(|| NodeSeedParameters::from_snapshot(plan.output()))
         .transpose()?;
     ensure!(
-        !seeded
+        !(seeded || core_seeded)
             || (source.validate()?.is_first_application()
                 && structural.is_none()
                 && populated.is_none()),
@@ -261,6 +265,8 @@ pub(super) fn save(
     let manifest = Manifest {
         format: if populated.is_some() {
             RESIDENT_FORMAT
+        } else if core_seeded {
+            CORE_SEEDED_FIRST_FORMAT
         } else if node_seed_parameters.is_some() {
             NODE_SEEDED_FIRST_FORMAT
         } else if seeded {
@@ -293,6 +299,7 @@ pub(super) fn save(
         structural: structural.map(|plan| plan.recovery.clone()),
         populated: populated.map(|plan| plan.recovery.clone()),
         initial_rows: seeded.then(|| plan.initial_rows().to_vec()),
+        existing_initial_rows: core_seeded.then(|| plan.existing_initial_rows().to_vec()),
         node_seed_parameters,
     };
     // A recovery directory is complete only when this file exists and all
@@ -318,6 +325,7 @@ pub(super) struct Recovery {
     pub structural: Option<empty::Recovery>,
     pub populated: Option<populated::Recovery>,
     pub initial_rows: Vec<InitialTableRows>,
+    pub existing_initial_rows: Vec<InitialTableRows>,
     node_seed_parameters: Option<NodeSeedParameters>,
 }
 
@@ -390,15 +398,24 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     let legacy = manifest.format == LEGACY_FIRST_FORMAT;
     let resident = manifest.format == RESIDENT_FORMAT;
-    let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT;
-    let seeded = manifest.format == SEEDED_FIRST_FORMAT || node_seeded;
+    let core_seeded = manifest.format == CORE_SEEDED_FIRST_FORMAT;
+    let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT || core_seeded;
+    let seeded = if core_seeded {
+        manifest.initial_rows.is_some()
+    } else {
+        manifest.format == SEEDED_FIRST_FORMAT || node_seeded
+    };
     ensure!(
-        legacy || resident || seeded || manifest.format == PUBLICATION_FORMAT,
+        legacy || resident || seeded || core_seeded || manifest.format == PUBLICATION_FORMAT,
         "unsupported PostgreSQL recovery format"
     );
     ensure!(
         manifest.initial_rows.is_some() == seeded,
         "initial record proof does not match PostgreSQL recovery format"
+    );
+    ensure!(
+        manifest.existing_initial_rows.is_some() == core_seeded,
+        "existing core record proof does not match PostgreSQL recovery format"
     );
     ensure!(
         manifest.node_seed_parameters.is_some() == node_seeded,
@@ -450,7 +467,8 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     ensure!(
         resident == manifest.populated.is_some()
             && !(manifest.populated.is_some() && manifest.structural.is_some())
-            && !(seeded && (manifest.populated.is_some() || manifest.structural.is_some())),
+            && !((seeded || core_seeded)
+                && (manifest.populated.is_some() || manifest.structural.is_some())),
         "recovery physical strategy differs from format"
     );
     if let Some(populated) = &manifest.populated {
@@ -466,10 +484,20 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         )?;
     }
     let initial_rows = manifest.initial_rows.unwrap_or_default();
+    let existing_initial_rows = manifest.existing_initial_rows.unwrap_or_default();
     ensure!(
-        needs_node_parameters(&initial_rows) == node_seeded,
+        (needs_node_parameters(&initial_rows) || core_seeded) == node_seeded,
         "Node seed rows differ from recovery version"
     );
+    ibcmd_restructure::initial::validate_existing_initial_tables(
+        &source.published_schema,
+        &existing_initial_rows,
+    )?;
+    ensure!(
+        !core_seeded || !existing_initial_rows.is_empty(),
+        "missing existing core seed proof"
+    );
+    super::physical::seed_preimages(&manifest.preserved, &existing_initial_rows)?;
     if source.validate()?.is_first_application() {
         validate_first_record_proof(
             &source,
@@ -477,11 +505,12 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
             manifest.physical_context.as_ref(),
             &initial_rows,
             seeded,
+            core_seeded.then_some(existing_initial_rows.as_slice()),
             manifest.node_seed_parameters.as_ref(),
         )?;
     } else {
         ensure!(
-            !seeded && initial_rows.is_empty(),
+            !seeded && !core_seeded && initial_rows.is_empty() && existing_initial_rows.is_empty(),
             "initial records require a first-only recovery source"
         );
     }
@@ -563,6 +592,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         structural: manifest.structural,
         populated: manifest.populated,
         initial_rows,
+        existing_initial_rows,
         node_seed_parameters: manifest.node_seed_parameters,
     })
 }
@@ -606,6 +636,7 @@ fn validate_first_record_proof(
     context: Option<&PhysicalContext>,
     rows: &[InitialTableRows],
     seeded: bool,
+    existing_rows: Option<&[InitialTableRows]>,
     node_parameters: Option<&NodeSeedParameters>,
 ) -> Result<()> {
     let mut options = BootstrapOptions {
@@ -624,7 +655,11 @@ fn validate_first_record_proof(
     let now = current_clock.as_ref().unwrap_or(staged_clock);
     let plan = crate::portable::plan_first(source, &options, now)?;
     require_record_proof(plan.initial_rows(), rows, seeded)?;
-    if seeded {
+    if let Some(existing_rows) = existing_rows {
+        require_record_proof(plan.existing_initial_rows(), existing_rows, true)?;
+        ibcmd_restructure::initial::validate_existing_initial_tables(output_schema, existing_rows)?;
+    }
+    if seeded || existing_rows.is_some() {
         validate_initial_tables(plan.created_tables(), rows)?;
         ensure!(
             plan.output().published_schema == output_schema,

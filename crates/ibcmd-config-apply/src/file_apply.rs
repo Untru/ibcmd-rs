@@ -220,6 +220,28 @@ fn apply_plan_guarded(
             tables::initial_records(definition, plan.initial_rows_for(&definition.name))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut existing_records = Vec::new();
+    for group in plan.existing_initial_rows() {
+        let definition = tables::definition(
+            &ibcmd_restructure::schema::DbSchema::parse(&output.published_schema)?,
+            group.definition(),
+        )?;
+        let actual = session
+            .table(group.table())
+            .context("File initial core seed table is absent")?;
+        ensure!(
+            actual.fields == definition.fields && actual.indexes == definition.indexes,
+            "File existing core seed definition differs from the measured schema"
+        );
+        ensure!(
+            session.rows(group.table())?.is_empty(),
+            "File initial core seed preimage is not empty"
+        );
+        existing_records.push((
+            definition.name.clone(),
+            tables::initial_records(&definition, Some(group))?,
+        ));
+    }
     let mut mutations = vec![
         Mutation::Config {
             table: "CONFIG",
@@ -256,6 +278,9 @@ fn apply_plan_guarded(
     }
     if let Some(application) = &application {
         mutations.extend(application.mutations());
+    }
+    for (table, rows) in &existing_records {
+        mutations.push(Mutation::Rows { table, rows });
     }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());

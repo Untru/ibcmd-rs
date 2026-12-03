@@ -112,6 +112,17 @@ impl PhysicalContext {
         self.verify_transition(connection, created, &[])
     }
 
+    pub(super) fn verify_seeds(
+        &self,
+        connection: &mut PgConnection,
+        groups: &[ibcmd_restructure::initial::InitialTableRows],
+    ) -> Result<()> {
+        physical::verify_metadata(
+            connection,
+            &physical::seed_preimages(&self.preserved, groups)?,
+        )
+    }
+
     pub(super) fn verify_transition(
         &self,
         connection: &mut PgConnection,

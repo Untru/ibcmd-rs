@@ -547,6 +547,18 @@ fn render_mode(
     assert_exclusive(&mut sql, options);
     layout::assert_row_state(&mut sql, offset);
     sql.push_str(&layout.guard_sql());
+    // Existing core seed targets have a different mutation contract from
+    // generated relations. Lock and prove their empty preimage before DDL.
+    for group in plan.existing_initial_rows() {
+        assert_initial_records(
+            &mut sql,
+            group.definition(),
+            None,
+            false,
+            None,
+            offset.unwrap_or(0),
+        )?;
+    }
     for table in plan.created_tables() {
         identifier(&table.name)?;
         for column in &table.columns {
@@ -574,6 +586,9 @@ fn render_mode(
             insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
         }
     }
+    for group in plan.existing_initial_rows() {
+        insert_initial_records(&mut sql, group, offset.unwrap_or(0))?;
+    }
     let output = plan.output();
     let now = output
         .active
@@ -588,6 +603,16 @@ fn render_mode(
             &mut sql,
             table,
             plan.initial_rows_for(&table.name),
+            false,
+            None,
+            offset.unwrap_or(0),
+        )?;
+    }
+    for group in plan.existing_initial_rows() {
+        assert_initial_records(
+            &mut sql,
+            group.definition(),
+            Some(group),
             false,
             None,
             offset.unwrap_or(0),

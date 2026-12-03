@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 use ibcmd_restructure::configuration_service::inflate_complete_row;
-use ibcmd_restructure::initial::{InitialDateTime, InitialTableRows, validate_initial_tables};
+use ibcmd_restructure::initial::{
+    InitialDateTime, InitialTableRows, validate_existing_initial_tables, validate_initial_tables,
+};
 use ibcmd_restructure::service_cache::configuration_rows;
 use ibcmd_restructure_engine::restructure::{
     bootstrap::{self, BootstrapInput, BootstrapOptions, ServiceRow},
@@ -41,6 +43,7 @@ pub struct PublicationPlan {
     output: ConfigurationSnapshot,
     created_tables: Vec<PhysicalTable>,
     initial_rows: Vec<InitialTableRows>,
+    existing_initial_rows: Vec<InitialTableRows>,
     preserved_platform_state: Vec<&'static str>,
     generation: Uuid,
     context: Option<String>,
@@ -60,6 +63,11 @@ impl PublicationPlan {
     }
     pub fn initial_rows(&self) -> &[InitialTableRows] {
         &self.initial_rows
+    }
+
+    /// First-only seeds of existing core relations, never part of DDL.
+    pub fn existing_initial_rows(&self) -> &[InitialTableRows] {
+        &self.existing_initial_rows
     }
 
     /// Exact record group for a created relation; absence means it starts empty.
@@ -170,6 +178,18 @@ pub fn plan_first(
         clock,
     )?;
     validate_initial_tables(&bootstrap.created_tables, &bootstrap.initial_rows)?;
+    validate_existing_initial_tables(&source.published_schema, &bootstrap.existing_initial_rows)?;
+    validate_existing_initial_tables(
+        &bootstrap.schema.to_text(),
+        &bootstrap.existing_initial_rows,
+    )?;
+    ensure!(
+        bootstrap.existing_initial_rows.iter().all(|group| bootstrap
+            .created_tables
+            .iter()
+            .all(|table| !table.name.eq_ignore_ascii_case(group.table()))),
+        "existing core seed cannot be created or replaced"
+    );
     let mut output = source.clone();
     output.active = std::mem::take(&mut output.staged);
     output
@@ -202,6 +222,7 @@ pub fn plan_first(
         output,
         created_tables: bootstrap.created_tables,
         initial_rows: bootstrap.initial_rows,
+        existing_initial_rows: bootstrap.existing_initial_rows,
         preserved_platform_state: bootstrap.preserved_platform_state,
         generation,
         context: None,

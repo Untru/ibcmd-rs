@@ -76,7 +76,17 @@ pub(super) fn seal(
     restore.push_str(&first.layout.guard_sql());
     // Acquire the complete generated relation lockset before the full catalog
     // comparison, and before the first service/application DELETE or DROP.
-    let mut sorted = names.iter().collect::<Vec<_>>();
+    let mut sorted = names
+        .iter()
+        .map(String::as_str)
+        .chain(
+            first
+                .publication
+                .existing_initial_rows()
+                .iter()
+                .map(|group| group.table()),
+        )
+        .collect::<Vec<_>>();
     sorted.sort();
     restore.push_str("DECLARE @ibcmd_recovery_touch bigint;\n");
     for name in sorted {
@@ -98,6 +108,16 @@ pub(super) fn seal(
             first.offset.unwrap_or(0),
         )?;
     }
+    for group in first.publication.existing_initial_rows() {
+        assert_initial_records(
+            &mut restore,
+            group.definition(),
+            Some(group),
+            true,
+            None,
+            first.offset.unwrap_or(0),
+        )?;
+    }
     for (table, rows) in [
         ("Config", &first.source.active),
         ("ConfigSave", &first.source.staged),
@@ -110,6 +130,17 @@ pub(super) fn seal(
     schema(&mut restore, &first.source);
     for table in first.publication.created_tables().iter().rev() {
         writeln!(restore, "DROP TABLE dbo.{};", table.name).unwrap();
+    }
+    for group in first.publication.existing_initial_rows() {
+        writeln!(restore, "DELETE FROM dbo.{};", group.table())?;
+        assert_initial_records(
+            &mut restore,
+            group.definition(),
+            None,
+            true,
+            None,
+            first.offset.unwrap_or(0),
+        )?;
     }
     assert_snapshot(&mut restore, &first.source)?;
     finish(&mut restore, false);

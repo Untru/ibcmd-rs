@@ -99,7 +99,7 @@ fn predefined_websocket_clients_seed_existing_core_relation() {
             profile,
             ..options()
         };
-        let input = member_source_input(
+        let mut input = member_source_input(
             profile,
             false,
             None,
@@ -109,6 +109,22 @@ fn predefined_websocket_clients_seed_existing_core_relation() {
                 ..Default::default()
             },
         );
+        // Minimal generated core schema projection; unlike application
+        // fixtures it is present in every measured empty native infobase.
+        input.schema = concat!(
+            r#"{0,{1,{"WebSocketClients","N",3,"",{8,"#,
+            r#"{"ID",0,{1,{"B",16,0,"",0}},"",0},"#,
+            r#"{"WSCKey",0,{1,{"S",2147483748,0,"",0}},"",0},"#,
+            r#"{"MetadataID",0,{1,{"B",16,0,"",0}},"",0},"#,
+            r#"{"ServerURL",0,{1,{"S",2147483903,0,"",0}},"",0},"#,
+            r#"{"Predefined",0,{1,{"L",0,0,"",0}},"",0},"#,
+            r#"{"ConnectionParameters",0,{1,{"B",2147483648,0,"",0}},"",0},"#,
+            r#"{"IBUserName",1,{1,{"S",2147483748,0,"",0}},"",0},"#,
+            r#"{"AutoConnect",0,{1,{"L",0,0,"",0}},"",0}"#,
+            r#"},{0},{0},1,"S",{0},{0},"",0,0}}}"#,
+        )
+        .as_bytes()
+        .to_vec();
         let seed = plan(&input, &opts).unwrap();
         assert!(
             !seed
@@ -152,6 +168,8 @@ fn predefined_websocket_clients_seed_existing_core_relation() {
             };
             assert!(identities.insert(id));
             assert_ne!(id, [0; 16]);
+            assert_eq!(id[8] >> 4, 4, "native instance UUID version");
+            assert_eq!(id[0] >> 6, 2, "native instance UUID variant");
             let metadata = Uuid::parse_str(uuid).unwrap();
             assert_eq!(
                 row[2],
@@ -166,6 +184,23 @@ fn predefined_websocket_clients_seed_existing_core_relation() {
         assert_eq!(
             seed.existing_initial_rows,
             plan(&input, &opts).unwrap().existing_initial_rows
+        );
+        let next = BootstrapOptions {
+            mobile_generation: Uuid::new_v4(),
+            ..opts.clone()
+        };
+        assert_ne!(
+            seed.existing_initial_rows,
+            plan(&input, &next).unwrap().existing_initial_rows
+        );
+        let mut altered = input.clone();
+        altered.schema = String::from_utf8(altered.schema)
+            .unwrap()
+            .replace(r#""IBUserName",1"#, r#""IBUserName",0"#)
+            .into_bytes();
+        assert!(
+            plan(&altered, &opts).is_err(),
+            "must refuse altered core schema before publication"
         );
     }
 }
