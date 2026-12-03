@@ -14,7 +14,8 @@ native XML export ([source intake evidence](existing-role-source-intake-20261203
 The default command is a read-only preflight. Supply the existing lab root,
 sealed typed Role receipt helper, and the two immutable canonical XML
 witnesses. Use `--execute` only after a freshly sealed own product commit
-is available and the preflight reserves enough space for both profiles:
+is available and the preflight reserves enough space for the selected profiles
+(both by default):
 
 ```powershell
 python -B tools/replay-existing-role-rights.py `
@@ -26,6 +27,8 @@ python -B tools/replay-existing-role-rights.py `
 
 # To run after space recovery (same arguments, plus):
 # --binary $sealedProduct --commit $fullCommit --binary-sha256 $productSha --execute
+# To run one exact profile while retaining the same reserve, add:
+# --profile 8.3.27.2214
 ```
 
 This requires the existing frozen donor manifests, reader and original RED
@@ -71,8 +74,32 @@ for both profiles and a separate serial temporary peak margin.
 
 Dry-run log SHA-256
 `DBB6D2DA88E2D12A6002740DFCDEDD93B669941FE23374269DF0C10930EC5491`.
-The actual run refuses before creating any directory if the combined
+The actual run refuses before creating any directory if the selected
 estimate would cross the 15 GiB reserve, and rechecks remaining reserve
 before each command. No native process, candidate infobase mutation or F
 laboratory output was created by this preflight. Actual integrated CLI
 acceptance remains a subsequent measurement.
+
+## Profile selection preflight
+
+The optional repeatable `--profile` flag allows the two exact profiles to
+be measured in independent immutable runs without lowering the reserve or
+changing any of the per-profile assertions. Duplicate selections are refused;
+the default is still the full two-profile matrix. The receipt explicitly
+records both `selected_profiles` and `all_required_profiles` so one completed
+profile is not reported as matrix acceptance. A read-only preflight on
+2026-12-03 with `--profile 8.3.27.2214` measured:
+
+| Value | Bytes |
+| --- | ---: |
+| Free at dry-run | 16,178,667,520 |
+| Mandatory F reserve | 16,106,127,360 |
+| Selected retained allowance | 30,783,610 |
+| Serial temporary peak allowance | 32,374,784 |
+| Selected estimated peak | 63,158,394 |
+| Margin after selected estimate | 9,381,766 |
+| Margin with default two profiles | -21,414,384 |
+
+The selected run was eligible at that instant, not executed. Check the
+current free space and re-run preflight with the sealed candidate before
+execution; measure the other profile separately or run both when eligible.

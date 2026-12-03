@@ -207,6 +207,10 @@ and `verify-change` / `review-change` to each integrated increment.
   profiles; the [exact File donor replay](evidence/role-existing-file-replay-plan-20261203.md)
   is prepared but needs its disk reserve. Native existing membership changes
   remain open in [the Role structural matrix](evidence/role-structural-oracle-plan-20261203.md).
+  Existing ScheduledJob lifecycle remains open: exact independent native
+  first controls isolate the descriptor and runtime-instance differences.
+  [Existing job oracle scope](evidence/existing-scheduled-job-oracle-scope-20261203.md)
+  binds the next same-stage measurement, including user-edited runtime data.
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.

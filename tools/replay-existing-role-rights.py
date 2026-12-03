@@ -178,8 +178,10 @@ def preflight(args):
     helper = args.role_receipt.resolve(strict=True)
     require(sha(helper) == args.role_receipt_sha256.lower() == ROLE_RECEIPT_SHA, 'typed receipt helper hash mismatch')
     canonical = {PROFILES[0]: args.canonical27.resolve(strict=True), PROFILES[1]: args.canonical85.resolve(strict=True)}
+    requested = tuple(args.profile or PROFILES)
+    require(len(requested) == len(set(requested)), 'duplicate requested profile')
     plans, retained, transient = [], 0, 0
-    for profile in PROFILES:
+    for profile in requested:
         old, before = frozen_control(old_root, profile, 'rights-role', OLD_MANIFEST)
         new, after = frozen_control(new_root, profile, 'role-restrictions', NEW_MANIFEST)
         a, b = before['source'], after['source']
@@ -201,7 +203,7 @@ def preflight(args):
         source = max(tree_bytes(old / 'source'), tree_bytes(new / 'source'))
         # Conservative planning allowance, not a measured peak: base plus
         # backups and retained snapshots/logs/exports; peak temporary copies
-        # budgeted separately because the two cases run serially.
+        # budgeted separately because the selected cases run serially.
         case_retained = 5 * db + 6 * rows + 6 * source + 8 * MIB
         case_transient = 4 * db + 16 * MIB
         retained += case_retained
@@ -212,7 +214,8 @@ def preflight(args):
                       'retained_budget': case_retained, 'transient_budget': case_transient})
     free = shutil.disk_usage(lab).free
     estimate = retained + transient
-    disk = {'free_bytes': free, 'required_reserve_bytes': RESERVE, 'estimated_retained_both_bytes': retained,
+    disk = {'free_bytes': free, 'required_reserve_bytes': RESERVE, 'selected_profiles': list(requested),
+            'all_required_profiles': set(requested) == set(PROFILES), 'estimated_retained_selected_bytes': retained,
             'estimated_peak_temporary_bytes': transient, 'estimated_total_peak_bytes': estimate,
             'margin_after_estimate_bytes': free - RESERVE - estimate, 'eligible': free >= RESERVE + estimate,
             'profiles': [{k: p[k] for k in ('profile', 'db_bytes', 'snapshot_bytes', 'source_bytes', 'retained_budget', 'transient_budget')} for p in plans]}
@@ -380,6 +383,7 @@ def main():
     parser.add_argument('--role-receipt-sha256', required=True)
     parser.add_argument('--canonical27', type=Path, required=True)
     parser.add_argument('--canonical85', type=Path, required=True)
+    parser.add_argument('--profile', choices=PROFILES, action='append', help='select one or both exact profiles; default both, each selected profile retains the same reserve')
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--commit')
     parser.add_argument('--binary-sha256')
@@ -388,7 +392,7 @@ def main():
     lab, reader, helper, plans, disk = preflight(args)
     if not args.execute:
         return 0
-    require(disk['eligible'], 'F: reserve plus estimated combined two-profile peak is insufficient')
+    require(disk['eligible'], 'F: reserve plus estimated selected-profile peak is insufficient')
     require(args.binary and args.commit and args.binary_sha256, '--execute requires sealed binary, full commit and SHA-256')
     binary = args.binary.resolve(strict=True)
     require(sha(binary) == args.binary_sha256.lower(), 'sealed candidate SHA mismatch')
