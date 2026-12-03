@@ -3,8 +3,9 @@
 //! These are inputs to the native GUID-map iteration, not the serialized
 //! class order. Hash iteration does not have a unique inverse. This matching
 //! class history reproduces all 190 earlier native controls, all four full
-//! Coverage inventories, and 24 additional composed chart/service/task
-//! controls. Owners within each phase retain registry order.
+//! Coverage inventories, 24 additional composed chart/service/task
+//! controls, and two mixed physical HelpProps controls. Owners within each
+//! phase retain registry order.
 
 /// Types registered in the initial TypIndex map, including tabular sections.
 pub const TYPE_INDEX_CLASS_ORDER: &[&str] = &[
@@ -12,15 +13,16 @@ pub const TYPE_INDEX_CLASS_ORDER: &[&str] = &[
     "932159f9-95b2-4e76-a8dd-8849fe5c5ded", // Catalog.TabularSection
     "061d872a-5787-460e-95ac-ed74ea3a3e84", // Document
     "21c53e09-8950-4b5e-a6a0-1054f1bbc274", // Document.TabularSection
-    // New mixed sequence/register/chart controls distinguish the adjacent
-    // insertion phases without changing the previous 194 native inventories.
     crate::sequence::CLASS,
-    crate::information_register::CLASS,
-    crate::document_journal::CLASS,
     "631b75a0-29e2-11d6-a3c7-0050bae0a776", // Report
     "b077d780-29e2-11d6-a3c7-0050bae0a776", // Report.TabularSection
     "bf845118-327b-4682-b5c6-285d2a0eb296", // DataProcessor
     "2bcef0d1-0981-11d6-b9b8-0050bae0a95d", // DataProcessor.TabularSection
+    // The mixed physical-owner controls distinguish the ninth-key growth
+    // phase from the earlier register/sequence-only inventories. Retain the
+    // IR/journal adjacency for the existing mixed planner regression.
+    crate::information_register::CLASS,
+    crate::document_journal::CLASS,
     crate::accumulation_register::CLASS,
     "f6a80749-5ad7-400b-8519-39dc5dff2542", // Enum
     "0195e80c-b157-11d4-9435-004095e12fc7", // Constant
