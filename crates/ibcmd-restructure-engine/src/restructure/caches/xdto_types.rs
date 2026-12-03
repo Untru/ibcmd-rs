@@ -297,6 +297,16 @@ impl XdtoModel {
         objects: &[InitialObject<'_>],
         enumerations: &[InitialEnumeration<'_>],
     ) -> Result<Self> {
+        Self::initial_objects_with_deferred_references(objects, enumerations, &[])
+    }
+
+    /// Calculation charts publish reference types after enum values, but
+    /// their object/standard-row blocks only after constant value types.
+    pub(crate) fn initial_objects_with_deferred_references(
+        objects: &[InitialObject<'_>],
+        enumerations: &[InitialEnumeration<'_>],
+        deferred: &[InitialObject<'_>],
+    ) -> Result<Self> {
         let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
         let close = "\t</package>";
         let at = model
@@ -319,11 +329,30 @@ impl XdtoModel {
             );
             types.push_str(&enumeration_block(enumeration)?);
         }
+        for object in deferred {
+            ensure!(
+                seen.insert(format!("{}.{}", object.family.object(), object.name)),
+                "duplicate deferred initial XDTO object"
+            );
+            types.push_str(&reference_line(object.family, object.name));
+        }
         for object in objects {
             types.push_str(&object_block(object));
         }
         model.xml.insert_str(at, &types);
         Ok(model)
+    }
+
+    pub(crate) fn append_deferred_initial_object(
+        &mut self,
+        definition: &InitialObject<'_>,
+    ) -> Result<()> {
+        let at = self
+            .xml
+            .find("\t</package>")
+            .context("initial XDTO model has no package end")?;
+        self.xml.insert_str(at, &object_block(definition));
+        Ok(())
     }
 
     /// Native emits constant value-manager and empty value-key object types
@@ -844,6 +873,7 @@ pub enum Family {
     Catalog,
     Document,
     ExchangePlan,
+    CalculationChart,
 }
 
 impl Family {
@@ -852,6 +882,7 @@ impl Family {
             Family::Catalog => "CatalogRef",
             Family::Document => "DocumentRef",
             Family::ExchangePlan => "ExchangePlanRef",
+            Family::CalculationChart => "ChartOfCalculationTypesRef",
         }
     }
 
@@ -860,6 +891,7 @@ impl Family {
             Family::Catalog => "CatalogObject",
             Family::Document => "DocumentObject",
             Family::ExchangePlan => "ExchangePlanObject",
+            Family::CalculationChart => "ChartOfCalculationTypesObject",
         }
     }
 
@@ -868,8 +900,128 @@ impl Family {
             Family::Catalog => "CatalogTabularSectionRow",
             Family::Document => "DocumentTabularSectionRow",
             Family::ExchangePlan => "ExchangePlanTabularSectionRow",
+            Family::CalculationChart => "ChartOfCalculationTypesTabularSectionRow",
         }
     }
+}
+
+pub(crate) fn calculation_chart_xdto(
+    name: &str,
+    action: bool,
+    mut attributes: Vec<String>,
+) -> Result<InitialObject<'_>> {
+    let reference_type = format!("ChartOfCalculationTypesRef.{name}");
+    ensure!(
+        is_ncname(&reference_type),
+        "invalid calculation chart XDTO identity"
+    );
+    let mut standard_lines = vec![
+        reference_property("Ref", &reference_type, false),
+        primitive_property("DeletionMark", "xs:boolean", false),
+        primitive_property("Code", "xs:string", false),
+        primitive_property("Description", "xs:string", false),
+    ];
+    if action {
+        standard_lines.push(primitive_property(
+            "ActionPeriodIsBasic",
+            "xs:boolean",
+            false,
+        ));
+    }
+    standard_lines.push(primitive_property("PredefinedDataName", "xs:string", true));
+    let mut section_blocks = Vec::new();
+    for (prefix, typed) in [
+        ("LeadingCalculationTypes", false),
+        ("DisplacingCalculationTypes", true),
+    ] {
+        if typed && !action {
+            continue;
+        }
+        let row_type = format!("{prefix}Row.{name}");
+        attributes.push(collection_property_line(prefix, &row_type, 99999));
+        let calculation_type = if typed {
+            reference_property("CalculationType", &reference_type, false)
+        } else {
+            nillable_property("CalculationType", false)
+        };
+        section_blocks.push(native_named_object_block(
+            &row_type,
+            &[
+                calculation_type,
+                primitive_property("Predefined", "xs:boolean", false),
+            ],
+        ));
+    }
+    Ok(InitialObject {
+        family: Family::CalculationChart,
+        name,
+        standard_lines,
+        attribute_lines: attributes,
+        section_blocks,
+    })
+}
+
+fn native_named_object_block(name: &str, properties: &[String]) -> String {
+    let name = escape_xml_text(name);
+    format!(
+        "\t\t<objectType name=\"{name}\">\r\n{}\t\t</objectType>\r\n",
+        properties.concat()
+    )
+}
+
+pub(crate) fn calculation_register_xdto(
+    model: &mut XdtoModel,
+    name: &str,
+    recorder: &str,
+    chart: &str,
+    base_period: bool,
+    shared: &[String],
+) -> Result<()> {
+    let recorder_type = format!("DocumentRef.{recorder}");
+    let chart_type = format!("ChartOfCalculationTypesRef.{chart}");
+    ensure!(
+        is_ncname(&recorder_type)
+            && is_ncname(&chart_type)
+            && is_ncname(&format!("CalculationRegisterRecord.{name}")),
+        "invalid calculation register XDTO identity"
+    );
+    let recorder = reference_property("Recorder", &recorder_type, false);
+    let mut properties = vec![
+        recorder.clone(),
+        primitive_property("Active", "xs:boolean", false),
+        primitive_property("RegistrationPeriod", "xs:dateTime", false),
+        reference_property("CalculationType", &chart_type, false),
+        primitive_property("ReversingEntry", "xs:boolean", false),
+    ];
+    if base_period {
+        properties.extend([
+            primitive_property("BegOfBasePeriod", "xs:dateTime", false),
+            primitive_property("EndOfBasePeriod", "xs:dateTime", false),
+        ]);
+    }
+    properties.extend_from_slice(shared);
+    let mut text =
+        native_named_object_block(&format!("CalculationRegisterRecord.{name}"), &properties);
+    text.push_str(&native_named_object_block(
+        &format!("CalculationRegisterRecordSet.{name}"),
+        &[
+            format!("\t\t\t<property xmlns:d4p1=\"{ENTERPRISE}\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n"),
+            collection_property_line("Record", &format!("CalculationRegisterRecord.{name}"), 999999999),
+        ],
+    ));
+    text.push_str(&native_named_object_block(
+        &format!("CalculationRegisterRecordKey.{name}"),
+        &[
+            recorder,
+            primitive_property("LineNumber", "xs:decimal", false),
+        ],
+    ));
+    let at = model
+        .xml
+        .find("\t</package>")
+        .context("initial XDTO model has no package end")?;
+    model.xml.insert_str(at, &text);
+    Ok(())
 }
 
 /// The property line of a tabular section in its owner's object type.
@@ -880,11 +1032,18 @@ pub fn section_property_line(
     line_number_length: LineNumberLength,
 ) -> String {
     let row = family.row();
-    let owner = escape_xml_text(owner);
-    let section = escape_xml_text(section);
+    collection_property_line(
+        section,
+        &format!("{row}.{owner}.{section}"),
+        line_number_length.max_rows(),
+    )
+}
+
+fn collection_property_line(name: &str, type_name: &str, maximum: u32) -> String {
+    let name = escape_xml_text(name);
+    let type_name = escape_xml_text(type_name);
     format!(
-        "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{section}\" type=\"d4p1:{row}.{owner}.{section}\" lowerBound=\"0\" upperBound=\"{maximum}\"/>\r\n",
-        maximum = line_number_length.max_rows()
+        "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{name}\" type=\"d4p1:{type_name}\" lowerBound=\"0\" upperBound=\"{maximum}\"/>\r\n"
     )
 }
 
@@ -896,14 +1055,7 @@ pub fn section_row_block(
     row_lines: &[String],
 ) -> String {
     let row = family.row();
-    let owner = escape_xml_text(owner);
-    let section = escape_xml_text(section);
-    let mut block = format!("\t\t<objectType name=\"{row}.{owner}.{section}\">\r\n");
-    for line in row_lines {
-        block.push_str(line);
-    }
-    block.push_str("\t\t</objectType>\r\n");
-    block
+    native_named_object_block(&format!("{row}.{owner}.{section}"), row_lines)
 }
 
 /// `<property name="<name>" type="<type>"[ lowerBound="0"]/>` at the indent of an object type.
@@ -916,6 +1068,12 @@ pub fn primitive_property(name: &str, xsd_type: &str, lower_bound_zero: bool) ->
         ""
     };
     format!("\t\t\t<property name=\"{name}\" type=\"{xsd_type}\"{lower}/>\r\n")
+}
+
+fn nillable_property(name: &str, nullable: bool) -> String {
+    let name = escape_xml_text(name);
+    let lower = if nullable { " lowerBound=\"0\"" } else { "" };
+    format!("\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n")
 }
 
 /// A property of a type of the configuration (`CatalogRef.X`, `EnumRef.Y`).
@@ -1025,10 +1183,7 @@ pub fn attribute_property(
         if items.len() < 3 {
             bail!("the pattern of {name} has no type");
         }
-        let name = escape_xml_text(name);
-        return Ok(format!(
-            "\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n"
-        ));
+        return Ok(nillable_property(name, nullable));
     };
     let fields = item.as_list().context("a pattern item is not a list")?;
     let tag = fields

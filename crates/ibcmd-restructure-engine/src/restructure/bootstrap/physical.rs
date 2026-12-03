@@ -62,6 +62,8 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub nonpersistent: &'a [super::nonpersistent::Nonpersistent],
     pub information_registers: &'a [super::information_registers::InformationRegister],
     pub accumulation_registers: &'a [super::accumulation_registers::AccumulationRegister],
+    pub calculation_charts: &'a [super::calculation_families::Chart],
+    pub calculation_registers: &'a [super::calculation_families::Register],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -173,6 +175,8 @@ pub(super) fn build(
         nonpersistent,
         information_registers,
         accumulation_registers,
+        calculation_charts,
+        calculation_registers,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -241,6 +245,12 @@ pub(super) fn build(
                             .any(|owner| owner.header.uuid == *id)
                         || accumulation_registers
                             .iter()
+                            .any(|owner| owner.header.uuid == *id)
+                        || calculation_charts
+                            .iter()
+                            .any(|owner| owner.facts.uuid == *id)
+                        || calculation_registers
+                            .iter()
                             .any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
@@ -257,12 +267,20 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.bind(&created, &common)?;
     }
+    for chart in calculation_charts {
+        chart.bind(&common)?;
+    }
+    for register in calculation_registers {
+        register.bind(calculation_charts, &created, &common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
+        && calculation_charts.is_empty()
+        && calculation_registers.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -415,6 +433,12 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || accumulation_registers
                     .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || calculation_charts
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid))
+                || calculation_registers
+                    .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
@@ -481,6 +505,12 @@ pub(super) fn build(
             |count, register| count.checked_add(register.allocation_count()?),
         )
         .context("initial accumulation register allocation overflow")?;
+    let calculation_allocations = calculation_charts
+        .iter()
+        .try_fold(calculation_registers.len(), |count, chart| {
+            count.checked_add(chart.allocation_count())
+        })
+        .context("initial calculation allocation count overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -518,6 +548,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
+        .and_then(|count| count.checked_add(calculation_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -544,6 +575,9 @@ pub(super) fn build(
             &enumeration.facts.uuid,
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
+    }
+    for chart in calculation_charts {
+        chart.allocate_main(&mut running)?;
     }
     // Native allocates one global parameter table at the catalog/document
     // boundary, not per source root. This also covers a missing catalog or
@@ -604,6 +638,12 @@ pub(super) fn build(
     }
     allocate_integration_services(integration_services, &mut running)?;
     allocate_bots(bots, &mut running)?;
+    for chart in calculation_charts {
+        chart.allocate_displacement(&mut running)?;
+    }
+    for register in calculation_registers {
+        register.allocate(&mut running)?;
+    }
     for exchange in exchange_plans {
         for attribute in &exchange.members.attributes {
             running.allocate(&attribute.uuid, "Fld")?;
@@ -757,10 +797,19 @@ pub(super) fn build(
         &mut table_names,
     )?;
     service.insert(rows::NAMES_TABLES, table_names.render());
+    // Calculation references are needed for physical/XDTO binding before
+    // the native final NamesTables phase, which follows FilterCriterion.
+    let mut context_names = table_names.clone();
+    for chart in calculation_charts {
+        chart.append_names(&running.names_after, &mut context_names)?;
+    }
+    for register in calculation_registers {
+        register.append_names(&running.names_after, &mut context_names)?;
+    }
     let inputs = Inputs {
         root_row: root_row.to_vec(),
         staged: image,
-        cache_rows: vec![(rows::NAMES_TABLES.to_owned(), table_names.render())],
+        cache_rows: vec![(rows::NAMES_TABLES.to_owned(), context_names.render())],
         ..Default::default()
     };
     let context = create::context(&inputs)?;
@@ -843,6 +892,24 @@ pub(super) fn build(
         &mut tables,
     )?;
     append_bot_queues(bots, &running.names_after, &mut schema, &mut tables)?;
+    for chart in calculation_charts {
+        chart.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for register in calculation_registers {
+        register.append_tables(
+            &running.names_after,
+            &context,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     let mut initial_rows = Vec::new();
     for exchange in exchange_plans {
         let number = running
@@ -951,7 +1018,7 @@ pub(super) fn build(
     let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
-    let refs = RefNames::build(&table_names);
+    let refs = RefNames::build(&context_names);
     let exchange_section = if !exchange_plans.is_empty() {
         service.insert(
             ibcmd_restructure::service_cache::CACHE_C77BC206,
@@ -1368,7 +1435,25 @@ pub(super) fn build(
         )?;
         service.insert(rows::NAMES_TABLES, table_names.render());
     }
+    if !calculation_charts.is_empty() || !calculation_registers.is_empty() {
+        for chart in calculation_charts {
+            chart.append_names(&running.names_after, &mut table_names)?;
+        }
+        for register in calculation_registers {
+            register.append_names(&running.names_after, &mut table_names)?;
+        }
+        service.insert(rows::NAMES_TABLES, table_names.render());
+    }
     super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+    super::calculation_families::append_caches(
+        calculation_charts,
+        calculation_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
     let index = ordered_type_index(sections)?;
     // Native inserts global type-pattern properties after the metadata walk.
     help.entries.extend(global_help);
@@ -1394,6 +1479,9 @@ pub(super) fn build(
         .flatten()
         .collect();
     for register in accumulation_registers {
+        register_owners.push(register.recorder_owner(&created)?);
+    }
+    for register in calculation_registers {
         register_owners.push(register.recorder_owner(&created)?);
     }
     let recorder_order = created
@@ -1425,7 +1513,12 @@ pub(super) fn build(
             values,
         })
         .collect::<Vec<_>>();
-    let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    let deferred = calculation_charts
+        .iter()
+        .map(|chart| chart.xdto(&context.common, &refs))
+        .collect::<Result<Vec<_>>>()?;
+    let mut model =
+        XdtoModel::initial_objects_with_deferred_references(&xdto, &enum_types, &deferred)?;
     for register in information_registers {
         register.append_xdto(&created, &context.refs, &refs, &context.common, &mut model)?;
     }
@@ -1436,6 +1529,18 @@ pub(super) fn build(
         sequence.append_xdto(&context.refs, &refs, &context.common, &mut model)?;
     }
     super::constants::append_xdto(constants, &context.refs, &refs, &mut model)?;
+    for chart in &deferred {
+        model.append_deferred_initial_object(chart)?;
+    }
+    for register in calculation_registers {
+        register.append_xdto(
+            calculation_charts,
+            &created,
+            &context.common,
+            &refs,
+            &mut model,
+        )?;
+    }
     service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {
         schema,

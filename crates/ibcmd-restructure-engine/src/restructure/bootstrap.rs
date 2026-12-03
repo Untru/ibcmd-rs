@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod accumulation_registers;
+mod calculation_families;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -342,6 +343,8 @@ pub fn plan_with_clock(
     let mut nonpersistent = Vec::new();
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
+    let mut calculation_charts = Vec::new();
+    let mut calculation_registers = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -498,6 +501,24 @@ pub fn plan_with_clock(
                         );
                         records.extend(register.records(&mut classes, &uuid)?);
                         accumulation_registers.push(register);
+                        continue;
+                    }
+                    if let Some(chart) = verified.calculation_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "calculation chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        calculation_charts.push(chart);
+                        continue;
+                    }
+                    if let Some(register) = verified.calculation_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "calculation register identity differs from staged owner"
+                        );
+                        records.push(register.record(&mut classes, &uuid)?);
+                        calculation_registers.push(register);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -824,6 +845,27 @@ pub fn plan_with_clock(
             );
         }
     }
+    for (id, identities) in calculation_charts
+        .iter()
+        .map(|c| (&c.facts.uuid, &c.generated_identities))
+        .chain(
+            calculation_registers
+                .iter()
+                .map(|r| (&r.header.uuid, &r.generated_identities)),
+        )
+    {
+        let owner = Uuid::parse_str(id)?;
+        for identity in identities {
+            ensure!(
+                !registry_identities.contains(identity)
+                    && !declared_identities.contains(identity)
+                    && initial_type_owners
+                        .get(identity)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial calculation generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -1024,6 +1066,8 @@ pub fn plan_with_clock(
             nonpersistent: &nonpersistent,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            calculation_charts: &calculation_charts,
+            calculation_registers: &calculation_registers,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,

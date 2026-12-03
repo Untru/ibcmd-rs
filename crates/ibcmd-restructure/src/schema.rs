@@ -619,6 +619,7 @@ fn declared_index_with_record_number(
 
 pub use ibcmd_schema::accumulation_register as accumulation_register_layout;
 pub use ibcmd_schema::bot_queue;
+pub use ibcmd_schema::calculation_families as calculation_layout;
 pub use ibcmd_schema::document_journal as document_journal_layout;
 pub use ibcmd_schema::external_data_source as external_data_source_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
@@ -626,6 +627,8 @@ pub use ibcmd_schema::integration_service as integration_service_layout;
 pub use ibcmd_schema::sequence as sequence_layout;
 mod accumulation;
 pub use accumulation::*;
+mod calculation;
+pub use calculation::*;
 
 /// New empty incoming-message queue for a base-configuration Bot, with
 /// the native unique recipient/message and recipient/position indexes.

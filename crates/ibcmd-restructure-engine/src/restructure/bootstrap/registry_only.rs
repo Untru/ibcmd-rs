@@ -76,6 +76,8 @@ pub(super) struct VerifiedDescriptor {
     pub nonpersistent: Option<super::nonpersistent::Nonpersistent>,
     pub information_register: Option<super::information_registers::InformationRegister>,
     pub accumulation_register: Option<super::accumulation_registers::AccumulationRegister>,
+    pub calculation_chart: Option<super::calculation_families::Chart>,
+    pub calculation_register: Option<super::calculation_families::Register>,
     style: bool,
     role: bool,
 }
@@ -100,6 +102,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || super::nonpersistent::admitted(kind)
         || kind == super::information_registers::KIND
         || kind == super::accumulation_registers::KIND
+        || super::calculation_families::admitted(kind)
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -280,6 +283,7 @@ pub(super) fn verify(
                     || super::nonpersistent::admitted(kind)
                     || kind == super::information_registers::KIND
                     || kind == super::accumulation_registers::KIND
+                    || super::calculation_families::admitted(kind)
                 {
                     (None, None)
                 } else {
@@ -447,6 +451,26 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let calculation_chart = (candidate.kind == super::calculation_families::CHART)
+            .then(|| {
+                super::calculation_families::decode_chart(
+                    &candidate.xml,
+                    header.clone(),
+                    &candidate.tree,
+                    object_names(&candidate.kind, &candidate.tree)?,
+                )
+            })
+            .transpose()?;
+        let calculation_register = (candidate.kind == super::calculation_families::REGISTER)
+            .then(|| {
+                super::calculation_families::decode_register(
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -467,6 +491,8 @@ pub(super) fn verify(
                         nonpersistent,
                         information_register,
                         accumulation_register,
+                        calculation_chart,
+                        calculation_register,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

@@ -299,6 +299,19 @@ impl HelpProps {
         })
     }
 
+    /// Native calculation charts publish only the Ref property here, even
+    /// when QuickChoice is enabled. Do not reuse the enum quick-choice row.
+    pub fn calculation_chart_entry(facts: &ObjectFacts) -> Result<Entry> {
+        anyhow::ensure!(
+            facts.kind == ibcmd_restructure::schema::calculation_layout::CHART_KIND,
+            "not a calculation chart descriptor"
+        );
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props: vec![ref_type_property(facts)?],
+        })
+    }
+
     /// Adds an entry where the table puts a key inserted **last**: before the first entry of its
     /// bucket (4096 buckets and up, see [`bucket_count`]), or at the end. Not byte-exact against the
     /// platform, whose order depends on the whole insertion history (see the module docs).

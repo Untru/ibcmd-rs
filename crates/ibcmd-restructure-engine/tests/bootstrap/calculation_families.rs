@@ -22,6 +22,7 @@ const REGISTER_CLASS: &str = "f2de87a8-64e5-45eb-a22d-b3aedab050e7";
 pub(super) enum Mode {
     PlainChart,
     AllShared,
+    MissingRecorder,
 }
 
 fn public(profile: BootstrapProfile) -> PathBuf {
@@ -53,7 +54,7 @@ pub(super) fn extend_source(
         if mode == Mode::PlainChart && kind == REGISTER {
             continue;
         }
-        let names = if mode == Mode::AllShared {
+        let names = if mode != Mode::PlainChart {
             declared
                 .children_named(kind)
                 .map(|child| child.text.as_str())
@@ -85,7 +86,7 @@ pub(super) fn extend_source(
 }
 
 fn staged(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
-    let mixed = mode == Mode::AllShared;
+    let mixed = mode != Mode::PlainChart;
     member_source_input(
         profile,
         false,
@@ -176,7 +177,11 @@ fn initial_calculation_chart_and_register_match_measured_native_contracts() {
                 }
             };
             let chart_ids = descriptor_names(&input, CHART);
-            let reg_ids = descriptor_names(&input, REGISTER);
+            let reg_ids = if mode == Mode::AllShared {
+                descriptor_names(&input, REGISTER)
+            } else {
+                Vec::new()
+            };
             assert_eq!(
                 chart_ids.len(),
                 if mode == Mode::AllShared { 12 } else { 1 }
@@ -370,4 +375,44 @@ fn initial_calculation_chart_and_register_match_measured_native_contracts() {
         failures.is_empty(),
         "native calculation families refused: {failures:?}"
     );
+}
+
+#[test]
+fn calculation_initial_graph_rejects_missing_recorder_and_generated_alias() {
+    fn replace_uuid(node: &mut Brace, from: &str, to: &str) {
+        match node {
+            Brace::Atom(value) if value == from => *value = to.into(),
+            Brace::List(items) => items
+                .iter_mut()
+                .for_each(|item| replace_uuid(item, from, to)),
+            _ => {}
+        }
+    }
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let missing = staged(profile, Mode::MissingRecorder);
+        let err = plan(&missing, &opts)
+            .err()
+            .expect("missing recorder accepted");
+        assert!(
+            format!("{err:#}").contains("calculation register has no declared recorder"),
+            "{err:#}"
+        );
+        let mut candidate = staged(profile, Mode::AllShared);
+        let owner = descriptor_names(&candidate, REGISTER)[0].clone();
+        let mut row = parse_row_strict(&inflate(&candidate.staged_rows[&owner]).unwrap()).unwrap();
+        let names = object_names(REGISTER, &row).unwrap();
+        replace_uuid(&mut row, &names.types[1].type_id, &names.types[0].type_id);
+        candidate
+            .staged_rows
+            .insert(owner, deflate(&serialize_row(&row)).unwrap());
+        regenerate_versions(&mut candidate);
+        assert!(
+            plan(&candidate, &opts).is_err(),
+            "duplicate generated type accepted"
+        );
+    }
 }

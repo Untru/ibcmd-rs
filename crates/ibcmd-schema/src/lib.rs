@@ -8,6 +8,7 @@
 
 pub mod accumulation_register;
 pub mod bot_queue;
+pub mod calculation_families;
 pub mod characteristics;
 pub mod command_service_cache;
 pub mod common_resource;
