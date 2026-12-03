@@ -1190,7 +1190,12 @@ mod tests {
             assert!(validate_source_path_safety(name).is_err());
             assert!(validate_source_path_safety(&path).is_ok());
         }
-        assert_eq!(read_source_tree(&temp.0).unwrap().entries().len(), 4);
+        let bounded = read_source_tree(&temp.0).unwrap();
+        assert_eq!(bounded.entries().len(), 4);
+        let source =
+            read_source_tree_with_policy(&temp.0, SourceOperationPolicy::Source, &mut || Ok(()))
+                .unwrap();
+        assert_eq!(source, bounded);
         for bad in [
             "Ext/ParentConfigurations/../target/payload.xml",
             "Ext/ParentConfigurations/target/../../outside.xml",
