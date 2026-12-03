@@ -1,0 +1,459 @@
+//! Source inverse of the schema-owned external-data-source child descriptors.
+//! The published property decoder also proves that the writer did not lose a
+//! supplied property, an attribute, a type, or a child reference.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, anyhow, bail, ensure};
+use ibcmd_restructure::brace_list;
+use ibcmd_schema::external_data_source_children as schema;
+use ibcmd_xml::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
+
+use super::attribute::{attribute_body, bool_prop, string_prop};
+use super::brace::Brace;
+use super::export::{ExportContext, NameIndex, write_document};
+use super::external_data_source_children::decode_row;
+use super::objects::parts::{Obj, collection, compatibility};
+use super::types::{form_uuid, metadata_ref, typed_value};
+use super::xml::Element;
+use super::{DescriptorContext, ObjectXml, native_text};
+
+fn identity(raw: &str) -> Result<String> {
+    let id = uuid::Uuid::parse_str(raw)?;
+    ensure!(!id.is_nil(), "nil EDS child identity");
+    Ok(id.to_string())
+}
+
+fn complete_body(obj: &Obj<'_>, kind: &str) -> Result<Vec<Brace>> {
+    let mut body = vec![Brace::List(vec![]); schema::body_arity(kind)];
+    body[schema::BODY_RECORD_CODE_SLOT] = Brace::atom(schema::record_code(kind));
+    body[schema::BODY_HEADER_SLOT] = obj.wrapped_header();
+    let mut ids = BTreeSet::from([identity(&obj.xml.uuid)?]);
+    for category in schema::categories(kind) {
+        let [type_id, value_id] = obj.generated(category.category)?;
+        for id in [&type_id, &value_id] {
+            ensure!(
+                ids.insert(identity(
+                    id.as_atom()
+                        .ok_or_else(|| anyhow!("invalid generated EDS identity"))?
+                )?),
+                "duplicate generated EDS identity"
+            );
+        }
+        body[category.body_slot] = type_id;
+        body[category.body_slot + 1] = value_id;
+    }
+    Ok(body)
+}
+
+fn logical_name<'a>(object: &ObjectXml<'_>, context: &'a DescriptorContext) -> Result<&'a str> {
+    let full = context
+        .index
+        .objects_by_uuid
+        .get(&object.uuid)
+        .ok_or_else(|| anyhow!("EDS child missing from source graph"))?;
+    let entry = context
+        .index
+        .objects
+        .get(full)
+        .ok_or_else(|| anyhow!("EDS child name has no bound source"))?;
+    ensure!(
+        entry.kind == object.kind && entry.name == object.name && entry.path == object.path,
+        "EDS child path/identity differs from source graph"
+    );
+    Ok(full)
+}
+
+fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str) -> Result<Brace> {
+    let member = format!("{full}.{kind}.{name}");
+    let entry = context
+        .index
+        .objects
+        .get(&member)
+        .ok_or_else(|| anyhow!("missing EDS child {member}"))?;
+    ensure!(
+        entry.kind == kind && entry.name == name,
+        "invalid EDS child {member}"
+    );
+    Ok(Brace::uuid(&identity(&entry.uuid)?))
+}
+
+fn field_id(context: &DescriptorContext, full: &str, text: &str) -> Result<String> {
+    let prefix = format!("{full}.Field.");
+    let name = text
+        .strip_prefix(&prefix)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow!("EDS field reference is not owned by {full}: {text}"))?;
+    ensure!(
+        !name.contains('.'),
+        "EDS field reference contains an unexpected descendant"
+    );
+    let uuid = context
+        .index
+        .children
+        .get(text)
+        .ok_or_else(|| anyhow!("missing EDS field {text}"))?;
+    identity(uuid)
+}
+
+fn field_reference(obj: &Obj<'_>, full: &str, name: &str) -> Result<Brace> {
+    let text = obj.text(name);
+    if text.is_empty() {
+        Ok(Brace::nil_uuid())
+    } else {
+        Ok(Brace::uuid(&field_id(obj.cx, full, text)?))
+    }
+}
+
+fn field_refs(obj: &Obj<'_>, full: &str, name: &str, key: bool) -> Result<Brace> {
+    let children = obj
+        .props
+        .child(name)
+        .map(|container| container.children.as_slice())
+        .unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    let mut refs = vec![Brace::num(0), Brace::atom(children.len())];
+    for child in children {
+        ensure!(
+            child.name == schema::FIELD_KIND,
+            "unexpected EDS field reference member"
+        );
+        let id = field_id(obj.cx, full, &child.text)?;
+        ensure!(seen.insert(id.clone()), "duplicate EDS field reference");
+        refs.push(brace_list![
+            Brace::str("#"),
+            Brace::uuid(if key {
+                schema::KEY_FIELD_REF_TYPE
+            } else {
+                schema::INPUT_BY_STRING_REF_TYPE
+            }),
+            brace_list![Brace::flag(key), Brace::uuid(&id)]
+        ]);
+    }
+    let refs = Brace::List(refs);
+    Ok(if key {
+        refs
+    } else {
+        brace_list![Brace::num(1), refs]
+    })
+}
+
+fn inline_field(context: &DescriptorContext, field: &Element) -> Result<Brace> {
+    let id = identity(
+        field
+            .attr("uuid")
+            .ok_or_else(|| anyhow!("EDS Field has no identity"))?,
+    )?;
+    let props = field
+        .child("Properties")
+        .ok_or_else(|| anyhow!("EDS Field has no Properties"))?;
+    Ok(brace_list![
+        brace_list![
+            Brace::num(1),
+            attribute_body(&id, props, context)?,
+            string_prop(props, "NameInDataSource"),
+            bool_prop(props, "ReadOnly")?,
+            bool_prop(props, "AllowNull")?
+        ],
+        Brace::num(0)
+    ])
+}
+
+fn owner_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
+    let mut forms = Vec::new();
+    let mut templates = Vec::new();
+    let mut fields = Vec::new();
+    let mut seen = BTreeSet::new();
+    for child in obj
+        .xml
+        .child_objects()
+        .ok_or_else(|| anyhow!("EDS child graph has no ChildObjects"))?
+        .children
+        .iter()
+    {
+        match child.name.as_str() {
+            schema::FORM_KIND => {
+                forms.push(named_member(obj.cx, full, schema::FORM_KIND, &child.text)?)
+            }
+            schema::TEMPLATE_KIND => templates.push(named_member(
+                obj.cx,
+                full,
+                schema::TEMPLATE_KIND,
+                &child.text,
+            )?),
+            schema::FIELD_KIND => {
+                let id = identity(
+                    child
+                        .attr("uuid")
+                        .ok_or_else(|| anyhow!("missing EDS Field identity"))?,
+                )?;
+                ensure!(seen.insert(id.clone()), "duplicate EDS field identity");
+                let name = child
+                    .path(&["Properties", "Name"])
+                    .ok_or_else(|| anyhow!("EDS Field has no Name"))?;
+                ensure!(
+                    field_id(obj.cx, full, &format!("{full}.Field.{}", name.text))? == id,
+                    "EDS Field identity differs from source graph"
+                );
+                fields.push(inline_field(obj.cx, child)?);
+            }
+            other => bail!("unrepresented EDS Table child {other}"),
+        }
+    }
+    Ok(vec![
+        collection(schema::TABLE_FORMS_COLLECTION, forms),
+        collection(schema::TEMPLATES_COLLECTION, templates),
+        collection(schema::TABLE_COMMANDS_COLLECTION, vec![]),
+        collection(schema::FIELDS_COLLECTION, fields),
+    ])
+}
+
+pub(super) fn compile_table(
+    object: &ObjectXml<'_>,
+    original: &[u8],
+    context: &DescriptorContext,
+) -> Result<Brace> {
+    let full = logical_name(object, context)?;
+    ensure!(
+        full.starts_with(ibcmd_schema::external_data_source::FULL_NAME_PREFIX)
+            && full.split('.').count() == 4,
+        "invalid external-source Table owner"
+    );
+    let obj = Obj::new(object, context)?;
+    let mut body = complete_body(&obj, schema::TABLE_KIND)?;
+    body[schema::TABLE_TYPE_SLOT] = obj.code("TableType", &[("Table", 0), ("Expression", 1)])?;
+    body[schema::TABLE_TABLE_DATA_TYPE_SLOT] =
+        obj.code("TableDataType", &[("NonobjectData", 1), ("ObjectData", 0)])?;
+    body[schema::TABLE_NAME_IN_DATA_SOURCE_SLOT] = string_prop(obj.props, "NameInDataSource");
+    body[schema::TABLE_EXPRESSION_IN_DATA_SOURCE_SLOT] = brace_list![
+        Brace::num(0),
+        string_prop(obj.props, "ExpressionInDataSource"),
+        string_prop(obj.props, "ExpressionInDataSource"),
+        brace_list![Brace::num(0), Brace::num(0), Brace::num(0)]
+    ];
+    body[schema::TABLE_KEY_FIELDS_SLOT] = field_refs(&obj, full, "KeyFields", true)?;
+    body[schema::TABLE_INPUT_BY_STRING_SLOT] = field_refs(&obj, full, "InputByString", false)?;
+    body[schema::TABLE_DATA_LOCK_FIELDS_SLOT] = field_refs(&obj, full, "DataLockFields", false)?;
+    for (slot, name) in [
+        (schema::TABLE_PRESENTATION_FIELD_SLOT, "PresentationField"),
+        (schema::TABLE_PARENT_FIELD_SLOT, "ParentField"),
+        (schema::TABLE_DATA_VERSION_FIELD_SLOT, "DataVersionField"),
+    ] {
+        body[slot] = field_reference(&obj, full, name)?;
+    }
+    body[schema::TABLE_UNFILLED_PARENT_VALUE_SLOT] =
+        typed_value(obj.props.child("UnfilledParentValue"), context)?;
+    body[schema::TABLE_CHARACTERISTICS_SLOT] = obj.characteristics()?;
+    for (slot, name) in [
+        (
+            schema::TABLE_USE_STANDARD_COMMANDS_SLOT,
+            "UseStandardCommands",
+        ),
+        (schema::TABLE_QUICK_CHOICE_SLOT, "QuickChoice"),
+        (
+            schema::TABLE_INCLUDE_HELP_IN_CONTENTS_SLOT,
+            "IncludeHelpInContents",
+        ),
+        (schema::TABLE_READ_ONLY_SLOT, "ReadOnly"),
+    ] {
+        body[slot] = obj.flag(name)?;
+    }
+    for (slot, name) in [
+        (schema::TABLE_DEFAULT_OBJECT_FORM_SLOT, "DefaultObjectForm"),
+        (schema::TABLE_DEFAULT_RECORD_FORM_SLOT, "DefaultRecordForm"),
+        (schema::TABLE_DEFAULT_LIST_FORM_SLOT, "DefaultListForm"),
+        (schema::TABLE_DEFAULT_CHOICE_FORM_SLOT, "DefaultChoiceForm"),
+    ] {
+        body[slot] = Brace::uuid(&form_uuid(obj.text(name), context)?);
+    }
+    for (slot, name) in [
+        (schema::TABLE_OBJECT_PRESENTATION_SLOT, "ObjectPresentation"),
+        (
+            schema::TABLE_EXTENDED_OBJECT_PRESENTATION_SLOT,
+            "ExtendedObjectPresentation",
+        ),
+        (schema::TABLE_RECORD_PRESENTATION_SLOT, "RecordPresentation"),
+        (
+            schema::TABLE_EXTENDED_RECORD_PRESENTATION_SLOT,
+            "ExtendedRecordPresentation",
+        ),
+        (schema::TABLE_LIST_PRESENTATION_SLOT, "ListPresentation"),
+        (
+            schema::TABLE_EXTENDED_LIST_PRESENTATION_SLOT,
+            "ExtendedListPresentation",
+        ),
+        (schema::TABLE_EXPLANATION_SLOT, "Explanation"),
+    ] {
+        body[slot] = obj.loc(name);
+    }
+    body[schema::TABLE_CREATE_ON_INPUT_SLOT] =
+        obj.code("CreateOnInput", &[("Auto", 0), ("DontUse", 1), ("Use", 2)])?;
+    body[schema::TABLE_SEARCH_MODES_SLOT] = brace_list![
+        obj.code(
+            "SearchStringModeOnInputByString",
+            &[("Begin", 1), ("AnyPart", 2)]
+        )?,
+        Brace::num(2),
+        obj.code(
+            "ChoiceDataGetModeOnInputByString",
+            &[("Directly", 0), ("Background", 1)]
+        )?
+    ];
+    body[schema::TABLE_CHOICE_HISTORY_ON_INPUT_SLOT] =
+        obj.code("ChoiceHistoryOnInput", &[("Auto", 0), ("DontUse", 1)])?;
+    body[schema::TABLE_TRANSACTIONS_ISOLATION_LEVEL_SLOT] = obj.code(
+        "TransactionsIsolationLevel",
+        &[
+            ("Auto", 0),
+            ("ReadUncommitted", 1),
+            ("ReadCommitted", 2),
+            ("RepeatableRead", 3),
+            ("Serializable", 4),
+        ],
+    )?;
+    body[schema::TABLE_EDIT_TYPE_SLOT] = obj.code(
+        "EditType",
+        &[("InList", 0), ("InDialog", 1), ("BothWays", 2)],
+    )?;
+    body[schema::TABLE_DATA_LOCK_CONTROL_MODE_SLOT] = obj.code(
+        "DataLockControlMode",
+        &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)],
+    )?;
+    let based_on = obj
+        .props
+        .child("BasedOn")
+        .map(|el| el.children.as_slice())
+        .unwrap_or_default();
+    let mut refs = vec![Brace::num(0), Brace::atom(based_on.len())];
+    for entry in based_on {
+        refs.push(metadata_ref(&entry.text, context)?);
+    }
+    body[schema::TABLE_BASED_ON_SLOT] = Brace::List(refs);
+    let collections = owner_collections(&obj, full)?;
+    let mut row = vec![
+        Brace::num(1),
+        Brace::List(body),
+        Brace::atom(collections.len()),
+    ];
+    row.extend(collections);
+    let row = Brace::List(row);
+
+    let export = ExportContext {
+        names: NameIndex::from_config_index(&context.index),
+        version: context.version.clone(),
+        compat: compatibility(context),
+    };
+    let rendered = write_document(
+        &decode_row(schema::TABLE_KIND, &row, &export)?,
+        &context.version,
+    );
+    verify_roundtrip(original, rendered.as_bytes())?;
+    Ok(row)
+}
+
+/// Namespace-aware structural comparison against the row decoder. Ignore
+/// only document formatting, unused namespace declarations and ordering of
+/// named property/generated-type fields. Collection item order is retained.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Signature {
+    name: (String, String),
+    attrs: BTreeMap<(String, String), String>,
+    text: String,
+    children: Vec<Signature>,
+}
+
+type Namespaces = BTreeMap<String, String>;
+fn expanded(name: &QName, namespaces: &Namespaces, attribute: bool) -> Result<(String, String)> {
+    let uri = match name.prefix() {
+        Some(prefix) => namespaces
+            .get(prefix)
+            .ok_or_else(|| anyhow!("undeclared XML prefix {prefix}"))?
+            .clone(),
+        None if !attribute => namespaces.get("").cloned().unwrap_or_default(),
+        None => String::new(),
+    };
+    Ok((uri, name.local().to_owned()))
+}
+
+fn qname_value(text: &str, namespaces: &Namespaces) -> String {
+    if let Some((prefix, local)) = text.split_once(':')
+        && let Some(uri) = namespaces.get(prefix)
+    {
+        format!("{{{uri}}}{local}")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn signature(element: &XmlElement, inherited: &Namespaces) -> Result<Signature> {
+    let mut namespaces = inherited.clone();
+    for attribute in element.attributes() {
+        if let AttributeKind::Namespace(prefix) = attribute.kind() {
+            namespaces.insert(
+                prefix.clone().unwrap_or_default(),
+                attribute.value().to_owned(),
+            );
+        }
+    }
+    let name = expanded(element.name(), &namespaces, false)?;
+    let mut attrs = BTreeMap::new();
+    for attribute in element.attributes() {
+        if let AttributeKind::Ordinary(key) = attribute.kind() {
+            let key = expanded(key, &namespaces, true)?;
+            let value = if key.0 == schema::XML_SCHEMA_INSTANCE_NAMESPACE
+                && key.1 == schema::XML_TYPE_ATTRIBUTE
+            {
+                qname_value(attribute.value(), &namespaces)
+            } else {
+                attribute.value().to_owned()
+            };
+            ensure!(
+                attrs.insert(key, value).is_none(),
+                "duplicate EDS XML attribute"
+            );
+        }
+    }
+    let mut text = String::new();
+    let mut children = Vec::new();
+    for child in element.children() {
+        match child {
+            XmlNode::Element(child) => children.push(signature(child, &namespaces)?),
+            XmlNode::Text(value) => text.push_str(value.value()),
+            XmlNode::CData(value) => text.push_str(value.value()),
+            XmlNode::Comment(_) => {}
+            _ => bail!("unsupported EDS XML node"),
+        }
+    }
+    if !children.is_empty() && text.trim().is_empty() {
+        text.clear();
+    }
+    if matches!(
+        name.1.as_str(),
+        schema::XML_PROPERTIES | schema::XML_INTERNAL_INFO
+    ) {
+        children.sort();
+    }
+    let text = if name.0 == schema::XML_CORE_NAMESPACE && name.1 == schema::XML_TYPE_NAME {
+        qname_value(&text, &namespaces)
+    } else {
+        native_text(&text)
+    };
+    Ok(Signature {
+        name,
+        attrs,
+        text,
+        children,
+    })
+}
+
+fn verify_roundtrip(original: &[u8], rendered: &[u8]) -> Result<()> {
+    let source = XmlReader::from_slice(original)?;
+    let result = XmlReader::from_slice(rendered)?;
+    let source = signature(source.root(), &Namespaces::new())?;
+    let result = signature(result.root(), &Namespaces::new())?;
+    ensure!(
+        source == result,
+        "EDS Table source contains a property, identity, or child not represented by the native descriptor"
+    );
+    Ok(())
+}

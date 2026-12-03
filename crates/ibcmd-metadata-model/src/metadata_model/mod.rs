@@ -37,6 +37,7 @@ pub mod bodies_value_table;
 pub mod external_data_source;
 #[doc(hidden)]
 pub mod external_data_source_children;
+mod external_data_source_children_compile;
 pub mod objects;
 pub mod registers;
 pub mod root;
@@ -611,7 +612,9 @@ pub fn compile_descriptor(
     {
         ibcmd_xml::metadata::validate_older_configuration_v85_defaults(document, &context.version)?;
     }
-    let tree = if let Some(canonical) = external_data_source.as_ref() {
+    let tree = if kind == ibcmd_schema::external_data_source_children::TABLE_KIND {
+        external_data_source_children_compile::compile_table(&object, xml, context)?
+    } else if let Some(canonical) = external_data_source.as_ref() {
         external_data_source::compile_admitted(&object, canonical)?
     } else {
         compile_object(&object, context)?

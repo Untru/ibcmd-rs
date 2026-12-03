@@ -13,6 +13,17 @@ pub const TABLE_COLLECTION: &str = "Tables";
 pub const DIMENSION_TABLE_KIND: &str = "DimensionTable";
 pub const DIMENSION_TABLE_COLLECTION: &str = "DimensionTables";
 
+/// Designer tags and qualified names used by the reversible child codec.
+pub const FIELD_KIND: &str = "Field";
+pub const FORM_KIND: &str = "Form";
+pub const TEMPLATE_KIND: &str = "Template";
+pub const XML_PROPERTIES: &str = "Properties";
+pub const XML_INTERNAL_INFO: &str = "InternalInfo";
+pub const XML_TYPE_NAME: &str = "Type";
+pub const XML_TYPE_ATTRIBUTE: &str = "type";
+pub const XML_SCHEMA_INSTANCE_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub const XML_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
+
 pub const CUBE_BODY_ARITY: usize = 27;
 pub const TABLE_BODY_ARITY: usize = 52;
 pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
@@ -21,6 +32,11 @@ pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
 pub const CUBE_RECORD_CODE: &str = "0";
 pub const TABLE_RECORD_CODE: &str = "11";
 pub const DIMENSION_TABLE_RECORD_CODE: &str = "0";
+
+/// The descriptor's discriminator and wrapped metadata identity, followed by
+/// the generated categories and the kind-specific property slots.
+pub const BODY_RECORD_CODE_SLOT: usize = 0;
+pub const BODY_HEADER_SLOT: usize = 1;
 
 /// One generated-type category of a child descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1390,6 +1390,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_source_encodes_measured_expression_and_owned_field_lists() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-child-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let reference = "ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.Поле1";
+        let expression = "SELECT fixture_column FROM fixture_table";
+        let changed = table_xml
+            .replace(
+                "<TableType>Table</TableType>",
+                "<TableType>Expression</TableType>",
+            )
+            .replace(
+                "<ExpressionInDataSource/>",
+                &format!("<ExpressionInDataSource>{expression}</ExpressionInDataSource>"),
+            )
+            .replace(
+                "<TableDataType>NonobjectData</TableDataType>",
+                "<TableDataType>ObjectData</TableDataType>",
+            )
+            .replace(
+                "<KeyFields/>",
+                &format!("<KeyFields><xr:Field>{reference}</xr:Field></KeyFields>"),
+            )
+            .replace(
+                "<InputByString/>",
+                &format!("<InputByString><xr:Field>{reference}</xr:Field></InputByString>"),
+            )
+            .replace(
+                "<DataLockFields/>",
+                &format!("<DataLockFields><xr:Field>{reference}</xr:Field></DataLockFields>"),
+            );
+        let files = [
+            (owner, Arc::new(root_xml.as_bytes().to_vec())),
+            (table.clone(), Arc::new(changed.as_bytes().to_vec())),
+        ];
+        let context = DescriptorContext::with_files(&root, "2.20", &files).unwrap();
+        let encoded =
+            compile_descriptor(schema::TABLE_KIND, &table, changed.as_bytes(), &context).unwrap();
+        let row = parse_row(&encoded).unwrap();
+        let parsed = Row::parse(&row, schema::TABLE_KIND).unwrap();
+        let expression_bag =
+            list(&parsed.payload[schema::TABLE_EXPRESSION_IN_DATA_SOURCE_SLOT]).unwrap();
+        assert_eq!(expression_bag[1], Brace::str(expression));
+        assert_eq!(expression_bag[2], Brace::str(expression));
+        assert_eq!(
+            table_ref_lists(&parsed).unwrap(),
+            (vec!["Поле1".to_owned()], vec!["Поле1".to_owned()])
+        );
+        assert_eq!(
+            field_list_names(&parsed, schema::TABLE_DATA_LOCK_FIELDS_SLOT).unwrap(),
+            ["Поле1"]
+        );
+
+        for invalid in [
+            changed.replace(
+                reference,
+                "ExternalDataSource.Unrelated.Table.Other.Field.Поле1",
+            ),
+            changed.replace("<Comment/>", "<Comment/><UnknownProperty/>"),
+            changed.replace("<xr:Field>", "<xr:Field xmlns:xr=\"urn:foreign\">"),
+        ] {
+            assert!(
+                compile_descriptor(schema::TABLE_KIND, &table, invalid.as_bytes(), &context)
+                    .is_err()
+            );
+        }
+    }
+
     // ServiceDesk 3.10.28 / 8.5.1.1529 row, independently documented by
     // `feat/rea-form-property-inventory-20261022`
     // (`docs/evidence/rea-external-data-source-20261022/README.md`). It has
