@@ -214,7 +214,7 @@ pub fn dynamic_generation_history(payload: &[u8]) -> Option<Vec<String>> {
         return None;
     }
     let count = fields.get(1)?.parse::<usize>().ok()?;
-    if count == 0 || fields.len() != count + 2 {
+    if count == 0 || count.checked_add(2) != Some(fields.len()) {
         return None;
     }
     let history = fields[2..]
@@ -667,6 +667,14 @@ mod tests {
 
     fn alias(base: &str, generation: &str, suffix: &str) -> String {
         format!("{base}{DYNAMIC_UPDATE_INFIX}{generation}{suffix}")
+    }
+
+    #[test]
+    fn refuses_history_count_overflow() {
+        assert_eq!(
+            dynamic_generation_history(format!("{{1,{}}}", usize::MAX).as_bytes()),
+            None
+        );
     }
 
     #[test]

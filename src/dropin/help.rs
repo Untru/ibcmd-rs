@@ -133,6 +133,13 @@ pub fn infobase_help(program: &str) -> String {
             Пароль пользователя информационной базы для проверки RAS
 
         Дополнительные команды:
+            check
+                Проверка корректности метаданных основной конфигурации на
+                File, PostgreSQL и MSSQLServer, без изменения базы и без платформы
+
+                --force | -F
+                    Не ослабляет проверку и не применяет подготовленные изменения
+
             export
                 Экспорт конфигурации в XML
 
@@ -459,7 +466,7 @@ mod tests {
         let help = infobase_help("ibcmd");
         for command in [
             "ibcmd infobase dump",
-            "ibcmd infobase config check",
+            "ibcmd infobase config repair",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension",

@@ -1,5 +1,10 @@
 # Tasks — #817
 
+- [ ] 1-check. Implement the read-only main `config check` route on all three
+  backends, with native empty/prepared/applied and corrupt-descriptor controls,
+  immutable metadata integrity validation and exact nonmutation proofs.
+  Distinguish it from BSL compilation and from repair of interrupted operations.
+
 - [x] 1. Audit all declared command/backend routes and process call sites;
   link existing open work without taking over another assignee.
 - [x] 2. Implement atomic multi-table File publication with failing-first,

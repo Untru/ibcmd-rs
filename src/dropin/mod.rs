@@ -31,6 +31,7 @@
 //! 1 for `config apply` only when its metadata check finds errors).
 
 pub mod apply;
+mod check;
 mod create_apply;
 mod export_queries;
 mod extension;
@@ -126,6 +127,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
+        Ok(Invocation::Check(common)) => check::run(common),
         Ok(Invocation::Reset(common)) => reset::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
         // Whole-file apply uses its own descriptor-bound publication executor.

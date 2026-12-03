@@ -1045,6 +1045,7 @@ pub use config_dump_info::{
     NativeInventoryAttempt, NativeInventoryReuse, read_config_dump_info_reusing,
     read_config_dump_info_with_sql,
 };
+pub mod config_check;
 mod config_dump_info;
 mod config_rows;
 pub mod config_save;

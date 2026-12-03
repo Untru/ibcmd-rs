@@ -265,6 +265,11 @@ const SAVE_OPTIONS: &[OptSpec] = &[
 /// extension's is refused.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
 
+const CHECK_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Force, &["force"], Some('F')),
+];
+
 const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
     flag(Opt::Force, &["force"], Some('F')),
@@ -304,6 +309,8 @@ pub enum NodeKind {
     Load,
     /// `infobase config generation-id`.
     GenerationId,
+    /// `infobase config check`.
+    Check,
     /// `infobase config reset`.
     Reset,
     /// A native command ibcmd-rs does not implement yet.
@@ -369,7 +376,13 @@ pub static INFOBASE: Node = Node {
                     options: SAVE_OPTIONS,
                     children: &[],
                 },
-                unsupported("check", "Проверка конфигурации"),
+                Node {
+                    name: "check",
+                    summary: "Проверка конфигурации",
+                    kind: NodeKind::Check,
+                    options: CHECK_OPTIONS,
+                    children: &[],
+                },
                 Node {
                     name: "apply",
                     summary: "Обновление конфигурации базы данных",
@@ -774,6 +787,7 @@ pub enum Invocation {
     Save(SaveRequest),
     Load(LoadRequest),
     GenerationId(Common),
+    Check(Common),
     Reset(Common),
 }
 
@@ -1058,6 +1072,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Save
         | NodeKind::Load
         | NodeKind::GenerationId
+        | NodeKind::Check
         | NodeKind::Reset => {}
     }
     if node.kind == NodeKind::Create {
@@ -1083,6 +1098,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::GenerationId {
         return parse_generation_id(&scan);
+    }
+    if node.kind == NodeKind::Check {
+        return local_main_read(&scan).map(Invocation::Check);
     }
     if node.kind == NodeKind::Reset {
         return parse_reset(&scan);
@@ -1444,6 +1462,10 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
 /// Main configuration generation identity only. Extension and server-session
 /// variants have independent state and cannot use this local read route.
 fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
+    local_main_read(scan).map(Invocation::GenerationId)
+}
+
+fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
     }
@@ -1488,7 +1510,7 @@ fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
     if let Some(extra) = scan.arguments.first() {
         return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
     }
-    Ok(Invocation::GenerationId(common(scan)?))
+    common(scan)
 }
 
 /// Local main configuration stage only; a remote target or authentication
@@ -2478,6 +2500,7 @@ mod tests {
                 NodeKind::GenerationId => {
                     assert!(matches!(result, Ok(Invocation::GenerationId(_))))
                 }
+                NodeKind::Check => assert!(matches!(result, Ok(Invocation::Check(_)))),
                 NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
                 NodeKind::Export
                 | NodeKind::Import
@@ -2560,11 +2583,42 @@ mod tests {
     }
 
     #[test]
+    fn config_check_never_ignores_another_target_or_unverified_output() {
+        for option in [
+            "--extension=E",
+            "--user=admin",
+            "--sqlcmd=other",
+            "--report=report.json",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "check", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedOption { .. })
+                ),
+                "{option}"
+            );
+        }
+        assert!(matches!(
+            parse(&[
+                "config",
+                "check",
+                "--db-path=local",
+                "--remote=http://localhost"
+            ]),
+            Err(Refusal::UnsupportedServer(_))
+        ));
+        assert!(matches!(
+            parse(&["config", "check", "--db-path=local", "--force"]),
+            Ok(Invocation::Check(_))
+        ));
+    }
+
+    #[test]
     fn unsupported_commands_are_refused_whatever_their_options() {
         assert_eq!(
             parse(&[
                 "config",
-                "check",
+                "repair",
                 "--dbms=MSSQLServer",
                 "--db-server=localhost",
                 "--db-name=b",
@@ -2572,7 +2626,7 @@ mod tests {
                 "--extension=E",
             ]),
             Err(Refusal::UnsupportedCommand(
-                "infobase config check".to_string()
+                "infobase config repair".to_string()
             ))
         );
         assert!(matches!(

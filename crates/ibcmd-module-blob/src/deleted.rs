@@ -7,6 +7,24 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::deflate_raw;
 
+/// The two flags in a native configuration preparation's deletion list.
+/// Presence in this protocol is not by itself a permission to delete a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeletedEntryKind {
+    PhysicalRow,
+    MetadataElement,
+}
+
+impl DeletedEntryKind {
+    pub const fn from_wire(flag: i64) -> Option<Self> {
+        match flag {
+            0 => Some(Self::PhysicalRow),
+            1 => Some(Self::MetadataElement),
+            _ => None,
+        }
+    }
+}
+
 /// The `deleted` row of the platform's import: a BOM, the number of names,
 /// then each name in quotes followed by `0` (the flag of a Config row), raw
 /// deflate.
