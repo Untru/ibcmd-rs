@@ -9615,9 +9615,14 @@ fn omits_form_command_current_row_use_for_command_tail_kind_2() {
     // requires a braced structure; the fixture's bare `0` placeholder is no
     // longer accepted (the "no picture" marker now has to be the fully
     // braced `{4,0,{0},"",-1,-1,1,0,""}`, as used throughout this suite),
-    // so the whole command previously failed to parse.
+    // so the whole command previously failed to parse. The revision-11
+    // command needs both native 8.5 suffix members as well. In the frozen
+    // 8.5.1.1529 combined Coverage, all eleven such command records have
+    // 21 members, legacy CurrentRowUse code 2 and suffix (0,0); their XML
+    // omits CurrentRowUse. CovFormCommandSpace is a public witness. This
+    // compatibility fragment tests that valid command, not a truncated 11.
     let form_body = deflate_for_test(
-            r#"{4,{59,0,0,0,0,1},"",{0},{0,0},{0,1,{11,{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},"Выполнить",{1,0},{1,0},0,0,{4,0,{0},"",-1,-1,1,0,""},"Выполнить",3,0,0,{0,0},1,0,1,0,0,2}},{0}}"#
+            r#"{4,{59,0,0,0,0,1},"",{0},{0,0},{0,1,{11,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Выполнить",{1,0},{1,0},0,0,{4,0,{0},"",-1,-1,1,0,""},"Выполнить",3,0,0,{0,0},1,0,1,0,0,2,0,0}},{0}}"#
                 .as_bytes(),
         );
 
