@@ -116,5 +116,14 @@ extensions relation, added column on that non-service core relation)
 refused with unchanged physical snapshot and no recovery artifact. The
 run stopped at its free-space guard before the remaining controls; the
 one interrupted owned disposable database was explicitly verified absent
-after cleanup. These partial controls do not assert the complete matrix
-of resumed structure/data cuts or generated non-enumeration seeds.
+after cleanup. After free space recovered, the same sealed probe completed
+**12/12** rejection controls (six per platform), including RLS on either
+service/core relation, non-service core drift before both repair and
+continuation, prepublication-copy timestamp drift, and prospective SI payload
+drift. Each source and RLS state remained exact, and no recovery artifact was
+created. Immutable aggregate SHA-256:
+`cfd0186fe8b270d69e93145874d4b76d7f5652b7ed527ad0cb2d9d04b6360eb6`.
+The complete eight-case continuation matrix was stopped when free space
+again fell below the guard; its sole owned database was checked and dropped.
+These controls do not assert the complete matrix of resumed structure/data
+cuts or generated non-enumeration seeds.
