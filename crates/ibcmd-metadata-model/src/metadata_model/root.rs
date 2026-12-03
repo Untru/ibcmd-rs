@@ -465,6 +465,12 @@ pub(super) fn contained_class_ids() -> [&'static str; 7] {
     SECTIONS.map(|section| section.class_id)
 }
 
+pub(super) fn configuration_class_ids() -> impl Iterator<Item = &'static str> {
+    SECTIONS.iter().flat_map(|section| {
+        std::iter::once(section.class_id).chain(section.slots.iter().map(|slot| slot.class_id))
+    })
+}
+
 const DESIGN_TIME_REFERENCE_CLASS_ID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
 const USE_PURPOSE_CLASS_ID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
 const PERMISSION_CLASS_ID: &str = "e4c53f94-e5f7-4a34-8c10-218bd811cae1";

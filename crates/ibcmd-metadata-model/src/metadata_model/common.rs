@@ -904,12 +904,25 @@ impl Role {
 
     /// `{1,{6,<header>,1,0,0},0}`
     pub fn to_brace(&self) -> Brace {
+        self.to_brace_with_initial_member(true)
+    }
+
+    /// Native `config extension create` writes the new own default role
+    /// with no rights sidecar and the first private member unset. The
+    /// ordinary role writer keeps its existing representation.
+    pub(super) fn to_created_extension_brace(&self) -> Brace {
+        self.to_brace_with_initial_member(
+            ibcmd_schema::extension_registry::ExtensionCreationDefaults::INITIAL_ROLE_MEMBER,
+        )
+    }
+
+    fn to_brace_with_initial_member(&self, initial_member: bool) -> Brace {
         brace_list![
             Brace::num(1),
             brace_list![
                 Brace::num(6),
                 self.header.to_brace(),
-                Brace::num(1),
+                Brace::flag(initial_member),
                 Brace::num(0),
                 Brace::num(0),
             ],

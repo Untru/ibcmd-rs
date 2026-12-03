@@ -68,6 +68,13 @@ impl ExtensionCreationDefaults {
     pub const DEFAULT_ROLES_PROPERTY: &'static str = "6a447e3f-d9d7-4c97-a239-87e3fe6d8055";
     pub const EXTENDED_PROPERTY_STATE: i64 = 3;
     pub const HEADER_SHARED_FIELDS: usize = 5;
+    pub const ORDINARY_HEADER_FIELDS: usize = 9;
+    pub const ROOT_PROPERTIES_PATH: &'static [usize] = &[
+        crate::configuration_root::ExtensionRootVersionLayout::ROOT_PROPERTIES_SECTION,
+        crate::configuration_root::ExtensionRootVersionLayout::SECTION_PAYLOAD,
+        crate::configuration_root::ExtensionRootVersionLayout::PAYLOAD_PROPERTIES,
+    ];
+    pub const ROOT_HEADER_PATH: &'static [usize] = &[1, 1];
     pub const INITIAL_ROLE_MEMBER: bool = false;
     pub const PURPOSE_SLOT: usize = 44;
 }

@@ -52,7 +52,9 @@
   of the own unsigned manifest, registry metadata and generation semantics
   before wiring atomic File/PostgreSQL/MSSQL publication; preserve existing
   licensing and unrelated data ownership guards. See
-  [design](design-extension-create.md).
+  [design](design-extension-create.md). The pure descriptor graph now
+  matches all eighteen measured native roots and roles after the explicit
+  identity/name/footer normalization; [evidence](evidence/native-extension-create-descriptors-20261203.md).
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.
