@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_core::{
     limits::ResourceLimits, source_policy::SourceOperationPolicy, storage::StorageBuildError,
 };
-use ibcmd_module_blob::v8_container::V8Element;
+use ibcmd_module_blob::ModuleInfoFrame;
 use ibcmd_v8::{format::Revision, reader::StreamingReader};
 
 type Check<'a> = dyn FnMut() -> Result<(), StorageBuildError> + 'a;
@@ -129,8 +129,7 @@ pub(super) fn pack_module_plain(
     // that actually held a text entry. A frame lacking text uses defaults.
     let (info, text_header) = if let Some(text_index) = text_index {
         let info = if let Some(index) = info_index {
-            Some(V8Element {
-                name: "info".to_owned(),
+            Some(ModuleInfoFrame {
                 header: reader.read_entry_header(index)?,
                 data: reader
                     .read_entry_data_checked(index, check)?

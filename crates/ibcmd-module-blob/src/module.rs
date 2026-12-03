@@ -23,6 +23,13 @@ pub struct PackedModuleBlob {
     pub output_sha256: String,
 }
 
+/// The verified native info element carries its raw header and data. Its
+/// format-owned element name is supplied by the module codec itself.
+pub struct ModuleInfoFrame {
+    pub header: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
 pub fn pack_module_blob_bytes(
     text: &[u8],
     base_blob: Option<&[u8]>,
@@ -102,8 +109,7 @@ pub fn pack_module_blob_bytes_base_free_checked(
     let info = info.unwrap_or(DEFAULT_INFO);
     pack_module_blob_from_frame_checked(
         copy_source_bytes(text, check)?,
-        Some(V8Element {
-            name: "info".to_owned(),
+        Some(ModuleInfoFrame {
             header: make_v8_element_header("info"),
             data: copy_source_bytes(info, check)?,
         }),
@@ -117,19 +123,17 @@ pub fn pack_module_blob_bytes_base_free_checked(
 /// absent info/text header has the same defaults as the legacy packer.
 pub fn pack_module_blob_from_frame_checked(
     text: Vec<u8>,
-    info: Option<V8Element>,
+    info: Option<ModuleInfoFrame>,
     text_header: Option<Vec<u8>>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<PackedModuleBlob> {
     check()?;
     let info = match info {
-        Some(info) => {
-            anyhow::ensure!(
-                info.name == "info",
-                "module info frame has a different name"
-            );
-            info
-        }
+        Some(info) => V8Element {
+            name: "info".to_owned(),
+            header: info.header,
+            data: info.data,
+        },
         None => V8Element {
             name: "info".to_owned(),
             header: make_v8_element_header("info"),

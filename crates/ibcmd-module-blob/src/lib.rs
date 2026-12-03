@@ -37,7 +37,7 @@ mod versions;
 
 pub use deleted::{DeletedEntryKind, deleted_row, parse_deleted_plain};
 pub use module::{
-    PackedModuleBlob, module_blob_text_sha256, pack_module_blob_bytes,
+    ModuleInfoFrame, PackedModuleBlob, module_blob_text_sha256, pack_module_blob_bytes,
     pack_module_blob_bytes_base_free, pack_module_blob_bytes_base_free_checked,
     pack_module_blob_container_bytes, pack_module_blob_from_frame_checked, unpack_module_blob_text,
     unpack_module_container_text, unpack_plain_text_module_body,
