@@ -3,6 +3,75 @@
 
 pub struct ExtensionRegistryLayout;
 
+/// Exact profiles with native empty-extension creation witnesses. The XML
+/// and storage versions are independent of the registry envelope version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionCreationProfile {
+    V8327,
+    V851529,
+}
+
+impl ExtensionCreationProfile {
+    pub const ALL: [Self; 2] = [Self::V8327, Self::V851529];
+
+    pub fn from_build(build: &str) -> Option<Self> {
+        match build {
+            "8.3.27.2214" => Some(Self::V8327),
+            "8.5.1.1529" => Some(Self::V851529),
+            _ => None,
+        }
+    }
+
+    pub fn xml_dialect(self) -> &'static str {
+        match self {
+            Self::V8327 => "2.20",
+            Self::V851529 => "2.21",
+        }
+    }
+
+    pub fn compatibility(self) -> &'static str {
+        match self {
+            Self::V8327 => "Version8_3_27",
+            Self::V851529 => "Version8_5_1",
+        }
+    }
+}
+
+/// All three purposes were witnessed separately for the default root on
+/// each profile and storage backend. Do not infer a default purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionCreationPurpose {
+    Patch,
+    Customization,
+    AddOn,
+}
+
+impl ExtensionCreationPurpose {
+    pub const ALL: [Self; 3] = [Self::Patch, Self::Customization, Self::AddOn];
+
+    pub fn stored_code(self) -> u32 {
+        match self {
+            Self::Patch => 0,
+            Self::Customization => 1,
+            Self::AddOn => 2,
+        }
+    }
+}
+
+/// Default empty-extension metadata in the independently measured ru_RU
+/// 27 and 1529 profiles, with no caller-controlled application properties.
+pub struct ExtensionCreationDefaults;
+
+impl ExtensionCreationDefaults {
+    pub const ROLE_NAME: &'static str = "ОсновнаяРоль";
+    pub const MOBILE_FUNCTIONALITIES: [&'static str; 2] = ["Biometrics", "OSBackup"];
+    pub const DEFAULT_ROLES_PROPERTY: &'static str = "6a447e3f-d9d7-4c97-a239-87e3fe6d8055";
+    pub const EXTENDED_PROPERTY_STATE: i64 = 3;
+    pub const HEADER_SHARED_FIELDS: usize = 5;
+    pub const INITIAL_ROLE_MEMBER: bool = false;
+    pub const PURPOSE_SLOT: usize = 44;
+}
+
 /// SQL column widths read from three existing native catalogs. `max_length`
 /// is bytes for NVARCHAR: FileName256bytes=128UTF16, ExtName510bytes=255UTF16.
 /// ExtensionZippedInfo is VARBINARY(MAX), not a 4000-byte field.

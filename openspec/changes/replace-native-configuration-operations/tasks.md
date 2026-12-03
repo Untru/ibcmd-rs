@@ -47,6 +47,12 @@
   The measured local matrix passed; remaining SQL prepared/mixed states
   and the Linux oracle are explicitly unproven.
   Evidence: [native registry queries](evidence/native-extension-registry-queries-20261203.md).
+- [ ] 7-extension-create. Derive the measured default extension creation
+  graph for both profiles and all three purposes. Prove native acceptance
+  of the own unsigned manifest, registry metadata and generation semantics
+  before wiring atomic File/PostgreSQL/MSSQL publication; preserve existing
+  licensing and unrelated data ownership guards. See
+  [design](design-extension-create.md).
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.

@@ -33,6 +33,7 @@ pub mod bodies_flowchart;
 pub mod bodies_predefined;
 pub mod bodies_rows;
 pub mod bodies_value_table;
+pub mod extension_create;
 #[doc(hidden)]
 pub mod external_data_source;
 #[doc(hidden)]
