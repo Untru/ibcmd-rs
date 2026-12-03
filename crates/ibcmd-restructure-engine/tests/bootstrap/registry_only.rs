@@ -1,5 +1,122 @@
 use super::*;
 
+pub(super) fn extend_wsc_reservation_source(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+    predefined: bool,
+) {
+    use ibcmd_metadata_model::metadata_model::{
+        common::Header, export::write_document, websocket_client::WebSocketClient,
+    };
+    let version = match profile {
+        BootstrapProfile::Platform83 => "2.20",
+        BootstrapProfile::Platform85 => "2.21",
+    };
+    let model = WebSocketClient {
+        header: Header {
+            uuid: "1e101010-5010-4010-8010-111111111111".into(),
+            name: "WscReservationControl".into(),
+            ..Default::default()
+        },
+        predefined,
+        auto_connect: false,
+        server_url: String::new(),
+        user: String::new(),
+        password: String::new(),
+        headers: Vec::new(),
+        use_os_proxy: false,
+        use_os_authentication: false,
+        timeout: 30,
+    };
+    append(configuration, "WebSocketClient", &model.header.name);
+    files.push((
+        source.join("WebSocketClients/WscReservationControl.xml"),
+        Arc::new(write_document(&model.to_xml().unwrap(), version).into_bytes()),
+    ));
+}
+
+#[test]
+fn declared_websocket_client_reserves_the_global_consts_name_without_ddl() {
+    use ibcmd_restructure::brace::NIL_UUID;
+    use ibcmd_restructure::service_cache::{CONSTANTS_GROUP_KIND, DB_NAMES, DB_NAMES_VERSION};
+    // The real native core relation is present before every first apply.
+    // This generated projection also admits the independent seed planner.
+    let core_schema = concat!(
+        r#"{0,{1,{"WebSocketClients","N",3,"",{8,"#,
+        r#"{"ID",0,{1,{"B",16,0,"",0}},"",0},"#,
+        r#"{"WSCKey",0,{1,{"S",2147483748,0,"",0}},"",0},"#,
+        r#"{"MetadataID",0,{1,{"B",16,0,"",0}},"",0},"#,
+        r#"{"ServerURL",0,{1,{"S",2147483903,0,"",0}},"",0},"#,
+        r#"{"Predefined",0,{1,{"L",0,0,"",0}},"",0},"#,
+        r#"{"ConnectionParameters",0,{1,{"B",2147483648,0,"",0}},"",0},"#,
+        r#"{"IBUserName",1,{1,{"S",2147483748,0,"",0}},"",0},"#,
+        r#"{"AutoConnect",0,{1,{"L",0,0,"",0}},"",0}"#,
+        r#"},{0},{0},1,"S",{0},{0},"",0,0}}}"#,
+    )
+    .as_bytes()
+    .to_vec();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = |predefined: Option<bool>, physical: bool| {
+            let mut input = member_source_input(
+                profile,
+                false,
+                physical.then_some(1),
+                physical,
+                MemberSource {
+                    wsc_const_reservation: predefined,
+                    ..Default::default()
+                },
+            );
+            input.schema = core_schema.clone();
+            input
+        };
+        let control = plan(&input(None, false), &opts).unwrap();
+        assert_eq!(control.names.max, 52);
+        assert_eq!(
+            control.names.number_of(NIL_UUID, CONSTANTS_GROUP_KIND),
+            None
+        );
+        assert!(
+            !control
+                .params
+                .iter()
+                .any(|row| row.name == DB_NAMES || row.name == DB_NAMES_VERSION)
+        );
+        for predefined in [false, true] {
+            let result = plan(&input(Some(predefined), false), &opts).unwrap();
+            assert_eq!(result.names.max, 53, "{profile:?}, predefined={predefined}");
+            assert_eq!(
+                result.names.number_of(NIL_UUID, CONSTANTS_GROUP_KIND),
+                Some(53)
+            );
+            assert_eq!(result.names.entries.len(), control.names.entries.len() + 1);
+            assert_eq!(result.schema, control.schema);
+            assert!(result.created_tables.is_empty() && result.initial_rows.is_empty());
+            let row = result
+                .params
+                .iter()
+                .find(|row| row.name == DB_NAMES)
+                .expect("logical reservation must be published");
+            assert_eq!(inflate(&row.bytes).unwrap(), result.names.to_text());
+            assert!(result.params.iter().any(|row| row.name == DB_NAMES_VERSION));
+        }
+        let physical = plan(&input(None, true), &opts).unwrap();
+        let combined = plan(&input(Some(false), true), &opts).unwrap();
+        assert_eq!(
+            combined.names, physical.names,
+            "already-reserved name must not move or duplicate"
+        );
+        assert_eq!(combined.schema, physical.schema);
+        assert_eq!(combined.created_tables, physical.created_tables);
+    }
+}
+
 pub(super) fn extend_other_owned_source(
     profile: BootstrapProfile,
     source: &std::path::Path,
