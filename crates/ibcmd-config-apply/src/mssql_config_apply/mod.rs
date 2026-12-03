@@ -35,6 +35,7 @@ pub mod model;
 pub mod objects;
 mod params_marker;
 pub mod recovery;
+pub mod repair;
 pub mod registrations;
 pub mod removals;
 pub mod si;

@@ -520,6 +520,31 @@ fn assert_snapshot(sql: &mut String, value: &ConfigurationSnapshot) -> Result<()
     Ok(())
 }
 
+/// Repair uses the same full persistent-catalog projection and callback
+/// admission as first publication, before touching a pending generation.
+pub(super) fn repair_catalog_proof(
+    session: &mut dyn crate::sql::SqlSession,
+    all: &[String],
+    pending: &[String],
+    core: &[String],
+) -> Result<String> {
+    session.query_rows(&catalog::callback_admission(all)?, &[])?;
+    if !pending.is_empty() {
+        catalog::GeneratedProof::capture(session, pending.to_vec())?;
+    }
+    let catalog = catalog::Catalog::read_session(session)?;
+    let rows = session.query_rows(&catalog.query(core)?, &[])?;
+    ensure!(
+        rows.len() == 1 && rows[0].i64(1)? == i64::try_from(core.len())?,
+        "incomplete ordinary catalog proof"
+    );
+    Ok(rows[0].text(0)?.to_owned())
+}
+
+pub(super) fn repair_empty_extension_guard(sql: &mut String, offset: i64) {
+    layout::assert_row_state(sql, Some(offset));
+}
+
 fn transaction(database: &str) -> Result<String> {
     Ok(format!(
         "SET NOCOUNT ON;\nSET XACT_ABORT ON;\nSET LOCK_TIMEOUT 30000;\nUSE {};\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nBEGIN TRY\nBEGIN TRANSACTION;\nDECLARE @ibcmd817_lock int;\nEXEC @ibcmd817_lock=sys.sp_getapplock @Resource=N'ibcmd-rs:config-apply',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0;\nIF @ibcmd817_lock<0 THROW {},'the config apply application lock is busy',1;\n",
