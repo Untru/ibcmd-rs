@@ -39,6 +39,8 @@ jobs:
         run: python3 tests/scripts/platform_acceptance_test.py -v
       - name: Test repeated publication observer analysis
         run: python3 -m unittest discover -s scripts/apply-lab/live -p test_repeated_session.py -v
+      - name: Test standard picture audit
+        run: python3 tests/scripts/test_stdpicture_tools.py -v
 
   fmt:
     name: Format

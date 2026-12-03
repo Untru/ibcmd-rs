@@ -6,6 +6,7 @@
     "CovNavigationTemplate",
     "CovPlannerBackCommand",
     "CovReportExcludePreview",
+    "CovTableClearMarksWithMainTable",
     "CovTableOnlyDeselectAll",
     "CovTableOnlySelectAll"
   ]

@@ -313,6 +313,7 @@ fn ci_steps(root: &Path) -> Vec<Step> {
         "test_issue_claim_bot",
         "test_ci_scope",
         "test_pr_round_trip_gate",
+        "test_stdpicture_tools",
     ] {
         let path = format!("tests/scripts/{script}.py");
         steps.push(Step::new(format!("python {script}"), python, &[path.as_str()]).needs_program());

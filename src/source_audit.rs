@@ -2250,13 +2250,17 @@ pub fn audit_help_writer(
                     crate::mssql::object_help_body_id(&target.owner_xml, &properties)
                 };
                 let stored = fs::read(inflated.join(format!("{row}__part0.txt"))).ok();
-                let stored_round_trip =
-                    stored
-                        .as_ref()
-                        .map(|stored| match context.render(stored, source_version) {
-                            Ok(rendered) => rendered_help_difference(&rendered, &target.body),
-                            Err(error) => Some(format!("{error:#}")),
-                        });
+                let render = |plain: &[u8]| {
+                    if target.template {
+                        context.render_template(plain, source_version)
+                    } else {
+                        context.render(plain, source_version)
+                    }
+                };
+                let stored_round_trip = stored.as_ref().map(|stored| match render(stored) {
+                    Ok(rendered) => rendered_help_difference(&rendered, &target.body),
+                    Err(error) => Some(format!("{error:#}")),
+                });
                 let compiled = if target.template {
                     crate::mssql::html_template_source_row(
                         &target.owner_xml,
@@ -2302,7 +2306,7 @@ pub fn audit_help_writer(
                         {
                             outcome.plain = Some(first_byte_difference(&plain, stored));
                         }
-                        outcome.round_trip = match context.render(&plain, source_version) {
+                        outcome.round_trip = match render(&plain) {
                             Ok(rendered) => rendered_help_difference(&rendered, &target.body),
                             Err(error) => Some(format!("{error:#}")),
                         };
