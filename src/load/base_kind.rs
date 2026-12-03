@@ -24,10 +24,10 @@ use std::{
 type Check<'a> = dyn FnMut() -> Result<(), StorageBuildError> + 'a;
 
 pub(super) fn is_main(path: &Path) -> Result<bool> {
-    let file = fs::File::open(path)?;
+    let file = fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let limits = ResourceLimits::for_input_bytes(file.metadata()?.len());
     is_main_checked(file, limits, &mut super::source_policy_check)
-        .with_context(|| format!("failed to inspect base `{}`", path.display()))
+        .with_context(|| format!("failed to read base `{}`", path.display()))
 }
 
 pub(super) fn unique_entry(
