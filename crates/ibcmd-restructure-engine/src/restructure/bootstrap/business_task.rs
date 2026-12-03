@@ -87,6 +87,14 @@ impl Kind {
 pub(super) fn admitted(kind: &str) -> bool {
     Kind::from_kind(kind).is_some()
 }
+// HeadTask accepts the complete configuration's task reference domain,
+// not just the task this process creates. A single available task type
+// is monomorphic; an additional unrelated task makes it composite.
+fn singleton_task(owners: &[Owner]) -> Option<&Owner> {
+    let mut tasks = owners.iter().filter(|owner| owner.kind == Kind::Task);
+    let first = tasks.next()?;
+    tasks.next().is_none().then_some(first)
+}
 pub(super) struct Address {
     header: Header,
     pattern: Brace,
@@ -535,6 +543,9 @@ impl Owner {
                 self.number(names, l::PROCESS_TABLE)?,
                 self.number(names, l::POINT_TABLE)?,
                 self.number_length,
+                singleton_task(owners)
+                    .map(|task| task.number(names, l::TASK_TABLE))
+                    .transpose()?,
                 &common,
             )?;
             vec![main, points]
@@ -640,7 +651,14 @@ impl Owner {
         if self.kind == Kind::Process {
             standard_lines.extend([
                 primitive_property("Completed", "xs:boolean", false),
-                nillable_property("HeadTask", false),
+                match singleton_task(owners) {
+                    Some(task) => reference_property(
+                        "HeadTask",
+                        &format!("TaskRef.{}", task.header.name),
+                        false,
+                    ),
+                    None => nillable_property("HeadTask", false),
+                },
                 primitive_property("Started", "xs:boolean", false),
             ]);
             reserved.extend(["completed".into(), "headtask".into(), "started".into()]);

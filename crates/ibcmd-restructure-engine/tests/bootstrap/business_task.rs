@@ -16,6 +16,7 @@ use std::path::Path;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Plain,
+    Singleton,
     Routes,
     Multiline,
     Full,
@@ -43,6 +44,10 @@ pub(super) fn extend_source(
         Mode::Plain => &[
             ("BusinessProcess", "BusinessProcesses", &["CovTemplate"]),
             ("Task", "Tasks", &["CovTask", "CovTemplate"]),
+        ],
+        Mode::Singleton => &[
+            ("BusinessProcess", "BusinessProcesses", &["CovTemplate"]),
+            ("Task", "Tasks", &["CovTask"]),
         ],
         Mode::Routes | Mode::Multiline => &[
             (
@@ -124,7 +129,7 @@ pub(super) fn extend_source(
             }
             files.push((source.join(&relative), Arc::new(xml)));
             children.push_str(&format!("<{kind}>{name}</{kind}>"));
-            if kind == "BusinessProcess" && mode != Mode::Plain {
+            if kind == "BusinessProcess" && !matches!(mode, Mode::Plain | Mode::Singleton) {
                 let relative = format!("{folder}/{name}/Ext/Flowchart.xml");
                 if public.join(&relative).is_file() {
                     files.push((
@@ -190,6 +195,79 @@ fn cache<'a>(
     name: &str,
 ) -> &'a [u8] {
     &plan.params.iter().find(|r| r.name == name).unwrap().bytes
+}
+
+#[test]
+fn business_process_head_task_uses_the_complete_native_task_domain() {
+    use ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mode in [Mode::Singleton, Mode::Plain] {
+            let input = member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    business_task: Some(mode),
+                    ..Default::default()
+                },
+            );
+            let result = plan(
+                &input,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let bp = owner(profile, "BusinessProcesses", "CovTemplate");
+            let task = owner(profile, "Tasks", "CovTask");
+            let number = result.names.number_of(&bp, "BPr").unwrap();
+            let task_number = result.names.number_of(&task, "Task").unwrap();
+            let fields = result
+                .schema
+                .named(&format!("BPr{number}"))
+                .unwrap()
+                .fields()
+                .unwrap();
+            let head = fields.iter().find(|f| f.name == "HeadTask").unwrap();
+            let xdto = XdtoModel::parse(&inflate(cache(&result, rows::XDTO)).unwrap())
+                .unwrap()
+                .xml;
+            let block = xdto
+                .split("<objectType name=\"BusinessProcessObject.CovTemplate\">")
+                .nth(1)
+                .unwrap()
+                .split("</objectType>")
+                .next()
+                .unwrap();
+            if mode == Mode::Singleton {
+                assert_eq!(head.types.len(), 1);
+                assert_eq!(
+                    head.types[0],
+                    ibcmd_restructure::schema::TypeEntry::new(
+                        "R",
+                        0,
+                        0,
+                        &format!("Task{task_number}"),
+                        3
+                    )
+                );
+                assert!(block.contains("name=\"HeadTask\" type=\"d4p1:TaskRef.CovTask\""));
+                let physical = table(&result.created_tables, &format!("_BPr{number}"));
+                assert!(physical.columns.iter().any(|c| c.name == "_HeadTaskRRef"));
+                assert!(physical.columns.iter().all(|c| c.name != "_HeadTask_TYPE"));
+            } else {
+                assert_eq!(head.types.len(), 2);
+                assert_eq!(head.types[0].tag, "E");
+                assert_eq!(
+                    head.types[1],
+                    ibcmd_restructure::schema::TypeEntry::new("R", 0, 0, "", 4)
+                );
+                assert!(block.contains("name=\"HeadTask\" nillable=\"true\""));
+            }
+        }
+    }
 }
 
 #[test]
