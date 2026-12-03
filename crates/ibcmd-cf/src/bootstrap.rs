@@ -510,7 +510,14 @@ fn writer16_error(
             Format16ArchiveWriterError::Primary(ibcmd_v8::writer::Format16WriterError::Io {
                 kind: std::io::ErrorKind::OutOfMemory,
                 ..
-            })
+            }) | Format16ArchiveWriterError::Preamble(crate::preamble::PreambleError::Writer(
+                ibcmd_v8::writer::WriterError::Io {
+                    kind: std::io::ErrorKind::OutOfMemory,
+                    ..
+                }
+            )) | Format16ArchiveWriterError::Output {
+                kind: std::io::ErrorKind::OutOfMemory
+            }
         )
     {
         writer_allocation("Format16 bootstrap writer", error.to_string())

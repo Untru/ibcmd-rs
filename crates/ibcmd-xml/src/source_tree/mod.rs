@@ -235,17 +235,16 @@ impl SourceEntry {
         bytes: &[u8],
     ) -> Result<(SourceKind, Option<ObjectUuid>), SourceTreeError> {
         let mut kind = reader::classify(path.as_str());
-        let root =
-            if kind != SourceKind::Binary && path.as_str().to_ascii_lowercase().ends_with(".xml") {
-                Some(
-                    crate::XmlReader::inspect_slice(bytes).map_err(|e| SourceTreeError::Xml {
-                        path: path.clone(),
-                        message: e.to_string(),
-                    })?,
-                )
-            } else {
-                None
-            };
+        let root = if kind != SourceKind::Binary && reader::ascii_ends_with(path.as_str(), ".xml") {
+            Some(
+                crate::XmlReader::inspect_slice(bytes).map_err(|e| SourceTreeError::Xml {
+                    path: path.clone(),
+                    message: e.to_string(),
+                })?,
+            )
+        } else {
+            None
+        };
         if matches!(kind, SourceKind::OtherXml)
             && root.as_ref().is_some_and(|name| {
                 matches!(
@@ -780,6 +779,9 @@ mod tests {
             ("ext/ParentConfigurations/payload.XML", MetadataXml),
             ("Ext/ParentConfigurationsExtra/payload.XML", MetadataXml),
             ("Catalogs/A/ParentConfigurations/payload.XML", MetadataXml),
+            // This public facade historically classifies slash spelling as
+            // supplied; the disk reader and SourcePath normalize OS paths.
+            ("Ext\\ParentConfigurations\\payload.XML", OtherXml),
             ("CĀtalogs/A.XML", OtherXml),
             ("Nested/XML", Other),
             ("XML", OtherXml),
@@ -1153,6 +1155,10 @@ mod tests {
                 .iter()
                 .all(|e| e.kind() == SourceKind::Binary && e.bytes() == payload)
         );
+        let source =
+            read_source_tree_with_policy(&temp.0, SourceOperationPolicy::Source, &mut || Ok(()))
+                .unwrap();
+        assert_eq!(source, tree);
         for path in [
             "Ext/ParentConfigurations.xml",
             "Ext/Other/payload.xml",
