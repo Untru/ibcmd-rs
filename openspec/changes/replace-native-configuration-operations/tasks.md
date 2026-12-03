@@ -244,6 +244,10 @@ and `verify-change` / `review-change` to each integrated increment.
   and confirms 15/19 strict File cases on a sealed build. Native/live SQL
   publication, exact 1529 SQL capability declaration, and the two unresolved
   property families remain open.
+  The [same-stage SQL oracle plan](evidence/retained-registry-sql-oracle-plan-20261204.md)
+  validates the 38 retained property cases and physical comparison format;
+  it captures paired native/own cloned stages and reverse own XML imports
+  without creating SQL files outside F. Live execution remains open.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)
