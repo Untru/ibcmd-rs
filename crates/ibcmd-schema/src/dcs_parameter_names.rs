@@ -23,6 +23,11 @@ pub fn storage_name(name: &str) -> Option<&'static str> {
         .find_map(|(russian, english)| (*english == name).then_some(*russian))
 }
 
+/// The standard appearance Picture key in either measured script spelling.
+pub fn is_picture_key(name: &str) -> bool {
+    name == "Picture" || english_name(name) == Some("Picture")
+}
+
 const NAMES: &[(&str, &str)] = &[
     ("АвтоОтступ", "AutoIndent"),
     ("АвтоПозицияРесурсов", "ResourcesAutoPosition"),

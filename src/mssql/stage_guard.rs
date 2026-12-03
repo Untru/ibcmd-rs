@@ -478,6 +478,7 @@ struct TreeComparer {
     /// needs it.
     tree: OnceLock<std::result::Result<HashMap<String, TreeFile>, String>>,
     pending: Mutex<Option<JoinHandle<std::result::Result<HashMap<String, TreeFile>, String>>>>,
+    dcs_import_context: OnceLock<Option<ibcmd_xml::dcs_parameters::ImportSourceContext>>,
     outcome: Mutex<Outcome>,
 }
 
@@ -511,6 +512,7 @@ impl TreeComparer {
             scope,
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
+            dcs_import_context: OnceLock::new(),
             outcome: Mutex::new(Outcome::default()),
         }
     }
@@ -539,6 +541,7 @@ impl TreeComparer {
             scope,
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
+            dcs_import_context: OnceLock::new(),
             outcome: Mutex::new(Outcome::default()),
         }
     }
@@ -561,6 +564,38 @@ impl TreeComparer {
             })
             .as_ref()
             .map_err(|error| anyhow!("не удалось прочитать дерево файлов для проверки: {error}"))
+    }
+
+    /// The configuration ScriptVariant must come from the same hashed source
+    /// census that the guard compares. A partial tree without Configuration.xml
+    /// or a changed root cannot authorize a localized-key equivalence.
+    fn dcs_import_context(&self) -> Option<ibcmd_xml::dcs_parameters::ImportSourceContext> {
+        *self.dcs_import_context.get_or_init(|| {
+            let hash = self
+                .tree()
+                .ok()?
+                .get("Configuration.xml")?
+                .sha256
+                .as_ref()?;
+            let bytes = fs::read(self.tree_root.join("Configuration.xml")).ok()?;
+            if sha256_hex(&bytes) != *hash {
+                return None;
+            }
+            ibcmd_xml::dcs_parameters::configuration_import_context(&bytes)
+        })
+    }
+
+    fn native_dcs_expected(&self, relative: &str, source: &[u8]) -> Option<Vec<u8>> {
+        if !relative.to_ascii_lowercase().ends_with("/ext/template.xml") {
+            return None;
+        }
+        let context = self.dcs_import_context()?;
+        ibcmd_xml::dcs_parameters::normalize_native_schema_import(
+            source,
+            context,
+            ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture(),
+        )
+        .ok()
     }
 
     /// The path of a produced file relative to the output root, `/`-separated.
@@ -618,15 +653,30 @@ impl FileSink for TreeComparer {
             None => Some(Difference::OnlyInState),
             Some(TreeFile {
                 sha256: Some(known),
-            }) if *known == sha256_hex(bytes) => None,
+            }) if *known == sha256_hex(bytes) => {
+                // Even byte-identical results must not carry a known
+                // noncanonical DCS spelling into the staged export. The
+                // digest already binds `bytes` to the source, so no reopen.
+                self.native_dcs_expected(&relative, bytes)
+                    .and_then(|expected| compare_content(&relative, bytes, &expected))
+                    .map(|leaves| Difference::Changed { leaves })
+            }
             Some(_) => {
                 let tree_path = relative
                     .split('/')
                     .fold(self.tree_root.clone(), |path, part| path.join(part));
                 let tree_bytes = fs::read(&tree_path)
                     .with_context(|| format!("failed to read {}", tree_path.display()))?;
-                compare_content(&relative, bytes, &tree_bytes)
-                    .map(|leaves| Difference::Changed { leaves })
+                // Only DCS schema Template.xml inputs can be normalized by
+                // the configuration's measured native import policy. The
+                // actual staged export is never rewritten for comparison.
+                let canonical_dcs = self.native_dcs_expected(&relative, &tree_bytes);
+                compare_content(
+                    &relative,
+                    bytes,
+                    canonical_dcs.as_deref().unwrap_or(&tree_bytes),
+                )
+                .map(|leaves| Difference::Changed { leaves })
             }
         };
         let mut outcome = self
@@ -1457,6 +1507,66 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn dcs_canonicalization_uses_hashed_source_script_variant_only() {
+        let configuration = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration><Properties><ScriptVariant>Russian</ScriptVariant></Properties></Configuration></MetaDataObject>"#;
+        let source = r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"><dcsset:outputParameters><dcscor:item><dcscor:parameter>Title</dcscor:parameter><dcscor:value>Title</dcscor:value></dcscor:item></dcsset:outputParameters><dcsset:dataParameters><dcscor:item><dcscor:parameter>Title</dcscor:parameter></dcscor:item></dcsset:dataParameters></DataCompositionSchema>"#;
+        let canonical = source.replacen(
+            "<dcscor:parameter>Title</dcscor:parameter>",
+            "<dcscor:parameter>Заголовок</dcscor:parameter>",
+            1,
+        );
+        let path = "CommonTemplates/Fixture/Ext/Template.xml";
+        let (verified, _root) = comparer(
+            &[
+                ("Configuration.xml", configuration),
+                (path, source.as_bytes()),
+            ],
+            &[],
+        );
+        produce(&verified, "Configuration.xml", configuration);
+        produce(&verified, path, canonical.as_bytes());
+        assert!(verified.finish().unwrap().differences.is_empty());
+
+        // Changing the standard's value or a user data parameter is not a
+        // spelling change. An incorrect actual export must not pass.
+        for actual in [
+            source.to_owned(),
+            canonical.replace(
+                "<dcscor:value>Title</dcscor:value>",
+                "<dcscor:value>Wrong</dcscor:value>",
+            ),
+            canonical.replace(
+                "<dcscor:parameter>Title</dcscor:parameter>",
+                "<dcscor:parameter>Заголовок</dcscor:parameter>",
+            ),
+        ] {
+            let (refused, _root) = comparer(
+                &[
+                    ("Configuration.xml", configuration),
+                    (path, source.as_bytes()),
+                ],
+                &[],
+            );
+            produce(&refused, "Configuration.xml", configuration);
+            produce(&refused, path, actual.as_bytes());
+            assert_eq!(refused.finish().unwrap().differences.len(), 1);
+        }
+        let (unbound, _root) = comparer(
+            &[
+                ("Configuration.xml", configuration),
+                (path, source.as_bytes()),
+            ],
+            &["CommonTemplates/Fixture"],
+        );
+        produce(&unbound, path, canonical.as_bytes());
+        assert_eq!(
+            unbound.finish().unwrap().differences.len(),
+            1,
+            "uncaptured script variant cannot authorize a rewrite"
+        );
     }
 
     #[test]
