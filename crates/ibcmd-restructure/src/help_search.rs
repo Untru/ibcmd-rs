@@ -22,6 +22,10 @@ pub struct HelpSearchIndex {
     pub postings: Vec<u8>,
 }
 
+pub fn decode(_index: &HelpSearchIndex) -> Result<Vec<HelpDocument>> {
+    anyhow::bail!("HelpSearch wire reader has not been implemented")
+}
+
 /// Serialize complete native logical records, independently of the text
 /// extractor and linguistic analyzer. The caller supplies the exact term
 /// occurrences; no lexical words are inferred by this representation codec.
@@ -248,5 +252,41 @@ mod tests {
         let mut bad = good;
         bad.title = "a\tb".into();
         assert!(encode(&[bad]).is_err());
+    }
+
+    #[test]
+    fn native_three_stream_reader_checks_exact_partition_and_postings() {
+        let docs = vec![
+            doc(1, &[("a", &[0, 128]), ("z", &[4])]),
+            doc(129, &[("a", &[2])]),
+        ];
+        let index = encode(&docs).unwrap();
+        assert_eq!(decode(&index).unwrap(), docs);
+        assert_eq!(decode(&encode(&[]).unwrap()).unwrap(), []);
+        let mut bad = index.clone();
+        bad.postings.push(0x80);
+        assert!(decode(&bad).is_err());
+        let mut bad = index.clone();
+        bad.postings[0] = 0;
+        assert!(decode(&bad).is_err());
+        let mut bad = index.clone();
+        bad.postings[1] = 0xff;
+        assert!(decode(&bad).is_err());
+        let mut bad = index.clone();
+        bad.documents.pop();
+        assert!(decode(&bad).is_err());
+        let mut bad = index.clone();
+        bad.vocabulary = utf16("a 1 1\r\nz 1 2\r\n");
+        assert!(decode(&bad).is_err());
+        let mut bad = index;
+        let text = String::from_utf16(
+            &bad.documents
+                .chunks_exact(2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        bad.documents = utf16(&text.replacen("1\t2\t", "1\t3\t", 1));
+        assert!(decode(&bad).is_err());
     }
 }
