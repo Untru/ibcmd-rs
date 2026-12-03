@@ -109,7 +109,8 @@ mod tests {
             // all agree with the fresh-import compiler.
             let historical =
                 super::super::mxl_native::write_native_moxel_body(xml.as_bytes(), None).unwrap();
-            let historical_root = outline(historical.as_bytes(), 4, 0).unwrap();
+            let historical_plain = format!("\u{feff}{historical}");
+            let historical_root = outline(historical_plain.as_bytes(), 4, 0).unwrap();
             let historical_language =
                 required_list(&historical_root.head[3], "historical template language").unwrap();
             assert_eq!(historical_language[2].as_token(), Some("1"));
