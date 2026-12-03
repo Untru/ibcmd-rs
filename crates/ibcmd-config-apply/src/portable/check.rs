@@ -7,12 +7,16 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{Inputs, RowProvider, Verdict};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout;
 use ibcmd_restructure_engine::restructure::{
     bootstrap::{BootstrapProfile, ExistingRoleRightsInventory},
     plan::row_bytes,
 };
 
-use crate::snapshot::{ActiveConfiguration, ConfigurationSnapshot, StoredRow};
+use crate::{
+    mssql_config_apply::versions::VersionsRow,
+    snapshot::{ActiveConfiguration, ConfigurationSnapshot, StoredRow},
+};
 
 pub(super) struct Rows<'a> {
     rows: BTreeMap<String, Vec<&'a StoredRow>>,
@@ -124,12 +128,24 @@ struct Provider<'a> {
     old: Rows<'a>,
     staged: Rows<'a>,
     effective: Rows<'a>,
+    roles: RoleInventories,
+}
+
+struct RoleInventories {
     profile: BootstrapProfile,
     old_roles: OnceCell<ExistingRoleRightsInventory>,
     effective_roles: OnceCell<ExistingRoleRightsInventory>,
 }
 
-impl Provider<'_> {
+impl RoleInventories {
+    fn new(profile: BootstrapProfile) -> Self {
+        Self {
+            profile,
+            old_roles: OnceCell::new(),
+            effective_roles: OnceCell::new(),
+        }
+    }
+
     fn role_inventory<'a>(
         &self,
         rows: &Rows<'_>,
@@ -146,21 +162,147 @@ impl Provider<'_> {
         slot.get().context("Role inventory not initialized")
     }
 
-    fn validate_role_rights(&self, name: &str, packed: &[u8]) -> Result<()> {
+    fn validate(
+        &self,
+        old: &Rows<'_>,
+        effective: &Rows<'_>,
+        name: &str,
+        packed: &[u8],
+    ) -> Result<()> {
         let ibcmd_apply_check::apply_check::roles::RowName::Body { owner, .. } =
             ibcmd_apply_check::apply_check::roles::parse_row_name(name)
         else {
             anyhow::bail!("Rights body has no metadata owner");
         };
-        if let Some(before) = self.old.stored(name) {
-            self.role_inventory(&self.old, &self.old_roles)?
-                .validate_stored(owner, &before)
-                .context("active Role Rights preimage")?;
-        }
-        self.role_inventory(&self.effective, &self.effective_roles)?
+        let before = old
+            .stored(name)
+            .context("changed existing Role has no active Rights body")?;
+        self.role_inventory(old, &self.old_roles)?
+            .validate_stored(owner, &before)
+            .context("active Role Rights preimage")?;
+        self.role_inventory(effective, &self.effective_roles)?
             .validate_stored(owner, packed)
             .context("effective Role Rights body")
     }
+}
+
+/// Compute exact Rights body names from the declared active and effective
+/// Role membership without fetching any unrelated body or decoding the entire
+/// descriptor graph. SQL uses this census even for physically absent stages.
+pub(crate) fn role_body_names(
+    active: &[StoredRow],
+    staged: &[StoredRow],
+) -> Result<BTreeSet<String>> {
+    let old = Rows::new(active);
+    let pending = Rows::new(staged);
+    let effective = old.overlay(&pending, &BTreeSet::new());
+    let mut names = BTreeSet::new();
+    for config in [&old, &effective] {
+        let facts = super::help_props::configuration_facts(config)?;
+        for (_, ids) in facts
+            .children
+            .iter()
+            .filter(|(kind, _)| kind == Layout::KIND)
+        {
+            for id in ids {
+                names.insert(format!(
+                    "{}.{suffix}",
+                    id.to_ascii_lowercase(),
+                    suffix = Layout::BODY_SUFFIX
+                ));
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn version_entries(map: &VersionsRow) -> Result<BTreeMap<String, uuid::Uuid>> {
+    let entries = map
+        .entries
+        .iter()
+        .map(|(name, version)| (name.to_ascii_lowercase(), *version))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        entries.len() == map.entries.len(),
+        "duplicate logical version entries"
+    );
+    Ok(entries)
+}
+
+/// SQL only transfers active Rights bodies needed by the selected stage.
+/// A changed version entry still needs an exact presence/absence witness.
+pub(crate) fn active_role_body_names(
+    names: &BTreeSet<String>,
+    staged_rows: &[StoredRow],
+    active_versions: &VersionsRow,
+    staged_versions: &VersionsRow,
+) -> Result<BTreeSet<String>> {
+    let old = version_entries(active_versions)?;
+    let new = version_entries(staged_versions)?;
+    let staged = Rows::new(staged_rows);
+    Ok(names
+        .iter()
+        .filter(|name| {
+            staged.rows.contains_key(*name)
+                || (new.contains_key(*name) && old.get(*name) != new.get(*name))
+        })
+        .cloned()
+        .collect())
+}
+
+/// Admit changed existing Rights bodies from the exact selected SQL inputs.
+/// Do not admit role creation/deletion or dynamic Rights here. The caller
+/// binds the complete selected physical parts and all selected absences.
+pub(crate) fn validate_selected_role_bodies(
+    active: &[StoredRow],
+    staged: &[StoredRow],
+    names: &BTreeSet<String>,
+    active_versions: &VersionsRow,
+    staged_versions: &VersionsRow,
+    profile: BootstrapProfile,
+) -> Result<()> {
+    let old = Rows::new(active);
+    let pending = Rows::new(staged);
+    let before = version_entries(active_versions)?;
+    let after = version_entries(staged_versions)?;
+    let removed = before
+        .keys()
+        .filter(|name| !after.contains_key(*name))
+        .cloned()
+        .collect();
+    let effective = old.overlay(&pending, &removed);
+    let inventories = RoleInventories::new(profile);
+    for name in names {
+        let next = pending.stored(name);
+        if next.is_none() {
+            ensure!(
+                !after.contains_key(name) || before.get(name) == after.get(name),
+                "changed Role Rights version has no staged body: {name}"
+            );
+            continue;
+        }
+        let next = next.context("selected Role Rights body disappeared")?;
+        let previous = old
+            .stored(name)
+            .context("staged Role Rights has no active body")?;
+        let old_version = before
+            .get(name)
+            .filter(|version| !version.is_nil())
+            .context("active Role Rights has no version")?;
+        let new_version = after
+            .get(name)
+            .filter(|version| !version.is_nil())
+            .context("staged Role Rights has no version")?;
+        if previous == next {
+            continue;
+        }
+        ensure!(
+            old_version != new_version,
+            "changed Role Rights body reuses an active version: {name}"
+        );
+        inventories.validate(&old, &effective, name, &next)?;
+    }
+    Ok(())
 }
 
 impl RowProvider for Provider<'_> {
@@ -198,7 +340,7 @@ impl RowProvider for Provider<'_> {
             return Ok(());
         }
         if route.codec() == SourceAssetCodec::Rights {
-            return self.validate_role_rights(name, &blob);
+            return self.roles.validate(&self.old, &self.effective, name, &blob);
         }
         // Every non-module route must consume its complete compressed frame
         // before the role-specific reader can admit publication.
@@ -275,9 +417,7 @@ pub(super) fn check_change_with_lifecycle(
         old,
         staged: pending,
         effective,
-        profile,
-        old_roles: OnceCell::new(),
-        effective_roles: OnceCell::new(),
+        roles: RoleInventories::new(profile),
     };
     let lifecycle = super::help_search::prove_asset_lifecycle(
         &provider.old,
@@ -348,4 +488,236 @@ pub(super) fn check_change_with_lifecycle(
         verdict.needs_restructuring = !verdict.reasons.is_empty();
     }
     Ok((verdict, lifecycle))
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/role_rights.rs"]
+mod role_fixture;
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use crate::{mssql_config_apply::versions::parse_versions, snapshot::StoredTimestamp};
+    use ibcmd_restructure::names::{deflate, inflate};
+
+    fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
+        let stamp = StoredTimestamp::SqlServer("2026-01-01T00:00:00".to_owned());
+        StoredRow {
+            name: name.to_owned(),
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp,
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn selected_sql_role_assets_are_bound_to_graph_and_versions() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let role_fixture::RoleStage {
+                packed,
+                row: role,
+                catalog,
+                changed,
+            } = role_fixture::role_stage(profile);
+            let versions = parse_versions(&packed["versions"]).unwrap();
+            let changed_versions = parse_versions(
+                &ibcmd_module_blob::patch_versions_blob_bytes(
+                    &packed["versions"],
+                    std::slice::from_ref(&role),
+                    false,
+                )
+                .unwrap()
+                .blob,
+            )
+            .unwrap();
+            let active: Vec<_> = packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect();
+            let staged = vec![row(&role, changed.clone())];
+            let names = role_body_names(&active, &staged).unwrap();
+            assert_eq!(names, BTreeSet::from([role.clone()]));
+            assert!(!names.contains(&format!("{catalog}.0")));
+            assert_eq!(
+                active_role_body_names(&names, &staged, &versions, &changed_versions).unwrap(),
+                names
+            );
+            assert!(
+                active_role_body_names(&names, &[], &versions, &versions)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                active_role_body_names(&names, &[], &versions, &changed_versions).unwrap(),
+                names
+            );
+            validate_selected_role_bodies(
+                &active,
+                &staged,
+                &names,
+                &versions,
+                &changed_versions,
+                profile,
+            )
+            .unwrap();
+            let reject = |staged: &[StoredRow], next: &VersionsRow| {
+                assert!(
+                    validate_selected_role_bodies(
+                        &active, staged, &names, &versions, next, profile
+                    )
+                    .is_err()
+                );
+            };
+            reject(&staged, &versions); // changed payload with same version
+            reject(&[], &changed_versions); // changed version with no stage
+            let missing_target = String::from_utf8(inflate(&changed).unwrap())
+                .unwrap()
+                .replace(&catalog, "deed0000-0000-4000-8000-000000000009");
+            reject(
+                &[row(&role, deflate(missing_target.as_bytes()).unwrap())],
+                &changed_versions,
+            );
+            let unchanged = vec![row(&role, packed[&role].clone())];
+            validate_selected_role_bodies(
+                &active, &unchanged, &names, &versions, &versions, profile,
+            )
+            .unwrap();
+            let without_body: Vec<_> = active.iter().filter(|r| r.name != role).cloned().collect();
+            assert!(
+                validate_selected_role_bodies(
+                    &without_body,
+                    &staged,
+                    &names,
+                    &versions,
+                    &changed_versions,
+                    profile
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_role_rights_publication_keeps_schema_and_typed_cache_payloads() {
+        use crate::{
+            portable::{ChangeContext, plan_change, plan_first},
+            snapshot::{file, logical_stored_row},
+            test_scratch::TestScratch,
+        };
+        use ibcmd_filedb::{Timestamp, open_for_write};
+        use ibcmd_restructure::service_cache::{CACHE_ORDER, SI_VERSIONS};
+        use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
+        use std::{fs, io::Read, path::PathBuf};
+
+        let dir = std::env::temp_dir().join(format!("ibcmd-role-planner-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let scratch = TestScratch::adopt(dir);
+        let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/tiny.1CD.gz");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(input).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(scratch.join("1Cv8.1CD"), bytes).unwrap();
+        let mut session = open_for_write(&scratch).unwrap();
+        let initial_snapshot = file::read(&mut session).unwrap().configuration;
+        drop(session);
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let role_fixture::RoleStage {
+                packed,
+                row: role,
+                changed,
+                ..
+            } = role_fixture::role_stage(profile);
+            let mut initial = initial_snapshot.clone();
+            let stamp = initial.active[0].modified.clone();
+            let physical = |name: &str, bytes: Vec<u8>| StoredRow {
+                name: name.to_owned(),
+                part: 0,
+                creation: stamp.clone(),
+                modified: stamp.clone(),
+                attributes: 0,
+                data_size: bytes.len() as u64,
+                bytes,
+            };
+            initial.active.clear();
+            initial.staged = packed
+                .iter()
+                .map(|(name, bytes)| physical(name, bytes.clone()))
+                .collect();
+            initial
+                .params
+                .retain(|r| !r.name.ends_with(".si") && !r.name.eq_ignore_ascii_case(SI_VERSIONS));
+            initial.files.retain(|r| {
+                !r.name
+                    .eq_ignore_ascii_case(ibcmd_restructure::service_cache::MOBILE_VERSIONS)
+            });
+            let first = plan_first(
+                &initial,
+                &BootstrapOptions {
+                    profile,
+                    ..BootstrapOptions::default()
+                },
+                &stamp,
+            )
+            .unwrap();
+            let mut source = first.output().clone();
+            let version = ibcmd_module_blob::patch_versions_blob_bytes(
+                &packed["versions"],
+                std::slice::from_ref(&role),
+                false,
+            )
+            .unwrap()
+            .blob;
+            source.staged = vec![
+                physical(&role, changed.clone()),
+                physical("versions", version),
+            ];
+            let context = ChangeContext::verified(
+                &source,
+                "role planner synthetic stage".to_owned(),
+                profile,
+                false,
+            )
+            .unwrap();
+            let before = source.fingerprint().unwrap();
+            let now = StoredTimestamp::File(Timestamp::now_local().unwrap().0);
+            let plan = plan_change(&source, &context, &now).unwrap();
+            let out = plan.output();
+            assert!(out.staged.is_empty());
+            assert!(plan.created_tables().is_empty());
+            assert_eq!(out.published_schema, source.published_schema);
+            assert_eq!(out.schema_storage, source.schema_storage);
+            assert_eq!(
+                logical_stored_row("Config", &out.active, &role).unwrap(),
+                Some(changed)
+            );
+            for name in CACHE_ORDER
+                .iter()
+                .copied()
+                .chain([ibcmd_restructure::service_cache::DB_NAMES])
+            {
+                assert_eq!(
+                    logical_stored_row("Params", &source.params, name).unwrap(),
+                    logical_stored_row("Params", &out.params, name).unwrap(),
+                    "unexpected cache payload change: {name}"
+                );
+            }
+            assert_ne!(
+                logical_stored_row("Params", &source.params, SI_VERSIONS).unwrap(),
+                logical_stored_row("Params", &out.params, SI_VERSIONS).unwrap()
+            );
+            for old in source
+                .active
+                .iter()
+                .filter(|r| r.name != role && r.name != "versions")
+            {
+                assert!(out.active.contains(old));
+            }
+            assert_eq!(source.fingerprint().unwrap(), before);
+        }
+    }
 }

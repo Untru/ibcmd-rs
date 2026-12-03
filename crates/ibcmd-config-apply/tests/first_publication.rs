@@ -7,6 +7,9 @@ use ibcmd_config_apply::{
 };
 use ibcmd_filedb::{Timestamp, open_for_write};
 
+#[path = "support/role_rights.rs"]
+mod role_rights;
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -46,91 +49,13 @@ fn first_stage() -> ConfigurationSnapshot {
 fn existing_role_stage(
     profile: ibcmd_config_apply::restructure::bootstrap::BootstrapProfile,
 ) -> (ConfigurationSnapshot, String, String, Vec<u8>) {
-    use ibcmd_config_apply::{
-        restructure::{bootstrap::BootstrapProfile, names::deflate},
-        snapshot::StoredRow,
-    };
-    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
-    use std::{collections::BTreeMap, sync::Arc};
-    let (runtime, dialect, empty) = match profile {
-        BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
-        BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
-    };
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    let scaffold = repo.join("file-infobase").join(empty);
-    let public = repo.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
-    let anchor = PathBuf::from("role-existing-activation");
-    let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
-        .unwrap()
-        .replace(
-            "</ChildObjects>",
-            "<Catalog>CovTemplate</Catalog><Role>CovObjectRights</Role></ChildObjects>",
-        );
-    let files = vec![
-        (
-            anchor.join("Configuration.xml"),
-            Arc::new(configuration.as_bytes().to_vec()),
-        ),
-        (
-            anchor.join("Languages/Русский.xml"),
-            Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
-        ),
-        (
-            anchor.join("Catalogs/CovTemplate.xml"),
-            Arc::new(fs::read(public.join("Catalogs/CovTemplate.xml")).unwrap()),
-        ),
-        (
-            anchor.join("Roles/CovObjectRights.xml"),
-            Arc::new(fs::read(public.join("Roles/CovObjectRights.xml")).unwrap()),
-        ),
-    ];
-    let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
-    let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
-    let catalog = compiler
-        .index
-        .uuid_of("Catalog.CovTemplate")
-        .unwrap()
-        .to_owned();
-    let role = compiler
-        .index
-        .uuid_of("Role.CovObjectRights")
-        .unwrap()
-        .to_owned();
-    let row = format!("{role}.0");
-    let mut packed = BTreeMap::from([
-        ("root".to_owned(), deflate(&root::root_row(&facts)).unwrap()),
-        (
-            "version".to_owned(),
-            deflate(&root::version_row(&facts).unwrap()).unwrap(),
-        ),
-    ]);
-    for entry in compiler.index.objects.values() {
-        let xml = &files
-            .iter()
-            .find(|(path, _)| path == &entry.path)
-            .unwrap()
-            .1;
-        packed.insert(
-            entry.uuid.clone(),
-            deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
-                .unwrap(),
-        );
-    }
-    // The ordinary native Role body: Read and View on the actual Catalog.
-    let rights = |read| {
-        format!(
-            "{{10,{{1,{{{{1,{catalog},0,0}},{{0,1c87578f-9e09-4ec0-a991-5629c87b1588,{read},aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}}}}}},{{0}},4294967295,1,0,4294967295}}"
-        )
-    };
-    packed.insert(row.clone(), deflate(rights(1).as_bytes()).unwrap());
-    let names = packed.keys().cloned().collect::<Vec<_>>();
-    packed.insert(
-        "versions".into(),
-        deflate(&root::versions_row(&names, || {
-            uuid::Uuid::new_v4().to_string()
-        }))
-        .unwrap(),
-    );
+    use ibcmd_config_apply::snapshot::StoredRow;
+    let role_rights::RoleStage {
+        packed,
+        row,
+        catalog,
+        changed,
+    } = role_rights::role_stage(profile);
     let mut initial = first_stage();
     let stamp = initial.staged[0].modified.clone();
     initial.staged = packed
@@ -156,7 +81,6 @@ fn existing_role_stage(
     .unwrap();
     let mut active = first.output().clone();
     active.staged = active.active.clone();
-    let changed = deflate(rights(0).as_bytes()).unwrap();
     let body = active.staged.iter_mut().find(|r| r.name == row).unwrap();
     body.bytes = changed.clone();
     body.data_size = changed.len() as u64;
@@ -165,10 +89,13 @@ fn existing_role_stage(
         .iter_mut()
         .find(|r| r.name == "versions")
         .unwrap();
-    version.bytes =
-        ibcmd_module_blob::patch_versions_blob_bytes(&version.bytes, &[row.clone()], false)
-            .unwrap()
-            .blob;
+    version.bytes = ibcmd_module_blob::patch_versions_blob_bytes(
+        &version.bytes,
+        std::slice::from_ref(&row),
+        false,
+    )
+    .unwrap()
+    .blob;
     version.data_size = version.bytes.len() as u64;
     (active, row, catalog, changed)
 }
@@ -236,6 +163,14 @@ fn existing_role_rights_body_admission_is_bound_to_effective_metadata() {
                 .unwrap()
                 .needs_restructuring,
             "malformed active Role body was not bound"
+        );
+
+        let mut missing_old = source.clone();
+        missing_old.active.retain(|part| part.name != row);
+        assert!(
+            !check_change(&missing_old, profile)
+                .is_ok_and(|verdict| !verdict.needs_restructuring && verdict.is_conclusive()),
+            "changed existing Role without active body was admitted"
         );
 
         let mut damaged_frame = source.clone();

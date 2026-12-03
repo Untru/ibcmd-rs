@@ -403,6 +403,7 @@ struct InputSelection<'a> {
     params: BTreeSet<String>,
     include_mobile: bool,
     include_eds: bool,
+    include_role_rights: bool,
     history_names: &'a BTreeSet<String>,
 }
 
@@ -418,6 +419,7 @@ fn read_inputs(
         params: mut selected_params,
         include_mobile,
         include_eds,
+        include_role_rights,
         history_names,
     } = selection;
     let mut selected = descriptor_names(active_versions, staged_versions)?;
@@ -475,6 +477,42 @@ fn read_inputs(
         &assets,
     )?);
     selected.extend(assets);
+    let mut active_names = selected.clone();
+    if include_role_rights {
+        // Ordinary exclusive apply may publish a changed Role body alongside
+        // other nonstructural metadata. The Rights inventory is derived from
+        // the actual root descriptors; the suffix alone is not a role proof.
+        // Dynamic Help stages deliberately do not broaden their admission.
+        let rights = crate::portable::role_body_names(&active, &staged)?;
+        ensure!(
+            rights.is_disjoint(&selected),
+            "Role/Help asset name collision"
+        );
+        let staged_rights = read_named_rows(client, database, SelectedTable::ConfigSave, &rights)?;
+        let active_rights = crate::portable::active_role_body_names(
+            &rights,
+            &staged_rights,
+            active_versions,
+            staged_versions,
+        )?;
+        active.extend(read_named_rows(
+            client,
+            database,
+            SelectedTable::Config,
+            &active_rights,
+        )?);
+        staged.extend(staged_rights);
+        crate::portable::validate_selected_role_bodies(
+            &active,
+            &staged,
+            &rights,
+            active_versions,
+            staged_versions,
+            profile,
+        )?;
+        active_names.extend(active_rights);
+        selected.extend(rights);
+    }
     // Keep physical alias names/headers intact for CAS. Only the semantic
     // projection below renames them in memory.
     let history_rows = read_named_rows(client, database, SelectedTable::Config, history_names)?;
@@ -483,7 +521,6 @@ fn read_inputs(
         active_physical.extend(active.iter().cloned());
         active_physical.extend(history_rows.iter().cloned());
     }
-    let mut active_names = selected.clone();
     active_names.extend(history_names.iter().cloned());
     let params = read_named_rows(client, database, SelectedTable::Params, &selected_params)?;
     let mut guard = String::new();
@@ -544,6 +581,7 @@ pub(super) fn plan(
             params: epoch_names(),
             include_mobile: false,
             include_eds: true,
+            include_role_rights: true,
             history_names: &BTreeSet::new(),
         },
     )?;
@@ -690,6 +728,7 @@ fn read_projected_history(
             params: selected_params,
             include_mobile: true,
             include_eds: false,
+            include_role_rights: false,
             history_names: &history_names,
         },
     )?;
@@ -1024,6 +1063,7 @@ pub(super) fn plan_first_dynamic(
             params: BTreeSet::from([rows::HELP_PROPS.to_owned()]),
             include_mobile: true,
             include_eds: false,
+            include_role_rights: false,
             history_names: &BTreeSet::new(),
         },
     )?;

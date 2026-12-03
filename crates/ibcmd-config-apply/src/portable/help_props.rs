@@ -26,7 +26,7 @@ use crate::{
     snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp},
 };
 
-fn configuration_facts(
+pub(super) fn configuration_facts(
     config: &Rows<'_>,
 ) -> Result<ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts> {
     let root = parse_root_plain(&inflate_complete_row(

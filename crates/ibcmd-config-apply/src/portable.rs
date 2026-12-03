@@ -6,6 +6,7 @@
 
 mod check;
 pub use check::check_change;
+pub(crate) use check::{active_role_body_names, role_body_names, validate_selected_role_bodies};
 mod change;
 pub(crate) mod display;
 pub(crate) mod dynamic_help;
