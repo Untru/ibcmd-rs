@@ -344,10 +344,74 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
     let mut saved: std::collections::HashMap<(String, i32), String> =
         std::collections::HashMap::new();
     let mut saved_bytes = 0u64;
+    let mut bound_replaced_keys = std::collections::BTreeSet::new();
 
     // Bytes of the rows the apply changes (the server compares, so unchanged
     // rows never travel).
-    if request.blobs == RecoveryBlobs::Changed {
+    if let Some(bound) = request
+        .bound_special_rows
+        .filter(|_| request.dynamic_generation.is_none())
+    {
+        use crate::snapshot::StoredTimestamp;
+        use crate::snapshot::mssql::SelectedTable;
+        ensure!(
+            request.blobs == RecoveryBlobs::Changed,
+            "typed fold requires complete Config recovery blobs"
+        );
+        for meta in request.replaced {
+            let mut rows = bound.iter().filter(|image| {
+                image.table == SelectedTable::Config
+                    && image.row.name.eq_ignore_ascii_case(&meta.name)
+                    && image.row.part as i32 == meta.part
+            });
+            let row = &rows
+                .next()
+                .context("typed fold lacks a bound replaced Config row")?
+                .row;
+            let (StoredTimestamp::SqlServer(creation), StoredTimestamp::SqlServer(modified)) =
+                (&row.creation, &row.modified)
+            else {
+                anyhow::bail!("invalid bound fold recovery row dates");
+            };
+            let same_timestamp = |native: &str, stored: &str| -> bool {
+                // datetime2 may omit its all-zero fractional suffix in ISO
+                // versus ODBC formatting; compare the same datetime value.
+                let normalize = |value: &str| {
+                    let date = value.replace('T', " ");
+                    if let Some((base, fraction)) = date.split_once('.') {
+                        let fraction = fraction.trim_end_matches('0');
+                        if fraction.is_empty() {
+                            base.to_owned()
+                        } else {
+                            format!("{base}.{fraction}")
+                        }
+                    } else {
+                        date
+                    }
+                };
+                normalize(native) == normalize(stored)
+            };
+            ensure!(
+                rows.next().is_none()
+                    && row.data_size as i64 == meta.data_size
+                    && row.bytes.len() as i64 == meta.byte_len
+                    && u32::try_from(meta.attributes).ok() == Some(row.attributes)
+                    && same_timestamp(&meta.creation, creation)
+                    && same_timestamp(&meta.modified, modified)
+                    && super::model::hex_lower(&Sha256::digest(&row.bytes))
+                        .eq_ignore_ascii_case(&meta.sha256),
+                "typed fold replaced Config preimage differs from planned metadata"
+            );
+            let key = meta.key();
+            ensure!(
+                bound_replaced_keys.insert(key.clone()),
+                "duplicate typed fold Config preimage"
+            );
+            let at = pack.add(&row.bytes)?;
+            saved_bytes += row.bytes.len() as u64;
+            saved.insert(key, at);
+        }
+    } else if request.blobs == RecoveryBlobs::Changed {
         let query = format!(
             "SELECT c.FileName, c.PartNo, c.BinaryData FROM {db}.dbo.Config c WHERE EXISTS (SELECT 1 FROM {db}.dbo.ConfigSave s WHERE s.FileName = c.FileName) \
              AND NOT EXISTS (SELECT 1 FROM {db}.dbo.ConfigSave s WHERE s.FileName = c.FileName AND s.PartNo = c.PartNo AND s.DataSize = c.DataSize AND s.BinaryData = c.BinaryData) ORDER BY c.FileName, c.PartNo"
@@ -412,6 +476,11 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
             else {
                 anyhow::bail!("invalid bound history SQL timestamps");
             };
+            if bound_replaced_keys.contains(&(row.name.to_ascii_lowercase(), row.part as i32))
+                && *table == crate::snapshot::mssql::SelectedTable::Config
+            {
+                continue;
+            }
             let table = table.sql_name();
             ensure!(
                 seen.insert((table, row.name.to_ascii_lowercase(), row.part)),
@@ -773,6 +842,14 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
     {
         dynamic_note
             + "\nA measured owner Help generation writes the sixteen Params service aliases without a deleted alias.\nRetain all prior aliases untouched. If a previously absent marker is not in special_rows.tsv, remove only that marker created by this generation.\nWhen help_services_before.tsv is present, restore the complete bound service parts\n(Help master streams and any listed MobileVersions.dat header/payload)\nusing help_services_restore.txt and this same rows.pack; do not substitute later reads.\n"
+    } else {
+        dynamic_note
+    };
+    let dynamic_note = if request.dynamic_generation.is_none()
+        && request.bound_special_rows.is_some()
+    {
+        dynamic_note
+            + "\nThe typed Help fold removed the complete prior Config/Params history. For stopped recovery after confirmed commit, do not run another apply. Restore all exact ordinary stages from config_replaced.tsv and the additional ordinary preimages in special_rows.tsv, then restore the prior marker and alias rows from special_rows.tsv. Restore all Params/Files physical parts in help_services_before.tsv with help_services_restore.txt and the same recovery pack. Verify the live postimage before changing it; do not regenerate historical UUIDs or infer bytes from a later read.\n"
     } else {
         dynamic_note
     };

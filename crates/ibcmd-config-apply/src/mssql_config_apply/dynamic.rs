@@ -1605,7 +1605,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 super::existing_help::HistoryAdmission {
                     history: &history,
                     config_inventory: &overlay,
-                    effective_versions: &old_versions,
+                    effective_versions: Some(&old_versions),
                     staged_versions: &new_versions,
                     profile,
                     body_name: &body.name,

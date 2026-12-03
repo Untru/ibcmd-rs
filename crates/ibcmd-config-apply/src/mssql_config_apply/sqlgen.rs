@@ -296,6 +296,8 @@ pub struct ScriptInputs {
     pub params_marker_guard_sql: String,
     pub(crate) help_services_guard_sql: String,
     pub(crate) help_service_rewrites: Vec<LogicalServiceRewrite>,
+    /// Complete, typed Params SI aliases bound by the Help fold proof.
+    pub(crate) help_fold_aliases: Vec<String>,
     /// Dynamic generations to fold into the ordinary rows, oldest first.
     pub generations: Vec<Uuid>,
     /// `_ConfigChngR` exists: reset the change registrations of the staged
@@ -436,6 +438,39 @@ fn assert_fingerprint(
 /// The whole apply as one T-SQL batch: one transaction that either leaves the
 /// database exactly as it was or moves every staged row into `Config`.
 pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
+    if !input.help_fold_aliases.is_empty() {
+        use crate::apply_check::roles::DYNAMIC_UPDATE_INFIX;
+        use ibcmd_restructure::service_cache::{CACHE_ORDER, SI_SUFFIX};
+        use std::collections::BTreeSet;
+        let mut expected = BTreeSet::new();
+        for generation in &input.generations {
+            for service in CACHE_ORDER {
+                let stem = service
+                    .strip_suffix(SI_SUFFIX)
+                    .context("typed service cache lacks suffix")?;
+                expected.insert(format!(
+                    "{stem}{DYNAMIC_UPDATE_INFIX}{generation}{SI_SUFFIX}"
+                ));
+            }
+        }
+        let observed = input
+            .help_fold_aliases
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            !expected.is_empty()
+                && observed == expected
+                && observed.len() == input.help_fold_aliases.len()
+                && input.clear_params_marker
+                && input.special_params.rows == 1
+                && !input.help_services_guard_sql.is_empty()
+                && input.structure_sql.is_none()
+                && input.dropped_rows.is_empty()
+                && input.removed_rows.is_empty(),
+            "typed Help fold SQL lacks complete service/marker preimages"
+        );
+    }
     let db = quote_ident(&input.database)?;
     let mut sql = String::new();
     writeln!(sql, "SET NOCOUNT ON;").unwrap();
@@ -633,6 +668,22 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
             ),
             code::ALIAS_LEFT,
             "a dynamic alias row is left after the fold",
+        );
+    }
+    if !input.help_fold_aliases.is_empty() {
+        let names = name_list(&input.help_fold_aliases);
+        writeln!(sql, "DELETE FROM dbo.Params WHERE FileName IN ({names});").unwrap();
+        throw(
+            &mut sql,
+            &format!("@@ROWCOUNT <> {}", input.help_fold_aliases.len()),
+            code::ALIAS_LEFT,
+            "typed Help fold service alias count differs",
+        );
+        throw(
+            &mut sql,
+            &format!("EXISTS (SELECT 1 FROM dbo.Params WHERE FileName LIKE {ALIAS_PATTERN})"),
+            code::ALIAS_LEFT,
+            "a Params service alias is left after the typed Help fold",
         );
     }
     let clear_params = input.clear_params_marker && input.special_params.rows > 0;
@@ -1351,6 +1402,7 @@ mod tests {
             params_marker_guard_sql: String::new(),
             help_services_guard_sql: String::new(),
             help_service_rewrites: Vec::new(),
+            help_fold_aliases: Vec::new(),
             generations: Vec::new(),
             reset_change_registrations: true,
             files_rewrites: Vec::new(),
@@ -1677,6 +1729,41 @@ SELECT 1;"
         assert!(first < second && second < mv);
         assert!(sql.contains("DELETE FROM dbo.Config WHERE FileName = N'versions_dynupdate_719baa18-69ed-439a-8962-1de53d98e05e';"));
         assert!(sql.contains("DELETE FROM dbo.Params WHERE FileName = N'DynamicallyUpdated';"));
+    }
+
+    #[test]
+    fn typed_help_fold_removes_only_complete_bound_alias_collections_before_publication() {
+        let mut input = inputs();
+        let generation = Uuid::from_u128(77);
+        input.generations = vec![generation];
+        input.special_params.rows = 1;
+        input.special_config.rows = 4;
+        input.help_services_guard_sql = "-- bound complete Help history\n".into();
+        input.help_fold_aliases = ibcmd_restructure::service_cache::CACHE_ORDER
+            .iter()
+            .map(|name| {
+                format!(
+                    "{}_dynupdate_{generation}.si",
+                    name.strip_suffix(".si").unwrap()
+                )
+            })
+            .collect();
+        let sql = render_apply_script(&input).unwrap();
+        let guard = sql.find("-- bound complete Help history").unwrap();
+        let delete = sql
+            .find("DELETE FROM dbo.Params WHERE FileName IN")
+            .unwrap();
+        let publish = sql.find("INSERT dbo.Config").unwrap();
+        assert!(guard < delete && delete < publish);
+        assert!(sql.contains("typed Help fold service alias count differs"));
+        let mut partial = input.clone();
+        partial.help_fold_aliases.pop();
+        assert!(render_apply_script(&partial).is_err());
+        partial = input.clone();
+        partial.clear_params_marker = false;
+        assert!(render_apply_script(&partial).is_err());
+        input.help_services_guard_sql.clear();
+        assert!(render_apply_script(&input).is_err());
     }
 
     #[test]

@@ -168,6 +168,7 @@ pub(super) fn plan(
             layout,
             offset,
         }),
+        bound_special_rows: None,
     })
 }
 

@@ -90,7 +90,7 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectedTable {
     Config,
     ConfigSave,

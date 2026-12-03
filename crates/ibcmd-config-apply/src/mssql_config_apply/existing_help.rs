@@ -22,7 +22,7 @@ use super::{
     sqlgen::{LogicalServiceRewrite, LogicalServiceTable, ParamsRewrite},
     versions::{DynamicHistory, VersionsRow, parse_dynamic_history, parse_versions_plain},
 };
-use crate::apply_check::roles::DYNAMIC_MARKER;
+use crate::apply_check::roles::{DYNAMIC_MARKER, DYNAMIC_UPDATE_INFIX};
 use crate::{
     apply_check::{ObjectOp, Verdict},
     portable::{display, help_props, help_search},
@@ -39,6 +39,9 @@ pub(super) struct HelpPublication {
     pub(super) guard: String,
     pub(super) rewrites: Vec<LogicalServiceRewrite>,
     pub(super) master_reconciled: bool,
+    pub(super) fold_aliases: Vec<String>,
+    pub(super) bound_special_rows: Option<Vec<super::recovery::BoundSpecialRow>>,
+    pub(super) mobile_before: Option<Vec<u8>>,
 }
 
 /// Only the exact-build capability uses this additional proof. The ordinary
@@ -195,6 +198,7 @@ fn admit_scope(
 fn descriptor_names(active: &VersionsRow, staged: &VersionsRow) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::from([
         configuration_rows::ROOT.to_owned(),
+        configuration_rows::VERSION.to_owned(),
         configuration_rows::VERSIONS.to_owned(),
     ]);
     for versions in [active, staged] {
@@ -351,7 +355,7 @@ pub(super) fn plan_structural_epoch(
     Ok(HelpPublication {
         guard: guard_named_rows(SelectedTable::Params, &names, &params)?,
         rewrites: compose_cache_epoch(&params, params_rewrites, None)?,
-        master_reconciled: false,
+        ..HelpPublication::default()
     })
 }
 
@@ -429,14 +433,25 @@ fn read_inputs(
     // Keep physical alias names/headers intact for CAS. Only the semantic
     // projection below renames them in memory.
     let history_rows = read_named_rows(client, database, SelectedTable::Config, history_names)?;
-    let mut active_physical = active.clone();
-    active_physical.extend(history_rows.iter().cloned());
+    let mut active_physical = Vec::new();
+    if !history_rows.is_empty() {
+        active_physical.extend(active.iter().cloned());
+        active_physical.extend(history_rows.iter().cloned());
+    }
     let mut active_names = selected.clone();
     active_names.extend(history_names.iter().cloned());
     let params = read_named_rows(client, database, SelectedTable::Params, &selected_params)?;
     let mut guard = String::new();
     for (table, names, rows) in [
-        (SelectedTable::Config, &active_names, &active_physical),
+        (
+            SelectedTable::Config,
+            &active_names,
+            if history_rows.is_empty() {
+                &active
+            } else {
+                &active_physical
+            },
+        ),
         (SelectedTable::ConfigSave, &selected, &staged),
         (SelectedTable::Files, &selected_files, &files),
         (SelectedTable::Params, &selected_params, &params),
@@ -812,17 +827,27 @@ fn bound_history_markers<'a>(
 pub(super) struct HistoryAdmission<'a> {
     pub(super) history: &'a DynamicHistory,
     pub(super) config_inventory: &'a [RowMeta],
-    pub(super) effective_versions: &'a VersionsRow,
+    pub(super) effective_versions: Option<&'a VersionsRow>,
     pub(super) staged_versions: &'a VersionsRow,
     pub(super) profile: BootstrapProfile,
     pub(super) body_name: &'a str,
 }
 
-pub(super) fn plan_continuation(
+struct HistoryInputs {
+    snapshot: ConfigurationSnapshot,
+    guard: String,
+    history_rows: Vec<StoredRow>,
+    folded_base: Vec<StoredRow>,
+    projected: VersionsRow,
+    help_payload: Vec<u8>,
+}
+
+fn read_projected_history(
     client: &dyn SqlClient,
     database: &str,
-    scope: HistoryAdmission<'_>,
-) -> Result<DynamicHelpPublication> {
+    scope: &HistoryAdmission<'_>,
+    selected_params: BTreeSet<String>,
+) -> Result<HistoryInputs> {
     let ordinary_rows = read_named_rows(
         client,
         database,
@@ -838,11 +863,6 @@ pub(super) fn plan_continuation(
         .iter()
         .map(|r| r.name.clone())
         .collect();
-    let mut selected_params =
-        BTreeSet::from([rows::HELP_PROPS.to_owned(), DYNAMIC_MARKER.to_owned()]);
-    for generation in &scope.history.generations {
-        selected_params.insert(help_props_alias(*generation)?);
-    }
     let HelpInputs {
         mut snapshot,
         guard,
@@ -864,6 +884,25 @@ pub(super) fn plan_continuation(
         typed_assets.contains(&scope.body_name.to_ascii_lowercase()),
         "continued Help body does not belong to the exact owner graph"
     );
+    let mut ordinary_owners: BTreeSet<_> =
+        history_steps(scope.history, &history_rows, &typed_assets)?
+            .into_iter()
+            .flat_map(|step| [step.owner, step.body])
+            .collect();
+    ordinary_owners.extend(snapshot.staged.iter().map(|r| r.name.to_ascii_lowercase()));
+    let folded_base: Vec<_> = snapshot
+        .active
+        .iter()
+        .filter(|r| ordinary_owners.contains(&r.name.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    ensure!(
+        folded_base.len() == ordinary_owners.len()
+            && folded_base
+                .iter()
+                .all(|r| r.part == 0 && r.attributes == 0 && r.data_size == r.bytes.len() as u64),
+        "unmeasured retained ordinary Help history preimage"
+    );
     let (projected, before_props) = project_history(
         &mut snapshot,
         scope.history,
@@ -873,7 +912,9 @@ pub(super) fn plan_continuation(
         scope.profile,
     )?;
     ensure!(
-        &projected == scope.effective_versions,
+        scope
+            .effective_versions
+            .is_none_or(|expected| &projected == expected),
         "effective Help history changed during planning"
     );
     let RowName::Body { owner, .. } = classify_name(scope.body_name) else {
@@ -886,27 +927,71 @@ pub(super) fn plan_continuation(
         scope.body_name,
         scope.staged_versions.generation,
     )?;
-    let help_payload = Some(
-        help_props::reconcile(
-            &effective(&snapshot.active, &snapshot.staged),
-            scope.staged_versions,
-            scope.profile,
-            Some(before_props.clone()),
-        )?
-        .unwrap_or(before_props),
-    );
-    // Subsequent warm dynamic generations renew Modified in all the
-    // master streams, including unchanged payloads, while preserving Creation.
-    let mut master: BTreeMap<_, _> = help_search::plan_master_invalidation(
-        &snapshot,
-        &projected,
+    // For both publication modes verify the complete selected current
+    // stage against its *effective* physical preimage, not the stale base.
+    for name in [
+        configuration_rows::ROOT,
+        configuration_rows::VERSION,
+        owner,
+        scope.body_name,
+    ] {
+        let old = logical_stored_row("Config", &snapshot.active, name)?
+            .context("current Help preimage missing")?;
+        let next = logical_stored_row("ConfigSave", &snapshot.staged, name)?
+            .context("current paired Help stage missing")?;
+        if name.eq_ignore_ascii_case(scope.body_name) {
+            let old = inflate_complete_row(&old)?;
+            let next = inflate_complete_row(&next)?;
+            validate_help_plaintext(&old)?;
+            validate_help_plaintext(&next)?;
+            ensure!(
+                old != next,
+                "paired Help stage has no genuine effective body change"
+            );
+        } else if name == configuration_rows::ROOT || name == configuration_rows::VERSION {
+            ensure!(
+                old == next,
+                "paired Help stage changes an ordinary service row"
+            );
+        } else {
+            ensure!(
+                inflate_complete_row(&old)? == inflate_complete_row(&next)?,
+                "paired Help stage changes owner descriptor semantics"
+            );
+        }
+    }
+    let help_payload = help_props::reconcile(
+        &effective(&snapshot.active, &snapshot.staged),
         scope.staged_versions,
         scope.profile,
+        Some(before_props.clone()),
     )?
-    .into_iter()
-    .map(|row| (row.name, row.bytes))
-    .collect();
-    let measured_master = help_search::master_file_names(&snapshot.active, scope.profile)?;
+    .unwrap_or(before_props);
+    Ok(HistoryInputs {
+        snapshot,
+        guard,
+        history_rows,
+        folded_base,
+        projected,
+        help_payload,
+    })
+}
+
+fn history_master_rewrites(
+    snapshot: &ConfigurationSnapshot,
+    projected: &VersionsRow,
+    staged: &VersionsRow,
+    profile: BootstrapProfile,
+    renew_creation: bool,
+) -> Result<Vec<LogicalServiceRewrite>> {
+    // Subsequent warm dynamic generations renew Modified in all the
+    // master streams, including unchanged payloads, while preserving Creation.
+    let mut master: BTreeMap<_, _> =
+        help_search::plan_master_invalidation(snapshot, projected, staged, profile)?
+            .into_iter()
+            .map(|row| (row.name, row.bytes))
+            .collect();
+    let measured_master = help_search::master_file_names(&snapshot.active, profile)?;
     ensure!(
         !measured_master.is_empty(),
         "dynamic continuation lacks native master stream closure"
@@ -924,10 +1009,16 @@ pub(super) fn plan_continuation(
             LogicalServiceTable::Files,
             before,
             next,
-            false,
+            renew_creation,
         )?);
     }
     ensure!(master.is_empty(), "unmeasured master stream rewrite");
+    Ok(service_rewrites)
+}
+
+fn history_mobile_rewrite(
+    snapshot: &ConfigurationSnapshot,
+) -> Result<(LogicalServiceRewrite, Vec<u8>)> {
     let mobile_parts = source_parts("Files", &snapshot.files, MOBILE_VERSIONS)?;
     ensure!(
         mobile_parts.len() == 1,
@@ -937,12 +1028,38 @@ pub(super) fn plan_continuation(
         .context("dynamic mobile ring missing")?;
     let mobile_next =
         super::versions::mobile_versions_prepend(&mobile_before, uuid::Uuid::new_v4())?;
-    service_rewrites.push(LogicalServiceRewrite::new(
-        LogicalServiceTable::Files,
-        mobile_parts,
-        mobile_next,
-        true,
-    )?);
+    let rewrite =
+        LogicalServiceRewrite::new(LogicalServiceTable::Files, mobile_parts, mobile_next, true)?;
+    Ok((rewrite, mobile_before))
+}
+
+pub(super) fn plan_continuation(
+    client: &dyn SqlClient,
+    database: &str,
+    scope: HistoryAdmission<'_>,
+) -> Result<DynamicHelpPublication> {
+    let mut selected_params =
+        BTreeSet::from([rows::HELP_PROPS.to_owned(), DYNAMIC_MARKER.to_owned()]);
+    for generation in &scope.history.generations {
+        selected_params.insert(help_props_alias(*generation)?);
+    }
+    let HistoryInputs {
+        snapshot,
+        guard,
+        history_rows,
+        projected,
+        help_payload,
+        ..
+    } = read_projected_history(client, database, &scope, selected_params)?;
+    let mut service_rewrites = history_master_rewrites(
+        &snapshot,
+        &projected,
+        scope.staged_versions,
+        scope.profile,
+        false,
+    )?;
+    let (mobile_rewrite, mobile_before) = history_mobile_rewrite(&snapshot)?;
+    service_rewrites.push(mobile_rewrite);
     let markers = bound_history_markers(&snapshot, &history_rows)?;
     let bound_markers = Some(vec![
         super::recovery::BoundSpecialRow::new(SelectedTable::Config, markers.config.clone())?,
@@ -951,9 +1068,153 @@ pub(super) fn plan_continuation(
     Ok(DynamicHelpPublication {
         guard,
         service_rewrites,
-        help_payload,
+        help_payload: Some(help_payload),
         mobile_before,
         bound_markers,
+    })
+}
+
+/// Cheap stage shape only, before any permission to fold. Owner kind and
+/// every physical preimage are established by the shared history planner.
+pub(super) fn paired_fold_body<'a>(
+    staged: &'a [RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+) -> Option<&'a str> {
+    if staged.len() != 5 {
+        return None;
+    }
+    let mut bodies = staged.iter().filter_map(|r| {
+        let RowName::Body { owner, .. } = classify_name(&r.name) else {
+            return None;
+        };
+        Some((owner, r.name.as_str()))
+    });
+    let (owner, body) = bodies.next()?;
+    if bodies.next().is_some() {
+        return None;
+    }
+    let expected = BTreeSet::from([
+        owner.to_ascii_lowercase(),
+        body.to_ascii_lowercase(),
+        configuration_rows::ROOT.to_owned(),
+        configuration_rows::VERSION.to_owned(),
+        configuration_rows::VERSIONS.to_owned(),
+    ]);
+    let actual = staged
+        .iter()
+        .map(|r| r.name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    if actual != expected
+        || !staged.iter().all(|r| {
+            r.part == 0
+                && r.attributes == 0
+                && r.data_size == r.byte_len
+                && active.get(&r.key()).is_some_and(|old| {
+                    old.part == 0
+                        && old.attributes == 0
+                        && old.data_size == old.byte_len
+                        && (!(r.name.eq_ignore_ascii_case(configuration_rows::ROOT)
+                            || r.name.eq_ignore_ascii_case(configuration_rows::VERSION))
+                            || (old.sha256 == r.sha256 && old.data_size == r.data_size))
+                })
+        })
+    {
+        return None;
+    }
+    Some(body)
+}
+
+pub(super) fn plan_fold(
+    client: &dyn SqlClient,
+    database: &str,
+    scope: HistoryAdmission<'_>,
+    params_rewrites: &mut Vec<ParamsRewrite>,
+) -> Result<HelpPublication> {
+    ensure!(
+        params_rewrites.is_empty(),
+        "typed Help fold cannot mix registry rewrites"
+    );
+    let db = super::model::quote_ident(database)?;
+    // Before reading any alias bodies, re-bind the independently bounded
+    // Config and complete Params inventory, including absence of unknown rows.
+    let config = dynamic_overlay::inventory(client, &db)?;
+    ensure!(
+        config == scope.config_inventory,
+        "Config history changed during typed fold planning"
+    );
+    let generations: Vec<_> = scope
+        .history
+        .generations
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let params = dynamic_overlay::continued_help_inventory(client, &db, &generations)?;
+    let mut selected = params
+        .iter()
+        .map(|r| r.name.clone())
+        .collect::<BTreeSet<_>>();
+    selected.insert(DYNAMIC_MARKER.to_owned());
+    let HistoryInputs {
+        snapshot,
+        mut guard,
+        history_rows,
+        folded_base,
+        projected,
+        help_payload,
+    } = read_projected_history(client, database, &scope, selected)?;
+    guard.push_str(&dynamic_overlay::guard(
+        "Config",
+        dynamic_overlay::CONFIG_FILTER,
+        &config,
+    ));
+    guard.push_str(&dynamic_overlay::guard(
+        "Params",
+        dynamic_overlay::PARAMS_FILTER,
+        &params,
+    ));
+    // The native exclusive fold normalizes every ordinary cache and renews
+    // both master stream headers, with the latest effective HelpProps.
+    let mut rewrites = compose_cache_epoch(&snapshot.params, params_rewrites, Some(help_payload))?;
+    rewrites.extend(history_master_rewrites(
+        &snapshot,
+        &projected,
+        scope.staged_versions,
+        scope.profile,
+        true,
+    )?);
+    let (mobile, mobile_before) = history_mobile_rewrite(&snapshot)?;
+    rewrites.push(mobile);
+    let fold_aliases: Vec<_> = params
+        .iter()
+        .filter(|r| r.name.to_ascii_lowercase().contains(DYNAMIC_UPDATE_INFIX))
+        .map(|r| r.name.clone())
+        .collect();
+    // Save every physical alias and marker that will disappear. Also save
+    // ordinary rows overwritten by prior aliases but not named by this
+    // ConfigSave stage: the legacy replacement table cannot recover them.
+    let mut bound = Vec::new();
+    for row in history_rows.into_iter().chain(folded_base) {
+        bound.push(super::recovery::BoundSpecialRow::new(
+            SelectedTable::Config,
+            row,
+        )?);
+    }
+    for row in snapshot.params.into_iter().filter(|r| {
+        r.name.eq_ignore_ascii_case(DYNAMIC_MARKER)
+            || r.name.to_ascii_lowercase().contains(DYNAMIC_UPDATE_INFIX)
+    }) {
+        bound.push(super::recovery::BoundSpecialRow::new(
+            SelectedTable::Params,
+            row,
+        )?);
+    }
+    Ok(HelpPublication {
+        guard,
+        rewrites,
+        master_reconciled: true,
+        fold_aliases,
+        bound_special_rows: Some(bound),
+        mobile_before: Some(mobile_before),
     })
 }
 

@@ -70,6 +70,7 @@ use sqlgen::{
 enum LimitedExistingScope {
     Catalog(existing_catalog::ExistingCatalog),
     Help(Box<crate::apply_check::Verdict>),
+    HelpFold,
 }
 
 /// How the apply learns that nobody else is connected.
@@ -587,13 +588,7 @@ pub(crate) fn require_settled_storage(client: &dyn SqlClient, db: &str) -> Resul
     // An overlay of a dynamic update in Params (a `.si` row under an alias name)
     // is folded by the native apply's `.si` promotion; this apply only folds
     // `Config`, so it leaves such a database to the native one.
-    let params_overlays = scalar_i64(
-        client,
-        &format!(
-            "SELECT COUNT_BIG(*) FROM {db}.dbo.Params WHERE FileName LIKE {}",
-            sqlgen::ALIAS_PATTERN
-        ),
-    )?;
+    let params_overlays = params_overlay_count(client, db)?;
     if params_overlays != 0 {
         return Err(NeedsNativeApply::apply(format!(
             "Params holds {params_overlays} dynamic-update overlay row(s) (names with _dynupdate_): run the native `ibcmd infobase config apply`"
@@ -601,6 +596,16 @@ pub(crate) fn require_settled_storage(client: &dyn SqlClient, db: &str) -> Resul
         .into());
     }
     require_schema_settled(client, db)
+}
+
+fn params_overlay_count(client: &dyn SqlClient, db: &str) -> Result<i64> {
+    scalar_i64(
+        client,
+        &format!(
+            "SELECT COUNT_BIG(*) FROM {db}.dbo.Params WHERE FileName LIKE {}",
+            sqlgen::ALIAS_PATTERN
+        ),
+    )
 }
 
 /// The schema must be settled even when the bounded dynamic path accepts measured Params aliases.
@@ -975,6 +980,7 @@ pub struct ConfigApplyPlan {
     registration: registrations::RegistrationPlan,
     removals: removals::Removals,
     first: Option<first::FirstPublication>,
+    bound_special_rows: Option<Vec<recovery::BoundSpecialRow>>,
 }
 
 pub fn plan(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<ConfigApplyPlan> {
@@ -1027,6 +1033,7 @@ pub fn plan_with_gate(
             registration: registrations::RegistrationPlan::default(),
             removals: removals::Removals::default(),
             first: None,
+            bound_special_rows: None,
         });
     }
     if scalar_i64(client, &format!("SELECT COUNT_BIG(*) FROM {db}.dbo.Config"))? == 0 {
@@ -1197,7 +1204,7 @@ pub fn plan_with_gate(
             }
         }
     }
-    require_settled_storage(client, &db)?;
+    require_schema_settled(client, &db)?;
     timings.inventory_ms = ms(started);
 
     let active: HashMap<(String, i32), RowMeta> = replaced
@@ -1262,6 +1269,41 @@ pub fn plan_with_gate(
     let params_marker = read_blob(client, database, "Params", "DynamicallyUpdated")?;
     let history =
         versions::parse_dynamic_history(config_marker.as_deref(), params_marker.as_deref())?;
+    let fold_profile = matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    );
+    let help_fold_body = if fold_profile
+        && !history.generations.is_empty()
+        && params_overlay_count(client, &db)? > 0
+    {
+        existing_help::paired_fold_body(&staged, &active)
+    } else {
+        None
+    };
+    if help_fold_body.is_none() {
+        require_settled_storage(client, &db)?;
+    } else {
+        anyhow::ensure!(
+            options.recovery_blobs == RecoveryBlobs::Changed,
+            "typed Help fold requires changed Config recovery blobs to preserve overwritten ordinary rows"
+        );
+        anyhow::ensure!(
+            !has_change_registrations
+                && removals.is_empty()
+                && consumed.is_empty()
+                && dropped_rows.is_empty()
+                && !judged_deleted
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfo) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfoNGS) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestruct) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestructNGS) THEN 0 ELSE 1 END"
+                    )
+                )? == 1,
+            "typed Help folding requires no extension, registration or removal state"
+        );
+    }
     let mut known = vec![active_versions.generation];
     known.extend(history.generations.iter().copied());
     if known.contains(&staged_versions.generation) {
@@ -1394,7 +1436,28 @@ pub fn plan_with_gate(
         }
     }
 
-    let limited_scope = if limited_existing {
+    let limited_scope = if limited_existing && help_fold_body.is_some() {
+        options
+            .platform_profile
+            .require_existing_help_apply_supported()?;
+        let check = crate::apply_check::check_staged(
+            sql,
+            database,
+            xml_version_of(options.platform_profile),
+        )?;
+        anyhow::ensure!(
+            check.is_conclusive()
+                && !check.needs_restructuring
+                && new.is_empty()
+                && check.stats.unreadable == 0
+                && check.stats.body_files_not_compared == 0
+                && check.stats.added_files == 0
+                && check.stats.removed_files == 0
+                && check.stats.format_upgrades == 0,
+            "typed Help fold requires a conclusive in-place comparison"
+        );
+        Some(LimitedExistingScope::HelpFold)
+    } else if limited_existing {
         anyhow::ensure!(
             !has_change_registrations
                 && history.generations.is_empty()
@@ -1471,7 +1534,8 @@ pub fn plan_with_gate(
         anyhow::ensure!(
             match scope {
                 LimitedExistingScope::Catalog(existing_catalog::ExistingCatalog::Comment)
-                | LimitedExistingScope::Help(_) => structure.is_none(),
+                | LimitedExistingScope::Help(_)
+                | LimitedExistingScope::HelpFold => structure.is_none(),
                 LimitedExistingScope::Catalog(
                     existing_catalog::ExistingCatalog::AddOwnAttributes,
                 ) => structure.as_ref().is_some_and(|phase| phase.name_allocation
@@ -1539,7 +1603,11 @@ pub fn plan_with_gate(
     }
 
     // Files.MobileVersions.dat: a fresh GUID at the head.
-    let (files_rewrites, mobile_before) = plan_mobile_versions(client, database, &mut report)?;
+    let (files_rewrites, mut mobile_before) = if help_fold_body.is_some() {
+        (Vec::new(), None)
+    } else {
+        plan_mobile_versions(client, database, &mut report)?
+    };
 
     // The `Params` rows to rewrite: the search information of new objects.
     // The `.ui` rows (the platform's configuration-licensing records) are never
@@ -1601,7 +1669,37 @@ pub fn plan_with_gate(
     // Only the ordinary exclusive existing configuration is measured here.
     // Dynamic folding and structural/owned-object lifecycle have their own
     // effective-row semantics and must not reuse this physical overlay proof.
-    let help = if history.generations.is_empty()
+    let mut help = if let Some(body_name) = help_fold_body {
+        anyhow::ensure!(
+            structure.is_none() && removals.rows.is_empty() && new.is_empty() && created.is_empty(),
+            "typed Help fold cannot mix restructuring or object lifecycle"
+        );
+        let profile = if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529
+        {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+        } else {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83
+        };
+        let mut fold = existing_help::plan_fold(
+            client,
+            database,
+            existing_help::HistoryAdmission {
+                history: &history,
+                config_inventory: &special,
+                effective_versions: None,
+                staged_versions: &staged_versions,
+                profile,
+                body_name,
+            },
+            &mut params_rewrites,
+        )
+        .map_err(|e| NeedsNativeApply::apply(format!("typed Help fold: {e:#}")))?;
+        fold.guard
+            .push_str(&dynamic_overlay::guard("ConfigSave", "1=1", &staged));
+        fold.guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfoNGS WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestruct WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestructNGS WITH (UPDLOCK,HOLDLOCK)) THROW 57316, 'Help fold registration/extension preimage drifted', 1;\n");
+        mobile_before = fold.mobile_before.take();
+        fold
+    } else if history.generations.is_empty()
         && special.is_empty()
         && structure.is_none()
         && removals.rows.is_empty()
@@ -1844,21 +1942,28 @@ pub fn plan_with_gate(
         .count() as i64;
     let mut consumed_names = consumed.iter().cloned().collect::<Vec<_>>();
     consumed_names.sort();
-    let marker_decision = params_marker::plan(params_marker::PlanInput {
-        client,
-        db: &db,
-        profile: options.platform_profile,
-        staged: &staged,
-        replaced: &replaced,
-        special: &special,
-        active_versions: &active_versions,
-        history: &history,
-        config_marker: config_marker.as_deref(),
-        params_marker: params_marker.as_deref(),
-    })
-    .map_err(|error| {
-        NeedsNativeApply::apply(format!("Params marker descriptor decision: {error:#}"))
-    })?;
+    let marker_decision = if help_fold_body.is_some() {
+        params_marker::Decision {
+            clear: true,
+            guard_sql: String::new(),
+        }
+    } else {
+        params_marker::plan(params_marker::PlanInput {
+            client,
+            db: &db,
+            profile: options.platform_profile,
+            staged: &staged,
+            replaced: &replaced,
+            special: &special,
+            active_versions: &active_versions,
+            history: &history,
+            config_marker: config_marker.as_deref(),
+            params_marker: params_marker.as_deref(),
+        })
+        .map_err(|error| {
+            NeedsNativeApply::apply(format!("Params marker descriptor decision: {error:#}"))
+        })?
+    };
     let inputs = ScriptInputs {
         source_preimages: options.source_preimages.clone(),
         database: options.database.clone(),
@@ -1874,6 +1979,7 @@ pub fn plan_with_gate(
         params_marker_guard_sql: marker_decision.guard_sql,
         help_services_guard_sql: help.guard,
         help_service_rewrites: help.rewrites,
+        help_fold_aliases: help.fold_aliases,
         generations: history.generations.clone(),
         reset_change_registrations: has_change_registrations,
         files_rewrites,
@@ -1913,6 +2019,7 @@ pub fn plan_with_gate(
         registration,
         removals,
         first: None,
+        bound_special_rows: help.bound_special_rows.take(),
     })
 }
 
@@ -2056,7 +2163,7 @@ pub fn apply_with_gate(
                     .as_ref()
                     .map_or(&[][..], |inputs| inputs.help_service_rewrites.as_slice()),
                 bound_params_preimages: None,
-                bound_special_rows: None,
+                bound_special_rows: plan.bound_special_rows.as_deref(),
                 backup: plan.report.backup.as_ref(),
                 dynamic_generation: None,
                 appended_existing_rows: &[],

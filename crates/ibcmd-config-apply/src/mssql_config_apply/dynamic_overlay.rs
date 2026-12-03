@@ -41,7 +41,7 @@ const SERVICE_CLASSES: [&str; 16] = [
 
 pub(super) const CONFIG_FILTER: &str =
     "FileName = N'DynamicallyUpdated' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
-const PARAMS_FILTER: &str = "FileName = N'siVersions' OR FileName LIKE N'%.si' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
+pub(super) const PARAMS_FILTER: &str = "FileName = N'siVersions' OR FileName LIKE N'%.si' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!'";
 
 /// Bound before any blob read, and reject multipart, malformed metadata and duplicate keys.
 fn bounded(rows: &[RowMeta]) -> Result<()> {
@@ -342,6 +342,18 @@ pub(super) fn collect_continued_help(
         ServiceScope::ContinuedHelp,
         Some(effective_help_payload),
     )
+}
+
+/// Full ordinary + historical service inventory for typed exclusive folding.
+/// The semantic HelpProps proof must be performed against these physical names.
+pub(super) fn continued_help_inventory(
+    client: &dyn SqlClient,
+    db: &str,
+    history: &[String],
+) -> Result<Vec<RowMeta>> {
+    let rows = read_inventory(client, db, "Params", PARAMS_FILTER)?;
+    validate_service_scope(&rows, history, ServiceScope::ContinuedHelp)?;
+    Ok(rows)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
