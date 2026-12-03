@@ -9,11 +9,11 @@ use ibcmd_compiler_families::compiler::families::assets::validate_help_plaintext
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        CACHE_ORDER, HELP_SEARCH_FILE_PREFIXES, MOBILE_VERSIONS, SI_VERSIONS, configuration_rows,
-        rows,
+        CACHE_ORDER, DB_NAMES, HELP_SEARCH_FILE_PREFIXES, MOBILE_VERSIONS, SI_VERSIONS,
+        configuration_rows, rows,
     },
 };
-use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
+use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapProfile, ServiceRow};
 
 use super::{
     dynamic_overlay,
@@ -46,6 +46,7 @@ pub(super) struct HelpPublication {
     pub(super) guard: String,
     pub(super) rewrites: Vec<LogicalServiceRewrite>,
     pub(super) master_reconciled: bool,
+    pub(super) eds_service_reconciled: bool,
     pub(super) fold_aliases: Vec<String>,
     pub(super) bound_special_rows: Option<Vec<super::recovery::BoundSpecialRow>>,
     pub(super) mobile_before: Option<Vec<u8>>,
@@ -303,8 +304,31 @@ fn compose_cache_row(
 fn compose_cache_epoch(
     params: &[StoredRow],
     rewrites: &mut Vec<ParamsRewrite>,
-    mut changed_help: Option<Vec<u8>>,
+    changed_help: Option<Vec<u8>>,
 ) -> Result<Vec<LogicalServiceRewrite>> {
+    compose_cache_epoch_with_projection(params, rewrites, changed_help, Vec::new())
+}
+
+fn compose_cache_epoch_with_projection(
+    params: &[StoredRow],
+    rewrites: &mut Vec<ParamsRewrite>,
+    mut changed_help: Option<Vec<u8>>,
+    projection: Vec<ServiceRow>,
+) -> Result<Vec<LogicalServiceRewrite>> {
+    let mut typed = BTreeMap::new();
+    for row in projection {
+        ensure!(
+            [rows::REGISTRY, rows::XDTO].contains(&row.name.as_str())
+                && typed.insert(row.name.clone(), row.bytes).is_none(),
+            "unclassified or duplicate EDS typed cache update"
+        );
+        ensure!(
+            !rewrites
+                .iter()
+                .any(|other| other.file_name.eq_ignore_ascii_case(&row.name)),
+            "EDS typed cache cannot mix an earlier edit of the same service row"
+        );
+    }
     let (before, planned_map) = compose_cache_row(params, rewrites, SI_VERSIONS)?;
     // Every known class is reissued; earlier version-only edits are
     // subsumed, but malformed composed maps are never silently discarded.
@@ -320,6 +344,9 @@ fn compose_cache_epoch(
     )?];
     for &name in CACHE_ORDER {
         let (before, mut payload) = compose_cache_row(params, rewrites, name)?;
+        if let Some(projected) = typed.remove(name) {
+            payload = projected;
+        }
         if name == rows::HELP_PROPS
             && let Some(help) = changed_help.take()
         {
@@ -332,6 +359,10 @@ fn compose_cache_epoch(
             true,
         )?);
     }
+    ensure!(
+        typed.is_empty(),
+        "EDS typed cache was not consumed by the service epoch"
+    );
     Ok(services)
 }
 
@@ -384,7 +415,7 @@ fn read_inputs(
     selection: InputSelection<'_>,
 ) -> Result<HelpInputs> {
     let InputSelection {
-        params: selected_params,
+        params: mut selected_params,
         include_mobile,
         include_eds,
         history_names,
@@ -408,10 +439,11 @@ fn read_inputs(
     }
     let mut selected_files = help_search::master_file_names(&active, profile)?;
     if include_eds {
-        selected_files.extend(eds_files::owner_file_names(
-            &active,
-            &effective(&active, &staged),
-        )?);
+        let eds_names = eds_files::owner_file_names(&active, &effective(&active, &staged))?;
+        if !eds_names.is_empty() {
+            selected_params.insert(DB_NAMES.to_owned());
+        }
+        selected_files.extend(eds_names);
     }
     if include_mobile {
         selected_files.insert(MOBILE_VERSIONS.to_owned());
@@ -548,13 +580,26 @@ pub(super) fn plan(
         profile,
         before_help,
     )?;
+    let eds = eds_files::plan(
+        &snapshot.active,
+        &effective(&snapshot.active, &snapshot.staged),
+        &snapshot.files,
+        &snapshot.params,
+        active_versions,
+        staged_versions,
+        profile,
+    )?;
+    publication.eds_service_reconciled = !eds.files.is_empty();
     // Native ordinary publications recreate every known SI cache header,
     // including unchanged payloads; siVersions only renews Modified.
-    publication.rewrites.extend(compose_cache_epoch(
-        &snapshot.params,
-        params_rewrites,
-        changed_help,
-    )?);
+    publication
+        .rewrites
+        .extend(compose_cache_epoch_with_projection(
+            &snapshot.params,
+            params_rewrites,
+            changed_help,
+            eds.params,
+        )?);
     for service in
         help_search::plan_master_invalidation(&snapshot, active_versions, staged_versions, profile)?
     {
@@ -565,13 +610,7 @@ pub(super) fn plan(
             false,
         )?);
     }
-    for service in eds_files::plan(
-        &snapshot.active,
-        &effective(&snapshot.active, &snapshot.staged),
-        &snapshot.files,
-        active_versions,
-        staged_versions,
-    )? {
+    for service in eds.files {
         publication.rewrites.push(LogicalServiceRewrite::new(
             LogicalServiceTable::Files,
             service.before,
@@ -954,6 +993,7 @@ pub(super) fn plan_fold(
         guard,
         rewrites,
         master_reconciled: true,
+        eds_service_reconciled: false,
         fold_aliases,
         bound_special_rows: Some(bound),
         mobile_before: Some(mobile_before),
@@ -1241,6 +1281,33 @@ mod tests {
                 _ => assert_eq!(p.new_bytes, p.before[0].bytes),
             }
         }
+        let typed = || {
+            vec![
+                ServiceRow {
+                    name: rows::REGISTRY.into(),
+                    bytes: vec![54],
+                },
+                ServiceRow {
+                    name: rows::XDTO.into(),
+                    bytes: vec![55],
+                },
+            ]
+        };
+        let projected =
+            compose_cache_epoch_with_projection(&params, &mut Vec::new(), None, typed()).unwrap();
+        for (name, bytes) in [(rows::REGISTRY, vec![54]), (rows::XDTO, vec![55])] {
+            let rewrite = projected.iter().find(|r| r.before[0].name == name).unwrap();
+            assert_eq!(rewrite.new_bytes, bytes);
+            assert_eq!(
+                rewrite.before[0],
+                *params.iter().find(|r| r.name == name).unwrap()
+            );
+            assert!(rewrite.set_creation);
+        }
+        assert!(
+            compose_cache_epoch_with_projection(&params, &mut vec![update.clone()], None, typed())
+                .is_err()
+        );
         let mut bad = update;
         bad.old_sha256_hex = "bad".into();
         assert!(compose_cache_epoch(&params, &mut vec![bad], None).is_err());

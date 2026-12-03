@@ -10,7 +10,7 @@
 use anyhow::{Result, anyhow, bail};
 pub use ibcmd_schema::external_data_source::KIND as ROOT_KIND;
 use ibcmd_schema::external_data_source_children as schema;
-pub use ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND;
+pub use ibcmd_schema::external_data_source_children::{DIMENSION_TABLE_KIND, TABLE_KIND};
 
 use super::attribute::{CHOICE_HISTORY_ON_INPUT, CREATE_ON_INPUT, FILL_CHECKING, QUICK_CHOICE};
 use super::brace::{Brace, parse_row};
@@ -1306,6 +1306,78 @@ pub fn dimension_builtin_regeneration(before: &Brace, after: &Brace, owner: &str
     Ok(first == second && old_ids.iter().all(|old| !new_ids.contains(old)))
 }
 
+/// Classify the exact stored EDS Table append-only Field transition. The
+/// table is virtual: application schema is unchanged, but applying it still
+/// requires a complete typed EDB/Registry/XDTO service plan. Every existing
+/// descriptor token and member must match; no tolerant XML projection grants
+/// this classification.
+pub fn appended_table_fields(
+    before: &Brace,
+    after: &Brace,
+    owner: &str,
+) -> Result<Option<Vec<String>>> {
+    let old = Row::parse(before, schema::TABLE_KIND)?;
+    let new = Row::parse(after, schema::TABLE_KIND)?;
+    anyhow::ensure!(
+        old.header(schema::TABLE_KIND)?.uuid == owner
+            && new.header(schema::TABLE_KIND)?.uuid == owner,
+        "EDS Table identity differs from declared row"
+    );
+    let Some(prior) = old.optional_items(schema::FIELDS_COLLECTION)? else {
+        return Ok(None);
+    };
+    let Some(next) = new.optional_items(schema::FIELDS_COLLECTION)? else {
+        return Ok(None);
+    };
+    if next.len() <= prior.len() || !next.starts_with(prior) {
+        return Ok(None);
+    }
+    let field_collection = |row: &Row<'_>| -> Result<usize> {
+        for (at, member) in row
+            .root
+            .iter()
+            .enumerate()
+            .skip(schema::ROW_COLLECTIONS_START)
+        {
+            if atom(item(list(member)?, 0)?)? == schema::FIELDS_COLLECTION {
+                return Ok(at);
+            }
+        }
+        bail!("bound EDS Table field collection is absent")
+    };
+    let old_at = field_collection(&old)?;
+    let new_at = field_collection(&new)?;
+    let mut normalized = after.clone();
+    normalized.as_list_mut().unwrap()[new_at] = old.root[old_at].clone();
+    if &normalized != before {
+        return Ok(None);
+    }
+    let members = inline_children(schema::TABLE_KIND, &new, owner)?;
+    anyhow::ensure!(
+        members.len() == next.len(),
+        "EDS Table field inventory differs"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    let mut identities = std::collections::BTreeSet::new();
+    let owner_id = uuid::Uuid::parse_str(owner)?;
+    for (name, id) in &members {
+        let id = uuid::Uuid::parse_str(id)?;
+        anyhow::ensure!(
+            !id.is_nil()
+                && id != owner_id
+                && identities.insert(id)
+                && names.insert(name.to_lowercase()),
+            "duplicate or invalid EDS Table field identity/name"
+        );
+    }
+    Ok(Some(
+        members[prior.len()..]
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect(),
+    ))
+}
+
 /// Verify a stored DimensionTable against its exact projected Designer XML.
 /// Native XML import generates a new pair of hidden field UUIDs on each
 /// compilation. Reconstruct using only the two identities actually found in
@@ -1542,6 +1614,71 @@ pub fn looks_like_eds_child(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_field_append_preserves_every_existing_descriptor_token() {
+        use ibcmd_schema::extension_adoption::ExtensionHeaderLayout as HeaderLayout;
+        let before = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/table.txt"
+        ))
+        .unwrap();
+        let owner = Row::parse(&before, schema::TABLE_KIND)
+            .unwrap()
+            .header(schema::TABLE_KIND)
+            .unwrap()
+            .uuid;
+        let at = before
+            .as_list()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .skip(schema::ROW_COLLECTIONS_START)
+            .find(|(_, node)| {
+                node.as_list().is_some_and(|list| {
+                    list.first().and_then(Brace::as_atom) == Some(schema::FIELDS_COLLECTION)
+                })
+            })
+            .unwrap()
+            .0;
+        let mut after = before.clone();
+        let fields = after.as_list_mut().unwrap()[at].as_list_mut().unwrap();
+        assert!(!fields[schema::COLLECTION_ITEMS_START..].is_empty());
+        let mut added = fields[schema::COLLECTION_ITEMS_START].clone();
+        let mut node = &mut added;
+        for slot in [0, 1, 1, 1] {
+            node = &mut node.as_list_mut().unwrap()[slot];
+        }
+        let header = node.as_list_mut().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        header[HeaderLayout::IDENTITY].as_list_mut().unwrap()[HeaderLayout::IDENTITY_UUID] =
+            Brace::uuid(&id);
+        header[HeaderLayout::NAME] = Brace::str("FreshAppendedField");
+        fields.push(added);
+        fields[schema::COLLECTION_COUNT_SLOT] =
+            Brace::atom(fields.len() - schema::COLLECTION_ITEMS_START);
+        assert_eq!(
+            appended_table_fields(&before, &after, &owner).unwrap(),
+            Some(vec![id])
+        );
+        // A changed existing member is not an append-only transition.
+        let mut changed = after.clone();
+        let fields = changed.as_list_mut().unwrap()[at].as_list_mut().unwrap();
+        let mut node = &mut fields[schema::COLLECTION_ITEMS_START];
+        for slot in [0, 1, 1, 1] {
+            node = &mut node.as_list_mut().unwrap()[slot];
+        }
+        node.as_list_mut().unwrap()[HeaderLayout::COMMENT] = Brace::str("unrelated edit");
+        assert!(
+            appended_table_fields(&before, &changed, &owner)
+                .unwrap()
+                .is_none()
+        );
+        // The raw collection may be well framed while sharing an identity.
+        let mut duplicate = after;
+        let fields = duplicate.as_list_mut().unwrap()[at].as_list_mut().unwrap();
+        *fields.last_mut().unwrap() = fields[schema::COLLECTION_ITEMS_START].clone();
+        assert!(appended_table_fields(&before, &duplicate, &owner).is_err());
+    }
 
     #[test]
     fn cube_source_recompiles_the_existing_native_fixture_on_both_dialects() {

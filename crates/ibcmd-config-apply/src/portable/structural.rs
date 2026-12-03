@@ -61,6 +61,23 @@ impl StructuralFacts {
         source: &ConfigurationSnapshot,
         binding: &str,
     ) -> Result<()> {
+        self.require_empty_extension_scope(source, binding, "typed dynamic owner Help")
+    }
+
+    pub(super) fn require_ordinary_eds_scope(
+        &self,
+        source: &ConfigurationSnapshot,
+        binding: &str,
+    ) -> Result<()> {
+        self.require_empty_extension_scope(source, binding, "existing EDS service projection")
+    }
+
+    fn require_empty_extension_scope(
+        &self,
+        source: &ConfigurationSnapshot,
+        binding: &str,
+        scope: &str,
+    ) -> Result<()> {
         self.require_source(source, binding)?;
         ensure!(
             self.extensions.registered == 0
@@ -68,7 +85,7 @@ impl StructuralFacts {
                 && self.extensions.adoptions.is_empty()
                 && self.extensions.tables.is_empty()
                 && self.extensions.schema_busy.is_none(),
-            "typed dynamic owner Help requires settled empty extension state"
+            "{scope} requires settled empty extension state"
         );
         Ok(())
     }

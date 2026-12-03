@@ -96,6 +96,10 @@ pub struct GateVerdict {
     /// conservative gate leaves it to the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    /// The admitted descriptor change needs the ordinary EDS service plan;
+    /// it must not escape through a route that only promotes Config rows.
+    #[serde(skip)]
+    pub requires_eds_service_projection: bool,
 }
 
 pub(super) const MAX_LISTED_BLOCKERS: usize = 200;

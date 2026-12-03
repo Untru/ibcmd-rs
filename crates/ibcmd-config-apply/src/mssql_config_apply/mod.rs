@@ -1557,6 +1557,26 @@ pub fn plan_with_gate(
     // A gate that lets a restructuring through hands over the structure work: T-SQL for this
     // transaction and the cache rows it makes stale (docs/apply/own-apply.md, "Restructuring").
     let structure = structural_gate.take_structure();
+    let eds_service_required = verdict.requires_eds_service_projection;
+    if eds_service_required {
+        anyhow::ensure!(
+            structure.is_none()
+                && new.is_empty()
+                && removals.is_empty()
+                && history.generations.is_empty()
+                && special.is_empty()
+                && !has_change_registrations
+                && !judged_deleted
+                && dropped_rows.is_empty()
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfo) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfoNGS) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestruct) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestructNGS) THEN 0 ELSE 1 END"
+                    )
+                )? == 1,
+            "existing EDS service projection cannot mix structural, dynamic, registration, extension or lifecycle work"
+        );
+    }
     if let Some(scope) = &limited_scope {
         anyhow::ensure!(
             match scope {
@@ -1782,6 +1802,16 @@ pub fn plan_with_gate(
         );
         existing_help::HelpPublication::default()
     };
+
+    anyhow::ensure!(
+        help.eds_service_reconciled == eds_service_required,
+        "existing EDS raw service plan differs from the structural gate"
+    );
+    if eds_service_required {
+        // Revalidate the no-extension/no-registration preimage after acquiring
+        // the actual publication locks, just as for measured Help folding.
+        help.guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfoNGS WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestruct WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestructNGS WITH (UPDLOCK,HOLDLOCK)) THROW 57316, 'EDS registration/extension preimage drifted', 1;\n");
+    }
 
     // The change registrations of the nodes of distributed infobases: the rows a node with no rows gets
     // for the objects this stage changes (docs/apply/own-apply.md, "Exchange plans").

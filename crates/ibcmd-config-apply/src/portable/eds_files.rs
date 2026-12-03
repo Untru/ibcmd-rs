@@ -10,18 +10,23 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::parse_row_strict,
     external_data_source_children::{
-        BoundChild, bound_children, dimension_builtin_regeneration,
+        BoundChild, appended_table_fields, bound_children, dimension_builtin_regeneration,
         dimension_table_builtin_field_ids,
     },
     root::export::configuration_service_facts,
 };
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
+    names::deflate,
     schema::{external_data_source_child_layout as child, external_data_source_layout as layout},
-    service_cache::configuration_rows,
+    service_cache::{DB_NAMES, configuration_rows, rows},
 };
-use ibcmd_restructure_engine::restructure::external_source_vector::{
-    decode_owner_vector, encode_owner_vector,
+use ibcmd_restructure_engine::restructure::{
+    bootstrap::{
+        BootstrapProfile, ExistingEdsCacheInput, ExistingEdsCachePlan, ServiceRow,
+        project_existing_eds_fields,
+    },
+    external_source_vector::{decode_owner_vector, encode_owner_vector},
 };
 use uuid::Uuid;
 
@@ -135,6 +140,7 @@ struct Changes {
     affected: BTreeSet<Uuid>,
     exact_scope_rows: BTreeSet<String>,
     outside_exact_scope: bool,
+    appended_fields: BTreeMap<String, Vec<String>>,
 }
 
 /// The measured comment-only control changes the root's own header, not an
@@ -228,6 +234,13 @@ fn changes(
             }
             result.affected.insert(Uuid::parse_str(root)?);
             result.exact_scope_rows.insert(id.clone());
+        } else if kind == child::TABLE_KIND
+            && let Some(fields) = appended_table_fields(&before, &after, id)?
+        {
+            require_changed_version(old, new, id)?;
+            result.affected.insert(Uuid::parse_str(root)?);
+            result.exact_scope_rows.insert(id.clone());
+            result.appended_fields.insert(id.clone(), fields);
         } else {
             // A retained descriptor's exact display-only changes are already
             // covered by the generic registry transition. Do not rewrite EDB
@@ -250,7 +263,8 @@ fn changes(
 
 /// Additional exact-build MSSQL admission is intentionally narrower than the
 /// shared semantic service planner: only the measured retained EDS root
-/// Comment and coherent hidden-field regeneration are eligible.
+/// Comment, coherent hidden-field regeneration and an exact appended Table
+/// Field whose cache transition must be proved by the common planner.
 pub(crate) fn exact_scope_rows(
     active: &[StoredRow],
     effective: &[StoredRow],
@@ -260,7 +274,7 @@ pub(crate) fn exact_scope_rows(
     let changes = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
     ensure!(
         !changes.outside_exact_scope && !changes.exact_scope_rows.is_empty(),
-        "existing EDS exact-build scope requires a measured root Comment or hidden identity regeneration"
+        "existing EDS exact-build scope requires a measured root Comment, hidden identity regeneration or appended Table Field"
     );
     Ok(changes.exact_scope_rows)
 }
@@ -269,6 +283,12 @@ pub(crate) struct Rewrite {
     pub(crate) before: Vec<StoredRow>,
     pub(crate) bytes: Vec<u8>,
     pub(crate) set_creation: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Publication {
+    pub(crate) files: Vec<Rewrite>,
+    pub(crate) params: Vec<ServiceRow>,
 }
 
 fn complete_preimage(files: &[StoredRow], name: &str) -> Result<(Vec<StoredRow>, Vec<u8>)> {
@@ -295,17 +315,111 @@ pub(crate) fn plan(
     active: &[StoredRow],
     effective: &[StoredRow],
     files: &[StoredRow],
+    params: &[StoredRow],
     old: &VersionsRow,
     new: &VersionsRow,
-) -> Result<Vec<Rewrite>> {
+    profile: BootstrapProfile,
+) -> Result<Publication> {
+    let changes = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
+    if changes.affected.is_empty() {
+        return Ok(Publication::default());
+    }
+    let descriptors = |stored: &[StoredRow]| -> Result<BTreeMap<String, Vec<u8>>> {
+        let rows = Rows::new(stored);
+        rows.names()
+            .filter(|name| {
+                Uuid::parse_str(name).is_ok()
+                    || [
+                        configuration_rows::ROOT,
+                        configuration_rows::VERSION,
+                        configuration_rows::VERSIONS,
+                    ]
+                    .contains(&name.as_str())
+            })
+            .map(|name| {
+                Ok((
+                    name.clone(),
+                    rows.stored(name)
+                        .context("selected EDS descriptor vanished")?,
+                ))
+            })
+            .collect()
+    };
+    let selected =
+        |stored: &[StoredRow], names: &BTreeSet<String>| -> Result<BTreeMap<String, Vec<u8>>> {
+            let rows = Rows::new(stored);
+            names
+                .iter()
+                .map(|name| {
+                    Ok((
+                        name.clone(),
+                        rows.stored(name)
+                            .with_context(|| format!("missing EDS service {name}"))?,
+                    ))
+                })
+                .collect()
+        };
+    let owners = changes
+        .affected
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<BTreeSet<_>>();
+    let cache = project_existing_eds_fields(&ExistingEdsCacheInput {
+        before: &descriptors(active)?,
+        effective: &descriptors(effective)?,
+        params: &selected(
+            params,
+            &BTreeSet::from([DB_NAMES.into(), rows::REGISTRY.into(), rows::XDTO.into()]),
+        )?,
+        files: &selected(
+            files,
+            &changes.affected.iter().copied().map(owner_file).collect(),
+        )?,
+        owners: &owners,
+        profile,
+    })?;
+    materialize(files, old, new, changes, cache)
+}
+
+fn materialize(
+    files: &[StoredRow],
+    old: &VersionsRow,
+    new: &VersionsRow,
+    changes: Changes,
+    cache: ExistingEdsCachePlan,
+) -> Result<Publication> {
     let Changes {
         owners,
         affected: changed,
+        appended_fields,
         ..
-    } = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
+    } = changes;
     if changed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Publication::default());
     }
+    ensure!(
+        cache.added_fields == appended_fields,
+        "EDS raw appended field identities differ from typed cache projection"
+    );
+    let expected_params = if appended_fields.is_empty() {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from([rows::REGISTRY, rows::XDTO])
+    };
+    let actual_params = cache
+        .params
+        .iter()
+        .map(|row| row.name.as_str())
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        actual_params.len() == cache.params.len() && actual_params == expected_params,
+        "EDS typed cache update inventory differs"
+    );
+    let mut owner_states = cache.owner_states;
+    ensure!(
+        owner_states.len() == changed.len(),
+        "EDS typed owner state census differs"
+    );
     let generation = new.generation;
     ensure!(
         generation != old.generation,
@@ -319,11 +433,20 @@ pub(crate) fn plan(
     );
     let mut result = Vec::new();
     for root in changed.iter().copied() {
-        let (before, bytes) = complete_preimage(files, &owner_file(root))?;
+        let (before, mut bytes) = complete_preimage(files, &owner_file(root))?;
         // Preserve the exact existing EDB payload and part boundaries: the
         // native hidden-identity-only update changes neither its virtual
         // table mapping nor serialized field values.
-        parse_row_strict(&inflate_complete_row(&bytes)?)?;
+        let state = owner_states
+            .remove(&root.to_string())
+            .context("EDS owner projection missing")?;
+        ensure!(
+            inflate_complete_row(&bytes)? == state.before,
+            "EDS owner preimage differs from the typed source projection"
+        );
+        if state.before != state.after {
+            bytes = deflate(&state.after)?;
+        }
         result.push(Rewrite {
             before,
             bytes,
@@ -335,7 +458,10 @@ pub(crate) fn plan(
         bytes: encode_owner_vector(&changed, generation)?,
         set_creation: false,
     });
-    Ok(result)
+    Ok(Publication {
+        files: result,
+        params: cache.params,
+    })
 }
 
 pub(super) fn publish(
@@ -494,6 +620,48 @@ pub(crate) mod tests {
         dimension.data_size = dimension.bytes.len() as u64;
     }
 
+    pub(crate) fn append_test_table_field(active: &[StoredRow], root: &str) -> (StoredRow, String) {
+        use ibcmd_restructure::{
+            brace::{Brace, serialize_row},
+            descriptor::MetadataHeaderLayout as Header,
+        };
+        let graph =
+            bound_children(&[root.into()], |id| read_descriptor(&Rows::new(active), id)).unwrap();
+        let table = graph
+            .iter()
+            .find(|node| node.kind == child::TABLE_KIND)
+            .unwrap();
+        let mut row = active.iter().find(|r| r.name == table.id).unwrap().clone();
+        let mut tree = parse_row_strict(&inflate_complete_row(&row.bytes).unwrap()).unwrap();
+        let items = tree.as_list_mut().unwrap();
+        let fields = items
+            .iter_mut()
+            .skip(child::ROW_COLLECTIONS_START)
+            .find(|node| {
+                node.as_list().is_some_and(|list| {
+                    list.first().and_then(Brace::as_atom) == Some(child::FIELDS_COLLECTION)
+                })
+            })
+            .unwrap()
+            .as_list_mut()
+            .unwrap();
+        let mut added = fields[child::COLLECTION_ITEMS_START].clone();
+        let mut header = &mut added;
+        for slot in [0, 1, 1, 1] {
+            header = &mut header.as_list_mut().unwrap()[slot];
+        }
+        let header = header.as_list_mut().unwrap();
+        let id = Uuid::new_v4().to_string();
+        header[Header::IDENTITY].as_list_mut().unwrap()[Header::IDENTITY_UUID] = Brace::uuid(&id);
+        header[Header::NAME] = Brace::str("FreshAppendedField");
+        fields.push(added);
+        fields[child::COLLECTION_COUNT_SLOT] =
+            Brace::atom(fields.len() - child::COLLECTION_ITEMS_START);
+        row.bytes = deflate(&serialize_row(&tree)).unwrap();
+        row.data_size = row.bytes.len() as u64;
+        (row, id)
+    }
+
     #[test]
     fn only_regenerated_dimension_owners_refresh_the_vector() {
         let (active, root, dimension_id) = fixture();
@@ -516,11 +684,17 @@ pub(crate) mod tests {
             row(&owner_file(owner), owner_bytes.clone()),
             row("unrelated-service", vec![9, 8, 7]),
         ];
-        assert!(
-            plan(&active, &active, &files, &old, &next)
-                .unwrap()
-                .is_empty()
-        );
+        let unchanged = plan(
+            &active,
+            &active,
+            &files,
+            &[],
+            &old,
+            &next,
+            BootstrapProfile::Platform83,
+        )
+        .unwrap();
+        assert!(unchanged.files.is_empty() && unchanged.params.is_empty());
 
         let mut effective = active.clone();
         let dimension = effective
@@ -529,7 +703,7 @@ pub(crate) mod tests {
             .unwrap();
         regenerate_hidden(dimension);
         assert!(
-            plan(&active, &effective, &files, &old, &next).is_err(),
+            changes(&Rows::new(&active), &Rows::new(&effective), &old, &next).is_err(),
             "changed stored descriptor needs a fresh bound version"
         );
         next.entries
@@ -537,11 +711,27 @@ pub(crate) mod tests {
             .find(|(name, _)| name == &dimension_id)
             .unwrap()
             .1 = Uuid::new_v4();
-        let updates = plan(&active, &effective, &files, &old, &next).unwrap();
-        assert_eq!(updates.len(), 2);
+        let classified =
+            || changes(&Rows::new(&active), &Rows::new(&effective), &old, &next).unwrap();
+        let cache = || ExistingEdsCachePlan {
+            // Exercise materialization independently of the engine's separate
+            // complete typed service projection tests and raw native replay.
+            owner_states: BTreeMap::from([(
+                root.clone(),
+                ibcmd_restructure_engine::restructure::bootstrap::EdsOwnerState {
+                    before: layout::INITIAL_OWNER_STATE.as_bytes().to_vec(),
+                    after: layout::INITIAL_OWNER_STATE.as_bytes().to_vec(),
+                },
+            )]),
+            params: Vec::new(),
+            added_fields: BTreeMap::new(),
+        };
+        let updates = materialize(&files, &old, &next, classified(), cache()).unwrap();
+        assert_eq!(updates.files.len(), 2);
+        assert!(updates.params.is_empty());
         let mut after = files.clone();
         let now = StoredTimestamp::File([2; 7]);
-        publish(&mut after, updates, &now).unwrap();
+        publish(&mut after, updates.files, &now).unwrap();
         let state = after.iter().find(|r| r.name == owner_file(owner)).unwrap();
         assert_eq!(state.bytes, owner_bytes);
         assert_eq!(state.creation, now);
@@ -560,7 +750,13 @@ pub(crate) mod tests {
         let mut corrupted = files.clone();
         corrupted[0].bytes.pop();
         corrupted[0].data_size -= 1;
-        assert!(plan(&active, &effective, &corrupted, &old, &next).is_err());
-        assert!(plan(&active, &effective, &files[0..1], &old, &next).is_err());
+        assert!(materialize(&corrupted, &old, &next, classified(), cache()).is_err());
+        assert!(materialize(&files[0..1], &old, &next, classified(), cache()).is_err());
+        // Even an otherwise valid vector cannot authorize an EDB payload
+        // which differs from the complete typed source projection.
+        let mut drift = files.clone();
+        drift[1].bytes = deflate(b"{unexpected}").unwrap();
+        drift[1].data_size = drift[1].bytes.len() as u64;
+        assert!(materialize(&drift, &old, &next, classified(), cache()).is_err());
     }
 }

@@ -238,3 +238,53 @@ The scoped checkpoint passed 320 config-apply library tests (13 existing
 ignored), 130 apply-check library tests (6 existing ignored), and 20 native
 MSSQL platform-profile tests; no failures. The physical-adapter policy
 guard passed with one additional empty module record and no new occurrence.
+
+## Integrated existing EDS appended Table Field checkpoint
+
+The shared checker recognizes an exact append of inline Field records to
+the declared EDS Table only when the complete old member prefix and every
+other stored descriptor token are retained. It records a typed
+service-publication obligation (separately counted even if a reporting note
+is dropped). The existing planner then independently proves the exact added
+field identities, old Registry/XDTO/EDB services and actual allocated
+DBNames through the shared EDS engine projection. No new physical relation
+or DBNames allocation is inferred. It composes changed Registry/XDTO payloads
+into the ordinary SI cache epoch, updates only the affected EDB owners and
+the staged-generation owner vector, and rejects a conflicting prior cache
+edit. Hidden-only regeneration now also proves the actual old EDB payload
+against the source graph before renewing its headers. A required EDS service
+plan must agree with the checker in both backends; mixed structural,
+dynamic, registration, extension or object-lifecycle routes that cannot
+consume this exact plan refuse rather than promoting only descriptors.
+
+The integrated pure planner was replayed on ten frozen native File
+preimage/postimage pairs. This includes the eight same-stage controls above
+and both additional native full XML imports with the appended Table Field.
+
+| Case, both profiles | Planned Files updates | Changed cache payloads | Native comparison |
+| --- | ---: | ---: | --- |
+| Native full Comment/hidden regeneration | 4 | 0 | 13/13 exact physical EDB/vector rows |
+| Own root Comment | 0 | 0 | 13/13 exact physical EDB/vector rows |
+| Own unrelated Configuration Comment | 0 | 0 | 13/13 exact physical EDB/vector rows |
+| Own identical stage | 0 | 0 | 13/13 exact physical EDB/vector rows |
+| Native full appended Table Field | 4 | 2 | 12/13 exact physical EDB/vector rows; changed EDB body matches complete inflated native payload and native headers; Registry and XDTO match complete inflated native payloads |
+
+The sole changed EDB raw-compression representation in the appended-field
+cases differs despite exact inflated bytes. Native uses a zlib-compatible
+raw deflate stream (280 bytes; reproduced by zlib levels 6–9 in both
+controls). The existing Rust compressor uses a different conforming
+representation; no dependency or global compression change is inferred.
+The raw unchanged EDB states and exact owner vector were never recompressed.
+
+All eight nonidentical checker comparisons in this ten-case set were
+conclusive; native full root Comment stages reported three typed service
+obligations and extra-field stages four (three hidden regeneration records
+plus one Table append). The read-only replay does not write an infobase or
+declare the still-undeclared MSSQL 8.5 profile capability. Live File, PG
+and MSSQL candidate executions must still be sealed against the integrated
+binary and the same controls.
+
+After the integration, 320 config-apply, 130 apply-check and 108
+metadata-model library tests passed with zero failures (the existing 13/6
+ignored counts are unchanged). The affected crate Clippy `-D warnings`
+and physical-adapter policy guard both pass with no policy baseline change.

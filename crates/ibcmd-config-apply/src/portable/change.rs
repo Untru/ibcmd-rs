@@ -101,6 +101,18 @@ pub fn plan_change(
     let (verdict, lifecycle) = check_change_with_lifecycle(source, context.profile)?;
     let display = super::display::admit(source, &verdict)?;
     let needs_structural = display.is_none();
+    let eds_required = verdict.stats.eds_service_changes != 0;
+    if eds_required {
+        ensure!(
+            !needs_structural && lifecycle.is_none(),
+            "existing EDS service projection cannot mix structural or lifecycle work"
+        );
+        context
+            .structural_facts
+            .as_ref()
+            .context("existing EDS service projection needs genuine locked backend facts")?
+            .require_ordinary_eds_scope(source, &context.publication_binding)?;
+    }
     let mut structural = if needs_structural {
         ensure!(
             lifecycle.is_none(),
@@ -195,10 +207,20 @@ pub fn plan_change(
         &source.active,
         &output.active,
         &source.files,
+        &source.params,
         &active,
         &staged,
+        context.profile,
     )?;
-    super::eds_files::publish(&mut output.files, eds, now)?;
+    let eds_planned = !eds.files.is_empty();
+    ensure!(
+        eds_required == eds_planned,
+        "existing EDS raw service plan differs from the shared check"
+    );
+    super::eds_files::publish(&mut output.files, eds.files, now)?;
+    for service in eds.params {
+        super::structural::replace(&mut output.params, &service.name, &service.bytes, true, now)?;
+    }
     let mut warnings = Vec::new();
     let files = Rows::new(&source.files);
     if let Some(mobile) = files.stored("MobileVersions.dat") {

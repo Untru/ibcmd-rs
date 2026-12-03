@@ -185,6 +185,7 @@ pub fn decide_plan(
     inputs: &Inputs,
     options: &PlanOptions,
 ) -> (GateVerdict, Option<Plan>) {
+    verdict.requires_eds_service_projection = check.stats.eds_service_changes != 0;
     verdict.gate = format!("{GATE_NAME} (the conservative rule and the S1 restructurings)");
     if !verdict.restructuring_required {
         // Nothing the conservative gate refuses: a plain apply.

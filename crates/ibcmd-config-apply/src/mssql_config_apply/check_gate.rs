@@ -84,6 +84,7 @@ pub(super) fn gate_verdict(mut verdict: Verdict, consumed: &HashSet<String>) -> 
 
     let mut gate = GateVerdict {
         restructuring_required: required,
+        requires_eds_service_projection: verdict.stats.eds_service_changes != 0,
         gate: "apply-check".to_owned(),
         refusal,
         ..GateVerdict::default()
@@ -143,6 +144,10 @@ mod tests {
         assert_eq!(gate.stats.bodies_by_role.get("Module"), Some(&7));
         let check = gate.stats.restructure_check.expect("the check's figures");
         assert_eq!((check.staged_rows, check.descriptors_compared), (30, 2));
+        let mut eds = Verdict::new("rows");
+        eds.stats.eds_service_changes = 1;
+        let gate = gate_verdict(eds, &none());
+        assert!(!gate.restructuring_required && gate.requires_eds_service_projection);
     }
 
     #[test]

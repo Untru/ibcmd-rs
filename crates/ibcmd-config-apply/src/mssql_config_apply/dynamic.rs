@@ -1698,6 +1698,9 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 reasons.push("structure: the restructure check refuses the stage".to_owned());
             }
         }
+        if verdict.requires_eds_service_projection {
+            reasons.push("dynamic EDS service publication is not measured".to_owned());
+        }
         report.gate = Some(verdict);
     }
     if !reasons.is_empty() {

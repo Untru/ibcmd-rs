@@ -826,28 +826,41 @@ pub(super) fn compare_descriptor(
         unlisted_as(&label, name, ObjectOp::Changed, verdict);
         return;
     };
-    if kind == crate::metadata_model::external_data_source_children::DIMENSION_TABLE_KIND {
-        use crate::metadata_model::{
-            brace::parse_row_strict, external_data_source_children::dimension_builtin_regeneration,
-        };
-        let regenerated = parse_row_strict(old).and_then(|before| {
+    use crate::metadata_model::external_data_source_children as eds;
+    if [eds::DIMENSION_TABLE_KIND, eds::TABLE_KIND].contains(&kind) {
+        use super::model::NoteEvidence;
+        use crate::metadata_model::brace::parse_row_strict;
+        let transition = parse_row_strict(old).and_then(|before| {
             let after = parse_row_strict(staged)?;
-            dimension_builtin_regeneration(&before, &after, name)
+            if kind == eds::DIMENSION_TABLE_KIND {
+                Ok(eds::dimension_builtin_regeneration(&before, &after, name)?
+                    .then_some(NoteEvidence::NativeDimensionFieldRegeneration))
+            } else {
+                Ok(eds::appended_table_fields(&before, &after, name)?
+                    .map(|fields| NoteEvidence::NativeEdsTableFieldAppend { fields }))
+            }
         });
-        match regenerated {
-            Ok(true) => {
+        match transition {
+            Ok(Some(evidence)) => {
+                let change = match &evidence {
+                    NoteEvidence::NativeDimensionFieldRegeneration => {
+                        "only the native-generated DimensionTable hidden field identities changed"
+                    }
+                    NoteEvidence::NativeEdsTableFieldAppend { .. } => {
+                        "EDS virtual Table appended Field records; derived Registry/XDTO/EDB service update required"
+                    }
+                    _ => unreachable!("only the two typed EDS transitions are returned"),
+                };
                 verdict.push_note(Note {
                     object: label,
                     file_name: name.to_owned(),
                     property: String::new(),
-                    change:
-                        "only the native-generated DimensionTable hidden field identities changed"
-                            .into(),
-                    evidence: super::model::NoteEvidence::NativeDimensionFieldRegeneration,
+                    change: change.into(),
+                    evidence,
                 });
                 return;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 verdict.stats.unreadable += 1;
                 verdict.push_reason(reason(
@@ -856,7 +869,9 @@ pub(super) fn compare_descriptor(
                     &label,
                     name,
                     "",
-                    &format!("invalid DimensionTable hidden identity binding: {error:#}"),
+                    &format!(
+                        "invalid EDS descriptor identity or append-only field binding: {error:#}"
+                    ),
                 ));
                 descriptor::unresolved(
                     &ObjectRef {

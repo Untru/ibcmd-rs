@@ -42,10 +42,13 @@ pub(super) fn candidate(check: &Verdict) -> bool {
         .objects
         .iter()
         .any(|object| object.kind == layout::KIND && object.changes != 0)
-        || check
-            .notes
-            .iter()
-            .any(|note| note.evidence == NoteEvidence::NativeDimensionFieldRegeneration)
+        || check.notes.iter().any(|note| {
+            matches!(
+                &note.evidence,
+                NoteEvidence::NativeDimensionFieldRegeneration
+                    | NoteEvidence::NativeEdsTableFieldAppend { .. }
+            )
+        })
 }
 
 fn payload_equal(left: &RowMeta, right: &RowMeta) -> bool {
@@ -261,7 +264,7 @@ mod tests {
     use super::*;
     use crate::{
         apply_check::{Note, ObjectChange},
-        portable::eds_files::tests::{fixture, regenerate_hidden, row},
+        portable::eds_files::tests::{append_test_table_field, fixture, regenerate_hidden, row},
     };
     use ibcmd_restructure::{
         brace::{Brace, serialize_row},
@@ -307,8 +310,10 @@ mod tests {
         };
         let mut new = old.clone();
         new.generation = Uuid::new_v4();
+        let (changed_table, new_field) = append_test_table_field(&active, &root);
+        let table_id = changed_table.name.clone();
         for (name, value) in &mut new.entries {
-            if name == &root || name == &dim {
+            if name == &root || name == &dim || name == &table_id {
                 *value = Uuid::new_v4();
             }
         }
@@ -319,6 +324,7 @@ mod tests {
         let staged = vec![
             changed_root,
             changed_dim,
+            changed_table,
             row(configuration_rows::DELETED, deflate(b"0").unwrap()),
         ];
         let mut check = Verdict::new("rows");
@@ -337,6 +343,15 @@ mod tests {
             property: String::new(),
             change: String::new(),
             evidence: NoteEvidence::NativeDimensionFieldRegeneration,
+        });
+        check.push_note(Note {
+            object: String::new(),
+            file_name: table_id,
+            property: String::new(),
+            change: String::new(),
+            evidence: NoteEvidence::NativeEdsTableFieldAppend {
+                fields: vec![new_field],
+            },
         });
         assert!(candidate(&check));
         let mut source = ConfigurationSnapshot {

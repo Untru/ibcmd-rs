@@ -142,6 +142,9 @@ pub enum NoteEvidence {
     Other,
     RootRestamped,
     NativeDimensionFieldRegeneration,
+    NativeEdsTableFieldAppend {
+        fields: Vec<String>,
+    },
     Descriptor {
         kind: String,
         path: Vec<Seg>,
@@ -202,6 +205,10 @@ pub struct Stats {
     /// Rows or files nobody could read: each also gives a reason.
     pub unreadable: usize,
     pub notes_dropped: usize,
+    /// Typed EDS changes that need service publication, even when the
+    /// human-readable note cap dropped their entries.
+    #[serde(skip)]
+    pub eds_service_changes: usize,
     /// Files of a source tree that carry data (predefined items, a
     /// flowchart, the content of an exchange plan, aggregates, additional
     /// indexes) and were not compared with the database: only descriptors
@@ -252,6 +259,13 @@ impl Verdict {
     }
 
     pub fn push_note(&mut self, note: Note) {
+        if matches!(
+            &note.evidence,
+            NoteEvidence::NativeDimensionFieldRegeneration
+                | NoteEvidence::NativeEdsTableFieldAppend { .. }
+        ) {
+            self.stats.eds_service_changes += 1;
+        }
         if self.notes.len() < MAX_NOTES {
             self.notes.push(note);
         } else {
@@ -436,5 +450,25 @@ mod tests {
         assert_eq!(verdict.notes.len(), MAX_NOTES);
         assert_eq!(verdict.stats.notes_dropped, 3);
         assert!(!verdict.needs_restructuring);
+        // A publication-required note beyond the reporting cap still
+        // reaches the backend guard; omission cannot make it copy-only.
+        verdict.push_note(Note {
+            object: String::new(),
+            file_name: String::new(),
+            property: String::new(),
+            change: String::new(),
+            evidence: NoteEvidence::NativeDimensionFieldRegeneration,
+        });
+        verdict.push_note(Note {
+            object: String::new(),
+            file_name: String::new(),
+            property: String::new(),
+            change: String::new(),
+            evidence: NoteEvidence::NativeEdsTableFieldAppend {
+                fields: vec!["new field".into()],
+            },
+        });
+        assert_eq!(verdict.notes.len(), MAX_NOTES);
+        assert_eq!(verdict.stats.eds_service_changes, 2);
     }
 }
