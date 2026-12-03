@@ -105,6 +105,33 @@ impl PayloadDecoder {
             .map(|_| ())
     }
 
+    /// Verifies decoded bytes against authored bytes without allocating a
+    /// second complete plaintext buffer. Accounting is committed only when
+    /// the entire stream matches.
+    pub fn verify_exact_with_check(
+        &mut self,
+        encoding: PayloadEncoding,
+        input: &[u8],
+        expected: &[u8],
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), PayloadDecodeError> {
+        let mut candidate = Self {
+            budget: self.budget.clone(),
+        };
+        let mut remaining = expected;
+        candidate.decode_to(encoding, input, check, &mut |chunk| {
+            remaining = remaining
+                .strip_prefix(chunk)
+                .ok_or(PayloadDecodeError::PlaintextMismatch)?;
+            Ok(())
+        })?;
+        if !remaining.is_empty() {
+            return Err(PayloadDecodeError::PlaintextMismatch);
+        }
+        self.budget = candidate.budget;
+        Ok(())
+    }
+
     pub const fn new(limits: ResourceLimits) -> Self {
         Self {
             budget: ResourceBudget::new(limits),
@@ -216,13 +243,32 @@ pub fn encode_payload(
     input: &[u8],
     limits: ResourceLimits,
 ) -> Result<Vec<u8>, PayloadEncodeError> {
+    encode_payload_with_policy(
+        encoding,
+        input,
+        limits,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Encodes using the existing wire codec, with explicit authored-source
+/// accounting and cancellation rather than implicit compatibility quotas.
+pub fn encode_payload_with_policy(
+    encoding: PayloadEncoding,
+    input: &[u8],
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, PayloadEncodeError> {
+    check().map_err(PayloadEncodeError::Storage)?;
     let decoded = u64::try_from(input.len()).map_err(|_| {
         PayloadEncodeError::Limit(ResourceLimitError::DecodedBytesExceeded {
             maximum: limits.max_decoded_bytes(),
             actual: u64::MAX,
         })
     })?;
-    if decoded > limits.max_decoded_bytes() {
+    if policy == SourceOperationPolicy::Bounded && decoded > limits.max_decoded_bytes() {
         return Err(ResourceLimitError::DecodedBytesExceeded {
             maximum: limits.max_decoded_bytes(),
             actual: decoded,
@@ -231,16 +277,28 @@ pub fn encode_payload(
     }
     match encoding {
         PayloadEncoding::Stored => {
-            if decoded > limits.max_encoded_bytes() {
+            if policy == SourceOperationPolicy::Bounded && decoded > limits.max_encoded_bytes() {
                 return Err(ResourceLimitError::EncodedBytesExceeded {
                     maximum: limits.max_encoded_bytes(),
                     actual: decoded,
                 }
                 .into());
             }
-            Ok(input.to_vec())
+            if policy == SourceOperationPolicy::Bounded {
+                return Ok(input.to_vec());
+            }
+            let mut output = Vec::new();
+            reserve_encode(&mut output, input.len(), policy)?;
+            for chunk in input.chunks(CODEC_BUFFER_BYTES) {
+                check().map_err(PayloadEncodeError::Storage)?;
+                output.extend_from_slice(chunk);
+            }
+            check().map_err(PayloadEncodeError::Storage)?;
+            Ok(output)
         }
-        PayloadEncoding::RawDeflate => encode_raw_deflate(input, limits.max_encoded_bytes()),
+        PayloadEncoding::RawDeflate => {
+            encode_raw_deflate(input, limits.max_encoded_bytes(), policy, check)
+        }
     }
 }
 
@@ -322,13 +380,38 @@ fn decode_raw_deflate(
     }
 }
 
-fn encode_raw_deflate(input: &[u8], maximum_encoded: u64) -> Result<Vec<u8>, PayloadEncodeError> {
+fn reserve_encode(
+    output: &mut Vec<u8>,
+    count: usize,
+    policy: SourceOperationPolicy,
+) -> Result<(), PayloadEncodeError> {
+    if policy == SourceOperationPolicy::Source {
+        output.try_reserve(count).map_err(|error| {
+            PayloadEncodeError::Storage(StorageBuildError::AllocationFailed {
+                resource: "CF payload encoder output",
+                reason: error.to_string(),
+            })
+        })?;
+    } else {
+        output.reserve(count);
+    }
+    Ok(())
+}
+
+fn encode_raw_deflate(
+    input: &[u8],
+    maximum_encoded: u64,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, PayloadEncodeError> {
     let mut deflater = Compress::new(Compression::default(), false);
-    let mut output = Vec::with_capacity(input.len().min(CODEC_BUFFER_BYTES));
+    let mut output = Vec::new();
+    reserve_encode(&mut output, input.len().min(CODEC_BUFFER_BYTES), policy)?;
     let mut input_offset = 0usize;
     let mut buffer = [0_u8; CODEC_BUFFER_BYTES];
 
     loop {
+        check().map_err(PayloadEncodeError::Storage)?;
         let before_in = deflater.total_in();
         let before_out = deflater.total_out();
         let status = deflater
@@ -342,16 +425,20 @@ fn encode_raw_deflate(input: &[u8], maximum_encoded: u64) -> Result<Vec<u8>, Pay
             .checked_add(consumed)
             .ok_or(PayloadEncodeError::CounterOverflow)?;
 
-        if deflater.total_out() > maximum_encoded {
+        if policy == SourceOperationPolicy::Bounded && deflater.total_out() > maximum_encoded {
             return Err(ResourceLimitError::EncodedBytesExceeded {
                 maximum: maximum_encoded,
                 actual: deflater.total_out(),
             }
             .into());
         }
+        reserve_encode(&mut output, produced, policy)?;
         output.extend_from_slice(&buffer[..produced]);
         match status {
-            Status::StreamEnd => return Ok(output),
+            Status::StreamEnd => {
+                check().map_err(PayloadEncodeError::Storage)?;
+                return Ok(output);
+            }
             Status::Ok | Status::BufError => {
                 if consumed == 0 && produced == 0 {
                     return Err(PayloadEncodeError::StalledDeflate);
@@ -369,6 +456,7 @@ pub enum PayloadDecodeError {
     TruncatedDeflate,
     TrailingBytes { trailing: usize },
     CounterOverflow,
+    PlaintextMismatch,
 }
 
 impl Display for PayloadDecodeError {
@@ -389,6 +477,9 @@ impl Display for PayloadDecodeError {
                 "raw DEFLATE payload has {trailing} trailing byte(s) after StreamEnd"
             ),
             Self::CounterOverflow => write!(formatter, "payload codec byte counter overflow"),
+            Self::PlaintextMismatch => {
+                write!(formatter, "decoded payload differs from authored bytes")
+            }
         }
     }
 }
@@ -411,6 +502,7 @@ impl From<ResourceLimitError> for PayloadDecodeError {
 
 #[derive(Debug)]
 pub enum PayloadEncodeError {
+    Storage(StorageBuildError),
     Limit(ResourceLimitError),
     Deflate(String),
     StalledDeflate,
@@ -420,6 +512,7 @@ pub enum PayloadEncodeError {
 impl Display for PayloadEncodeError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Storage(source) => Display::fmt(source, formatter),
             Self::Limit(source) => write!(
                 formatter,
                 "payload resource limit rejected output: {source}"
@@ -434,6 +527,7 @@ impl Display for PayloadEncodeError {
 impl Error for PayloadEncodeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Storage(source) => Some(source),
             Self::Limit(source) => Some(source),
             _ => None,
         }
@@ -451,6 +545,80 @@ mod tests {
     use ibcmd_core::limits::DEFAULT_MAX_COMPRESSION_RATIO;
 
     use super::*;
+
+    #[test]
+    fn source_encoder_keeps_wire_bytes_and_exact_verification_is_transactional() {
+        let limits = ResourceLimits::default();
+        let mut random = 0x1f2b_35d4_u32;
+        let mixed = (0..97_531)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect::<Vec<_>>();
+        for plain in [
+            &b""[..],
+            b"\xef\xbb\xbftext\r\n",
+            mixed.as_slice(),
+            &vec![b'Z'; 90_000],
+        ] {
+            let bounded = encode_payload(PayloadEncoding::RawDeflate, plain, limits).unwrap();
+            let source = encode_payload_with_policy(
+                PayloadEncoding::RawDeflate,
+                plain,
+                limits,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(source, bounded);
+            let mut exact = PayloadDecoder::with_policy(limits, SourceOperationPolicy::Source);
+            let mut wrong = plain.to_vec();
+            wrong.push(1);
+            assert!(matches!(
+                exact.verify_exact_with_check(
+                    PayloadEncoding::RawDeflate,
+                    &source,
+                    &wrong,
+                    &mut || Ok(())
+                ),
+                Err(PayloadDecodeError::PlaintextMismatch)
+            ));
+            assert_eq!(exact.budget().decoded_bytes(), 0);
+            exact
+                .verify_exact_with_check(
+                    PayloadEncoding::RawDeflate,
+                    &source,
+                    plain,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(exact.budget().decoded_bytes(), plain.len() as u64);
+        }
+        let mut checks = 0;
+        let cancelled = encode_payload_with_policy(
+            PayloadEncoding::RawDeflate,
+            &mixed,
+            limits,
+            SourceOperationPolicy::Source,
+            &mut || {
+                checks += 1;
+                if checks > 2 {
+                    Err(StorageBuildError::Interrupted("test".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(
+            cancelled,
+            Err(PayloadEncodeError::Storage(StorageBuildError::Interrupted(
+                _
+            )))
+        ));
+    }
 
     #[test]
     fn source_verification_accepts_complete_stream_above_implicit_ratio_quota() {

@@ -807,8 +807,8 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         return bootstrap_base_free(args, storage_profile);
     }
     // Ordinary authored configuration bootstrap selects the normal Source
-    // policy explicitly. The distinct stage/extension/external routes above
-    // retain their own admission and compatibility policy.
+    // policy explicitly. The extension/external routes retain their
+    // own admission and compatibility policy.
     let policy = SourceOperationPolicy::Source;
     let mut check = || {
         crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
@@ -990,14 +990,40 @@ fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
+    #[cfg(not(feature = "platform-oracle"))]
+    let check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    #[cfg(not(feature = "platform-oracle"))]
+    let patch = crate::mssql::base_free_cf::base_free_source_patch(
+        &args.source_dir,
+        args.source_version,
+        &check,
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "base_free_compile_failed",
+            format!("{source:#}"),
+            source.as_ref(),
+        )
+    })?;
+    #[cfg(feature = "platform-oracle")]
     let (patch, retained) =
         crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
             })?;
     let storage_entries = patch.len();
+    #[cfg(feature = "platform-oracle")]
     let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+    #[cfg(not(feature = "platform-oracle"))]
+    let limits = {
+        memory_budget_override()
+            .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+        ResourceLimits::default()
+    };
     // Always the unpaged format15: 8.3.27.2214 refuses the bootstrap
     // writer's paged format16 (`/LoadCfg`: stream format error) and loads the
     // format15 one, dumping back the tree it was built from.
@@ -1007,6 +1033,7 @@ fn bootstrap_base_free(
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
+    #[cfg(feature = "platform-oracle")]
     let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
         .map_err(|source| {
             bootstrap_failure(
@@ -1015,6 +1042,23 @@ fn bootstrap_base_free(
                 format!("failed to publish bootstrap CF: {source}"),
             )
         })?;
+    #[cfg(not(feature = "platform-oracle"))]
+    let publication = publish_bootstrap_patch_new_with_policy(
+        patch,
+        cf_profile,
+        &args.output,
+        limits,
+        SourceOperationPolicy::Source,
+        &mut || check(),
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "bootstrap_publish_failed",
+            format!("failed to publish bootstrap CF: {source}"),
+            &source,
+        )
+    })?;
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "bootstrap",

@@ -325,6 +325,7 @@ fn success(result: Output) -> Value {
 }
 
 #[test]
+#[cfg(not(feature = "platform-oracle"))]
 fn base_free_configuration_bootstrap_accepts_complete_high_ratio_source() {
     use ibcmd_cf::payload::{PayloadDecodeError, PayloadDecoder, PayloadEncoding};
     use ibcmd_core::{

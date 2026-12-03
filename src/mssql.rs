@@ -113,7 +113,9 @@ pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
     GuardRequest, StageKind, TreeFiles, verify_staged_state, wanted as stage_guard_wanted,
 };
+mod stage_resources;
 mod stage_timing;
+use stage_resources::StageResources;
 
 pub use override_stage::StageOverrides;
 pub use stage_guard::{StageRefused, StageVerification};
@@ -748,18 +750,43 @@ fn compile_mssql_source(
     .map_err(Into::into)
 }
 
+fn compile_mssql_source_with_resources(
+    axes: &CompileAxes,
+    key: &str,
+    provenance: &str,
+    source: SourcePayload<'_>,
+    resources: StageResources<'_>,
+) -> Result<StoragePatchEntry> {
+    if !resources.is_source() {
+        return compile_mssql_source(axes, key, provenance, source);
+    }
+    let mut check = || resources.check();
+    let target = StoragePatchTarget::new(
+        StorageKey::new_with_policy(key, resources.policy, &mut check)?,
+        MultipartIdentity::single(),
+        StorageProvenance::new_with_policy(provenance, resources.policy, &mut check)?,
+    );
+    Ok(ibcmd_compiler::compiler::compile_source_with_policy(
+        axes,
+        CompileRequest::new(target, source),
+        resources.policy,
+        &mut check,
+    )?)
+}
+
 fn compiled_entry_body(
     entry: StoragePatchEntry,
     path: PathBuf,
     label: &str,
 ) -> Result<PreparedMetadataBodyStage> {
-    let body_id = entry.target().key().as_str().to_string();
-    match entry.outcome() {
+    let (target, outcome) = entry.into_parts();
+    let body_id = target.key().as_str().to_string();
+    match outcome {
         StoragePatchOutcome::Compiled(payload) => Ok(PreparedMetadataBodyStage {
             body_id,
             path,
-            blob: payload.bytes().to_vec(),
             blob_sha256: payload.sha256().to_string(),
+            blob: payload.into_bytes(),
         }),
         StoragePatchOutcome::NeedsBase { required, reason } => Err(anyhow!(
             "{label} requires base Config row {required}: {reason}"
@@ -782,21 +809,29 @@ fn required_base_key(entry: &StoragePatchEntry, label: &str) -> Result<StorageKe
     }
 }
 
-fn classify_required_base(
+fn classify_required_base_with_resources(
     axes: &CompileAxes,
     body_id: &str,
     provenance: &Path,
     reason: &str,
     label: &str,
+    resources: StageResources<'_>,
 ) -> Result<StorageKey> {
-    let reason = bounded_patch_reason(reason);
-    let reason = reason.as_str();
-    let required = StorageKey::new(body_id)?;
-    let dependency = compile_mssql_source(
+    let bounded;
+    let reason = if resources.is_source() {
+        reason
+    } else {
+        bounded = bounded_patch_reason(reason);
+        bounded.as_str()
+    };
+    let required =
+        StorageKey::new_with_policy(body_id, resources.policy, &mut || resources.check())?;
+    let dependency = compile_mssql_source_with_resources(
         axes,
         body_id,
         &provenance.to_string_lossy(),
         SourcePayload::NeedsBase { required, reason },
+        resources,
     )?;
     required_base_key(&dependency, label)
 }
@@ -5224,6 +5259,20 @@ fn read_stage_source(
     }
 }
 
+fn read_stage_source_with_resources(
+    source: Option<&MetadataSourceContext>,
+    path: &Path,
+    resources: StageResources<'_>,
+) -> Result<crate::module_blob::SourceBytes> {
+    if resources.is_source() {
+        Ok(crate::module_blob::SourceBytes::Owned(
+            resources.read(path)?,
+        ))
+    } else {
+        Ok(read_stage_source(source, path)?)
+    }
+}
+
 fn prepare_metadata_object_stage(
     sql: &SqlExec,
     database: &str,
@@ -5456,24 +5505,52 @@ fn prepare_metadata_body_family(
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_metadata_body_family_with_resources(
+        family,
+        sql,
+        database,
+        xml_path,
+        xml,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_metadata_body_family_with_resources(
+    family: MetadataBodyFamily,
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     match family {
-        MetadataBodyFamily::KindBody => {
-            prepare_metadata_kind_body_rows(sql, database, xml_path, xml, properties, source, axes)
-        }
+        MetadataBodyFamily::KindBody => prepare_metadata_kind_body_rows_with_resources(
+            sql, database, xml_path, xml, properties, source, axes, resources,
+        ),
         MetadataBodyFamily::Help => {
             prepare_object_help_body_row(sql, database, xml_path, properties, source)
         }
-        MetadataBodyFamily::ObjectModules => prepare_object_module_body_rows_with_source(
-            sql, database, xml_path, properties, axes, source,
+        MetadataBodyFamily::ObjectModules => prepare_object_module_body_rows_with_resources(
+            sql, database, xml_path, properties, axes, source, resources,
         ),
         MetadataBodyFamily::NestedCommandModules => {
-            prepare_nested_command_module_body_rows(sql, database, xml_path, xml, properties, axes)
+            prepare_nested_command_module_body_rows_with_resources(
+                sql, database, xml_path, xml, properties, axes, resources,
+            )
         }
-        MetadataBodyFamily::CommandInterface => {
-            prepare_command_interface_body_row(sql, database, xml_path, properties, source, axes)
-        }
+        MetadataBodyFamily::CommandInterface => prepare_command_interface_body_row_with_resources(
+            sql, database, xml_path, properties, source, axes, resources,
+        ),
         MetadataBodyFamily::AdditionalIndexes => {
-            prepare_additional_indexes_body_row(sql, database, xml_path, properties, axes)
+            prepare_additional_indexes_body_row_with_resources(
+                sql, database, xml_path, properties, axes, resources,
+            )
         }
     }
 }
@@ -5487,48 +5564,94 @@ fn prepare_metadata_kind_body_rows(
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_metadata_kind_body_rows_with_resources(
+        sql,
+        database,
+        xml_path,
+        xml,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_metadata_kind_body_rows_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     match properties.kind.as_str() {
         "Style" => prepare_style_body_row(sql, database, xml_path, properties, source),
         "ScheduledJob" => prepare_scheduled_job_body_row(sql, database, xml_path, properties),
-        "XDTOPackage" => prepare_raw_deflated_body_row(
+        "XDTOPackage" => prepare_raw_deflated_body_row_with_resources(
             sql,
             database,
             infer_xdto_package_body_path(xml_path),
             properties,
             "XDTOPackage body",
             axes,
+            resources,
         ),
         "WSReference" => prepare_ws_reference_body_row(xml_path, properties),
-        "CommonTemplate" | "Template" => {
-            prepare_template_body_row(sql, database, xml_path, xml, properties, source, axes)
-        }
+        "CommonTemplate" | "Template" => prepare_template_body_row_with_resources(
+            sql, database, xml_path, xml, properties, source, axes, resources,
+        ),
         "CommonPicture" => prepare_common_picture_body_row(sql, database, xml_path, properties),
-        "Configuration" => {
-            prepare_configuration_asset_body_rows(sql, database, xml_path, properties, source, axes)
-        }
-        "BusinessProcess" => {
-            prepare_business_process_flowchart_body_row(sql, database, xml_path, properties, axes)
-        }
+        "Configuration" => prepare_configuration_asset_body_rows_with_resources(
+            sql, database, xml_path, properties, source, axes, resources,
+        ),
+        "BusinessProcess" => prepare_business_process_flowchart_body_row_with_resources(
+            sql, database, xml_path, properties, axes, resources,
+        ),
         "Catalog" | "ChartOfCharacteristicTypes" => {
-            prepare_predefined_data_body_row(sql, database, xml_path, properties, axes)
+            prepare_predefined_data_body_row_with_resources(
+                sql, database, xml_path, properties, axes, resources,
+            )
         }
         "ExchangePlan" => {
             prepare_exchange_plan_content_body_row(sql, database, xml_path, properties, source)
         }
-        "Form" | "CommonForm" => {
-            prepare_form_body_row(sql, database, xml_path, properties, source, axes)
-        }
-        "Role" => prepare_role_rights_body_row(sql, database, xml_path, properties, source, axes),
+        "Form" | "CommonForm" => prepare_form_body_row_with_resources(
+            sql, database, xml_path, properties, source, axes, resources,
+        ),
+        "Role" => prepare_role_rights_body_row_with_resources(
+            sql, database, xml_path, properties, source, axes, resources,
+        ),
         _ => Ok(Vec::new()),
     }
 }
 
+#[cfg(test)]
 fn prepare_additional_indexes_body_row(
     _sql: &SqlExec,
     _database: &str,
     xml_path: &Path,
     properties: &SimpleMetadataXmlProperties,
     axes: &CompileAxes,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_additional_indexes_body_row_with_resources(
+        _sql,
+        _database,
+        xml_path,
+        properties,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_additional_indexes_body_row_with_resources(
+    _sql: &SqlExec,
+    _database: &str,
+    xml_path: &Path,
+    properties: &SimpleMetadataXmlProperties,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let body_path = infer_additional_indexes_body_path(xml_path);
     if !source_listing::exists(&body_path) {
@@ -5544,12 +5667,14 @@ fn prepare_additional_indexes_body_row(
             AdditionalIndexesMapping::Unmapped,
         ),
     };
-    let bytes = fs::read(&body_path)
+    let bytes = resources
+        .read(&body_path)
         .with_context(|| format!("failed to read AdditionalIndexes {}", body_path.display()))?;
     if matches!(mapping, AdditionalIndexesMapping::Confirmed) {
         // The platform stores brace text, not the XML: compile it.
-        let owner_xml =
-            fs::read(xml_path).with_context(|| format!("failed to read {}", xml_path.display()))?;
+        let owner_xml = resources
+            .read(xml_path)
+            .with_context(|| format!("failed to read {}", xml_path.display()))?;
         let blob = crate::module_blob::pack_additional_indexes_blob_from_xml(
             &bytes,
             &owner_xml,
@@ -5570,7 +5695,7 @@ fn prepare_additional_indexes_body_row(
             blob,
         }]);
     }
-    let entry = compile_mssql_source(
+    let entry = compile_mssql_source_with_resources(
         axes,
         &body_id,
         &body_path.to_string_lossy(),
@@ -5578,6 +5703,7 @@ fn prepare_additional_indexes_body_row(
             bytes: &bytes,
             mapping,
         },
+        resources,
     )?;
     Ok(vec![compiled_entry_body(
         entry,
@@ -5715,6 +5841,7 @@ fn prepare_ws_reference_body_row(
     }])
 }
 
+#[cfg(test)]
 fn prepare_raw_deflated_body_row(
     _sql: &SqlExec,
     _database: &str,
@@ -5723,21 +5850,44 @@ fn prepare_raw_deflated_body_row(
     label: &str,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_raw_deflated_body_row_with_resources(
+        _sql,
+        _database,
+        body_path,
+        properties,
+        label,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_raw_deflated_body_row_with_resources(
+    _sql: &SqlExec,
+    _database: &str,
+    body_path: PathBuf,
+    properties: &SimpleMetadataXmlProperties,
+    label: &str,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     if !source_listing::exists(&body_path) {
         return Ok(Vec::new());
     }
     let body_id = format!("{}.0", properties.uuid);
-    let bytes = fs::read(&body_path)
+    let bytes = resources
+        .read(&body_path)
         .with_context(|| format!("failed to read {label} {}", body_path.display()))?;
-    let entry = compile_mssql_source(
+    let entry = compile_mssql_source_with_resources(
         axes,
         &body_id,
         &body_path.to_string_lossy(),
         SourcePayload::RawDeflated { bytes: &bytes },
+        resources,
     )?;
     Ok(vec![compiled_entry_body(entry, body_path, label)?])
 }
 
+#[cfg(test)]
 fn prepare_template_body_row(
     sql: &SqlExec,
     database: &str,
@@ -5746,6 +5896,28 @@ fn prepare_template_body_row(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_template_body_row_with_resources(
+        sql,
+        database,
+        xml_path,
+        xml,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_template_body_row_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let Some(template_type) = parse_template_type_from_xml(xml)? else {
         return Ok(Vec::new());
@@ -5796,7 +5968,9 @@ fn prepare_template_body_row(
                     blob_sha256: packed.output_sha256,
                 }]);
             }
-            prepare_raw_template_body_row(body_path, properties, kind, source)
+            prepare_raw_template_body_row_with_resources(
+                body_path, properties, kind, source, resources,
+            )
         }
         TemplateKind::DataCompositionAppearanceTemplate
         | TemplateKind::DataCompositionSchema
@@ -5805,7 +5979,9 @@ fn prepare_template_body_row(
             else {
                 return Ok(Vec::new());
             };
-            prepare_raw_template_body_row(body_path, properties, kind, source)
+            prepare_raw_template_body_row_with_resources(
+                body_path, properties, kind, source, resources,
+            )
         }
         TemplateKind::HtmlDocument => {
             prepare_html_template_body_row(sql, database, xml_path, properties, source, axes)
@@ -5865,22 +6041,24 @@ pub(crate) fn compile_dcs_template_file(
     Ok(compile_dcs_template_body(&prepared, source)?)
 }
 
-fn prepare_raw_template_body_row(
+fn prepare_raw_template_body_row_with_resources(
     body_path: PathBuf,
     properties: &SimpleMetadataXmlProperties,
     kind: TemplateKind,
     source: Option<&MetadataSourceContext>,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     if !source_listing::exists(&body_path) {
         return Ok(Vec::new());
     }
     let body_id = format!("{}.0", properties.uuid);
-    let bytes = read_stage_source(source, &body_path).with_context(|| {
-        format!(
-            "failed to read {kind} Template body {}",
-            body_path.display()
-        )
-    })?;
+    let bytes =
+        read_stage_source_with_resources(source, &body_path, resources).with_context(|| {
+            format!(
+                "failed to read {kind} Template body {}",
+                body_path.display()
+            )
+        })?;
     let bytes = if matches!(
         kind,
         TemplateKind::DataCompositionSchema | TemplateKind::DataCompositionAppearanceTemplate
@@ -5891,7 +6069,13 @@ fn prepare_raw_template_body_row(
     } else {
         bytes
     };
-    let compiled = if kind == TemplateKind::DataCompositionSchema {
+    let compiled = if resources.is_source() && kind == TemplateKind::TextDocument {
+        ibcmd_compiler::compiler::bodies::template::compile_text_template_with_policy(
+            &bytes,
+            resources.policy,
+            &mut || resources.check(),
+        )
+    } else if kind == TemplateKind::DataCompositionSchema {
         compile_dcs_template_file(&body_path, &bytes, source)
     } else {
         compile_evidenced_template(kind, TemplateSource::Bytes(&bytes)).map_err(anyhow::Error::from)
@@ -6134,6 +6318,7 @@ pub(crate) fn configuration_asset_owner_uuid(xml_path: &Path) -> Option<String> 
     (uuid.len() == 36).then(|| uuid.to_string())
 }
 
+#[cfg(test)]
 fn prepare_configuration_asset_body_rows(
     sql: &SqlExec,
     database: &str,
@@ -6141,6 +6326,26 @@ fn prepare_configuration_asset_body_rows(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_configuration_asset_body_rows_with_resources(
+        sql,
+        database,
+        xml_path,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_configuration_asset_body_rows_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let configuration_uuid = properties.uuid.clone();
     let owner = configuration_asset_owner_uuid(xml_path).map(|uuid| SimpleMetadataXmlProperties {
@@ -6175,7 +6380,7 @@ fn prepare_configuration_asset_body_rows(
         infer_configuration_ext_body_path(xml_path, logo.file_name()),
         logo.suffix().trim_start_matches('.'),
     )?);
-    rows.extend(prepare_configuration_raw_deflated_body_row(
+    rows.extend(prepare_configuration_raw_deflated_body_row_with_resources(
         sql,
         database,
         properties,
@@ -6183,6 +6388,7 @@ fn prepare_configuration_asset_body_rows(
         "4",
         "ParentConfigurations",
         axes,
+        resources,
     )?);
     rows.extend(prepare_configuration_interface_asset_body_row(
         properties,
@@ -6193,7 +6399,7 @@ fn prepare_configuration_asset_body_rows(
         source,
         axes,
     )?);
-    rows.extend(prepare_configuration_raw_deflated_body_row(
+    rows.extend(prepare_configuration_raw_deflated_body_row_with_resources(
         sql,
         database,
         properties,
@@ -6201,25 +6407,32 @@ fn prepare_configuration_asset_body_rows(
         "10",
         "MobileClientSignature",
         axes,
+        resources,
     )?);
-    rows.extend(prepare_configuration_command_interface_body_row(
-        sql,
-        database,
-        properties,
-        infer_configuration_ext_body_path(xml_path, "CommandInterface.xml"),
-        "a",
-        source,
-        axes,
-    )?);
-    rows.extend(prepare_configuration_command_interface_body_row(
-        sql,
-        database,
-        properties,
-        infer_configuration_ext_body_path(xml_path, "MainSectionCommandInterface.xml"),
-        "9",
-        source,
-        axes,
-    )?);
+    rows.extend(
+        prepare_configuration_command_interface_body_row_with_resources(
+            sql,
+            database,
+            properties,
+            infer_configuration_ext_body_path(xml_path, "CommandInterface.xml"),
+            "a",
+            source,
+            axes,
+            resources,
+        )?,
+    );
+    rows.extend(
+        prepare_configuration_command_interface_body_row_with_resources(
+            sql,
+            database,
+            properties,
+            infer_configuration_ext_body_path(xml_path, "MainSectionCommandInterface.xml"),
+            "9",
+            source,
+            axes,
+            resources,
+        )?,
+    );
     rows.extend(prepare_configuration_interface_asset_body_row(
         properties,
         infer_configuration_ext_body_path(xml_path, "ClientApplicationInterface.xml"),
@@ -6416,18 +6629,25 @@ fn base_free_command_interface_body(
     xml: &[u8],
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
-) -> Option<PreparedMetadataBodyStage> {
+    resources: StageResources<'_>,
+) -> Result<Option<PreparedMetadataBodyStage>> {
     if crate::compiler::unsupported_axes_reason(axes).is_some() {
-        return None;
+        return Ok(None);
     }
-    let packed =
-        pack_interface_asset_blob(InterfaceAssetSource::CommandInterface, xml, source).ok()?;
-    Some(PreparedMetadataBodyStage {
+    let Ok(packed) = resources.classify(pack_interface_asset_blob(
+        InterfaceAssetSource::CommandInterface,
+        xml,
+        source,
+    ))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PreparedMetadataBodyStage {
         body_id: body_id.to_string(),
         path: body_path.to_path_buf(),
         blob: packed.blob,
         blob_sha256: packed.output_sha256,
-    })
+    }))
 }
 
 /// In a base-free stage there is no row to patch once the base-free writer
@@ -6437,15 +6657,19 @@ fn base_free_command_interface_refusal(
     body_id: &str,
     xml: &[u8],
     source: Option<&MetadataSourceContext>,
+    resources: StageResources<'_>,
 ) -> Result<()> {
     if !base_free(sql) {
         return Ok(());
     }
-    let refusal =
-        match pack_interface_asset_blob(InterfaceAssetSource::CommandInterface, xml, source) {
-            Ok(_) => "the writer accepts it, but not for this XML dialect".to_string(),
-            Err(error) => format!("{error:#}"),
-        };
+    let refusal = match resources.classify(pack_interface_asset_blob(
+        InterfaceAssetSource::CommandInterface,
+        xml,
+        source,
+    ))? {
+        Ok(_) => "the writer accepts it, but not for this XML dialect".to_string(),
+        Err(error) => format!("{error:#}"),
+    };
     bail!(
         "{BASE_FREE_MISSING_ROW} {body_id}: the base-free command interface writer refuses it: {refusal}"
     )
@@ -6536,6 +6760,7 @@ fn prepare_configuration_ext_picture_body_row(
     }])
 }
 
+#[cfg(test)]
 fn prepare_configuration_command_interface_body_row(
     sql: &SqlExec,
     database: &str,
@@ -6545,24 +6770,49 @@ fn prepare_configuration_command_interface_body_row(
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_configuration_command_interface_body_row_with_resources(
+        sql,
+        database,
+        properties,
+        body_path,
+        suffix,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_configuration_command_interface_body_row_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    properties: &SimpleMetadataXmlProperties,
+    body_path: PathBuf,
+    suffix: &str,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     if !body_path.exists() {
         return Ok(Vec::new());
     }
     let body_id = format!("{}.{}", properties.uuid, suffix);
-    let xml = fs::read(&body_path).with_context(|| {
+    let xml = resources.read(&body_path).with_context(|| {
         format!(
             "failed to read Configuration CommandInterface {}",
             body_path.display()
         )
     })?;
-    if let Some(row) = base_free_command_interface_body(&body_id, &body_path, &xml, source, axes) {
+    if let Some(row) =
+        base_free_command_interface_body(&body_id, &body_path, &xml, source, axes, resources)?
+    {
         return Ok(vec![row]);
     }
-    let classification = compile_mssql_source(
+    let classification = compile_mssql_source_with_resources(
         axes,
         &body_id,
         &body_path.to_string_lossy(),
         SourcePayload::CommandInterfaceXml { xml: &xml },
+        resources,
     )?;
     if matches!(classification.outcome(), StoragePatchOutcome::Compiled(_)) {
         return Ok(vec![compiled_entry_body(
@@ -6571,7 +6821,7 @@ fn prepare_configuration_command_interface_body_row(
             "Configuration CommandInterface",
         )?]);
     }
-    base_free_command_interface_refusal(sql, &body_id, &xml, source)?;
+    base_free_command_interface_refusal(sql, &body_id, &xml, source, resources)?;
     let required = required_base_key(&classification, "Configuration CommandInterface")?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
     let packed = pack_command_interface_blob_from_xml(&base_body, &xml).with_context(|| {
@@ -6588,6 +6838,7 @@ fn prepare_configuration_command_interface_body_row(
     }])
 }
 
+#[cfg(test)]
 fn prepare_configuration_raw_deflated_body_row(
     _sql: &SqlExec,
     _database: &str,
@@ -6597,21 +6848,44 @@ fn prepare_configuration_raw_deflated_body_row(
     label: &str,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_configuration_raw_deflated_body_row_with_resources(
+        _sql,
+        _database,
+        properties,
+        body_path,
+        suffix,
+        label,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_configuration_raw_deflated_body_row_with_resources(
+    _sql: &SqlExec,
+    _database: &str,
+    properties: &SimpleMetadataXmlProperties,
+    body_path: PathBuf,
+    suffix: &str,
+    label: &str,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     if !body_path.exists() {
         return Ok(Vec::new());
     }
     let body_id = format!("{}.{}", properties.uuid, suffix);
-    let bytes = fs::read(&body_path).with_context(|| {
+    let bytes = resources.read(&body_path).with_context(|| {
         format!(
             "failed to read Configuration {label} {}",
             body_path.display()
         )
     })?;
-    let entry = compile_mssql_source(
+    let entry = compile_mssql_source_with_resources(
         axes,
         &body_id,
         &body_path.to_string_lossy(),
         SourcePayload::RawDeflated { bytes: &bytes },
+        resources,
     )?;
     Ok(vec![compiled_entry_body(
         entry,
@@ -6659,12 +6933,13 @@ fn prepare_exchange_plan_content_body_row(
     }])
 }
 
-fn prepare_predefined_data_body_row(
+fn prepare_predefined_data_body_row_with_resources(
     sql: &SqlExec,
     database: &str,
     xml_path: &Path,
     properties: &SimpleMetadataXmlProperties,
     axes: &CompileAxes,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let Some(suffix) = predefined_data_body_suffix(&properties.kind) else {
         return Ok(Vec::new());
@@ -6675,9 +6950,17 @@ fn prepare_predefined_data_body_row(
     }
     let body_id = format!("{}.{}", properties.uuid, suffix);
     let reason = predefined_data_base_free_blocker_reason(&body_path)?;
-    let required = classify_required_base(axes, &body_id, &body_path, &reason, "PredefinedData")?;
+    let required = classify_required_base_with_resources(
+        axes,
+        &body_id,
+        &body_path,
+        &reason,
+        "PredefinedData",
+        resources,
+    )?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
-    let xml = fs::read(&body_path)
+    let xml = resources
+        .read(&body_path)
         .with_context(|| format!("failed to read PredefinedData {}", body_path.display()))?;
     let patch = patch_predefined_data_blob_from_xml(&base_body, &xml)
         .with_context(|| format!("failed to pack PredefinedData {}", body_path.display()))?;
@@ -6699,12 +6982,13 @@ fn prepare_predefined_data_body_row(
     }
 }
 
-fn prepare_business_process_flowchart_body_row(
+fn prepare_business_process_flowchart_body_row_with_resources(
     sql: &SqlExec,
     database: &str,
     xml_path: &Path,
     properties: &SimpleMetadataXmlProperties,
     axes: &CompileAxes,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let body_path = infer_business_process_flowchart_body_path(xml_path);
     if !source_listing::exists(&body_path) {
@@ -6712,15 +6996,16 @@ fn prepare_business_process_flowchart_body_row(
     }
     let body_id = format!("{}.7", properties.uuid);
     let reason = business_process_flowchart_base_free_blocker_reason(&body_path)?;
-    let required = classify_required_base(
+    let required = classify_required_base_with_resources(
         axes,
         &body_id,
         &body_path,
         &reason,
         "BusinessProcess Flowchart",
+        resources,
     )?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
-    let xml = fs::read(&body_path).with_context(|| {
+    let xml = resources.read(&body_path).with_context(|| {
         format!(
             "failed to read BusinessProcess Flowchart {}",
             body_path.display()
@@ -6741,6 +7026,7 @@ fn prepare_business_process_flowchart_body_row(
     }])
 }
 
+#[cfg(test)]
 fn prepare_form_body_row(
     sql: &SqlExec,
     database: &str,
@@ -6749,6 +7035,26 @@ fn prepare_form_body_row(
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_form_body_row_with_resources(
+        sql,
+        database,
+        xml_path,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_form_body_row_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
     if !source_listing::exists(&form_path) && !source_listing::exists(&module_path) {
@@ -6756,9 +7062,9 @@ fn prepare_form_body_row(
         // inflated (ERP УХ: all 9, byte for byte), staged deflated again.
         let ordinary = form_path.with_extension("bin");
         if source_listing::is_file(&ordinary) {
-            let bytes = read_stage_source(source, &ordinary)
+            let bytes = read_stage_source_with_resources(source, &ordinary, resources)
                 .with_context(|| format!("failed to read {}", ordinary.display()))?;
-            let blob = crate::module_blob::deflate_raw(&bytes)?;
+            let blob = resources.deflate(&bytes)?;
             return Ok(vec![PreparedMetadataBodyStage {
                 body_id: format!("{}.0", properties.uuid),
                 path: ordinary,
@@ -6773,14 +7079,14 @@ fn prepare_form_body_row(
     }
     let body_id = format!("{}.0", properties.uuid);
     let form_xml = if source_listing::exists(&form_path) {
-        read_stage_source(source, &form_path)
+        read_stage_source_with_resources(source, &form_path, resources)
             .with_context(|| format!("failed to read Form XML {}", form_path.display()))?
     } else {
         crate::module_blob::SourceBytes::Owned(Vec::new())
     };
     let module_text = if source_listing::exists(&module_path) {
         Some(
-            read_stage_source(source, &module_path)
+            read_stage_source_with_resources(source, &module_path, resources)
                 .with_context(|| format!("failed to read Form module {}", module_path.display()))?,
         )
     } else {
@@ -6793,7 +7099,7 @@ fn prepare_form_body_row(
         && !base_free(sql)
         && offline_compile::requires_adoption_adapter(
             &form_xml,
-            &read_stage_source(source, xml_path)?,
+            &read_stage_source_with_resources(source, xml_path, resources)?,
         )?
     {
         let base_body = fetch_config_blob(sql, database, &body_id)?;
@@ -6822,29 +7128,33 @@ fn prepare_form_body_row(
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
     let native = || {
-        (!form_xml.is_empty())
-            .then(|| {
-                pack_native_form_body_blob(
-                    &form_xml,
-                    module_text.as_deref(),
-                    source,
-                    Some(native_items_root.as_path()),
-                )
-                .inspect_err(|error| {
-                    if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
-                        eprintln!(
-                            "native form writer refused {}: {error:#}",
-                            form_path.display()
-                        );
-                    }
-                })
-                .ok()
-            })
-            .flatten()
+        if form_xml.is_empty() {
+            return Ok(None);
+        }
+        Ok::<_, anyhow::Error>(
+            resources
+                .classify(
+                    pack_native_form_body_blob(
+                        &form_xml,
+                        module_text.as_deref(),
+                        source,
+                        Some(native_items_root.as_path()),
+                    )
+                    .inspect_err(|error| {
+                        if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
+                            eprintln!(
+                                "native form writer refused {}: {error:#}",
+                                form_path.display()
+                            );
+                        }
+                    }),
+                )?
+                .ok(),
+        )
     };
     let force_native =
         std::env::var("IBCMD_RS_NATIVE_FORM_WRITER").map_or(true, |value| value != "never");
-    if force_native && let Some(packed) = native() {
+    if force_native && let Some(packed) = native()? {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
             path: form_path,
@@ -6853,7 +7163,7 @@ fn prepare_form_body_row(
         }]);
     }
     if !form_xml.is_empty() && !source_listing::exists(&form_item_assets_root) {
-        if let Some(packed) = native() {
+        if let Some(packed) = native()? {
             return Ok(vec![PreparedMetadataBodyStage {
                 body_id,
                 path: form_path,
@@ -6892,7 +7202,7 @@ fn prepare_form_body_row(
     // way left (a form with item assets reaches here without having tried
     // it), and its refusal is the reason the row fails.
     if base_free(sql) {
-        if let Some(packed) = native() {
+        if let Some(packed) = native()? {
             return Ok(vec![PreparedMetadataBodyStage {
                 body_id,
                 path: form_path,
@@ -6903,12 +7213,12 @@ fn prepare_form_body_row(
         let refusal = if form_xml.is_empty() {
             "the form has a module but no Form.xml".to_string()
         } else {
-            match pack_native_form_body_blob(
+            match resources.classify(pack_native_form_body_blob(
                 &form_xml,
                 module_text.as_deref(),
                 source,
                 Some(native_items_root.as_path()),
-            ) {
+            ))? {
                 Ok(_) => "the native writer accepted it on a second run".to_string(),
                 Err(error) => format!("{error:#}"),
             }
@@ -6921,7 +7231,14 @@ fn prepare_form_body_row(
     } else {
         &module_path
     };
-    let required = classify_required_base(axes, &body_id, provenance, &reason, "Form body")?;
+    let required = classify_required_base_with_resources(
+        axes,
+        &body_id,
+        provenance,
+        &reason,
+        "Form body",
+        resources,
+    )?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
     if !source_listing::exists(&form_item_assets_root) {
         let native_form_matches = if form_xml.is_empty() {
@@ -6950,7 +7267,7 @@ fn prepare_form_body_row(
             }]);
         }
     }
-    if let Some(packed) = native() {
+    if let Some(packed) = native()? {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
             path: form_path,
@@ -6995,25 +7312,27 @@ fn prepare_form_body_row(
     }])
 }
 
-fn prepare_role_rights_body_row(
+fn prepare_role_rights_body_row_with_resources(
     sql: &SqlExec,
     database: &str,
     xml_path: &Path,
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let body_path = infer_role_rights_body_path(xml_path);
     if !source_listing::exists(&body_path) {
         return Ok(Vec::new());
     }
     let body_id = format!("{}.0", properties.uuid);
-    let xml = fs::read(&body_path)
+    let xml = resources
+        .read(&body_path)
         .with_context(|| format!("failed to read Role rights XML {}", body_path.display()))?;
     // The base-free writer compiles the row from the source alone and is the
     // first choice; a role it refuses falls back to patching the active row.
     if let Some(source) = source
-        && let Ok(packed) = pack_role_rights_blob_base_free(&xml, source)
+        && let Ok(packed) = resources.classify(pack_role_rights_blob_base_free(&xml, source))?
     {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
@@ -7024,10 +7343,12 @@ fn prepare_role_rights_body_row(
     }
     if base_free(sql) {
         let refusal = match source {
-            Some(source) => match pack_role_rights_blob_base_free(&xml, source) {
-                Ok(_) => "the writer accepted it on a second run".to_string(),
-                Err(error) => format!("{error:#}"),
-            },
+            Some(source) => {
+                match resources.classify(pack_role_rights_blob_base_free(&xml, source))? {
+                    Ok(_) => "the writer accepted it on a second run".to_string(),
+                    Err(error) => format!("{error:#}"),
+                }
+            }
             None => "no source tree to resolve names against".to_string(),
         };
         bail!(
@@ -7035,7 +7356,14 @@ fn prepare_role_rights_body_row(
         );
     }
     let reason = role_rights_base_free_blocker_reason(&body_path, source)?;
-    let required = classify_required_base(axes, &body_id, &body_path, &reason, "Role Rights")?;
+    let required = classify_required_base_with_resources(
+        axes,
+        &body_id,
+        &body_path,
+        &reason,
+        "Role Rights",
+        resources,
+    )?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
     let packed = pack_role_rights_blob_from_xml_with_source(&base_body, &xml, source)
         .with_context(|| format!("failed to pack Role rights {}", body_path.display()))?;
@@ -7047,6 +7375,7 @@ fn prepare_role_rights_body_row(
     }])
 }
 
+#[cfg(test)]
 fn prepare_command_interface_body_row(
     sql: &SqlExec,
     database: &str,
@@ -7054,6 +7383,26 @@ fn prepare_command_interface_body_row(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_command_interface_body_row_with_resources(
+        sql,
+        database,
+        xml_path,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_command_interface_body_row_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     // The configuration's `Ext/CommandInterface.xml` is one of its asset rows,
     // stored under its module group and staged there by
@@ -7070,20 +7419,23 @@ fn prepare_command_interface_body_row(
         return Ok(Vec::new());
     }
     let body_id = format!("{}.{}", properties.uuid, suffix);
-    let xml = fs::read(&body_path).with_context(|| {
+    let xml = resources.read(&body_path).with_context(|| {
         format!(
             "failed to read CommandInterface XML {}",
             body_path.display()
         )
     })?;
-    if let Some(row) = base_free_command_interface_body(&body_id, &body_path, &xml, source, axes) {
+    if let Some(row) =
+        base_free_command_interface_body(&body_id, &body_path, &xml, source, axes, resources)?
+    {
         return Ok(vec![row]);
     }
-    let classification = compile_mssql_source(
+    let classification = compile_mssql_source_with_resources(
         axes,
         &body_id,
         &body_path.to_string_lossy(),
         SourcePayload::CommandInterfaceXml { xml: &xml },
+        resources,
     )?;
     if matches!(classification.outcome(), StoragePatchOutcome::Compiled(_)) {
         return Ok(vec![compiled_entry_body(
@@ -7092,7 +7444,7 @@ fn prepare_command_interface_body_row(
             "CommandInterface",
         )?]);
     }
-    base_free_command_interface_refusal(sql, &body_id, &xml, source)?;
+    base_free_command_interface_refusal(sql, &body_id, &xml, source, resources)?;
     let required = required_base_key(&classification, "CommandInterface")?;
     let base_body = fetch_config_blob(sql, database, required.as_str())?;
     let packed = pack_command_interface_blob_from_xml(&base_body, &xml)
@@ -7299,6 +7651,7 @@ fn prepare_object_module_body_rows(
     prepare_object_module_body_rows_with_source(_sql, _database, xml_path, properties, axes, None)
 }
 
+#[cfg(test)]
 fn prepare_object_module_body_rows_with_source(
     _sql: &SqlExec,
     _database: &str,
@@ -7306,6 +7659,26 @@ fn prepare_object_module_body_rows_with_source(
     properties: &SimpleMetadataXmlProperties,
     axes: &CompileAxes,
     source: Option<&MetadataSourceContext>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_object_module_body_rows_with_resources(
+        _sql,
+        _database,
+        xml_path,
+        properties,
+        axes,
+        source,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_object_module_body_rows_with_resources(
+    _sql: &SqlExec,
+    _database: &str,
+    xml_path: &Path,
+    properties: &SimpleMetadataXmlProperties,
+    axes: &CompileAxes,
+    source: Option<&MetadataSourceContext>,
+    resources: StageResources<'_>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let mut rows = Vec::new();
     // The configuration's own modules live under its managed-application
@@ -7320,8 +7693,9 @@ fn prepare_object_module_body_rows_with_source(
             continue;
         };
         let body_id = format!("{owner}.{suffix}");
-        let packed = pack_module_body_source_with_source(&body_path, &body_id, axes, source)
-            .with_context(|| format!("failed to pack module body {}", body_path.display()))?;
+        let packed =
+            pack_module_body_source_with_resources(&body_path, &body_id, axes, source, resources)
+                .with_context(|| format!("failed to pack module body {}", body_path.display()))?;
         rows.push(PreparedMetadataBodyStage {
             body_id,
             path: body_path,
@@ -7346,10 +7720,20 @@ fn pack_module_body_source_with_source(
     axes: &CompileAxes,
     source: Option<&MetadataSourceContext>,
 ) -> Result<PreparedModuleBody> {
-    let bytes = read_stage_source(source, path)
+    pack_module_body_source_with_resources(path, body_id, axes, source, StageResources::bounded())
+}
+
+fn pack_module_body_source_with_resources(
+    path: &Path,
+    body_id: &str,
+    axes: &CompileAxes,
+    source: Option<&MetadataSourceContext>,
+    resources: StageResources<'_>,
+) -> Result<PreparedModuleBody> {
+    let bytes = read_stage_source_with_resources(source, path, resources)
         .with_context(|| format!("failed to read module body source {}", path.display()))?;
     let is_container = path.extension().and_then(|extension| extension.to_str()) == Some("bin");
-    let classification = compile_mssql_source(
+    let classification = compile_mssql_source_with_resources(
         axes,
         body_id,
         &path.to_string_lossy(),
@@ -7361,8 +7745,10 @@ fn pack_module_body_source_with_source(
                 info: None,
             }
         },
+        resources,
     )?;
-    let payload = match classification.outcome() {
+    let (_, outcome) = classification.into_parts();
+    let payload = match outcome {
         StoragePatchOutcome::Compiled(payload) => payload,
         StoragePatchOutcome::NeedsBase { required, reason } => {
             return Err(anyhow!(
@@ -7379,9 +7765,9 @@ fn pack_module_body_source_with_source(
         bytes.len()
     };
     Ok(PreparedModuleBody {
-        blob: payload.bytes().to_vec(),
-        text_bytes,
         output_sha256: payload.sha256().to_string(),
+        blob: payload.into_bytes(),
+        text_bytes,
     })
 }
 
@@ -7406,6 +7792,7 @@ fn predefined_data_body_suffix(kind: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 fn prepare_nested_command_module_body_rows(
     _sql: &SqlExec,
     _database: &str,
@@ -7414,17 +7801,44 @@ fn prepare_nested_command_module_body_rows(
     properties: &SimpleMetadataXmlProperties,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_nested_command_module_body_rows_with_resources(
+        _sql,
+        _database,
+        xml_path,
+        xml,
+        properties,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_nested_command_module_body_rows_with_resources(
+    _sql: &SqlExec,
+    _database: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    properties: &SimpleMetadataXmlProperties,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     let sources = nested_command_module_sources(xml_path, xml, properties)?;
-    let mut rows = Vec::with_capacity(sources.len());
+    let mut rows = Vec::new();
+    resources.reserve(&mut rows, sources.len(), "nested command module stage rows")?;
     for source in sources {
         let body_id = format!("{}.2", source.command_id);
-        let packed =
-            pack_module_body_source(&source.body_path, &body_id, axes).with_context(|| {
-                format!(
-                    "failed to pack nested command module body {}",
-                    source.body_path.display()
-                )
-            })?;
+        let packed = pack_module_body_source_with_resources(
+            &source.body_path,
+            &body_id,
+            axes,
+            None,
+            resources,
+        )
+        .with_context(|| {
+            format!(
+                "failed to pack nested command module body {}",
+                source.body_path.display()
+            )
+        })?;
         rows.push(PreparedMetadataBodyStage {
             body_id,
             path: source.body_path,

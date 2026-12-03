@@ -13,8 +13,8 @@ use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
 pub use reader::{
-    ReaderLimits, SourceTreeReader, read_source_tree, read_source_tree_strict,
-    read_source_tree_with_policy,
+    ReaderLimits, SourceTreeReader, read_regular_source_bytes_checked, read_source_tree,
+    read_source_tree_strict, read_source_tree_with_policy,
 };
 #[doc(hidden)]
 pub use writer::rename_directory_new;

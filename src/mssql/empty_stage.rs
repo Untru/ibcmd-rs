@@ -23,16 +23,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::Serialize;
 
+use super::stage_resources::StageResources;
 use super::stage_timing;
 use super::{
     BASE_FREE_MISSING_ROW, BulkStageRow, GeneratedBlobReport, MetadataBodyFamily,
     StageSourceObjectsReport, StagedMetadataBodyReport, StagedMetadataObjectReport,
     StorageTableManifest, build_bulk_stage_prepare_sql, bulk_stage_paths,
     bulk_stage_rows_file_needed, bulk_stage_table_name, command_interface_body_suffix,
-    infer_common_module_text_path, mssql_compile_axes_from_metadata_xml, pack_module_body_source,
-    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation, run_bulk_stage,
-    source_module_body_path, source_xml_version_from_bytes, storage_table_stats,
-    write_bulk_stage_rows,
+    infer_common_module_text_path, mssql_compile_axes_from_metadata_xml,
+    pack_module_body_source_with_resources, prepare_metadata_body_family_with_resources,
+    quote_ident, require_non_lab_confirmation, run_bulk_stage, source_module_body_path,
+    source_xml_version_from_bytes, storage_table_stats, write_bulk_stage_rows,
 };
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
@@ -231,13 +232,25 @@ pub(super) fn map_heaviest_first<T: Send>(
     paths: &[PathBuf],
     work: impl Fn(&Path) -> T + Sync,
 ) -> Result<Vec<T>> {
-    let mut order = (0..paths.len()).collect::<Vec<_>>();
-    order.sort_by_key(|&index| dispatch_rank(root, &paths[index]));
+    map_heaviest_first_with_resources(root, paths, work, StageResources::bounded())
+}
+
+fn map_heaviest_first_with_resources<T: Send>(
+    root: &Path,
+    paths: &[PathBuf],
+    work: impl Fn(&Path) -> T + Sync,
+    resources: StageResources<'_>,
+) -> Result<Vec<T>> {
+    let mut order = Vec::new();
+    resources.reserve(&mut order, paths.len(), "stage dispatch order")?;
+    order.extend(0..paths.len());
+    // The original stable rank ordering is equivalent to sorting by the
+    // rank and original position; use the no-allocation sort.
+    order.sort_unstable_by_key(|&index| (dispatch_rank(root, &paths[index]), index));
     let next = AtomicUsize::new(0);
-    let results = paths
-        .iter()
-        .map(|_| Mutex::new(None))
-        .collect::<Vec<Mutex<Option<T>>>>();
+    let mut results = Vec::new();
+    resources.reserve(&mut results, paths.len(), "stage dispatch slots")?;
+    results.resize_with(paths.len(), || Mutex::new(None));
     parallel::install_io_bound(|| {
         rayon::scope(|scope| {
             for _ in 0..rayon::current_num_threads() {
@@ -256,16 +269,17 @@ pub(super) fn map_heaviest_first<T: Send>(
             }
         });
     })?;
-    results
-        .into_iter()
-        .enumerate()
-        .map(|(index, slot)| {
+    let mut ordered = Vec::new();
+    resources.reserve(&mut ordered, paths.len(), "stage dispatch results")?;
+    for (index, slot) in results.into_iter().enumerate() {
+        ordered.push(
             slot.into_inner()
                 .ok()
                 .flatten()
-                .ok_or_else(|| anyhow!("no result for {}", paths[index].display()))
-        })
-        .collect()
+                .ok_or_else(|| anyhow!("no result for {}", paths[index].display()))?,
+        );
+    }
+    Ok(ordered)
 }
 
 /// Every descriptor XML of the list, read on the file-bound pool: the index,
@@ -274,6 +288,35 @@ pub(super) fn map_heaviest_first<T: Send>(
 pub(super) fn read_descriptor_xmls(
     paths: &[PathBuf],
 ) -> Result<Vec<(PathBuf, std::sync::Arc<Vec<u8>>)>> {
+    read_descriptor_xmls_with_resources(paths, StageResources::bounded())
+}
+
+fn read_descriptor_xmls_with_resources(
+    paths: &[PathBuf],
+    resources: StageResources<'_>,
+) -> Result<Vec<(PathBuf, std::sync::Arc<Vec<u8>>)>> {
+    if resources.is_source() {
+        let mut prepared = Vec::new();
+        resources.reserve(&mut prepared, paths.len(), "stage descriptors")?;
+        let mut per_path = Vec::new();
+        resources.reserve(&mut per_path, paths.len(), "stage descriptor results")?;
+        parallel::install_io_bound(|| {
+            paths
+                .par_iter()
+                .map(|path| {
+                    resources
+                        .read(path)
+                        .with_context(|| format!("failed to read {}", path.display()))
+                        .map(|bytes| (path.clone(), std::sync::Arc::new(bytes)))
+                })
+                .collect_into_vec(&mut per_path)
+        })?;
+        for entry in per_path {
+            resources.check()?;
+            prepared.push(entry?);
+        }
+        return Ok(prepared);
+    }
     parallel::install_io_bound(|| {
         paths
             .par_iter()
@@ -392,6 +435,17 @@ pub(crate) fn prepare_empty_object(
     path: &Path,
     keep_plain: bool,
 ) -> EmptyStageObject {
+    prepare_empty_object_with_resources(context, path, keep_plain, StageResources::bounded())
+        .expect("bounded stage records every writer refusal on its object")
+}
+
+fn prepare_empty_object_with_resources(
+    context: &EmptyStageContext,
+    path: &Path,
+    keep_plain: bool,
+    resources: StageResources<'_>,
+) -> Result<EmptyStageObject> {
+    resources.check()?;
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
     let _listing = source_listing::install(context.listing.clone());
@@ -404,6 +458,14 @@ pub(crate) fn prepare_empty_object(
         rows: Vec::new(),
         failures: Vec::new(),
     };
+    // A descriptor plus the ordinary body family rows. Variable-sized
+    // writer results below reserve their exact row counts before transfer.
+    resources.reserve(&mut object.rows, 1, "stage object rows")?;
+    resources.reserve(
+        &mut object.failures,
+        MetadataBodyFamily::ALL.len() + 3,
+        "stage object failures",
+    )?;
     let fail = |object: &mut EmptyStageObject, family: &str, error: String| {
         object.failures.push(EmptyStageFailure {
             file_name: None,
@@ -419,14 +481,14 @@ pub(crate) fn prepare_empty_object(
         Ok(xml) => xml,
         Err(error) => {
             fail(&mut object, "read", error.to_string());
-            return object;
+            return Ok(object);
         }
     };
     let properties = match parse_simple_metadata_xml_properties(&xml) {
         Ok(properties) => properties,
         Err(error) => {
             fail(&mut object, "parse", error_text(&error));
-            return object;
+            return Ok(object);
         }
     };
     object.kind = properties.kind.clone();
@@ -435,7 +497,7 @@ pub(crate) fn prepare_empty_object(
         Ok(axes) => axes,
         Err(error) => {
             fail(&mut object, "parse", error_text(&error));
-            return object;
+            return Ok(object);
         }
     };
     let kind = if stage_timing::enabled() {
@@ -459,9 +521,9 @@ pub(crate) fn prepare_empty_object(
             compile_descriptor(&properties.kind, path, &xml, &context.descriptors)
         }
     })
-    .and_then(|plain| Ok((deflate_raw(&plain)?, plain)));
+    .and_then(|plain| Ok((resources.deflate(&plain)?, plain)));
     stage_timing::record(started, "descriptor", &kind, &relative);
-    match descriptor {
+    match resources.classify(descriptor)? {
         Ok((blob, plain)) => object.rows.push(EmptyStageRow {
             file_name: properties.uuid.clone(),
             family: "descriptor".to_string(),
@@ -484,9 +546,12 @@ pub(crate) fn prepare_empty_object(
         if let Some(text_path) = source_module_body_path(infer_common_module_text_path(path)) {
             let body_id = format!("{}.0", properties.uuid);
             let started = stage_timing::start();
-            let packed = catch(|| pack_module_body_source(&text_path, &body_id, &axes));
+            let packed = catch(|| {
+                pack_module_body_source_with_resources(&text_path, &body_id, &axes, None, resources)
+            });
             stage_timing::record(started, "module", &kind, &relative);
-            match packed {
+            resources.reserve(&mut object.rows, 1, "stage object module row")?;
+            match resources.classify(packed)? {
                 Ok(packed) => object.rows.push(EmptyStageRow {
                     file_name: body_id,
                     family: "module".to_string(),
@@ -506,9 +571,18 @@ pub(crate) fn prepare_empty_object(
     } else {
         // Track D: predefined data, flowcharts and aggregates, base-free.
         let started = stage_timing::start();
-        track_d_body_rows(context, path, &xml, &properties, &relative, &mut object);
+        track_d_body_rows(
+            context,
+            path,
+            &xml,
+            &properties,
+            &relative,
+            &mut object,
+            resources,
+        )?;
         stage_timing::record(started, "model bodies", &kind, &relative);
         for family in MetadataBodyFamily::ALL {
+            resources.check()?;
             if family == MetadataBodyFamily::KindBody
                 && crate::metadata_model::bodies_rows::owns_kind_body(&properties.kind, &xml)
             {
@@ -516,7 +590,7 @@ pub(crate) fn prepare_empty_object(
             }
             let started = stage_timing::start();
             let result = catch(|| {
-                prepare_metadata_body_family(
+                prepare_metadata_body_family_with_resources(
                     family,
                     &SqlExec::detached(BASE_FREE_MISSING_ROW),
                     "",
@@ -525,19 +599,23 @@ pub(crate) fn prepare_empty_object(
                     &properties,
                     source,
                     &axes,
+                    resources,
                 )
             });
             stage_timing::record(started, family.label(), &kind, &relative);
-            match result {
-                Ok(rows) => object
-                    .rows
-                    .extend(rows.into_iter().map(|row| EmptyStageRow {
-                        file_name: row.body_id,
-                        family: family.label().to_string(),
-                        source: relative_of(&context.root, &row.path),
-                        blob: row.blob,
-                        plain: None,
-                    })),
+            match resources.classify(result)? {
+                Ok(rows) => {
+                    resources.reserve(&mut object.rows, rows.len(), "stage object body rows")?;
+                    object
+                        .rows
+                        .extend(rows.into_iter().map(|row| EmptyStageRow {
+                            file_name: row.body_id,
+                            family: family.label().to_string(),
+                            source: relative_of(&context.root, &row.path),
+                            blob: row.blob,
+                            plain: None,
+                        }));
+                }
                 Err(error) => {
                     let error = error_text(&error);
                     object.failures.push(EmptyStageFailure {
@@ -558,7 +636,8 @@ pub(crate) fn prepare_empty_object(
         }
     }
     object.properties = Some(properties);
-    object
+    resources.check()?;
+    Ok(object)
 }
 
 /// Track D's body rows of one object (`metadata_model::bodies_rows`).
@@ -569,24 +648,29 @@ fn track_d_body_rows(
     properties: &SimpleMetadataXmlProperties,
     relative: &str,
     object: &mut EmptyStageObject,
-) {
+    resources: StageResources<'_>,
+) -> Result<()> {
     use crate::metadata_model::bodies_rows::{body_row_suffix, compile_body_rows};
     let result = catch(|| {
-        compile_body_rows(&properties.kind, path, xml, &context.descriptors)?
-            .into_iter()
-            .map(|row| {
-                Ok(EmptyStageRow {
-                    blob: deflate_raw(&row.text)?,
-                    file_name: row.file_name,
-                    family: "kind body".to_string(),
-                    source: relative_of(&context.root, &row.source),
-                    plain: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()
+        let bodies = compile_body_rows(&properties.kind, path, xml, &context.descriptors)?;
+        let mut rows = Vec::new();
+        resources.reserve(&mut rows, bodies.len(), "stage model body rows")?;
+        for row in bodies {
+            rows.push(EmptyStageRow {
+                blob: resources.deflate(&row.text)?,
+                file_name: row.file_name,
+                family: "kind body".to_string(),
+                source: relative_of(&context.root, &row.source),
+                plain: None,
+            });
+        }
+        Ok(rows)
     });
-    match result {
-        Ok(rows) => object.rows.extend(rows),
+    match resources.classify(result)? {
+        Ok(rows) => {
+            resources.reserve(&mut object.rows, rows.len(), "stage object model rows")?;
+            object.rows.extend(rows);
+        }
         Err(error) => object.failures.push(EmptyStageFailure {
             file_name: body_row_suffix(&properties.kind)
                 .map(|suffix| format!("{}.{suffix}", properties.uuid)),
@@ -596,6 +680,7 @@ fn track_d_body_rows(
             error: error_text(&error),
         }),
     }
+    Ok(())
 }
 
 /// The service rows: `root`, `version`, and a `versions` naming `names`.
@@ -603,8 +688,17 @@ pub(crate) fn service_rows(
     context: &EmptyStageContext,
     names: &[String],
 ) -> Result<Vec<EmptyStageRow>> {
+    service_rows_with_resources(context, names, StageResources::bounded())
+}
+
+fn service_rows_with_resources(
+    context: &EmptyStageContext,
+    names: &[String],
+    resources: StageResources<'_>,
+) -> Result<Vec<EmptyStageRow>> {
     let fresh = || uuid::Uuid::new_v4().hyphenated().to_string();
-    let mut rows = Vec::with_capacity(3);
+    let mut rows = Vec::new();
+    resources.reserve(&mut rows, 3, "stage service rows")?;
     for (file_name, plain) in [
         ("root", root_row(&context.facts)),
         ("version", version_row(&context.facts)?),
@@ -614,7 +708,7 @@ pub(crate) fn service_rows(
             file_name: file_name.to_string(),
             family: "service".to_string(),
             source: "Configuration.xml".to_string(),
-            blob: deflate_raw(&plain)?,
+            blob: resources.deflate(&plain)?,
             plain: Some(plain),
         });
     }
@@ -648,6 +742,15 @@ impl EmptyStage {
             .chain(self.stubs.rows.iter())
             .chain(self.service.iter())
     }
+
+    #[cfg(not(feature = "platform-oracle"))]
+    pub fn into_rows(self) -> impl Iterator<Item = EmptyStageRow> {
+        self.objects
+            .into_iter()
+            .flat_map(|object| object.rows)
+            .chain(self.stubs.rows)
+            .chain(self.service)
+    }
 }
 
 /// The rows of the objects `selected` (descriptor XMLs of the tree) alone,
@@ -670,13 +773,22 @@ pub(crate) fn prepare_empty_objects(
 }
 
 pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<EmptyStage> {
+    prepare_empty_stage_with_resources(root, version, StageResources::bounded())
+}
+
+pub(super) fn prepare_empty_stage_with_resources(
+    root: &Path,
+    version: Option<&str>,
+    resources: StageResources<'_>,
+) -> Result<EmptyStage> {
+    resources.check()?;
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();
-    let files = read_descriptor_xmls(&paths)?;
+    let files = read_descriptor_xmls_with_resources(&paths, resources)?;
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
     let context = EmptyStageContext::new(root, version, &files, walked.listing)?;
@@ -685,9 +797,18 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
     let started = std::time::Instant::now();
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
-    let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_empty_object(&context, path, false)
-    })?;
+    let prepared = map_heaviest_first_with_resources(
+        root,
+        &paths,
+        |path| prepare_empty_object_with_resources(&context, path, false, resources),
+        resources,
+    )?;
+    let mut objects = Vec::new();
+    resources.reserve(&mut objects, prepared.len(), "stage compiled objects")?;
+    for object in prepared {
+        resources.check()?;
+        objects.push(object?);
+    }
     if stage_timing::enabled() {
         eprintln!(
             "{}",
@@ -697,12 +818,16 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
     // Native `ibcmd config import` does not synthesize deleted-part stub rows
     // from `ConfigDumpInfo.xml` when no XML file exists on disk.
     let stubs = StubRows::default();
-    let names = objects
+    let mut names = Vec::new();
+    for row in objects
         .iter()
-        .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))
-        .chain(stubs.rows.iter().map(|row| row.file_name.clone()))
-        .collect::<Vec<_>>();
-    let service = service_rows(&context, &names)?;
+        .flat_map(|object| object.rows.iter())
+        .chain(stubs.rows.iter())
+    {
+        resources.reserve(&mut names, 1, "stage version inventory")?;
+        names.push(row.file_name.clone());
+    }
+    let service = service_rows_with_resources(&context, &names, resources)?;
     Ok(EmptyStage {
         context,
         objects,
