@@ -420,11 +420,17 @@ Publish AccumRgOpt for every register in a separate pass after all
 movement/totals/aggregate identities. Splitting-enabled registers
 require their measured deterministic options row, with stored GUID,
 booleans, decimal values and logical calendar sentinel. Convert that
-sentinel according to the backend's measured date storage contract
-before publication; do not treat it as the runtime publication clock.
+sentinel as a logical date before publication; do not treat it as the
+runtime publication clock. File is measured directly; SQL Server uses
+the existing verified YearOffset storage rule and PostgreSQL the
+unshifted logical calendar. Native SQL option-row readback remains a
+separate live-backend proof.
 Names and virtual balance/turnover names, six-slot TypeIndex,
 RecordSet type set, recorder map, presentation and XDTO
 Record/RecordSet/RecordKey types follow the complete graph.
+Physical allocation, schema, NamesTables and XDTO visit information
+registers, accumulation registers and sequences in that order. The
+TypeIndex class walk instead inserts Sequence before AccumulationRegister.
 Unrepresented owned assets and physical effects remain closed.
 
 ## Alternatives
