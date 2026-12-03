@@ -33,3 +33,24 @@ one real `CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml`
 difference. That gap must be fixed or otherwise explicitly resolved by actual
 native evidence; it is not hidden by this scheduling change. The mandatory
 matrix remains red until that difference is solved.
+
+## Exact profile correction and baseline maintenance
+
+An independent readback reproduced the 1529 File difference with an unnamed
+release profile (4409/4410), and proved 4410/4410 with exact
+`--platform=8.5.1.1529` at both ends. The separate exact 1150 composition control
+matched 37/37. Manifest SHA-256
+`d4a533746934bd5f6969ae46d2e3448e15676da2f5d663219c71cc748b111a38`.
+The File gate now explicitly uses each set's build, as the CF gate already did.
+This changes test routing, not the platform-owned namespace spellings.
+
+Full remeasurement after that correction and the integrated WebSocket name
+reservation: all eight tests passed, zero unexplained regressions and zero
+whole-set refusals. XML/CF 4817/4818 (one historical 1150 #618 known gap),
+XML/File 4229/4229, all 20 and 4 sets actually measured respectively. Report
+SHA-256 `b19758442d16f151832de6db330da9e61c68e4201b88725196e602229311b954`.
+Only then were the twelve completely resolved baseline set entries removed
+from `round-trip.json`, using the report's 41 resolution records. The historical
+1150 XML/CF #618 record remains unchanged. The scheduler, regression check,
+family coverage requirement, focused two-build File test, and all required
+workflows remain in place.
