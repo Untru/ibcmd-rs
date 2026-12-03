@@ -69,6 +69,7 @@ impl OwnerSlotRole {
             | Self::MetadataReferenceList(name)
             | Self::FieldReferenceList(name)
             | Self::TypePattern(name) => Some(name),
+            Self::ThisNode => Some("ThisNode"),
             _ => None,
         }
     }
@@ -376,9 +377,6 @@ impl RecordMap {
                     if map.header == usize::MAX {
                         map.header = range.start;
                     }
-                }
-                OwnerSlotRole::ThisNode => {
-                    map.names.insert("ThisNode", range.start);
                 }
                 role => {
                     if let Some(name) = role.name() {
