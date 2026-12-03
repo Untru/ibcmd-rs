@@ -634,7 +634,7 @@ fn minimized_xml_probes_keep_their_precise_contracts() {
 }
 
 #[test]
-fn coverage_empty_html_stored_record_has_a_precise_known_gap() {
+fn empty_html_template_has_no_source_body_and_preserves_its_native_descriptor() {
     let root = coverage_paths::root();
     let fixture = root.join("coverage/8.3.27.2342/commontemplates");
     let temp = std::env::temp_dir().join(format!(
@@ -673,53 +673,209 @@ fn coverage_empty_html_stored_record_has_a_precise_known_gap() {
         .unwrap();
     let body = fs::read(coverage_paths::root().join("coverage-records/empty-html.txt")).unwrap();
     assert_eq!(body, b"\xef\xbb\xbf{5,0,0}");
+    let row_path = temp.join("rows").join(format!("{uuid}.0__part0.bin"));
     let encoded = encode_payload(
         PayloadEncoding::RawDeflate,
         &body,
         ResourceLimits::default(),
     )
     .unwrap();
-    fs::write(
-        temp.join("rows").join(format!("{uuid}.0__part0.bin")),
-        encoded,
+    let export = |platform: &str, out: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["mssql-dump-config", "--rows-dir"])
+            .arg(temp.join("rows"))
+            .args([
+                "--extract-metadata-xml",
+                "--no-binary-rows",
+                "--platform",
+                platform,
+                "--output-dir",
+            ])
+            .arg(out)
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let control = temp.join("control");
+    let output = export("8.3.27.2214", &control);
+    assert!(output.status.success());
+    let source_assets = |root: &std::path::Path| -> Value {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        manifest["source_assets"].clone()
+    };
+    assert!(source_assets(&control).is_object());
+    fs::write(&row_path, encoded).unwrap();
+    for (platform, native_sha256) in [
+        (
+            "8.3.27.2214",
+            "c2b120f68d5e5c838b62177abebf20e8582b713a68a381a760f80f6cae9d0528",
+        ),
+        (
+            "8.5.1.1529",
+            "ff7ef3753a29e96ea653fd41fd7c44d85361fbd206ed8d17963c64dd383e34b0",
+        ),
+    ] {
+        let out = temp.join(platform);
+        let output = export(platform, &out);
+        assert!(
+            output.status.success(),
+            "{platform}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let path = out.join("CommonTemplates/CovTemplateType_HTMLDocument");
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(fs::read(path.with_extension("xml")).unwrap())
+            ),
+            native_sha256,
+            "{platform}: complete descriptor"
+        );
+        assert!(
+            !path.exists(),
+            "{platform}: native omits the body directory"
+        );
+        if platform == "8.3.27.2214" {
+            assert_eq!(source_assets(&out), source_assets(&control));
+        }
+    }
+    let with_trailing_payload = [body.as_slice(), b"unexpected trailing payload"].concat();
+    let encoded = encode_payload(
+        PayloadEncoding::RawDeflate,
+        &with_trailing_payload,
+        ResourceLimits::default(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-        .args(["mssql-dump-config", "--rows-dir"])
-        .arg(temp.join("rows"))
-        .args([
-            "--extract-metadata-xml",
-            "--no-binary-rows",
-            "--platform",
-            "8.3.27.2214",
-            "--output-dir",
-        ])
-        .arg(temp.join("out"))
-        .env("PATH", "")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.success() {
-        // A future fix is accepted only if the body remains an empty HTML template.
-        let xml =
-            fs::read_to_string(temp.join("out/CommonTemplates/CovTemplateType_HTMLDocument.xml"));
-        assert!(
-            xml.as_ref()
-                .is_ok_and(|s| s.contains("<TemplateType>HTMLDocument</TemplateType>")),
-            "fixed export must retain the descriptor: {stderr}"
-        );
-        println!("coverage stored-empty-html: newly equal");
-    } else {
-        assert!(
-            stderr.contains("failed to extract help")
-                && stderr.contains("CovTemplateType_HTMLDocument"),
-            "unexpected refusal: {stderr}"
-        );
-        println!("coverage stored-empty-html: refused (known, not in parity baseline): {stderr}");
+    fs::write(row_path, encoded).unwrap();
+    let output = export("8.5.1.1529", &temp.join("unsupported"));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to extract help"));
+}
+
+#[test]
+fn native_empty_html_full_cf_overlay_keeps_the_complete_cdi_row_and_is_supported() {
+    let root = coverage_paths::root().join("coverage-records/empty-html-template");
+    let proof: Value = serde_json::from_slice(&fs::read(root.join("proof.json")).unwrap()).unwrap();
+    let base = decode(&fs::read(root.join("base.cf.b64")).unwrap());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&base)),
+        proof["base_cf_sha256"].as_str().unwrap()
+    );
+    let temp = std::env::temp_dir().join(format!(
+        "coverage-empty-html-full-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _scratch = crate::common::Scratch::adopt(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    let empty_cf = temp.join("empty.cf");
+    let key = proof["body_key"].as_str().unwrap();
+    let descriptor_key = key.strip_suffix(".0").unwrap();
+    let body = coverage_paths::root().join("coverage-records/empty-html.txt");
+    let body = fs::read(&body).unwrap();
+    assert_eq!(body, b"\xef\xbb\xbf{5,0,0}");
+    // Recreating an overlay changes its stored version UUID. Use the exact
+    // image supplied to the native writers so the full CDI row is stable.
+    let cf = decode(&fs::read(root.join("empty-overlay.cf.b64")).unwrap());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&cf)),
+        proof["empty_overlay_cf_sha256"].as_str().unwrap()
+    );
+    fs::write(&empty_cf, &cf).unwrap();
+
+    // Strict positive control is deliberately free of unrelated service rows.
+    // Both descriptor and body payloads are taken verbatim from the full overlay.
+    let mut reader = StreamingReader::open_default(Cursor::new(cf)).unwrap();
+    let mut entries = Vec::new();
+    for name in [descriptor_key, key] {
+        let pos = reader
+            .index()
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        let packed = reader.read_entry_data(pos).unwrap().unwrap();
+        if name == key {
+            let raw = ibcmd_cf::payload::decode_payload(
+                PayloadEncoding::RawDeflate,
+                &packed,
+                ResourceLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(raw.bytes(), body);
+        }
+        entries.push(ibcmd_v8::writer::Format15Element::named(name, Some(packed)));
     }
-    let manifest_path = temp.join("out/manifest.json");
-    if let Ok(bytes) = fs::read(manifest_path) {
-        let _: Value = serde_json::from_slice(&bytes).unwrap();
+    let minimal = temp.join("minimal.cf");
+    fs::write(
+        &minimal,
+        ibcmd_v8::writer::write_format15_to_vec(&ibcmd_v8::writer::Format15Document::new(
+            7, entries,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let descriptor_path = "CommonTemplates/CovTemplateType_HTMLDocument.xml";
+    let export = |cf: &std::path::Path, out: &std::path::Path, platform: &str, strict: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        cmd.args(["cf", "export"])
+            .arg(cf)
+            .arg(out)
+            .args(["--platform", platform]);
+        if strict {
+            cmd.arg("--fail-on-opaque");
+        }
+        let output = cmd.env("PATH", "").output().unwrap();
+        assert!(output.status.success(), "{platform}: {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let row = report["export"]["storage"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["logical_name"] == key)
+            .unwrap();
+        assert_eq!(row["disposition"], "supported", "{platform}: {row}");
+        assert_eq!(row["outputs"], serde_json::json!([]), "{platform}: {row}");
+        assert!(
+            !out.join("CommonTemplates/CovTemplateType_HTMLDocument")
+                .exists()
+        );
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(fs::read(out.join(descriptor_path)).unwrap())
+            ),
+            proof["platforms"][platform]["descriptor_sha256"]
+                .as_str()
+                .unwrap()
+        );
+        report
+    };
+    for platform in ["8.3.27.2214", "8.5.1.1529"] {
+        let full = temp.join(platform);
+        export(&empty_cf, &full, platform, false);
+        let cdi = fs::read_to_string(full.join("ConfigDumpInfo.xml")).unwrap();
+        let rows: Vec<_> = cdi
+            .lines()
+            .filter(|line| line.contains("CommonTemplate.CovTemplateType_HTMLDocument.Template"))
+            .collect();
+        assert_eq!(rows, [proof["cdi_line"].as_str().unwrap()], "{platform}");
+
+        let strict_out = temp.join(format!("strict-{platform}"));
+        let report = export(&minimal, &strict_out, platform, true);
+        assert_eq!(report["export"]["storage"]["opaque"], 0);
+        assert_eq!(report["export"]["storage"]["failed"], 0);
+        assert_eq!(
+            tree(&strict_out),
+            BTreeMap::from([(
+                descriptor_path.to_owned(),
+                fs::read(full.join(descriptor_path)).unwrap()
+            )])
+        );
     }
 }
 

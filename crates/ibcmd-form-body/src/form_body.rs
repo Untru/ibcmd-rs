@@ -830,9 +830,14 @@ fn extract_form_body_xml_from_body_detailed_single(
             withhold_form_button_commands_the_form_excludes(&mut command_bar.child_items, excluded);
         }
     }
-    // Ownership uses the stored exclusions; the target profile only controls
-    // which of those exclusions the final XML exposes.
-    retain_form_table_profile_commands(&mut child_items, context.dcs_target_profile.as_str());
+    // Buttons use the stored exclusions. The target profile and table binding
+    // also control which exclusions the final XML exposes.
+    retain_form_table_profile_commands(
+        &mut child_items,
+        context.dcs_target_profile.as_str(),
+        &attributes,
+        &child_item_indexes.bound_attribute_id_by_table_id,
+    );
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_child_items_cpu_ms +=
             child_item_indexes_cpu_ms + elapsed_ms(started);
@@ -30402,12 +30407,36 @@ fn retain_form_table_list_owned_commands(
     }
 }
 
-fn retain_form_table_profile_commands(items: &mut [FormChildItem], xml_profile: &str) {
+fn retain_form_table_profile_commands(
+    items: &mut [FormChildItem],
+    xml_profile: &str,
+    attributes: &[FormAttribute],
+    bound_attribute_id_by_table_id: &BTreeMap<String, String>,
+) {
     for item in items {
+        // A descendant binding can designate another collection. This rule
+        // covers a table bound directly to the query-only DynamicList.
+        let query_only = item.tag == "Table"
+            && bound_attribute_id_by_table_id
+                .get(&item.id)
+                .and_then(|id| attributes.iter().find(|attribute| &attribute.id == id))
+                .is_some_and(|attribute| {
+                    item.data_path.as_deref() == Some(attribute.name.as_str())
+                        && attribute
+                            .settings
+                            .as_ref()
+                            .is_some_and(|list| list.main_table.is_none())
+                });
         item.command_set_excluded_commands.retain(|command| {
             FormTableSchema::writes_item_excluded_command(item.tag, command, xml_profile)
+                && !(query_only && *command == FormTableSchema::CLEAR_MARKS_COMMAND)
         });
-        retain_form_table_profile_commands(&mut item.child_items, xml_profile);
+        retain_form_table_profile_commands(
+            &mut item.child_items,
+            xml_profile,
+            attributes,
+            bound_attribute_id_by_table_id,
+        );
     }
 }
 

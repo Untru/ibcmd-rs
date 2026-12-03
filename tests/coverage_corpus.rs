@@ -1756,6 +1756,166 @@ fn legacy_html_field_37_matches_native() {
 }
 
 #[test]
+fn raw_help_html_document_matches_both_native_writers() {
+    let corpus = coverage_paths::root();
+    let seed =
+        corpus.join("coverage/8.3.27.2214/corpus-erp-parity-regressions/configuration.cf.b64");
+    let oracle = corpus.join("coverage-records/help-html-raw");
+    let scratch = TempDirectory::new();
+    let base = scratch.0.join("base.cf");
+    fs::write(&base, decode_base64(&fs::read(seed).unwrap())).unwrap();
+    let raw = fs::read_to_string(oracle.join("input.record")).unwrap();
+    let page_start = raw.find("{#base64:").unwrap() + "{#base64:".len();
+    let page_end = page_start + raw[page_start..].find('}').unwrap();
+    let with_page = |page: &[u8]| {
+        format!(
+            "{}{}{}",
+            &raw[..page_start],
+            ibcmd_1c_text::encode_base64(page),
+            &raw[page_end..]
+        )
+    };
+    let native_page = fs::read(oracle.join("native-ru.html")).unwrap();
+    let rcdata = b"<HTML><HEAD><TITLE>Example <BR/> &amp; B</TITLE></HEAD><BODY><TEXTAREA>Example <BR/> &amp; B</TEXTAREA><p>ordinary <BR/></p></BODY></HTML>";
+    // The two native Windows builds normalize markup-looking text in these
+    // RCDATA elements, too. Match that measured behavior, not an HTML parser
+    // spec or an invented expectation for arbitrary recovery forms.
+    let native_rcdata = concat!(
+        "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">",
+        "<html><head><title>Example <br> &amp; B</title></head>",
+        "<body><textarea>Example <br> &amp; B</textarea><p>ordinary <br></p></body></html>"
+    )
+    .as_bytes();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(native_rcdata)),
+        "891184792958de094e8ac40ef0f25e1e8afe195b6990ee8039cc0fd02f22448b"
+    );
+    let ext = "Catalogs/CovErpParityHelpNoExt/Ext/";
+    for (label, record, expected_page) in [
+        ("raw", raw.clone(), native_page.as_slice()),
+        ("canonical", with_page(&native_page), native_page.as_slice()),
+        ("rcdata", with_page(rcdata), native_rcdata),
+    ] {
+        let input = scratch.0.join(format!("{label}.record"));
+        let patched = scratch.0.join(format!("{label}.cf"));
+        fs::write(&input, record).unwrap();
+        let mut asset = std::ffi::OsString::from("e5acf715-95b5-5c00-9278-a4a1aeab3a58.1=");
+        asset.push(&input);
+        let overlay = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "overlay"])
+            .arg(&base)
+            .arg(&patched)
+            .args(["--platform", "8.3.27", "--raw-asset"])
+            .arg(asset)
+            .output()
+            .unwrap();
+        assert!(overlay.status.success(), "{label}: {overlay:?}");
+        for version in ["2.20", "2.21"] {
+            let export = cf_export(
+                &patched,
+                &scratch.0.join(format!("{label}-{version}")),
+                version,
+            )
+            .unwrap();
+            assert!(
+                export.refusal.is_none(),
+                "{label}/{version}: {:?}",
+                export.refusal
+            );
+            let actual: BTreeMap<_, _> = export
+                .files
+                .into_iter()
+                .filter_map(|(path, bytes)| {
+                    let relative = path.strip_prefix(ext)?;
+                    (relative == "Help.xml" || relative.starts_with("Help/"))
+                        .then(|| (relative.to_owned(), bytes))
+                })
+                .collect();
+            let expected = BTreeMap::from([
+                (
+                    "Help.xml".to_owned(),
+                    fs::read(oracle.join(format!("help-{version}.xml"))).unwrap(),
+                ),
+                ("Help/ru.html".to_owned(), expected_page.to_vec()),
+                (
+                    "Help/_files/Pic1".to_owned(),
+                    fs::read(oracle.join("native-Pic1")).unwrap(),
+                ),
+            ]);
+            assert_eq!(actual, expected, "{label}/{version}");
+        }
+    }
+}
+
+#[test]
+fn raw_inapplicable_table_clear_marks_matches_complete_native_forms() {
+    let corpus = coverage_paths::root();
+    let witness = corpus.join("coverage-records/table-marks-appearance");
+    for (platform, version, corpus_name, storage_key, path) in [
+        (
+            "8.3.27.2214",
+            "2.20",
+            "corpus-erp-parity-regressions",
+            "cb4b3b5c-78a3-52c0-bb1c-431e1ff020f5.0",
+            "Catalogs/CovErpParityUseAlways/Forms/ListForm/Ext/Form.xml",
+        ),
+        (
+            "8.5.1.1529",
+            "2.21",
+            "corpus-navigation-commands",
+            "a09a3b31-b8f7-5291-8ac1-5ad446f44a59.0",
+            "CommonForms/CovTableOnlyDeselectAll/Ext/Form.xml",
+        ),
+    ] {
+        let scratch = TempDirectory::new();
+        let base = scratch.0.join("base.cf");
+        let patched = scratch.0.join("patched.cf");
+        let seed = corpus
+            .join("coverage")
+            .join(platform)
+            .join(corpus_name)
+            .join("configuration.cf.b64");
+        fs::write(&base, decode_base64(&fs::read(seed).unwrap())).unwrap();
+        let mut asset = std::ffi::OsString::from(format!("{storage_key}="));
+        asset.push(witness.join(format!("input-{version}.record")));
+        let overlay = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "overlay"])
+            .arg(base)
+            .arg(&patched)
+            .args(["--platform", platform, "--raw-asset"])
+            .arg(asset)
+            .output()
+            .unwrap();
+        assert!(overlay.status.success(), "{platform}: {overlay:?}");
+        let export = cf_export(&patched, &scratch.0.join("export"), version).unwrap();
+        let expected = fs::read(witness.join(format!("native-{version}.xml"))).unwrap();
+        assert!(
+            export.files.get(path) == Some(&expected),
+            "{platform}: {path}"
+        );
+    }
+}
+
+#[test]
+fn table_clear_marks_with_main_table_matches_native_class_and_combined() {
+    let root = coverage_paths::root().join("coverage/8.5.1.1529");
+    let path = "CommonForms/CovTableClearMarksWithMainTable/Ext/Form.xml";
+    for name in ["corpus-navigation-commands", "combined"] {
+        let set = root.join(name);
+        let scratch = TempDirectory::new();
+        let cf = scratch.0.join("native.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let export = cf_export(&cf, &scratch.0.join("export"), "2.21").unwrap();
+        let expected = fs::read(set.join("native").join(path)).unwrap();
+        assert!(export.files.get(path) == Some(&expected), "{name}: {path}");
+    }
+}
+
+#[test]
 fn variant_files_are_attributed_by_object() {
     // `Catalogs/CovX.xml` and `Catalogs/CovX/…` belong to CovX; everything
     // outside the collection belongs to the configuration itself.
@@ -2353,7 +2513,9 @@ fn planner_service_ids_include_native_reserved_actions_panel() {
         );
         compared += 1;
     }
-    assert_eq!(compared, 12);
+    // The pinned corpus now includes the separately proven ClearTableMarks case.
+    assert!(native.contains_key("CommonForms/CovTableClearMarksWithMainTable/Ext/Form.xml"));
+    assert_eq!(compared, 13);
 }
 
 /// English-script configurations serialize built-in DCS setting names in

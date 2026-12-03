@@ -2570,12 +2570,8 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                     .attribute("ref")
                     .ok_or_else(|| anyhow!("a {kind} <font> names no ref"))?;
                 let (code, reference) = if kind == "WindowsFont" {
-                    let index = match reference {
-                        "sys:DefaultGUIFont" => "0",
-                        "sys:OEMFixedFont" => "1",
-                        "sys:ANSIFixedFont" => "2",
-                        other => bail!("system font {other} has no stored code"),
-                    };
+                    let index = ibcmd_moxel::moxel_system_font_index(reference)
+                        .ok_or_else(|| anyhow!("system font {reference} has no stored code"))?;
                     if !reference.starts_with("sys:")
                         || node
                             .own_namespace("sys")

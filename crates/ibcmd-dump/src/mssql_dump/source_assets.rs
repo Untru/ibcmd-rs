@@ -1,4 +1,5 @@
 pub(crate) use super::additional_indexes::AdditionalIndexesOwner;
+mod help_html;
 use super::{
     BTreeMap, BTreeSet, BusinessProcessFlowchart, ConfigRow, ConstantValueType, DeclaredFormType,
     DetailedFormBodyExtraction, DumpRowContext, FamilyId, FormParseContext,
@@ -811,6 +812,8 @@ pub(super) struct SourceAsset {
 }
 
 pub(super) enum WrittenSourceAsset {
+    /// The platform retains the storage row in its inventory and writes no file.
+    NativeOmission,
     Emitted {
         primary_path: PathBuf,
         diagnostics: Vec<FormSourceAssetDiagnostic>,
@@ -2731,12 +2734,19 @@ fn write_source_asset_inner(
             timings.source_asset_form_xml_cpu_ms += elapsed_ms(form_xml_started);
         }
         SourceAssetKind::Help => {
-            let help = parse_help_blob(bytes).with_context(|| {
+            let is_template = !asset.primary_path.ends_with(
+                ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                    .help_relative_path(),
+            );
+            let help = parse_help_blob_inner(bytes, is_template).with_context(|| {
                 format!(
                     "failed to extract help from source asset {}",
                     asset.primary_path.display()
                 )
             })?;
+            if help.pages.is_empty() {
+                return Ok(WrittenSourceAsset::NativeOmission);
+            }
             let mut seen_pages = BTreeSet::new();
             for page in &help.pages {
                 if !seen_pages.insert(page.file_name.to_lowercase()) {
@@ -2770,13 +2780,22 @@ fn write_source_asset_inner(
                 .output
                 .create_dir_all(&help_dir)
                 .with_context(|| format!("failed to create {}", help_dir.display()))?;
+            let normalize_html = asset.primary_path.ends_with(
+                ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                    .help_relative_path(),
+            );
             for page in &help.pages {
                 let page_path = help_dir.join(&page.file_name);
                 context
                     .output
                     .write(
                         &page_path,
-                        rewrite_help_links(&page.content, context.help_refs),
+                        render_help_page(
+                            &page.content,
+                            context.help_refs,
+                            &help.files,
+                            normalize_html,
+                        ),
                     )
                     .with_context(|| format!("failed to write {}", page_path.display()))?;
             }
@@ -3550,6 +3569,7 @@ pub(super) struct HelpPage {
 }
 
 pub(super) struct HelpFile {
+    stored_name: String,
     pub(super) file_name: String,
     pub(super) content: Vec<u8>,
 }
@@ -3824,13 +3844,29 @@ pub(super) fn parse_help_blob_pages(bytes: &[u8]) -> Option<Vec<HelpPage>> {
 }
 
 pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
+    parse_help_blob_inner(bytes, false)
+}
+
+fn parse_help_blob_inner(bytes: &[u8], allow_empty_template: bool) -> Option<HelpContent> {
     let inflated = inflate_raw_deflate(bytes).ok()?;
     let text = String::from_utf8(inflated).ok()?;
-    let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
+    let text = text.trim_start_matches('\u{feff}');
+    let fields = split_1c_braced_fields(text, 0)?;
     if fields.first()?.trim() != "5" {
         return None;
     }
     let page_count = fields.get(1)?.trim().parse::<usize>().ok()?;
+    if page_count == 0 {
+        // Native keeps the empty HTMLDocument body row in ConfigDumpInfo
+        // but emits neither Template.xml nor page or attachment files.
+        return (allow_empty_template
+            && matches!(fields.as_slice(), [_, _, count] if count.trim().parse::<usize>() == Ok(0))
+            && scan_1c_braced_value(text, 0).is_some_and(|end| text[end..].trim().is_empty()))
+        .then(|| HelpContent {
+            pages: Vec::new(),
+            files: Vec::new(),
+        });
+    }
     let mut index = 2usize;
     let mut pages = Vec::with_capacity(page_count);
     for _ in 0..page_count {
@@ -3845,10 +3881,6 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
             page,
             content,
         });
-    }
-
-    if pages.is_empty() {
-        return None;
     }
 
     let mut files = Vec::new();
@@ -3883,6 +3915,7 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
                 return None;
             }
             files.push(HelpFile {
+                stored_name: file_name,
                 file_name: output_name,
                 content: decode_base64_mime(payload)?,
             });
@@ -3898,10 +3931,28 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
 /// the template names it after the template's uuid.
 const HTML_TEMPLATE_DOCUMENT_UUID: &str = "8eb4fad1-1fa6-403e-970f-2c12dbb43e23";
 
-/// The file the exporter writes for a stored help or HTML template page.
-///
-/// The loader's `html_page_storage_bytes` is its inverse and checks every page
-/// it stores by running it back through here.
+pub(super) fn render_help_page(
+    content: &[u8],
+    refs: &BTreeMap<String, String>,
+    files: &[HelpFile],
+    normalize_html: bool,
+) -> Vec<u8> {
+    let linked = rewrite_help_links(content, refs);
+    if !normalize_html {
+        return linked;
+    }
+    normalize_help_html(linked, |name| {
+        files.iter().any(|entry| entry.stored_name == name)
+    })
+}
+
+/// Normalizes supported complete Help pages after requalifying references.
+#[doc(hidden)]
+pub fn normalize_help_html(content: Vec<u8>, has_attachment: impl Fn(&str) -> bool) -> Vec<u8> {
+    help_html::canonicalize(content, has_attachment)
+}
+
+/// Requalifies references in stored help and HTML template pages.
 #[doc(hidden)]
 pub fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(content) else {

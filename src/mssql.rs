@@ -78,7 +78,7 @@ use crate::module_blob::{
     raw_deflated_first_base64_payload_sha256, raw_deflated_help_content_sha256,
     raw_deflated_plain_sha256, role_rights_base_free_blockers, versions_base_free_blockers,
 };
-use crate::module_blob::{HtmlPageOwner, html_page_storage_bytes};
+use crate::module_blob::{HtmlPageOwner, html_page_storage_bytes_with_attachments};
 use crate::mssql_main_activation::{
     MainActivationDryRunReport, MainActivationExecutor, MainActivationMode, MainActivationPlan,
     MainActivationSnapshot as MainPublicationSnapshot, prepare_main_activation_for,
@@ -7195,18 +7195,6 @@ fn read_help_source_parts(
     let page_names = parse_help_pages_from_xml(&xml)
         .with_context(|| format!("failed to parse {label} XML {}", body_path.display()))?;
     let help_dir = body_path.with_extension("");
-    let mut pages = Vec::with_capacity(page_names.len());
-    for page in page_names {
-        if page.contains('/') || page.contains('\\') || page == "." || page == ".." {
-            return Err(anyhow!("unsupported {label} page name: {page}"));
-        }
-        let page_path = help_dir.join(format!("{page}.html"));
-        let content = read_stage_source(source, &page_path)
-            .with_context(|| format!("failed to read {label} page {}", page_path.display()))?;
-        let content = html_page_storage_bytes(&content, owner, source)
-            .with_context(|| format!("failed to store {label} page {}", page_path.display()))?;
-        pages.push((page, content));
-    }
     let mut files = Vec::<(String, Vec<u8>)>::new();
     let files_dir = help_dir.join("_files");
     if source_listing::exists(&files_dir) {
@@ -7237,6 +7225,21 @@ fn read_help_source_parts(
                 .cmp(&right.0.to_lowercase())
                 .then_with(|| left.0.cmp(&right.0))
         });
+    }
+    let mut pages = Vec::with_capacity(page_names.len());
+    for page in page_names {
+        if page.contains('/') || page.contains('\\') || page == "." || page == ".." {
+            return Err(anyhow!("unsupported {label} page name: {page}"));
+        }
+        let page_path = help_dir.join(format!("{page}.html"));
+        let content = read_stage_source(source, &page_path)
+            .with_context(|| format!("failed to read {label} page {}", page_path.display()))?;
+        let content =
+            html_page_storage_bytes_with_attachments(&content, owner, source, |attachment| {
+                files.iter().any(|(name, _)| name == attachment)
+            })
+            .with_context(|| format!("failed to store {label} page {}", page_path.display()))?;
+        pages.push((page, content));
     }
     Ok((pages, files))
 }
