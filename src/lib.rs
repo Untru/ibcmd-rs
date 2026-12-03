@@ -81,7 +81,6 @@ pub mod probe;
 #[cfg(feature = "platform-oracle")]
 pub mod profile;
 pub mod profile_registry;
-#[cfg(test)]
 mod resource_diagnostics;
 pub mod restructure;
 // The journal schema of the database calls, moved to `ibcmd-sql`; callers

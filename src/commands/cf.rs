@@ -1196,21 +1196,8 @@ fn bootstrap_failure_with_resource(
     error: &(dyn Error + 'static),
 ) -> CfCommandError {
     let mut diagnostics = vec![diagnostic(code, message)];
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(storage) = error.downcast_ref::<StorageBuildError>() {
-            let detail = match storage {
-                StorageBuildError::Interrupted(_) => Some("operation_interrupted"),
-                StorageBuildError::AllocationFailed { .. }
-                | StorageBuildError::RetainedByteCountOverflow => Some("resource_exhausted"),
-                _ => None,
-            };
-            if let Some(detail) = detail {
-                diagnostics.push(diagnostic(detail, storage.to_string()));
-                break;
-            }
-        }
-        cause = error.source();
+    if let Some((kind, cause)) = crate::resource_diagnostics::source_resource_failure(error) {
+        diagnostics.push(diagnostic(kind.diagnostic_code(), cause.to_string()));
     }
     bootstrap_failure_many(args, diagnostics)
 }

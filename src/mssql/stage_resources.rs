@@ -2,9 +2,10 @@
 //! base-free CF bootstrap opts into Source; all other stage callers retain
 //! the existing compatibility behavior.
 
+use crate::resource_diagnostics::{SourceResourceKind, source_resource_failure};
 use anyhow::Result;
 use ibcmd_core::source_policy::SourceOperationPolicy;
-use ibcmd_core::storage::{StorageBuildError, StoragePatchBuildError};
+use ibcmd_core::storage::StorageBuildError;
 use std::{fs, path::Path};
 
 #[derive(Clone, Copy)]
@@ -56,10 +57,9 @@ impl<'a> StageResources<'a> {
 
     pub fn read(self, path: &Path) -> Result<Vec<u8>> {
         if self.is_source() {
-            Ok(ibcmd_xml::source_tree::read_regular_source_bytes_checked(
-                path,
-                &mut || self.check(),
-            )?)
+            ibcmd_xml::source_tree::read_regular_source_bytes_checked(path, &mut || self.check())
+                .map_err(anyhow::Error::new)
+                .map_err(|error| normalize_source_io_oom("stage source file bytes", error))
         } else {
             Ok(fs::read(path)?)
         }
@@ -72,38 +72,19 @@ impl<'a> StageResources<'a> {
         let result = ibcmd_module_blob::deflate_raw_checked(bytes, &mut || {
             self.check().map_err(anyhow::Error::new)
         });
-        result.map_err(|error| {
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
-            }) {
-                allocation("stage row DEFLATE", error).into()
-            } else {
-                error
-            }
-        })
+        result.map_err(|error| normalize_source_io_oom("stage row DEFLATE", error))
     }
 
     /// Only semantic refusals may become per-object failures or activate an
     /// existing compatibility writer. Resource aborts must stop the stage.
     pub fn classify<T>(self, result: Result<T>) -> Result<Result<T>> {
         self.check()?;
-        if self.is_source()
-            && let Err(error) = &result
-        {
-            if error.chain().any(is_resource_error) {
-                return result.map(Ok);
+        match result {
+            Err(error) if self.is_source() && source_resource_failure(error.as_ref()).is_some() => {
+                Err(normalize_source_io_oom("stage body", error))
             }
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
-            }) {
-                return Err(allocation("stage body", error).into());
-            }
+            other => Ok(other),
         }
-        Ok(result)
     }
 }
 
@@ -117,18 +98,15 @@ pub(super) fn allocation(
     }
 }
 
-fn is_resource_error(cause: &(dyn std::error::Error + 'static)) -> bool {
-    matches!(
-        cause.downcast_ref::<StorageBuildError>(),
-        Some(
-            StorageBuildError::Interrupted(_)
-                | StorageBuildError::AllocationFailed { .. }
-                | StorageBuildError::RetainedByteCountOverflow
-        )
-    ) || matches!(
-        cause.downcast_ref::<StoragePatchBuildError>(),
-        Some(StoragePatchBuildError::RetainedByteCountOverflow)
-    )
+fn normalize_source_io_oom(resource: &'static str, error: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        source_resource_failure(error.as_ref()),
+        Some((SourceResourceKind::IoOutOfMemory, _))
+    ) {
+        allocation(resource, format!("{error:#}")).into()
+    } else {
+        error
+    }
 }
 
 #[cfg(all(test, not(feature = "platform-oracle")))]
@@ -141,9 +119,18 @@ mod tests {
         let resources = StageResources::source(&|| Ok(()));
         let mut mismatches = Vec::new();
         for case in crate::resource_diagnostics::test_cases::cases() {
-            let aborted = resources.classify::<()>(Err(case.error)).is_err();
+            let original = format!("{:#}", case.error);
+            let classified = resources.classify::<()>(Err(case.error));
+            let aborted = classified.is_err();
             if aborted != case.expected.is_some() {
                 mismatches.push(case.label);
+            } else if case.expected.is_none() {
+                assert_eq!(
+                    format!("{:#}", classified.unwrap().unwrap_err()),
+                    original,
+                    "Source semantic refusal changed: {}",
+                    case.label
+                );
             }
         }
         assert!(
@@ -151,11 +138,16 @@ mod tests {
             "incorrect Source stage classification: {mismatches:?}"
         );
         for case in crate::resource_diagnostics::test_cases::cases() {
-            assert!(
-                StageResources::bounded()
-                    .classify::<()>(Err(case.error))
-                    .unwrap()
-                    .is_err(),
+            let original = format!("{:#}", case.error);
+            assert_eq!(
+                format!(
+                    "{:#}",
+                    StageResources::bounded()
+                        .classify::<()>(Err(case.error))
+                        .unwrap()
+                        .unwrap_err()
+                ),
+                original,
                 "bounded stage changed: {}",
                 case.label
             );
@@ -169,13 +161,10 @@ mod tests {
         assert!(resources.classify(ordinary).unwrap().is_err());
         let resource: Result<()> =
             Err(anyhow!(StorageBuildError::Interrupted("test".into())).context("nested writer"));
-        assert!(
-            resources
-                .classify(resource)
-                .unwrap_err()
-                .chain()
-                .any(is_resource_error)
-        );
+        assert!(matches!(
+            source_resource_failure(resources.classify(resource).unwrap_err().as_ref()),
+            Some((SourceResourceKind::Interrupted, _))
+        ));
         let oom: Result<()> = Err(anyhow!(std::io::Error::from(
             std::io::ErrorKind::OutOfMemory
         )));
@@ -186,5 +175,29 @@ mod tests {
                 .downcast_ref::<StorageBuildError>(),
             Some(StorageBuildError::AllocationFailed { .. })
         ));
+    }
+
+    #[test]
+    fn source_resource_cases_checked_descriptor_read_maps_only_io_oom() {
+        use ibcmd_xml::source_tree::SourceTreeError;
+        use std::io;
+        let nested = || {
+            anyhow!(SourceTreeError::Io(io::Error::from(
+                io::ErrorKind::OutOfMemory
+            )))
+        };
+        let normalized = normalize_source_io_oom("stage source file bytes", nested());
+        assert!(matches!(
+            normalized.downcast_ref::<StorageBuildError>(),
+            Some(StorageBuildError::AllocationFailed {
+                resource: "stage source file bytes",
+                ..
+            })
+        ));
+        let denied = SourceTreeError::Io(io::Error::from(io::ErrorKind::PermissionDenied));
+        let original = denied.to_string();
+        let denied = normalize_source_io_oom("stage source file bytes", anyhow!(denied));
+        assert!(denied.downcast_ref::<SourceTreeError>().is_some());
+        assert_eq!(denied.to_string(), original);
     }
 }
