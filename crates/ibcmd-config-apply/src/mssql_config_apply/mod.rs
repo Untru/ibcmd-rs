@@ -35,9 +35,9 @@ pub mod model;
 pub mod objects;
 mod params_marker;
 pub mod recovery;
-pub mod repair;
 pub mod registrations;
 pub mod removals;
+pub mod repair;
 pub mod si;
 pub mod sqlgen;
 pub mod synonyms;
@@ -1037,7 +1037,20 @@ pub fn plan_with_gate(
             bound_special_rows: None,
         });
     }
-    if scalar_i64(client, &format!("SELECT COUNT_BIG(*) FROM {db}.dbo.Config"))? == 0 {
+    // A repaired first publication retains exact ConfigSave copies under
+    // the native prepublication suffix. Route only a possible all-clone
+    // inventory; first::plan proves complete parts, headers, schema and
+    // temporary service ownership before admitting any write.
+    let suffix = ibcmd_restructure::service_cache::configuration_rows::PREPUBLICATION_SUFFIX;
+    if scalar_i64(
+        client,
+        &format!(
+            "SELECT COUNT_BIG(*) FROM {db}.dbo.Config WHERE RIGHT(FileName,{})<>N'{}'",
+            suffix.len(),
+            quote_string(suffix)
+        ),
+    )? == 0
+    {
         let mut plan = first::plan(client, options, report, staged, &storage)?;
         timings.inventory_ms = ms(started);
         timings.total_ms = ms(total);

@@ -35,7 +35,9 @@ use crate::{
         repair::{
             Disposition, classify,
             pending_files::project_pending_files,
-            pending_seed::{is_default_activation, require_default_activation},
+            pending_seed::{
+                is_default_activation, native_generated_identity, require_default_activation,
+            },
             without_prepublication_clones,
         },
     },
@@ -79,7 +81,7 @@ fn core_names() -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn require_core_schema(source: &ConfigurationSnapshot) -> Result<()> {
+pub(super) fn require_core_schema(source: &ConfigurationSnapshot) -> Result<()> {
     let expected = DbSchema::parse(CORE_SCHEMA)?;
     let actual = DbSchema::parse(&source.published_schema)?;
     ensure!(
@@ -102,6 +104,22 @@ fn require_core_schema(source: &ConfigurationSnapshot) -> Result<()> {
         "pending first publication changed the original DBNames mapping"
     );
     Ok(())
+}
+
+/// The independently retained create DDL fixes the complete ordinary
+/// relation census. A resumed publication must not silently ignore a
+/// remaining NG relation, extension table or user-added physical relation.
+pub(super) fn settled_core_census_guard() -> Result<String> {
+    let names = core_names()?;
+    let expected = names
+        .iter()
+        .map(|n| format!("N'{}'", quote_string(n)))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        "IF (SELECT COUNT_BIG(*) FROM sys.tables)<>{} OR EXISTS(SELECT 1 FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name<>N'dbo' OR t.name COLLATE Latin1_General_100_BIN2 NOT IN({expected})) THROW 57304,'unclassified first-publication physical table census',1;\n",
+        names.len()
+    ))
 }
 
 fn infer_profile(source: &ConfigurationSnapshot) -> Result<BootstrapProfile> {
@@ -244,30 +262,11 @@ fn decimal_eq(value: &str, expected: u64) -> bool {
 }
 
 fn variable_node(group: &InitialTableRows) -> bool {
-    // The only measured first seeds with a server rowversion are current
-    // exchange nodes. Require the whole distinctive typed row inventory,
-    // not a physical table-name prefix or an arbitrary nonzero reference.
-    group.rows().len() == 1
-        && group.rows()[0]
-            .iter()
-            .filter(|v| matches!(v, InitialValue::InitialRowVersion))
-            .count()
-            == 1
-        && group.rows()[0]
-            .iter()
-            .filter(|v| matches!(v, InitialValue::DateTime(_)))
-            .count()
-            == 1
-        && group.rows()[0]
-            .iter()
-            .filter(|v| matches!(v,InitialValue::Reference(bytes) if *bytes!=[0;16]))
-            .count()
-            == 1
-        && group.rows()[0]
-            .iter()
-            .filter(|v| matches!(v,InitialValue::Binary16(bytes) if *bytes!=[0;16]))
-            .count()
-            == 1
+    group
+        .rows()
+        .iter()
+        .flatten()
+        .any(|v| matches!(v, InitialValue::Reference(_)) && native_generated_identity(group, v))
 }
 
 fn matching_seed(
@@ -412,9 +411,7 @@ fn require_seeds(
         })?;
         consumed.insert(index);
         for (i, v) in group.rows()[index].iter().enumerate() {
-            if matches!(v, InitialValue::GeneratedBinary16(_))
-                || (variable_node(group) && matches!(v,InitialValue::Reference(b) if *b!=[0;16]))
-            {
+            if native_generated_identity(group, v) {
                 ensure!(
                     generated.insert(row.binary(i)?.to_vec()),
                     "duplicate generated pending instance identity"

@@ -7,7 +7,7 @@ mod catalog;
 mod layout;
 mod recovery;
 
-use std::{collections::BTreeMap, fmt::Write as _, fs, io::Write as _, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, io::Write as _, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
@@ -23,7 +23,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     portable::{self, PublicationPlan},
-    snapshot::{self, ConfigurationSnapshot, StoredRow, StoredTimestamp},
+    snapshot::{
+        self, ConfigurationSnapshot, StoredRow, StoredTimestamp,
+        repair::{
+            Disposition, classify,
+            pending_files::{PendingFiles, project_pending_files},
+            without_prepublication_clones,
+        },
+    },
     sql::SqlClient,
 };
 
@@ -42,6 +49,32 @@ pub(super) struct FirstPublication {
     offset: Option<i64>,
 }
 
+/// Plan on the logical prepared image, but retain its exact physical raw
+/// source for transaction guards and recovery. An all-.new name inventory
+/// alone is never sufficient to identify a resumable generation.
+fn project_resume(
+    source: &ConfigurationSnapshot,
+) -> Result<(Cow<'_, ConfigurationSnapshot>, Option<PendingFiles>)> {
+    if source.active.is_empty() {
+        return Ok((Cow::Borrowed(source), None));
+    }
+    ensure!(
+        matches!(classify(source)?, Disposition::Settled),
+        "configuration must be repaired before continuation"
+    );
+    super::repair::require_core_schema(source)?;
+    let mut projected = source.clone();
+    projected.active = without_prepublication_clones(source)?;
+    ensure!(
+        projected.active.is_empty()
+            && !projected.staged.is_empty()
+            && source.active.len() == projected.staged.len(),
+        "unclassified first-publication clones"
+    );
+    let pending = project_pending_files(source, &mut projected)?;
+    Ok((Cow::Owned(projected), Some(pending)))
+}
+
 pub(super) fn plan(
     client: &dyn SqlClient,
     options: &ConfigApplyOptions,
@@ -51,6 +84,7 @@ pub(super) fn plan(
 ) -> Result<ConfigApplyPlan> {
     layout::require_empty_extensions(client, &options.database)?;
     let source = snapshot::mssql::read(client, &options.database)?;
+    let (projected, pending) = project_resume(&source)?;
     let db = quote_ident(&options.database)?;
     let offsets = client.query_rows(&format!("SELECT Offset FROM {db}.dbo._YearOffset"), &[])?;
     ensure!(offsets.len() <= 1, "_YearOffset contains more than one row");
@@ -68,7 +102,7 @@ pub(super) fn plan(
         _ => BootstrapProfile::Platform83,
     };
     let publication = portable::plan_first_with_empty_extension_store(
-        &source,
+        &projected,
         &BootstrapOptions {
             profile,
             ..Default::default()
@@ -77,6 +111,10 @@ pub(super) fn plan(
         Some(logical_clock),
     )?;
     publication.require_no_structural_operations()?;
+    if let Some(pending) = pending {
+        pending.require_plan(&publication)?;
+    }
+    drop(projected);
     let layout = layout::Layout::read(
         client,
         &options.database,
@@ -477,15 +515,26 @@ fn services(
     let names: std::collections::BTreeSet<_> = after
         .iter()
         .filter(|r| !before.contains(r))
+        .chain(before.iter().filter(|r| !after.contains(r)))
         .map(|r| r.name.to_lowercase())
         .collect();
     for name in names {
-        writeln!(
-            sql,
-            "DELETE FROM dbo.{table} WHERE FileName=N'{}';",
-            quote_string(&name)
-        )
-        .unwrap();
+        // The raw preimage guard binds every physical part, including exact
+        // spelling. Delete only names present in that preimage. The reverse
+        // diff is needed for native temporary Files aliases with no postimage.
+        let old_names = before
+            .iter()
+            .filter(|r| r.name.to_lowercase() == name)
+            .map(|r| r.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for old_name in old_names {
+            writeln!(
+                sql,
+                "DELETE FROM dbo.{table} WHERE FileName COLLATE Latin1_General_100_BIN2=N'{}';",
+                quote_string(old_name)
+            )
+            .unwrap();
+        }
         let rows = after
             .iter()
             .filter(|r| r.name.to_lowercase() == name)
@@ -596,14 +645,18 @@ fn render_mode(
     await_proof: bool,
 ) -> Result<String> {
     plan.require_no_structural_operations()?;
-    plan.require_source(source)?;
+    let (projected, pending) = project_resume(source)?;
+    plan.require_source(&projected)?;
+    if let Some(pending) = &pending {
+        pending.require_plan(plan)?;
+    }
     ensure!(
         layout.has_core_transition()
             == first_core_lock_transition_required(plan.created_tables().len()),
         "core lock transition does not match the first physical relation inventory"
     );
     ensure!(
-        source.active.is_empty(),
+        projected.active.is_empty(),
         "first publication has an active configuration"
     );
     let mut sql = transaction(&options.database)?;
@@ -614,6 +667,11 @@ fn render_mode(
     assert_exclusive(&mut sql, options);
     layout::assert_row_state(&mut sql, offset);
     sql.push_str(&layout.guard_sql());
+    if pending.is_some() {
+        // A status-100 preparation must have no unpublished physical NG
+        // tables or unrelated relations; this check precedes any DDL.
+        sql.push_str(&super::repair::settled_core_census_guard()?);
+    }
     // Existing core seed targets have a different mutation contract from
     // generated relations. Lock and prove their empty preimage before DDL.
     for group in plan.existing_initial_rows() {
@@ -662,6 +720,10 @@ fn render_mode(
         .active
         .first()
         .context("first publication has no configuration rows")?;
+    if pending.is_some() {
+        let suffix = ibcmd_restructure::service_cache::configuration_rows::PREPUBLICATION_SUFFIX;
+        writeln!(sql,"DELETE dbo.Config WHERE RIGHT(FileName,{})=N'{}'; IF @@ROWCOUNT<>{} THROW 57304,'first prepublication clone census changed',1;",suffix.len(),quote_string(suffix),source.active.len()).unwrap();
+    }
     writeln!(sql, "INSERT INTO dbo.Config (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,{},{},Attributes,DataSize,BinaryData,PartNo FROM dbo.ConfigSave WHERE FileName<>N'deleted';\nDELETE FROM dbo.ConfigSave;",timestamp(&now.creation)?, timestamp(&now.modified)?).unwrap();
     services(&mut sql, "Params", &source.params, &output.params)?;
     services(&mut sql, "Files", &source.files, &output.files)?;
@@ -842,6 +904,63 @@ mod tests {
             options,
             dir,
         )
+    }
+
+    #[test]
+    fn resumed_first_publication_binds_clones_and_removes_only_proved_aliases() {
+        use ibcmd_restructure::service_cache::{
+            MOBILE_VERSIONS, configuration_rows::PREPUBLICATION_SUFFIX,
+        };
+        let (first, options, _scratch) = fixture();
+        let mut raw = first.source.clone();
+        raw.active = raw
+            .staged
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.name.push_str(PREPUBLICATION_SUFFIX);
+                r
+            })
+            .collect();
+        let mut mobile = first
+            .publication
+            .output()
+            .files
+            .iter()
+            .find(|r| r.name == MOBILE_VERSIONS)
+            .unwrap()
+            .clone();
+        mobile.name.push_str("NEW");
+        raw.files.push(mobile.clone());
+        let (projected, pending) = project_resume(&raw).unwrap();
+        assert!(pending.is_some());
+        assert_eq!(*projected, first.source);
+        let now = StoredTimestamp::SqlServer("4026-12-02T00:00:00".into());
+        let planned = portable::plan_first(&projected, &BootstrapOptions::default(), &now).unwrap();
+        let script = render(&raw, &planned, &options, first.offset, &first.layout).unwrap();
+        let guard = script
+            .find("snapshot guard requires a transaction")
+            .unwrap();
+        let census = script
+            .find("unclassified first-publication physical table census")
+            .unwrap();
+        let delete = script
+            .find("DELETE dbo.Config WHERE RIGHT(FileName")
+            .unwrap();
+        assert!(guard < census && census < delete);
+        assert!(script.contains(&format!(
+            "DELETE FROM dbo.Files WHERE FileName COLLATE Latin1_General_100_BIN2=N'{}'",
+            mobile.name
+        )));
+        let mut corrupt = raw.clone();
+        corrupt.active[0].attributes ^= 1;
+        assert!(render(&corrupt, &planned, &options, first.offset, &first.layout).is_err());
+        corrupt = raw.clone();
+        corrupt.files.retain(|r| r.name != mobile.name);
+        assert!(render(&corrupt, &planned, &options, first.offset, &first.layout).is_err());
+        corrupt = raw;
+        corrupt.schema_storage[0].status = 200;
+        assert!(render(&corrupt, &planned, &options, first.offset, &first.layout).is_err());
     }
 
     #[test]
