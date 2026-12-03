@@ -22,7 +22,8 @@ mod body_envelope;
 pub mod embedded_spreadsheet;
 mod root_records;
 pub use root_records::{
-    FormRootPropertyKind, FormRootTrailerRecords, FormRootTrailerRole, FormRootVariant,
+    FormRootObjectActionDefaults, FormRootPropertyKind, FormRootTrailerRecords,
+    FormRootTrailerRole, FormRootVariant,
 };
 mod root_prefix;
 pub use body_envelope::{

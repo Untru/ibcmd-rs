@@ -4,6 +4,36 @@
 use crate::form_root_trailer_optional_blocks;
 use std::ops::Range;
 
+/// Optional object-action defaults in a form root's counted property bag.
+/// Native XML import on 8.3.27.2214 and 8.5.1.1529 materializes these three
+/// entries for a declared CatalogObject main attribute only when the form
+/// contains an explicit event or control command link. A module, an empty
+/// event collection or an unlinked command declaration alone does not do so.
+/// The direct AutoFillCheck field is independent; these entries must not
+/// replace it. Other object classes and adopted forms have separate layouts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FormRootObjectActionDefaults {
+    Omitted,
+    Materialized,
+}
+
+impl FormRootObjectActionDefaults {
+    pub fn for_catalog_family(declared_main_type: &str, has_action_link: bool) -> Self {
+        if declared_main_type == "cfg:CatalogObject" && !has_action_link {
+            Self::Omitted
+        } else {
+            Self::Materialized
+        }
+    }
+
+    pub const fn entries(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Omitted => &[],
+            Self::Materialized => &[("24", "{\"B\",0}"), ("25", "{\"U\"}"), ("26", "{\"B\",1}")],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FormRootPropertyKind {
     FoldersAndItems,

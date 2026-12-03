@@ -3071,9 +3071,12 @@ fn format_native_table_record(
 /// alone disagrees with the main attribute in 26 of 207 forms, so it cannot
 /// be derived.
 ///
-/// Keys 25 and 26 are constants that only 829 of 2 207 object forms carry,
-/// and no property says which. They are omitted, which is what the majority
-/// of the corpus does and what the export reads back either way.
+/// The optional object-action entries have their own counted layout.
+/// On the two exact native XML-import profiles a declared CatalogObject
+/// main attribute alone does not instantiate the entries; an event link
+/// or a control's explicit command link does. The separate direct root
+/// AutoFillCheck flag is unchanged. Other object classes retain their
+/// existing serialization until their own compact controls prove a rule.
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
     items: &BTreeMap<String, NativeItemTarget>,
@@ -3109,6 +3112,7 @@ fn native_root_property_bag(
     // `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
     // chart's) form property: an adopted form spells it though its main
     // attribute is the base configuration's form's, not its own.
+    let declared_main_attribute_class = main_attribute_class;
     let main_attribute_class =
         if main_attribute_class.is_empty() && properties.use_for_folders_and_items.is_some() {
             "cfg:CatalogObject"
@@ -3166,9 +3170,17 @@ fn native_root_property_bag(
                     format!("{{\"#\",59ef2b80-c86b-11d5-a3c1-0050bae0a776,{code}}}"),
                 ));
             }
-            bag.push(("24", "{\"B\",0}".to_string()));
-            bag.push(("25", "{\"U\"}".to_string()));
-            bag.push(("26", "{\"B\",1}".to_string()));
+            let action_defaults =
+                ibcmd_form_schema::FormRootObjectActionDefaults::for_catalog_family(
+                    declared_main_attribute_class,
+                    form_has_explicit_action_link(properties),
+                );
+            bag.extend(
+                action_defaults
+                    .entries()
+                    .iter()
+                    .map(|&(key, value)| (key, value.to_owned())),
+            );
         }
         "cfg:TaskObject"
         | "cfg:ExchangePlanObject"
@@ -3316,6 +3328,26 @@ fn native_root_property_bag(
         }
     }
     Ok(bag)
+}
+
+/// Inspect typed links, not the presence of a module or a command
+/// declaration. A link on any nested control is still part of the form.
+fn form_has_explicit_action_link(properties: &FormXmlBodyProperties) -> bool {
+    fn item_has_action_link(item: &FormXmlChildItem) -> bool {
+        !item.events.is_empty()
+            || item.command_name.is_some()
+            || item.child_items.iter().any(item_has_action_link)
+            || item
+                .extended_tooltip_item
+                .as_deref()
+                .is_some_and(item_has_action_link)
+    }
+    !properties.events.is_empty()
+        || properties.child_items.iter().any(item_has_action_link)
+        || properties
+            .auto_command_bar
+            .as_ref()
+            .is_some_and(|bar| bar.child_items.iter().any(item_has_action_link))
 }
 
 /// One of the three `{5,…}` additions a table carries in its tail.
