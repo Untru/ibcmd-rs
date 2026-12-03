@@ -140,6 +140,10 @@ and `verify-change` / `review-change` to each integrated increment.
   eight exact native planner proofs (no external connection); nonempty source,
   actual EDS backend execution, full source cycle and complete-family
   acceptance remain open.
+  Nested external-source metadata is tracked separately in [child graph
+  design](design-external-data-source-children.md); implement reversible
+  native-compatible root, table, cube, dimension-table and inline member
+  records, identity/reference validation and native-free backend acceptance.
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.
