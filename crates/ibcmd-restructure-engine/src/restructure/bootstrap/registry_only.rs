@@ -47,7 +47,6 @@ pub(super) fn admitted(kind: &str) -> bool {
             | WebSocketClientLayout::KIND
             | "XDTOPackage"
             | "PaletteColor"
-            | ibcmd_restructure::schema::bot_queue::KIND
     )
 }
 
@@ -88,6 +87,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::scheduled_jobs::KIND
         || kind == super::constants::KIND
         || kind == super::functional_options::KIND
+        || kind == ibcmd_restructure::schema::bot_queue::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
