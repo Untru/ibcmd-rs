@@ -179,3 +179,31 @@ dropped afterwards. No native reference was regenerated in this replay.
 | 1529 empty, 7/8 + runtime boundary | `ea7dc381df285c80bd3a1198a77de031f25534c15a1a90151b83d3ff5a9c714c` |
 | Staged/applied 72/72 | `8f30c53a02539ef30dbf6ab977f20c86953f31c5d2079f509c2c945d6f89d1ba` |
 | Selected-output controls 20/20 | `c5a48d7fdef3a5356e316032f6798c79a15f6fd8c4186ce1c28c19db4f1b69df` |
+
+### Remaining empty selected-object evidence boundary
+
+The 16 empty PostgreSQL queries above measure `info`, unchanged `status`,
+an unknown Catalog with absent output, and the same unknown Catalog with an
+occupied output directory, twice per profile (explicit and implicit runtime).
+They do not select the synthetic default Configuration or Language.
+The independent #362 fixture manifest (`596b983b79aa3ef90fa8438ffc74212dc715dc38a9ef68d504e04091fecdacfe`)
+measures only empty inventory on both installed builds. The saved #782
+recursive native query receipts
+`38889bc7b32b0f60969541e0ac8c2414aff97e4b3e61af0290e761f43b0a5d72`
+and `caf954b702e1c4204a017ef19e07c17c32cb13857d9a715cc25e20453bb589e1`
+use a populated clean-room Catalog, not the synthetic empty default.
+The frozen File and PostgreSQL reset control indices
+`c1e3b9f3f05014b16038f6363e16c7dfefddd345cfb228c5cece60b98430cb77`
+and `4228059beca8561907b9167263e3e56da51a8374da693142f0030ed30aac19df`
+provide no such selected-object witness. No corresponding independent
+SQL Server witness was located in the retained apply/repair controls.
+
+Full empty export alone is not evidence for selection: it synthesizes a
+default configuration and language using runtime interface names and newly
+generated identities on each export. Selection could instead refuse those
+names, or emit only a subset. Do not infer the selected-export contract from
+the full-export templates or the creation-era platform marker. No production
+behavior is changed without a direct native query witness. Retain the existing
+explicitly documented default-runtime assumption (8.3.27/2.20 with warning),
+and require additional compact native empty selected-query controls at the
+two target runtime profiles before claiming that this residual is closed.
