@@ -16,7 +16,7 @@
 //!   all 115 catalogs and 25 documents of the БСП corpus);
 //! - its attributes follow it, then each tabular section with the attributes of the section; an
 //!   attribute has the flags `0,0`;
-//! - the synonym block is the object's own synonym (`{1,0}` when empty), languages sorted.
+//! - the synonym block is the object's own synonym (`{1,0}` when empty), in stored descriptor order.
 
 use anyhow::{Context, Result, bail, ensure};
 

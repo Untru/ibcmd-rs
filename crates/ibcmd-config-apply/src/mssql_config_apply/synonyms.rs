@@ -31,7 +31,7 @@ use super::si;
 use super::sqlgen::ParamsRewrite;
 use super::versions::inflate_row;
 
-/// `(language, text)` pairs, sorted by language.
+/// `(language, text)` pairs, in native descriptor order.
 type Pairs = Vec<(String, String)>;
 
 /// An object (or child object) whose synonym the stage changes.
@@ -62,9 +62,8 @@ fn collect(node: &Brace, out: &mut BTreeMap<String, Pairs>) {
         && is_uuid(uuid)
         && items.get(2).and_then(Brace::as_str).is_some()
         && let Some(synonym) = items.get(3)
-        && let Ok(mut pairs) = localized_pairs(synonym)
+        && let Ok(pairs) = localized_pairs(synonym)
     {
-        pairs.sort();
         out.entry(uuid.to_ascii_lowercase()).or_insert(pairs);
     }
     for child in items {

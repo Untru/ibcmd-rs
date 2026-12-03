@@ -380,7 +380,7 @@ fn unicode_identifiers_and_quoted_display_text_keep_the_complete_registry() {
             ibcmd_restructure_engine::si::parse(&actual).unwrap();
             let before = registry.records.iter().find(|r| r.uuid == key).unwrap();
             let expected_record = format!(
-                "{},{},{},\"{}\",\r\n{{1,3,\r\n{{\"{}\",\"Текст \"\"с кавычками\"\" & 资源\"}},\r\n{{\"en-US\",\"Текст \"\"с кавычками\"\" & 资源\"}},\r\n{{\"x-private\",\"Текст \"\"с кавычками\"\" & 资源\"}}\r\n}},0,0",
+                "{},{},{},\"{}\",\r\n{{1,3,\r\n{{\"x-private\",\"Текст \"\"с кавычками\"\" & 资源\"}},\r\n{{\"{}\",\"Текст \"\"с кавычками\"\" & 资源\"}},\r\n{{\"en-US\",\"Текст \"\"с кавычками\"\" & 资源\"}}\r\n}},0,0",
                 before.uuid, before.parent, before.kind, name, long_tag,
             );
             let mut expected = plain.clone();

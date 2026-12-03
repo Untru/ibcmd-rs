@@ -474,11 +474,9 @@ impl SiMain {
 }
 
 /// The synonym block of a record as the platform writes it: `{1,0}` for none, otherwise `{1,<n>,` and the
-/// `{"language","text"}` pairs sorted by language, one to a line, and `}`. The texts are as they stand between
+/// `{"language","text"}` pairs in the native descriptor's order, one to a line, and `}`. The texts are as they stand between
 /// the quotes (quotes doubled).
 fn synonym_block(synonyms: &[(String, String)], eol: &str) -> String {
-    let mut synonyms = synonyms.to_vec();
-    synonyms.sort();
     if synonyms.is_empty() {
         return "{1,0}".to_owned();
     }
@@ -976,7 +974,7 @@ mod tests {
             record.render("\r\n"),
             "ade5fa33-4a02-5feb-b400-a41f22e208be,e983391b-e96a-4156-8d6d-b9f0be65c600,60,\"ЯНоваяФормаApply\",\r\n{1,1,\r\n{\"ru\",\"Форма\"}\r\n},0,0"
         );
-        // two languages: sorted by code, one pair per line
+        // Two native descriptor languages keep their stored order.
         let two = NewRecord {
             synonyms: vec![
                 ("ru".to_owned(), "Форма".to_owned()),
@@ -986,7 +984,7 @@ mod tests {
         };
         assert!(
             two.render("\n")
-                .contains("\",\n{1,2,\n{\"en\",\"Form\"},\n{\"ru\",\"Форма\"}\n},0,0")
+                .contains("\",\n{1,2,\n{\"ru\",\"Форма\"},\n{\"en\",\"Form\"}\n},0,0")
         );
         // no synonym at all
         let none = NewRecord {
@@ -1215,16 +1213,17 @@ mod tests {
         assert!(remove_property_entries(b"{0,{2,a,1,0,{\"N\",0}}}", &keys(&["a"])).is_err());
         assert!(remove_property_entries(b"{4,{1,a,0}}", &keys(&["a"])).is_err());
     }
-}
-#[test]
-fn synonym_blocks_preserve_native_descriptor_language_order() {
-    let pairs = vec![
-        ("ru".to_owned(), "Русское название".to_owned()),
-        ("en".to_owned(), "English title".to_owned()),
-        ("de".to_owned(), "Deutscher Titel".to_owned()),
-    ];
-    assert_eq!(
-        synonym_block(&pairs, "\r\n"),
-        "{1,3,\r\n{\"ru\",\"Русское название\"},\r\n{\"en\",\"English title\"},\r\n{\"de\",\"Deutscher Titel\"}\r\n}"
-    );
+
+    #[test]
+    fn synonym_blocks_preserve_native_descriptor_language_order() {
+        let pairs = vec![
+            ("ru".to_owned(), "Русское название".to_owned()),
+            ("en".to_owned(), "English title".to_owned()),
+            ("de".to_owned(), "Deutscher Titel".to_owned()),
+        ];
+        assert_eq!(
+            synonym_block(&pairs, "\r\n"),
+            "{1,3,\r\n{\"ru\",\"Русское название\"},\r\n{\"en\",\"English title\"},\r\n{\"de\",\"Deutscher Titel\"}\r\n}"
+        );
+    }
 }
