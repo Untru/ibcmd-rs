@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use ibcmd_compiler_families::compiler::bodies::{dcs_frame, mxl, template_kind::TemplateKind};
 use ibcmd_compiler_families::compiler::families::{
     assets::{
-        SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, decode_help_plaintext,
-        decode_picture,
+        SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, decode_picture,
+        validate_help_plaintext,
     },
     template_payload,
 };
@@ -90,7 +90,7 @@ pub(super) fn validate(
 /// Catalog and Document help is stored in its declared owner asset. The body
 /// itself is preserved verbatim; the HelpProps entry is built from its presence.
 pub(super) fn validate_help(blob: &[u8]) -> Result<()> {
-    decode_help_plaintext(&inflate_complete_row(blob)?)?;
+    validate_help_plaintext(&inflate_complete_row(blob)?)?;
     Ok(())
 }
 

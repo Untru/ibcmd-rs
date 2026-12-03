@@ -38,3 +38,18 @@ This covers the body and the metadata help reference, not rebuilding the
 platform's `Files` help-search indexes (`userDocs`, `userVocabulary`,
 `userPostings`); the index and other unmeasured owner/layout cases remain
 explicit open autonomy work.
+
+## Independent review follow-up: decoded attachment size
+
+The initial shared decoder still constructed the neutral canonical `Asset`,
+whose API intentionally caps one asset at 32 MiB. Review reproduced a valid
+33 MiB attachment rejection (`actual 34603008`, maximum `33554432`). The
+ordinary bootstrap now calls the shared complete Help grammar visitor with a
+base64-validation sink, not `Asset::new`; it does not allocate the decoded
+attachment. The bounded canonical materializing API retains its own contract.
+Path-segment safety, unique names, complete count/marker checks and canonical
+base64 padding are common to both visitors. The valid fixture uses an in-memory
+compressible generated attachment (stored row under 1 MiB), rather than
+introducing a large file into the corpus. RED was the exact asset-size error;
+GREEN accepts the staged row. Integrated 181/181 bootstrap tests, 135/135
+compiler-families tests, Clippy and the unchanged-occurrence policy guard pass.
