@@ -52,7 +52,9 @@ on each profile (the only remaining SI difference). The frozen receipts
 `physical-help-mixed27.json` (`cbe94856fb15e3d37fe8ab6a5577d23d14ab969f910a1a3eeed9999ff83b0673`)
 and `physical-help-mixed85.json` (`b0c56bdc72640af5fabc16b8021e45ddd023d41c191d30605490c2bac001d57f`)
 retain that difference; the HelpProps component does not claim both mixed
-controls are yet full-plan exact.
+controls were already full-plan exact at that revision. The follow-up
+[mixed TypeIndex phase](initial-type-index-physical-help-phase-20261203.md)
+records the separate correction and fresh complete replays of both controls.
 
 ## Complete pinned Coverage and preservation replays
 
