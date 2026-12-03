@@ -670,9 +670,10 @@ fn template_stage_possible(
     staged_versions: &VersionsRow,
     staged_metas: &[RowMeta],
 ) -> bool {
-    use ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix;
+    use crate::portable::templates::copy_body_suffix;
+    use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
     use ibcmd_restructure::service_cache::{COMMON_TEMPLATE_KIND, TEMPLATE_KIND};
-    let possible = |name: &str| matches!(classify_name(name),RowName::Body{suffix,..} if [body_row_suffix(COMMON_TEMPLATE_KIND),body_row_suffix(TEMPLATE_KIND)].contains(&Some(suffix)));
+    let possible = |name: &str| matches!(classify_name(name),RowName::Body{suffix,..} if [copy_body_suffix(COMMON_TEMPLATE_KIND),copy_body_suffix(TEMPLATE_KIND),copy_body_suffix(StyleLayout::KIND)].contains(&Some(suffix)));
     let old_versions = active_versions
         .entries
         .iter()

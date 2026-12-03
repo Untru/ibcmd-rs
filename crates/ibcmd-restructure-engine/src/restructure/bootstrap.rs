@@ -17,6 +17,7 @@ mod constants;
 mod document_journals;
 mod enumerations;
 mod exchange_plans;
+mod existing_style;
 mod external_sources;
 mod filter_criteria;
 mod forms;
@@ -42,7 +43,7 @@ mod websocket_clients;
 pub use nested_external_sources::existing_eds::{
     EdsOwnerState, ExistingEdsCacheInput, ExistingEdsCachePlan, project_existing_eds_fields,
 };
-pub use resources::ExistingTemplateInventory;
+pub use resources::{ExistingResourceInventory, ExistingTemplateInventory};
 pub use roles::ExistingRoleRightsInventory;
 
 use std::collections::{BTreeMap, BTreeSet};

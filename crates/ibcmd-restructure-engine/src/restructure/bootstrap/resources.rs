@@ -109,16 +109,20 @@ struct BoundTemplate {
     template_type: TemplateKind,
 }
 
-/// The complete template owner graph of one captured main generation.
+/// The complete retained Template and Style owner graph of one captured main generation.
 /// Every body name is derived from actual Configuration and ChildObjects
 /// membership plus the schema-owned body route, never from a `.0` suffix
 /// or a version UUID alone. Retain exact owner ancestry for transitions.
-pub struct ExistingTemplateInventory {
+pub struct ExistingResourceInventory {
     templates: BTreeMap<String, BoundTemplate>,
     styles: BTreeMap<String, String>,
+    style_cohort: super::existing_style::Cohort,
 }
 
-impl ExistingTemplateInventory {
+/// Kept as the original template admission entry point.
+pub type ExistingTemplateInventory = ExistingResourceInventory;
+
+impl ExistingResourceInventory {
     pub fn from_effective(
         packed: &BTreeMap<String, Vec<u8>>,
         profile: super::BootstrapProfile,
@@ -154,6 +158,7 @@ impl ExistingTemplateInventory {
         let mut parents = BTreeMap::new();
         let mut template_kinds = BTreeMap::new();
         let mut styles = BTreeMap::new();
+        let mut style_descriptors = BTreeMap::new();
         for (kind, ids) in &facts.children {
             for id in ids {
                 ensure!(
@@ -176,6 +181,21 @@ impl ExistingTemplateInventory {
                 }
                 if kind == StyleLayout::ITEM_KIND {
                     styles.insert(id.clone(), short.to_owned());
+                }
+                let style_kind = match kind.as_str() {
+                    StyleLayout::KIND => Some(StyleLayout::KIND),
+                    StyleLayout::ITEM_KIND => Some(StyleLayout::ITEM_KIND),
+                    _ => None,
+                };
+                if let Some(kind) = style_kind {
+                    style_descriptors.insert(
+                        id.clone(),
+                        super::existing_style::Descriptor {
+                            kind,
+                            name: short.to_owned(),
+                            tree,
+                        },
+                    );
                 }
                 parents.insert(id.clone(), configuration.clone());
                 context.names.add(&names);
@@ -237,19 +257,30 @@ impl ExistingTemplateInventory {
                 "duplicate template body route"
             );
         }
-        Ok(Self { templates, styles })
+        let style_cohort =
+            super::existing_style::Cohort::new(configuration, root, context, style_descriptors);
+        Ok(Self {
+            templates,
+            styles,
+            style_cohort,
+        })
     }
 
     pub fn body_names(&self) -> impl Iterator<Item = &String> {
-        self.templates.keys()
+        self.templates.keys().chain(self.style_cohort.bodies.keys())
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.templates.contains_key(name)
+        self.templates.contains_key(name) || self.style_cohort.bodies.contains_key(name)
     }
 
     pub fn kind(&self, name: &str) -> Option<&'static str> {
-        self.templates.get(name).map(|body| body.kind)
+        self.templates.get(name).map(|body| body.kind).or_else(|| {
+            self.style_cohort
+                .bodies
+                .contains_key(name)
+                .then_some(StyleLayout::KIND)
+        })
     }
 
     /// Only retained identity/type/owner transitions are admitted here. A
@@ -265,6 +296,15 @@ impl ExistingTemplateInventory {
         old: &[u8],
         new: &[u8],
     ) -> Result<()> {
+        if kind == StyleLayout::KIND {
+            return self.style_cohort.validate_transition(
+                &effective.style_cohort,
+                name,
+                suffix,
+                old,
+                new,
+            );
+        }
         let before = self
             .templates
             .get(name)

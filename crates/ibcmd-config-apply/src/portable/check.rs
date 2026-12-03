@@ -329,7 +329,7 @@ impl RowProvider for Provider<'_> {
         };
         // The metadata checker already resolved a known copy-only role. A
         // byte-identical active preimage introduces no new payload to admit.
-        if super::templates::is_template_kind(owner_kind) {
+        if super::templates::is_copy_resource_kind(owner_kind) {
             return self.templates.validate(
                 &self.old,
                 &self.staged,
@@ -518,7 +518,329 @@ mod role_fixture;
 mod template_fixture;
 
 #[cfg(test)]
+#[path = "../../tests/support/styles.rs"]
+mod style_fixture;
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+    use crate::snapshot::StoredTimestamp;
+    fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
+        let stamp = StoredTimestamp::SqlServer("2026-01-01T00:00:00".into());
+        StoredRow {
+            name: name.into(),
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp,
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        }
+    }
+    #[test]
+    fn existing_style_copy_gate_accepts_closed_typed_body() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let style_fixture::StyleStage {
+                packed,
+                body,
+                item,
+                changed,
+            } = style_fixture::style_stage(profile);
+            assert!(packed.contains_key(&item));
+            let active = packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect::<Vec<_>>();
+            let stage = vec![row(&body, changed)];
+            let before =
+                crate::mssql_config_apply::versions::parse_versions(&packed["versions"]).unwrap();
+            let after = crate::mssql_config_apply::versions::parse_versions(
+                &ibcmd_module_blob::patch_versions_blob_bytes(
+                    &packed["versions"],
+                    std::slice::from_ref(&body),
+                    false,
+                )
+                .unwrap()
+                .blob,
+            )
+            .unwrap();
+            let old = Rows::new(&active);
+            let staged = Rows::new(&stage);
+            let effective = old.overlay(&staged, &BTreeSet::new());
+            let provider = Provider {
+                old,
+                staged,
+                effective,
+                roles: RoleInventories::new(profile),
+                templates: super::super::templates::TemplateAdmission::new(
+                    profile, &before, &after,
+                )
+                .unwrap(),
+            };
+            provider.validate_copy_body(&body, "Style", "0").unwrap();
+        }
+    }
+
+    #[test]
+    fn existing_style_body_reference_and_descriptor_cohort_are_closed() {
+        use ibcmd_restructure::configuration_service::inflate_complete_row;
+        use ibcmd_restructure::names::deflate;
+        use ibcmd_restructure_engine::restructure::bootstrap::ExistingResourceInventory;
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let style_fixture::StyleStage {
+                packed,
+                body,
+                item,
+                changed,
+            } = style_fixture::style_stage(profile);
+            let inventory = ExistingResourceInventory::from_effective(&packed, profile).unwrap();
+            let old = &packed[&body];
+            let valid = |from: &[u8], to: &[u8]| {
+                inventory.validate_transition(&inventory, &body, "Style", "0", from, to)
+            };
+            valid(old, &changed).unwrap();
+            let plaintext = String::from_utf8(inflate_complete_row(&changed).unwrap()).unwrap();
+            let other_uuid = body.strip_suffix(".0").unwrap();
+            // A valid UUID is not a declared StyleItem, and a font entry may
+            // not use a declared color identity.
+            let invalid_reference =
+                deflate(plaintext.replace(&item, other_uuid).as_bytes()).unwrap();
+            let wrong_kind = deflate(
+                plaintext
+                    .replace(&format!("{item}}},0,"), &format!("{item}}},1,"))
+                    .as_bytes(),
+            )
+            .unwrap();
+            let mut trailing = changed.clone();
+            trailing.push(0);
+            let mut truncated = changed.clone();
+            truncated.pop();
+            for wrong in [&invalid_reference, &wrong_kind, &trailing, &truncated] {
+                assert!(valid(old, wrong).is_err());
+                assert!(valid(wrong, &changed).is_err());
+            }
+            let opaque = b"previously retained unclassified Style frame";
+            valid(opaque, opaque).unwrap();
+            assert!(
+                inventory
+                    .validate_transition(
+                        &inventory,
+                        &format!("{item}.0"),
+                        "Style",
+                        "0",
+                        old,
+                        &changed
+                    )
+                    .is_err()
+            );
+            assert!(
+                inventory
+                    .validate_transition(&inventory, &body, "Style", "1", old, &changed)
+                    .is_err()
+            );
+            assert!(
+                inventory
+                    .validate_transition(&inventory, &body, "Template", "0", old, &changed)
+                    .is_err()
+            );
+            let plain_item =
+                String::from_utf8(inflate_complete_row(&packed[&item]).unwrap()).unwrap();
+            let mut modified = packed.clone();
+            let changed_descriptor =
+                plain_item.replace("CovStyleColorTomato", "CovStyleColorDifferent");
+            assert_ne!(changed_descriptor, plain_item);
+            modified.insert(item, deflate(changed_descriptor.as_bytes()).unwrap());
+            let altered = ExistingResourceInventory::from_effective(&modified, profile).unwrap();
+            assert!(
+                inventory
+                    .validate_transition(&altered, &body, "Style", "0", old, &changed)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn selected_sql_style_copy_census_and_scope_is_bound() {
+        use super::super::templates::TemplateAdmission;
+        use crate::snapshot::mssql::{SelectedTable, guard_named_rows};
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let style_fixture::StyleStage {
+                packed,
+                body,
+                changed,
+                ..
+            } = style_fixture::style_stage(profile);
+            let active = packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect::<Vec<_>>();
+            let before =
+                crate::mssql_config_apply::versions::parse_versions(&packed["versions"]).unwrap();
+            let after = crate::mssql_config_apply::versions::parse_versions(
+                &ibcmd_module_blob::patch_versions_blob_bytes(
+                    &packed["versions"],
+                    std::slice::from_ref(&body),
+                    false,
+                )
+                .unwrap()
+                .blob,
+            )
+            .unwrap();
+            let cut = changed.len() / 2;
+            let mut a = row(&body, changed[..cut].to_vec());
+            let mut b = row(&body, changed[cut..].to_vec());
+            a.data_size = changed.len() as u64;
+            b.data_size = changed.len() as u64;
+            b.part = 1;
+            let stage = vec![a, b];
+            let admission = TemplateAdmission::new(profile, &before, &after).unwrap();
+            let names = admission.retained_body_names(&active, &stage).unwrap();
+            assert_eq!(names.len(), 2); // Includes the other declared but absent Style body.
+            assert!(names.contains(&body));
+            assert_eq!(
+                admission.required_active_names(&names, &stage),
+                BTreeSet::from([body.clone()])
+            );
+            admission
+                .validate_selected(&active, &stage, &names, true, false)
+                .unwrap();
+            for (rows, allow, history) in [
+                (stage.as_slice(), false, false),
+                (stage.as_slice(), true, true),
+                (&stage[..1], true, false),
+                (&[][..], true, false),
+            ] {
+                assert!(
+                    admission
+                        .validate_selected(&active, rows, &names, allow, history)
+                        .is_err()
+                );
+            }
+            let guard = guard_named_rows(SelectedTable::ConfigSave, &names, &stage).unwrap();
+            assert!(names.iter().all(|name| guard.contains(name)));
+            assert!(guard.contains("HASHBYTES('SHA2_256'") && guard.contains("Creation"));
+            let stale = TemplateAdmission::new(profile, &before, &before).unwrap();
+            assert!(
+                stale
+                    .validate_selected(&active, &stage, &names, true, false)
+                    .is_err()
+            );
+            let retained = [row(&body, packed[&body].clone())];
+            stale
+                .validate_selected(&active, &retained, &names, false, false)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only native receipts; supply IBCMD_EXISTING_STYLE_RECEIPTS (27 old/new, 85 old/new)"]
+    fn frozen_native_style_cohorts() {
+        use ibcmd_restructure_engine::restructure::bootstrap::ExistingResourceInventory;
+        use serde_json::Value;
+        fn load(file: &std::path::Path) -> Value {
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+        }
+        fn streams(snapshot: &Value, table: &str) -> BTreeMap<String, Vec<u8>> {
+            let mut parts = BTreeMap::new();
+            for row in snapshot["services"][table].as_array().unwrap() {
+                let name = row["name"].as_str().unwrap().to_ascii_lowercase();
+                let part = row["part"].as_u64().unwrap();
+                let hex = row["hex"].as_str().unwrap();
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(parts.insert((name, part), bytes).is_none());
+            }
+            let mut result = BTreeMap::<String, Vec<u8>>::new();
+            for ((name, _part), bytes) in parts {
+                result.entry(name).or_default().extend(bytes);
+            }
+            result
+        }
+        let files =
+            std::env::split_paths(&std::env::var_os("IBCMD_EXISTING_STYLE_RECEIPTS").unwrap())
+                .collect::<Vec<_>>();
+        assert_eq!(files.len(), 4);
+        for (profile, pair) in [BootstrapProfile::Platform83, BootstrapProfile::Platform85]
+            .into_iter()
+            .zip(files.chunks_exact(2))
+        {
+            let before = load(&pair[0]);
+            let after = load(&pair[1]);
+            let old = streams(&before, "CONFIG");
+            let new = streams(&after, "CONFIG");
+            let previous = ExistingResourceInventory::from_effective(&old, profile).unwrap();
+            let effective = ExistingResourceInventory::from_effective(&new, profile).unwrap();
+            let changed = previous
+                .body_names()
+                .filter(|name| {
+                    previous.kind(name) == Some("Style") && old.get(*name) != new.get(*name)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(changed.len(), 1);
+            let name = changed[0];
+            previous
+                .validate_transition(&effective, name, "Style", "0", &old[name], &new[name])
+                .unwrap();
+            let old_parameters = streams(&before, "PARAMS");
+            let new_parameters = streams(&after, "PARAMS");
+            let cache = old_parameters
+                .keys()
+                .filter(|name| name.ends_with(".si") || name.as_str() == "dbnames")
+                .collect::<Vec<_>>();
+            assert_eq!(cache.len(), 17);
+            assert!(
+                cache
+                    .iter()
+                    .all(|name| old_parameters[*name] == new_parameters[*name])
+            );
+            let native_tables = |snapshot: &Value| {
+                snapshot["tables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| {
+                        (
+                            t["name"].as_str().unwrap().to_owned(),
+                            t["definition"].clone(),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let old_tables = native_tables(&before);
+            let new_tables = native_tables(&after);
+            assert_eq!(old_tables.len(), 75);
+            assert_eq!(old_tables, new_tables);
+            println!(
+                "native {profile:?}: one typed retained Style transition; 17/17 cache streams and 75/75 table definitions exact"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod template_tests {
+    #[test]
+    fn retained_unmeasured_template_codec_does_not_require_classifying_unchanged_body() {
+        use ibcmd_restructure_engine::restructure::bootstrap::ExistingResourceInventory;
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let template_fixture::TemplateStage { packed, common, .. } =
+                template_fixture::template_stage_variant(profile, "HTMLDocument", None);
+            let graph = ExistingResourceInventory::from_effective(&packed, profile).unwrap();
+            let opaque = &packed[&common];
+            graph
+                .validate_transition(&graph, &common, "CommonTemplate", "0", opaque, opaque)
+                .unwrap();
+            let changed =
+                ibcmd_restructure::names::deflate(b"different unclassified HTML body").unwrap();
+            assert!(
+                graph
+                    .validate_transition(&graph, &common, "CommonTemplate", "0", opaque, &changed)
+                    .is_err()
+            );
+        }
+    }
     use super::*;
     use crate::snapshot::StoredTimestamp;
     fn row(name: &str, bytes: Vec<u8>) -> StoredRow {

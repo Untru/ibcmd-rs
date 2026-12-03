@@ -104,7 +104,7 @@ pub fn plan_change(
     let needs_structural = display.is_none();
     ensure!(
         !changed_templates || (!needs_structural && lifecycle.is_none()),
-        "changed existing Template body cannot mix with an unmeasured structural or lifecycle publication"
+        "changed existing Template or Style body cannot mix with an unmeasured structural or lifecycle publication"
     );
     let eds_required = verdict.stats.eds_service_changes != 0;
     if eds_required {

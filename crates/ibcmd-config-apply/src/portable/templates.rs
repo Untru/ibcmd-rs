@@ -1,11 +1,12 @@
-//! Owner-bound existing Template copy admission shared by the held File/PG
-//! snapshot checker and the SQL selected-input transaction guard.
+//! Owner-bound existing Template and Style copy admission shared by the
+//! held File/PG snapshot checker and the SQL selected-input transaction guard.
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
 use ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix;
 use ibcmd_restructure::service_cache::{COMMON_TEMPLATE_KIND, TEMPLATE_KIND};
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, ExistingTemplateInventory,
+    BootstrapProfile, ExistingResourceInventory,
 };
 use std::{
     cell::{Cell, OnceCell},
@@ -16,13 +17,21 @@ use uuid::Uuid;
 use super::check::{Rows, version_entries};
 use crate::{mssql_config_apply::versions::VersionsRow, snapshot::StoredRow};
 
-pub(super) fn is_template_kind(kind: &str) -> bool {
-    matches!(kind, COMMON_TEMPLATE_KIND | TEMPLATE_KIND)
+pub(super) fn is_copy_resource_kind(kind: &str) -> bool {
+    copy_body_suffix(kind).is_some()
+}
+
+pub(crate) fn copy_body_suffix(kind: &str) -> Option<&'static str> {
+    match kind {
+        StyleLayout::KIND => Some(StyleLayout::SUFFIX),
+        COMMON_TEMPLATE_KIND | TEMPLATE_KIND => body_row_suffix(kind),
+        _ => None,
+    }
 }
 
 struct Graphs {
-    old: ExistingTemplateInventory,
-    effective: ExistingTemplateInventory,
+    old: ExistingResourceInventory,
+    effective: ExistingResourceInventory,
 }
 
 pub(crate) struct TemplateAdmission {
@@ -50,11 +59,11 @@ impl TemplateAdmission {
 
     fn graphs(&self, old: &Rows<'_>, effective: &Rows<'_>) -> Result<&Graphs> {
         if self.graphs.get().is_none() {
-            let old = ExistingTemplateInventory::from_effective(
+            let old = ExistingResourceInventory::from_effective(
                 &old.packed_descriptor_inventory()?,
                 self.profile,
             )?;
-            let effective = ExistingTemplateInventory::from_effective(
+            let effective = ExistingResourceInventory::from_effective(
                 &effective.packed_descriptor_inventory()?,
                 self.profile,
             )?;
@@ -121,7 +130,7 @@ impl TemplateAdmission {
         self.changed.get()
     }
 
-    /// SQL observes the complete declared template body census, including
+    /// SQL observes the complete declared retained resource body census, including
     /// absent staged rows. A field suffix is never enough to enter this set.
     pub(crate) fn retained_body_names(
         &self,
@@ -172,26 +181,26 @@ impl TemplateAdmission {
         let graphs = self.graphs(&old, &effective)?;
         for name in names {
             let Some(kind) = graphs.old.kind(name) else {
-                anyhow::bail!("selected body is not an active declared Template")
+                anyhow::bail!("selected body is not an active declared Template or Style")
             };
-            let Some(suffix) = body_row_suffix(kind) else {
-                anyhow::bail!("selected template has no typed body route")
+            let Some(suffix) = copy_body_suffix(kind) else {
+                anyhow::bail!("selected resource has no typed body route")
             };
             if !staged.contains(name) {
                 ensure!(
                     !self.new_versions.contains_key(name)
                         || self.old_versions.get(name) == self.new_versions.get(name),
-                    "changed template version has no staged body: {name}"
+                    "changed resource version has no staged body: {name}"
                 );
                 continue;
             }
             ensure!(
                 !has_dynamic_history,
-                "existing Template publication with active dynamic history is not measured on this route"
+                "existing Template or Style publication with active dynamic history is not measured on this route"
             );
             ensure!(
                 allow_changed || old.same_payload(&staged, name),
-                "changed existing Template body cannot mix with an unmeasured structural or lifecycle publication"
+                "changed existing Template or Style body cannot mix with an unmeasured structural or lifecycle publication"
             );
             self.validate(&old, &staged, &effective, name, kind, suffix)?;
         }
