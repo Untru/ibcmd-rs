@@ -48,6 +48,12 @@ footer rewriting during apply.
   and stamped/stamped transitions and negative cases on compiled minimal
   Configuration descriptors of both target editions, including `i32` bounds,
   reversed direction, changed identity and malformed structure/representation.
+- `cargo test --locked -p ibcmd-schema -p ibcmd-metadata-model --lib` passed
+  137 and 96 tests, respectively, with the pinned public fixture submodule
+  initialized. `cargo clippy --locked -p ibcmd-apply-check -p ibcmd-schema
+  -p ibcmd-metadata-model --all-targets -- -D warnings` passed. The physical
+  adapter guard passed with the unchanged baseline: the remaining WebSocket
+  client class in the format fillers uses its existing schema-owned identity.
 - A read-only replay linked against the freshly built metadata-model library
   and the production format proof verified 10/10 genuine native root pairs.
   Each entire brace prefix matched, both frames parsed strictly, and the

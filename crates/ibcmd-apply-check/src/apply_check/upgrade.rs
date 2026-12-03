@@ -37,6 +37,7 @@
 use std::sync::OnceLock;
 
 use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, parse_row_strict, serialize};
+use crate::metadata_model::root::WebSocketClientLayout;
 use crate::metadata_model::root::export::{
     UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
 };
@@ -80,7 +81,7 @@ fn fillers() -> &'static [Brace] {
             // Entries of the configuration row's own counted lists.
             Brace::list(vec![Brace::atom("41"), Brace::atom("0")]),
             Brace::list(vec![
-                Brace::atom("a7641777-7813-45c6-96ef-9d51587a6ac6"),
+                Brace::atom(WebSocketClientLayout::FAMILY_UUID),
                 Brace::atom("0"),
             ]),
         ]
@@ -646,8 +647,10 @@ mod tests {
                 "{edition}: accepted incomplete stamp framing"
             );
             let mut changed_identity = next.clone();
-            changed_identity.as_list_mut().unwrap()[1] =
-                tree("{99999999-9999-4999-8999-999999999999}");
+            changed_identity.as_list_mut().unwrap()[1] = tree(&format!(
+                "{{{}}}",
+                crate::metadata_model::root::MODULE_GROUP_CLASS_ID
+            ));
             assert!(prove_trees("Configuration", &first, &changed_identity).is_err());
             // This footer-like fragment is not a native Configuration root.
             assert!(
