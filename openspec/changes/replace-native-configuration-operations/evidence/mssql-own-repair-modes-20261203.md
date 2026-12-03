@@ -61,3 +61,43 @@ checks matching the native oracle and leaving the preimage unchanged.
 All fourteen owned databases were verified and dropped after their final
 snapshots. Remaining actual Status 200 candidate flag cases will be sealed
 from the completed receipts, not inferred from shared dispatch.
+
+## Actual destructive/visibility rejection controls
+
+On independent disposable restored copies of the genuine Status 200 inputs,
+modify one narrowly chosen physical precondition. The repair command must
+refuse without changing any physical row or catalogue entry. A separate
+settled-state control uses a SQL row filter that conceals the configuration
+from the reader; after refusal remove only the lab filter and compare the
+full *unfiltered* physical preimage as well. These are safety controls,
+not assertions that native repair has the same conservative admission.
+
+| Control | Actual rejection reason | 8.3.27 | 8.5.1 |
+|---|---|---:|---:|
+| Unowned additional pending relation | physical catalogue census differs | pass | pass |
+| Modified application value in a pending generated seed | unclassified initial seed row | pass | pass |
+| Additional pending index | pending index inventory not a planned prefix | pass | pass |
+| Changed ordinary core definition | measured native-create catalogue signature differs | pass | pass |
+| Row-level policy concealing Config | unrepresented dependency/physical feature | pass | pass |
+
+All ten cases returned nonzero and the complete raw state and catalogue
+were exactly unchanged. For both row-filter cases the unfiltered preimage
+after removing only the test policy also matched in full. In several SQL
+`THROW` cases the client conservatively reports an unknown transaction
+outcome, rather than claiming rollback without a confirmation; the retained
+independent snapshots establish the actual unchanged result.
+
+Receipts:
+
+- 8.3.27 initial four controls SHA-256
+  `e793361444adfd8e73c5bc05cb8935b4d8cb2ea42b8c1e830fb099754ca8e801`.
+  The fifth setup in that harness failed before the candidate ran (SQL Server
+  batch binding of the newly created test function); it is not counted.
+- 8.3.27 corrected row-filter-only control SHA-256
+  `dda04be49ca2a18ffa5350e34e6cbd39d4b87f21a747c0a0dcdab201dc240666`.
+- 8.5.1 completed five-control matrix SHA-256
+  `cbd74b2eab0ada8ef7894b35a65eb37a01d160e3ce18bd14700f92ba917b36ae`.
+
+All disposable test databases, including the failed setup copy, were
+verified and dropped after their final snapshots. The raw witnesses are
+retained outside the repository.
