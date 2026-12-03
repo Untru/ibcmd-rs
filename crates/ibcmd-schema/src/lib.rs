@@ -19264,6 +19264,21 @@ pub mod metadata_storage_facts {
 /// Shared metadata child record shapes and standard-field registries.
 /// The SQL adapter owns byte parsing; these facts also serve metadata writers.
 pub mod metadata_child_storage_facts {
+    /// Native AdditionalIndexes body and NewGen schema identities.
+    pub const ADDITIONAL_INDEX_CLASS: &str = "4b3b32e1-14f6-4ce8-b4c4-1bc85a74237e";
+    pub const ADDITIONAL_INDEX_FIELD_CLASS: &str = "07c5e7a4-56de-47f1-9895-724a499e8a8c";
+    pub const ADDITIONAL_INDEX_SCHEMA_KEY: &str = "NewGen.AdditionalIndexes";
+    pub const ADDITIONAL_INDEX_TAG: &str = "#";
+    pub const ADDITIONAL_INDEX_VERSION: &str = "1";
+    pub const ADDITIONAL_INDEX_MEMBER_REFERENCE: &str = "0";
+    pub const ADDITIONAL_INDEX_FIELD_KIND: &str = "Fld";
+
+    /// The native storage identity is an ordinal of the table's declared
+    /// additional indexes, not the source object's user-visible name.
+    pub fn additional_index_schema_name(ordinal: usize) -> String {
+        format!("Additional{ordinal}")
+    }
+
     /// Exact owner-family storage elements measured in native CF archives.
     pub fn additional_indexes_body_suffix(owner_kind: &str) -> Option<&'static str> {
         match owner_kind {

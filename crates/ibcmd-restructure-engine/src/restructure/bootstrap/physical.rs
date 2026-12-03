@@ -926,13 +926,14 @@ pub(super) fn build(
             append_external_parameters(&running.names_after, &mut schema, &mut tables)?;
             pending_external_parameters = false;
         }
-        let (object, entry) = create::plan_initial_created(
+        let (object, mut entry) = create::plan_initial_created(
             &running,
             &schema,
             &context,
             item,
             &filter_content.indexes,
         )?;
+        super::additional_indexes::append(staged, &running.names_after, item, &mut entry)?;
         schema.insert_rebuilt(entry);
         tables.extend(object.tables.into_iter().map(|table| table.table));
         if registration_owners.contains(item.uuid.as_str()) {

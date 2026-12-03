@@ -351,7 +351,8 @@ impl IndexEntry {
 // ---------------------------------------------------------------------------
 // A view of one table entry.
 
-/// A read-only view of a table or sub-table entry (14 elements).
+/// A read-only view of a table or sub-table entry and its optional native
+/// new-generation index declarations.
 #[derive(Clone, Copy, Debug)]
 pub struct TableView<'a> {
     items: &'a [Brace],
@@ -360,13 +361,18 @@ pub struct TableView<'a> {
 impl<'a> TableView<'a> {
     pub fn new(node: &'a Brace) -> Result<Self> {
         let items = node.as_list().context("a table entry is not a list")?;
-        if items.len() != 14 {
-            bail!("a table entry has {} elements, expected 14", items.len());
+        if items.len() < 14 {
+            bail!(
+                "a table entry has {} elements, expected a complete core",
+                items.len()
+            );
         }
         if items[0].as_str().is_none() || items[4].as_list().is_none() {
             bail!("a table entry has no name or no fields");
         }
-        Ok(Self { items })
+        let view = Self { items };
+        view.additional_index_names()?;
+        Ok(view)
     }
 
     /// `Reference20`, or `VT155` for a sub-table.
@@ -445,6 +451,61 @@ impl<'a> TableView<'a> {
             .with_context(|| format!("table {}", self.name()))
     }
 
+    /// Native new-generation indexes are logical schema declarations rather
+    /// than the ordinary immediate ordinal SQL/File index list.
+    pub fn additional_index_names(&self) -> Result<Vec<&'a str>> {
+        use ibcmd_schema::metadata_child_storage_facts::ADDITIONAL_INDEX_SCHEMA_KEY;
+        let tail = &self.items[13..];
+        let (count, pairs) = tail
+            .split_first()
+            .context("table property tail is missing")?;
+        let count = unsigned(count, "a table property count")?;
+        ensure!(
+            pairs.len().is_multiple_of(2) && count == (pairs.len() / 2) as u64,
+            "table property count disagrees with its values"
+        );
+        let mut names = Vec::new();
+        for pair in pairs.chunks_exact(2) {
+            ensure!(
+                pair[0].as_str() == Some(ADDITIONAL_INDEX_SCHEMA_KEY),
+                "unclassified table property"
+            );
+            let name = pair[1]
+                .as_str()
+                .context("additional index property is not a string")?;
+            ensure!(
+                !names.contains(&name),
+                "duplicate new-generation index property"
+            );
+            names.push(name);
+        }
+        if !names.is_empty() {
+            let indexes = self.items[6]
+                .as_list()
+                .context("table index list missing")?;
+            for name in &names {
+                let matches: Vec<_> = indexes
+                    .iter()
+                    .skip(1)
+                    .filter_map(Brace::as_list)
+                    .filter(|index| index.first().and_then(Brace::as_str) == Some(*name))
+                    .collect();
+                ensure!(
+                    matches.len() == 1,
+                    "new-generation property lacks unique index declaration"
+                );
+                let [_, _, _, _, _, _, _, generation, deferred] = matches[0] else {
+                    bail!("unclassified new-generation index declaration");
+                };
+                ensure!(
+                    generation.as_atom() == Some("1") && deferred.as_atom() == Some("1"),
+                    "new-generation index flags disagree with property"
+                );
+            }
+        }
+        Ok(names)
+    }
+
     /// The fields named by the table's data-separator list (element 9).
     pub fn separators_a(&self) -> Result<Vec<String>> {
         separator_fields(&self.items[9])
@@ -454,6 +515,65 @@ impl<'a> TableView<'a> {
     pub fn separators_b(&self) -> Result<Vec<String>> {
         separator_fields(&self.items[10])
     }
+}
+
+/// Add the measured new-generation logical declaration to a first-publication
+/// table, leaving immediate table/index creation unchanged. The caller has
+/// resolved source field identities to this table's physical logical fields.
+pub fn append_initial_additional_indexes(table: &mut Brace, fields: &[Vec<String>]) -> Result<()> {
+    use ibcmd_schema::metadata_child_storage_facts::{
+        ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
+    };
+    let view = TableView::new(table)?;
+    ensure!(
+        view.additional_index_names()?.is_empty(),
+        "table already has additional indexes"
+    );
+    let available = view.fields()?;
+    let existing = view.indexes()?;
+    let mut declarations = Vec::new();
+    let mut tail = Vec::new();
+    for (ordinal, keys) in fields.iter().enumerate() {
+        ensure!(!keys.is_empty(), "additional index has no key fields");
+        let mut seen = std::collections::BTreeSet::new();
+        for key in keys {
+            ensure!(
+                seen.insert(key) && available.iter().any(|slot| &slot.name == key),
+                "additional index names an absent or duplicate field: {key}"
+            );
+        }
+        let name = additional_index_schema_name(ordinal + 1);
+        ensure!(
+            !existing.iter().any(|index| index.name == name),
+            "additional index identity collides with a declared index"
+        );
+        let mut declaration = IndexEntry {
+            name: name.clone(),
+            unique: false,
+            fields: keys.clone(),
+            clustered: false,
+        }
+        .to_brace();
+        let [.., generation, deferred] = declaration
+            .as_list_mut()
+            .context("additional index declaration is not a list")?
+            .as_mut_slice()
+        else {
+            unreachable!("index builder provides flags")
+        };
+        *generation = Brace::num(1);
+        *deferred = Brace::num(1);
+        declarations.push(declaration);
+        tail.extend([Brace::str(ADDITIONAL_INDEX_SCHEMA_KEY), Brace::str(name)]);
+    }
+    let items = table.as_list_mut().context("table is not a list")?;
+    let indexes = items[6].as_list_mut().context("table index list missing")?;
+    indexes.extend(declarations);
+    indexes[0] = Brace::atom(indexes.len() - 1);
+    items[13] = Brace::atom(fields.len());
+    items.extend(tail);
+    TableView::new(table)?;
+    Ok(())
 }
 
 /// `{0}` -> nothing; `{1,{{<n>,"<field>"...}}}` -> the names.
@@ -631,6 +751,7 @@ pub use ibcmd_schema::external_data_source as external_data_source_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
 pub use ibcmd_schema::initial_cache_phases;
 pub use ibcmd_schema::integration_service as integration_service_layout;
+pub use ibcmd_schema::metadata_child_storage_facts;
 pub use ibcmd_schema::sequence as sequence_layout;
 mod accumulation;
 pub use accumulation::*;
@@ -2095,6 +2216,7 @@ pub fn declared_indexes_lossless(
     owner: Option<&TableView<'_>>,
 ) -> Result<Vec<IndexDef>> {
     let fields = table.fields()?;
+    let additional = table.additional_index_names()?;
     let mut out = Vec::new();
     match owner {
         None => {
@@ -2104,6 +2226,9 @@ pub fn declared_indexes_lossless(
                 prefix.extend(field_column_names(&fields, &name)?);
             }
             for (position, index) in table.indexes()?.iter().enumerate() {
+                if additional.contains(&index.name.as_str()) {
+                    continue;
+                }
                 let mut columns = prefix.clone();
                 for name in &index.fields {
                     columns.extend(field_column_names(&fields, name)?);
@@ -2125,6 +2250,9 @@ pub fn declared_indexes_lossless(
             }
             let owner_key = format!("_{}_IDRRef", owner.name());
             for (position, index) in table.indexes()?.iter().enumerate() {
+                if additional.contains(&index.name.as_str()) {
+                    continue;
+                }
                 let mut columns = prefix.clone();
                 for name in &index.fields {
                     if name == "ID" {

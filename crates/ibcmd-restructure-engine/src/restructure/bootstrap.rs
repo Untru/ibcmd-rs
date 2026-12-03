@@ -7,6 +7,7 @@
 mod account_charts;
 mod accounting_registers;
 mod accumulation_registers;
+mod additional_indexes;
 mod business_task;
 mod calculation_families;
 mod characteristic_charts;
@@ -1054,6 +1055,12 @@ pub fn plan_with_clock(
                 );
                 // The strict content decoder already validated all members;
                 // physical lowering binds them to the created relations.
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if additional_indexes::handles(kind, suffix) {
+                additional_indexes::validate(owner, staged[name])
+                    .with_context(|| format!("invalid initial additional-index body {name}"))?;
                 asset_rows.push(name.clone());
                 continue;
             }

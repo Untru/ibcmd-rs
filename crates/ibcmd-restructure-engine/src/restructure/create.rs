@@ -384,7 +384,10 @@ fn plan_created_with_filter_indexes(
                         | SourceAssetRole::Help
                 )
             });
-        if !admitted {
+        let initial_additional_index = incremental.is_none()
+            && item.kind == ObjectKind::Catalog
+            && ibcmd_restructure::schema::metadata_child_storage_facts::additional_indexes_body_suffix(kind_name(item.kind)) == Some(suffix);
+        if !admitted && !initial_additional_index {
             bail!(
                 "the new {label} {name} has the file {file}, which is not a module or a help page: not built"
             );
