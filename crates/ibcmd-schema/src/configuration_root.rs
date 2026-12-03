@@ -42,7 +42,14 @@ impl ConfigurationTextPropertiesLayout {
     pub const PROPERTIES_CLASS_PATH: [usize; 2] = [3, 0];
     pub const PROPERTIES_CLASS_ID: &'static str =
         crate::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID;
+    pub const VENDOR: usize = 14;
     pub const VERSION: usize = 15;
+    pub const UPDATE_CATALOG_ADDRESS: usize = 16;
+    pub const SCALARS: [(&'static str, usize); 3] = [
+        ("Vendor", Self::VENDOR),
+        (Self::SOURCE_VERSION, Self::VERSION),
+        ("UpdateCatalogAddress", Self::UPDATE_CATALOG_ADDRESS),
+    ];
     pub const DETAILED_INFORMATION: usize = 4;
     pub const BRIEF_INFORMATION: usize = 5;
     pub const COPYRIGHT: usize = 6;

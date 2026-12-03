@@ -899,11 +899,23 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
                 .map(|role| leaf("xr:Item", role).attr("type", "xr:MDObjectRef")),
         ),
     );
-    push(leaf("Vendor", xml_text(string(item(t, 14)?)?)));
-    push(leaf("Version", xml_text(string(item(t, 15)?)?)));
+    push(leaf(
+        "Vendor",
+        xml_text(string(item(t, ConfigurationTextPropertiesLayout::VENDOR)?)?),
+    ));
+    push(leaf(
+        "Version",
+        xml_text(string(item(
+            t,
+            ConfigurationTextPropertiesLayout::VERSION,
+        )?)?),
+    ));
     push(leaf(
         "UpdateCatalogAddress",
-        xml_text(string(item(t, 16)?)?),
+        xml_text(string(item(
+            t,
+            ConfigurationTextPropertiesLayout::UPDATE_CATALOG_ADDRESS,
+        )?)?),
     ));
     push(leaf("IncludeHelpInContents", include_help_flag(t)?));
     push(leaf("UseManagedFormInOrdinaryApplication", flag(t, 28)?));

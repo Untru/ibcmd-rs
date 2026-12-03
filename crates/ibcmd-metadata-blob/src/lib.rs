@@ -6706,7 +6706,9 @@ fn patch_configuration_source_metadata(
                 .any(|child| RoleRightsXml::EXTENSION_MARKERS.contains(&child.name.as_str()))
         })
         .zip(source.child(Roles::SOURCE_PROPERTY));
-    if version.is_none()
+    if !Layout::SCALARS
+        .iter()
+        .any(|(name, _)| source.child(name).is_some())
         && default_roles.is_none()
         && !Layout::LOCALIZED
             .iter()
@@ -6731,7 +6733,7 @@ fn patch_configuration_source_metadata(
         .context("configuration properties is not a tuple")?;
     let marker = fields.first().and_then(Brace::as_atom);
     let text_layout = class_matches && marker.is_some_and(|tag| Layout::accepts(tag, fields.len()));
-    if let Some(version) = version {
+    if let Some(version) = version.filter(|_| !text_layout) {
         if !marker.is_some_and(Layout::accepts_version_tag) {
             anyhow::bail!(
                 "configuration properties tuple {:?} has no evidenced Version slot",
@@ -6749,6 +6751,25 @@ fn patch_configuration_source_metadata(
     // Older/unmeasured tuple shapes keep their previous header/Version-only
     // behavior; strict public readback refuses any unsupported property edit.
     if text_layout {
+        for (name, slot) in Layout::SCALARS {
+            let mut values = source.children_named(name);
+            if let Some(value) = values.next() {
+                anyhow::ensure!(
+                    values.next().is_none() && value.children.is_empty(),
+                    "configuration {name} is not one scalar string"
+                );
+                let stored = fields
+                    .get_mut(slot)
+                    .with_context(|| format!("configuration {name} slot is missing"))?;
+                anyhow::ensure!(
+                    stored.as_str().is_some(),
+                    "configuration {name} slot is not a string"
+                );
+                if stored.as_str() != Some(value.text.as_str()) {
+                    *stored = Brace::str(&value.text);
+                }
+            }
+        }
         for (name, slot) in Layout::LOCALIZED {
             if let Some(source) = source.child(name) {
                 let stored = fields

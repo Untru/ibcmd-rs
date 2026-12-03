@@ -122,7 +122,7 @@ pub(super) fn compare(
     Ok(true)
 }
 
-/// The Configuration root additionally owns five measured localized
+/// The Configuration root additionally owns measured localized and scalar
 /// descriptive properties. The decoder has already bound the complete
 /// root envelope and its unsigned/retained footer. Follow only the exact
 /// schema path to those fields, compare every other field by the previous
@@ -171,6 +171,10 @@ fn compare_configuration_text(
         if TextLayout::LOCALIZED.iter().any(|(_, slot)| *slot == index) {
             validate_counted_localized_strings(left)?;
             validate_counted_localized_strings(right)?;
+        } else if TextLayout::SCALARS.iter().any(|(_, slot)| *slot == index) {
+            if left.as_str().is_none() || right.as_str().is_none() {
+                return Ok(false);
+            }
         } else if !compare(left, right, changed)? {
             return Ok(false);
         }
