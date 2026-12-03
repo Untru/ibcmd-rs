@@ -1,7 +1,7 @@
 //! Source-input equivalence for measured Designer form defaults. Only the
 //! expected input is completed; a writer's missing or incorrect value fails.
 use crate::source_comparison::documents_equal;
-use crate::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
+use crate::{AttributeKind, LexicalPolicy, QName, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     e.children().iter().filter_map(|n| {
@@ -128,6 +128,198 @@ fn namespace(e: &XmlElement) -> Option<&str> {
         _ => None,
     })
 }
+
+/// The two XML spellings accepted by the measured sparse-empty managed-form
+/// writer. No other properties, attributes or child nodes are inferred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SparseFormEdition {
+    V2_20,
+    V2_21,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SparseEmptyForm {
+    pub edition: SparseFormEdition,
+    /// Native export spells the otherwise empty form with `<Attributes/>`.
+    pub canonical_attributes: bool,
+}
+
+/// A fully shape-checked native sparse form. The entire document must be
+/// free of any form data; unused namespace declarations do not describe a
+/// property. Explicit root properties, children, or unknown attributes stay
+/// in the normal writer and strict verification paths.
+pub fn sparse_empty_form(source: &[u8]) -> Option<SparseEmptyForm> {
+    let document = XmlReader::from_slice(source).ok()?;
+    let root = document.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
+        || root
+            .attributes()
+            .iter()
+            .any(|a| matches!(a.kind(), AttributeKind::Ordinary(n) if n.raw() != "version"))
+    {
+        return None;
+    }
+    let edition = match attr(root, "version")? {
+        "2.20" => SparseFormEdition::V2_20,
+        "2.21" => SparseFormEdition::V2_21,
+        _ => return None,
+    };
+    let whitespace =
+        |node: &XmlNode| matches!(node, XmlNode::Text(t) if t.value().trim().is_empty());
+    let mut attributes = false;
+    for node in root.children() {
+        if whitespace(node) {
+            continue;
+        }
+        if let XmlNode::Element(e) = node
+            && !attributes
+            && e.name().raw() == "Attributes"
+            && e.attributes().is_empty()
+            && e.children().iter().all(whitespace)
+        {
+            attributes = true;
+        } else {
+            return None;
+        }
+    }
+    Some(SparseEmptyForm {
+        edition,
+        canonical_attributes: attributes,
+    })
+}
+
+/// Require the native canonical sparse export, not arbitrary omitted fields.
+pub fn sparse_empty_form_input_equal(expected: &[u8], actual: &[u8]) -> bool {
+    let (Some(expected), Some(actual)) = (sparse_empty_form(expected), sparse_empty_form(actual))
+    else {
+        return false;
+    };
+    actual.canonical_attributes && expected.edition == actual.edition
+}
+
+/// Complete the two independently measured compact root descriptors. An
+/// explicit property, even an invalid or empty value, is never rewritten.
+/// This only accepts the observed complete compact inventories; it does not
+/// infer defaults for partially specified, adopted or differently namespaced
+/// descriptors. The lossless writer preserves all original source lexemes.
+pub fn normalize_compact_metadata(source: &[u8]) -> Option<Vec<u8>> {
+    use ibcmd_schema::metadata_source_defaults as defaults;
+    let document = XmlReader::from_slice(source).ok()?;
+    let root = document.root();
+    if root.name().raw() != "MetaDataObject"
+        || namespace(root) != Some("http://v8.1c.ru/8.3/MDClasses")
+        || !matches!(attr(root, "version"), Some("2.20" | "2.21"))
+    {
+        return None;
+    }
+    let mut roots = elements(root);
+    let object = roots.next()?;
+    if roots.next().is_some() || namespace(object).is_some() {
+        return None;
+    }
+    let kind = object.name().raw();
+    let (compact, omitted) = match kind {
+        "CommonModule" => (
+            defaults::COMMON_MODULE_COMPACT_PROPERTIES,
+            defaults::COMMON_MODULE_DEFAULTS,
+        ),
+        "Document" => (
+            defaults::DOCUMENT_COMPACT_PROPERTIES,
+            defaults::DOCUMENT_DEFAULTS,
+        ),
+        _ => return None,
+    };
+    // The observed shapes are main-configuration roots, not extension
+    // adoption descriptors. A compact Document has empty ChildObjects.
+    let object_fields = elements(object).map(|e| e.name().raw()).collect::<Vec<_>>();
+    if elements(object).any(|e| namespace(e).is_some()) {
+        return None;
+    }
+    if (kind == "CommonModule" && object_fields != ["Properties"])
+        || (kind == "Document" && object_fields != ["InternalInfo", "Properties", "ChildObjects"])
+    {
+        return None;
+    }
+    if kind == "Document" {
+        let children = elements(object).find(|e| e.name().raw() == "ChildObjects")?;
+        if !children.attributes().is_empty() || elements(children).next().is_some() {
+            return None;
+        }
+    }
+    let properties = elements(object).find(|e| e.name().raw() == "Properties")?;
+    if !properties.attributes().is_empty() || elements(properties).any(|e| namespace(e).is_some()) {
+        return None;
+    }
+    let names = elements(properties)
+        .map(|e| e.name().raw())
+        .collect::<Vec<_>>();
+    if names.len() != compact.len() || !compact.iter().all(|name| names.contains(name)) {
+        return None;
+    }
+    if kind == "CommonModule" && scalar(properties, "Server") != Some("true") {
+        return None;
+    }
+    let name = scalar(properties, "Name").filter(|s| !s.is_empty())?;
+    let mut completed = properties.children().to_vec();
+    for &(property, value) in omitted {
+        let children = if value.is_empty() {
+            vec![]
+        } else {
+            vec![XmlNode::text(value)]
+        };
+        completed.push(XmlNode::Element(XmlElement::with_parts(
+            QName::new(property).expect("schema property name"),
+            vec![],
+            children,
+        )));
+    }
+    if kind == "Document" {
+        // The native default input field refers to this very document; its
+        // name is never taken from the candidate's rendered result.
+        if !root.attributes().iter().any(|a| {
+            matches!(a.kind(), AttributeKind::Namespace(Some(prefix)) if prefix == "xr")
+                && a.value() == "http://v8.1c.ru/8.3/xcf/readable"
+        }) {
+            return None;
+        }
+        let field = XmlElement::with_parts(
+            QName::new("xr:Field").expect("schema field name"),
+            vec![],
+            vec![XmlNode::text(format!(
+                "Document.{name}.{}",
+                defaults::DOCUMENT_DEFAULT_INPUT_FIELD
+            ))],
+        );
+        completed.push(XmlNode::Element(XmlElement::with_parts(
+            QName::new("InputByString").expect("schema property name"),
+            vec![],
+            vec![XmlNode::Element(field)],
+        )));
+    }
+    let replace = |parent: &XmlElement, child: &XmlElement, expanded: XmlElement| {
+        parent.with_children(
+            parent
+                .children()
+                .iter()
+                .map(|node| match node {
+                    XmlNode::Element(e) if std::ptr::eq(e, child) => {
+                        XmlNode::Element(expanded.clone())
+                    }
+                    _ => node.clone(),
+                })
+                .collect(),
+        )
+    };
+    let expanded = replace(object, properties, properties.with_children(completed));
+    let expanded = replace(root, object, expanded);
+    XmlWriter::to_vec_with_policy(
+        &document.with_root(expanded),
+        LexicalPolicy::Preserve,
+        ibcmd_core::source_policy::SourceOperationPolicy::Source,
+    )
+    .ok()
+}
 fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
     let (Ok(expected), Ok(actual)) = (
         XmlReader::from_slice(expected),
@@ -175,6 +367,60 @@ pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_form_comparison_requires_complete_empty_shape_and_canonical_attributes() {
+        let compact = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"/>"#;
+        let canonical = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><Attributes/></Form>";
+        assert!(sparse_empty_form_input_equal(compact, canonical.as_bytes()));
+        assert!(!sparse_empty_form_input_equal(compact, compact));
+        for changed in [
+            canonical.replace("2.20", "2.21"),
+            canonical.replace(
+                "<Attributes/>",
+                "<Attributes><Attribute name='Value' id='1'/></Attributes>",
+            ),
+            canonical.replace("<Attributes/>", "<Attributes/><Enabled>false</Enabled>"),
+            canonical.replace("<Attributes/>", "<Attributes/><Attributes/>"),
+            canonical.replace("<Attributes/>", "<Attributes xmlns='urn:foreign'/>"),
+            canonical.replace("version='2.20'", "version='2.20' unknown='true'"),
+        ] {
+            assert!(
+                !sparse_empty_form_input_equal(compact, changed.as_bytes()),
+                "{changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_metadata_adds_only_known_omissions_and_keeps_original_lexemes() {
+        let compact = concat!(
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'>",
+            "<CommonModule uuid='33333333-3333-3333-3333-333333333333'>",
+            "<Properties><Name>M</Name><Synonym/><Comment>one\r\ntwo&#13;three</Comment>",
+            "<Server>true</Server></Properties></CommonModule></MetaDataObject>"
+        );
+        let completed =
+            String::from_utf8(normalize_compact_metadata(compact.as_bytes()).unwrap()).unwrap();
+        assert!(completed.contains("<Comment>one\r\ntwo&#13;three</Comment>"));
+        assert!(completed.contains("<ClientOrdinaryApplication>true</ClientOrdinaryApplication>"));
+        assert!(completed.contains("<ReturnValuesReuse>DontUse</ReturnValuesReuse>"));
+        for changed in [
+            compact.replace("<Server>true</Server>", "<Server>maybe</Server>"),
+            compact.replace(
+                "<Server>true</Server>",
+                "<Server>true</Server><ReturnValuesReuse/>",
+            ),
+            compact.replace(
+                "<Server>true</Server>",
+                "<Server>true</Server><Unknown>false</Unknown>",
+            ),
+            compact.replace("<Name>M</Name>", "<Name>M</Name><Name>D</Name>"),
+            compact.replace("<Comment>", "<Comment xmlns='urn:foreign'>"),
+        ] {
+            assert!(normalize_compact_metadata(changed.as_bytes()).is_none());
+        }
+    }
     #[test]
     fn known_source_omissions_require_the_exact_rendered_values() {
         let wrap = |body: &str| {

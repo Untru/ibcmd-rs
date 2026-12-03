@@ -8745,6 +8745,20 @@ pub fn format_root_layout(root: &NativeRootLayout<'_>) -> String {
     )
 }
 
+/// A measured sparse root has no AutoCommandBar, no child items and no own
+/// property overrides. Its physical layout is the same default head and tail
+/// as a regular root, with an absent command-bar flag instead of a dummy bar.
+pub fn format_sparse_empty_form_body(empty_settings: &str) -> Option<String> {
+    let head = format_root_head(&NativeRootHead::default())?;
+    let tail = format_root_tail(&NativeRootTail::default())?;
+    // No keyed properties, handlers, excluded commands, root bar, children,
+    // attributes, sub-tables, parameters, commands or command interfaces.
+    let root = format!("{{{head},0,{{0,1,0}},{{0}},0,0,{tail}}}");
+    Some(format!(
+        "{{4,{root},\"\",{{4,0,0,0,{empty_settings}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0}}"
+    ))
+}
+
 /// The `{5,…}` record of a table's search string, view status or search
 /// control addition.
 ///

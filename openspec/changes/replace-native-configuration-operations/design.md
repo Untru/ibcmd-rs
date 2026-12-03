@@ -41,6 +41,18 @@ layout. General table/schema mutations must later join the same private
 generation and its final verification; publishing them in separate calls
 would reintroduce the mixed-generation failure this increment removes.
 
+An exact SQL Server build may have only first-publication evidence. For
+8.5.1.1529 the separately declared initial-only capability checks its own
+storage fingerprints and permits bootstrap or an empty-stage no-op; an
+existing configuration with a nonempty stage still requires the broader
+exclusive apply capability. See [native measurement](evidence/initial-mssql-851529-20261203.md).
+
+The XML stage compiler and verification share the exact compact root source
+defaults for the independently observed CommonModule and Document shapes.
+Only omitted fields in those complete shapes are synthesized; explicit or
+unmeasured input remains intact for strict checking. See
+[compact metadata defaults](evidence/compact-metadata-defaults-20261203.md).
+
 ## First increment: one File publication for multiple tables
 
 Extend `WriteSession` with `replace_tables` and `replace_tables_guarded`.

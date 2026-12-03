@@ -27,6 +27,27 @@ platform executable. An empty stage SHALL return success without mutation.
 - **AND** it reads actual records under validated native field descriptions
 - **AND** it preserves the complete file and the previous recovery copy
 
+### Requirement: Exact MSSQL first-publication profile
+
+The SQL-only apply SHALL admit the evidenced exact 8.5.1.1529 storage profile
+for first publication and a subsequent empty-stage no-op, after verifying the
+live layout and identity fingerprints. It SHALL NOT treat that build as
+8.5.1.1150 or enable unmeasured activation, dynamic apply, extension writes or
+nonempty incremental publication.
+
+#### Scenario: First publication and repeat on the exact build
+
+- **GIVEN** an empty own-created MSSQL infobase and a supported complete stage on 8.5.1.1529
+- **WHEN** its declared storage fingerprints and the portable first-publication plan verify
+- **THEN** apply uses the evidenced 8.5 schema plan without native discovery
+- **AND** an empty-stage repeat returns success without publication
+
+#### Scenario: An unmeasured subsequent update
+
+- **GIVEN** a nonempty active configuration and nonempty stage on 8.5.1.1529
+- **WHEN** exclusive apply is requested
+- **THEN** it refuses before writing an incremental plan
+
 ### Requirement: Generate first-configuration service state
 
 First application SHALL produce a backend-independent plan containing the
@@ -66,6 +87,13 @@ changes as one verified operation without invoking native ibcmd.
 - **THEN** it SHALL be retained exactly and its registry, declared form-type property and localized extended presentation and explanation SHALL be generated as in native first publication
 - **AND** the absence of a body SHALL not cause an invented bundle or rejection of a valid descriptor
 - **AND** the form body validation for a present managed body SHALL remain strict; an unrepresented present ordinary body SHALL fail before publication until its physical contract is implemented.
+
+#### Scenario: Present native sparse empty managed form
+
+- **GIVEN** an admitted managed form with an empty root or the native empty Attributes container, no module and no item assets
+- **WHEN** its source is compiled for either measured stored layout
+- **THEN** the compiler SHALL reproduce the complete native sparse body with no artificial root command bar
+- **AND** strict staged verification SHALL require the canonical empty Attributes container and the same XML edition rather than accepting arbitrary missing form properties.
 
 #### Scenario: Initial Sequence recorder and boundary relations
 
