@@ -305,7 +305,10 @@ pub(super) fn build(
                     owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
                 }) || exchange_plans
                     .iter()
-                    .any(|owner| attribute.applies_to(&owner.facts.uuid)));
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid))
+                    || journals
+                        .iter()
+                        .any(|owner| attribute.applies_to(&owner.header.uuid)));
             let sequence_index = attribute.indexing != 0
                 && sequences
                     .iter()

@@ -768,6 +768,11 @@ pub fn document_journal_entry(
         document_journal_layout::ColumnIndex,
         Option<u64>,
     )],
+    shared_columns: &[(
+        FieldEntry,
+        document_journal_layout::ColumnIndex,
+        Option<u64>,
+    )],
 ) -> Result<Brace> {
     use document_journal_layout::{self as l, ColumnIndex};
     anyhow::ensure!(
@@ -790,20 +795,22 @@ pub fn document_journal_entry(
         FieldEntry::new("Number", false, number_types),
     ];
     let date_keys = ["Date_Time", "Document", "Marked"];
+    // Only own columns extend the date order. Shared indexed fields use
+    // the same own-column extras but never contribute their own keys to it.
+    let own_extras = columns
+        .iter()
+        .filter(|(_, mode, _)| *mode == ColumnIndex::AdditionalOrder)
+        .map(|(field, _, _)| field.name.as_str())
+        .collect::<Vec<_>>();
     let date_order = date_keys
         .into_iter()
-        .chain(
-            columns
-                .iter()
-                .filter(|(_, mode, _)| *mode == ColumnIndex::AdditionalOrder)
-                .map(|(field, _, _)| field.name.as_str()),
-        )
+        .chain(own_extras.iter().copied())
         .collect::<Vec<_>>();
     let mut indexes = vec![
         declared_index_brace(l::BY_DOCUMENT, true, true, &["Document"]),
         declared_index_brace(l::BY_DOCUMENT_DATE, true, false, &date_order),
     ];
-    for (field, mode, index) in columns {
+    for (field, mode, index) in columns.iter().chain(shared_columns) {
         fields.push(field.clone());
         match (mode, index) {
             (ColumnIndex::None, None) => {}
@@ -816,6 +823,12 @@ pub fn document_journal_entry(
             (ColumnIndex::AdditionalOrder, Some(id)) => {
                 let keys = std::iter::once(field.name.as_str())
                     .chain(date_keys)
+                    .chain(
+                        own_extras
+                            .iter()
+                            .copied()
+                            .filter(|name| *name != field.name.as_str()),
+                    )
                     .collect::<Vec<_>>();
                 indexes.push(declared_index_brace(
                     &format!("{}{id}", l::BY_FIELD),

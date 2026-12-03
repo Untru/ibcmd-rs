@@ -354,8 +354,20 @@ Unreferenced managed forms share the existing complete owner/form graph and
 bundle validator. Native 8.5 embedded additions use a distinct revision 6
 frame: the revision 5 members followed by one quoted source-addition link.
 Validate that exact additional member and all embedded roles, not an open
-record length range. Unindexed applicable common attributes reuse their
-physical field numbers, as measured on the full combined configuration.
+record length range. Applicable common attributes share their global Fld and
+ByField identities with documents, allocating a missing journal-only shared
+field before indexes and its ByField after own indexes. Own additional-order
+columns enter the date index and one another's additional-order indexes;
+shared indexed fields never enter those extras, but their own additional-
+order index includes every own additional-order column. A journal column
+or common field is nullable when any registered document lacks the mapped
+attribute. Merge finite string qualifiers by maximum length and variable
+mode if any contributor is variable, numeric qualifiers by maximum integer
+and fractional capacity and broadest sign, and distinct date fractions to
+the full datetime domain. Document number strings retain their maximum
+fixed width when every registered document uses fixed numbers. The finite/unlimited string pair fails native
+import; unrepresented qualifier combinations and unindexable LOB keys fail
+before publication.
 
 ### Initial nonpersistent Report and DataProcessor objects
 

@@ -135,8 +135,8 @@ pub fn type_pattern_items(
 }
 
 /// Combine complete stored patterns in the same type-id order used by the XML
-/// compiler. A primitive with competing qualifiers needs its own verified
-/// qualifier merge rule; it cannot be emitted twice in a physical field.
+/// compiler. Merge the measured competing primitive qualifiers; do not emit
+/// two incompatible instances of one primitive in a physical field.
 pub fn union_exact_patterns(patterns: &[Brace]) -> Result<Brace> {
     let mut keyed: Vec<(String, Brace)> = Vec::new();
     let mut positions = std::collections::BTreeMap::<(String, String), usize>::new();
@@ -172,7 +172,7 @@ pub fn union_exact_patterns(patterns: &[Brace]) -> Result<Brace> {
             );
             if let Some(&at) = positions.get(&identity) {
                 if keyed[at].1 != *item {
-                    bail!("type union has competing primitive qualifiers");
+                    keyed[at].1 = merge_union_qualifiers(&identity.0, &keyed[at].1, item)?;
                 }
             } else {
                 positions.insert(identity, keyed.len());
@@ -189,6 +189,82 @@ pub fn union_exact_patterns(patterns: &[Brace]) -> Result<Brace> {
             .chain(keyed.into_iter().map(|(_, item)| item))
             .collect(),
     ))
+}
+
+/// Native journal columns compose finite strings by maximum length and
+/// broadest allowed length, finite numbers by integer/fractional capacity
+/// and sign domain, and distinct date fractions as full datetime. Other
+/// competing forms require their own measured contract.
+fn merge_union_qualifiers(tag: &str, left: &Brace, right: &Brace) -> Result<Brace> {
+    use ibcmd_schema::document_journal::ColumnQualifier;
+    let incompatible = || anyhow!("type union has competing primitive qualifiers");
+    let flag = |node: &Brace| match node.as_atom()?.parse::<u8>().ok()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    match ColumnQualifier::from_tag(tag).ok_or_else(incompatible)? {
+        ColumnQualifier::String => {
+            let finite = |item: &Brace| {
+                let [_, length, mode] = item.as_list()? else {
+                    return None;
+                };
+                let length = length.as_atom()?.parse::<u32>().ok()?;
+                (length > 0 && length <= 0x7fff_ffff).then_some((length, flag(mode)?))
+            };
+            let (left_length, left_variable) = finite(left).ok_or_else(incompatible)?;
+            let (right_length, right_variable) = finite(right).ok_or_else(incompatible)?;
+            // A finite/unlimited pair is incompatible at native XML import;
+            // do not widen it to an unlimited column.
+            Ok(brace_list![
+                Brace::str("S"),
+                Brace::atom(left_length.max(right_length)),
+                Brace::flag(left_variable || right_variable)
+            ])
+        }
+        ColumnQualifier::Number => {
+            let finite = |item: &Brace| {
+                let [_, digits, fraction, sign] = item.as_list()? else {
+                    return None;
+                };
+                let digits = digits.as_atom()?.parse::<u32>().ok()?;
+                let fraction = fraction.as_atom()?.parse::<u32>().ok()?;
+                (digits > 0 && digits <= 38 && fraction <= digits).then_some((
+                    digits.checked_sub(fraction)?,
+                    fraction,
+                    flag(sign)?,
+                ))
+            };
+            let (left_integer, left_fraction, left_sign) = finite(left).ok_or_else(incompatible)?;
+            let (right_integer, right_fraction, right_sign) =
+                finite(right).ok_or_else(incompatible)?;
+            let fraction = left_fraction.max(right_fraction);
+            let digits = left_integer.max(right_integer) + fraction;
+            if digits > 38 {
+                bail!("type union numeric precision exceeds physical capacity");
+            }
+            Ok(brace_list![
+                Brace::str("N"),
+                Brace::atom(digits),
+                Brace::atom(fraction),
+                Brace::flag(left_sign && right_sign)
+            ])
+        }
+        ColumnQualifier::Date => {
+            let valid = |item: &Brace| match item.as_list() {
+                Some([_]) => true,
+                Some([_, fraction]) => fraction
+                    .as_str()
+                    .is_some_and(ColumnQualifier::valid_date_fraction),
+                _ => false,
+            };
+            if valid(left) && valid(right) {
+                Ok(brace_list![Brace::str("D")])
+            } else {
+                Err(incompatible())
+            }
+        }
+    }
 }
 
 fn type_id_item(id: String) -> (String, Brace) {
@@ -919,11 +995,9 @@ pub(crate) mod tests {
             result,
             super::super::brace::parse_row(br#"{"Pattern",{"B"},{"S",12,1}}"#).unwrap()
         );
-        assert!(
-            union_exact_patterns(&[string(12), string(20)])
-                .unwrap_err()
-                .to_string()
-                .contains("competing primitive qualifiers")
+        assert_eq!(
+            union_exact_patterns(&[string(12), string(20)]).unwrap(),
+            string(20)
         );
         let equal_sort_key = pattern(Brace::List(vec![Brace::str("#"), Brace::atom(BOOLEAN_KEY)]));
         assert_eq!(
@@ -933,6 +1007,61 @@ pub(crate) mod tests {
                 .unwrap()
                 .len(),
             3
+        );
+    }
+
+    #[test]
+    fn journal_column_pattern_union_merges_measured_qualifiers() {
+        let parse = |value: &[u8]| super::super::brace::parse_row(value).unwrap();
+        for (left, right, expected) in [
+            (
+                br#"{"Pattern",{"S",12,1}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,1}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"S",12,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"N",8,2,0}}"#.as_slice(),
+                br#"{"Pattern",{"N",10,0,1}}"#.as_slice(),
+                br#"{"Pattern",{"N",12,2,0}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"D","D"}}"#.as_slice(),
+                br#"{"Pattern",{"D","T"}}"#.as_slice(),
+                br#"{"Pattern",{"D"}}"#.as_slice(),
+            ),
+        ] {
+            let expected = parse(expected);
+            assert_eq!(
+                union_exact_patterns(&[parse(left), parse(right)]).unwrap(),
+                expected
+            );
+            assert_eq!(
+                union_exact_patterns(&[parse(right), parse(left)]).unwrap(),
+                expected
+            );
+        }
+        // Native rejects a finite/unlimited pair at XML import on both profiles.
+        assert!(
+            union_exact_patterns(&[
+                parse(br#"{"Pattern",{"S"}}"#),
+                parse(br#"{"Pattern",{"S",20,0}}"#),
+            ])
+            .is_err()
+        );
+        // Binary qualifier composition is not inferred from the string rule.
+        assert!(
+            union_exact_patterns(&[
+                parse(br#"{"Pattern",{"R",10,1}}"#),
+                parse(br#"{"Pattern",{"R",20,1}}"#),
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("competing primitive qualifiers")
         );
     }
 

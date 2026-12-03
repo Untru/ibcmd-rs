@@ -296,10 +296,8 @@ impl Journal {
             running.allocate(&column.header.uuid, "Fld")?;
         }
         for attribute in common.applying(&self.header.uuid) {
-            ensure!(
-                attribute.indexing == 0,
-                "indexed DocumentJournal common attribute is not yet measured"
-            );
+            l::ColumnIndex::from_stored(attribute.indexing)
+                .context("unknown DocumentJournal common attribute indexing")?;
             if running
                 .names_after
                 .number_of(&attribute.uuid, "Fld")
@@ -311,6 +309,16 @@ impl Journal {
         for column in &self.columns {
             if column.indexing != l::ColumnIndex::None {
                 running.allocate(&column.header.uuid, l::BY_FIELD)?;
+            }
+        }
+        for attribute in common.applying(&self.header.uuid) {
+            if attribute.indexing != 0
+                && running
+                    .names_after
+                    .number_of(&attribute.uuid, l::BY_FIELD)
+                    .is_none()
+            {
+                running.allocate(&attribute.uuid, l::BY_FIELD)?;
             }
         }
         Ok(())
@@ -367,7 +375,11 @@ impl Journal {
                 .number_of(&column.header.uuid, "Fld")
                 .context("DocumentJournal column number missing")?;
             let types = attribute_pattern_types(&column.header.name, &pattern, refs)?;
-            let field = FieldEntry::new(&format!("Fld{field_number}"), false, types);
+            let field = FieldEntry::new(
+                &format!("Fld{field_number}"),
+                members.len() != registered.len(),
+                types,
+            );
             let index = (column.indexing != l::ColumnIndex::None)
                 .then(|| {
                     names
@@ -385,20 +397,36 @@ impl Journal {
             columns.push((field, column.indexing, index));
             patterns.push((column.header.uuid.clone(), pattern));
         }
+        let mut shared_columns = Vec::new();
         for attribute in context.common.applying(&self.header.uuid) {
-            ensure!(
-                attribute.indexing == 0,
-                "indexed DocumentJournal common attribute is not yet measured"
-            );
+            let indexing = l::ColumnIndex::from_stored(attribute.indexing)
+                .context("unknown DocumentJournal common attribute indexing")?;
             let number = names
                 .number_of(&attribute.uuid, "Fld")
                 .context("DocumentJournal shared field number missing")?;
             let types = attribute_pattern_types(&attribute.name, &attribute.pattern, refs)?;
-            columns.push((
-                FieldEntry::new(&format!("Fld{number}"), false, types),
-                l::ColumnIndex::None,
-                None,
-            ));
+            let field = FieldEntry::new(
+                &format!("Fld{number}"),
+                registered
+                    .iter()
+                    .any(|document| !attribute.applies_to(&document.uuid)),
+                types,
+            );
+            let index = (indexing != l::ColumnIndex::None)
+                .then(|| {
+                    names
+                        .number_of(&attribute.uuid, l::BY_FIELD)
+                        .context("DocumentJournal shared field index missing")
+                })
+                .transpose()?;
+            if index.is_some() {
+                verify_index_key(
+                    &field,
+                    &attribute.name,
+                    "DocumentJournal indexed shared field",
+                )?;
+            }
+            shared_columns.push((field, indexing, index));
         }
         let entry = document_journal_entry(
             names
@@ -407,6 +435,7 @@ impl Journal {
             &docs,
             types,
             &columns,
+            &shared_columns,
         )?;
         tables.extend(physical_tables(&TableView::new(&entry)?)?);
         schema.append_initial(entry)?;
@@ -425,7 +454,14 @@ fn number_types(registered: &[&Created]) -> Result<Vec<TypeEntry>> {
         );
         match document.facts.number("NumberType")? {
             0 => numeric = numeric.max(length),
-            1 => strings.push((length, document.facts.number("NumberAllowedLength")? == 1)),
+            1 => {
+                let variable = match document.facts.number("NumberAllowedLength")? {
+                    0 => false,
+                    1 => true,
+                    _ => anyhow::bail!("unmeasured DocumentJournal document number length mode"),
+                };
+                strings.push((length, variable));
+            }
             _ => anyhow::bail!("unmeasured DocumentJournal document number type"),
         }
     }
@@ -437,9 +473,10 @@ fn number_types(registered: &[&Created]) -> Result<Vec<TypeEntry>> {
         result.push(TypeEntry::new("N", numeric, 0, "", 0));
     }
     if let Some(length) = strings.iter().map(|(length, _)| *length).max() {
-        let variable = strings
-            .iter()
-            .any(|(n, variable)| *variable || *n != length);
+        // Different fixed widths retain the largest fixed domain, as in
+        // ordinary finite journal column strings. Only a variable contributor
+        // makes Number variable.
+        let variable = strings.iter().any(|(_, variable)| *variable);
         result.push(TypeEntry::new(
             "S",
             if variable {
