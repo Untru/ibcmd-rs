@@ -180,7 +180,11 @@ fn read_published(
     let stored_names = config.keys().cloned().collect();
     if stored_only {
         return Ok((
-            super::file_infobase::publish(config, &BTreeSet::new(), || Ok(BTreeMap::new()))?,
+            OfflineRows::from_memory(
+                config
+                    .into_iter()
+                    .map(|(name, bytes)| (name, Arc::new(bytes))),
+            ),
             stored_names,
         ));
     }

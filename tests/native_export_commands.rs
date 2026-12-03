@@ -982,6 +982,111 @@ fn empty_published_inventory_matches_native_and_malformed_nonempty_stays_closed(
 }
 
 #[test]
+fn empty_objects_names_remain_unknown_only_with_proven_empty_main_storage() {
+    let (root, db) = lab("empty-selected-objects");
+    let mut donor = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let root_row = donor
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == "root")
+        .unwrap();
+    drop(donor);
+    let mut empty = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(fixture().join("empty.1CD.gz")).unwrap())
+        .read_to_end(&mut empty)
+        .unwrap();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        for (state, table) in [
+            ("empty", None),
+            ("active-only", Some("CONFIG")),
+            ("stage-only", Some("CONFIGSAVE")),
+        ] {
+            fs::write(db.join("1Cv8.1CD"), &empty).unwrap();
+            if let Some(table) = table {
+                ibcmd_filedb::replace_config_table(&db, table, std::slice::from_ref(&root_row))
+                    .unwrap();
+            }
+            let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+            let out = root.join(format!("{profile}-{state}"));
+            let output = run_profile(
+                &db,
+                profile,
+                &["objects"],
+                &[opt("out", &out), "Catalog.NoSuchLabObject".into()],
+            );
+            assert_eq!(output.status.code(), Some(FAILED));
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            if table.is_none() {
+                assert_eq!(
+                    diagnostic,
+                    "[ERROR] Операция невозможна, при выполнении экспорта объектов конфигурации в XML обнаружены ошибки: Объект метаданных Catalog.NoSuchLabObject не существует в конфигурации.\n"
+                );
+            } else {
+                assert!(
+                    diagnostic.contains("the Config table has no versions row"),
+                    "{state}: {diagnostic}"
+                );
+                assert!(!diagnostic.contains("Объект метаданных Catalog.NoSuchLabObject"));
+            }
+            assert!(!out.exists());
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn postgres_empty_objects_names_require_both_physical_tables_empty() {
+    let (root, db) = lab("pg-empty-object-names");
+    let mut donor = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let root_row = donor
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .find(|row| row.file_name == "root")
+        .unwrap();
+    drop(donor);
+    for platform in ["8.3.27.2214", "8.5.1.1529"] {
+        for (state, active, stage) in [
+            ("empty", &[][..], &[][..]),
+            ("active-only", std::slice::from_ref(&root_row), &[][..]),
+            ("stage-only", &[][..], std::slice::from_ref(&root_row)),
+        ] {
+            let case = root.join(format!("{platform}-{state}"));
+            fs::create_dir(&case).unwrap();
+            let out = case.join("absent");
+            let (output, sessions) = postgres_wire_query(
+                &case,
+                active,
+                stage,
+                &[
+                    "objects".into(),
+                    opt("out", &out),
+                    format!("--platform={platform}").into(),
+                    "Catalog.NoSuchLabObject".into(),
+                ],
+            );
+            assert_postgres_query_snapshot(&sessions);
+            assert_eq!(output.status.code(), Some(FAILED));
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            if state == "empty" {
+                assert_eq!(
+                    diagnostic,
+                    "[ERROR] Операция невозможна, при выполнении экспорта объектов конфигурации в XML обнаружены ошибки: Объект метаданных Catalog.NoSuchLabObject не существует в конфигурации.\n"
+                );
+            } else {
+                assert!(
+                    diagnostic.contains("the Config table has no versions row"),
+                    "{state}: {diagnostic}"
+                );
+                assert!(!diagnostic.contains("Объект метаданных Catalog.NoSuchLabObject"));
+            }
+            assert!(!out.exists());
+        }
+    }
+}
+
+#[test]
 fn empty_query_outputs_fail_before_database_read_or_cwd_publication() {
     let (root, db) = lab("empty-object-output");
     let cwd = root.join("selected-cwd");

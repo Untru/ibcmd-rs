@@ -169,7 +169,7 @@ pub(super) fn publish(
             .map(|(name, bytes)| (name.clone(), Arc::new(bytes.clone()))),
     );
     if saved_names.is_empty() {
-        return Ok(stored);
+        return Ok(stored.with_empty_saved_census());
     }
     let unfinished = saved_names.contains(STAGE_COMMIT_ROW)
         || saved_names

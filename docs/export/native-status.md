@@ -61,6 +61,19 @@ the requested object's name, whether that object exists or not. The selected
 query checks before conversion and again before staged publication. The custom
 editor/export command retains its separate output contract.
 
+On a genuinely empty main configuration, selected object lookup for
+non-synthetic metadata returns the native unknown-object diagnostic. The
+empty fact is retained from the physical Config and ConfigSave census,
+not inferred from a missing versions row or from a filtered published view.
+An incomplete or malformed nonempty configuration is still refused by the
+inventory reader. The full empty export can synthesize Configuration and
+Language; this rule does not assume their selected-export behavior.
+
+An empty database does not establish the requested runtime platform.
+Select `--platform=8.5.1.1529` (or configure that runtime) to request the
+2.21 inventory dialect; the documented unspecified-platform fallback is
+8.3.27 / XML 2.20 with a warning.
+
 Native incremental export validates removed/renamed rows and nested parts against
 the inventory used by the actual export, before preparing its output directory
 or starting writers. Body-row roles use current typed source-asset routing,

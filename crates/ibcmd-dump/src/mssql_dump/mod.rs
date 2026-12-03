@@ -2229,8 +2229,37 @@ impl<'a> ConfigTable<'a> {
     /// Published names and whether their inventory was read without a generation marker.
     #[doc(hidden)]
     pub fn names_with_storage_view(&self) -> Result<(BTreeSet<String>, bool)> {
+        self.read_names(false)
+            .map(|(names, plain_active, _)| (names, plain_active))
+    }
+
+    /// Native selected-export names and an affirmative physical-empty proof.
+    /// An empty published view alone does not prove the absence of rows.
+    pub fn names_for_native_selection(&self) -> Result<(BTreeSet<String>, bool)> {
+        self.read_names(true)
+            .map(|(names, _, genuinely_empty)| (names, genuinely_empty))
+    }
+
+    fn read_names(&self, prove_empty: bool) -> Result<(BTreeSet<String>, bool, bool)> {
         let table = MssqlConfigurationTableRole::Current.sql_name();
         let headers = fetch_row_headers(self.sql, self.database, table, &BTreeSet::new())?;
+        let genuinely_empty = if prove_empty && self.main_configuration && headers.is_empty() {
+            if let Some(offline) = offline_rows::active() {
+                offline.genuinely_empty_main()
+            } else {
+                // The current census precedes installing any storage overlay.
+                // A malformed or unfinished nonempty stage is not empty.
+                fetch_row_headers(
+                    self.sql,
+                    self.database,
+                    MssqlConfigurationTableRole::Saved.sql_name(),
+                    &BTreeSet::new(),
+                )?
+                .is_empty()
+            }
+        } else {
+            false
+        };
         let plain_active = !self.main_configuration
             && !headers
                 .iter()
@@ -2246,6 +2275,7 @@ impl<'a> ConfigTable<'a> {
         Ok((
             headers.into_iter().map(|header| header.file_name).collect(),
             plain_active,
+            genuinely_empty,
         ))
     }
 

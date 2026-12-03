@@ -743,7 +743,24 @@ pub(crate) fn stored_rows_selected(
     names: &[String],
     recursive: Option<bool>,
 ) -> Result<BTreeSet<String>> {
-    let mut inventory = Inventory::read(table, table.names()?)?;
+    let stored_names = if recursive.is_some() {
+        let (stored_names, genuinely_empty) = table.names_for_native_selection()?;
+        if genuinely_empty
+            && stored_names.is_empty()
+            && let Some(name) = names.first()
+            // Full empty export can synthesize Configuration and Language.
+            // Do not infer their selected-export behavior from an empty census.
+            && !name.trim().split('.').next().is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("Configuration") || kind.eq_ignore_ascii_case("Language")
+            })
+        {
+            return Err(UnknownObject(name.clone()).into());
+        }
+        stored_names
+    } else {
+        table.names()?
+    };
+    let mut inventory = Inventory::read(table, stored_names)?;
     let mut rows = BTreeSet::new();
     for name in names {
         let object = inventory.resolve(table, name)?;
