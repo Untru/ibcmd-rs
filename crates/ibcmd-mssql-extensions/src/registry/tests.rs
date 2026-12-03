@@ -67,3 +67,30 @@ fn malformed_envelopes_are_not_empty_metadata() {
         assert!(decode_file_extension_zipped_info(&bytes).is_err());
     }
 }
+
+#[test]
+fn native_header_and_named_profile_are_independent_security_fields() {
+    // Native 27/1529 controls change a1->a2 when only unsafe protection is
+    // enabled. The following empty profile marker is not another boolean.
+    let disabled = envelope(L::LEGACY_HEADER, false);
+    let enabled = envelope(L::CURRENT_HEADER, false);
+    assert!(!decode_file_extension_zipped_info(&disabled).unwrap().unsafe_action_protection);
+    assert!(decode_file_extension_zipped_info(&enabled).unwrap().unsafe_action_protection);
+    for utf16 in [false, true] {
+        let mut named = enabled.clone();
+        let profile = if utf16 { "ТестПрофиль" } else { "ListProbeProfile" };
+        let mut encoded = if utf16 {
+            let words = profile.encode_utf16().collect::<Vec<_>>();
+            let mut encoded = vec![L::UTF16_MARKER, words.len() as u8];
+            encoded.extend(words.into_iter().flat_map(u16::to_le_bytes));
+            encoded
+        } else {
+            let mut encoded = vec![L::UTF8_MARKER, profile.len() as u8];
+            encoded.extend_from_slice(profile.as_bytes());
+            encoded
+        };
+        named.splice(L::PREFIX_BYTES + 12..L::PREFIX_BYTES + 13, encoded.drain(..));
+        assert!(decode_file_extension_zipped_info(&named).is_ok());
+        assert!(decode_extension_zipped_info(&named).is_ok());
+    }
+}

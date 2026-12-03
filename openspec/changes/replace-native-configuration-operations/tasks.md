@@ -39,6 +39,11 @@
   107/108 matching controls, including all explicitly selected runtimes.
   The truly empty implicit 85 runtime dialect difference remains recorded;
   synthetic Configuration/Language selections are not yet proven.
+- [ ] 7-extension-query. Implement local extension `list` and `info --name`
+  with a shared, strict active-registry reader and exact native stdout on
+  File, PostgreSQL and MSSQL. Prove empty, prepared, populated, ordering,
+  controls, missing name and unsupported registry states; all inputs remain
+  unchanged. Extension mutation and remote/authenticated scopes stay open.
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.
