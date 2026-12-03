@@ -52,10 +52,9 @@ fn mixed_plan(profile: BootstrapProfile) -> BootstrapPlan {
     .unwrap()
 }
 
-// The native unordered-map class dump constrains the insertion history but
-// does not uniquely invert it. This matching history also reproduces all 190
-// earlier valid frozen controls, not only the four combined Coverage rows.
-const TYPE_CLASS_INSERTION: &[&str] = &[
+// Stable class-ID legend for the independently serialized native inventories.
+// Do not reorder these IDs when refining the matching insertion history.
+const TYPE_CLASS_IDS: &[&str] = &[
     "cf4abea6-37b2-11d4-940f-008048da11f9", // Catalog
     "932159f9-95b2-4e76-a8dd-8849fe5c5ded", // Catalog.TabularSection
     "061d872a-5787-460e-95ac-ed74ea3a3e84", // Document
@@ -88,9 +87,9 @@ const TYPE_CLASS_INSERTION: &[&str] = &[
 ];
 
 /// Serialized native class orders, grouped by identical inventories. Indexes
-/// refer to the independent class-ID legend above. The final row is the four
-/// complete combined Coverage snapshots; prior rows are 190 valid historical
-/// snapshots, including inventories absent from the mixed fixture.
+/// refer to the independent class-ID legend above. The original 194 cases
+/// include four complete Coverage snapshots; the final seven inventories
+/// add 24 independently measured chart/service/task composition controls.
 const NATIVE_TYPE_INDEX_INVENTORIES: &[(usize, &[usize])] = &[
     (2, &[0, 10, 3, 1, 2, 9, 8, 7]),
     (2, &[0, 10, 3, 1, 2, 9, 8, 7, 13, 25]),
@@ -122,6 +121,13 @@ const NATIVE_TYPE_INDEX_INVENTORIES: &[(usize, &[usize])] = &[
             28,
         ],
     ),
+    (2, &[0, 2, 19, 11]),
+    (2, &[2, 18, 17, 11, 5, 14, 4, 15, 16, 19, 27, 28]),
+    (4, &[14]),
+    (2, &[14, 17, 27]),
+    (4, &[15, 16]),
+    (4, &[17]),
+    (6, &[27]),
 ];
 
 #[test]
@@ -131,7 +137,7 @@ fn declared_type_index_phases_match_frozen_native_inventories() {
     for &(count, native_order) in NATIVE_TYPE_INDEX_INVENTORIES {
         let expected = native_order
             .iter()
-            .map(|&index| TYPE_CLASS_INSERTION[index])
+            .map(|&index| TYPE_CLASS_IDS[index])
             .collect::<Vec<_>>();
         let insertion = declared
             .iter()
@@ -141,7 +147,7 @@ fn declared_type_index_phases_match_frozen_native_inventories() {
         assert_eq!(iteration_order(insertion).unwrap(), expected);
         matched += count;
     }
-    assert_eq!(matched, 194);
+    assert_eq!(matched, 218);
 }
 
 #[test]
@@ -165,11 +171,16 @@ fn mixed_type_index_matches_native_class_insertion_phases() {
             .iter()
             .map(|section| section.class.as_str())
             .collect::<Vec<_>>();
-        let insertion = TYPE_CLASS_INSERTION
-            .iter()
-            .copied()
-            .filter(|kind| actual.contains(kind))
-            .collect::<Vec<_>>();
+        // The mixed native register/sequence/chart cohort distinguishes the
+        // otherwise ambiguous adjacent Sequence and IR insertion phases.
+        let insertion = [
+            0, 1, 2, 3, 5, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28,
+        ]
+        .into_iter()
+        .map(|index| TYPE_CLASS_IDS[index])
+        .filter(|kind| actual.contains(kind))
+        .collect::<Vec<_>>();
         assert_eq!(insertion.len(), actual.len());
         assert!(
             actual.len() >= 15,

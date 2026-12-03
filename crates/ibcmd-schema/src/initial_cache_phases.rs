@@ -2,8 +2,9 @@
 //!
 //! These are inputs to the native GUID-map iteration, not the serialized
 //! class order. Hash iteration does not have a unique inverse. This matching
-//! class history reproduces all 190 earlier native controls and all four
-//! full Coverage inventories. Owners within each phase retain registry order.
+//! class history reproduces all 190 earlier native controls, all four full
+//! Coverage inventories, and 24 additional composed chart/service/task
+//! controls. Owners within each phase retain registry order.
 
 /// Types registered in the initial TypIndex map, including tabular sections.
 pub const TYPE_INDEX_CLASS_ORDER: &[&str] = &[
@@ -11,8 +12,10 @@ pub const TYPE_INDEX_CLASS_ORDER: &[&str] = &[
     "932159f9-95b2-4e76-a8dd-8849fe5c5ded", // Catalog.TabularSection
     "061d872a-5787-460e-95ac-ed74ea3a3e84", // Document
     "21c53e09-8950-4b5e-a6a0-1054f1bbc274", // Document.TabularSection
-    crate::information_register::CLASS,
+    // New mixed sequence/register/chart controls distinguish the adjacent
+    // insertion phases without changing the previous 194 native inventories.
     crate::sequence::CLASS,
+    crate::information_register::CLASS,
     crate::document_journal::CLASS,
     "631b75a0-29e2-11d6-a3c7-0050bae0a776", // Report
     "b077d780-29e2-11d6-a3c7-0050bae0a776", // Report.TabularSection
