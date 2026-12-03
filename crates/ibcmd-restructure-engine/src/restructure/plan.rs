@@ -107,6 +107,17 @@ pub struct PlanOptions {
     pub skip_xdto: bool,
     /// Leave the object registry (`Params` `1a621f0f-....si`) as it is, stale.
     pub skip_registry: bool,
+    /// Native numbering policy for existing configurations. The historical
+    /// monotonically increasing policy remains the default.
+    pub name_allocation: NameAllocation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NameAllocation {
+    #[default]
+    AppendOnly,
+    /// Exact 8.5.1.1529 native allocation behavior, independently measured.
+    Platform85_1529,
 }
 
 /// How the changed table gets its new column.

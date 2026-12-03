@@ -48,6 +48,8 @@ mod filter_criteria;
 mod generated_types;
 #[path = "bootstrap/information_registers.rs"]
 mod information_registers;
+#[path = "bootstrap/name_allocation.rs"]
+mod name_allocation;
 #[path = "bootstrap/nonpersistent.rs"]
 mod nonpersistent;
 #[path = "bootstrap/registry_identity.rs"]
@@ -244,13 +246,25 @@ fn member_source_input(
                 native.clone()
             };
             let mut xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
-            if members.own_attributes || members.owned_forms {
+            let catalog_fields = if kind == "Catalogs" {
+                &members.catalog_fields[object_index / 2][..]
+            } else {
+                &[]
+            };
+            if members.own_attributes || members.owned_forms || !catalog_fields.is_empty() {
                 let id = Uuid::from_u128(1001 + object_index as u128 * 1000);
                 let mut attr = if members.own_attributes {
                     attribute_xml(&id.to_string(), "OwnText", kind == "Catalogs")
                 } else {
                     String::new()
                 };
+                for id in catalog_fields {
+                    attr.push_str(&attribute_xml(
+                        &Uuid::from_u128(*id).to_string(),
+                        &format!("Own{id}"),
+                        true,
+                    ));
+                }
                 if members.full_types {
                     attr.push_str(&builtin_attributes(
                         100000 * (object_index as u128 + 1),
@@ -1898,6 +1912,7 @@ struct MemberSource {
     enumerations: bool,
     coverage_enumerations: bool,
     own_attributes: bool,
+    catalog_fields: [Vec<u128>; 2],
     line_length: Option<u32>,
     common_form: bool,
     full_types: bool,
