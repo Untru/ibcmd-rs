@@ -194,6 +194,24 @@ pub fn compile_evidenced_template(
     compile_evidenced_template_with_references(kind, source, &BTreeMap::new())
 }
 
+/// The scalar TextDocument uses plain raw DEFLATE, with no semantic text
+/// transformation. Keep the same encoder and complete inverse verification,
+/// selecting authored-source accounting for both halves of the codec.
+pub fn compile_text_template_with_policy(
+    bytes: &[u8],
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> anyhow::Result<Vec<u8>> {
+    use ibcmd_core::source_policy::SourceOperationPolicy;
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(compile_evidenced_template(
+            TemplateKind::TextDocument,
+            TemplateSource::Bytes(bytes),
+        )?);
+    }
+    template_payload::encode_text_source(bytes, check)
+}
+
 pub(crate) fn compile_evidenced_template_with_references(
     kind: TemplateKind,
     source: TemplateSource<'_>,

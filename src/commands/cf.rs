@@ -807,8 +807,8 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         return bootstrap_base_free(args, storage_profile);
     }
     // Ordinary authored configuration bootstrap selects the normal Source
-    // policy explicitly. The distinct stage/extension/external routes above
-    // retain their own admission and compatibility policy.
+    // policy explicitly. The extension/external routes retain their
+    // own admission and compatibility policy.
     let policy = SourceOperationPolicy::Source;
     let mut check = || {
         crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
@@ -990,14 +990,40 @@ fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
+    #[cfg(not(feature = "platform-oracle"))]
+    let check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    #[cfg(not(feature = "platform-oracle"))]
+    let patch = crate::mssql::base_free_cf::base_free_source_patch(
+        &args.source_dir,
+        args.source_version,
+        &check,
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "base_free_compile_failed",
+            format!("{source:#}"),
+            source.as_ref(),
+        )
+    })?;
+    #[cfg(feature = "platform-oracle")]
     let (patch, retained) =
         crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
             })?;
     let storage_entries = patch.len();
+    #[cfg(feature = "platform-oracle")]
     let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+    #[cfg(not(feature = "platform-oracle"))]
+    let limits = {
+        memory_budget_override()
+            .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+        ResourceLimits::default()
+    };
     // Always the unpaged format15: 8.3.27.2214 refuses the bootstrap
     // writer's paged format16 (`/LoadCfg`: stream format error) and loads the
     // format15 one, dumping back the tree it was built from.
@@ -1007,6 +1033,7 @@ fn bootstrap_base_free(
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
+    #[cfg(feature = "platform-oracle")]
     let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
         .map_err(|source| {
             bootstrap_failure(
@@ -1015,6 +1042,23 @@ fn bootstrap_base_free(
                 format!("failed to publish bootstrap CF: {source}"),
             )
         })?;
+    #[cfg(not(feature = "platform-oracle"))]
+    let publication = publish_bootstrap_patch_new_with_policy(
+        patch,
+        cf_profile,
+        &args.output,
+        limits,
+        SourceOperationPolicy::Source,
+        &mut || check(),
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "bootstrap_publish_failed",
+            format!("failed to publish bootstrap CF: {source}"),
+            &source,
+        )
+    })?;
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "bootstrap",
@@ -1152,21 +1196,8 @@ fn bootstrap_failure_with_resource(
     error: &(dyn Error + 'static),
 ) -> CfCommandError {
     let mut diagnostics = vec![diagnostic(code, message)];
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(storage) = error.downcast_ref::<StorageBuildError>() {
-            let detail = match storage {
-                StorageBuildError::Interrupted(_) => Some("operation_interrupted"),
-                StorageBuildError::AllocationFailed { .. }
-                | StorageBuildError::RetainedByteCountOverflow => Some("resource_exhausted"),
-                _ => None,
-            };
-            if let Some(detail) = detail {
-                diagnostics.push(diagnostic(detail, storage.to_string()));
-                break;
-            }
-        }
-        cause = error.source();
+    if let Some((kind, cause)) = crate::resource_diagnostics::source_resource_failure(error) {
+        diagnostics.push(diagnostic(kind.diagnostic_code(), cause.to_string()));
     }
     bootstrap_failure_many(args, diagnostics)
 }
@@ -2439,6 +2470,49 @@ mod tests {
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 
     use super::*;
+
+    #[test]
+    fn source_resource_cases_reach_public_diagnostics_without_changing_legacy_refusals() {
+        let args = CfBootstrapArgs {
+            source_dir: PathBuf::from("synthetic-source"),
+            output: PathBuf::from("synthetic.cf"),
+            platform: None,
+            source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
+            target_profile: "platform-8.3.27.2214".to_owned(),
+            profile_dir: None,
+            revision: CfRevision::Format15,
+            storage_version: 5,
+            page_size: None,
+            reserved: 0,
+            base_free: true,
+        };
+        let mut mismatches = Vec::new();
+        for case in crate::resource_diagnostics::test_cases::cases() {
+            let umbrella = format!("synthetic refusal: {:#}", case.error);
+            let report = bootstrap_failure_with_resource(
+                &args,
+                "base_free_compile_failed",
+                umbrella.clone(),
+                case.error.as_ref(),
+            );
+            let diagnostics = report.report().errors();
+            assert_eq!(diagnostics[0].code, "base_free_compile_failed");
+            assert_eq!(diagnostics[0].message, umbrella);
+            let secondary = diagnostics.get(1).map(|entry| entry.code);
+            if secondary != case.expected
+                || diagnostics.len() != 1 + usize::from(case.expected.is_some())
+            {
+                mismatches.push((case.label, secondary, case.expected));
+            }
+            let bounded = bootstrap_failure(&args, "base_free_compile_failed", umbrella.clone());
+            assert_eq!(bounded.report().errors().len(), 1);
+            assert_eq!(bounded.report().errors()[0].message, umbrella);
+        }
+        assert!(
+            mismatches.is_empty(),
+            "incorrect public Source resource diagnostics: {mismatches:?}"
+        );
+    }
 
     // The wall clock alone can collide when parallel tests hit the same
     // timer tick; a per-process sequence keeps the names unique.

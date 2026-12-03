@@ -5,9 +5,15 @@
 //! they are.
 
 use std::collections::BTreeMap;
+#[cfg(not(feature = "platform-oracle"))]
+use std::collections::HashMap;
 use std::path::Path;
 
+#[cfg(not(feature = "platform-oracle"))]
+use super::stage_resources::{StageResources, allocation};
 use anyhow::{Result, bail};
+#[cfg(not(feature = "platform-oracle"))]
+use ibcmd_core::storage::StorageBuildError;
 use ibcmd_core::storage::{
     MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
     StoragePatchTarget, StorageProvenance,
@@ -22,6 +28,26 @@ pub fn base_free_entries(
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let stage = super::empty_stage::prepare_empty_stage(root, Some(source_version.as_str()))?;
+    require_compiled(&stage)?;
+    let mut entries = BTreeMap::new();
+    for row in stage.rows() {
+        match entries.get(&row.file_name) {
+            Some(existing) if existing != &row.blob => {
+                bail!(
+                    "row {} is compiled twice with different bytes",
+                    row.file_name
+                )
+            }
+            Some(_) => {}
+            None => {
+                entries.insert(row.file_name.clone(), row.blob.clone());
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn require_compiled(stage: &super::empty_stage::EmptyStage) -> Result<()> {
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {
         let shown = failures
@@ -42,22 +68,177 @@ pub fn base_free_entries(
             failures.len()
         );
     }
-    let mut entries = BTreeMap::new();
-    for row in stage.rows() {
-        match entries.get(&row.file_name) {
-            Some(existing) if existing != &row.blob => {
-                bail!(
-                    "row {} is compiled twice with different bytes",
-                    row.file_name
-                )
-            }
-            Some(_) => {}
-            None => {
-                entries.insert(row.file_name.clone(), row.blob.clone());
-            }
+    Ok(())
+}
+
+/// The explicit authored-source route: preserve tree order for conflicts and
+/// sorted storage-key order for publication, without cloning stage payloads.
+#[cfg(not(feature = "platform-oracle"))]
+pub fn base_free_source_patch(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    check: &(dyn Fn() -> std::result::Result<(), StorageBuildError> + Sync),
+) -> Result<StoragePatch> {
+    let resources = StageResources::source(check);
+    let stage = super::empty_stage::prepare_empty_stage_with_resources(
+        root,
+        Some(source_version.as_str()),
+        resources,
+    )?;
+    require_source_compiled(&stage, resources)?;
+    source_patch(
+        stage.into_rows().map(|row| (row.file_name, row.blob)),
+        resources,
+    )
+}
+
+#[cfg(not(feature = "platform-oracle"))]
+fn require_source_compiled(
+    stage: &super::empty_stage::EmptyStage,
+    resources: StageResources<'_>,
+) -> Result<()> {
+    let count = stage.failures().count();
+    if count == 0 {
+        return Ok(());
+    }
+    let mut message = format!("{count} rows of the tree cannot be compiled without a base:");
+    for failure in stage.failures() {
+        resources.check()?;
+        // Retain exactly the same diagnostic and tree order as the bounded
+        // route, without creating a second allocation for every line.
+        for part in [
+            "\n",
+            failure.source.as_str(),
+            " ",
+            failure.family.as_str(),
+            " ",
+            failure.file_name.as_deref().unwrap_or(""),
+            ": ",
+            failure.error.as_str(),
+        ] {
+            message
+                .try_reserve(part.len())
+                .map_err(|error| allocation("base-free stage diagnostics", error))?;
+            message.push_str(part);
         }
     }
-    Ok(entries)
+    Err(anyhow::Error::msg(message))
+}
+
+#[cfg(not(feature = "platform-oracle"))]
+fn source_patch(
+    rows: impl IntoIterator<Item = (String, Vec<u8>)>,
+    resources: StageResources<'_>,
+) -> Result<StoragePatch> {
+    let mut entries = HashMap::<String, Vec<u8>>::new();
+    for (name, bytes) in rows {
+        resources.check()?;
+        if let Some(existing) = entries.get(&name) {
+            if existing.len() != bytes.len() {
+                bail!("row {name} is compiled twice with different bytes");
+            }
+            for (left, right) in existing.chunks(8192).zip(bytes.chunks(8192)) {
+                resources.check()?;
+                if left != right {
+                    bail!("row {name} is compiled twice with different bytes");
+                }
+            }
+            continue;
+        }
+        entries
+            .try_reserve(1)
+            .map_err(|error| allocation("base-free row index", error))?;
+        entries.insert(name, bytes);
+    }
+    let mut ordered = Vec::new();
+    resources.reserve(&mut ordered, entries.len(), "base-free row order")?;
+    ordered.extend(entries);
+    ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let mut patch = Vec::new();
+    resources.reserve(&mut patch, ordered.len(), "base-free storage patch")?;
+    let mut check = || resources.check();
+    const PREFIX: &str = "bootstrap:base-free:";
+    for (name, bytes) in ordered {
+        check()?;
+        let length = PREFIX
+            .len()
+            .checked_add(name.len())
+            .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+        let mut provenance = String::new();
+        provenance
+            .try_reserve_exact(length)
+            .map_err(|error| allocation("base-free storage provenance", error))?;
+        provenance.push_str(PREFIX);
+        provenance.push_str(&name);
+        patch.push(StoragePatchEntry::new(
+            StoragePatchTarget::new(
+                StorageKey::from_owned_with_policy(name, resources.policy, &mut check)?,
+                MultipartIdentity::single(),
+                StorageProvenance::from_owned_with_policy(
+                    provenance,
+                    resources.policy,
+                    &mut check,
+                )?,
+            ),
+            StoragePatchOutcome::compiled_with_source_policy(bytes, resources.policy, &mut check)?,
+        ));
+    }
+    Ok(StoragePatch::from_owned_entries(
+        patch,
+        resources.policy,
+        &mut check,
+    )?)
+}
+
+#[cfg(all(test, not(feature = "platform-oracle")))]
+mod source_patch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn row(name: &str, byte: u8) -> (String, Vec<u8>) {
+        (name.to_string(), vec![byte])
+    }
+
+    #[test]
+    fn source_patch_sorts_and_deduplicates_identical_rows_but_refuses_conflicting_rows_in_order() {
+        let resources = StageResources::source(&|| Ok(()));
+        let patch = source_patch([row("z", 1), row("a", 2), row("z", 1)], resources).unwrap();
+        assert_eq!(
+            patch
+                .entries()
+                .iter()
+                .map(|entry| entry.target().key().as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+        let conflict = source_patch(
+            [row("z", 1), row("a", 2), row("z", 3), row("a", 4)],
+            resources,
+        )
+        .unwrap_err();
+        assert_eq!(
+            conflict.to_string(),
+            "row z is compiled twice with different bytes"
+        );
+    }
+
+    #[test]
+    fn source_patch_retains_typed_cancellation() {
+        let calls = AtomicUsize::new(0);
+        let check = || {
+            if calls.fetch_add(1, Ordering::Relaxed) >= 2 {
+                Err(StorageBuildError::Interrupted("test cancellation".into()))
+            } else {
+                Ok(())
+            }
+        };
+        let error =
+            source_patch([row("z", 1), row("a", 2)], StageResources::source(&check)).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StorageBuildError>(),
+            Some(StorageBuildError::Interrupted(_))
+        ));
+    }
 }
 
 /// [`base_free_entries`] as the patch `cf bootstrap` publishes, and the

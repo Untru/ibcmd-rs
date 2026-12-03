@@ -380,30 +380,7 @@ fn read_entry(
         .ok_or_else(|| SourceTreeError::UnsafePath("non-UTF8".into()))?;
     let path = SourcePath::new_with_policy(relative, s.policy, check)?;
     if s.policy == SourceOperationPolicy::Source {
-        let mut f = strict_open(&entry_path)?;
-        // Reserve the regular file actually held open, not a stale directory
-        // entry's size observed before our no-follow open.
-        let announced =
-            usize::try_from(f.metadata()?.len()).map_err(|_| count_overflow(s.policy))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(announced)
-            .map_err(|error| allocation("source file bytes", error))?;
-        let mut chunk = [0; 8192];
-        loop {
-            check()?;
-            let count = match f.read(&mut chunk) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if count == 0 {
-                break;
-            }
-            bytes
-                .try_reserve(count)
-                .map_err(|error| allocation("source file bytes", error))?;
-            bytes.extend_from_slice(&chunk[..count]);
-        }
+        let bytes = read_regular_source_bytes_checked(&entry_path, check)?;
         s.total = s
             .total
             .checked_add(bytes.len())
@@ -454,6 +431,38 @@ fn read_entry(
         return Err(SourceTreeError::TotalTooLarge);
     }
     SourceEntry::from_bytes(path, bytes)
+}
+
+/// Reads one regular authored source file, holding the opened file while
+/// measuring and checking its actual allocation rather than imposing a quota.
+pub fn read_regular_source_bytes_checked(
+    path: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, SourceTreeError> {
+    check()?;
+    let mut f = strict_open(path)?;
+    let announced = usize::try_from(f.metadata()?.len())
+        .map_err(|_| count_overflow(SourceOperationPolicy::Source))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(announced)
+        .map_err(|error| allocation("source file bytes", error))?;
+    let mut chunk = [0; 8192];
+    loop {
+        check()?;
+        let count = match f.read(&mut chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
+        }
+        bytes
+            .try_reserve(count)
+            .map_err(|error| allocation("source file bytes", error))?;
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    Ok(bytes)
 }
 pub(crate) fn parent_configuration_resource(path: &str) -> bool {
     parent_configuration_resource_with_spelling(path, false)

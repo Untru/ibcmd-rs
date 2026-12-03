@@ -45,6 +45,27 @@ pub fn encode_text(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     deflate_bytes(bytes).map_err(Into::into)
 }
 
+/// The same native raw text codec, checked against the complete authored
+/// plaintext, without a compatibility ratio or byte quota.
+pub fn encode_text_source(
+    bytes: &[u8],
+    check: &mut dyn FnMut() -> Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> anyhow::Result<Vec<u8>> {
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding, encode_payload_with_policy};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    let limits = ResourceLimits::default();
+    let policy = SourceOperationPolicy::Source;
+    let blob =
+        encode_payload_with_policy(PayloadEncoding::RawDeflate, bytes, limits, policy, check)?;
+    PayloadDecoder::with_policy(limits, policy).verify_exact_with_check(
+        PayloadEncoding::RawDeflate,
+        &blob,
+        bytes,
+        check,
+    )?;
+    Ok(blob)
+}
+
 pub fn decode_text(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     inflate(blob).map_err(Into::into)
 }

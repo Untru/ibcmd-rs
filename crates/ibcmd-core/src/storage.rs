@@ -900,6 +900,11 @@ impl StoragePayload {
         &self.bytes
     }
 
+    /// Consumes the validated payload without copying its retained bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
     /// Returns the payload length in bytes.
     pub const fn byte_len(&self) -> u64 {
         self.byte_len
@@ -1799,6 +1804,11 @@ impl StoragePatchEntry {
     /// Returns the target compilation outcome.
     pub const fn outcome(&self) -> &StoragePatchOutcome {
         &self.outcome
+    }
+
+    /// Consumes this target and outcome without cloning the compiled payload.
+    pub fn into_parts(self) -> (StoragePatchTarget, StoragePatchOutcome) {
+        (self.target, self.outcome)
     }
 
     /// Counts every heap-retained buffer governed by the patch byte budget.
