@@ -66,6 +66,13 @@ pub(super) fn extend_source(
             }
             xml = xml.replace("</ChildObjects>", &format!("{attrs}</ChildObjects>"));
         }
+        if name == "CovOwnedDefinedCatalog" {
+            // The type-domain control is intentionally independent of the
+            // three separate managed-form bodies in the full Coverage tree.
+            for form in ["DeepForm", "TableForm", "DeepInputForm"] {
+                xml = xml.replace(&format!("<Form>{form}</Form>"), "");
+            }
+        }
         add("Catalog", "Catalogs", name, xml);
     }
     for name in ["CovNetworkMixed", "CovOwnedProductType", "CovTemplate"] {
