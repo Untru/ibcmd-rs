@@ -227,8 +227,15 @@ pub(super) fn validate(
                 )
                 .context("geographical field options absent")?,
             )?;
+            // Modern roots reach this traversal through the classic view.
+            // Its primitive converter removes the modern colour-kind tail
+            // from the measured default bag. Compare that same schema-owned
+            // bag in both representations, not two different property sets.
+            let native_default = ibcmd_form_schema::GEOGRAPHICAL_SCHEMA_DEFAULT_OPTIONS;
+            let classic_default =
+                crate::layout_8_5_1::down_convert_primitives_8_5_1_text(native_default)?;
             ensure!(
-                options == fields(ibcmd_form_schema::GEOGRAPHICAL_SCHEMA_DEFAULT_OPTIONS)?,
+                options == fields(native_default)? || options == fields(&classic_default)?,
                 "geographical field options are not yet classified"
             );
         } else if kind == FormControlKind::Button {
