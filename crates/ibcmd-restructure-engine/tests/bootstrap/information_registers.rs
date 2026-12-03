@@ -553,3 +553,94 @@ fn register_metadata_with_unmeasured_or_ambiguous_physical_effects_is_refused() 
         }
     }
 }
+
+/// Native CF loading preserves dormant physical property encodings which its
+/// own XML export intentionally projects to their effective values. The four
+/// existing Coverage objects reproduce these layouts on both platform profiles.
+#[test]
+fn native_dormant_property_projection_does_not_change_register_service_plan() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row_strict, serialize_row};
+    use ibcmd_metadata_model::metadata_model::types::{empty_string_value, undefined};
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let canonical = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                information_registers: Some(Mode::All),
+                ..Default::default()
+            },
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let expected = plan(&canonical, &opts).unwrap();
+        let mut staged = canonical.clone();
+        let ids = [
+            "6d4bfb3f-02e2-5c4b-8542-a237fdea6851", // CovNetworkOptions (Boolean)
+            "b079a06b-dd92-5fbf-83f2-b3f5c0edeac4", // CovDefinedResourceTemplate (defined)
+            "fc53d574-bedf-5127-92e3-6cf0fa374461", // CovResourceStorageTemplate (ValueStorage)
+            "276a8c7b-ab8c-530a-8755-b7fe20fc4b6f", // CovMainFilterOnPeriod_true
+        ];
+        fn slot<'a>(tree: &'a mut Brace, path: &[usize]) -> &'a mut Brace {
+            path.iter()
+                .fold(tree, |node, &index| &mut node.as_list_mut().unwrap()[index])
+        }
+        for (i, id) in ids.iter().enumerate() {
+            let mut row = parse_row_strict(&inflate(&staged.staged_rows[*id]).unwrap()).unwrap();
+            if i < 3 {
+                let fill = slot(&mut row, &[3, 2, 0, 1, 19]);
+                assert_eq!(*fill, undefined());
+                *fill = empty_string_value();
+            } else {
+                let flag = slot(&mut row, &[1, 23]);
+                assert_eq!(*flag, Brace::flag(false));
+                *flag = Brace::flag(true);
+            }
+            staged
+                .staged_rows
+                .insert((*id).into(), deflate(&serialize_row(&row)).unwrap());
+        }
+        let actual = plan(&staged, &opts).unwrap_or_else(|error| panic!("{profile:?}: {error:#}"));
+        assert_eq!(
+            format!("{:?}", expected.schema),
+            format!("{:?}", actual.schema)
+        );
+        // Compare every typed service cache; their independently generated
+        // version stamps are intentionally not stable across publications.
+        for key in ibcmd_restructure::service_cache::CACHE_ORDER {
+            let digest =
+                |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+                    let row = plan.params.iter().find(|r| r.name == *key).unwrap();
+                    Sha256::digest(inflate(&row.bytes).unwrap())
+                };
+            assert_eq!(digest(&expected), digest(&actual), "{profile:?}/{key}");
+        }
+
+        // Projection must not hide malformed FillValue framing, invalid
+        // Boolean atoms, or unrelated unrepresented fields on the same row.
+        for (id, path, invalid) in [
+            (
+                ids[0],
+                &[3, 2, 0, 1, 19][..],
+                Brace::list(vec![Brace::str("S"), Brace::str(""), Brace::num(99)]),
+            ),
+            (ids[3], &[1, 23][..], Brace::num(2)),
+            (ids[0], &[1, 0][..], Brace::num(999)),
+        ] {
+            let mut corrupt = staged.clone();
+            let mut row = parse_row_strict(&inflate(&corrupt.staged_rows[id]).unwrap()).unwrap();
+            *slot(&mut row, path) = invalid;
+            corrupt
+                .staged_rows
+                .insert(id.into(), deflate(&serialize_row(&row)).unwrap());
+            assert!(
+                plan(&corrupt, &opts).is_err(),
+                "{profile:?}: accepted corrupt register {id} at {path:?}"
+            );
+        }
+    }
+}

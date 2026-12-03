@@ -17,6 +17,7 @@ use anyhow::{Result, anyhow};
 
 #[path = "registers_export.rs"]
 pub(crate) mod export;
+pub use export::matches_native_information_register_projection;
 #[path = "registers_parts.rs"]
 pub mod parts;
 

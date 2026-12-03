@@ -133,10 +133,13 @@ and `verify-change` / `review-change` to each integrated increment.
   Report/DataProcessor, mixed service-order and 28 further own File proofs,
   all four composed SQL backend/profile first-apply and recovery tests:
   [composed first-publication checkpoint](evidence/initial-nonpersistent-composed-20261203.md).
+  The four frozen full Coverage stages now pass the previous two hidden
+  InformationRegister property comparison cases:
+  [stored-field projection proof](evidence/information-register-coverage-projection-20261203.md).
   Empty ExternalDataSource subset: [initial external-data-source](evidence/initial-external-data-source-20261203.md),
   eight exact native planner proofs (no external connection); nonempty source,
-  actual EDS backend execution, full source cycle, unrepresented valid
-  InformationRegister layout and complete-family acceptance remain open.
+  actual EDS backend execution, full source cycle and complete-family
+  acceptance remain open.
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.

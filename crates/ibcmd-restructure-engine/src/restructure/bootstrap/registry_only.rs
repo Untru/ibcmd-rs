@@ -329,8 +329,16 @@ pub(super) fn verify(
                         candidate.kind
                     )
                 })?;
+        let rebuilt = parse_row_strict(&encoded)?;
+        let matches = if candidate.kind == super::information_registers::KIND {
+            ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(
+                &candidate.tree, &rebuilt, context,
+            )?
+        } else {
+            rebuilt == candidate.tree
+        };
         ensure!(
-            parse_row_strict(&encoded)? == candidate.tree,
+            matches,
             "registry-only {} has an unrepresented stored descriptor field or layout",
             candidate.kind
         );
