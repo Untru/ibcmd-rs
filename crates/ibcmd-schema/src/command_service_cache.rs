@@ -4,6 +4,8 @@
 
 pub const COMMAND_GROUP_KIND: &str = "CommandGroup";
 pub const COMMON_COMMAND_KIND: &str = "CommonCommand";
+/// The inline command of an owning metadata object.
+pub const OWNED_COMMAND_KIND: &str = "Command";
 pub const COMMON_COMMAND_CLASS: &str = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
 /// Explicit stored UUID fallback in the descriptor XML vocabulary.
 pub const EXPLICIT_UUID_REFERENCE_PREFIX: &str = "0:";
