@@ -26,7 +26,9 @@
 //! 12.5); it rewrites it at the next native apply.
 
 use anyhow::{Context, Result, bail};
-use ibcmd_restructure::descriptor::CHOICE_MODE;
+use ibcmd_restructure::descriptor::{
+    CHOICE_MODE_BOTH_WAYS, CHOICE_MODE_FROM_FORM, CHOICE_MODE_QUICK_CHOICE,
+};
 
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 use crate::restructure::caches::facts::ObjectFacts;
@@ -221,20 +223,15 @@ impl HelpProps {
                 tagged("N", facts.number("SubordinationUse")?),
             ),
         ];
-        let mode = facts.number("ChoiceMode")?;
-        let mode = CHOICE_MODE
-            .iter()
-            .find_map(|(name, code)| (*code == mode).then_some(*name))
-            .context("invalid catalog ChoiceMode code")?;
         let quick = match facts.number("QuickChoice")? {
             0 => false,
             1 => true,
             _ => bail!("invalid catalog QuickChoice flag"),
         };
-        let effective_quick = match mode {
-            "FromForm" => false,
-            "QuickChoice" => true,
-            "BothWays" => quick,
+        let effective_quick = match facts.number("ChoiceMode")? {
+            CHOICE_MODE_FROM_FORM => false,
+            CHOICE_MODE_QUICK_CHOICE => true,
+            CHOICE_MODE_BOTH_WAYS => quick,
             _ => bail!("unrepresented catalog ChoiceMode contract"),
         };
         if effective_quick {
