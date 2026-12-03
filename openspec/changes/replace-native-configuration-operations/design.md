@@ -365,6 +365,10 @@ The seven generated type pairs follow the native Record/Manager/Selection/
 List/RecordSet/RecordKey/RecordManager declaration. An ordinary independent
 register allocates an InfoRg number followed by dimension, resource and
 attribute fields in that order, and publishes an initially empty relation.
+As measured separately on the full combined 27/85 configurations, applicable
+unindexed common attributes follow its own fields and reuse the shared field
+numbers; the same required XDTO common-attribute properties occur in both
+record and record-key blocks.
 Its unique clustered ByDims key uses dimensions and optional Period;
 periodic independent registers also have the ordered ByPeriod index.
 Bind recorder-subordinate registers to the actual document RegisterRecords
@@ -377,7 +381,12 @@ Names, registry, TypeIndex, TypeSets, XDTO record/set/key types and
 presentation/help/type-dependency service properties are derived from the
 verified identities; no native table copy or fallback is used. The
 FunctionalOption location may reference a measured boolean register
-resource in this graph. Unrepresented register effects, members or indexes
+resource in this graph. The native property 7 is write mode (not EditType),
+and virtual slice names exist for every periodic register independently of
+whether the corresponding total is enabled. Owned commands contribute the
+same typed command-cache identity and presentation properties as native
+CommonCommand values, with the distinct information-register registry class.
+Unrepresented register effects, members or indexes
 fail before publication until their independent controls are admitted.
 
 ## Alternatives

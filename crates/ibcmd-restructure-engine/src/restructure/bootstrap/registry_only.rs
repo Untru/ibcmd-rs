@@ -73,6 +73,7 @@ pub(super) struct VerifiedDescriptor {
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
     pub sequence: Option<super::sequences::Sequence>,
     pub journal: Option<super::document_journals::Journal>,
+    pub information_register: Option<super::information_registers::InformationRegister>,
     style: bool,
     role: bool,
 }
@@ -94,6 +95,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == COMMON_FORM_KIND
         || kind == super::sequences::KIND
         || kind == super::document_journals::KIND
+        || kind == super::information_registers::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -271,6 +273,7 @@ pub(super) fn verify(
                 } else if kind == super::constants::KIND
                     || kind == super::sequences::KIND
                     || kind == super::document_journals::KIND
+                    || kind == super::information_registers::KIND
                 {
                     (None, None)
                 } else {
@@ -286,6 +289,7 @@ pub(super) fn verify(
                 kind == SUBSYSTEM_KIND
                     || kind == super::sequences::KIND
                     || kind == super::document_journals::KIND
+                    || kind == super::information_registers::KIND
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -393,6 +397,17 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let information_register = (candidate.kind == super::information_registers::KIND)
+            .then(|| {
+                super::information_registers::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                    &candidate.path,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -410,6 +425,7 @@ pub(super) fn verify(
                         common_form,
                         sequence,
                         journal,
+                        information_register,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

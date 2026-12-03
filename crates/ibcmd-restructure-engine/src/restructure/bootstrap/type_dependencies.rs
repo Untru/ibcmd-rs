@@ -9,7 +9,10 @@ use uuid::Uuid;
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
 
-use super::{constants::Constant, generated_types::Generated, sequences::Sequence};
+use super::{
+    constants::Constant, generated_types::Generated, information_registers::InformationRegister,
+    sequences::Sequence,
+};
 
 /// Maintains the native order of direct uses (descriptor traversal) and of
 /// defined identities (first occurrence in those canonical stored patterns).
@@ -44,6 +47,7 @@ impl Dependencies {
     pub(super) fn build(
         constants: &[Constant],
         sequences: &[Sequence],
+        information_registers: &[InformationRegister],
         generated: &[Generated],
     ) -> Result<Self> {
         let declared = generated
@@ -113,6 +117,20 @@ impl Dependencies {
             }
             add_use(&sequence.header.uuid, owner_refs);
         }
+        for register in information_registers {
+            let mut owner_refs = Vec::new();
+            let mut seen = BTreeSet::new();
+            for member in &register.members {
+                let refs = pattern_refs(&member.pattern)?;
+                for id in &refs {
+                    if seen.insert(id.clone()) {
+                        owner_refs.push(id.clone());
+                    }
+                }
+                add_use(&member.header.uuid, refs);
+            }
+            add_use(&register.header.uuid, owner_refs);
+        }
         Ok(Self { uses, dependants })
     }
 
@@ -160,9 +178,23 @@ impl Dependencies {
         *uses = property(self.uses.iter().map(|(id, _)| id.as_str()));
         insertion.push(global);
         for (id, types) in &self.uses {
+            if let Some(entry) = insertion.iter_mut().find(|entry| entry.key == *id) {
+                ensure!(
+                    !entry
+                        .props
+                        .iter()
+                        .any(|(property, _)| property == TYPE_DEPENDENCIES_PROPERTY),
+                    "duplicate type dependency property"
+                );
+                entry.props.push((
+                    TYPE_DEPENDENCIES_PROPERTY.into(),
+                    property(types.iter().map(String::as_str)),
+                ));
+                continue;
+            }
             ensure!(
                 occupied.insert(id.clone()),
-                "type dependency property already has an owner entry"
+                "duplicate type dependency owner key"
             );
             insertion.push(Entry {
                 key: id.clone(),
@@ -224,7 +256,7 @@ mod tests {
             0x817a20,
             Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
         );
-        assert!(Dependencies::build(&[], &[], &[base, alias]).is_err());
+        assert!(Dependencies::build(&[], &[], &[], &[base, alias]).is_err());
     }
     #[test]
     fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {

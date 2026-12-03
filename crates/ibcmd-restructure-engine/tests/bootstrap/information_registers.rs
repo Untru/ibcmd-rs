@@ -9,6 +9,7 @@ pub(super) enum Mode {
     Recorders,
     Types,
     Option,
+    Shared,
 }
 
 pub(super) fn extend_source(
@@ -28,7 +29,7 @@ pub(super) fn extend_source(
     let mut children = String::new();
     let folder = public.join("InformationRegisters");
     let names = match mode {
-        Mode::Plain => vec!["CovTemplate".to_owned()],
+        Mode::Plain | Mode::Shared => vec!["CovTemplate".to_owned()],
         Mode::All => {
             let mut names = std::fs::read_dir(&folder)
                 .unwrap()
@@ -180,6 +181,7 @@ fn initial_information_registers_cover_plain_members_periodic_totals_and_recorde
             Mode::Recorders,
             Mode::Types,
             Mode::Option,
+            Mode::Shared,
         ] {
             let mixed = mode != Mode::Plain;
             let input = member_source_input(
@@ -189,6 +191,8 @@ fn initial_information_registers_cover_plain_members_periodic_totals_and_recorde
                 mixed,
                 MemberSource {
                     information_registers: Some(mode),
+                    common_attributes: (mode == Mode::Shared)
+                        .then_some(common_attributes::Mode::Automatic),
                     ..Default::default()
                 },
             );
@@ -207,6 +211,31 @@ fn initial_information_registers_cover_plain_members_periodic_totals_and_recorde
             };
             let owners = descriptor_names(&input, "InformationRegister");
             assert!(!owners.is_empty());
+            use ibcmd_restructure::service_cache::rows;
+            use ibcmd_restructure_engine::restructure::caches::{
+                help_props::HelpProps,
+                names_tables::NamesTables,
+                type_index::TypeIndex,
+                type_sets::{TypeSets, member_id},
+                xdto_types::XdtoModel,
+            };
+            let cache = |key: &str| {
+                inflate(
+                    &result
+                        .params
+                        .iter()
+                        .find(|row| row.name == key)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap()
+            };
+            let registry = ibcmd_restructure_engine::si::parse(&cache(rows::REGISTRY)).unwrap();
+            let names = NamesTables::parse(&cache(rows::NAMES_TABLES)).unwrap();
+            let index = TypeIndex::parse(&cache(rows::TYPE_INDEX)).unwrap();
+            let sets = TypeSets::parse(&cache(rows::TYPE_SETS)).unwrap();
+            let xdto = XdtoModel::parse(&cache(rows::XDTO)).unwrap();
+            let help = HelpProps::parse(&cache(rows::HELP_PROPS)).unwrap();
             for id in owners {
                 let number = result
                     .names
@@ -219,6 +248,91 @@ fn initial_information_registers_cover_plain_members_periodic_totals_and_recorde
                     .find(|t| t.name == name)
                     .expect("register physical table");
                 assert!(!table.columns.is_empty());
+                let native_name = format!("InfoRg{number}");
+                let schema = result.schema.named(&native_name).unwrap();
+                let fields = schema.fields().unwrap();
+                let indexes = schema.indexes().unwrap();
+                let subordinate = fields.iter().any(|field| field.name == "Recorder");
+                let periodic = fields.iter().any(|field| field.name == "Period");
+                let by_dims = indexes.iter().find(|idx| idx.name == "ByDims").unwrap();
+                assert_eq!(by_dims.unique, !subordinate);
+                assert_eq!(by_dims.clustered, !subordinate);
+                assert_eq!(indexes.len(), if periodic || subordinate { 2 } else { 1 });
+                if subordinate {
+                    assert!(
+                        indexes
+                            .iter()
+                            .any(|idx| idx.name == "ByRecorder" && idx.unique && idx.clustered)
+                    );
+                }
+                if periodic {
+                    assert!(
+                        indexes
+                            .iter()
+                            .any(|idx| idx.name == "ByPeriod" && idx.unique && !idx.clustered)
+                    );
+                }
+                let record = registry
+                    .records
+                    .iter()
+                    .find(|record| record.uuid == id)
+                    .unwrap();
+                assert_eq!(
+                    registry.classes[record.kind],
+                    "13134201-f60b-11d5-a3c7-0050bae0a776"
+                );
+                let generated = index
+                    .sections
+                    .iter()
+                    .flat_map(|section| &section.entries)
+                    .find(|entry| entry.object == id)
+                    .unwrap();
+                assert_eq!(
+                    generated
+                        .types
+                        .iter()
+                        .map(|slot| slot.index)
+                        .collect::<Vec<_>>(),
+                    [0, 1, 2, 3, 4, 5, 6]
+                );
+                assert!(sets.sets.iter().any(|(key, members)| {
+                    key == "07a69271-b204-40d7-842e-a5ce48c0c9bc"
+                        && members
+                            .iter()
+                            .any(|member| member_id(member) == Some(&generated.types[4].type_id))
+                }));
+                let named = names
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.object == id)
+                    .collect::<Vec<_>>();
+                assert_eq!(named.len(), if periodic { 3 } else { 1 });
+                assert_eq!(named[0].table.as_ref().unwrap().number, number);
+                assert!(named.iter().skip(1).all(|entry| entry.table.is_none()));
+                for kind in ["Record", "RecordKey", "RecordSet"] {
+                    assert!(
+                        xdto.xml
+                            .contains(&format!("InformationRegister{kind}.{}", record.name))
+                    );
+                }
+                assert!(help.entries.iter().any(
+                    |entry| entry.key == id && entry.props.iter().any(|(prop, _)| prop == "7")
+                ));
+                if mode == Mode::Shared {
+                    let shared = result
+                        .names
+                        .number_of(&Uuid::from_u128(0x820002).to_string(), "Fld")
+                        .unwrap();
+                    assert!(
+                        fields
+                            .iter()
+                            .any(|field| field.name == format!("Fld{shared}"))
+                    );
+                    assert!(
+                        xdto.xml
+                            .contains("<property name=\"CovAutoUse_Use\" type=\"xs:string\"/>")
+                    );
+                }
                 assert!(
                     result
                         .initial_rows

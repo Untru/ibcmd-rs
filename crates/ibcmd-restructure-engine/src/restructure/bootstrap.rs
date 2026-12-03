@@ -14,6 +14,7 @@ mod filter_criteria;
 mod forms;
 mod functional_options;
 mod generated_types;
+mod information_registers;
 mod owned_descriptors;
 mod owned_forms;
 mod physical;
@@ -334,6 +335,7 @@ pub fn plan_with_clock(
     let mut constants = Vec::new();
     let mut sequences = Vec::new();
     let mut journals = Vec::new();
+    let mut information_registers = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -437,6 +439,16 @@ pub fn plan_with_clock(
                             &mut classes,
                         )?);
                         journals.push(journal);
+                        continue;
+                    }
+                    if let Some(register) = verified.information_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "information register identity differs from staged owner"
+                        );
+                        records.extend(register.records(&mut classes, &uuid)?);
+                        common_command_owners.extend(register.commands.iter().cloned());
+                        information_registers.push(register);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -722,6 +734,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for register in &information_registers {
+        let owner = Uuid::parse_str(&register.header.uuid)?;
+        for id in &register.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial information register generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -893,8 +918,12 @@ pub fn plan_with_clock(
         physical_objects.iter().map(|(_, facts, _)| facts),
     )?;
     let consumed = owned.complete(&staged, &context)?;
-    let type_dependencies =
-        type_dependencies::Dependencies::build(&constants, &sequences, &generated_owners)?;
+    let type_dependencies = type_dependencies::Dependencies::build(
+        &constants,
+        &sequences,
+        &information_registers,
+        &generated_owners,
+    )?;
     let physical = physical::build(
         physical::PhysicalInput {
             staged: &staged,
@@ -907,6 +936,7 @@ pub fn plan_with_clock(
             constants: &constants,
             sequences: &sequences,
             journals: &journals,
+            information_registers: &information_registers,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,
