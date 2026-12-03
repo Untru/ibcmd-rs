@@ -522,6 +522,32 @@ pub(super) struct DynamicHelpPublication {
     pub(super) mobile_before: Vec<u8>,
 }
 
+fn require_changed_help_version(
+    active: &VersionsRow,
+    staged: &VersionsRow,
+    name: &str,
+) -> Result<()> {
+    let version = |map: &VersionsRow| -> Result<uuid::Uuid> {
+        let mut entries = map
+            .entries
+            .iter()
+            .filter(|(row, _)| row.eq_ignore_ascii_case(name));
+        let (_, value) = entries
+            .next()
+            .context("changed owner Help lacks its exact version entry")?;
+        ensure!(
+            entries.next().is_none() && !value.is_nil(),
+            "changed owner Help has duplicate or nil version entries"
+        );
+        Ok(*value)
+    };
+    ensure!(
+        version(active)? != version(staged)?,
+        "changed owner Help must have a distinct staged version"
+    );
+    Ok(())
+}
+
 pub(super) fn plan_first_dynamic(
     client: &dyn SqlClient,
     database: &str,
@@ -530,6 +556,7 @@ pub(super) fn plan_first_dynamic(
     profile: BootstrapProfile,
     body_name: &str,
 ) -> Result<DynamicHelpPublication> {
+    require_changed_help_version(active_versions, staged_versions, body_name)?;
     let HelpInputs {
         snapshot,
         guard,
@@ -609,6 +636,34 @@ mod tests {
     use super::*;
     use crate::apply_check::ObjectChange;
     use uuid::Uuid;
+
+    #[test]
+    fn changed_help_requires_unique_nonnil_distinct_effective_versions_even_without_master_document()
+     {
+        let name = format!("{}.1", Uuid::from_u128(100));
+        let make = |entries: Vec<(String, Uuid)>| VersionsRow {
+            generation: Uuid::from_u128(1000),
+            count: entries.len(),
+            entries,
+        };
+        let old = make(vec![(name.clone(), Uuid::from_u128(200))]);
+        let next = make(vec![(name.clone(), Uuid::from_u128(201))]);
+        assert!(require_changed_help_version(&old, &next, &name).is_ok());
+        assert!(
+            require_changed_help_version(&old, &old, &name).is_err(),
+            "changed physical Help must not reuse its version"
+        );
+        assert!(require_changed_help_version(&old, &make(vec![]), &name).is_err());
+        assert!(require_changed_help_version(&make(vec![]), &next, &name).is_err());
+        let nil = make(vec![(name.clone(), Uuid::nil())]);
+        assert!(require_changed_help_version(&nil, &next, &name).is_err());
+        assert!(require_changed_help_version(&old, &nil, &name).is_err());
+        let duplicate = make(vec![
+            (name.clone(), Uuid::from_u128(201)),
+            (name.to_ascii_uppercase(), Uuid::from_u128(202)),
+        ]);
+        assert!(require_changed_help_version(&old, &duplicate, &name).is_err());
+    }
 
     #[test]
     fn cache_epoch_composes_bound_registry_and_help_payloads_and_preserves_other_writes() {
