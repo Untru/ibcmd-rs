@@ -39,6 +39,9 @@ pub const TYPE_INDEX_CLASS_ORDER: &[&str] = &[
     "46b4cd97-fd13-4eaa-aba2-3bddd7699218", // SettingsStorage
     "c045099e-13b9-4fb6-9d50-fca00202971e", // DefinedType
     "5274d9fc-9c3a-4a71-8f5e-a0db8ab23de5", // ExternalDataSource
+    crate::external_data_source_children::ROOT_TABLES_COLLECTION,
+    crate::external_data_source_children::ROOT_CUBES_COLLECTION,
+    crate::external_data_source_children::CUBE_DIMENSION_TABLES_COLLECTION,
     crate::calculation_families::CHART_CLASS,
     crate::calculation_families::REGISTER_CLASS,
 ];

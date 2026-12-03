@@ -23,6 +23,7 @@ mod forms;
 mod functional_options;
 mod generated_types;
 mod information_registers;
+mod nested_external_sources;
 mod nonpersistent;
 mod owned_descriptors;
 mod owned_forms;
@@ -331,6 +332,26 @@ pub fn plan_with_clock(
         subsystems::bind(subsystem_roots, &uuid, &staged, &mut context, &mut declared)?;
     let owned_descriptors =
         owned_descriptors::bind(&root_facts.children, &staged, &mut context, &mut declared)?;
+    for child in &owned_descriptors {
+        if nested_external_sources::is_child(child.kind) {
+            let tree = parse_row(&row_bytes(staged[&child.id]))?;
+            let full = context.names.name(&child.id).context("EDS child scope")?;
+            let (prefix, _) = full.rsplit_once('.').context("EDS child name")?;
+            let (parent, _) = prefix.rsplit_once('.').context("EDS child parent")?;
+            let names = ibcmd_metadata_model::metadata_model::export::owned_object_names(
+                child.kind, &tree, parent,
+            )?;
+            let owner = Uuid::parse_str(&child.id)?;
+            for generated in names.types {
+                for id in [&generated.type_id, &generated.value_id] {
+                    initial_type_owners
+                        .entry(Uuid::parse_str(id)?)
+                        .or_default()
+                        .insert(owner);
+                }
+            }
+        }
+    }
     context.names.validate_unique_logical_names()?;
     let version =
         inflate_complete_row(staged[configuration_rows::VERSION]).context("ConfigSave.version")?;
@@ -343,7 +364,7 @@ pub fn plan_with_clock(
         .context("ConfigSave.versions")?;
     let staged_versions = parse_versions_plain(&versions)?;
     staged_versions.validate_initial_inventory(&staged.keys().cloned().collect())?;
-    let external_source_files =
+    let mut external_source_files =
         external_sources::plan(&root_facts.children, &staged_versions.generation)?;
     let default_help_language = root_facts.default_language_uuid.clone();
     let mut records = vec![NewRecord {
@@ -394,6 +415,7 @@ pub fn plan_with_clock(
     )?;
     let mut subsystem_owners = Vec::new();
     let mut generated_owners = Vec::new();
+    let mut external_graphs = Vec::new();
     let mut filter_owners = Vec::new();
     let mut command_group_owners = Vec::new();
     let mut common_command_owners = Vec::new();
@@ -466,6 +488,25 @@ pub fn plan_with_clock(
                     let verified = registry_only_headers
                         .remove(&object)
                         .context("registry-only owner lacks its verified descriptor")?;
+                    if let Some(external) = verified.external_source {
+                        let graph = nested_external_sources::Graph::bind(
+                            external,
+                            &mut registry_only_headers,
+                        )?;
+                        records.extend(graph.records(
+                            &uuid,
+                            &mut classes,
+                            &mut descriptors,
+                            &mut kinds,
+                        )?);
+                        generated_owners.push(
+                            verified
+                                .generated
+                                .context("EDS root generated types missing")?,
+                        );
+                        external_graphs.push(graph);
+                        continue;
+                    }
                     if let Some(sequence) = verified.sequence {
                         ensure!(
                             sequence.header.uuid == object,
@@ -863,6 +904,13 @@ pub fn plan_with_clock(
                 );
             }
         }
+    }
+    for graph in &external_graphs {
+        graph.validate_generated(
+            &initial_type_owners,
+            &registry_identities,
+            &declared_identities,
+        )?;
     }
     for constant in &constants {
         let owner = Uuid::parse_str(&constant.uuid)?;
@@ -1275,6 +1323,7 @@ pub fn plan_with_clock(
             node_clock: clock,
             publication_identity: options.mobile_generation,
             generated_owners,
+            external_graphs: &external_graphs,
             filter_owners: &filter_owners,
         },
         names.clone(),
@@ -1282,6 +1331,11 @@ pub fn plan_with_clock(
         &mut service,
         &consumed,
         &physical_commands,
+    )?;
+    nested_external_sources::apply_owner_states(
+        &mut external_source_files,
+        &external_graphs,
+        &physical.names,
     )?;
     subsystems::add(&mut service, &subsystem_owners, &root_collections)?;
     owned.add_presentations(&mut service, &root_collections)?;

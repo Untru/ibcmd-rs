@@ -63,6 +63,7 @@ struct Candidate {
 pub(super) struct VerifiedDescriptor {
     pub header: Header,
     pub generated: Option<generated_types::Generated>,
+    pub external_source: Option<super::nested_external_sources::Descriptor>,
     pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
     pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
     pub filter: Option<super::filter_criteria::Filter>,
@@ -88,6 +89,7 @@ pub(super) struct VerifiedDescriptor {
 
 pub(super) fn verified_kind(kind: &str) -> bool {
     admitted(kind)
+        || super::nested_external_sources::is_child(kind)
         || kind == crate::restructure::common::COMMON_ATTRIBUTE_KIND
         || kind == StyleLayout::KIND
         || kind == RoleLayout::KIND
@@ -315,7 +317,19 @@ pub(super) fn verify(
                     "PaletteColor requires its measured 8.5 descriptor profile"
                 );
             }
-            let identities = object_names(kind, &tree)?;
+            let identities = if super::nested_external_sources::is_child(kind) {
+                let full = context
+                    .names
+                    .name(object)
+                    .context("EDS child scoped name")?;
+                let (prefix, _) = full.rsplit_once('.').context("EDS child name")?;
+                let (parent, _) = prefix.rsplit_once('.').context("EDS child parent")?;
+                ibcmd_metadata_model::metadata_model::export::owned_object_names(
+                    kind, &tree, parent,
+                )?
+            } else {
+                object_names(kind, &tree)?
+            };
             ensure!(
                 identities.uuid == *object,
                 "verified descriptor identity differs from owner"
@@ -325,7 +339,8 @@ pub(super) fn verify(
                     (Some(generated_types::decode(family, identities)?), None)
                 } else if kind == filter_service_cache::KIND {
                     (None, Some(identities))
-                } else if kind == super::constants::KIND
+                } else if super::nested_external_sources::is_child(kind)
+                    || kind == super::constants::KIND
                     || kind == super::sequences::KIND
                     || kind == super::document_journals::KIND
                     || super::nonpersistent::admitted(kind)
@@ -348,7 +363,8 @@ pub(super) fn verify(
                     (None, None)
                 };
             ensure!(
-                kind == SUBSYSTEM_KIND
+                super::nested_external_sources::is_family(kind)
+                    || kind == SUBSYSTEM_KIND
                     || kind == super::sequences::KIND
                     || kind == super::document_journals::KIND
                     || super::nonpersistent::admitted(kind)
@@ -387,15 +403,20 @@ pub(super) fn verify(
     headers.try_reserve(candidate_count)?;
     for candidate in candidates {
         let header = candidate.header;
-        let encoded =
-            compile_descriptor(&candidate.kind, &candidate.path, &candidate.xml, &compiler)
-                .with_context(|| {
-                    format!(
-                        "registry-only {} descriptor cannot be reconstructed",
-                        candidate.kind
-                    )
-                })?;
-        let rebuilt = parse_row_strict(&encoded)?;
+        let rebuilt = if candidate.kind == "DimensionTable" {
+            ibcmd_metadata_model::metadata_model::external_data_source_children::verify_dimension_table_native_projection(&candidate.path,&candidate.xml,&compiler,&candidate.tree)?;
+            candidate.tree.clone()
+        } else {
+            let encoded =
+                compile_descriptor(&candidate.kind, &candidate.path, &candidate.xml, &compiler)
+                    .with_context(|| {
+                        format!(
+                            "registry-only {} descriptor cannot be reconstructed",
+                            candidate.kind
+                        )
+                    })?;
+            parse_row_strict(&encoded)?
+        };
         let matches = if candidate.kind == super::information_registers::KIND {
             ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(
                 &candidate.tree, &rebuilt, context,
@@ -414,6 +435,16 @@ pub(super) fn verify(
             candidate.kind
         );
         let identity = header.uuid.clone();
+        let external_source = super::nested_external_sources::is_family(&candidate.kind)
+            .then(|| {
+                super::nested_external_sources::Descriptor::decode(
+                    &candidate.kind,
+                    &candidate.xml,
+                    header.clone(),
+                    &compiler,
+                )
+            })
+            .transpose()?;
         let command_group = if candidate.kind == COMMAND_GROUP_KIND {
             Some(super::command_groups::decode(
                 &candidate.xml,
@@ -583,6 +614,7 @@ pub(super) fn verify(
                     VerifiedDescriptor {
                         header,
                         generated: candidate.generated,
+                        external_source,
                         command_group,
                         common_command,
                         filter,

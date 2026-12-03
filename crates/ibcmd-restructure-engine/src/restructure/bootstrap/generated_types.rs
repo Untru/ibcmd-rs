@@ -115,7 +115,12 @@ impl Generated {
 /// stored descriptor through the closed source compiler.
 pub(super) fn decode(family: Family, names: ObjectNames) -> Result<Generated> {
     ensure!(
-        names.children.is_empty(),
+        names.children.is_empty()
+            || (family == Family::External
+                && names
+                    .children
+                    .iter()
+                    .all(|(name, _)| name.starts_with(&format!("{}.Function.", names.full_name)))),
         "generated type owner has unrepresented children"
     );
     ensure!(

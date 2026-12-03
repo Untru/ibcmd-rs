@@ -168,11 +168,19 @@ pub(super) fn extend_standalone(
         }
         return;
     }
-    if matches!(family, "ExternalDataSource" | "ExternalDataSourceMultiple") {
+    if matches!(
+        family,
+        "ExternalDataSource" | "ExternalDataSourceMultiple" | "ExternalDataSourceFunction"
+    ) {
         let original =
             std::fs::read_to_string(public.join("ExternalDataSources/CovTemplate.xml")).unwrap();
-        if family == "ExternalDataSource" {
+        if matches!(family, "ExternalDataSource" | "ExternalDataSourceFunction") {
             append(configuration, "ExternalDataSource", "CovTemplate");
+            let original = if family == "ExternalDataSourceFunction" {
+                original.replace("<ChildObjects/>", r#"<ChildObjects><Function uuid="a0000000-0000-4000-8000-000000000817"><Properties><Name>ProbeFunction</Name><Synonym/><Comment/><ReturnValue>false</ReturnValue><Type><v8:Type>xs:boolean</v8:Type></Type><ExpressionInDataSource/></Properties></Function></ChildObjects>"#)
+            } else {
+                original
+            };
             files.push((
                 source.join("ExternalDataSources/CovTemplate.xml"),
                 Arc::new(original.into_bytes()),
@@ -237,6 +245,61 @@ pub(super) fn extend_standalone(
                 source.join(folder).join(path.file_name().unwrap()),
                 Arc::new(xml.into_bytes()),
             ));
+        }
+    }
+}
+
+#[test]
+fn initial_external_source_inline_function_enters_complete_native_registry() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let stage = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                generated_type_standalone: Some("ExternalDataSourceFunction"),
+                ..Default::default()
+            },
+        );
+        let baseline = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                generated_type_standalone: Some("ExternalDataSource"),
+                ..Default::default()
+            },
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let actual = plan(&stage, &opts).unwrap();
+        let empty = plan(&baseline, &opts).unwrap();
+        let cached = |result: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan,
+                      name: &str| {
+            inflate(&result.params.iter().find(|r| r.name == name).unwrap().bytes).unwrap()
+        };
+        let registry = String::from_utf8(cached(&actual, rows::REGISTRY)).unwrap();
+        let id = descriptor_names(&stage, "ExternalDataSource")[0].clone();
+        assert!(registry.contains("a98a108a-49a0-4dcf-bfd0-aa4b89eeb3f5"));
+        assert!(registry.contains(&format!("a0000000-0000-4000-8000-000000000817,{id}")));
+        assert!(registry.contains("\"ProbeFunction\""));
+        for name in [
+            rows::TYPE_INDEX,
+            rows::TYPE_SETS,
+            rows::NAMES_TABLES,
+            rows::HELP_PROPS,
+            rows::XDTO,
+            "DBNames",
+        ] {
+            assert_eq!(
+                cached(&actual, name),
+                cached(&empty, name),
+                "{profile:?}: {name}"
+            );
         }
     }
 }

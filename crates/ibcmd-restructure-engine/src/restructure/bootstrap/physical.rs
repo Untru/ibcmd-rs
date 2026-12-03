@@ -73,6 +73,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub node_clock: Option<InitialDateTime>,
     pub publication_identity: uuid::Uuid,
     pub generated_owners: Vec<super::generated_types::Generated>,
+    pub external_graphs: &'a [super::nested_external_sources::Graph],
     pub filter_owners: &'a [super::filter_criteria::Filter],
 }
 
@@ -207,11 +208,16 @@ pub(super) fn build(
         node_clock,
         publication_identity,
         generated_owners,
+        external_graphs,
         filter_owners,
     } = input;
     let has_external_parameters = generated_owners
         .iter()
         .any(super::generated_types::Generated::needs_external_parameters);
+    let external_allocations = external_graphs.iter().try_fold(0usize, |n, g| {
+        n.checked_add(g.allocation_count())
+            .context("EDS virtual name count overflow")
+    })?;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
         new_descriptors: staged
@@ -351,6 +357,8 @@ pub(super) fn build(
                     .context("initial Bot allocation count overflow")?
                     .checked_add(u64::from(has_external_parameters))
                     .context("initial external parameter allocation count overflow")?
+                    .checked_add(u64::try_from(external_allocations)?)
+                    .context("initial EDS name allocation overflow")?
                     .checked_add(u64::try_from(integration_allocations)?)
                     .context("initial IntegrationService allocation count overflow")?
                     .checked_add(1)
@@ -362,6 +370,9 @@ pub(super) fn build(
                 next,
                 names_after: names,
             };
+            for graph in external_graphs {
+                graph.allocate(&mut running)?;
+            }
             if has_external_parameters {
                 allocate_external_parameters(&mut running)?;
             }
@@ -393,10 +404,12 @@ pub(super) fn build(
             }
             super::nonpersistent::append_type_index(nonpersistent, &all, &mut sections)?;
             super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+            super::nested_external_sources::append_types(external_graphs, &mut sections)?;
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
         }
         let mut tables = Vec::new();
+        super::nested_external_sources::append_no_physical(external_graphs, &names, service)?;
         let mut initial_rows = Vec::new();
         if has_external_parameters {
             append_external_parameters(&names, &mut schema, &mut tables)?;
@@ -608,6 +621,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(journal_allocations))
         .and_then(|count| count.checked_add(information_register_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
+        .and_then(|count| count.checked_add(external_allocations))
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
         .and_then(|count| count.checked_add(calculation_allocations))
@@ -636,6 +650,9 @@ pub(super) fn build(
         next,
         names_after: names,
     };
+    for graph in external_graphs {
+        graph.allocate(&mut running)?;
+    }
     // First application allocates all main tables, then completes each
     // owner's attributes and sections before entering the next owner. The
     // incremental creation allocator has a separate, retained contract.
@@ -1668,6 +1685,14 @@ pub(super) fn build(
         service.insert(rows::NAMES_TABLES, table_names.render());
     }
     super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+    super::nested_external_sources::append_types(external_graphs, &mut sections)?;
+    super::nested_external_sources::append_names_help(
+        external_graphs,
+        &running.names_after,
+        &mut table_names,
+        &mut help,
+    )?;
+    service.insert(rows::NAMES_TABLES, table_names.render());
     super::calculation_families::append_caches(
         calculation_charts,
         calculation_registers,
@@ -1753,6 +1778,7 @@ pub(super) fn build(
         &deferred,
         &accounting_blocks,
     )?;
+    super::nested_external_sources::append_xdto(external_graphs, &mut model)?;
     for register in information_registers {
         register.append_xdto(&created, &context.refs, &refs, &context.common, &mut model)?;
     }

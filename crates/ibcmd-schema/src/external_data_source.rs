@@ -11,6 +11,8 @@ pub const FULL_NAME_PREFIX: &str = "ExternalDataSource.";
 /// A single global relation, allocated by the first nonempty collection of
 /// ExternalDataSource roots; its physical name has no numeric suffix.
 pub const PARAMETERS_TABLE_KIND: &str = "ExtDataSrcPrms";
+/// Nonphysical name allocated for every EDS table/cube/dimension table.
+pub const VIRTUAL_TABLE_KIND: &str = "EDBT";
 pub const PARAMETERS_FIELDS: &[(&str, &str, u64, u64, bool)] = &[
     ("UserId", "B", 16, 0, false),
     ("ExtDataSrcId", "B", 16, 0, false),
