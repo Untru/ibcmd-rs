@@ -33,7 +33,7 @@ use crate::restructure::{
 use anyhow::{Context as _, Result, ensure};
 use ibcmd_restructure::{
     initial::InitialDateTime,
-    schema::{external_data_source_layout, integration_service_layout},
+    schema::{external_data_source_layout, initial_cache_phases, integration_service_layout},
     service_cache::{
         CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
         filter_service_cache::BY_FIELD_KIND,
@@ -1741,7 +1741,16 @@ pub(super) fn build(
 }
 
 fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
-    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
+    let insertion = initial_cache_phases::TYPE_INDEX_CLASS_ORDER
+        .iter()
+        .copied()
+        .filter(|class| sections.iter().any(|section| section.class == *class))
+        .collect::<Vec<_>>();
+    ensure!(
+        insertion.len() == sections.len(),
+        "unrepresented or duplicate initial type index class"
+    );
+    let section_order = iteration_order(insertion)?;
     let mut ordered = Vec::new();
     ordered.try_reserve(section_order.len())?;
     for class in section_order {

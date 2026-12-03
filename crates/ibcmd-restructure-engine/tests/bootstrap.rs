@@ -18,6 +18,8 @@ mod accounting_registers;
 mod accumulation_registers;
 #[path = "bootstrap/business_task.rs"]
 mod business_task;
+#[path = "bootstrap/cache_phases.rs"]
+mod cache_phases;
 #[path = "bootstrap/calculation_families.rs"]
 mod calculation_families;
 #[path = "bootstrap/characteristic_charts.rs"]

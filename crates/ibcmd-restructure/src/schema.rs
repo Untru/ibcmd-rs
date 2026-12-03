@@ -629,6 +629,7 @@ pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
 pub use ibcmd_schema::document_journal as document_journal_layout;
 pub use ibcmd_schema::external_data_source as external_data_source_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
+pub use ibcmd_schema::initial_cache_phases;
 pub use ibcmd_schema::integration_service as integration_service_layout;
 pub use ibcmd_schema::sequence as sequence_layout;
 mod accumulation;
