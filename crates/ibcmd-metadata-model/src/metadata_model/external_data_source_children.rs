@@ -1502,6 +1502,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_source_rejects_unbound_form_and_duplicate_or_stale_identities() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-child-identity-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let form = root
+            .join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1/Forms/OwnedForm.xml");
+        let owner_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let form_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Form uuid="f8375bc3-7a38-4250-a337-6418dcb4a983"><Properties><Name>OwnedForm</Name></Properties></Form></MetaDataObject>"#;
+        let context_for = |xml: &str| {
+            DescriptorContext::with_files(
+                &root,
+                "2.20",
+                &[
+                    (owner.clone(), Arc::new(owner_xml.as_bytes().to_vec())),
+                    (table.clone(), Arc::new(xml.as_bytes().to_vec())),
+                    (form.clone(), Arc::new(form_xml.as_bytes().to_vec())),
+                ],
+            )
+            .unwrap()
+        };
+        let good=table_xml.replace("</ChildObjects>","<Form>OwnedForm</Form></ChildObjects>")
+            .replace("<DefaultObjectForm/>","<DefaultObjectForm>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Form.OwnedForm</DefaultObjectForm>");
+        let context = context_for(&good);
+        assert!(compile_descriptor(schema::TABLE_KIND, &table, good.as_bytes(), &context).is_ok());
+        let root_ref = table_xml.replace(
+            "<DefaultObjectForm/>",
+            "<DefaultObjectForm>ExternalDataSource.ВнешнийИсточникДанных1</DefaultObjectForm>",
+        );
+        let field_ref=table_xml.replace("<DefaultObjectForm/>","<DefaultObjectForm>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.Поле1</DefaultObjectForm>");
+        let duplicate = good.replace(
+            "<Form>OwnedForm</Form>",
+            "<Form>OwnedForm</Form><Form>OwnedForm</Form>",
+        );
+        let collision = table_xml.replace(
+            "63ec6041-a6b3-40b5-88d9-ba4a95747bbb",
+            "a5101839-f42e-472f-bfaa-f352e521d568",
+        );
+        for (label, xml) in [
+            ("wrong kind root", root_ref),
+            ("wrong kind field", field_ref),
+            ("duplicate sidecar", duplicate),
+            ("field/generated collision", collision),
+        ] {
+            let cx = context_for(&xml);
+            assert!(
+                compile_descriptor(schema::TABLE_KIND, &table, xml.as_bytes(), &cx).is_err(),
+                "{label}"
+            );
+        }
+        let stale = good.replace(
+            "a5101839-f42e-472f-bfaa-f352e521d568",
+            "36e6c80f-1ca0-46ec-bee4-669aaea68868",
+        );
+        assert!(
+            compile_descriptor(schema::TABLE_KIND, &table, stale.as_bytes(), &context).is_err(),
+            "stale captured generated identity"
+        );
+    }
+
     // ServiceDesk 3.10.28 / 8.5.1.1529 row, independently documented by
     // `feat/rea-form-property-inventory-20261022`
     // (`docs/evidence/rea-external-data-source-20261022/README.md`). It has

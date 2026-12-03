@@ -12,9 +12,9 @@ use ibcmd_xml::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 use super::attribute::{attribute_body, bool_prop, string_prop};
 use super::brace::Brace;
 use super::export::{ExportContext, NameIndex, write_document};
-use super::external_data_source_children::decode_row;
+use super::external_data_source_children::{decode_row, owned_names};
 use super::objects::parts::{Obj, collection, compatibility};
-use super::types::{form_uuid, metadata_ref, typed_value};
+use super::types::{metadata_ref, typed_value};
 use super::xml::Element;
 use super::{DescriptorContext, ObjectXml, native_text};
 
@@ -76,6 +76,25 @@ fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str)
         "invalid EDS child {member}"
     );
     Ok(Brace::uuid(&identity(&entry.uuid)?))
+}
+
+/// A form slot cannot name an arbitrary object or an inline field. Choice
+/// forms may also refer to a common form; default owner-form slots name Form.
+fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -> Result<Brace> {
+    if text.is_empty() {
+        return Ok(Brace::nil_uuid());
+    }
+    let object = context
+        .index
+        .objects
+        .get(text)
+        .ok_or_else(|| anyhow!("missing EDS form {text}"))?;
+    ensure!(
+        object.kind == schema::FORM_KIND
+            || (allow_common && object.kind == ibcmd_schema::metadata_kind::COMMON_FORM_KIND),
+        "EDS form slot names a non-form object: {text}"
+    );
+    Ok(Brace::uuid(&identity(&object.uuid)?))
 }
 
 fn field_id(context: &DescriptorContext, full: &str, text: &str) -> Result<String> {
@@ -147,6 +166,11 @@ fn inline_field(context: &DescriptorContext, field: &Element) -> Result<Brace> {
     let props = field
         .child("Properties")
         .ok_or_else(|| anyhow!("EDS Field has no Properties"))?;
+    form_reference(
+        context,
+        props.child_text("ChoiceForm").unwrap_or_default(),
+        true,
+    )?;
     Ok(brace_list![
         brace_list![
             Brace::num(schema::INLINE_FIELD_RECORD_CODE),
@@ -172,15 +196,18 @@ fn owner_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
         .iter()
     {
         match child.name.as_str() {
-            schema::FORM_KIND => {
-                forms.push(named_member(obj.cx, full, schema::FORM_KIND, &child.text)?)
+            schema::FORM_KIND | schema::TEMPLATE_KIND => {
+                let id = named_member(obj.cx, full, &child.name, &child.text)?;
+                ensure!(
+                    seen.insert(id.as_atom().expect("named member identity").to_owned()),
+                    "duplicate EDS named child identity"
+                );
+                if child.name == schema::FORM_KIND {
+                    forms.push(id);
+                } else {
+                    templates.push(id);
+                }
             }
-            schema::TEMPLATE_KIND => templates.push(named_member(
-                obj.cx,
-                full,
-                schema::TEMPLATE_KIND,
-                &child.text,
-            )?),
             schema::FIELD_KIND => {
                 let id = identity(
                     child
@@ -264,7 +291,7 @@ pub(super) fn compile_table(
         (schema::TABLE_DEFAULT_LIST_FORM_SLOT, "DefaultListForm"),
         (schema::TABLE_DEFAULT_CHOICE_FORM_SLOT, "DefaultChoiceForm"),
     ] {
-        body[slot] = Brace::uuid(&form_uuid(obj.text(name), context)?);
+        body[slot] = form_reference(context, obj.text(name), false)?;
     }
     for (slot, name) in [
         (schema::TABLE_OBJECT_PRESENTATION_SLOT, "ObjectPresentation"),
@@ -387,6 +414,11 @@ fn cube_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
                 let props = child
                     .child(schema::XML_PROPERTIES)
                     .ok_or_else(|| anyhow!("EDS inline member has no Properties"))?;
+                form_reference(
+                    obj.cx,
+                    props.child_text("ChoiceForm").unwrap_or_default(),
+                    true,
+                )?;
                 let body = attribute_body(&id, props, obj.cx)?;
                 if child.name == schema::DIMENSION_KIND {
                     dimensions.push(brace_list![
@@ -434,9 +466,9 @@ pub(super) fn compile_cube(
     body[schema::CUBE_USE_STANDARD_COMMANDS_SLOT] = obj.flag("UseStandardCommands")?;
     body[schema::CUBE_INCLUDE_HELP_IN_CONTENTS_SLOT] = obj.flag("IncludeHelpInContents")?;
     body[schema::CUBE_DEFAULT_RECORD_FORM_SLOT] =
-        Brace::uuid(&form_uuid(obj.text("DefaultRecordForm"), context)?);
+        form_reference(context, obj.text("DefaultRecordForm"), false)?;
     body[schema::CUBE_DEFAULT_LIST_FORM_SLOT] =
-        Brace::uuid(&form_uuid(obj.text("DefaultListForm"), context)?);
+        form_reference(context, obj.text("DefaultListForm"), false)?;
     for (slot, name) in [
         (schema::CUBE_RECORD_PRESENTATION_SLOT, "RecordPresentation"),
         (
@@ -477,6 +509,7 @@ fn finish_descriptor(
     ];
     row.extend(collections);
     let row = Brace::List(row);
+    validate_identity_graph(obj, kind, &row)?;
 
     let export = ExportContext {
         names: NameIndex::from_config_index(&context.index),
@@ -486,6 +519,85 @@ fn finish_descriptor(
     let rendered = write_document(&decode_row(kind, &row, &export)?, &context.version);
     verify_roundtrip(original, rendered.as_bytes())?;
     Ok(row)
+}
+
+/// Cross-check the exact descriptor identity graph against the captured
+/// source index, before the decoder resolves any reference. A second logical
+/// source binding must not reuse a local object, field, type or value ID.
+fn validate_identity_graph(obj: &Obj<'_>, kind: &str, row: &Brace) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Binding {
+        Object,
+        Child,
+        Type,
+        Value,
+    }
+    let context = obj.cx;
+    let full = logical_name(obj.xml, context)?;
+    let owner = full
+        .rsplit_once('.')
+        .and_then(|(stem, _)| stem.rsplit_once('.'))
+        .map(|(owner, _)| owner)
+        .ok_or_else(|| anyhow!("invalid EDS logical owner"))?;
+    let names = owned_names(kind, row, owner)?;
+    ensure!(
+        names.full_name == full && names.uuid == obj.xml.uuid,
+        "EDS descriptor identity disagrees with source graph"
+    );
+    let mut expected = BTreeMap::new();
+    let mut add = |id: &str, binding: Binding, name: &str| -> Result<()> {
+        ensure!(
+            expected
+                .insert(identity(id)?, (binding, name.to_owned()))
+                .is_none(),
+            "duplicate EDS object, field or generated identity"
+        );
+        Ok(())
+    };
+    add(&names.uuid, Binding::Object, &names.full_name)?;
+    for (name, id) in &names.children {
+        ensure!(
+            context.index.children.get(name) == Some(id),
+            "EDS inline child identity differs from captured graph: {name}"
+        );
+        add(id, Binding::Child, name)?;
+    }
+    for generated in &names.types {
+        let captured = context
+            .index
+            .generated_types
+            .get(&generated.name)
+            .ok_or_else(|| anyhow!("missing captured EDS generated type {}", generated.name))?;
+        ensure!(
+            captured.category == generated.category
+                && captured.type_id == generated.type_id
+                && captured.value_id == generated.value_id,
+            "EDS generated type differs from captured graph: {}",
+            generated.name
+        );
+        add(&generated.type_id, Binding::Type, &generated.name)?;
+        add(&generated.value_id, Binding::Value, &generated.name)?;
+    }
+    let same_binding = |id: &str, binding: Binding, name: &str| -> Result<()> {
+        if let Some((expected_kind, expected_name)) = expected.get(id) {
+            ensure!(
+                *expected_kind == binding && expected_name == name,
+                "EDS identity is also bound by another source object: {name}"
+            );
+        }
+        Ok(())
+    };
+    for (name, entry) in &context.index.objects {
+        same_binding(&entry.uuid, Binding::Object, name)?;
+    }
+    for (name, id) in &context.index.children {
+        same_binding(id, Binding::Child, name)?;
+    }
+    for (name, entry) in &context.index.generated_types {
+        same_binding(&entry.type_id, Binding::Type, name)?;
+        same_binding(&entry.value_id, Binding::Value, name)?;
+    }
+    Ok(())
 }
 
 /// Namespace-aware structural comparison against the row decoder. Ignore
