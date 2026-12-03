@@ -17,6 +17,13 @@ round-trip comparison is retained; selecting1150 must not make a1529 source
 or an unknown XML shape silently acceptable. Staged export verification is
 still required before publication.
 
+Subsequent native 1529 XML-import controls established the forward direction
+in #817: the older stored-empty standard appearance Picture is canonicalized
+to the current readable namespace. Verification therefore compares the
+expected source after this exact native conversion, not after general picture
+normalization. Unmeasured attributes, payloads and other shapes still fail.
+See `../replace-native-configuration-operations/evidence/dcs-parameter-storage-canonicalization-20261203.md`.
+
 The regression uses existing generated native coverage witnesses and does
 not regenerate their expected output from the candidate. The first failing
 comparison is against the complete1150 template;1529 and the existing
