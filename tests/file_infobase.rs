@@ -3,7 +3,7 @@
 //! platform runs here: the export is compared with the platform's export of
 //! the same file, and an import is read back through the export.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -556,6 +556,140 @@ fn own_file_first_apply_publishes_service_state_and_repeat_is_read_only() {
     assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
 }
 
+/// Ordinary publication renews the complete sixteen-cache epoch, even when
+/// only a CommonModule body changes. Check the native wire contract without
+/// accepting a change to a single cache payload or unrelated Params row.
+fn assert_module_only_service_epoch(
+    before: &[ibcmd_filedb::ConfigRow],
+    after: &[ibcmd_filedb::ConfigRow],
+) {
+    use ibcmd_restructure::{
+        brace::parse_row_strict,
+        service_cache::{CACHE_ORDER, SI_VERSIONS},
+    };
+    use uuid::Uuid;
+
+    let version_row = |rows: &[ibcmd_filedb::ConfigRow]| {
+        let matches = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.file_name.eq_ignore_ascii_case(SI_VERSIONS))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let [index] = matches.as_slice() else {
+            panic!("expected exactly one complete service-version map");
+        };
+        *index
+    };
+    let old_map = &before[version_row(before)];
+    let new_map = &after[version_row(after)];
+    let parse_epoch = |bytes: &[u8]| {
+        let root = parse_row_strict(bytes).unwrap();
+        let [format, count, pairs @ ..] = root.as_list().unwrap() else {
+            panic!("missing service-version map header");
+        };
+        assert_eq!(format.as_atom(), Some("0"));
+        assert_eq!(
+            count.as_atom().unwrap().parse::<usize>().unwrap(),
+            CACHE_ORDER.len()
+        );
+        assert_eq!(pairs.len(), CACHE_ORDER.len() * 2);
+        let values = pairs
+            .chunks_exact(2)
+            .map(|pair| {
+                (
+                    pair[0].as_str().unwrap().to_owned(),
+                    pair[1].as_atom().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let names = values
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            names,
+            CACHE_ORDER.iter().map(|name| (*name).to_owned()).collect()
+        );
+        let ids = values
+            .iter()
+            .map(|(_, value)| {
+                assert_eq!(value.len(), uuid::fmt::Hyphenated::LENGTH);
+                Uuid::parse_str(value).unwrap()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), CACHE_ORDER.len());
+        assert!(!ids.contains(&Uuid::nil()));
+        (values, ids)
+    };
+    let (old_pairs, old_ids) = parse_epoch(&old_map.binary);
+    let (new_pairs, new_ids) = parse_epoch(&new_map.binary);
+    assert!(
+        old_ids.is_disjoint(&new_ids),
+        "all sixteen native epoch identities must be fresh"
+    );
+    // The entire native map retains its order, names and non-GUID bytes.
+    let mut expected = String::from_utf8(old_map.binary.clone()).unwrap();
+    for ((old_name, old_id), (new_name, new_id)) in old_pairs.iter().zip(&new_pairs) {
+        assert_eq!(old_name, new_name);
+        assert_eq!(expected.matches(old_id).count(), 1);
+        expected = expected.replace(old_id, new_id);
+    }
+    assert_eq!(expected.as_bytes(), new_map.binary);
+    assert_eq!(new_map.creation, old_map.creation);
+    assert!(new_map.modified > old_map.modified);
+
+    assert_eq!(before.len(), after.len());
+    let mut seen = BTreeSet::new();
+    for (old, new) in before.iter().zip(after) {
+        assert_eq!((&old.file_name, old.part_no), (&new.file_name, new.part_no));
+        if old.file_name.eq_ignore_ascii_case(SI_VERSIONS) {
+            assert_eq!(new.part_no, 0);
+            assert_eq!(new.data_size, new.binary.len() as u64);
+            assert_eq!(new.data_size, old.data_size);
+            assert_eq!(new.attributes, old.attributes);
+        } else if CACHE_ORDER
+            .iter()
+            .any(|name| old.file_name.eq_ignore_ascii_case(name))
+        {
+            seen.insert(old.file_name.to_ascii_lowercase());
+            assert_eq!(new.creation, new_map.modified, "{} creation", old.file_name);
+            assert!(
+                new.creation > old.creation,
+                "{} creation renewed",
+                old.file_name
+            );
+            assert_eq!(
+                new.modified, new_map.modified,
+                "{} modification",
+                old.file_name
+            );
+            assert!(
+                new.modified > old.modified,
+                "{} modification renewed",
+                old.file_name
+            );
+            assert_eq!(
+                new.attributes, old.attributes,
+                "{} attributes",
+                old.file_name
+            );
+            assert_eq!(new.data_size, old.data_size, "{} size", old.file_name);
+            assert_eq!(
+                new.binary, old.binary,
+                "{} unchanged packed payload",
+                old.file_name
+            );
+        } else {
+            assert_eq!(new, old, "{} unrelated Params", old.file_name);
+        }
+    }
+    assert_eq!(
+        seen,
+        CACHE_ORDER.iter().map(|name| (*name).to_owned()).collect()
+    );
+}
+
 #[test]
 fn own_file_module_change_roundtrips_on_both_profiles_without_platform_tools() {
     for version in ["8.3.27.2214", "8.5.1.1150"] {
@@ -657,12 +791,26 @@ fn own_file_module_change_roundtrips_on_both_profiles_without_platform_tools() {
         assert_ne!(text, changed);
         fs::write(source.join(&path), changed.as_bytes()).unwrap();
         ok(&run_without_platform(&import));
+        // File timestamps resolve whole seconds. If this fast module-only
+        // stage shares the preceding publication tick, wait for the next
+        // tick so the integration can prove the headers really renew.
+        let previous_clock = params
+            .iter()
+            .find(|row| {
+                row.file_name
+                    .eq_ignore_ascii_case(ibcmd_restructure::service_cache::SI_VERSIONS)
+            })
+            .unwrap()
+            .modified;
+        if ibcmd_filedb::Timestamp::now_utc() <= previous_clock {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         let before = fs::read(db.join("1Cv8.1CD")).unwrap();
         ok(&run_without_platform(&apply));
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
         let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
         assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
-        assert_eq!(stored.config_rows("PARAMS").unwrap(), params);
+        assert_module_only_service_epoch(&params, &stored.config_rows("PARAMS").unwrap());
         assert_eq!(stored.rows("DBSCHEMA").unwrap(), schema);
         assert_eq!(stored.rows("SCHEMASTORAGE").unwrap(), schema_storage);
         drop(stored);
@@ -1550,6 +1698,10 @@ fn a_cf_loaded_into_a_file_infobase_is_staged_whole() {
 fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
     use ibcmd_cf::archive::decode_packed_archive;
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_restructure::{
+        brace::{NIL_UUID, parse_row_strict},
+        configuration_service::{inflate_complete_row, parse_versions_plain},
+    };
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
     let dir = scratch("load-cf-source-policy");
     let source = fs::File::open(fixtures().join("tiny.cf")).unwrap();
@@ -1628,11 +1780,75 @@ fn a_complete_high_compression_cf_module_loads_without_platform_tools() {
     assert!(ibcmd_filedb::backup_file(&db).is_file());
     let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
     let rows = stored.config_rows("CONFIGSAVE").unwrap();
+    // File staging also writes its deletion list; the empty target has no
+    // deleted objects. Every physical archive entry is present exactly once.
+    let expected_names = entries
+        .keys()
+        .cloned()
+        .chain(["deleted".to_owned()])
+        .collect::<BTreeSet<_>>();
+    assert_eq!(rows.len(), expected_names.len());
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.file_name.clone())
+            .collect::<BTreeSet<_>>(),
+        expected_names
+    );
+    let deleted = rows.iter().find(|row| row.file_name == "deleted").unwrap();
+    assert!(
+        ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(&deleted.binary).unwrap())
+            .unwrap()
+            .is_empty()
+    );
     for (name, expected) in &entries {
         let actual = rows.iter().find(|row| &row.file_name == name).unwrap();
-        assert_eq!(actual.part_no, 0);
-        assert_eq!(actual.data_size, expected.len() as u64);
-        assert_eq!(&actual.binary, expected);
+        assert_eq!(actual.part_no, 0, "{name}");
+        assert_eq!(actual.data_size, actual.binary.len() as u64, "{name}");
+        if name == "versions" {
+            // Native config load expands this exact tiny.cf archive's five
+            // counted pairs into the database's eight. The input generation
+            // and every ordinary entry remain unchanged; omitted root/version
+            // receive the nil identity and only the embedded versions row
+            // is assigned a fresh identity (cf-native-archive-versions-20261203).
+            let original = inflate_complete_row(expected).unwrap();
+            let stored = inflate_complete_row(&actual.binary).unwrap();
+            parse_row_strict(&original).unwrap();
+            parse_row_strict(&stored).unwrap();
+            let archive_versions = parse_versions_plain(&original).unwrap();
+            let staged_versions = parse_versions_plain(&stored).unwrap();
+            assert_eq!(archive_versions.entries.len() + 1, 5);
+            assert_eq!(staged_versions.entries.len() + 1, 8);
+            assert_eq!(staged_versions.generation, archive_versions.generation);
+            let mut expected = archive_versions.entries;
+            assert!(
+                expected
+                    .insert("root".to_owned(), NIL_UUID.to_owned())
+                    .is_none()
+            );
+            assert!(
+                expected
+                    .insert("version".to_owned(), NIL_UUID.to_owned())
+                    .is_none()
+            );
+            let fresh = &staged_versions.entries["versions"];
+            assert!(!uuid::Uuid::parse_str(fresh).unwrap().is_nil());
+            assert_ne!(fresh, &archive_versions.generation);
+            assert!(!expected.values().any(|id| id == fresh));
+            assert!(
+                expected
+                    .insert("versions".to_owned(), fresh.clone())
+                    .is_none()
+            );
+            assert_eq!(staged_versions.entries, expected);
+            staged_versions
+                .validate_exact_inventory(&entries.keys().cloned().collect())
+                .unwrap();
+        } else {
+            // In particular, the complete high-ratio module is still
+            // checked byte-for-byte, not merely by its presence or size.
+            assert_eq!(actual.data_size, expected.len() as u64, "{name}");
+            assert_eq!(&actual.binary, expected, "{name}");
+        }
     }
     let module = rows.iter().find(|row| row.file_name == module_key).unwrap();
     let plain = ibcmd_module_blob::unpack_plain_text_module_body(&module.binary).unwrap();
