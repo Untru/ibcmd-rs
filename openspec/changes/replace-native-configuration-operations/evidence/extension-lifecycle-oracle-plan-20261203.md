@@ -90,3 +90,12 @@ No `config extension delete` mutation route is enabled on the basis of this
 preparation. Native results, full SQL/File preimage classification, and
 independent review are required before either creation or deletion can be
 claimed implemented.
+
+Offline preparation checks at `b8b8ebc6`: the dry-run listed all 36 cases and
+verified all three frozen receipt-index hashes; the PowerShell census parsed
+without errors. `cargo test --locked --example extension_lifecycle_oracle
+--no-default-features` passed both tests (six in-memory unsigned CFE
+build/reopens, exact part-length and unowned-stage refusals, hash-only
+projection). No native command, SQL connection, or newly created F lab path
+was used in these checks; live SQL query/transport and native behavior remain
+unverified until the operator-authorized oracle run.
