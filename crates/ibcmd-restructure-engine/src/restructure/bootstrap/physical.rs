@@ -618,16 +618,21 @@ pub(super) fn build(
         sequence.validate_mapped_types(&created, &context.refs)?;
     }
     for option in functional_options {
-        let mut valid = false;
+        let mut valid = None;
         if let Some(constant) = constants.iter().find(|item| item.uuid == option.location) {
-            valid = super::constants::boolean_store(constant, &context.refs)?;
+            valid = Some(super::constants::boolean_store(constant, &context.refs)?);
         }
         for register in information_registers {
-            valid |= register.boolean_store(&option.location, &context.refs)?;
+            if let Some(value) = register.boolean_store(&option.location, &context.refs)? {
+                ensure!(
+                    valid.replace(value).is_none(),
+                    "functional option has ambiguous physical store"
+                );
+            }
         }
         ensure!(
-            valid,
-            "functional option requires a represented boolean store"
+            valid.context("functional option location has no represented physical store")?,
+            "functional option requires a boolean store"
         );
     }
     let mut tables = vec![];

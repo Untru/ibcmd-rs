@@ -515,20 +515,20 @@ impl InformationRegister {
         }
         Ok(())
     }
-    pub(super) fn boolean_store(&self, location: &str, refs: &RefTables) -> Result<bool> {
+    pub(super) fn boolean_store(&self, location: &str, refs: &RefTables) -> Result<Option<bool>> {
         let Some(m) = self
             .members
             .iter()
             .find(|m| m.header.uuid == location && m.kind == MemberKind::Resource)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let types = attribute_pattern_types(&m.header.name, &m.pattern, refs)?;
         let field = FieldEntry::new("Value", false, types);
         let columns = ibcmd_restructure::schema::field_columns(&field)?;
-        Ok(
+        Ok(Some(
             matches!(columns.as_slice(),[column] if column.sql_type==ibcmd_restructure::schema::SqlType::Boolean),
-        )
+        ))
     }
     pub(super) fn append_xdto(
         &self,
