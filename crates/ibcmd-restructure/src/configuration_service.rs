@@ -508,11 +508,19 @@ mod tests {
                 ("versions".into(), FRESH.into()),
             ])
         );
-        assert!(
-            convert_cf_versions_for_database(row(4).as_bytes(), &names, FRESH)
-                .unwrap()
-                .is_none()
-        );
+        // Both File and PostgreSQL native loads also expand a complete
+        // correctly counted archive when all embedded entries are omitted.
+        let complete = convert_cf_versions_for_database(row(4).as_bytes(), &names, FRESH)
+            .unwrap()
+            .expect("native load must expand the complete archive");
+        let complete = parse_versions_plain(&complete).unwrap();
+        complete.validate_exact_inventory(&names).unwrap();
+        assert_eq!(complete.entries["a"], ID);
+        assert_eq!(complete.entries["b"], ID);
+        assert_eq!(complete.entries["c"], ID);
+        assert_eq!(complete.entries["root"], NIL_UUID);
+        assert_eq!(complete.entries["version"], NIL_UUID);
+        assert_eq!(complete.entries["versions"], FRESH);
         for bad in [
             row(0),
             row(1),
