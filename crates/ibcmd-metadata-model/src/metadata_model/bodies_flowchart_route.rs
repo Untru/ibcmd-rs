@@ -218,6 +218,9 @@ fn picture(value: &Brace) -> Result<()> {
 // or imposing a synthetic size limit on a preserved asset.
 fn png_container(bytes: &[u8]) -> bool {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const HEADER_CHUNK: &[u8] = b"IHDR";
+    const DATA_CHUNK: &[u8] = b"IDAT";
+    const END_CHUNK: &[u8] = b"IEND";
     let Some(mut rest) = bytes.strip_prefix(SIGNATURE) else {
         return false;
     };
@@ -252,7 +255,7 @@ fn png_container(bytes: &[u8]) -> bool {
             return false;
         }
         if first {
-            if kind != b"IHDR"
+            if kind != HEADER_CHUNK
                 || payload.len() != 13
                 || payload[..4] == [0; 4]
                 || payload[4..8] == [0; 4]
@@ -269,13 +272,13 @@ fn png_container(bytes: &[u8]) -> bool {
                 return false;
             }
             first = false;
-        } else if kind == b"IHDR" {
+        } else if kind == HEADER_CHUNK {
             return false;
         }
-        if kind == b"IDAT" {
+        if kind == DATA_CHUNK {
             data = true;
         }
-        if kind == b"IEND" {
+        if kind == END_CHUNK {
             return payload.is_empty() && data && next.is_empty();
         }
         rest = next;
