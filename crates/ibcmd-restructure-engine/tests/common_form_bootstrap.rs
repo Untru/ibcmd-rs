@@ -159,9 +159,19 @@ fn native_common_form_service_caches_are_reproducible() {
     );
 }
 #[test]
-fn a_common_form_needs_its_declared_bundle() {
+fn a_common_form_bundle_must_match_its_declared_versions_inventory() {
     let mut reference = reference();
     reference.input.staged_rows.remove(&reference.body);
+    // A listed but missing body is still an inconsistent stage.
+    let error = plan(&reference.input, &BootstrapOptions::default()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("initial versions inventory differs"),
+        "{error:#}"
+    );
+    // Native combined Coverage contains real bodyless managed and ordinary
+    // CommonForms on both profiles. When the inventory itself has no body,
+    // the native service state still contains the form's descriptor entry.
+    // See initial-bodyless-common-forms-20261203.md.
     let names = reference
         .input
         .staged_rows
@@ -176,11 +186,22 @@ fn a_common_form_needs_its_declared_bundle() {
         ))
         .unwrap(),
     );
-    let error = plan(&reference.input, &BootstrapOptions::default()).unwrap_err();
-    assert!(
-        error.to_string().contains("no declared form bundle"),
-        "{error:#}"
-    );
+    let result = plan(&reference.input, &BootstrapOptions::default()).unwrap();
+    assert!(!result.asset_rows.contains(&reference.body));
+    assert!(result.created_tables.is_empty());
+    let mut compared = 0;
+    for row in &result.params {
+        if row.name.ends_with(".si") {
+            assert_eq!(
+                inflate_complete_row(&row.bytes).unwrap(),
+                inflate_complete_row(&reference.native_params[&row.name]).unwrap(),
+                "{}",
+                row.name
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 16);
 }
 #[test]
 fn malformed_managed_form_bundles_are_refused_before_output() {
