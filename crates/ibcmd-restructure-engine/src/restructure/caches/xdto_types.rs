@@ -963,6 +963,7 @@ impl Family {
 pub(crate) fn calculation_chart_xdto(
     name: &str,
     action: bool,
+    singleton_chart_domain: bool,
     mut attributes: Vec<String>,
 ) -> Result<InitialObject<'_>> {
     let reference_type = format!("ChartOfCalculationTypesRef.{name}");
@@ -985,16 +986,19 @@ pub(crate) fn calculation_chart_xdto(
     }
     standard_lines.push(primitive_property("PredefinedDataName", "xs:string", true));
     let mut section_blocks = Vec::new();
-    for (prefix, typed) in [
+    for (prefix, displacement) in [
         ("LeadingCalculationTypes", false),
         ("DisplacingCalculationTypes", true),
     ] {
-        if typed && !action {
+        if displacement && !action {
             continue;
         }
         let row_type = format!("{prefix}Row.{name}");
         attributes.push(collection_property_line(prefix, &row_type, 99999));
-        let calculation_type = if typed {
+        // LeadingCalculationTypes accepts the calculation-chart reference
+        // domain; it is monomorphic for exactly one chart. Displacement is
+        // always local to the owner chart.
+        let calculation_type = if displacement || singleton_chart_domain {
             reference_property("CalculationType", &reference_type, false)
         } else {
             nillable_property("CalculationType", false)

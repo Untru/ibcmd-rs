@@ -356,31 +356,59 @@ fn account_charts_generate_exact_measured_schema_xdto_and_named_types() {
 }
 
 #[test]
-fn account_charts_refuse_unmeasured_first_field_and_zero_code_layouts() {
+fn account_charts_match_first_shared_field_and_refuse_unmeasured_zero_code_layouts() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-        for (mode, expected) in [
-            (
-                Mode::ChartFirstShared,
-                "unmeasured account chart first common field allocation",
-            ),
-            (
-                Mode::ZeroCode,
-                "unmeasured zero account chart code or description length",
-            ),
-        ] {
-            let error = plan(
-                &staged(profile, mode),
-                &BootstrapOptions {
-                    profile,
-                    ..options()
-                },
-            )
-            .unwrap_err();
-            assert!(
-                format!("{error:#}").contains(expected),
-                "{profile:?}/{mode:?}: {error:#}"
-            );
-        }
+        let shared = staged(profile, Mode::ChartFirstShared);
+        let result = plan(
+            &shared,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result
+                .names
+                .number_of(&descriptor_names(&shared, KIND)[0], "Acc"),
+            Some(53)
+        );
+        assert_eq!(
+            result
+                .names
+                .number_of(&Uuid::from_u128(0x820002).to_string(), "Fld"),
+            Some(54)
+        );
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(55)
+        );
+        assert_eq!(result.names.max, 56);
+        assert!(
+            result
+                .schema
+                .named("Acc53")
+                .unwrap()
+                .fields()
+                .unwrap()
+                .iter()
+                .any(|f| f.name == "Fld54" && !f.nullable)
+        );
+        let error = plan(
+            &staged(profile, Mode::ZeroCode),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("unmeasured zero account chart code or description length"),
+            "{profile:?}: {error:#}"
+        );
         let mut input = staged(profile, Mode::Plain);
         let id = descriptor_names(&input, KIND)[0].clone();
         let mut raw = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();

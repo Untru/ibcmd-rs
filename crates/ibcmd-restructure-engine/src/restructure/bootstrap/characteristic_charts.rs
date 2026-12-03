@@ -254,19 +254,6 @@ impl Chart {
         running.allocate(&self.facts.uuid, l::TABLE_KIND)?;
         Ok(())
     }
-    pub(super) fn require_existing_shared_names(
-        &self,
-        names: &DbNames,
-        common: &CommonAttributes,
-    ) -> Result<()> {
-        for field in common.applying(&self.facts.uuid) {
-            ensure!(
-                names.number_of(&field.uuid, "Fld").is_some(),
-                "unmeasured characteristic chart first common field allocation"
-            );
-        }
-        Ok(())
-    }
     pub(super) fn append_names(&self, names: &DbNames, tables: &mut NamesTables) -> Result<()> {
         tables.entries.push(
             NewTable {

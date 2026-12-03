@@ -70,10 +70,15 @@ pub fn business_process_entries(
     main: u64,
     points: u64,
     number_length: u32,
+    singleton_task: Option<u64>,
     common: &[FieldEntry],
 ) -> Result<[Brace; 2]> {
     ensure!(
-        main > 0 && points > 0 && main != points && number_length > 0,
+        main > 0
+            && points > 0
+            && main != points
+            && number_length > 0
+            && singleton_task.is_none_or(|task| task > 0),
         "invalid initial business process relation or number"
     );
     let mut fields = reference_start(l::PROCESS_TABLE, main);
@@ -81,7 +86,10 @@ pub fn business_process_entries(
         date("Date_Time"),
         flag("Completed"),
         string("Number", number_length, true),
-        composite("HeadTask"),
+        match singleton_task {
+            Some(task) => reference("HeadTask", &format!("{}{task}", l::TASK_TABLE), 3),
+            None => composite("HeadTask"),
+        },
         flag("Started"),
     ]);
     fields.extend_from_slice(common);

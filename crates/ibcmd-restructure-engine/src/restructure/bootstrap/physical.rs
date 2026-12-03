@@ -132,6 +132,22 @@ fn allocate_integration_services(owners: &[String], running: &mut Running) -> Re
     Ok(())
 }
 
+/// Allocate a common field exactly once, at the first applying physical
+/// owner's member phase. The owner determines placement, not the common
+/// attribute collection's position in the root.
+fn allocate_first_shared_fields(
+    owner: &str,
+    running: &mut Running,
+    common: &CommonAttributes,
+) -> Result<()> {
+    for field in common.applying(owner) {
+        if running.names_after.number_of(&field.uuid, "Fld").is_none() {
+            running.allocate(&field.uuid, "Fld")?;
+        }
+    }
+    Ok(())
+}
+
 fn append_integration_services(
     owners: &[String],
     names: &DbNames,
@@ -213,14 +229,8 @@ pub(super) fn build(
         })
         .map(|collection| collection.objects.as_slice())
         .unwrap_or_default();
-    // The frozen combined Coverage postimages establish a single-owner
-    // triplet, not how native allocation interleaves multiple services.
-    // Keep this semantic frontier closed until the multi-owner native
-    // control is measured; it is not a storage or resource capacity limit.
-    ensure!(
-        integration_services.len() <= 1,
-        "native allocation order for multiple IntegrationService owners is not yet independently measured"
-    );
+    // Native multi-owner controls establish consecutive per-owner triplets
+    // in root collection order, independent of the generated-type hash order.
     let integration_allocations = integration_services
         .len()
         .checked_mul(integration_service_layout::RELATIONS.len())
@@ -464,6 +474,12 @@ pub(super) fn build(
                 || accumulation_registers
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || characteristic_charts
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid))
+                || account_charts
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid))
                 || calculation_charts
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.facts.uuid))
@@ -588,8 +604,11 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
         .and_then(|count| count.checked_add(calculation_allocations))
-        .and_then(|count| count.checked_add(characteristic_charts.len()))
-        .and_then(|count| count.checked_add(account_charts.len()))
+        // Every chart also advances the native shared counter without a
+        // DBNames entry; this reservation is independent of member fields.
+        .and_then(|count| count.checked_add(calculation_charts.len()))
+        .and_then(|count| count.checked_add(characteristic_charts.len().checked_mul(2)?))
+        .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(business_allocations))
         .and_then(|count| {
             accounting_registers
@@ -691,19 +710,24 @@ pub(super) fn build(
     if pending_external_parameters {
         allocate_external_parameters(&mut running)?;
     }
-    for chart in account_charts {
-        chart.require_existing_shared_names(&running.names_after, &common)?;
-    }
     for journal in journals {
         journal.allocate(&mut running, &common)?;
     }
     allocate_integration_services(integration_services, &mut running)?;
     allocate_bots(bots, &mut running)?;
     for chart in calculation_charts {
+        // Within the calculation chart member phase, shared fields precede
+        // that owner's displacement relation, then the next chart is visited.
+        allocate_first_shared_fields(&chart.facts.uuid, &mut running, &common)?;
         chart.allocate_displacement(&mut running)?;
     }
     for register in calculation_registers {
         register.allocate(&mut running)?;
+    }
+    // Account-chart member allocation follows calculation registers and
+    // precedes accounting-register relations (the main accounts were earlier).
+    for chart in account_charts {
+        allocate_first_shared_fields(&chart.facts.uuid, &mut running, &common)?;
     }
     for register in accounting_registers {
         register.allocate(&mut running, &common)?;
@@ -764,7 +788,7 @@ pub(super) fn build(
         sequence.allocate(&mut running, &common)?;
     }
     for chart in characteristic_charts {
-        chart.require_existing_shared_names(&running.names_after, &common)?;
+        allocate_first_shared_fields(&chart.facts.uuid, &mut running, &common)?;
     }
     for owner in business_task {
         owner.allocate_members(&mut running, &common)?;
@@ -774,12 +798,24 @@ pub(super) fn build(
             running.reserve();
         }
     }
+    for _ in calculation_charts {
+        running.reserve();
+    }
     for job in scheduled_jobs {
         running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
     allocate_constants_name(&mut running)?;
+    // Native characteristic/account chart reservations are later than the
+    // constants-singleton entry, unlike the calculation chart reservation
+    // before scheduled jobs. The remaining numbers have no DBNames row.
+    for _ in characteristic_charts {
+        running.reserve();
+    }
+    for _ in account_charts {
+        running.reserve();
+    }
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
     for item in &created {
         let number = running
@@ -1698,7 +1734,7 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let deferred = calculation_charts
         .iter()
-        .map(|chart| chart.xdto(&context.common, &refs))
+        .map(|chart| chart.xdto(&context.common, &refs, calculation_charts.len() == 1))
         .collect::<Result<Vec<_>>>()?;
     let mut accounting_blocks = Vec::new();
     for register in accounting_registers {
