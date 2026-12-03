@@ -9,7 +9,7 @@ Only disposable infobases were used for the successful mode checks.
 ## ONLINE
 
 Native 8.3.27.2342 loaded the synthetic CF used in the
-[previous ONLINE experiment](issue409-online-current.md) and staged the same
+[previous ONLINE experiment](https://github.com/ShapaPro/ibcmd-rs/blob/be1a3f12db5630d9817c592afdc56efecf0cc320/docs/apply/evidence/issue409-online-current.md) and staged the same
 CommonModule BSL edit with native partial file import. On SQL Server
 16.0.1220.3, the public `infobase config apply --platform=8.3.27 --force
 --dynamic=force` command exited 0. `ConfigSave` went from five parts to zero,
