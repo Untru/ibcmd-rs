@@ -33,6 +33,7 @@ use crate::restructure::{
 use anyhow::{Context as _, Result, ensure};
 use ibcmd_restructure::{
     initial::InitialDateTime,
+    schema::external_data_source_layout,
     service_cache::{
         CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
         filter_service_cache::BY_FIELD_KIND,
@@ -93,6 +94,27 @@ fn append_bot_queues(
     Ok(())
 }
 
+fn allocate_external_parameters(running: &mut Running) -> Result<()> {
+    running.allocate(NIL_UUID, external_data_source_layout::PARAMETERS_TABLE_KIND)?;
+    Ok(())
+}
+
+fn append_external_parameters(
+    names: &DbNames,
+    schema: &mut DbSchema,
+    tables: &mut Vec<PhysicalTable>,
+) -> Result<()> {
+    let number = names
+        .number_of(NIL_UUID, external_data_source_layout::PARAMETERS_TABLE_KIND)
+        .context("initial external parameter DBNames allocation missing")?;
+    let entry = ibcmd_restructure::schema::external_data_source_parameters_entry(number)?;
+    tables.extend(ibcmd_restructure::schema::physical_tables(
+        &ibcmd_restructure::schema::TableView::new(&entry)?,
+    )?);
+    schema.append_initial(entry)?;
+    Ok(())
+}
+
 pub(super) fn build(
     input: PhysicalInput<'_, '_>,
     mut names: DbNames,
@@ -119,6 +141,9 @@ pub(super) fn build(
         generated_owners,
         filter_owners,
     } = input;
+    let has_external_parameters = generated_owners
+        .iter()
+        .any(super::generated_types::Generated::needs_external_parameters);
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
         new_descriptors: staged
@@ -194,6 +219,8 @@ pub(super) fn build(
                 u64::try_from(scheduled_jobs.len())?
                     .checked_add(u64::try_from(bots.len())?)
                     .context("initial Bot allocation count overflow")?
+                    .checked_add(u64::from(has_external_parameters))
+                    .context("initial external parameter allocation count overflow")?
                     .checked_add(1)
                     .context("initial allocation count overflow")?,
             )
@@ -203,6 +230,9 @@ pub(super) fn build(
                 next,
                 names_after: names,
             };
+            if has_external_parameters {
+                allocate_external_parameters(&mut running)?;
+            }
             allocate_bots(bots, &mut running)?;
             for job in scheduled_jobs {
                 running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
@@ -234,6 +264,9 @@ pub(super) fn build(
         }
         let mut tables = Vec::new();
         let mut initial_rows = Vec::new();
+        if has_external_parameters {
+            append_external_parameters(&names, &mut schema, &mut tables)?;
+        }
         append_bot_queues(bots, &names, &mut schema, &mut tables)?;
         super::scheduled_jobs::append_tables(
             scheduled_jobs,
@@ -389,6 +422,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(sequence_allocations))
         .and_then(|count| count.checked_add(journal_allocations))
         .and_then(|count| count.checked_add(information_register_allocations))
+        .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -416,7 +450,15 @@ pub(super) fn build(
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
     }
+    // Native allocates one global parameter table at the catalog/document
+    // boundary, not per source root. This also covers a missing catalog or
+    // document collection without disturbing either family's own order.
+    let mut pending_external_parameters = has_external_parameters;
     for item in &created {
+        if pending_external_parameters && item.kind == ObjectKind::Document {
+            allocate_external_parameters(&mut running)?;
+            pending_external_parameters = false;
+        }
         for attribute in &item.members.attributes {
             running.allocate(&attribute.uuid, "Fld")?;
         }
@@ -458,6 +500,9 @@ pub(super) fn build(
         if registration_owners.contains(item.uuid.as_str()) {
             running.allocate(&item.uuid, &format!("{}ChngR", item.kind.table_kind()))?;
         }
+    }
+    if pending_external_parameters {
+        allocate_external_parameters(&mut running)?;
     }
     for journal in journals {
         journal.allocate(&mut running, &common)?;
@@ -636,7 +681,12 @@ pub(super) fn build(
         );
     }
     let mut tables = vec![];
+    let mut pending_external_parameters = has_external_parameters;
     for item in &created {
+        if pending_external_parameters && item.kind == ObjectKind::Document {
+            append_external_parameters(&running.names_after, &mut schema, &mut tables)?;
+            pending_external_parameters = false;
+        }
         let (object, entry) = create::plan_initial_created(
             &running,
             &schema,
@@ -666,6 +716,9 @@ pub(super) fn build(
             )?);
             schema.insert_rebuilt(entry);
         }
+    }
+    if pending_external_parameters {
+        append_external_parameters(&running.names_after, &mut schema, &mut tables)?;
     }
     let mut journal_patterns = Vec::new();
     for journal in journals {

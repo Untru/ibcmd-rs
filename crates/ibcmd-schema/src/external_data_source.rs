@@ -8,6 +8,16 @@ pub const KIND: &str = "ExternalDataSource";
 pub const COLLECTION: &str = "ExternalDataSources";
 /// Declared root-reference prefix; descriptor identity still needs validation.
 pub const FULL_NAME_PREFIX: &str = "ExternalDataSource.";
+/// A single global relation, allocated by the first nonempty collection of
+/// ExternalDataSource roots; its physical name has no numeric suffix.
+pub const PARAMETERS_TABLE_KIND: &str = "ExtDataSrcPrms";
+pub const PARAMETERS_FIELDS: &[(&str, &str, u64, u64, bool)] = &[
+    ("UserId", "B", 16, 0, false),
+    ("ExtDataSrcId", "B", 16, 0, false),
+    ("ConnectPrms", "B", 0x8000_0000, 0, true),
+];
+pub const PARAMETERS_INDEX_NAME: &str = "ByUsrExtDataSrc";
+pub const PARAMETERS_INDEX_FIELDS: &[&str] = &["UserId", "ExtDataSrcId"];
 pub const OUTER_ARITY: usize = 6;
 pub const BODY_ARITY: usize = 10;
 pub const RECORD_CODE: &str = "2";

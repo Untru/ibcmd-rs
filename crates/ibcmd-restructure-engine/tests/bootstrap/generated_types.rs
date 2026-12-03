@@ -205,9 +205,7 @@ fn external_data_source_roots_generate_three_slots_and_empty_parameter_relation(
         brace::NIL_UUID,
         schema::{FieldEntry, TypeEntry},
     };
-    use ibcmd_restructure_engine::restructure::caches::{
-        order::iteration_order, root::class_of_kind,
-    };
+    use ibcmd_restructure_engine::restructure::caches::order::iteration_order;
     let mut errors = Vec::new();
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         for (family, count) in [
@@ -310,20 +308,20 @@ fn external_data_source_roots_generate_three_slots_and_empty_parameter_relation(
                 let index = TypeIndex::parse(&result_rows[rows::TYPE_INDEX]).unwrap();
                 let registry =
                     ibcmd_restructure_engine::si::parse(&result_rows[rows::REGISTRY]).unwrap();
-                let class = class_of_kind("ExternalDataSource").unwrap();
-                let section = index.section(class).unwrap();
-                assert_eq!(section.entries.len(), count);
                 let root_id = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
                     &input.staged_rows["root"],
                 )
                 .unwrap();
                 let root =
                     parse_row_strict(&inflate(&input.staged_rows[&root_id]).unwrap()).unwrap();
-                let root_ids = collections(&root)
+                let collection = collections(&root)
                     .into_iter()
-                    .find(|c| c.class == class)
-                    .unwrap()
-                    .objects;
+                    .find(|c| kind_of_class(&c.class) == Some("ExternalDataSource"))
+                    .unwrap();
+                let class = collection.class.as_str();
+                let section = index.section(class).unwrap();
+                assert_eq!(section.entries.len(), count);
+                let root_ids = collection.objects;
                 assert_eq!(
                     section
                         .entries
@@ -360,6 +358,98 @@ fn external_data_source_roots_generate_three_slots_and_empty_parameter_relation(
         }
     }
     assert!(errors.is_empty(), "ExternalDataSource refusal: {errors:?}");
+}
+
+#[test]
+fn external_data_source_rejects_nonempty_or_auxiliary_metadata_and_late_slot_aliases() {
+    use ibcmd_restructure::{
+        brace::{Brace, serialize_row},
+        schema::external_data_source_layout,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                generated_type_standalone: Some("ExternalDataSourceMultiple"),
+                ..Default::default()
+            },
+        );
+        plan(&original, &options).unwrap();
+        let owners = descriptor_names(&original, "ExternalDataSource");
+        let read = |owner: &str| {
+            parse_row_strict(&inflate(&original.staged_rows[owner]).unwrap()).unwrap()
+        };
+        let first = object_names("ExternalDataSource", &read(&owners[0])).unwrap();
+        let other = object_names("ExternalDataSource", &read(&owners[1])).unwrap();
+        for replacement in [
+            first.types[0].value_id.as_str(),
+            other.types[1].value_id.as_str(),
+            owners[1].as_str(),
+            ibcmd_restructure::service_cache::ALL_REFERENCE_TYPE_SET,
+        ] {
+            let mut input = original.clone();
+            let plain = String::from_utf8(inflate(&input.staged_rows[&owners[0]]).unwrap())
+                .unwrap()
+                .replace(&first.types[2].value_id, replacement);
+            input
+                .staged_rows
+                .insert(owners[0].clone(), deflate(plain.as_bytes()).unwrap());
+            regenerate_versions(&mut input);
+            let before = input.staged_rows.clone();
+            let err = plan(&input, &options).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("identity"),
+                "{profile:?} incorrect alias refusal: {err:#}"
+            );
+            assert_eq!(input.staged_rows, before);
+        }
+        let mut input = original.clone();
+        let mut tree = read(&owners[0]);
+        let Brace::List(items) = &mut tree else {
+            panic!("expected root external descriptor")
+        };
+        let collection = items
+            .iter_mut()
+            .find_map(|node| match node {
+                Brace::List(fields)
+                    if fields.first().and_then(Brace::as_atom)
+                        == Some(external_data_source_layout::EMPTY_COLLECTIONS[0]) =>
+                {
+                    Some(fields)
+                }
+                _ => None,
+            })
+            .unwrap();
+        collection[1] = Brace::num(1);
+        collection.push(Brace::atom(Uuid::from_u128(0x817ed5).to_string()));
+        input
+            .staged_rows
+            .insert(owners[0].clone(), deflate(&serialize_row(&tree)).unwrap());
+        regenerate_versions(&mut input);
+        let err = plan(&input, &options).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("lists missing Cube descriptor"),
+            "{profile:?}: {err:#}"
+        );
+        let mut input = original.clone();
+        input.staged_rows.insert(
+            format!("{}.999", owners[0]),
+            deflate(b"unrepresented asset").unwrap(),
+        );
+        regenerate_versions(&mut input);
+        let err = plan(&input, &options).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unmeasured auxiliary asset"),
+            "{profile:?}: {err:#}"
+        );
+    }
 }
 
 #[test]
