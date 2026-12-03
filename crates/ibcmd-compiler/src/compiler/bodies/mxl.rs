@@ -50,6 +50,62 @@ mod tests {
 	<format><width>72</width></format>
 </document>"#;
 
+    #[test]
+    fn configuration_xml_import_clears_unpublished_moxel_language_flags() {
+        use crate::compiler::families::native::{outline, required_list};
+
+        // Actual fresh `ibcmd config import` on both 8.3.27.2214 and
+        // 8.5.1.1529 writes zero for both opaque language-record flags,
+        // even for several languages or an explicitly empty collection.
+        let info_ru = "<languageInfo><id>ru</id><code>Russian</code><description>Russian</description></languageInfo>";
+        let info_en = "<languageInfo><id>en</id><code>English</code><description>English</description></languageInfo>";
+        let cases = [
+            (String::new(), "#", "", 1),
+            (
+                "<languageSettings><currentLanguage/><defaultLanguage/></languageSettings>"
+                    .to_owned(),
+                "",
+                "",
+                0,
+            ),
+            (
+                format!(
+                    "<languageSettings><currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage>{info_ru}</languageSettings>"
+                ),
+                "ru",
+                "ru",
+                1,
+            ),
+            (
+                format!(
+                    "<languageSettings><currentLanguage>en</currentLanguage><defaultLanguage>ru</defaultLanguage>{info_ru}{info_en}</languageSettings>"
+                ),
+                "en",
+                "ru",
+                2,
+            ),
+        ];
+        for (settings, current, default, count) in cases {
+            let xml = std::str::from_utf8(SIMPLE_SPREADSHEET).unwrap().replacen(
+                "<columns>",
+                &format!("{settings}<columns>"),
+                1,
+            );
+            let raw = compile_mxl(&MxlCodecProfile::fixture(), xml.as_bytes(), None, None).unwrap();
+            let plain = inflate(&raw).unwrap();
+            let root = outline(&plain[MOXCEL_HEADER.len()..], 4, 0).unwrap();
+            let language = required_list(&root.head[3], "template language").unwrap();
+            assert_eq!(language[0].as_text(), Some(current));
+            assert_eq!(language[1].as_text(), Some(default));
+            assert_eq!(language[2].as_token(), Some("0"), "{settings}");
+            assert_eq!(
+                language[3].as_token().unwrap().parse::<usize>().unwrap(),
+                count
+            );
+            assert_eq!(language.last().unwrap().as_token(), Some("0"), "{settings}");
+        }
+    }
+
     /// Root revisions `6`, `8` and `9` store the language record without its closing `0`;
     /// the same record under revision `12` still has to carry it.
     #[test]
