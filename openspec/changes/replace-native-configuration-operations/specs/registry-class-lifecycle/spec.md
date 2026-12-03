@@ -24,6 +24,30 @@ or CF. A genuine addition or removal SHALL retain its own semantics.
 - **WHEN** source compilation attempts to bind the moved descriptor
 - **THEN** it SHALL refuse before publishing rather than silently dropping, duplicating, or reassigning a body.
 
+### Requirement: Configuration default role references remain coherent
+
+Ordinary main Configuration source compilation SHALL preserve the ordered
+default Role identities in the native reference list and its redundant
+first-Role identity, resolving every reference against the unique declared
+Role membership of the same edited tree. The source-stage compiler SHALL
+support changes to the list, including clearing the list, without changing
+unrelated stored properties. Unknown, duplicated or dangling identities and
+unrecognized stored list envelopes SHALL be refused before publication.
+
+#### Scenario: A source changes its ordered default roles
+
+- **GIVEN** a measured Configuration property tuple and declared Role descriptors
+- **WHEN** a source import adds, reorders or clears its default roles
+- **THEN** both native fields SHALL represent the exact ordered source list
+- **AND** all unrelated native properties SHALL retain their values
+- **AND** this preparation SHALL NOT itself change active security assignments
+
+#### Scenario: A default Role reference has no unique declared target
+
+- **GIVEN** a duplicated role, a non-Role target or an absent root membership
+- **WHEN** the edited default role list is compiled
+- **THEN** compilation SHALL fail before publishing the prepared image
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

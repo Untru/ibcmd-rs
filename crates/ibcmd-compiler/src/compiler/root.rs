@@ -1806,6 +1806,142 @@ mod tests {
     }
 
     #[test]
+    fn configuration_default_roles_emit_the_ordered_pair_in_both_policies() {
+        let (identities, graph) = fixture(&["Role", "Role"]);
+        let first = uuid(2);
+        let second = uuid(3);
+        for roles in [vec![], vec![first], vec![second, first]] {
+            let mut properties = ConfigurationBodyProperties::minimal("Demo", 80_327);
+            properties.default_roles = roles.clone();
+            for policy in [
+                SourceOperationPolicy::Bounded,
+                SourceOperationPolicy::Source,
+            ] {
+                let entry = compile_configuration_body_with_policy(
+                    &identities,
+                    &graph,
+                    &profile(),
+                    &properties,
+                    policy,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+                let plain = inflate_for_test(entry.outcome().compiled_payload().unwrap().bytes());
+                let row = ibcmd_restructure::brace::parse_row(&plain).unwrap();
+                let tuple = row.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+                let expected_first = roles
+                    .first()
+                    .map_or_else(|| NIL_UUID.to_owned(), |id| id.to_string());
+                assert_eq!(
+                    tuple[12].as_atom(),
+                    Some(expected_first.as_str()),
+                    "redundant native default Role identity"
+                );
+                let list = tuple[39].as_list().unwrap();
+                assert_eq!(list.len(), roles.len() + 2);
+                assert_eq!(list[0].as_atom(), Some("0"));
+                assert_eq!(list[1].as_atom(), Some(roles.len().to_string().as_str()));
+                for (item, expected) in list[2..].iter().zip(&roles) {
+                    assert_eq!(
+                        item.at(&[2, 1]).unwrap().as_atom(),
+                        Some(expected.to_string().as_str())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn existing_configuration_source_default_role_list_replaces_only_the_pair() {
+        use ibcmd_metadata_blob::{
+            MetadataSourceContext, pack_simple_metadata_blob_from_xml_with_source,
+        };
+        use std::{collections::HashMap, path::PathBuf, sync::Arc};
+        let (identities, graph) = fixture(&["Role", "Role"]);
+        let root = PathBuf::from("in-memory-role-source");
+        let first = uuid(2);
+        let second = uuid(3);
+        let descriptor = |name: &str, id: ObjectUuid| {
+            Arc::new(format!(r#"<MetaDataObject><Role uuid="{id}"><Properties><Name>{name}</Name><Comment/><Synonym/></Properties></Role></MetaDataObject>"#).into_bytes())
+        };
+        let context = MetadataSourceContext::with_preloaded(
+            root.clone(),
+            Arc::new(HashMap::from([
+                (root.join("Roles/First.xml"), descriptor("First", first)),
+                (root.join("Roles/Second.xml"), descriptor("Second", second)),
+                (
+                    root.join("Roles/Wrong.xml"),
+                    descriptor("DifferentName", second),
+                ),
+            ])),
+        );
+        let props = ConfigurationBodyProperties::minimal("Demo", 80_327);
+        let entry = compile_configuration_body(&identities, &graph, &profile(), &props).unwrap();
+        let base = entry.outcome().compiled_payload().unwrap().bytes();
+        let root_xml = |members: &str, roles: &str| {
+            format!(
+                r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Configuration uuid="{CONFIGURATION_UUID}"><Properties><Name>Demo</Name><Synonym/><Comment/><DefaultRoles>{roles}</DefaultRoles></Properties><ChildObjects>{members}</ChildObjects></Configuration></MetaDataObject>"#
+            )
+        };
+        let item = |name: &str| format!(r#"<xr:Item xsi:type="xr:MDObjectRef">{name}</xr:Item>"#);
+        let members = "<Role>First</Role><Role>Second</Role>";
+        let ordered = item("Role.Second") + &item("Role.First");
+        let changed = pack_simple_metadata_blob_from_xml_with_source(
+            base,
+            root_xml(members, &ordered).as_bytes(),
+            Some(&context),
+        )
+        .unwrap();
+        let before = ibcmd_restructure::brace::parse_row(&inflate_for_test(base)).unwrap();
+        let after = ibcmd_restructure::brace::parse_row(&inflate_for_test(&changed.blob)).unwrap();
+        let original = before.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        let actual = after.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        assert_eq!(actual[12].as_atom(), Some(second.to_string().as_str()));
+        assert_eq!(
+            actual[39].at(&[2, 2, 1]).unwrap().as_atom(),
+            Some(second.to_string().as_str())
+        );
+        assert_eq!(
+            actual[39].at(&[3, 2, 1]).unwrap().as_atom(),
+            Some(first.to_string().as_str())
+        );
+        assert_eq!(actual[39].as_list().unwrap().len(), 4);
+        for (i, (old, new)) in original.iter().zip(actual).enumerate() {
+            if i != 12 && i != 39 {
+                assert_eq!(old, new, "unrelated property {i}");
+            }
+        }
+        let cleared = pack_simple_metadata_blob_from_xml_with_source(
+            &changed.blob,
+            root_xml(members, "").as_bytes(),
+            Some(&context),
+        )
+        .unwrap();
+        assert_eq!(
+            ibcmd_restructure::brace::parse_row(&inflate_for_test(&cleared.blob)).unwrap(),
+            before
+        );
+        for (members, roles) in [
+            (members, item("Role.First") + &item("Role.First")),
+            (members, item("Role.Unknown")),
+            (members, item("Catalog.First")),
+            ("<Role>First</Role><Role>First</Role>", item("Role.First")),
+            ("<Role>Wrong</Role>", item("Role.Wrong")),
+            (members, "<Unexpected>Role.First</Unexpected>".into()),
+        ] {
+            assert!(
+                pack_simple_metadata_blob_from_xml_with_source(
+                    base,
+                    root_xml(members, &roles).as_bytes(),
+                    Some(&context)
+                )
+                .is_err(),
+                "invalid default roles: {members} / {roles}"
+            );
+        }
+    }
+
+    #[test]
     fn configuration_body_is_complete_deterministic_and_inventory_exact() {
         let (identities, graph) = fixture(&ALL_ROOT_FAMILIES);
         let by_kind = |kind: &str| {

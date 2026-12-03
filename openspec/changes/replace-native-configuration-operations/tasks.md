@@ -218,6 +218,10 @@ and `verify-change` / `review-change` to each integrated increment.
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)
   and [both-profile source/CF/File stage evidence](evidence/source-identity-moves-20261203.md).
+  Bind the ordered Configuration default Role references and redundant
+  first UUID in first/source-stage compilation, preserving all unrelated
+  properties and rejecting ambiguous source identities. See [default Role
+  design](design-configuration-default-roles.md).
   Existing Style body changes have [typed admission and both File CLI proofs](evidence/existing-style-copy-admission-20261203.md),
   including exact retained dependency and selected SQL guard; same-stage
   native and actual SQL execution remain open.
