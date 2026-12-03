@@ -24201,6 +24201,82 @@ pub fn form_body_base_free_blockers_with_resolver(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn catalog_root_bag_preserves_native_action_link_presence() -> anyhow::Result<()> {
+        // Generated compact controls imported by 8.3.27.2214 and 8.5.1.1529:
+        // a declared CatalogObject main attribute alone does not instantiate
+        // the three extra object-action property entries.
+        let cases = [
+            ("", false),
+            ("<Events/>", false),
+            ("<AutoFillCheck>false</AutoFillCheck>", false),
+            (
+                "<ChildItems><Button name=\"Probe\" id=\"1\"/></ChildItems>",
+                false,
+            ),
+            (
+                "<Commands><Command name=\"Probe\" id=\"1\"><Action>Handler</Action></Command></Commands>",
+                false,
+            ),
+            (
+                "<Events><Event name=\"OnOpen\">Handler</Event></Events>",
+                true,
+            ),
+            (
+                "<ChildItems><Button name=\"Probe\" id=\"1\"><CommandName>0</CommandName></Button></ChildItems>",
+                true,
+            ),
+            (
+                "<ChildItems><UsualGroup name=\"Group\" id=\"1\"><ChildItems><Button name=\"Probe\" id=\"2\"><CommandName>0</CommandName></Button></ChildItems></UsualGroup></ChildItems>",
+                true,
+            ),
+            (
+                "<ChildItems><InputField name=\"Probe\" id=\"1\"><Events><Event name=\"OnChange\">Handler</Event></Events></InputField></ChildItems>",
+                true,
+            ),
+        ];
+        for edition in ["2.20", "2.21"] {
+            for (content, expected_actions) in cases {
+                let xml = format!(
+                    "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" version=\"{edition}\"><UseForFoldersAndItems>Items</UseForFoldersAndItems>{content}<Attributes><Attribute name=\"Object\" id=\"99\"><Type><v8:Type>cfg:CatalogObject.Probe</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+                );
+                let p = super::parse_form_xml_body_properties(xml.as_bytes())?;
+                let class = super::form_main_attribute_class(&p);
+                assert_eq!(class, "cfg:CatalogObject");
+                let bag = super::native_root_property_bag(&p, &Default::default(), &class)?;
+                let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+                assert_eq!(
+                    keys,
+                    if expected_actions {
+                        vec!["0", "24", "25", "26"]
+                    } else {
+                        vec!["0"]
+                    },
+                    "{edition}: {content}"
+                );
+                if expected_actions {
+                    assert_eq!(bag[1].1, "{\"B\",0}");
+                    assert_eq!(bag[2].1, "{\"U\"}");
+                    assert_eq!(bag[3].1, "{\"B\",1}");
+                }
+            }
+        }
+        // Preserve the separate adopted/undeclared main-attribute and chart
+        // paths until their own native controls establish the corresponding rule.
+        let p = super::FormXmlBodyProperties {
+            use_for_folders_and_items: Some(super::FormXmlUseForFoldersAndItems::Items),
+            ..Default::default()
+        };
+        for class in ["", "cfg:ChartOfCharacteristicTypesObject"] {
+            assert_eq!(
+                super::native_root_property_bag(&p, &Default::default(), class)?.len(),
+                4,
+                "unmeasured class {class}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sparse_native_empty_form_rebuild_matches_oracle() -> anyhow::Result<()> {
         // Three independent owners had the same complete inflated native
         // body on each exact build. Both the authored compact root and the
