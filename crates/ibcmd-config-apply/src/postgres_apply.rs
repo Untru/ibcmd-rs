@@ -58,7 +58,12 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
 }
 
 pub(crate) fn apply_on(connection: &mut PgConnection, options: &Options) -> Result<Report> {
-    apply_on_with_name_allocation(connection, options, NameAllocation::default())
+    apply_on_with_name_allocation(
+        connection,
+        options,
+        NameAllocation::default(),
+        portable::PublicationMode::Exclusive,
+    )
 }
 
 pub fn apply_with_name_allocation(
@@ -66,8 +71,24 @@ pub fn apply_with_name_allocation(
     options: &Options,
     name_allocation: NameAllocation,
 ) -> Result<Report> {
+    apply_with_mode(
+        client,
+        options,
+        name_allocation,
+        portable::PublicationMode::Exclusive,
+    )
+}
+
+/// Measured stopped dynamic storage publication under the same transaction
+/// and complete physical snapshot as the ordinary executor.
+pub fn apply_with_mode(
+    client: &PgClient,
+    options: &Options,
+    name_allocation: NameAllocation,
+    mode: portable::PublicationMode,
+) -> Result<Report> {
     client.with_session(|connection| {
-        apply_on_with_name_allocation(connection, options, name_allocation)
+        apply_on_with_name_allocation(connection, options, name_allocation, mode)
     })
 }
 
@@ -75,10 +96,11 @@ fn apply_on_with_name_allocation(
     connection: &mut PgConnection,
     options: &Options,
     name_allocation: NameAllocation,
+    mode: portable::PublicationMode,
 ) -> Result<Report> {
     let mut preview = None;
     loop {
-        match attempt(connection, options, preview.take(), name_allocation)? {
+        match attempt(connection, options, preview.take(), name_allocation, mode)? {
             Attempt::Preview(next) => preview = Some(next),
             Attempt::Complete(report) => return Ok(report),
         }
@@ -102,6 +124,7 @@ fn attempt(
     options: &Options,
     preview: Option<Box<Preview>>,
     name_allocation: NameAllocation,
+    mode: portable::PublicationMode,
 ) -> Result<Attempt> {
     let strict = preview.is_some();
     // Discovery precedes BEGIN. The transaction locks every existing
@@ -170,6 +193,10 @@ fn attempt(
     } else {
         let clock = clock(transaction.connection())?;
         if first {
+            ensure!(
+                mode == portable::PublicationMode::Exclusive,
+                "first configuration publication is not retained dynamic Help"
+            );
             portable::plan_first_with_empty_extension_store(
                 transaction.snapshot(),
                 &options.bootstrap,
@@ -181,7 +208,14 @@ fn attempt(
             let facts = context
                 .change(connection, source)?
                 .with_name_allocation(name_allocation);
-            portable::plan_change(source, &facts, &clock)?
+            match mode {
+                portable::PublicationMode::Exclusive => {
+                    portable::plan_change(source, &facts, &clock)?
+                }
+                portable::PublicationMode::DynamicHelp => {
+                    portable::plan_dynamic_help(source, &facts, &clock)?
+                }
+            }
         }
     };
     plan.require_source(transaction.snapshot())?;

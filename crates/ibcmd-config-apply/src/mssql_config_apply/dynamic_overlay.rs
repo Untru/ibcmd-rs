@@ -81,19 +81,7 @@ fn bounded(rows: &[RowMeta]) -> Result<()> {
 
 /// Strict alias grammar; a generation must be canonical and present in the bound marker history.
 pub(super) fn alias(name: &str, history: &[String]) -> Result<(String, String)> {
-    let lower = name.to_ascii_lowercase();
-    let (head, tail) = lower
-        .split_once("_dynupdate_")
-        .ok_or_else(|| anyhow!("invalid alias {name}"))?;
-    let generation = tail
-        .get(..36)
-        .ok_or_else(|| anyhow!("invalid alias generation {name}"))?;
-    ensure!(
-        Uuid::parse_str(generation)?.hyphenated().to_string() == generation
-            && history.iter().any(|g| g == generation),
-        "unbound alias generation {name}"
-    );
-    Ok((format!("{head}{}", &tail[36..]), generation.to_owned()))
+    crate::portable::dynamic_help::parse_alias(name, history)
 }
 
 pub(super) fn ordinary_alias_name(name: &str, history: &[String]) -> Result<String> {

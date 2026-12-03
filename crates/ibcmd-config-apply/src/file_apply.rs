@@ -13,7 +13,8 @@ use ibcmd_filedb::{Cell, ConfigRow, Mutation, Row, Timestamp, WriteSession, open
 use serde::Serialize;
 
 use crate::portable::{
-    ChangeContext, PublicationPlan, plan_change, plan_first_with_empty_extension_store,
+    ChangeContext, PublicationMode, PublicationPlan, plan_change, plan_dynamic_help,
+    plan_first_with_empty_extension_store,
 };
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use crate::restructure::plan::NameAllocation;
@@ -69,6 +70,16 @@ pub fn apply_with_name_allocation(
     profile: Option<BootstrapProfile>,
     name_allocation: NameAllocation,
 ) -> Result<FileApplyReport> {
+    apply_with_mode(path, profile, name_allocation, PublicationMode::Exclusive)
+}
+
+/// Reuse the existing locked, atomically replaced File publication path.
+pub fn apply_with_mode(
+    path: &Path,
+    profile: Option<BootstrapProfile>,
+    name_allocation: NameAllocation,
+    mode: PublicationMode,
+) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
     let source = file::read(&mut session)?;
     let state = source.configuration.validate()?;
@@ -90,12 +101,21 @@ pub fn apply_with_name_allocation(
     };
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
     let plan = if state.is_first_application() {
+        ensure!(
+            mode == PublicationMode::Exclusive,
+            "first configuration publication is not retained dynamic Help"
+        );
         initial::require_environment(&mut session, &source.configuration)?;
         plan_first_with_empty_extension_store(&source.configuration, &options, &now, None)?
     } else {
         let context = read_change_context(&mut session, &source, profile)?
             .with_name_allocation(name_allocation);
-        plan_change(&source.configuration, &context, &now)?
+        match mode {
+            PublicationMode::Exclusive => plan_change(&source.configuration, &context, &now)?,
+            PublicationMode::DynamicHelp => {
+                plan_dynamic_help(&source.configuration, &context, &now)?
+            }
+        }
     };
     apply_plan(session, &source, &plan)
 }

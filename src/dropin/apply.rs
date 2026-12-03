@@ -370,6 +370,27 @@ pub(super) fn portable_name_allocation(
     }
 }
 
+/// Only the independently measured exact builds admit the portable
+/// retained-owner Help dynamic path. A family-only override is not an
+/// exact platform claim.
+pub(super) fn portable_dynamic_help_supported(
+    platform: Option<PlatformSpec>,
+    settings_build: Option<&ibcmd_core::version::PlatformBuild>,
+) -> bool {
+    match platform {
+        Some(spec) => matches!(
+            spec.native_profile(),
+            Some(
+                MssqlNativePlatformProfile::Platform8_3_27_2214
+                    | MssqlNativePlatformProfile::Platform8_5_1_1529
+            )
+        ),
+        None => settings_build.is_some_and(|build| {
+            matches!(build.to_string().as_str(), "8.3.27.2214" | "8.5.1.1529")
+        }),
+    }
+}
+
 /// Sorts an error of the own apply into what the platform would have said,
 /// by the type the apply gives it (`mssql_config_apply::errors`; every one is
 /// reached through any context the error was wrapped in). Nothing is read
@@ -1114,6 +1135,22 @@ mod tests {
             portable_name_allocation(spec("8.5.1"), Some(&exact)),
             NameAllocation::AppendOnly
         );
+    }
+
+    #[test]
+    fn portable_dynamic_help_requires_measured_exact_build_not_family_override() {
+        let spec = |name| Some(crate::platform::parse(name).unwrap());
+        let known = ibcmd_core::version::PlatformBuild::parse("8.5.1.1529").unwrap();
+        assert!(portable_dynamic_help_supported(spec("8.3.27.2214"), None));
+        assert!(portable_dynamic_help_supported(spec("8.5.1.1529"), None));
+        assert!(portable_dynamic_help_supported(None, Some(&known)));
+        assert!(!portable_dynamic_help_supported(
+            spec("8.5.1"),
+            Some(&known)
+        ));
+        assert!(!portable_dynamic_help_supported(spec("8.5.1.1150"), None));
+        assert!(!portable_dynamic_help_supported(spec("8.3.27.2342"), None));
+        assert!(!portable_dynamic_help_supported(None, None));
     }
 
     #[test]

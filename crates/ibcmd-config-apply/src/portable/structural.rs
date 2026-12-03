@@ -55,6 +55,23 @@ impl StructuralFacts {
         );
         Ok(())
     }
+
+    pub(super) fn require_dynamic_help_scope(
+        &self,
+        source: &ConfigurationSnapshot,
+        binding: &str,
+    ) -> Result<()> {
+        self.require_source(source, binding)?;
+        ensure!(
+            self.extensions.registered == 0
+                && self.extensions.adoptions_read
+                && self.extensions.adoptions.is_empty()
+                && self.extensions.tables.is_empty()
+                && self.extensions.schema_busy.is_none(),
+            "typed dynamic owner Help requires settled empty extension state"
+        );
+        Ok(())
+    }
 }
 
 struct SnapshotRows<'a> {

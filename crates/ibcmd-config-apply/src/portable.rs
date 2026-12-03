@@ -8,10 +8,11 @@ mod check;
 pub use check::check_change;
 mod change;
 pub(crate) mod display;
+pub(crate) mod dynamic_help;
 pub(crate) mod help_props;
 pub(crate) mod help_search;
 mod structural;
-pub use change::{ChangeContext, plan_change};
+pub use change::{ChangeContext, plan_change, plan_dynamic_help};
 pub(crate) use structural::StructuralFacts;
 
 use std::collections::BTreeMap;
@@ -34,6 +35,15 @@ use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
 /// Native file-row transport part size (docs/apply/native-apply-trace.md).
 /// This partitions values; it is not a bound on their total stored size.
 pub const CONFIG_ROW_PART_BYTES: usize = 10_000_000;
+
+/// The dynamic mode denotes measured storage publication under the
+/// backend's own exclusive lock, not platform-session coordination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublicationMode {
+    #[default]
+    Exclusive,
+    DynamicHelp,
+}
 
 /// A validated output, with immutable access to both its physical source
 /// identity and every row/schema postcondition. Backends supply physical

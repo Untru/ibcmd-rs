@@ -46,9 +46,6 @@ pub(super) fn run(mut request: ApplyRequest) -> i32 {
             report.as_deref(),
         );
     }
-    if request.dynamic == DynamicMode::Force {
-        return APPLY.refuse_with("PostgreSQL --dynamic=force ещё не реализован; для монопольного применения используйте --dynamic=disable", report.as_deref());
-    }
     if matches!(request.backup, BackupPolicy::File(_)) {
         return APPLY.refuse_with("PostgreSQL --recovery-backup не создаёт SQL Server BACKUP; точные исходные данные собственного apply сохраняются в --data/config-apply-recovery", report.as_deref());
     }
@@ -102,7 +99,19 @@ pub(super) fn execute(request: &ApplyRequest) -> Result<Report> {
         request.common.platform,
         config.legacy_adapter.version_axes().platform_build(),
     );
-    postgres_apply::apply_with_name_allocation(
+    let mode = if request.dynamic == DynamicMode::Force {
+        ensure!(
+            super::apply::portable_dynamic_help_supported(
+                request.common.platform,
+                config.legacy_adapter.version_axes().platform_build()
+            ),
+            "Для PostgreSQL --dynamic=force требуется точный измеренный профиль --platform=8.3.27.2214 или 8.5.1.1529"
+        );
+        ibcmd_config_apply::portable::PublicationMode::DynamicHelp
+    } else {
+        ibcmd_config_apply::portable::PublicationMode::Exclusive
+    };
+    postgres_apply::apply_with_mode(
         &PgClient::new(target),
         &Options {
             bootstrap: BootstrapOptions {
@@ -113,5 +122,6 @@ pub(super) fn execute(request: &ApplyRequest) -> Result<Report> {
             rehearse: false,
         },
         name_allocation,
+        mode,
     )
 }

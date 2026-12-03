@@ -75,6 +75,9 @@ pub fn plan_change(
     context: &ChangeContext,
     now: &StoredTimestamp,
 ) -> Result<PublicationPlan> {
+    if super::dynamic_help::has_dynamic_state(source) {
+        return plan_stopped_help(source, context, now, super::dynamic_help::HelpMode::Fold);
+    }
     ensure!(
         source.fingerprint()? == context.source,
         "existing publication context belongs to a different snapshot"
@@ -230,6 +233,51 @@ pub fn plan_change(
         context: Some(context.publication_binding.clone()),
         warnings,
         structural,
+    })
+}
+
+/// Dynamic storage publication for the independently measured retained owner
+/// Help cohort. The backend still holds its exclusive publication lock.
+pub fn plan_dynamic_help(
+    source: &ConfigurationSnapshot,
+    context: &ChangeContext,
+    now: &StoredTimestamp,
+) -> Result<PublicationPlan> {
+    plan_stopped_help(source, context, now, super::dynamic_help::HelpMode::Force)
+}
+
+fn plan_stopped_help(
+    source: &ConfigurationSnapshot,
+    context: &ChangeContext,
+    now: &StoredTimestamp,
+    mode: super::dynamic_help::HelpMode,
+) -> Result<PublicationPlan> {
+    ensure!(
+        source.fingerprint()? == context.source,
+        "dynamic owner Help context belongs to a different snapshot"
+    );
+    ensure!(
+        !context.registration_work,
+        "dynamic owner Help requires no application change registrations"
+    );
+    context
+        .structural_facts
+        .as_ref()
+        .context("dynamic owner Help needs genuine locked backend facts")?
+        .require_dynamic_help_scope(source, &context.publication_binding)?;
+    let (output, generation) = super::dynamic_help::plan_transition(
+        source,
+        context.profile,
+        now,
+        context.mobile_generation,
+        mode,
+    )?;
+    Ok(PublicationPlan {
+        source:context.source,output,created_tables:Vec::new(),initial_rows:Vec::new(),
+        existing_initial_rows:Vec::new(),preserved_platform_state:vec!["application and extension records"],
+        generation,context:Some(context.publication_binding.clone()),
+        warnings:vec!["typed owner Help generation publication uses the backend's exclusive storage lock; connected platform-session behavior is not claimed".into()],
+        structural:None,
     })
 }
 

@@ -35,11 +35,6 @@ pub(super) fn execute(
     if common.extension.is_some() {
         bail!("Применение расширения в файловой базе ещё не реализовано собственным исполнителем");
     }
-    if request.dynamic == DynamicMode::Force {
-        bail!(
-            "Динамическое применение в файловой базе ещё не реализовано собственным исполнителем"
-        );
-    }
     if common.sqlcmd.is_some()
         || common.rac.is_some()
         || common.ras_endpoint.is_some()
@@ -90,5 +85,18 @@ pub(super) fn execute(
         common.platform,
         config.legacy_adapter.version_axes().platform_build(),
     );
-    ibcmd_config_apply::file_apply::apply_with_name_allocation(path, profile, name_allocation)
+    let mode = if request.dynamic == DynamicMode::Force {
+        if !super::apply::portable_dynamic_help_supported(
+            common.platform,
+            config.legacy_adapter.version_axes().platform_build(),
+        ) {
+            bail!(
+                "Для --dynamic=force файловой базы требуется точный измеренный профиль --platform=8.3.27.2214 или 8.5.1.1529"
+            );
+        }
+        ibcmd_config_apply::portable::PublicationMode::DynamicHelp
+    } else {
+        ibcmd_config_apply::portable::PublicationMode::Exclusive
+    };
+    ibcmd_config_apply::file_apply::apply_with_mode(path, profile, name_allocation, mode)
 }
