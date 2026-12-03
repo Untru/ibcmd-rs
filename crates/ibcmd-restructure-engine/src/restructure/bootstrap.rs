@@ -335,7 +335,7 @@ pub fn plan_with_clock(
     let mut hidden_external_ids = BTreeSet::new();
     for child in &owned_descriptors {
         if nested_external_sources::is_child(child.kind) {
-            if child.kind == "DimensionTable" {
+            if child.kind == ibcmd_restructure::schema::external_data_source_child_layout::DIMENSION_TABLE_KIND {
                 let text = row_bytes(staged[&child.id]);
                 for id in ibcmd_metadata_model::metadata_model::external_data_source_children::dimension_table_builtin_field_ids(std::str::from_utf8(&text)?)? {
                     ensure!(hidden_external_ids.insert(Uuid::parse_str(&id)?),"duplicate hidden EDS dimension identity across descriptors");

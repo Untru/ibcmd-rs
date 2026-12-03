@@ -403,7 +403,9 @@ pub(super) fn verify(
     headers.try_reserve(candidate_count)?;
     for candidate in candidates {
         let header = candidate.header;
-        let rebuilt = if candidate.kind == "DimensionTable" {
+        let rebuilt = if candidate.kind
+            == ibcmd_restructure::schema::external_data_source_child_layout::DIMENSION_TABLE_KIND
+        {
             ibcmd_metadata_model::metadata_model::external_data_source_children::verify_dimension_table_native_projection(&candidate.path,&candidate.xml,&compiler,&candidate.tree)?;
             candidate.tree.clone()
         } else {

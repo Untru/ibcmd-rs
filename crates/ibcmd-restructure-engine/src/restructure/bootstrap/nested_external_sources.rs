@@ -36,7 +36,8 @@ use crate::restructure::{
 };
 use crate::si::NewRecord;
 
-const UUID_TYPE: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+use eds::initial_service as service;
+use service::xdto::block;
 
 pub(super) fn is_child(kind: &str) -> bool {
     matches!(
@@ -53,11 +54,11 @@ fn class(kind: &str) -> Result<&'static str> {
         eds::TABLE_KIND => eds::ROOT_TABLES_COLLECTION,
         eds::CUBE_KIND => eds::ROOT_CUBES_COLLECTION,
         eds::DIMENSION_TABLE_KIND => eds::CUBE_DIMENSION_TABLES_COLLECTION,
-        "Field" => eds::FIELDS_COLLECTION,
-        "Dimension" => eds::CUBE_INLINE_DIMENSIONS_COLLECTION,
-        "Resource" => eds::CUBE_INLINE_RESOURCES_COLLECTION,
+        eds::FIELD_KIND => eds::FIELDS_COLLECTION,
+        eds::DIMENSION_KIND => eds::CUBE_INLINE_DIMENSIONS_COLLECTION,
+        eds::RESOURCE_KIND => eds::CUBE_INLINE_RESOURCES_COLLECTION,
         root::function::KIND => eds::ROOT_FORMULAS_COLLECTION,
-        root::KIND => "5274d9fc-9c3a-4a71-8f5e-a0db8ab23de5",
+        root::KIND => root::ROOT_CLASS,
         _ => bail!("unrepresented EDS registry class {kind}"),
     })
 }
@@ -147,11 +148,15 @@ impl Descriptor {
                     refs.push(id);
                     continue;
                 }
+                let known_member = matches!(
+                    child.name.as_str(),
+                    eds::FIELD_KIND
+                        | eds::DIMENSION_KIND
+                        | eds::RESOURCE_KIND
+                        | root::function::KIND
+                );
                 ensure!(
-                    matches!(
-                        child.name.as_str(),
-                        "Field" | "Dimension" | "Resource" | "Function"
-                    ),
+                    known_member,
                     "unmeasured EDS child service kind {}",
                     child.name
                 );
@@ -177,10 +182,10 @@ impl Descriptor {
                     kind: child.name.clone(),
                     pattern: type_pattern(cp.child("Type"), context)?,
                     source: native_text(cp.child_text("NameInDataSource").unwrap_or_default()),
-                    nullable: if child.name == "Field" {
+                    nullable: if child.name == eds::FIELD_KIND {
                         bool_prop(cp, "AllowNull")?
                     } else {
-                        child.name == "Dimension"
+                        child.name == eds::DIMENSION_KIND
                     },
                 });
             }
@@ -199,7 +204,7 @@ impl Descriptor {
                         ensure!(
                             members
                                 .iter()
-                                .any(|m| m.kind == "Field" && m.header.name == name),
+                                .any(|m| m.kind == eds::FIELD_KIND && m.header.name == name),
                             "EDS key field missing"
                         );
                         Ok(name.to_owned())
@@ -231,7 +236,7 @@ impl Descriptor {
             ensure!(
                 props
                     .child_text("TransactionsIsolationLevel")
-                    .is_none_or(|v| v == "Auto"),
+                    .is_none_or(|v| v == service::AUTO_ISOLATION),
                 "unmeasured EDS isolation mode"
             );
             ensure!(
@@ -312,26 +317,8 @@ impl Descriptor {
         })
     }
     fn slots(&self) -> Result<Vec<TypeSlot>> {
-        let codes: &[(&str, u32)] = match self.kind.as_str() {
-            eds::TABLE_KIND if self.object_data => &[("Manager", 5), ("Object", 0), ("Ref", 1)],
-            eds::TABLE_KIND => &[
-                ("Manager", 5),
-                ("Record", 4),
-                ("RecordSet", 2),
-                ("RecordKey", 3),
-                ("RecordManager", 7),
-            ],
-            eds::CUBE_KIND => &[
-                ("Manager", 3),
-                ("Record", 2),
-                ("RecordSet", 0),
-                ("RecordKey", 1),
-                ("RecordManager", 4),
-                ("DimensionTables", 6),
-            ],
-            eds::DIMENSION_TABLE_KIND => &[("Manager", 2), ("Ref", 1), ("Object", 0)],
-            _ => bail!("internal EDS TypeIndex kind"),
-        };
+        let codes = service::type_index(&self.kind, self.object_data)
+            .context("internal EDS TypeIndex kind")?;
         codes
             .iter()
             .map(|(kind, code)| self.slot(kind, *code))
@@ -369,14 +356,12 @@ impl Graph {
                     .remove(id)
                     .and_then(|x| x.external_source)
                     .context("unverified EDS nested descriptor")?;
-                ensure!(
-                    matches!(
-                        (descriptor.kind.as_str(), next.kind.as_str()),
-                        (root::KIND, eds::TABLE_KIND | eds::CUBE_KIND)
-                            | (eds::CUBE_KIND, eds::DIMENSION_TABLE_KIND)
-                    ),
-                    "invalid EDS owner chain"
+                let valid_owner = matches!(
+                    (descriptor.kind.as_str(), next.kind.as_str()),
+                    (root::KIND, eds::TABLE_KIND | eds::CUBE_KIND)
+                        | (eds::CUBE_KIND, eds::DIMENSION_TABLE_KIND)
                 );
+                ensure!(valid_owner, "invalid EDS owner chain");
                 children.push(node(next, verified)?);
             }
             Ok(Node {
@@ -574,13 +559,7 @@ pub(super) fn append_names_help(
                 .enumerate()
                 .map(|(i, x)| {
                     if i % 2 == 0 {
-                        match x {
-                            "ExternalDataSource" => "ВнешнийИсточникДанных",
-                            "Table" => "Таблица",
-                            "Cube" => "Куб",
-                            "DimensionTable" => "ТаблицаИзмерения",
-                            other => other,
-                        }
+                        service::russian_kind(x)
                     } else {
                         x
                     }
@@ -631,7 +610,7 @@ fn column(m: &Member) -> Result<(TypeEntry, &'static str)> {
     let f = pattern_item(&m.pattern)?;
     let tag = f.first().and_then(Brace::as_str).context("EDS type tag")?;
     ensure!(
-        tag != "#" || reference_id(m)? == Some(UUID_TYPE),
+        tag != service::REFERENCE_PATTERN || reference_id(m)? == Some(service::UUID_TYPE),
         "unmeasured EDS platform/reference field type"
     );
     let num = |i: usize| -> Result<u64> {
@@ -642,7 +621,7 @@ fn column(m: &Member) -> Result<(TypeEntry, &'static str)> {
             .context("invalid EDS qualifier")
     };
     Ok(match tag {
-        "R" => {
+        service::BINARY_PATTERN => {
             let length = if f.len() == 1 { 0 } else { num(1)? };
             let variable = f.len() == 1 || num(2)? != 0;
             ensure!(
@@ -657,7 +636,7 @@ fn column(m: &Member) -> Result<(TypeEntry, &'static str)> {
                     "",
                     0,
                 ),
-                "BinaryType",
+                service::BINARY_TYPE,
             )
         }
         _ => {
@@ -665,11 +644,11 @@ fn column(m: &Member) -> Result<(TypeEntry, &'static str)> {
             ensure!(t.len() == 1, "unmeasured EDS physical type");
             let ty = t.remove(0);
             let label = match ty.tag.as_str() {
-                "S" => "StringType",
-                "N" => "NumericType",
-                "L" => "BooleanType",
-                "T" => "DateTimeType",
-                "B" => "BinaryType",
+                service::STRING => service::STRING_TYPE,
+                service::NUMBER => service::NUMERIC_TYPE,
+                service::BOOLEAN => service::BOOLEAN_TYPE,
+                service::DATE => service::DATETIME_TYPE,
+                service::BINARY => service::BINARY_TYPE,
                 _ => bail!("unrepresented EDS physical type"),
             };
             (ty, label)
@@ -751,7 +730,7 @@ pub(super) fn owner_states(graphs: &[Graph], names: &DbNames) -> Result<BTreeMap
                 }
                 eds::CUBE_KIND => {
                     for m in &d.members {
-                        if m.kind == "Dimension" {
+                        if m.kind == eds::DIMENSION_KIND {
                             let id = reference_id(m)?
                                 .context("EDS Dimension must have a measured Ref type")?;
                             let dim = g
@@ -771,10 +750,9 @@ pub(super) fn owner_states(graphs: &[Graph], names: &DbNames) -> Result<BTreeMap
                             ));
                         } else {
                             let (ty, label) = column(m)?;
-                            ensure!(
-                                matches!(label, "StringType" | "NumericType"),
-                                "unmeasured EDS OLAP measure type"
-                            );
+                            let measured =
+                                matches!(label, service::STRING_TYPE | service::NUMERIC_TYPE);
+                            ensure!(measured, "unmeasured EDS OLAP measure type");
                             fields.push(field(
                                 &m.header.name,
                                 true,
@@ -791,7 +769,7 @@ pub(super) fn owner_states(graphs: &[Graph], names: &DbNames) -> Result<BTreeMap
                         for m in &dim.members {
                             let (ty, label) = column(m)?;
                             ensure!(
-                                label == "StringType",
+                                label == service::STRING_TYPE,
                                 "unmeasured EDS OLAP dimension field type"
                             );
                             fs.push(field(
@@ -845,7 +823,7 @@ fn xdto_name(d: &Descriptor, category: &str) -> Result<String> {
         .context("EDS XDTO category missing")
 }
 fn property(m: &Member, g: &Graph, lower: bool) -> Result<String> {
-    if m.nullable && m.kind == "Field" {
+    if m.nullable && m.kind == eds::FIELD_KIND {
         return Ok(nillable_property(&m.header.name, lower));
     }
     if let Some(id) = reference_id(m)?
@@ -859,34 +837,24 @@ fn property(m: &Member, g: &Graph, lower: bool) -> Result<String> {
     }
     let (ty, _) = column(m)?;
     let name = match ty.tag.as_str() {
-        "S" => "xs:string",
-        "N" => "xs:decimal",
-        "L" => "xs:boolean",
-        "T" => "xs:dateTime",
-        "B" if reference_id(m)? == Some(UUID_TYPE) => {
-            return Ok(format!(
-                "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/core\" name=\"{}\" type=\"d4p1:UUID\"/>\r\n",
-                m.header.name
-            ));
+        service::STRING => "xs:string",
+        service::NUMBER => "xs:decimal",
+        service::BOOLEAN => "xs:boolean",
+        service::DATE => "xs:dateTime",
+        service::BINARY if reference_id(m)? == Some(service::UUID_TYPE) => {
+            return Ok(service::xdto::uuid_property(&m.header.name));
         }
-        "B" => "xs:base64Binary",
+        service::BINARY => "xs:base64Binary",
         _ => bail!("unmeasured EDS XDTO property"),
     };
     Ok(primitive_property(&m.header.name, name, lower))
 }
-fn block(name: &str, lines: Vec<String>) -> String {
-    if lines.is_empty() {
-        format!("\t\t<objectType name=\"{name}\"/>\r\n")
-    } else {
-        format!(
-            "\t\t<objectType name=\"{name}\">\r\n{}\t\t</objectType>\r\n",
-            lines.concat()
-        )
-    }
-}
 fn record_set(d: &Descriptor) -> Result<String> {
     let record = xdto_name(d, "Record")?;
-    Ok(block(&xdto_name(d,"RecordSet")?,vec!["\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n".into(),format!("\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" name=\"Record\" type=\"d4p1:{record}\" lowerBound=\"0\" upperBound=\"999999999\"/>\r\n")]))
+    Ok(service::xdto::record_set(
+        &xdto_name(d, "RecordSet")?,
+        &record,
+    ))
 }
 pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()> {
     let mut content = String::new();
@@ -960,7 +928,7 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
                 &xdto_name(d, "RecordKey")?,
                 d.members
                     .iter()
-                    .filter(|m| m.kind == "Dimension")
+                    .filter(|m| m.kind == eds::DIMENSION_KIND)
                     .map(|m| property(m, g, true))
                     .collect::<Result<Vec<_>>>()?,
             ));
@@ -976,8 +944,8 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
     }
     let end = model
         .xml
-        .find("\t\t<objectType")
-        .or_else(|| model.xml.find("\t</package>"))
+        .find(service::xdto::FIRST_OBJECT_TYPE)
+        .or_else(|| model.xml.find(service::xdto::END_PACKAGE))
         .context("EDS XDTO package end")?;
     model.xml.insert_str(end, &content);
     Ok(())

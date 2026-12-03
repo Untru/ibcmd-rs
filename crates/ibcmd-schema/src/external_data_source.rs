@@ -5,6 +5,7 @@
 //! These are schema identifiers. Object/type/value identities come from input.
 
 pub const KIND: &str = "ExternalDataSource";
+pub const ROOT_CLASS: &str = "5274d9fc-9c3a-4a71-8f5e-a0db8ab23de5";
 pub const COLLECTION: &str = "ExternalDataSources";
 /// Declared root-reference prefix; descriptor identity still needs validation.
 pub const FULL_NAME_PREFIX: &str = "ExternalDataSource.";
