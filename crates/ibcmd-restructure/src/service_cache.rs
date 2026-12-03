@@ -34,6 +34,18 @@ pub const DB_NAMES_EXTENSION_PREFIX: &str = "DBNames-Ext-";
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";
 pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
+
+/// Native initial publication rebuilds the help-search files on the long
+/// path, or when a help body changes. This is a rebuild trigger, not a limit
+/// on the number of staged rows.
+pub const HELP_SEARCH_REBUILD_ROW_THRESHOLD: usize = 20;
+pub const HELP_SEARCH_FILE_PREFIXES: &[&str] = &["userDocs", "userPostings", "userVocabulary"];
+
+pub fn help_search_file_names(language: &str) -> impl Iterator<Item = String> + '_ {
+    HELP_SEARCH_FILE_PREFIXES
+        .iter()
+        .map(move |prefix| format!("{prefix}_{language}.bin"))
+}
 /// First-publication constant identity and physical singleton field.
 pub const CONSTANT_TABLE_KIND: &str = "Const";
 pub const CONSTANT_VALUE_KIND: &str = "Fld";

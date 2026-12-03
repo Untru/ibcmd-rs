@@ -843,7 +843,7 @@ fn explicit_cache_generations_make_the_entire_plan_reproducible() {
     let two = plan(&input, &options).unwrap();
     assert_eq!(one.params, two.params);
     assert_eq!(one.files, two.files);
-    assert_eq!(one.preserved_platform_state.len(), 5);
+    assert_eq!(one.preserved_platform_state.len(), 4);
     options
         .cache_generations
         .insert("missing.si".into(), Uuid::new_v4());

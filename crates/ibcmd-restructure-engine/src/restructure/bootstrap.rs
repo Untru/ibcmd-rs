@@ -398,6 +398,7 @@ pub fn plan_with_clock(
         }
     }
     let root_collections = collections(&root);
+    let mut help_languages = BTreeSet::new();
     let class_by_kind = root_collections
         .iter()
         .map(|collection| {
@@ -418,7 +419,11 @@ pub fn plan_with_clock(
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
             let (header, flags) = match kind.as_str() {
                 LANGUAGE_KIND | COMMON_MODULE_KIND => {
-                    (decoded_header(&kind, blob, &context)?, (0, 0))
+                    let (header, language) = decoded_header(&kind, blob, &context)?;
+                    if let Some(language) = language {
+                        help_languages.insert(language);
+                    }
+                    (header, (0, 0))
                 }
                 SUBSYSTEM_KIND => {
                     let index = crate::restructure::caches::registry::initial_class(
@@ -1029,6 +1034,7 @@ pub fn plan_with_clock(
         })
         .collect::<Result<_>>()?;
     let mut asset_rows = Vec::new();
+    let mut has_help_assets = false;
     for name in staged.keys() {
         if Uuid::parse_str(name).is_ok() {
             ensure!(
@@ -1092,6 +1098,7 @@ pub fn plan_with_clock(
             {
                 resources::validate_help(staged[name])
                     .with_context(|| format!("invalid initial help body {name}"))?;
+                has_help_assets = true;
                 asset_rows.push(name.clone());
                 continue;
             }
@@ -1312,10 +1319,32 @@ pub fn plan_with_clock(
         name: protocol::SI_VERSIONS.into(),
         bytes: versions.into_bytes(),
     });
-    let files = vec![ServiceRow {
+    let mut files = vec![ServiceRow {
         name: protocol::MOBILE_VERSIONS.into(),
         bytes: format!("\u{feff}{{1,{}}}", options.mobile_generation).into_bytes(),
     }];
+    let mut preserved_platform_state = vec![
+        "Params .ui licensing records",
+        "Params.ibparams.inf and locale.inf instance identities",
+        "_DbCopiesInfoBaseUse platform host descriptions",
+        "Files ConfigCAS/extension GC timestamp bookkeeping is not generated",
+    ];
+    if has_help_assets {
+        preserved_platform_state
+            .push("Files populated help-search index rebuilding is not implemented");
+    } else if staged.len() > protocol::HELP_SEARCH_REBUILD_ROW_THRESHOLD {
+        // The measured long initial-publication path with no help bodies
+        // emits three complete empty raw-DEFLATE streams per language.
+        let empty = deflate(&[])?;
+        for language in &help_languages {
+            files.extend(
+                protocol::help_search_file_names(language).map(|name| ServiceRow {
+                    name,
+                    bytes: empty.clone(),
+                }),
+            );
+        }
+    }
     Ok(BootstrapPlan {
         schema: physical.schema,
         names: physical.names,
@@ -1324,13 +1353,7 @@ pub fn plan_with_clock(
         created_tables: physical.tables,
         initial_rows: physical.initial_rows,
         asset_rows,
-        preserved_platform_state: vec![
-            "Params .ui licensing records",
-            "Params.ibparams.inf and locale.inf instance identities",
-            "_DbCopiesInfoBaseUse platform host descriptions",
-            "Files ConfigCAS/extension GC timestamp bookkeeping is not generated",
-            "Files help-search index rebuilding is not implemented",
-        ],
+        preserved_platform_state,
     })
 }
 
@@ -1346,7 +1369,11 @@ pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<Header> {
+fn decoded_header(
+    kind: &str,
+    blob: &[u8],
+    context: &ExportContext,
+) -> Result<(Header, Option<String>)> {
     let tree = parse_row(&row_bytes(blob))?;
     let object = decode_object(kind, &tree, context)?;
     // The export DOM stores escaped XML text. Parse the shared writer's
@@ -1358,10 +1385,24 @@ fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<He
     let properties = object
         .child("Properties")
         .context("decoded object has no properties")?;
-    Ok(restore_projected_header(Header::from_properties(
-        object.attr("uuid").context("decoded object has no UUID")?,
-        properties,
-    )))
+    let language = if kind == LANGUAGE_KIND {
+        Some(
+            properties
+                .child_text("LanguageCode")
+                .filter(|value| !value.is_empty())
+                .context("decoded language has no code")?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    Ok((
+        restore_projected_header(Header::from_properties(
+            object.attr("uuid").context("decoded object has no UUID")?,
+            properties,
+        )),
+        language,
+    ))
 }
 
 /// The descriptor exporter projects stored CRLF into XML LF. The bootstrap
