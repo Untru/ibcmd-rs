@@ -122,9 +122,10 @@ warning are normalized when comparing diagnostics.
 
 ## Empty database runtime profile
 
-The empty own-created PostgreSQL 2214 and 1529 controls have zero Config
-and ConfigSave rows, identical DBSchema/SchemaStorage bytes and matching
-core relation layouts. The creation-era `ibparams.inf` stream has distinct
+The empty PostgreSQL 2214 and 1529 controls were obtained by native reset
+of restored staged databases with the own-created core. They have zero
+Config and ConfigSave rows, identical DBSchema/SchemaStorage bytes and
+matching core relation layouts. The creation-era `ibparams.inf` stream has distinct
 profile-specific forms; it does not establish which native executable would
 later read the empty database. A creation profile is not a runtime profile
 or a configuration compatibility requirement. Thus the empty 1529 inventory
@@ -132,3 +133,49 @@ is confirmed exact with explicit `--platform=8.5.1.1529`; an unspecified
 runtime retains the documented 8.3.27/2.20 assumption and warning. Do not
 claim implicit empty 1529 parity. Nonempty 1529 staged/applied controls did
 match with both explicit and implicit profiles, as recorded above.
+
+The first additional empty replay (`751da8620`) reproduced the frozen
+native-reset preimages exactly with the candidate's own reset on both
+profiles. All 16 route exits, output existence and sentinels matched.
+One inventory payload differed by the documented implicit 1529 dialect. Four
+empty/absent unknown-object diagnostics instead reported the missing
+versions row. The replay receipt is
+`cab431a7bf54eef919f37c27c818fd797d6d0c7a241a632446053916fe25477c`.
+
+The focused File and protected PostgreSQL wire regressions failed 0/2
+on that pre-fix code, receipt
+`bfbd4dfcab6803aa770ac41a29e9604706f95039488062d5a657e2e5fae2a422`.
+The repair `0bf267d15b993b7324819a451624c12336b40e76` retains affirmative
+empty-main provenance from both raw table censuses, rather than deriving it
+from a missing versions row or from the filtered published view. An
+incomplete stage-only or active-only nonempty state must still report its
+inventory error. Synthetic Configuration/Language selections are not
+inferred from these controls. SQL Server selection obtains the original
+header censuses before installing any overlay; there is no new physical
+native SQL Server comparison in this evidence. The complete native query
+integration suite passed 36/36 (both platform profiles and both malformed
+states, no destination creation); receipt
+`c739b8970ea2ec8d6b869b8b351788f4cba6934348640ed12afc8556d187c36e`.
+
+Final sealed candidate `0bf267d15b993b7324819a451624c12336b40e76`,
+dirty=false, executable SHA-256
+`3cc15fc2d06a7a2cbbeabf787581f5021cfd52106a32fe821fcd0f61ec9716eb`.
+The final replay includes the full 72 staged/applied queries, the 20
+selected-output controls, and the 16 empty native-reset controls. Every
+explicit-runtime empty query matched (8/8), and all seven other implicit
+queries matched, including the four formerly divergent diagnostics. The
+single remaining difference is the expected 2.20/2.21 inventory version on
+the truly empty 1529 infobase without an explicit runtime; the payload,
+apart from that exact version attribute, is identical. All eight restored
+databases had exact matching frozen donor/pre-query snapshots (accounting
+only for disposable identifiers on restoration) and remained byte-exact
+in the raw and physical snapshot checks during querying. All eight were
+dropped afterwards. No native reference was regenerated in this replay.
+
+| Final exact-commit replay (107/108; 1 runtime boundary) | SHA-256 |
+| --- | --- |
+| Empty, 15/16 | `6e3b67bbb744575f09d9a85828d1c27d2789fcf86d8c8e79b8a4418fcc7d6bec` |
+| 2214 empty, 8/8 | `edb9ef01ed54a2b6cfb8ff86c075fec27240a5d9a5a3a45e987a6ec6d7b28bdc` |
+| 1529 empty, 7/8 + runtime boundary | `ea7dc381df285c80bd3a1198a77de031f25534c15a1a90151b83d3ff5a9c714c` |
+| Staged/applied 72/72 | `8f30c53a02539ef30dbf6ab977f20c86953f31c5d2079f509c2c945d6f89d1ba` |
+| Selected-output controls 20/20 | `c5a48d7fdef3a5356e316032f6798c79a15f6fd8c4186ce1c28c19db4f1b69df` |
