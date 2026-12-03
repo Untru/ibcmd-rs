@@ -43,6 +43,218 @@ fn first_stage() -> ConfigurationSnapshot {
     input
 }
 
+fn existing_role_stage(
+    profile: ibcmd_config_apply::restructure::bootstrap::BootstrapProfile,
+) -> (ConfigurationSnapshot, String, String, Vec<u8>) {
+    use ibcmd_config_apply::{
+        restructure::{bootstrap::BootstrapProfile, names::deflate},
+        snapshot::StoredRow,
+    };
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use std::{collections::BTreeMap, sync::Arc};
+    let (runtime, dialect, empty) = match profile {
+        BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+        BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+    };
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let scaffold = repo.join("file-infobase").join(empty);
+    let public = repo.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+    let anchor = PathBuf::from("role-existing-activation");
+    let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            "<Catalog>CovTemplate</Catalog><Role>CovObjectRights</Role></ChildObjects>",
+        );
+    let files = vec![
+        (
+            anchor.join("Configuration.xml"),
+            Arc::new(configuration.as_bytes().to_vec()),
+        ),
+        (
+            anchor.join("Languages/Русский.xml"),
+            Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+        ),
+        (
+            anchor.join("Catalogs/CovTemplate.xml"),
+            Arc::new(fs::read(public.join("Catalogs/CovTemplate.xml")).unwrap()),
+        ),
+        (
+            anchor.join("Roles/CovObjectRights.xml"),
+            Arc::new(fs::read(public.join("Roles/CovObjectRights.xml")).unwrap()),
+        ),
+    ];
+    let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+    let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+    let catalog = compiler
+        .index
+        .uuid_of("Catalog.CovTemplate")
+        .unwrap()
+        .to_owned();
+    let role = compiler
+        .index
+        .uuid_of("Role.CovObjectRights")
+        .unwrap()
+        .to_owned();
+    let row = format!("{role}.0");
+    let mut packed = BTreeMap::from([
+        ("root".to_owned(), deflate(&root::root_row(&facts)).unwrap()),
+        (
+            "version".to_owned(),
+            deflate(&root::version_row(&facts).unwrap()).unwrap(),
+        ),
+    ]);
+    for entry in compiler.index.objects.values() {
+        let xml = &files
+            .iter()
+            .find(|(path, _)| path == &entry.path)
+            .unwrap()
+            .1;
+        packed.insert(
+            entry.uuid.clone(),
+            deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                .unwrap(),
+        );
+    }
+    // The ordinary native Role body: Read and View on the actual Catalog.
+    let rights = |read| {
+        format!(
+            "{{10,{{1,{{{{1,{catalog},0,0}},{{0,1c87578f-9e09-4ec0-a991-5629c87b1588,{read},aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}}}}}},{{0}},4294967295,1,0,4294967295}}"
+        )
+    };
+    packed.insert(row.clone(), deflate(rights(1).as_bytes()).unwrap());
+    let names = packed.keys().cloned().collect::<Vec<_>>();
+    packed.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || {
+            uuid::Uuid::new_v4().to_string()
+        }))
+        .unwrap(),
+    );
+    let mut initial = first_stage();
+    let stamp = initial.staged[0].modified.clone();
+    initial.staged = packed
+        .into_iter()
+        .map(|(name, bytes)| StoredRow {
+            name,
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        })
+        .collect();
+    let first = plan_first(
+        &initial,
+        &BootstrapOptions {
+            profile,
+            ..BootstrapOptions::default()
+        },
+        &stamp,
+    )
+    .unwrap();
+    let mut active = first.output().clone();
+    active.staged = active.active.clone();
+    let changed = deflate(rights(0).as_bytes()).unwrap();
+    let body = active.staged.iter_mut().find(|r| r.name == row).unwrap();
+    body.bytes = changed.clone();
+    body.data_size = changed.len() as u64;
+    let version = active
+        .staged
+        .iter_mut()
+        .find(|r| r.name == "versions")
+        .unwrap();
+    version.bytes =
+        ibcmd_module_blob::patch_versions_blob_bytes(&version.bytes, &[row.clone()], false)
+            .unwrap()
+            .blob;
+    version.data_size = version.bytes.len() as u64;
+    (active, row, catalog, changed)
+}
+
+#[test]
+fn existing_role_rights_body_admission_is_bound_to_effective_metadata() {
+    use ibcmd_config_apply::{
+        portable::check_change,
+        restructure::{
+            bootstrap::BootstrapProfile,
+            names::{deflate, inflate},
+        },
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let (source, row, catalog, changed) = existing_role_stage(profile);
+        let before = source.fingerprint().unwrap();
+        let verdict = check_change(&source, profile).unwrap();
+        assert!(
+            verdict.is_conclusive() && !verdict.needs_restructuring,
+            "{profile:?}: {:#?}",
+            verdict.reasons
+        );
+        assert_eq!(verdict.stats.body_rows_by_role.get("Rights"), Some(&1));
+        assert_eq!(source.fingerprint().unwrap(), before);
+        let mut partial = source.clone();
+        partial
+            .staged
+            .retain(|part| part.name == row || part.name == "versions");
+        let before_partial = partial.fingerprint().unwrap();
+        let verdict = check_change(&partial, profile).unwrap();
+        assert!(
+            verdict.is_conclusive() && !verdict.needs_restructuring,
+            "partial stage: {:#?}",
+            verdict.reasons
+        );
+        assert_eq!(partial.fingerprint().unwrap(), before_partial);
+        // A valid brace frame containing a target absent from this generation
+        // must not be admitted as an opaque copy body.
+        let mut malformed = source.clone();
+        let text = String::from_utf8(inflate(&changed).unwrap())
+            .unwrap()
+            .replace(&catalog, "deed0000-0000-4000-8000-000000000009");
+        let wrong = deflate(text.as_bytes()).unwrap();
+        let body = malformed.staged.iter_mut().find(|r| r.name == row).unwrap();
+        body.data_size = wrong.len() as u64;
+        body.bytes = wrong;
+        let original = malformed.fingerprint().unwrap();
+        let verdict = check_change(&malformed, profile).unwrap();
+        assert!(
+            verdict.needs_restructuring || !verdict.is_conclusive(),
+            "unbound role admitted"
+        );
+        assert_eq!(malformed.fingerprint().unwrap(), original);
+
+        let mut damaged_old = source.clone();
+        let body = damaged_old
+            .active
+            .iter_mut()
+            .find(|part| part.name == row)
+            .unwrap();
+        body.bytes = deflate(b"{0}").unwrap();
+        body.data_size = body.bytes.len() as u64;
+        assert!(
+            check_change(&damaged_old, profile)
+                .unwrap()
+                .needs_restructuring,
+            "malformed active Role body was not bound"
+        );
+
+        let mut damaged_frame = source.clone();
+        let body = damaged_frame
+            .staged
+            .iter_mut()
+            .find(|part| part.name == row)
+            .unwrap();
+        body.bytes.extend_from_slice(b"trailing");
+        body.data_size = body.bytes.len() as u64;
+        assert!(
+            check_change(&damaged_frame, profile)
+                .unwrap()
+                .needs_restructuring,
+            "noncomplete Role compression frame admitted"
+        );
+    }
+}
+
 #[test]
 fn first_publication_contains_service_bootstrap_and_consumes_the_stage() {
     let source = first_stage();
