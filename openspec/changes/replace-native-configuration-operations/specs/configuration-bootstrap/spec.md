@@ -479,3 +479,21 @@ additional service-cache rows.
 
 - **WHEN** the body contains an unknown object, wrong nested slot family, unknown right, malformed restriction or duplicate identity
 - **THEN** the planner refuses the staged configuration without publishing any row
+
+### Requirement: Generate the measured initial IntegrationService relations
+
+The first-application planner SHALL reconstruct the complete empty-channel
+IntegrationService descriptor and validate its generated manager identity.
+It SHALL allocate the three owner-specific settings/message-body/external
+message-body relations in native order, generate the exact declared native
+physical schema, and publish the registry and manager TypeIndex slot.
+The initial tables SHALL be empty. No external service connection, message,
+unrepresented channel behavior or unrelated cache fact SHALL be fabricated.
+
+#### Scenario: A complete IntegrationService without channels is first published
+
+- **GIVEN** the generated Coverage IntegrationService on either measured profile
+- **WHEN** the platform-free planner publishes its initial state
+- **THEN** the three consecutive table definitions equal the native layouts
+- **AND** the composed allocation and schema order places them after DocumentJournal and before Bot queues
+- **AND** the exact manager type pair occupies slot zero and no initial application rows are created

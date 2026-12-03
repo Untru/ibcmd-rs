@@ -126,6 +126,15 @@ pub(super) fn extend_standalone(
     let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));
+    if family == "IntegrationService" {
+        let relative = "IntegrationServices/CovTemplate.xml";
+        append(configuration, "IntegrationService", "CovTemplate");
+        files.push((
+            source.join(relative),
+            Arc::new(std::fs::read(public.join(relative)).unwrap()),
+        ));
+        return;
+    }
     if matches!(family, "ExternalDataSource" | "ExternalDataSourceMultiple") {
         let original =
             std::fs::read_to_string(public.join("ExternalDataSources/CovTemplate.xml")).unwrap();
@@ -197,6 +206,161 @@ pub(super) fn extend_standalone(
             ));
         }
     }
+}
+
+#[test]
+fn empty_integration_service_publishes_three_native_relations_and_manager_type() {
+    // Complete schema records from the generated native combined Coverage
+    // postimages, independently matched on both profiles and locales. Only
+    // the allocated name/number changes in these records.
+    let layouts = [
+        (
+            "IntegServiceSettings",
+            r#"{"@NAME@","N",@NUMBER@,"",{2,{"Active",0,{1,{"L",0,0,"",0}},"",0},{"Content",1,{1,{"B",2147483648,0,"",0}},"",0}},{0},{0},1,"S",{0},{0},"",0,0}"#,
+        ),
+        (
+            "IntegServiceMsgBody",
+            r#"{"@NAME@","N",@NUMBER@,"",{4,{"MessageBodyId",0,{1,{"B",16,0,"",0}},"",0},{"MessageBodyPartPosition",0,{1,{"N",10,0,"",0}},"",0},{"MessageBodyPart",0,{1,{"B",2147483648,0,"",0}},"",0},{"ExpirationDate",0,{1,{"T",0,0,"",0}},"",0}},{0},{2,{"MessageBodyIdMessageBodyPartPosition",1,{2,"MessageBodyId","MessageBodyPartPosition"},1,0,0,{0},0,0},{"ExpirationDate",0,{1,"ExpirationDate"},0,0,0,{0},0,0}},1,"S",{0},{0},"",0,0}"#,
+        ),
+        (
+            "IntegServiceExtMsgBody",
+            r#"{"@NAME@","N",@NUMBER@,"",{2,{"MessageBodyKey",0,{1,{"S",2147484160,0,"",0}},"",0},{"ExpirationDate",0,{1,{"T",0,0,"",0}},"",0}},{0},{2,{"MessageBodyKey",1,{1,"MessageBodyKey"},1,0,0,{0},0,0},{"ExpirationDate",0,{1,"ExpirationDate"},0,0,0,{0},0,0}},1,"S",{0},{0},"",0,0}"#,
+        ),
+    ];
+    let mut refused = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        for mixed in [false, true] {
+            let input = |integration: bool| {
+                member_source_input(
+                    profile,
+                    false,
+                    mixed.then_some(1),
+                    mixed,
+                    MemberSource {
+                        own_attributes: mixed,
+                        registry_cohort: mixed.then_some(false),
+                        document_journals: mixed.then_some(document_journals::Mode::Plain),
+                        bots: mixed,
+                        generated_type_standalone: integration.then_some("IntegrationService"),
+                        ..Default::default()
+                    },
+                )
+            };
+            let control = plan(&input(false), &options).unwrap();
+            let stage = input(true);
+            let result = match plan(&stage, &options) {
+                Ok(result) => result,
+                Err(error) => {
+                    refused.push(format!("{profile:?}/{mixed}: {error:#}"));
+                    continue;
+                }
+            };
+            let ids = descriptor_names(&stage, "IntegrationService");
+            assert_eq!(ids.len(), 1);
+            let id = &ids[0];
+            let descriptor = parse_row_strict(&inflate(&stage.staged_rows[id]).unwrap()).unwrap();
+            let names = object_names("IntegrationService", &descriptor).unwrap();
+            assert_eq!(names.types.len(), 1);
+            let mut positions = Vec::new();
+            let mut numbers = Vec::new();
+            for (kind, layout) in layouts {
+                let number = result
+                    .names
+                    .number_of(id, kind)
+                    .expect("owner-specific allocated relation");
+                let name = format!("{kind}{number}");
+                let position = result.schema.position(&name).unwrap();
+                let expected = parse_row_strict(
+                    layout
+                        .replace("@NAME@", &name)
+                        .replace("@NUMBER@", &number.to_string())
+                        .as_bytes(),
+                )
+                .unwrap();
+                assert_eq!(
+                    result.schema.tables()[position],
+                    expected,
+                    "{profile:?}/{mixed}: {kind}"
+                );
+                assert!(
+                    result
+                        .created_tables
+                        .iter()
+                        .any(|table| table.name == format!("_{name}"))
+                );
+                assert!(
+                    result
+                        .initial_rows
+                        .iter()
+                        .all(|group| group.table() != format!("_{name}"))
+                );
+                positions.push(position);
+                numbers.push(number);
+            }
+            assert_eq!(
+                positions,
+                [positions[0], positions[0] + 1, positions[0] + 2]
+            );
+            assert_eq!(numbers, [numbers[0], numbers[0] + 1, numbers[0] + 2]);
+            assert_eq!(
+                result.created_tables.len(),
+                control.created_tables.len() + 3
+            );
+            if mixed {
+                assert!(
+                    result
+                        .schema
+                        .view(positions[0] - 1)
+                        .unwrap()
+                        .name()
+                        .starts_with("DocumentJournal")
+                );
+                assert!(
+                    result
+                        .schema
+                        .view(positions[2] + 1)
+                        .unwrap()
+                        .name()
+                        .starts_with("EcsBotInQueue")
+                );
+            }
+            let service = |p: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| -> BTreeMap<String,Vec<u8>> {
+                p.params.iter().filter(|r| r.name.ends_with(".si")).map(|r| (r.name.clone(), inflate(&r.bytes).unwrap())).collect()
+            };
+            let actual = service(&result);
+            let reference = service(&control);
+            let changes = actual
+                .keys()
+                .filter(|name| actual[*name] != reference[*name])
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            assert_eq!(changes, [rows::REGISTRY, rows::TYPE_INDEX]);
+            let index = TypeIndex::parse(&actual[rows::TYPE_INDEX]).unwrap();
+            let section = index
+                .sections
+                .iter()
+                .find(|s| kind_of_class(&s.class) == Some("IntegrationService"))
+                .unwrap();
+            let [entry] = section.entries.as_slice() else {
+                panic!("one manager entry")
+            };
+            assert_eq!(&entry.object, id);
+            let [slot] = entry.types.as_slice() else {
+                panic!("one manager slot")
+            };
+            assert_eq!(slot.index, 0);
+            assert_eq!(slot.type_id, names.types[0].type_id);
+            assert_eq!(slot.value_id, names.types[0].value_id);
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "measured empty IntegrationService refused: {refused:?}"
+    );
 }
 
 #[test]

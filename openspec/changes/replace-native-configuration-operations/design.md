@@ -454,6 +454,26 @@ application table or populated connection parameter is fabricated.
 Nonempty source/owned graph and auxiliary bodies remain
 unadmitted until their own descriptor and service contract is measured.
 
+### Empty IntegrationService first publication
+
+Four immutable generated combined Coverage native postimages (8.3.27.2214
+and 8.5.1.1529, English and Russian locales) agree on the complete three
+owner-specific `IntegServiceSettings`, `IntegServiceMsgBody` and
+`IntegServiceExtMsgBody` schema rows, including every native field/index
+property; only their assigned numbers differ. Allocation and emission are
+consecutive after DocumentJournal and before Bot queues. No rows are
+initially populated. The staged descriptor has no channels and contains one
+manager type pair, in native TypeIndex slot zero and the registry. None of
+the other 14 SI caches contains the owner or either generated type identity.
+Use the shared verified generated-owner descriptor path and typed schema
+builder, not a per-fixture UUID. The exact normalized native contract was
+frozen in lab receipt `integration-service-coverage-native-20261203.json`
+(SHA-256 `2d6d059d692f7cfd5d68632087a0dce20b103fa00c549f5c3bb983bf42650f6f`).
+The pinned generated IntegrationService fixture is the red/green source.
+Standalone/multiple/channel-specific native comparisons and the actual
+three-backend lifecycle are additional acceptance evidence, not implied by
+these full-composition field and cache witnesses.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed
