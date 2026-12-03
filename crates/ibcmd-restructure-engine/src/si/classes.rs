@@ -147,6 +147,83 @@ pub struct RootLeafAddition {
     pub flags: (u8, u8),
 }
 
+fn leaf_record(root: &str, kind: usize, leaf: &RootLeafAddition) -> NewRecord {
+    NewRecord {
+        uuid: leaf.member.uuid.clone(),
+        parent: root.to_owned(),
+        kind,
+        name: leaf.name.clone(),
+        synonyms: leaf.synonyms.clone(),
+        flags: leaf.flags,
+    }
+}
+
+/// Rewrite only retained root leaf headers. The complete old record must
+/// match its independently verified descriptor before the edit; class,
+/// parent, identity, flags, membership and unrelated bytes are retained.
+pub fn edit_root_leaf_headers(
+    text: &[u8],
+    root: &str,
+    changes: &[(RootLeafAddition, RootLeafAddition)],
+) -> Result<Vec<u8>> {
+    let original = parse(text)?;
+    ensure!(
+        order_from_output(&original)?,
+        "root leaf header preimage has noncanonical class order"
+    );
+    let membership = root_members(&original, root)?;
+    let mut seen = BTreeSet::new();
+    let mut edits = Vec::new();
+    for (before, after) in changes {
+        ensure!(
+            before.member == after.member
+                && before.flags == after.flags
+                && seen.insert(before.member.uuid.as_str()),
+            "root leaf header edit changes identity, class or flags, or repeats an owner"
+        );
+        let index = original
+            .index_of(&before.member.uuid)
+            .context("retained root leaf header missing")?;
+        let record = &original.records[index];
+        ensure!(
+            record.parent == root
+                && original.classes[record.kind] == before.member.class
+                && original.subtree_end(index) == index + 1,
+            "retained root header does not bind a leaf of its declared class"
+        );
+        let old = leaf_record(root, record.kind, before).render(original.eol);
+        ensure!(
+            &text[record.start..record.end] == old.as_bytes(),
+            "retained root leaf registry record differs from verified descriptor"
+        );
+        let new = leaf_record(root, record.kind, after).render(original.eol);
+        if new != old {
+            edits.push((record.start, record.end, new.into_bytes()));
+        }
+    }
+    let result = replace(text, edits)?;
+    let verified = parse(&result)?;
+    ensure!(
+        verified.classes == original.classes && root_members(&verified, root)? == membership,
+        "retained root leaf edit changed membership or class binding"
+    );
+    for (_, after) in changes {
+        let index = verified
+            .index_of(&after.member.uuid)
+            .context("retained leaf missing after edit")?;
+        let record = &verified.records[index];
+        ensure!(
+            record.name == after.name
+                && &result[record.start..record.end]
+                    == leaf_record(root, record.kind, after)
+                        .render(verified.eol)
+                        .as_bytes(),
+            "retained leaf header did not round-trip"
+        );
+    }
+    Ok(result)
+}
+
 fn root_members(main: &SiMain, root: &str) -> Result<Vec<RootMember>> {
     let first = main.records.first().context("empty registry")?;
     let nil = uuid::Uuid::nil().to_string();
@@ -279,16 +356,12 @@ pub fn transition_root_leaves(
     let mut pending = Vec::new();
     for member in after {
         if let Some(addition) = added.get(member.uuid.as_str()) {
-            pending.push(NewRecord {
-                uuid: member.uuid.clone(),
-                parent: root.to_owned(),
-                kind: main
-                    .kind_of_class(&member.class)
+            pending.push(leaf_record(
+                root,
+                main.kind_of_class(&member.class)
                     .context("new leaf class absent")?,
-                name: addition.name.clone(),
-                synonyms: addition.synonyms.clone(),
-                flags: addition.flags,
-            });
+                addition,
+            ));
         } else if !pending.is_empty() {
             let at = main
                 .index_of(&member.uuid)
@@ -538,6 +611,49 @@ mod tests {
         );
         let removed = transition_root_leaves(&added, root, &members, &[], &[]).unwrap();
         assert_eq!(removed, before);
+    }
+
+    #[test]
+    fn retained_leaf_headers_keep_the_entire_unrelated_registry_and_identity() {
+        let base = row(&[class(0)], &[0]);
+        let main = parse(&base).unwrap();
+        let root = &main.records[0].uuid;
+        let a = leaf(100, class(3));
+        let b = leaf(101, class(4));
+        let membership = vec![a.member.clone(), b.member.clone()];
+        let before =
+            transition_root_leaves(&base, root, &[], &membership, &[a.clone(), b.clone()]).unwrap();
+        let mut renamed = a.clone();
+        renamed.name = "RenamedRole".into();
+        renamed.synonyms = vec![
+            ("ru".into(), "Новое \"\"имя\"\"".into()),
+            ("en".into(), "Renamed".into()),
+        ];
+        let after = edit_root_leaf_headers(&before, root, &[(a.clone(), renamed.clone())]).unwrap();
+        let old_main = parse(&before).unwrap();
+        let new_main = parse(&after).unwrap();
+        assert_eq!(old_main.classes, new_main.classes);
+        assert_eq!(root_members(&new_main, root).unwrap(), membership);
+        let old_sibling = &old_main.records[old_main.index_of(&b.member.uuid).unwrap()];
+        let new_sibling = &new_main.records[new_main.index_of(&b.member.uuid).unwrap()];
+        assert_eq!(
+            &before[old_sibling.start..old_sibling.end],
+            &after[new_sibling.start..new_sibling.end]
+        );
+        assert_eq!(
+            edit_root_leaf_headers(&after, root, &[(renamed.clone(), a.clone())]).unwrap(),
+            before
+        );
+        assert_eq!(
+            edit_root_leaf_headers(&after, root, &[(renamed.clone(), renamed.clone())]).unwrap(),
+            after
+        );
+        assert!(edit_root_leaf_headers(&after, root, &[(a.clone(), renamed.clone())]).is_err());
+        assert!(edit_root_leaf_headers(&before, root, &[(a.clone(), b.clone())]).is_err());
+        assert!(
+            edit_root_leaf_headers(&before, root, &[(a.clone(), renamed.clone()), (a, renamed)])
+                .is_err()
+        );
     }
 
     #[test]

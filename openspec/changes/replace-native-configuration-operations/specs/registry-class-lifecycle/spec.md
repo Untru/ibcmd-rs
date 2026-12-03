@@ -139,6 +139,43 @@ separately by comparing the stored root shell outside actual schema slots.
 - **WHEN** the root membership projection is requested
 - **THEN** it SHALL refuse before any publication rather than silently absorbing the change
 
+### Requirement: Retained root leaf edits preserve identity and typed default Role references
+
+The existing-generation root registry projection SHALL distinguish retained
+leaf descriptor changes, optional Rights body changes and actual root
+membership. A retained leaf rename SHALL preserve UUID, parent, class,
+flags and all unrelated registry records; the old complete record SHALL
+match the verified stored descriptor. Optional Rights body changes SHALL
+bind both physical and version presence against the retained Role and
+validate all declared Rights bodies in both complete target graphs.
+The exact ordered default Role UUID list and redundant first identity SHALL
+be validated in each stored Configuration descriptor; default reference
+changes SHALL be represented separately from unrelated root properties.
+These source facts SHALL NOT be used as authorization to skip the separate
+assigned-user or runtime transition.
+
+#### Scenario: A retained Role gains or loses Rights without changing its descriptor
+
+- **GIVEN** a retained declared Role and its exact old and new body/version census
+- **WHEN** the staged optional Rights row is added or removed
+- **THEN** the physical delta SHALL belong to that retained identity, not a root addition/removal
+- **AND** the unchanged registry SHALL remain byte identical
+- **AND** the old and new Role security obligations SHALL remain explicit
+
+#### Scenario: A Role is renamed and the default Role list changes order
+
+- **GIVEN** a retained role and earlier root default-role list
+- **WHEN** its descriptor is renamed or the ordered defaults are edited
+- **THEN** the registry edit SHALL change only the verified leaf header while preserving UUID/class/parent and neighbours
+- **AND** the ordered default delta SHALL identify the exact old and new role UUIDs
+- **AND** any unrelated root property difference SHALL remain independently visible
+
+#### Scenario: A default reference is malformed or duplicated
+
+- **GIVEN** a default-role list with an incorrect count, unknown reference envelope, duplicate or absent role, or a mismatched first identity
+- **WHEN** the staged projection is requested
+- **THEN** the planner SHALL refuse before writing any data
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

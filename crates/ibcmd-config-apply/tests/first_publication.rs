@@ -104,7 +104,9 @@ fn existing_role_stage(
 fn retained_empty_role_body_requires_absent_active_version() {
     use ibcmd_apply_check::apply_check::RuleId;
     use ibcmd_config_apply::{
-        portable::{check_change, project_root_registry_stage}, restructure::bootstrap::BootstrapProfile, snapshot::StoredRow,
+        portable::{check_change, project_root_registry_stage},
+        restructure::bootstrap::BootstrapProfile,
+        snapshot::StoredRow,
     };
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let empty = role_rights::role_without_body_stage(profile);
@@ -156,11 +158,36 @@ fn retained_empty_role_body_requires_absent_active_version() {
         .blob;
         input.staged.push(row("versions".into(), next.clone()));
         let fingerprint = input.fingerprint().unwrap();
-        let projection = project_root_registry_stage(&input, profile).expect("a retained empty Role acquiring Rights is a source-bound lifecycle");
+        let projection = project_root_registry_stage(&input, profile)
+            .expect("a retained empty Role acquiring Rights is a source-bound lifecycle");
         assert!(projection.registry.added.is_empty() && projection.registry.removed.is_empty());
-        assert_eq!(projection.added_rows, [full.row.clone()].into_iter().collect());
+        assert_eq!(
+            projection.added_rows,
+            [full.row.clone()].into_iter().collect()
+        );
         assert!(projection.removed_rows.is_empty());
         assert_eq!(projection.source_fingerprint(), fingerprint);
+        use ibcmd_config_apply::restructure::bootstrap::RootLeafService;
+        assert_eq!(projection.registry.modified.len(), 1);
+        let modification = &projection.registry.modified[0];
+        assert_eq!(modification.before.uuid, owner);
+        assert_eq!(
+            modification.before.service,
+            RootLeafService::RoleSecurity { has_body: false }
+        );
+        assert_eq!(
+            modification.after.service,
+            RootLeafService::RoleSecurity { has_body: true }
+        );
+        assert!(
+            !modification.descriptor_changed
+                && modification.body_changed
+                && !modification.registry_header_changed
+        );
+        assert!(
+            !projection.registry.root_nonmembership_changed
+                && projection.registry.default_roles.is_none()
+        );
         let verdict = check_change(&input, profile).unwrap();
         assert!(
             verdict.is_conclusive() && !verdict.needs_restructuring,
@@ -190,6 +217,168 @@ fn retained_empty_role_body_requires_absent_active_version() {
             !check_change(&damaged, profile)
                 .is_ok_and(|verdict| verdict.is_conclusive() && !verdict.needs_restructuring)
         );
+        assert!(project_root_registry_stage(&damaged, profile).is_err());
+    }
+}
+
+#[test]
+fn retained_role_rights_removal_and_rename_preserve_identity_and_registry_neighbours() {
+    use ibcmd_config_apply::{
+        portable::project_root_registry_stage,
+        restructure::{
+            bootstrap::{BootstrapProfile, RootLeafService},
+            names::{deflate, inflate},
+        },
+        snapshot::StoredRow,
+    };
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use ibcmd_restructure::service_cache::rows::REGISTRY;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let full = role_rights::role_stage(profile);
+        let owner = full.row.strip_suffix(".0").unwrap();
+        let mut initial = first_stage();
+        let stamp = initial.staged[0].modified.clone();
+        let row = |name: String, bytes: Vec<u8>| StoredRow {
+            name,
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        };
+        initial.staged = full
+            .packed
+            .iter()
+            .map(|(name, bytes)| row(name.clone(), bytes.clone()))
+            .collect();
+        let first = plan_first(
+            &initial,
+            &BootstrapOptions {
+                profile,
+                ..BootstrapOptions::default()
+            },
+            &stamp,
+        )
+        .unwrap();
+        let baseline = first.output().clone();
+        let registry = baseline
+            .params
+            .iter()
+            .find(|part| part.name == REGISTRY)
+            .unwrap()
+            .bytes
+            .clone();
+        let versions = &baseline
+            .active
+            .iter()
+            .find(|part| part.name == "versions")
+            .unwrap()
+            .bytes;
+        let mut removed = baseline.clone();
+        let mut map = parse_versions_plain(&inflate_complete_row(versions).unwrap()).unwrap();
+        assert!(map.entries.remove(&full.row).is_some());
+        let names = map.entries.keys().cloned().collect::<Vec<_>>();
+        let mut generations =
+            std::iter::once(uuid::Uuid::new_v4().to_string()).chain(map.entries.values().cloned());
+        let version_blob = deflate(&ibcmd_metadata_model::metadata_model::root::versions_row(
+            &names,
+            || generations.next().unwrap(),
+        ))
+        .unwrap();
+        assert!(generations.next().is_none());
+        removed.staged.push(row("versions".into(), version_blob));
+        removed.staged.push(row(
+            "deleted".into(),
+            ibcmd_module_blob::deleted_row(std::slice::from_ref(&full.row)).unwrap(),
+        ));
+        let preimage = removed.fingerprint().unwrap();
+        let projection = project_root_registry_stage(&removed, profile).unwrap();
+        assert_eq!(projection.source_fingerprint(), preimage);
+        assert_eq!(
+            projection.removed_rows,
+            [full.row.clone()].into_iter().collect()
+        );
+        assert!(
+            projection.added_rows.is_empty()
+                && projection.registry.added.is_empty()
+                && projection.registry.removed.is_empty()
+        );
+        let modification = &projection.registry.modified[0];
+        assert_eq!(modification.before.uuid, owner);
+        assert_eq!(
+            modification.before.service,
+            RootLeafService::RoleSecurity { has_body: true }
+        );
+        assert_eq!(
+            modification.after.service,
+            RootLeafService::RoleSecurity { has_body: false }
+        );
+        assert!(
+            modification.body_changed
+                && !modification.descriptor_changed
+                && !modification.registry_header_changed
+        );
+        assert_eq!(projection.registry.registry.bytes, registry);
+        let mut bad = removed.clone();
+        let deleted = bad
+            .staged
+            .iter_mut()
+            .find(|part| part.name == "deleted")
+            .unwrap();
+        deleted.bytes = deflate(format!("\u{feff}1,\"{}\",1", full.row).as_bytes()).unwrap();
+        deleted.data_size = deleted.bytes.len() as u64;
+        assert!(project_root_registry_stage(&bad, profile).is_err());
+        let mut missing = removed.clone();
+        missing.staged.retain(|part| part.name != "deleted");
+        assert!(project_root_registry_stage(&missing, profile).is_err());
+        assert_eq!(removed.fingerprint().unwrap(), preimage);
+
+        let mut renamed = baseline.clone();
+        let text = String::from_utf8(inflate(&full.packed[owner]).unwrap()).unwrap();
+        assert_eq!(text.matches("\"CovObjectRights\"").count(), 1);
+        renamed.staged.push(row(
+            owner.to_owned(),
+            deflate(
+                text.replace("\"CovObjectRights\"", "\"RoleIdentityRenamed\"")
+                    .as_bytes(),
+            )
+            .unwrap(),
+        ));
+        renamed.staged.push(row(
+            "versions".into(),
+            ibcmd_module_blob::patch_versions_blob_bytes(versions, &[owner.to_owned()], false)
+                .unwrap()
+                .blob,
+        ));
+        let preimage = renamed.fingerprint().unwrap();
+        let projection = project_root_registry_stage(&renamed, profile).unwrap();
+        assert_eq!(projection.source_fingerprint(), preimage);
+        assert!(projection.added_rows.is_empty() && projection.removed_rows.is_empty());
+        let modification = &projection.registry.modified[0];
+        assert!(
+            modification.descriptor_changed
+                && !modification.body_changed
+                && modification.registry_header_changed
+        );
+        assert_eq!(modification.before_name, "CovObjectRights");
+        assert_eq!(modification.after_name, "RoleIdentityRenamed");
+        let before = inflate(&registry).unwrap();
+        let after = inflate(&projection.registry.registry.bytes).unwrap();
+        let before_main = ibcmd_restructure_engine::si::parse(&before).unwrap();
+        let after_main = ibcmd_restructure_engine::si::parse(&after).unwrap();
+        assert_eq!(before_main.classes, after_main.classes);
+        for old in &before_main.records {
+            let new = &after_main.records[after_main.index_of(&old.uuid).unwrap()];
+            assert_eq!(old.parent, new.parent);
+            assert_eq!(old.kind, new.kind);
+            if old.uuid == owner {
+                assert_eq!(new.name, "RoleIdentityRenamed");
+            } else {
+                assert_eq!(&before[old.start..old.end], &after[new.start..new.end]);
+            }
+        }
+        assert_eq!(renamed.fingerprint().unwrap(), preimage);
     }
 }
 

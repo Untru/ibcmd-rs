@@ -209,7 +209,8 @@ and `verify-change` / `review-change` to each integrated increment.
   [stage guard](evidence/role-stage-source-guard-20261203.md) cover both
   profiles; the [exact File donor replay](evidence/role-existing-file-replay-plan-20261203.md)
   passed the exact 8.3.27.2214 donor case (17/17 service payloads and complete
-  stage promotion); 8.5.1.1529 replay remains subject to its disk reserve.
+  stage promotion); the exact 8.5.1.1529 File donor replay now also passed all
+  nine commands on the same sealed binary, preserving the 15 GiB reserve.
   The [own File CLI lifecycle](evidence/role-existing-file-cli-regression-20261203.md)
   passes both profiles, including unchanged data and malformed reference refusal.
   Native existing membership changes
@@ -228,6 +229,10 @@ and `verify-change` / `review-change` to each integrated increment.
   pairs with exact retained bodies, explicit Role/WebSocket obligations,
   root default-property differentiation, and both exact own File stages.
   No production security or runtime publication is admitted by projection.
+  [Retained leaf and ordered default Role projection](evidence/retained-role-lifecycle-20261204.md)
+  keeps identity and registry neighbours for rename and distinguishes
+  optional Rights body addition/removal from root membership. The separate
+  Role security and WebSocket runtime obligations remain explicit.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)

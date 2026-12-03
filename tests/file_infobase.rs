@@ -2280,6 +2280,25 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
         assert!(before.contains_key(&rights));
         assert!(active.config_rows("CONFIGSAVE").unwrap().is_empty());
         drop(active);
+        let profile = if platform_version == "8.3.27.2214" {
+            ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform83
+        } else {
+            ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform85
+        };
+        let project_prepared = || {
+            let image = fs::read(db.join("1Cv8.1CD")).unwrap();
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            let snapshot = ibcmd_config_apply::snapshot::file::read(&mut session)
+                .unwrap()
+                .configuration;
+            let proof =
+                ibcmd_config_apply::portable::project_root_registry_stage(&snapshot, profile)
+                    .unwrap();
+            assert_eq!(proof.source_fingerprint(), snapshot.fingerprint().unwrap());
+            drop(session);
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), image);
+            proof
+        };
         let base = dir.join("active.cf");
         ok(&run_config(
             "save",
@@ -2461,6 +2480,16 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
         .unwrap();
         assert_eq!(versions[&rights], before_versions[&rights]);
         drop(staged);
+        let proof = project_prepared();
+        assert!(proof.added_rows.is_empty() && proof.removed_rows.is_empty());
+        assert_eq!(proof.registry.modified.len(), 1);
+        let rename = &proof.registry.modified[0];
+        assert_eq!(rename.before.uuid, key);
+        assert_eq!(rename.before_name, "CovObjectRights");
+        assert_eq!(rename.after_name, "CovRoleRenamed");
+        assert!(
+            rename.descriptor_changed && rename.registry_header_changed && !rename.body_changed
+        );
 
         // Import the simultaneous rename/flag edit through the actual File
         // route too: the stage guard must bind the suppressed explicit grants
@@ -2492,6 +2521,57 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
             .set_for_new_objects
         );
         drop(staged);
+        let proof = project_prepared();
+        assert!(proof.added_rows.is_empty() && proof.removed_rows.is_empty());
+        let rename_and_rights = &proof.registry.modified[0];
+        assert_eq!(rename_and_rights.before.uuid, key);
+        assert!(
+            rename_and_rights.descriptor_changed
+                && rename_and_rights.registry_header_changed
+                && rename_and_rights.body_changed
+        );
+
+        // Removing only the optional Rights body keeps the top-level Role and
+        // its exact registry record. This is a real source import, not an
+        // invented ConfigSave image.
+        let no_body = dir.join("tree-retained-no-rights");
+        ok(&run_without_platform(&[
+            "cf".into(),
+            "export".into(),
+            base.clone().into_os_string(),
+            no_body.clone().into_os_string(),
+            platform.clone(),
+        ]));
+        fs::remove_file(no_body.join("Roles/CovObjectRights/Ext/Rights.xml")).unwrap();
+        ok(&run_config("import", &[no_body.into_os_string()]));
+        let proof = project_prepared();
+        assert_eq!(proof.removed_rows, [rights.clone()].into_iter().collect());
+        assert!(
+            proof.added_rows.is_empty()
+                && proof.registry.added.is_empty()
+                && proof.registry.removed.is_empty()
+        );
+        let removal = &proof.registry.modified[0];
+        assert_eq!(removal.before.uuid, key);
+        assert!(
+            removal.body_changed && !removal.descriptor_changed && !removal.registry_header_changed
+        );
+        assert_eq!(
+            removal.before.service,
+            ibcmd_config_apply::restructure::bootstrap::RootLeafService::RoleSecurity {
+                has_body: true
+            }
+        );
+        assert_eq!(
+            removal.after.service,
+            ibcmd_config_apply::restructure::bootstrap::RootLeafService::RoleSecurity {
+                has_body: false
+            }
+        );
+        assert_eq!(
+            proof.registry.registry.bytes,
+            packed_rows(&before_params)[ibcmd_restructure::service_cache::rows::REGISTRY]
+        );
 
         // Another descriptor claiming the retained UUID is ambiguous, not a
         // second object. A refused import must leave the valid stage exact.
@@ -2693,6 +2773,10 @@ fn default_role_source_stage_clears_the_pair_and_removes_the_bound_role() {
         let default_change =
             ibcmd_config_apply::portable::project_root_registry_stage(&snapshot, profile).unwrap();
         assert!(default_change.registry.root_nonmembership_changed);
+        assert!(!default_change.registry.other_root_nonmembership_changed);
+        let defaults = default_change.registry.default_roles.as_ref().unwrap();
+        assert_eq!(defaults.before, vec![role.clone()]);
+        assert!(defaults.after.is_empty());
         assert!(default_change.added_rows.is_empty() && default_change.removed_rows.is_empty());
         assert_eq!(
             default_change.registry.registry.bytes,
@@ -2772,6 +2856,10 @@ fn default_role_source_stage_clears_the_pair_and_removes_the_bound_role() {
         );
         assert!(proof.added_rows.is_empty() && proof.registry.added.is_empty());
         assert!(proof.registry.root_nonmembership_changed);
+        assert!(!proof.registry.other_root_nonmembership_changed);
+        let defaults = proof.registry.default_roles.as_ref().unwrap();
+        assert_eq!(defaults.before, vec![role.clone()]);
+        assert!(defaults.after.is_empty());
         assert_eq!(proof.registry.removed.len(), 1);
         assert_eq!(
             proof.registry.removed[0].service,

@@ -133,9 +133,48 @@ The retained receipt records `all_required_profiles=false` and
 
 Only the independently native-created first-apply donors provide the raw
 oracle. Native **existing** membership/security transitions and same-stage
-comparison, live SQL, and the exact 8.5.1.1529 donor replay remain open; the
-own generated regression already covers the two runtime profiles. After the
+comparison and live SQL remain open. At the time of the 27 run, the exact
+8.5.1.1529 donor replay was still pending. After the
 27 run, read-only 85 preflight had 16,168,935,424 free bytes against the
 unchanged 16,106,127,360 reserve plus 63,170,934 selected estimated peak.
 It correctly refused eligibility by 362,870 bytes. No second case was
 started and no native executable was used by this candidate replay.
+
+## Actual own File replay — 8.5.1.1529 (2026-12-04)
+
+The earlier retained allowance budgeted five complete 1CD copies, but the
+completed 27 run retains exactly a working 1CD and its replaced-in-place
+backup; the before/staged/applied readbacks are JSON, not additional 1CDs.
+Its complete retained tree is 9,364,201 bytes. The same runner now budgets
+three retained complete database images (one additional margin), six row
+snapshots, six source trees and 8 MiB logs; the four temporary database
+images and 16 MiB scratch allowance and actual 15 GiB free-space reserve
+are unchanged. The guard rechecks actual space before every command. This
+is an execution estimate, not a product size limit or measured peak.
+
+The 85 preflight was eligible: 16,168,914,944 free bytes, mandatory reserve
+16,106,127,360, estimated retained 22,997,366, temporary 32,374,784,
+total 55,372,150, margin 7,415,434. The same sealed `a2c42bd410c496ccb47fe6fdaa5464f0979be95f`
+candidate and SHA-256 as the 27 run executed all nine commands with exit 0;
+the selected receipt is complete with `strict_pass=true`. Manifest
+`existing-role-rights-file-v2-a2c42bd41-e817e649/manifest.json`, SHA-256
+`ff3ee71ed31c5d41e488d7ffde44866f21a312dc610d2ef567f35fb03a1244fa`.
+Updated replay script SHA-256
+`0ba1f8ce64c98902905d47794d0df47e506881d315b88451a1302bd79be089ed`.
+
+| Invariant | Result |
+| --- | --- |
+| Native raw Rights plaintext (new donor) | exact `6dad8c081f5fc598a4a1f71a2f6d3deaae55a7d4e83296fdf0410b2660a80bfb` |
+| Canonical own export of native new donor | exact `216f9bf6e9b239300c603913bfd5618b45f509bd65222c85646f386f530827af` |
+| All staged parts and headers promoted, stage emptied | exact |
+| DBSchema and SI/DBNames | exact, 17/17 |
+| Unrelated Config payloads, Params/Files, physical nonservice data and license | unchanged |
+| Ordinary epoch and typed source receipt | exact |
+| Complete output source inventory | 47 files; no missing/extra; only the intended Rights canonical projection differs from the authored edit (excluding derived generation info) |
+| Repeat and donor/source integrity | exact |
+
+Actual retained result is 9,400,822 bytes; free space after the run is
+16,159,178,752 bytes, still above reserve. These two independent successful
+single-profile receipts together cover the specified File donor pair on the
+same binary. They do not replace native same-stage Role security or SQL
+execution, nor certify a later candidate build.

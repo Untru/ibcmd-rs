@@ -31,7 +31,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use uuid::Uuid;
 
 mod classes;
-pub use classes::{RootLeafAddition, RootMember, transition_root_leaves};
+pub use classes::{RootLeafAddition, RootMember, edit_root_leaf_headers, transition_root_leaves};
 pub(crate) use classes::{append_classes, canonical_classes};
 
 /// One record of the object list, with the byte span it occupies.

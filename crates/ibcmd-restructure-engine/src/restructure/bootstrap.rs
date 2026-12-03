@@ -43,8 +43,8 @@ mod type_dependencies;
 mod websocket_clients;
 
 pub use existing_root_registry::{
-    ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafChange, RootLeafService,
-    project_existing_root_registry,
+    ExistingRootRegistryInput, ExistingRootRegistryProjection, RootDefaultRoleChange,
+    RootLeafChange, RootLeafModification, RootLeafService, project_existing_root_registry,
 };
 pub use nested_external_sources::existing_eds::{
     EdsOwnerState, ExistingEdsCacheInput, ExistingEdsCachePlan, project_existing_eds_fields,

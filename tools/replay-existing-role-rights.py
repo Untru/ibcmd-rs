@@ -201,10 +201,15 @@ def preflight(args):
         db = max((old / 'applied.1CD').stat().st_size, (new / 'applied.1CD').stat().st_size)
         rows = max((old / 'applied-rows.json').stat().st_size, (new / 'applied-rows.json').stat().st_size)
         source = max(tree_bytes(old / 'source'), tree_bytes(new / 'source'))
-        # Conservative planning allowance, not a measured peak: base plus
-        # backups and retained snapshots/logs/exports; peak temporary copies
-        # budgeted separately because the selected cases run serially.
-        case_retained = 5 * db + 6 * rows + 6 * source + 8 * MIB
+        # This runner keeps one working 1CD and its replaced-in-place backup;
+        # the completed 27 control actually retained two database images.
+        # Reserve a third complete image for retained growth. The before,
+        # staged and applied readbacks are JSON, not extra 1CD copies; allow
+        # twice their control sizes and twice the three source trees, plus
+        # 8 MiB logs/manifest. Four simultaneous temporary database images
+        # and 16 MiB scratch remain separately budgeted before every command.
+        # This is a conservative plan, not a product bound or measured peak.
+        case_retained = 3 * db + 6 * rows + 6 * source + 8 * MIB
         case_transient = 4 * db + 16 * MIB
         retained += case_retained
         transient = max(transient, case_transient)

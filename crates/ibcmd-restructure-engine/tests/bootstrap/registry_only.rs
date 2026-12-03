@@ -542,6 +542,127 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
     }
 }
 
+#[test]
+fn ordered_defaults_bind_the_redundant_identity_and_only_mask_their_two_fields() {
+    use ibcmd_metadata_model::metadata_model::root::export::{
+        ConfigurationTextPropertiesLayout as Root, configuration_default_role_ids,
+    };
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    use ibcmd_restructure::schema::configuration_root::ConfigurationDefaultRolesLayout as Layout;
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingRootRegistryInput, project_existing_root_registry,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let original = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                roles: true,
+                ..Default::default()
+            },
+        );
+        let roles = descriptor_names(&original, "Role");
+        assert_eq!(roles.len(), 2);
+        let root = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+            &original.staged_rows["root"],
+        )
+        .unwrap();
+        let tree = parse_row_strict(&inflate(&original.staged_rows[&root]).unwrap()).unwrap();
+        let edit = |ids: &[String], first: &str, extra: bool| {
+            let mut tree = tree.clone();
+            let mut tuple = &mut tree;
+            for slot in Root::PROPERTIES_PATH {
+                tuple = &mut tuple.as_list_mut().unwrap()[slot];
+            }
+            let tuple = tuple.as_list_mut().unwrap();
+            tuple[Layout::FIRST_ROLE] = Brace::uuid(first);
+            let mut refs = vec![Brace::atom(Layout::LIST_TAG), Brace::atom(ids.len())];
+            refs.extend(ids.iter().map(|id| {
+                Brace::list(vec![
+                    Brace::str(Layout::REFERENCE_MARKER),
+                    Brace::uuid(Layout::REFERENCE_CLASS_ID),
+                    Brace::list(vec![Brace::atom(Layout::TARGET_TAG), Brace::uuid(id)]),
+                ])
+            }));
+            tuple[Layout::REFERENCES] = Brace::list(refs);
+            if extra {
+                tuple[Root::VERSION] = Brace::str("different root version");
+            }
+            tree
+        };
+        let reversed = roles.iter().rev().cloned().collect::<Vec<_>>();
+        let a = edit(&roles, &roles[0], false);
+        let b = edit(&reversed, &reversed[0], false);
+        assert_eq!(configuration_default_role_ids(&a).unwrap(), roles);
+        assert_eq!(configuration_default_role_ids(&b).unwrap(), reversed);
+        assert!(configuration_default_role_ids(&edit(&roles, &roles[1], false)).is_err());
+        assert!(
+            configuration_default_role_ids(&edit(
+                &[roles[0].clone(), roles[0].clone()],
+                &roles[0],
+                false
+            ))
+            .is_err()
+        );
+        let dangling = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned();
+        assert!(
+            configuration_default_role_ids(&edit(
+                std::slice::from_ref(&dangling),
+                &dangling,
+                false
+            ))
+            .is_err()
+        );
+        let mut before = original.clone();
+        before
+            .staged_rows
+            .insert(root.clone(), deflate(&serialize_row(&a)).unwrap());
+        let mut after = original.clone();
+        after
+            .staged_rows
+            .insert(root.clone(), deflate(&serialize_row(&b)).unwrap());
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let first = plan(&before, &options).unwrap();
+        let registry = &first
+            .params
+            .iter()
+            .find(|row| row.name == rows::REGISTRY)
+            .unwrap()
+            .bytes;
+        let exact = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &after.staged_rows,
+            registry,
+            profile,
+        })
+        .unwrap();
+        assert!(exact.root_nonmembership_changed && !exact.other_root_nonmembership_changed);
+        let defaults = exact.default_roles.unwrap();
+        assert_eq!(defaults.before, roles);
+        assert_eq!(defaults.after, reversed);
+        assert!(exact.added.is_empty() && exact.removed.is_empty() && exact.modified.is_empty());
+        assert_eq!(&exact.registry.bytes, registry);
+        after.staged_rows.insert(
+            root,
+            deflate(&serialize_row(&edit(&reversed, &reversed[0], true))).unwrap(),
+        );
+        let mixed = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &after.staged_rows,
+            registry,
+            profile,
+        })
+        .unwrap();
+        assert!(mixed.root_nonmembership_changed && mixed.other_root_nonmembership_changed);
+        assert_eq!(mixed.default_roles.unwrap(), defaults);
+    }
+}
+
 pub(super) fn extend_styles(
     profile: BootstrapProfile,
     source: &std::path::Path,

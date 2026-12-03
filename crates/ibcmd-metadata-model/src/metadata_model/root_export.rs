@@ -211,6 +211,83 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
 /// including wrappers and properties; only the actual slots identified by
 /// the schema's section reader may vary.
 pub fn configuration_nonmembership_unchanged(before: &Brace, after: &Brace) -> Result<bool> {
+    compare_configuration_shell(before, after, false)
+}
+
+/// Exact ordered main-configuration default Role UUIDs. The redundant first
+/// member must agree and every target must be uniquely declared in the same
+/// root. Do not resolve a reference using another generation's names.
+pub fn configuration_default_role_ids(row: &Brace) -> Result<Vec<String>> {
+    use ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout as Layout;
+    let root = read_row(row)?;
+    let mut declared = BTreeSet::new();
+    let mut groups = root
+        .objects
+        .iter()
+        .filter(|(kind, _)| *kind == Layout::KIND);
+    if let Some((_, ids)) = groups.next() {
+        if groups.next().is_some() || ids.iter().any(|id| !declared.insert(id.as_str())) {
+            bail!("default Role target membership is ambiguous");
+        }
+    }
+    let source = list(item(root.tuple, Layout::REFERENCES)?)?;
+    let [tag, count, entries @ ..] = source else {
+        bail!("default Role list has no complete envelope");
+    };
+    let count = usize::try_from(number(count)?)?;
+    if atom(tag)? != Layout::LIST_TAG || count != entries.len() {
+        bail!("default Role list count or tag is invalid");
+    }
+    let mut roles = Vec::new();
+    roles.try_reserve_exact(count)?;
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let [marker, class, target] = list(entry)? else {
+            bail!("default Role reference has an unknown envelope");
+        };
+        let [target_tag, id] = list(target)? else {
+            bail!("default Role target has an unknown envelope");
+        };
+        let id = atom(id)?.to_ascii_lowercase();
+        if string(marker)? != Layout::REFERENCE_MARKER
+            || atom(class)? != Layout::REFERENCE_CLASS_ID
+            || atom(target_tag)? != Layout::TARGET_TAG
+            || !ibcmd_1c_text::is_uuid_like_ascii(id.as_bytes())
+            || id == NIL_UUID
+            || !declared.contains(id.as_str())
+            || !seen.insert(id.clone())
+        {
+            bail!(
+                "default Role target is invalid, duplicated or not declared in this Configuration"
+            );
+        }
+        roles.push(id);
+    }
+    if atom(item(root.tuple, Layout::FIRST_ROLE)?)?.to_ascii_lowercase()
+        != roles.first().map_or(NIL_UUID, String::as_str)
+    {
+        bail!("first default Role identity disagrees with the ordered list");
+    }
+    Ok(roles)
+}
+
+/// Compare all root fields other than actual membership slots and the two
+/// explicitly validated default Role fields. An unrelated root property or
+/// unrecognized footer cannot be hidden by a default-Role change.
+pub fn configuration_nonmembership_except_default_roles_unchanged(
+    before: &Brace,
+    after: &Brace,
+) -> Result<bool> {
+    configuration_default_role_ids(before)?;
+    configuration_default_role_ids(after)?;
+    compare_configuration_shell(before, after, true)
+}
+
+fn compare_configuration_shell(
+    before: &Brace,
+    after: &Brace,
+    ignore_default_roles: bool,
+) -> Result<bool> {
     let previous = read_row(before)?;
     let next = read_row(after)?;
     let positions = |row: &RootRow<'_>| {
@@ -221,6 +298,18 @@ pub fn configuration_nonmembership_unchanged(before: &Brace, after: &Brace) -> R
     };
     let old_slots = positions(&previous);
     let new_slots = positions(&next);
+    let defaults = |row: &RootRow<'_>| -> Result<BTreeSet<*const Brace>> {
+        use ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout as Layout;
+        if !ignore_default_roles {
+            return Ok(BTreeSet::new());
+        }
+        Ok(BTreeSet::from([
+            std::ptr::from_ref(item(row.tuple, Layout::FIRST_ROLE)?),
+            std::ptr::from_ref(item(row.tuple, Layout::REFERENCES)?),
+        ]))
+    };
+    let old_defaults = defaults(&previous)?;
+    let new_defaults = defaults(&next)?;
     let (old_footer, old_prefix) = list(before)?
         .split_last()
         .ok_or_else(|| anyhow!("Configuration descriptor footer missing"))?;
@@ -236,6 +325,14 @@ pub fn configuration_nonmembership_unchanged(before: &Brace, after: &Brace) -> R
     }
     let mut pending = old_prefix.iter().zip(new_prefix).collect::<Vec<_>>();
     while let Some((left, right)) = pending.pop() {
+        match (
+            old_defaults.contains(&std::ptr::from_ref(left)),
+            new_defaults.contains(&std::ptr::from_ref(right)),
+        ) {
+            (true, true) => continue,
+            (true, false) | (false, true) => return Ok(false),
+            (false, false) => {}
+        }
         match (
             old_slots.contains(&std::ptr::from_ref(left)),
             new_slots.contains(&std::ptr::from_ref(right)),

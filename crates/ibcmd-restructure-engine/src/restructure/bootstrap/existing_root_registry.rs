@@ -7,7 +7,10 @@ use ibcmd_metadata_model::metadata_model::{
     common::{Header, validate_registry_identity},
     compile_descriptor,
     export::object_names,
-    root::export::configuration_nonmembership_unchanged,
+    root::export::{
+        configuration_default_role_ids, configuration_nonmembership_except_default_roles_unchanged,
+        configuration_nonmembership_unchanged,
+    },
     websocket_client::WebSocketClient,
     xml::MetadataXml,
 };
@@ -50,6 +53,25 @@ pub struct RootLeafChange {
     pub service: RootLeafService,
 }
 
+/// A retained identity, including separate body and registry-header facts.
+/// These describe the source delta; they do not admit runtime/security writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootLeafModification {
+    pub before: RootLeafChange,
+    pub after: RootLeafChange,
+    pub before_name: String,
+    pub after_name: String,
+    pub descriptor_changed: bool,
+    pub body_changed: bool,
+    pub registry_header_changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootDefaultRoleChange {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
+
 pub struct ExistingRootRegistryInput<'a> {
     /// Complete packed logical row inventories, not just changed descriptors.
     pub before: &'a BTreeMap<String, Vec<u8>>,
@@ -64,9 +86,12 @@ pub struct ExistingRootRegistryProjection {
     pub registry: ServiceRow,
     pub added: Vec<RootLeafChange>,
     pub removed: Vec<RootLeafChange>,
+    pub modified: Vec<RootLeafModification>,
+    pub default_roles: Option<RootDefaultRoleChange>,
     /// A separate typed Configuration transition is needed (for example
     /// default Role references). It is not implicit in this cache edit.
     pub root_nonmembership_changed: bool,
+    pub other_root_nonmembership_changed: bool,
 }
 
 fn memberships(graph: &Graph) -> Result<Vec<RootMember>> {
@@ -127,12 +152,63 @@ fn owner_absent(
     Ok(())
 }
 
+fn verify_roles(
+    graph: &Graph,
+    stored: &BTreeMap<String, &Vec<u8>>,
+    versions: &ConfigurationVersions,
+) -> Result<BTreeMap<String, bool>> {
+    let owners = graph
+        .facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == Role::KIND)
+        .flat_map(|(_, ids)| ids.iter())
+        .collect::<Vec<_>>();
+    if owners.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let targets = super::roles::inventory(&graph.compiler, &graph.files)?;
+    let mut result = BTreeMap::new();
+    for owner in owners {
+        let physical = owner_census(stored, owner);
+        let body = format!("{owner}.{}", Role::BODY_SUFFIX);
+        ensure!(
+            physical == owner_census(&versions.entries, owner) && physical.contains(owner),
+            "Role physical body and version census disagree"
+        );
+        ensure!(
+            physical.iter().all(|name| name == owner || name == &body),
+            "Role owns unmeasured auxiliary rows"
+        );
+        let has_body = physical.contains(&body);
+        if has_body {
+            rights::validate_plaintext(&inflate_complete_row(stored[&body])?, &targets)
+                .with_context(|| {
+                    format!("Role {owner} Rights body does not bind this generation's graph")
+                })?;
+        }
+        ensure!(
+            result.insert(owner.clone(), has_body).is_none(),
+            "duplicate Role owner"
+        );
+    }
+    Ok(result)
+}
+
+fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Result<bool> {
+    match (left, right) {
+        (None, None) => Ok(true),
+        (Some(a), Some(b)) => Ok(a == b || inflate_complete_row(a)? == inflate_complete_row(b)?),
+        _ => Ok(false),
+    }
+}
+
 fn verify_leaf(
     graph: &Graph,
     stored: &BTreeMap<String, &Vec<u8>>,
     versions: &ConfigurationVersions,
     member: &RootMember,
-    role_targets: Option<&rights::Inventory>,
+    role_bodies: &BTreeMap<String, bool>,
 ) -> Result<(RootLeafAddition, RootLeafChange)> {
     let kind = kind_of_class(&member.class).context("unknown root leaf family")?;
     ensure!(
@@ -185,21 +261,11 @@ fn verify_leaf(
         "root leaf physical body and version census disagree"
     );
     let service = if kind == Role::KIND {
-        let body = format!("{}.{}", member.uuid, Role::BODY_SUFFIX);
-        ensure!(
-            physical
-                .iter()
-                .all(|name| name == &member.uuid || name == &body),
-            "Role owns unmeasured auxiliary rows"
-        );
-        let has_body = physical.contains(&body);
-        if has_body {
-            rights::validate_plaintext(
-                &inflate_complete_row(stored[&body])?,
-                role_targets.context("missing complete Role target graph")?,
-            )?;
+        RootLeafService::RoleSecurity {
+            has_body: *role_bodies
+                .get(&member.uuid)
+                .context("missing verified Role body census")?,
         }
-        RootLeafService::RoleSecurity { has_body }
     } else {
         ensure!(
             physical.len() == 1,
@@ -278,30 +344,23 @@ pub fn project_existing_root_registry(
         .difference(&next_ids)
         .copied()
         .collect::<BTreeSet<_>>();
-    let selected = added.union(&removed).copied().collect::<BTreeSet<_>>();
-    hidden_identity_alias(&previous, &selected)?;
-    hidden_identity_alias(&effective, &selected)?;
+    let mut selected = added.union(&removed).copied().collect::<BTreeSet<_>>();
     let old_stored = super::normalized("active root registry", input.before)?;
     let new_stored = super::normalized("effective root registry", input.effective)?;
     let old_versions = versions(&old_stored)?;
     let new_versions = versions(&new_stored)?;
-    let old_targets = before
+    let before_members = before
         .iter()
-        .any(|member| {
-            removed.contains(member.uuid.as_str())
-                && kind_of_class(&member.class) == Some(Role::KIND)
-        })
-        .then(|| super::roles::inventory(&previous.compiler, &previous.files))
-        .transpose()?;
-    let new_targets = after
+        .map(|member| (member.uuid.as_str(), member))
+        .collect::<BTreeMap<_, _>>();
+    let after_members = after
         .iter()
-        .any(|member| {
-            added.contains(member.uuid.as_str()) && kind_of_class(&member.class) == Some(Role::KIND)
-        })
-        .then(|| super::roles::inventory(&effective.compiler, &effective.files))
-        .transpose()?;
-    // This is a dedicated membership projection. Other changed descriptor
-    // or asset bodies must be represented by their own transition.
+        .map(|member| (member.uuid.as_str(), member))
+        .collect::<BTreeMap<_, _>>();
+    let mut modified = BTreeSet::new();
+    // Root leaves with independently verified descriptor/body changes may
+    // retain their identity. All other changed rows still require another
+    // typed transition; neither a suffix nor a version change authorizes it.
     let ordinary_service = [
         configuration_rows::ROOT,
         configuration_rows::VERSION,
@@ -318,21 +377,33 @@ pub fn project_existing_root_registry(
             .map_or(name.as_str(), |(owner, _)| owner);
         if name == &previous.facts.uuid
             || ordinary_service.contains(&name.as_str())
-            || selected.contains(owner)
+            || added.contains(owner)
+            || removed.contains(owner)
         {
             continue;
         }
-        let left = old_stored
-            .get(name)
-            .context("unrelated stored row disappeared from membership projection")?;
-        let right = new_stored
-            .get(name)
-            .context("unrelated stored row appeared in membership projection")?;
+        if same_row(old_stored.get(name), new_stored.get(name))? {
+            continue;
+        }
+        let Some(member) = before_members.get(owner) else {
+            anyhow::bail!("unrelated stored row {name} changed in membership projection");
+        };
         ensure!(
-            left == right || inflate_complete_row(left)? == inflate_complete_row(right)?,
+            after_members.get(owner) == Some(member)
+                && kind_of_class(&member.class)
+                    .is_some_and(|kind| super::registry_only::admitted(kind) || kind == Role::KIND),
             "unrelated stored row {name} changed in membership projection"
         );
+        modified.insert(member.uuid.as_str());
     }
+    selected.extend(modified.iter().copied());
+    hidden_identity_alias(&previous, &selected)?;
+    hidden_identity_alias(&effective, &selected)?;
+    // A retained Rights body cannot silently keep a reference to a removed
+    // or renamed target. Validate all declared Role bodies in each graph,
+    // even if the Role itself is not one of the edited root leaves.
+    let old_roles = verify_roles(&previous, &old_stored, &old_versions)?;
+    let new_roles = verify_roles(&effective, &new_stored, &new_versions)?;
     let registry = inflate_complete_row(input.registry)?;
     let main = si::parse(&registry)?;
     let mut removals = Vec::new();
@@ -341,13 +412,8 @@ pub fn project_existing_root_registry(
         .filter(|member| removed.contains(member.uuid.as_str()))
     {
         owner_absent(&new_stored, &new_versions, &member.uuid)?;
-        let (leaf, change) = verify_leaf(
-            &previous,
-            &old_stored,
-            &old_versions,
-            member,
-            old_targets.as_ref(),
-        )?;
+        let (leaf, change) =
+            verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
         let index = main
             .index_of(&member.uuid)
             .context("removed leaf missing from active registry")?;
@@ -373,18 +439,48 @@ pub fn project_existing_root_registry(
         .filter(|member| added.contains(member.uuid.as_str()))
     {
         owner_absent(&old_stored, &old_versions, &member.uuid)?;
-        let (leaf, change) = verify_leaf(
-            &effective,
-            &new_stored,
-            &new_versions,
-            member,
-            new_targets.as_ref(),
-        )?;
+        let (leaf, change) =
+            verify_leaf(&effective, &new_stored, &new_versions, member, &new_roles)?;
         additions.push(leaf);
         changes.push(change);
     }
+    let mut modifications = Vec::new();
+    let mut headers = Vec::new();
+    for member in after
+        .iter()
+        .filter(|member| modified.contains(member.uuid.as_str()))
+    {
+        let (old_leaf, old_change) =
+            verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
+        let (new_leaf, new_change) =
+            verify_leaf(&effective, &new_stored, &new_versions, member, &new_roles)?;
+        let body = format!("{}.{}", member.uuid, Role::BODY_SUFFIX);
+        let descriptor_changed =
+            !same_row(old_stored.get(&member.uuid), new_stored.get(&member.uuid))?;
+        let body_changed = old_change.kind == Role::KIND
+            && !same_row(old_stored.get(&body), new_stored.get(&body))?;
+        ensure!(
+            descriptor_changed || body_changed,
+            "retained root leaf change has no verified descriptor or body delta"
+        );
+        modifications.push(RootLeafModification {
+            before: old_change,
+            after: new_change,
+            before_name: old_leaf.name.clone(),
+            after_name: new_leaf.name.clone(),
+            descriptor_changed,
+            body_changed,
+            registry_header_changed: old_leaf != new_leaf,
+        });
+        headers.push((old_leaf, new_leaf));
+    }
+    let edited = if headers.is_empty() {
+        registry.clone()
+    } else {
+        si::edit_root_leaf_headers(&registry, &previous.facts.uuid, &headers)?
+    };
     let result =
-        si::transition_root_leaves(&registry, &previous.facts.uuid, &before, &after, &additions)?;
+        si::transition_root_leaves(&edited, &previous.facts.uuid, &before, &after, &additions)?;
     let bytes = if result == registry {
         input.registry.to_vec()
     } else {
@@ -397,9 +493,20 @@ pub fn project_existing_root_registry(
         },
         added: changes,
         removed: removals,
+        modified: modifications,
+        default_roles: {
+            let before = configuration_default_role_ids(&previous.root)?;
+            let after = configuration_default_role_ids(&effective.root)?;
+            (before != after).then_some(RootDefaultRoleChange { before, after })
+        },
         root_nonmembership_changed: !configuration_nonmembership_unchanged(
             &previous.root,
             &effective.root,
         )?,
+        other_root_nonmembership_changed:
+            !configuration_nonmembership_except_default_roles_unchanged(
+                &previous.root,
+                &effective.root,
+            )?,
     })
 }

@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::service_cache::{configuration_rows as rows, rows::REGISTRY};
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection,
+    BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
     project_existing_root_registry,
 };
 
@@ -154,16 +155,36 @@ pub fn project_root_registry_stage(
         .iter()
         .map(|change| change.uuid.as_str())
         .collect::<BTreeSet<_>>();
+    let mut removed_bodies = BTreeSet::new();
+    let mut added_bodies = BTreeSet::new();
+    for change in &registry.modified {
+        if let (
+            RootLeafService::RoleSecurity { has_body: before },
+            RootLeafService::RoleSecurity { has_body: after },
+        ) = (&change.before.service, &change.after.service)
+        {
+            if before != after {
+                let body = format!("{}.{}", change.before.uuid, Role::BODY_SUFFIX);
+                if *after {
+                    added_bodies.insert(body);
+                } else {
+                    removed_bodies.insert(body);
+                }
+            }
+        }
+    }
     fn owner(name: &str) -> &str {
         name.split_once('.').map_or(name, |(owner, _)| owner)
     }
     ensure!(
         removed_rows
             .iter()
-            .all(|name| removed_owners.contains(owner(name)))
+            .all(|name| removed_owners.contains(owner(name)) || removed_bodies.contains(name))
             && added_rows
                 .iter()
-                .all(|name| added_owners.contains(owner(name))),
+                .all(|name| added_owners.contains(owner(name)) || added_bodies.contains(name))
+            && removed_bodies.is_subset(&removed_rows)
+            && added_bodies.is_subset(&added_rows),
         "root registry version delta includes another lifecycle"
     );
     ensure!(

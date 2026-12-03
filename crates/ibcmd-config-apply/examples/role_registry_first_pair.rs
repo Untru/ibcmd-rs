@@ -90,6 +90,7 @@ fn closed_cohort(
     profile: BootstrapProfile,
     old: &Path,
     new: &Path,
+    retained_roles: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use ibcmd_compiler_families::compiler::families::assets::{
         SourceAssetRegistry, SourceAssetRole,
@@ -108,7 +109,7 @@ fn closed_cohort(
         .iter()
         .map(|member| (member.uuid.as_str(), member.class.as_str()))
         .collect::<BTreeMap<_, _>>();
-    let selected = old_kinds
+    let mut selected = old_kinds
         .keys()
         .chain(new_kinds.keys())
         .filter(|id| old_kinds.contains_key(**id) != new_kinds.contains_key(**id))
@@ -123,6 +124,24 @@ fn closed_cohort(
     let new = read(new)?;
     let before = packed_table(&old, "CONFIG")?;
     let after = packed_table(&new, "CONFIG")?;
+    if retained_roles {
+        use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
+        let mut retained = 0;
+        for (&id, &class) in &old_kinds {
+            if kind_of_class(class) != Some(Role::KIND) || new_kinds.get(id) != Some(&class) {
+                continue;
+            }
+            let body = format!("{id}.{}", Role::BODY_SUFFIX);
+            if before.get(id) != after.get(id) || before.get(&body) != after.get(&body) {
+                retained += 1;
+                selected.insert(id);
+            }
+        }
+        assert!(
+            retained != 0,
+            "retained Role control must change an actual descriptor or body"
+        );
+    }
     let original_params = packed_table(&old, "PARAMS")?;
     let expected_params = packed_table(&new, "PARAMS")?;
     let original = original_params
@@ -217,6 +236,33 @@ fn closed_cohort(
     assert_eq!(inflate(&reverse.registry.bytes)?, inflate(original)?);
     assert_eq!(forward.added, reverse.removed);
     assert_eq!(forward.removed, reverse.added);
+    assert_eq!(forward.modified.len(), reverse.modified.len());
+    for (change, inverse) in forward.modified.iter().zip(&reverse.modified) {
+        assert_eq!(change.before, inverse.after);
+        assert_eq!(change.after, inverse.before);
+        assert_eq!(change.before_name, inverse.after_name);
+        assert_eq!(change.after_name, inverse.before_name);
+        assert_eq!(
+            (
+                change.descriptor_changed,
+                change.body_changed,
+                change.registry_header_changed
+            ),
+            (
+                inverse.descriptor_changed,
+                inverse.body_changed,
+                inverse.registry_header_changed
+            )
+        );
+    }
+    match (&forward.default_roles, &reverse.default_roles) {
+        (Some(a), Some(b)) => {
+            assert_eq!(a.before, b.after);
+            assert_eq!(a.after, b.before);
+        }
+        (None, None) => {}
+        _ => panic!("default Role inverse differs"),
+    }
     assert_eq!(
         forward.root_nonmembership_changed,
         reverse.root_nonmembership_changed
@@ -224,16 +270,19 @@ fn closed_cohort(
     let role = forward
         .added
         .iter()
+        .chain(forward.modified.iter().map(|change| &change.after))
         .filter(|change| matches!(change.service, RootLeafService::RoleSecurity { .. }))
         .count();
     let websocket = forward
         .added
         .iter()
+        .chain(forward.modified.iter().map(|change| &change.after))
         .filter(|change| matches!(change.service, RootLeafService::WebSocketRuntime { .. }))
         .count();
     let predefined = forward
         .added
         .iter()
+        .chain(forward.modified.iter().map(|change| &change.after))
         .filter(|change| {
             matches!(
                 change.service,
@@ -242,10 +291,12 @@ fn closed_cohort(
         })
         .count();
     println!(
-        "{profile:?}: complete stored descriptor graphs, {} added / {} removed, Role security {role}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
+        "{profile:?}: complete stored descriptor graphs, {} added / {} removed / {} retained modifications, Role security {role}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, other root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
         forward.added.len(),
         forward.removed.len(),
-        forward.root_nonmembership_changed
+        forward.modified.len(),
+        forward.root_nonmembership_changed,
+        forward.other_root_nonmembership_changed
     );
     Ok(())
 }
@@ -399,7 +450,7 @@ fn check_first_use(main: &si::SiMain) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let root = PathBuf::from(args.next().ok_or("expected frozen Role control root")?);
-    if root.as_os_str() == "--closed-cohort" {
+    if root.as_os_str() == "--closed-cohort" || root.as_os_str() == "--closed-role-retained" {
         let profile = match args.next().as_deref().and_then(|value| value.to_str()) {
             Some("8.3.27.2214") => BootstrapProfile::Platform83,
             Some("8.5.1.1529") => BootstrapProfile::Platform85,
@@ -408,7 +459,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let old = PathBuf::from(args.next().ok_or("expected old cohort case")?);
         let new = PathBuf::from(args.next().ok_or("expected new cohort case")?);
         assert!(args.next().is_none());
-        return closed_cohort(profile, &old, &new);
+        return closed_cohort(
+            profile,
+            &old,
+            &new,
+            root.as_os_str() == "--closed-role-retained",
+        );
     }
     if root.as_os_str() == "--cohort" {
         let old = PathBuf::from(args.next().ok_or("expected old cohort case")?);
