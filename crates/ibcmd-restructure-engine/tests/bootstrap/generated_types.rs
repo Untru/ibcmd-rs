@@ -126,13 +126,42 @@ pub(super) fn extend_standalone(
     let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));
-    if family == "IntegrationService" {
+    if matches!(family, "IntegrationService" | "IntegrationServiceMultiple") {
         let relative = "IntegrationServices/CovTemplate.xml";
         append(configuration, "IntegrationService", "CovTemplate");
         files.push((
             source.join(relative),
             Arc::new(std::fs::read(public.join(relative)).unwrap()),
         ));
+        if family == "IntegrationServiceMultiple" {
+            let original = std::fs::read_to_string(public.join(relative)).unwrap();
+            let model = MetadataXml::parse(original.as_bytes()).unwrap();
+            let object = model.object().unwrap();
+            let mut duplicate = original
+                .replace("CovTemplate", "CovIntegrationPeer")
+                .replace(
+                    object.attr("uuid").unwrap(),
+                    &Uuid::from_u128(0x817ee00).to_string(),
+                );
+            for (index, node) in object
+                .child("InternalInfo")
+                .unwrap()
+                .children
+                .iter()
+                .flat_map(|entry| &entry.children)
+                .enumerate()
+            {
+                duplicate = duplicate.replace(
+                    &node.text,
+                    &Uuid::from_u128(0x817ee01 + index as u128).to_string(),
+                );
+            }
+            append(configuration, "IntegrationService", "CovIntegrationPeer");
+            files.push((
+                source.join("IntegrationServices/CovIntegrationPeer.xml"),
+                Arc::new(duplicate.into_bytes()),
+            ));
+        }
         return;
     }
     if matches!(family, "ExternalDataSource" | "ExternalDataSourceMultiple") {
@@ -411,6 +440,32 @@ fn integration_service_rejects_aliased_manager_and_undeclared_asset() {
         );
         regenerate_versions(&mut invalid);
         assert!(plan(&invalid, &options).is_err());
+    }
+}
+
+#[test]
+fn integration_service_multi_owner_order_requires_independent_native_measurement() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let stage = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                generated_type_standalone: Some("IntegrationServiceMultiple"),
+                ..Default::default()
+            },
+        );
+        let error =
+            plan(&stage, &options).expect_err("unmeasured owner ordering must not be published");
+        assert!(
+            format!("{error:#}").contains("multiple IntegrationService owners"),
+            "{profile:?}: {error:#}"
+        );
     }
 }
 
