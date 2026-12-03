@@ -30,6 +30,10 @@ fn lab(tag: &str) -> (crate::common::Scratch, PathBuf) {
     (root, db)
 }
 fn run(db: &Path, words: &[&str], options: &[OsString]) -> Output {
+    run_profile(db, "8.5.1", words, options)
+}
+
+fn run_profile(db: &Path, profile: &str, words: &[&str], options: &[OsString]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
     #[cfg(windows)]
     {
@@ -42,7 +46,7 @@ fn run(db: &Path, words: &[&str], options: &[OsString]) -> Output {
         .args(["infobase", "config", "export"])
         .args(words)
         .arg(format!("--db-path={}", db.display()))
-        .arg("--platform=8.5.1")
+        .arg(format!("--platform={profile}"))
         .args(options)
         .output()
         .unwrap()
@@ -91,6 +95,207 @@ fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
             )
         })
         .collect()
+}
+
+// Reuse the checked-in matrix's four actual native EDS XML descriptors,
+// with the minimal native configuration/language scaffold. This creates the
+// measured ownership chain and five inline children without a full corpus.
+const EDS_ROOT: &str = "ExternalDataSource.ВнешнийИсточникДанных1";
+const EDS_CUBE: &str = "ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1";
+const EDS_TABLE: &str = "ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1";
+const EDS_DIMENSION: &str =
+    "ExternalDataSource.ВнешнийИсточникДанных1.Cube.Куб1.DimensionTable.ТаблицаИзмерения1";
+const EDS_MATRIX_FILES: &[(&str, &str)] = &[
+    ("root.xml", "ExternalDataSources/ВнешнийИсточникДанных1.xml"),
+    (
+        "cube.xml",
+        "ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1.xml",
+    ),
+    (
+        "table.xml",
+        "ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml",
+    ),
+    (
+        "dimension.xml",
+        "ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1/DimensionTables/ТаблицаИзмерения1.xml",
+    ),
+];
+
+fn eds_query_lab(profile: &str) -> (crate::common::Scratch, PathBuf) {
+    let root = crate::common::Scratch::adopt(
+        std::env::temp_dir().join(format!("native-query-eds-{}", uuid::Uuid::new_v4())),
+    );
+    let source = root.join("source");
+    fs::create_dir_all(source.join("Languages")).unwrap();
+    let classic = profile.starts_with("8.3.");
+    let empty = fixture().join(if classic {
+        "empty-xml-8.3.27"
+    } else {
+        "empty-xml-8.5.1"
+    });
+    let configuration = fs::read_to_string(empty.join("Configuration.xml")).unwrap();
+    assert_eq!(configuration.matches("</ChildObjects>").count(), 1);
+    fs::write(
+        source.join("Configuration.xml"),
+        configuration.replace(
+            "</ChildObjects>",
+            "<ExternalDataSource>ВнешнийИсточникДанных1</ExternalDataSource></ChildObjects>",
+        ),
+    )
+    .unwrap();
+    fs::copy(
+        empty.join("Languages/Русский.xml"),
+        source.join("Languages/Русский.xml"),
+    )
+    .unwrap();
+    let matrix = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eds-matrix");
+    for (name, relative) in EDS_MATRIX_FILES {
+        let xml = fs::read_to_string(matrix.join(name)).unwrap();
+        let xml = if classic {
+            xml
+        } else {
+            xml.replace("version=\"2.20\"", "version=\"2.21\"").replace(
+                " xmlns:style=",
+                " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=",
+            )
+        };
+        let path = source.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, xml).unwrap();
+    }
+    let db = root.join("db");
+    // Prepare the main ConfigSave generation without applying it, so the
+    // query must select the prepared view, not the old empty active Config.
+    let create = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "create", "--create-database", "--locale=ru_RU"])
+        .arg(opt("db-path", &db))
+        .arg(format!("--platform={profile}"))
+        .arg(opt("import", &source))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    ok(&create);
+    (root, db)
+}
+
+#[test]
+fn nested_eds_info_names_every_native_inline_child_on_both_profiles() {
+    use ibcmd_xml::config_dump_info::ConfigDumpInfo;
+    for (profile, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let (root, db) = eds_query_lab(profile);
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let out = root.join("info");
+        fs::create_dir(&out).unwrap();
+        ok(&run_profile(&db, profile, &["info"], &[opt("out", &out)]));
+        let reference = out.join("ConfigDumpInfo.xml");
+        let info = ConfigDumpInfo::parse(&fs::read(&reference).unwrap()).unwrap();
+        assert_eq!(info.format_version.as_deref(), Some(dialect));
+        let owned = info
+            .entries
+            .iter()
+            .filter(|entry| entry.name.starts_with(EDS_ROOT))
+            .collect::<Vec<_>>();
+        assert_eq!(owned.len(), 4, "{profile} EDS versioned objects");
+        for (name, expected) in [
+            (EDS_ROOT, vec!["Function.Функция1"]),
+            (EDS_CUBE, vec!["Dimension.Измерение1", "Resource.Ресурс1"]),
+            (EDS_TABLE, vec!["Field.Поле1"]),
+            (EDS_DIMENSION, vec!["Field.Поле1"]),
+        ] {
+            let row = owned.iter().find(|entry| entry.name == name).unwrap();
+            assert!(!row.config_version.is_empty());
+            let values = row
+                .children
+                .iter()
+                .map(|part| part.name.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                values,
+                expected
+                    .into_iter()
+                    .map(|child| format!("{name}.{child}"))
+                    .collect()
+            );
+            assert_eq!(
+                values.len(),
+                row.children.len(),
+                "no duplicate or implicit dimension builtin children"
+            );
+        }
+        let status = run_profile(&db, profile, &["status"], &[opt("base", &reference)]);
+        ok(&status);
+        assert!(status.stdout.is_empty());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    }
+}
+
+#[test]
+fn nested_eds_objects_recursive_follow_the_qualified_owner_chain_on_both_profiles() {
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let (root, db) = eds_query_lab(profile);
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let source = tree(&root.join("source"));
+        let root_path = EDS_MATRIX_FILES[0].1;
+        let cube_path = EDS_MATRIX_FILES[1].1;
+        let table_path = EDS_MATRIX_FILES[2].1;
+        let dimension_path = EDS_MATRIX_FILES[3].1;
+        for (tag, name, recursive, expected_paths) in [
+            (
+                "root-recursive",
+                EDS_ROOT,
+                true,
+                vec![root_path, cube_path, table_path, dimension_path],
+            ),
+            ("root-shallow", EDS_ROOT, false, vec![root_path]),
+            (
+                "cube-recursive",
+                EDS_CUBE,
+                true,
+                vec![cube_path, dimension_path],
+            ),
+            ("cube-shallow", EDS_CUBE, false, vec![cube_path]),
+            ("table", EDS_TABLE, false, vec![table_path]),
+            ("dimension", EDS_DIMENSION, false, vec![dimension_path]),
+            (
+                "configuration",
+                "Configuration",
+                true,
+                vec![
+                    "Configuration.xml",
+                    "Languages/Русский.xml",
+                    root_path,
+                    cube_path,
+                    table_path,
+                    dimension_path,
+                ],
+            ),
+        ] {
+            let out = root.join(tag);
+            let mut options = vec![opt("out", &out)];
+            if recursive {
+                options.push("--recursive".into());
+            }
+            options.push(name.into());
+            ok(&run_profile(&db, profile, &["objects"], &options));
+            let actual = tree(&out);
+            assert_eq!(
+                actual
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected_paths.into_iter().collect(),
+                "{profile} {tag}"
+            );
+            // The same native fixture's EDS descriptors, not just filenames.
+            for (path, bytes) in actual
+                .iter()
+                .filter(|(path, _)| path.starts_with("ExternalDataSources/"))
+            {
+                assert_eq!(bytes, &source[path], "{profile} {tag} {path}");
+            }
+        }
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    }
 }
 #[test]
 fn info_stdout_and_directory_match_native_bytes_without_database_changes() {

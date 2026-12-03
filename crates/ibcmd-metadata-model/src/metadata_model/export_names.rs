@@ -356,6 +356,8 @@ pub fn own_header(row: &Brace) -> Option<(String, String)> {
 // ---------------------------------------------------------------------------
 // Owned objects: rows of their own that their owner's row lists by uuid.
 
+use ibcmd_schema::external_data_source_children as eds;
+
 /// The class id an owner's row lists each kind of owned object under,
 /// `{<class id>,<count>,<uuid>...}` (measured over the four corpora: every
 /// form, template, recalculation and nested subsystem of their trees).
@@ -388,15 +390,28 @@ const OWNED_CLASSES: &[(&str, &str)] = &[
     ("00867c40-06b1-11d6-a3c7-0050bae0a776", "Form"),
 ];
 
+// The EDS-specific owner forms use their own schema-defined collection IDs.
+// Keep the original measured inventory and compose these typed roles into
+// each traversal, rather than introducing another set of UUID literals.
+const EDS_FORM_CLASSES: &[(&str, &str)] = &[
+    (eds::CUBE_FORMS_COLLECTION, "Form"),
+    (eds::TABLE_FORMS_COLLECTION, "Form"),
+    (eds::DIMENSION_TABLE_FORMS_COLLECTION, "Form"),
+];
+
+fn owned_classes() -> impl Iterator<Item = (&'static str, &'static str)> {
+    OWNED_CLASSES.iter().chain(EDS_FORM_CLASSES).copied()
+}
+
 /// Whether a stored row's text lists any owned object (a cheap test before
 /// parsing it).
 pub fn may_own_objects(text: &str) -> bool {
-    OWNED_CLASSES.iter().any(|(class, _)| text.contains(class))
+    owned_classes().any(|(class, _)| text.contains(class))
 }
 
 /// The objects a row owns that have rows of their own, as (kind, uuid).
 pub fn owned_objects(row: &Brace) -> Vec<(&'static str, String)> {
-    let classes = OWNED_CLASSES.iter().copied().collect::<HashMap<_, _>>();
+    let classes = owned_classes().collect::<HashMap<_, _>>();
     let mut out = Vec::new();
     collect_owned(row, &classes, &mut out);
     out
@@ -408,12 +423,11 @@ pub fn owned_objects(row: &Brace) -> Vec<(&'static str, String)> {
 pub fn owned_objects_strict(row: &Brace) -> Result<Vec<(&'static str, String)>> {
     static CLASSES: OnceLock<HashMap<uuid::Uuid, &'static str>> = OnceLock::new();
     let classes = CLASSES.get_or_init(|| {
-        OWNED_CLASSES
-            .iter()
+        owned_classes()
             .map(|(class, kind)| {
                 (
                     uuid::Uuid::parse_str(class).expect("schema class UUID"),
-                    *kind,
+                    kind,
                 )
             })
             .collect()
@@ -495,7 +509,7 @@ pub struct OwnedGroup {
 
 /// The groups of owned objects a row lists, in document order.
 pub fn owned_groups(row: &Brace) -> Vec<OwnedGroup> {
-    let classes = OWNED_CLASSES.iter().copied().collect::<HashMap<_, _>>();
+    let classes = owned_classes().collect::<HashMap<_, _>>();
     let mut out = Vec::new();
     collect_groups(row, &classes, &mut out);
     out
@@ -546,7 +560,7 @@ fn collect_groups(node: &Brace, classes: &HashMap<&str, &'static str>, out: &mut
 /// Takes the given owned objects (lower-case uuids) out of every group of a
 /// row and keeps each group's count in step; returns how many were removed.
 pub fn remove_owned(row: &mut Brace, remove: &std::collections::HashSet<String>) -> usize {
-    let classes = OWNED_CLASSES.iter().copied().collect::<HashMap<_, _>>();
+    let classes = owned_classes().collect::<HashMap<_, _>>();
     strip_owned(row, &classes, remove)
 }
 
@@ -1019,6 +1033,42 @@ mod tests {
             ]),
         ] {
             assert!(owned_objects_strict(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn eds_separate_file_groups_include_all_schema_owned_forms() {
+        let classes = [
+            (eds::ROOT_CUBES_COLLECTION, eds::CUBE_KIND),
+            (eds::ROOT_TABLES_COLLECTION, eds::TABLE_KIND),
+            (
+                eds::CUBE_DIMENSION_TABLES_COLLECTION,
+                eds::DIMENSION_TABLE_KIND,
+            ),
+            (eds::CUBE_FORMS_COLLECTION, "Form"),
+            (eds::TABLE_FORMS_COLLECTION, "Form"),
+            (eds::DIMENSION_TABLE_FORMS_COLLECTION, "Form"),
+        ];
+        for (at, (class, kind)) in classes.into_iter().enumerate() {
+            let member = uuid::Uuid::from_u128(42 + at as u128).to_string();
+            let row = Brace::list(vec![
+                Brace::uuid(class),
+                Brace::num(1),
+                Brace::uuid(&member),
+            ]);
+            assert_eq!(
+                owned_groups(&row),
+                vec![OwnedGroup {
+                    class: class.to_owned(),
+                    kind,
+                    members: vec![member.clone()]
+                }]
+            );
+            assert_eq!(owned_objects_strict(&row).unwrap(), vec![(kind, member)]);
+            assert!(
+                owned_objects_strict(&Brace::list(vec![Brace::uuid(class), Brace::num(1)]))
+                    .is_err()
+            );
         }
     }
 }

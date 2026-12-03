@@ -5668,7 +5668,10 @@ fn dump_table_rows_streamed(
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
-    let eds_export = (extract_metadata_xml && !inventory_only)
+    // ConfigDumpInfo also needs the typed EDS owner's inline names (Function,
+    // Field, Resource, Dimension). Its inventory-only view already fetched
+    // every descriptor, so build the same name index without fetching bodies.
+    let eds_export = extract_metadata_xml
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str()))
         .flatten();
     let index_part_started = Instant::now();

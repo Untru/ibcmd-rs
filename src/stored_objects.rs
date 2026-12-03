@@ -298,9 +298,6 @@ fn collection_of(kind: &str) -> Option<&'static str> {
         .find_map(|(collection, of)| (*of == kind).then_some(*collection))
 }
 
-/// The kinds whose objects have rows of their own inside another object.
-const OWNED_KINDS: &[&str] = &["Form", "Template", "Recalculation", "Subsystem"];
-
 /// The configuration's contained objects: in each section of its row,
 /// `{<class id>,<body>}`, the first `{1,0,<id>}` of the body (the section's
 /// own identity, see `metadata_model::root`).
@@ -448,7 +445,10 @@ impl Inventory {
             };
             let owned = owned_groups(&row)
                 .into_iter()
-                .filter(|group| OWNED_KINDS.contains(&group.kind))
+                // The shared stored-group inventory already recognizes
+                // separately stored EDS Cubes/Tables/DimensionTables. Keep
+                // every known collection with an actual descriptor path.
+                .filter(|group| collection_of(group.kind).is_some())
                 .flat_map(|group| {
                     let kind = group.kind;
                     group.members.into_iter().map(move |member| (kind, member))
