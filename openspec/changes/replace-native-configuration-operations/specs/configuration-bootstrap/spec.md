@@ -192,6 +192,14 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an unrepresented store, malformed descriptor or unidentified target fails before any write
 - **AND** execution and recovery verify the exact singleton record and owned metadata state across the three supported backends
 
+#### Scenario: First publication of accumulation register movements and totals
+
+- **GIVEN** the complete stage declares accumulation registers with measured balance or turnover relations and registered recorder documents
+- **WHEN** the planner binds the generated identities, fields and recorder ownership graph
+- **THEN** it SHALL produce the native movement, totals or aggregation relations, their field/index definitions, names, generated type cache, recorder map and XDTO record graph
+- **AND** option table identities SHALL follow the separate native allocation phase, and the splitting option seed SHALL use the measured backend storage contract
+- **AND** invalid recorder bindings, unindexable mandatory keys and unrepresented schema or owned asset effects SHALL fail before publication.
+
 #### Scenario: First publication of independent and recorder-subordinate information registers
 
 - **GIVEN** the verified stage declares information registers, their dimension, resource, attribute and command metadata, and any required recorder documents

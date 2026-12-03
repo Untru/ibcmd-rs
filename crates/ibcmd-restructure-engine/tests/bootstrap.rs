@@ -10,6 +10,8 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "bootstrap/accumulation_registers.rs"]
+mod accumulation_registers;
 #[path = "bootstrap/command_groups.rs"]
 mod command_groups;
 #[path = "bootstrap/common_attributes.rs"]
@@ -419,6 +421,16 @@ fn member_source_input(
     }
     if let Some(mode) = members.information_registers {
         information_registers::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            mode,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.accumulation_registers {
+        accumulation_registers::extend_source(
             profile,
             &source,
             &mut configuration,
@@ -1854,6 +1866,7 @@ struct MemberSource {
     sequences: Option<sequences::Mode>,
     document_journals: Option<document_journals::Mode>,
     information_registers: Option<information_registers::Mode>,
+    accumulation_registers: Option<accumulation_registers::Mode>,
 }
 
 #[test]
