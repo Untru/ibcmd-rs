@@ -312,6 +312,8 @@ pub fn read_generation_id(
         .values()
         .next()
         .context("effective versions payload is absent")?;
+    let inventory = headers.iter().map(|row| row.file_name.clone()).collect();
+    super::config_dump_info::validate_effective_inventory(payload, &inventory)?;
     let version = parse_versions_plain(&inflate_complete_row(payload)?)?;
     let generation = uuid::Uuid::parse_str(&version.generation)?;
     Ok(super::config_dump_info::config_version(generation))

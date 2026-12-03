@@ -48,6 +48,64 @@ fn generation_id_reads_native_main_configuration_without_mutating_file() {
     assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
     assert_eq!(std::fs::read(db).unwrap(), bytes);
 }
+
+#[test]
+fn generation_id_rejects_a_declared_nonexistent_effective_row() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use std::io::{Read, Write};
+    let scratch = common::temp_dir("generation-id-incomplete-inventory");
+    std::fs::create_dir(&*scratch).unwrap();
+    let db = scratch.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/tiny.1CD.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, &bytes).unwrap();
+    let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = reader.config_rows("CONFIG").unwrap();
+    let mut staged = rows
+        .iter()
+        .find(|row| row.file_name == "versions")
+        .unwrap()
+        .clone();
+    drop(reader);
+    let mut versions =
+        parse_versions_plain(&inflate_complete_row(&staged.binary).unwrap()).unwrap();
+    versions.generation = uuid::Uuid::new_v4().to_string();
+    let ghost = uuid::Uuid::new_v4().to_string();
+    versions
+        .entries
+        .insert(ghost, uuid::Uuid::new_v4().to_string());
+    let mut plain = format!(
+        "\u{feff}{{1,{},\"\",{}",
+        versions.entries.len() + 1,
+        versions.generation
+    );
+    for (name, value) in versions.entries {
+        plain.push_str(&format!(",\r\n\"{name}\",{value}"));
+    }
+    plain.push('}');
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(plain.as_bytes()).unwrap();
+    staged.binary = encoder.finish().unwrap();
+    staged.data_size = staged.binary.len() as u64;
+    ibcmd_filedb::replace_config_table(&db, "CONFIGSAVE", &[staged]).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "generation-id"])
+        .arg(format!("--db-path={}", scratch.display()))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        !result.status.success(),
+        "incomplete inventory returned {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(result.stdout.is_empty());
+    assert_eq!(std::fs::read(db).unwrap(), before);
+}
 #[test]
 fn versions_are_observed_even_when_source_xml_was_not_changed() {
     let baseline = tiny();

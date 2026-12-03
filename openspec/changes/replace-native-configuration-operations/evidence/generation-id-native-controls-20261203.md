@@ -23,4 +23,23 @@ versions record and never creates a temporary CF/XML tree. The generated
 File regression cross-checks its output against the actual stored versions
 and asserts unchanged database bytes. Scope is the main local configuration;
 extension and remote/user-authenticated variants remain separate acceptance
-work. Live SQL and integrated candidate evidence must be recorded separately.
+work.
+
+On sealed integrated candidate
+`bdff3959ecef34994f5d843e1bc6e8e460800e33` (debug build, dirty=false, binary
+SHA-256 `5eadbaf16559f641772271e3446b666543228fae064cfa047304f7b3717db0ca`),
+all twelve compact external-source cycles (two exact profiles, three
+backends, XML and own save/load CF) completed. Each independently decoded
+the generation from raw stored rows at creation, staging, application and
+repeat, and compared the actual candidate CLI stdout byte-for-byte against
+the native wire contract. All 48 queries passed, with a nil created generation,
+staged identity matching apply and repeat, and unchanged repeat state.
+All disposable SQL databases were dropped. Immutable run index SHA-256:
+`1eaf650a5eb9ec4885af2338b86142801f3898e99e3fb08f2505d54b9e5b299e`.
+
+Independent review found a negative case: a syntactically valid versions
+record listed a non-nil row that did not physically exist. The permanent
+regression observed the prior command incorrectly returning a generation;
+the corrected read validates the full effective physical inventory before
+reporting the identity. Incomplete non-effective stages follow the ordinary
+export fallback; an inconsistent selected inventory is not accepted.

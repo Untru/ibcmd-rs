@@ -10,9 +10,11 @@ the current generation. A genuinely empty configuration SHALL have the nil
 identity. The result SHALL use the same 40 lowercase hexadecimal characters
 as the native command, with the UUID's little-endian field representation
 followed by eight zero digits. The operation SHALL not publish or mutate
-configuration data or start a platform process. Invalid inventory, malformed
-versions and unfinished operations SHALL be reported instead of inventing an
-identity. Extension generation identity is a separate route.
+configuration data or start a platform process. Invalid effective inventory,
+malformed effective versions and unfinished active operations SHALL be reported
+instead of inventing an identity. An incomplete stage that does not qualify as
+a completed effective view retains the ordinary export fallback to the active
+configuration. Extension generation identity is a separate route.
 
 #### Scenario: Before, during and after ordinary publication
 
