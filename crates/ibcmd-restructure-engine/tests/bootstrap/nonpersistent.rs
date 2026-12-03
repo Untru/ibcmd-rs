@@ -92,7 +92,9 @@ pub(super) fn extend_source(
                 )
                 .replace("version=\"2.20\"", &format!("version=\"{version}\""));
             if mode == Mode::FormPresentation {
-                form = form.replace("</Properties>", "<ExtendedPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Form title</v8:content></v8:item></ExtendedPresentation></Properties>");
+                form = form.replace("<v8:content>ListForm</v8:content>","<v8:content>Form header one\nheader two</v8:content>")
+                    .replace("</Properties>", "<ExtendedPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Form title one\ntitle two</v8:content></v8:item></ExtendedPresentation></Properties>");
+                xml=xml.replace("<ExtendedPresentation/>","<ExtendedPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Owner title one\nowner title two</v8:content></v8:item></ExtendedPresentation>");
             }
             xml = xml.replace(
                 "<ChildObjects/>",
@@ -154,7 +156,11 @@ pub(super) fn extend_source(
                 .join("../../tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain/Reports/FilterProbeReport/Templates/MainSchema.xml");
             let template = std::fs::read_to_string(path)
                 .unwrap()
-                .replace("version=\"2.20\"", &format!("version=\"{version}\""));
+                .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                .replace(
+                    "<v8:content>MainSchema</v8:content>",
+                    "<v8:content>Template header one\nheader two</v8:content>",
+                );
             xml = xml.replace("<ChildObjects/>","<ChildObjects><Template>MainSchema</Template></ChildObjects>")
                 .replace("<MainDataCompositionSchema/>","<MainDataCompositionSchema>Report.CovTemplate.Template.MainSchema</MainDataCompositionSchema>");
             files.push((
@@ -173,6 +179,115 @@ pub(super) fn extend_source(
             source.join(format!("{folder}/{name}.xml")),
             Arc::new(xml.into_bytes()),
         ));
+    }
+}
+
+#[test]
+fn nonpersistent_combined_presentations_follow_each_owner_and_preserve_stored_text() {
+    use ibcmd_restructure_engine::restructure::caches::order::iteration_order;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let form_input = input(profile, Mode::FormPresentation);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let result = plan(&form_input, &opts).unwrap();
+        let cache = |key: &str| {
+            inflate(&result.params.iter().find(|r| r.name == key).unwrap().bytes).unwrap()
+        };
+        let form_ids = [
+            Uuid::from_u128(0x94_0200).to_string(),
+            Uuid::from_u128(0x94_1200).to_string(),
+        ];
+        let report = descriptor_names(&form_input, "Report").pop().unwrap();
+        let processor = descriptor_names(&form_input, "DataProcessor")
+            .pop()
+            .unwrap();
+        let expected = iteration_order([
+            report.as_str(),
+            form_ids[0].as_str(),
+            processor.as_str(),
+            form_ids[1].as_str(),
+        ])
+        .unwrap();
+        let synonyms = Synonyms::parse(&cache(rows::SYNONYMS)).unwrap();
+        let actual = synonyms.sections[0]
+            .entries
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        let registry = String::from_utf8(cache(rows::REGISTRY)).unwrap();
+        let presentations = String::from_utf8(cache(rows::SYNONYMS)).unwrap();
+        assert_eq!(registry.matches("Form header one\r\nheader two").count(), 2);
+        assert_eq!(
+            presentations.matches("Form title one\r\ntitle two").count(),
+            2
+        );
+        let template = input(profile, Mode::MainSchema);
+        let result = plan(&template, &opts).unwrap();
+        let registry = String::from_utf8(
+            inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|r| r.name == rows::REGISTRY)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(registry.contains("Template header one\r\nheader two"));
+    }
+}
+
+#[test]
+fn initial_registers_precede_sequences_in_composed_physical_and_xdto_state() {
+    use ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                own_attributes: true,
+                registry_cohort: Some(false),
+                nonpersistent: Some(Mode::Plain),
+                sequences: Some(sequences::Mode::Plain),
+                document_journals: Some(document_journals::Mode::Plain),
+                information_registers: Some(information_registers::Mode::Plain),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let reg = descriptor_names(&input, "InformationRegister")
+            .pop()
+            .unwrap();
+        let seq = descriptor_names(&input, "Sequence").pop().unwrap();
+        assert!(
+            result.names.number_of(&reg, "InfoRg").unwrap()
+                < result.names.number_of(&seq, "Seq").unwrap()
+        );
+        let get = |key: &str| result.params.iter().find(|r| r.name == key).unwrap();
+        let names = NamesTables::parse(&inflate(&get(rows::NAMES_TABLES).bytes).unwrap()).unwrap();
+        assert!(
+            names.entries.iter().position(|r| r.object == reg).unwrap()
+                < names.entries.iter().position(|r| r.object == seq).unwrap()
+        );
+        let xml = XdtoModel::from_stored(&get(rows::XDTO).bytes).unwrap().xml;
+        assert!(
+            xml.find("InformationRegisterRecord.CovTemplate").unwrap()
+                < xml.find("SequenceRecord.CovTemplate").unwrap()
+        );
     }
 }
 
