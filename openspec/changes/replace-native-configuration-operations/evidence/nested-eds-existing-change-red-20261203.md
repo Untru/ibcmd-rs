@@ -175,8 +175,35 @@ nonempty/missing deletion list. It does not admit arbitrary reuse of an old
 generation. A public File executor test promotes the exact stage headers,
 refreshes SI and mobile state, preserves unrelated Files and proves repeat
 by full database hash. All 15 snapshot tests and 32 File snapshot tests pass.
-The separate direct MSSQL generation gate and live exact-stage replay across
-both profiles/backends still require proof.
+The separate direct MSSQL generation gate still requires proof.
+
+## Live File replay of eight frozen stages
+
+Sealed integrated candidate `4d15add47d3d60ef70585e7712268e8d7ed6f0af`,
+embedded `dirty=false`, SHA-256
+`8ff5d4fcde579f1317d8f6ec7076f514b8fd2b82ced6aea8f9d6414e1fa83950`.
+Using both immutable same-stage manifests above, the native-free candidate
+applied fresh copies of all eight original frozen staged File databases.
+Every case succeeded: full native EDS Comment (hidden identities renewed),
+own EDS Comment, unrelated Configuration Comment and identical full own
+stage on each of 8.3.27.2214 and 8.5.1.1529.
+
+For all eight cases, complete physical Config and empty ConfigSave match
+native exactly, all 71 physical table definitions and nonservice data match,
+and every measured Files/Params packed payload and non-clock header agrees
+(excluding fresh SI/mobile epoch identities and native licensing `.ui`
+payloads). Every EDB/owner-vector timestamp transition has the same
+preserved/changed pattern as native; untouched owner records are exact.
+Each SI epoch contains the same ordered 16 entries with independent fresh,
+distinct UUIDs, MobileVersions prepends a fresh UUID to the exact original
+history, and candidate licensing rows remain untouched. Repeated apply
+preserves the complete 1CD SHA-256. All frozen input stages remain unchanged.
+Receipt SHA-256:
+`606f279d60aabddbebaed991466f1b1b975366aac5b0ee32d540ebbc0e0875d9`.
+
+This closes the measured File lifecycle for those four stage classes on both
+profiles. The separately derived appended-table-field transition and SQL
+backend physical acceptance remain open.
 
 ## Exact-build MSSQL admission checkpoint
 
