@@ -1888,6 +1888,7 @@ pub fn apply_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Conf
             removals: &super::removals::Removals::default(),
             registration: &plan.registration,
             params_rewrites: &plan.params_rewrites,
+            help_service_rewrites: &[],
             bound_params_preimages: Some(&plan.params_preimages),
             backup: None,
             dynamic_generation: generation.as_deref(),

@@ -1,6 +1,7 @@
 //! SQL Server snapshot reader and exact transactional preimage assertion.
 //! These do not apply a configuration or synthesize a previous generation.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
@@ -89,6 +90,61 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SelectedTable {
+    Config,
+    ConfigSave,
+    Params,
+    Files,
+}
+
+impl SelectedTable {
+    fn sql_name(self) -> &'static str {
+        match self {
+            Self::Config => "Config",
+            Self::ConfigSave => "ConfigSave",
+            Self::Params => "Params",
+            Self::Files => "Files",
+        }
+    }
+}
+
+/// Complete physical parts of exact selected logical names. Other module or
+/// form bodies are not sent over the wire. The matching absence of a selected
+/// name is also bound by `guard_named_rows` under the publication lock.
+pub(crate) fn read_named_rows(
+    client: &dyn SqlClient,
+    database: &str,
+    table: SelectedTable,
+    names: &BTreeSet<String>,
+) -> Result<Vec<StoredRow>> {
+    let table = table.sql_name();
+    let db = quote_ident(database)?;
+    let mut out = Vec::new();
+    let known: BTreeSet<_> = names.iter().map(|name| name.to_lowercase()).collect();
+    ensure!(
+        known.len() == names.len(),
+        "case-duplicated selected service names"
+    );
+    let names_vec: Vec<_> = names.iter().collect();
+    for batch in names_vec.chunks(1000) {
+        let list = batch
+            .iter()
+            .map(|name| format!("N'{}'", quote_string(name)))
+            .collect::<Vec<_>>()
+            .join(",");
+        client.read_rows(&format!("SELECT FileName, PartNo, CONVERT(varchar(33), Creation, 126), CONVERT(varchar(33), Modified, 126), Attributes, DataSize, BinaryData, DATALENGTH(BinaryData) FROM {db}.dbo.{table} WHERE FileName COLLATE DATABASE_DEFAULT IN ({list}) ORDER BY FileName, PartNo"), &[], &mut |row| {
+            let len = usize::try_from(row.i64(7)?)?;
+            let row = decode_row(row)?;
+            ensure!(row.bytes.len() == len && known.contains(&row.name.to_lowercase()), "selected {table} row differs from exact logical name/length");
+            out.push(row);
+            Ok(())
+        })?;
+    }
+    super::group_rows(table, &out)?;
+    Ok(out)
+}
+
 fn timestamp(value: &StoredTimestamp) -> Result<String> {
     let StoredTimestamp::SqlServer(value) = value else {
         anyhow::bail!("a SQL Server preimage needs SQL Server timestamp representations");
@@ -121,44 +177,7 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
         ("Files", &snapshot.files),
     ] {
         writeln!(sql, "SELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK);").unwrap();
-        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table}) <> {} THROW 57304, '{table} snapshot row count changed', 1;", rows.len()).unwrap();
-        if rows.is_empty() {
-            continue;
-        }
-        let expected = format!("#ibcmd817_snapshot_{table}");
-        writeln!(sql, "CREATE TABLE {expected} (FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL, NameDigest binary(32) NOT NULL, PartNo int NOT NULL, Creation varchar(33) COLLATE Latin1_General_100_BIN2 NOT NULL, Modified varchar(33) COLLATE Latin1_General_100_BIN2 NOT NULL, Attributes smallint NOT NULL, DataSize bigint NOT NULL, ByteLength bigint NOT NULL, Digest binary(32) NOT NULL);").unwrap();
-        // SQL Server accepts at most 1000 VALUES rows per INSERT; chunking
-        // has no limit on the number of input rows or on their payloads.
-        for chunk in rows.chunks(1000) {
-            writeln!(sql, "INSERT INTO {expected} VALUES").unwrap();
-            for (i, row) in chunk.iter().enumerate() {
-                ensure!(
-                    row.name.encode_utf16().count() <= 128,
-                    "row name exceeds the SQL storage field"
-                );
-                let part = i32::try_from(row.part)?;
-                let attributes = i16::from_le_bytes(u16::try_from(row.attributes)?.to_le_bytes());
-                let size = i64::try_from(row.data_size)?;
-                // Even binary SQL collations pad strings for comparisons.
-                // Bind raw UTF-16 too, so a trailing-space name edit cannot
-                // compare equal to its preimage in EXCEPT.
-                let name_bytes: Vec<u8> =
-                    row.name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                writeln!(
-                    sql,
-                    "(N'{}',{},{part},{},{},{attributes},{size},{},{}){}",
-                    quote_string(&row.name),
-                    digest(&name_bytes),
-                    timestamp(&row.creation)?,
-                    timestamp(&row.modified)?,
-                    row.bytes.len(),
-                    digest(&row.bytes),
-                    if i + 1 == chunk.len() { ";" } else { "," }
-                )
-                .unwrap();
-            }
-        }
-        writeln!(sql, "IF EXISTS (SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table} EXCEPT SELECT * FROM {expected}) THROW 57304, '{table} snapshot preimage changed', 1;\nDROP TABLE {expected};").unwrap();
+        guard_rows(&mut sql, table, rows, "")?;
     }
     sql.push_str("SELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.DBSchema WITH (TABLOCKX,HOLDLOCK);\nSELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.SchemaStorage WITH (TABLOCKX,HOLDLOCK);\n");
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.DBSchema) <> 1 OR NOT EXISTS (SELECT 1 FROM dbo.DBSchema WHERE HASHBYTES('SHA2_256',SerializedData) = {}) THROW 57304, 'DBSchema snapshot changed', 1;", digest(&snapshot.published_schema)).unwrap();
@@ -167,6 +186,93 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
         writeln!(sql, "IF NOT EXISTS (SELECT 1 FROM dbo.SchemaStorage WHERE SchemaID = {} AND Status = {} AND HASHBYTES('SHA2_256',CurrentSchema) = {} AND HASHBYTES('SHA2_256',NewGenCreated) = {} AND HASHBYTES('SHA2_256',NewGenDropped) = {}) THROW 57304, 'SchemaStorage snapshot changed', 1;", state.id, state.status, digest(&state.current_schema), digest(&state.new_generation_created), digest(&state.new_generation_dropped)).unwrap();
     }
     Ok(sql)
+}
+
+/// The existing exclusive executor acquires all four table locks first.
+/// Guard the exact selected set, including names that did not physically
+/// exist in ConfigSave, not merely the hashes of parts that did exist.
+pub(crate) fn guard_named_rows(
+    table: SelectedTable,
+    names: &BTreeSet<String>,
+    rows: &[StoredRow],
+) -> Result<String> {
+    let table = table.sql_name();
+    super::group_rows(table, rows)?;
+    let known: BTreeSet<_> = names.iter().map(|name| name.to_lowercase()).collect();
+    ensure!(
+        known.len() == names.len() && rows.iter().all(|r| known.contains(&r.name.to_lowercase())),
+        "unselected or case-duplicated service row"
+    );
+    if names.is_empty() {
+        return Ok(String::new());
+    }
+    let selected = format!("#ibcmd817_help_names_{table}");
+    let mut sql = format!(
+        "IF @@TRANCOUNT = 0 THROW 57304, 'selected snapshot guard requires a transaction', 1;\nCREATE TABLE {selected}(FileName nvarchar(128) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);\n"
+    );
+    let names: Vec<_> = names.iter().collect();
+    for chunk in names.chunks(1000) {
+        writeln!(sql, "INSERT INTO {selected} VALUES").unwrap();
+        for (index, name) in chunk.iter().enumerate() {
+            ensure!(
+                !name.is_empty() && name.encode_utf16().count() <= 128 && !name.contains('\0'),
+                "invalid SQL selected service name"
+            );
+            writeln!(
+                sql,
+                "(N'{}'){}",
+                quote_string(name),
+                if index + 1 == chunk.len() { ";" } else { "," }
+            )
+            .unwrap();
+        }
+    }
+    let filter =
+        format!(" WHERE FileName COLLATE DATABASE_DEFAULT IN (SELECT FileName FROM {selected})");
+    guard_rows(&mut sql, table, rows, &filter)?;
+    writeln!(sql, "DROP TABLE {selected};").unwrap();
+    Ok(sql)
+}
+
+fn guard_rows(sql: &mut String, table: &str, rows: &[StoredRow], filter: &str) -> Result<()> {
+    writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table}{filter}) <> {} THROW 57304, '{table} snapshot row count changed', 1;", rows.len()).unwrap();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let expected = format!("#ibcmd817_snapshot_{table}");
+    writeln!(sql, "CREATE TABLE {expected} (FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL, NameDigest binary(32) NOT NULL, PartNo int NOT NULL, Creation varchar(33) COLLATE Latin1_General_100_BIN2 NOT NULL, Modified varchar(33) COLLATE Latin1_General_100_BIN2 NOT NULL, Attributes smallint NOT NULL, DataSize bigint NOT NULL, ByteLength bigint NOT NULL, Digest binary(32) NOT NULL);").unwrap();
+    // SQL Server accepts at most 1000 VALUES rows per INSERT; chunking
+    // has no limit on the number of input rows or on their payloads.
+    for chunk in rows.chunks(1000) {
+        writeln!(sql, "INSERT INTO {expected} VALUES").unwrap();
+        for (i, row) in chunk.iter().enumerate() {
+            ensure!(
+                row.name.encode_utf16().count() <= 128,
+                "row name exceeds the SQL storage field"
+            );
+            let part = i32::try_from(row.part)?;
+            let attributes = i16::from_le_bytes(u16::try_from(row.attributes)?.to_le_bytes());
+            let size = i64::try_from(row.data_size)?;
+            // Even binary SQL collations pad strings for comparisons.
+            // Bind raw UTF-16 too, so a trailing-space name edit cannot
+            // compare equal to its preimage in EXCEPT.
+            let name_bytes: Vec<u8> = row.name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            writeln!(
+                sql,
+                "(N'{}',{},{part},{},{},{attributes},{size},{},{}){}",
+                quote_string(&row.name),
+                digest(&name_bytes),
+                timestamp(&row.creation)?,
+                timestamp(&row.modified)?,
+                row.bytes.len(),
+                digest(&row.bytes),
+                if i + 1 == chunk.len() { ";" } else { "," }
+            )
+            .unwrap();
+        }
+    }
+    writeln!(sql, "IF EXISTS (SELECT FileName COLLATE Latin1_General_100_BIN2, HASHBYTES('SHA2_256',CONVERT(varbinary(256),FileName)), PartNo, CONVERT(varchar(33),Creation,126) COLLATE Latin1_General_100_BIN2, CONVERT(varchar(33),Modified,126) COLLATE Latin1_General_100_BIN2, Attributes, DataSize, CONVERT(bigint,DATALENGTH(BinaryData)), HASHBYTES('SHA2_256',BinaryData) FROM dbo.{table}{filter} EXCEPT SELECT * FROM {expected}) THROW 57304, '{table} snapshot preimage changed', 1;\nDROP TABLE {expected};").unwrap();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -216,5 +322,29 @@ mod tests {
         let mut row = record(0);
         row.values[6] = SqlValue::Null;
         assert!(decode_row(row).is_err());
+    }
+
+    #[test]
+    fn named_service_guard_accounts_for_present_and_absent_names_and_every_part() {
+        let mut first = decode_row(record(0)).unwrap();
+        first.name = "userDocs_ru.bin".into();
+        first.data_size = 6;
+        let mut second = first.clone();
+        second.part = 1;
+        let names = BTreeSet::from([first.name.clone(), "userDocs_en.bin".into()]);
+        let guard = guard_named_rows(
+            SelectedTable::Files,
+            &names,
+            &[first.clone(), second.clone()],
+        )
+        .unwrap();
+        assert!(guard.contains("N'userDocs_en.bin'") && guard.contains("N'userDocs_ru.bin'"));
+        assert!(guard.contains("#ibcmd817_help_names_Files") && guard.contains("<> 2 THROW"));
+        assert!(
+            guard.contains("HASHBYTES('SHA2_256',BinaryData)") && guard.contains("EXCEPT SELECT")
+        );
+        second.part = 2;
+        assert!(guard_named_rows(SelectedTable::Files, &names, &[first.clone(), second]).is_err());
+        assert!(guard_named_rows(SelectedTable::Files, &names, &[first]).is_err());
     }
 }

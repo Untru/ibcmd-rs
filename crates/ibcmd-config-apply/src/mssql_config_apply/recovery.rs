@@ -45,7 +45,7 @@ use crate::sql::{SqlClient, SqlValue};
 use super::RecoveryBlobs;
 use super::model::{RowMeta, quote_ident, quote_string};
 use super::objects::NewObjects;
-use super::sqlgen::{ParamsRewrite, staged_objects_predicate_with};
+use super::sqlgen::{LogicalServiceRewrite, ParamsRewrite, staged_objects_predicate_with};
 
 pub struct RecoveryRequest<'a> {
     pub database: &'a str,
@@ -66,6 +66,8 @@ pub struct RecoveryRequest<'a> {
     pub registration: &'a super::registrations::RegistrationPlan,
     /// Every `Params` row the script rewrites.
     pub params_rewrites: &'a [ParamsRewrite],
+    /// Complete, planner-bound preimages of logical Help service rows.
+    pub(crate) help_service_rewrites: &'a [LogicalServiceRewrite],
     /// Dynamic-only immutable Params preimages captured against the publication plan.
     /// None retains the legacy capture route; Some requires exact rewrite coverage.
     pub bound_params_preimages: Option<&'a [BoundParamsPreimage]>,
@@ -157,6 +159,7 @@ struct Manifest<'a> {
     special_rows: usize,
     change_registrations_reset: usize,
     params_rows_saved: usize,
+    help_service_parts_saved: usize,
     new_objects: usize,
     /// `_ConfigChngR` rows inserted for nodes that had none (`added_registrations.tsv`).
     registrations_added: usize,
@@ -441,6 +444,51 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
         saved_bytes += bytes.len() as u64;
     }
 
+    // Always save service preimages, as the legacy Params restoration does.
+    // They are the exact bytes of the judged plan, not a later unlocked SQL
+    // read that could race A→B→A before the transactional CAS.
+    let mut help_service_parts_saved = 0usize;
+    if !request.help_service_rewrites.is_empty() {
+        let mut file = BufWriter::new(fs::File::create(
+            request.dir.join("help_services_before.tsv"),
+        )?);
+        writeln!(
+            file,
+            "table\tname\tpart\tattributes\tcreation\tmodified\tdata_size\tsha256\tfile"
+        )?;
+        for rewrite in request.help_service_rewrites {
+            for row in &rewrite.before {
+                let (
+                    crate::snapshot::StoredTimestamp::SqlServer(creation),
+                    crate::snapshot::StoredTimestamp::SqlServer(modified),
+                ) = (&row.creation, &row.modified)
+                else {
+                    anyhow::bail!("non-SQL Help service recovery timestamp")
+                };
+                let stored = pack.add(&row.bytes)?;
+                let hash = super::model::hex_lower(&Sha256::digest(&row.bytes));
+                let attrs = i16::from_le_bytes(u16::try_from(row.attributes)?.to_le_bytes());
+                saved_bytes += row.bytes.len() as u64;
+                help_service_parts_saved += 1;
+                writeln!(
+                    file,
+                    "{}\t{}\t{}\t{attrs}\t{}\t{}\t{}\t{hash}\t{stored}",
+                    rewrite.table.sql_name(),
+                    tsv(&row.name),
+                    row.part,
+                    tsv(creation),
+                    tsv(modified),
+                    row.data_size
+                )?;
+            }
+        }
+        file.flush()?;
+        fs::write(
+            request.dir.join("help_services_restore.txt"),
+            "Help service recovery: while stopped and after verifying this apply committed, for each table and name in help_services_before.tsv delete every current part and insert all saved parts with exact timestamps, attributes, DataSize and bytes in rows.pack. Verify every SHA-256 before restoring. Restore siVersions from this same manifest when listed; do not substitute a later read.\n",
+        )?;
+    }
+
     // The `_MessageNo` values the reset overwrites.
     let mut reset_count = 0usize;
     if request.reset_change_registrations {
@@ -632,6 +680,7 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
         special_rows: special_count,
         change_registrations_reset: reset_count,
         params_rows_saved: params_saved,
+        help_service_parts_saved,
         new_objects: new_object_count,
         registrations_added: added_registration_count,
         appended_files: appended_count,
@@ -870,6 +919,7 @@ mod tests {
                 removals: &removals,
                 registration: &registration,
                 params_rewrites: &rewrites,
+                help_service_rewrites: &[],
                 bound_params_preimages: Some(&preimages),
                 backup: None,
                 dynamic_generation: Some("11111111-1111-4111-8111-111111111111"),
@@ -948,6 +998,7 @@ mod tests {
                 removals: &removals,
                 registration: &registration,
                 params_rewrites: &rewrites,
+                help_service_rewrites: &[],
                 bound_params_preimages: Some(&images),
                 backup: None,
                 dynamic_generation: None,
@@ -978,6 +1029,7 @@ mod tests {
                 removals: &removals,
                 registration: &registration,
                 params_rewrites: &rewrites,
+                help_service_rewrites: &[],
                 bound_params_preimages: Some(&images),
                 backup: None,
                 dynamic_generation: None,
@@ -1054,6 +1106,7 @@ mod tests {
             removals: &removals,
             registration: &registration,
             params_rewrites: &[],
+            help_service_rewrites: &[],
             bound_params_preimages: None,
             backup: None,
             dynamic_generation: Some("11111111-1111-4111-8111-111111111111"),

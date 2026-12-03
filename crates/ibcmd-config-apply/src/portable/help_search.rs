@@ -22,7 +22,10 @@ use ibcmd_restructure_engine::restructure::bootstrap::{
 use uuid::Uuid;
 
 use super::check::Rows;
-use crate::{mssql_config_apply::versions::VersionsRow, snapshot::ConfigurationSnapshot};
+use crate::{
+    mssql_config_apply::versions::VersionsRow,
+    snapshot::{ConfigurationSnapshot, StoredRow},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct HelpAssetLifecycle {
@@ -279,7 +282,59 @@ fn stable_help_version(
     Ok(active)
 }
 
-pub(super) fn plan_master_invalidation(
+fn root_facts(config: &Rows<'_>) -> Result<ConfigurationServiceFacts> {
+    let root = parse_root_plain(&inflate_complete_row(
+        &config
+            .stored(configuration_rows::ROOT)
+            .context("active configuration root is missing")?,
+    )?)?;
+    let descriptor = config
+        .stored(&root.configuration_uuid)
+        .context("active configuration descriptor is missing")?;
+    let facts =
+        configuration_service_facts(&parse_row_strict(&inflate_complete_row(&descriptor)?)?)?;
+    ensure!(
+        facts.uuid.eq_ignore_ascii_case(&root.configuration_uuid),
+        "HelpSearch Configuration root identity differs from its descriptor"
+    );
+    Ok(facts)
+}
+
+fn master_languages(
+    config: &Rows<'_>,
+    facts: &ConfigurationServiceFacts,
+    profile: BootstrapProfile,
+) -> Result<BTreeSet<String>> {
+    help_search_language_codes(facts, profile, |id| {
+        config
+            .stored(id)
+            .context("active language descriptor is missing")
+    })
+}
+
+/// Names selected from the active declared language set (not filename guesses).
+pub(crate) fn master_file_names(
+    config: &[StoredRow],
+    profile: BootstrapProfile,
+) -> Result<BTreeSet<String>> {
+    let config = Rows::new(config);
+    let facts = root_facts(&config)?;
+    Ok(master_languages(&config, &facts, profile)?
+        .into_iter()
+        .flat_map(|language| protocol::help_search_file_names(&language).collect::<Vec<_>>())
+        .collect())
+}
+
+/// SQL only has to retrieve the real Help bodies by typed owner identity.
+pub(crate) fn asset_names(config: &[StoredRow]) -> Result<BTreeSet<String>> {
+    let config = Rows::new(config);
+    Ok(resolve_help_assets(&config, &root_facts(&config)?)?
+        .into_values()
+        .flatten()
+        .collect())
+}
+
+pub(crate) fn plan_master_invalidation(
     source: &ConfigurationSnapshot,
     active: &VersionsRow,
     effective: &VersionsRow,
@@ -297,25 +352,8 @@ pub(super) fn plan_master_invalidation(
         return Ok(Vec::new());
     }
     let config = Rows::new(&source.active);
-    let root = parse_root_plain(&inflate_complete_row(
-        &config
-            .stored(configuration_rows::ROOT)
-            .context("active configuration root is missing")?,
-    )?)?;
-    let descriptor = config
-        .stored(&root.configuration_uuid)
-        .context("active configuration descriptor is missing")?;
-    let facts =
-        configuration_service_facts(&parse_row_strict(&inflate_complete_row(&descriptor)?)?)?;
-    ensure!(
-        facts.uuid.eq_ignore_ascii_case(&root.configuration_uuid),
-        "HelpSearch Configuration root identity differs from its descriptor"
-    );
-    let languages = help_search_language_codes(&facts, profile, |id| {
-        config
-            .stored(id)
-            .context("active language descriptor is missing")
-    })?;
+    let facts = root_facts(&config)?;
+    let languages = master_languages(&config, &facts, profile)?;
     let files = Rows::new(&source.files);
     let pending = Rows::new(&source.staged);
     let active_by_name = active

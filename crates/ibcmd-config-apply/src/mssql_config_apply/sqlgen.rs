@@ -7,10 +7,15 @@
 
 use std::fmt::Write as _;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::model::{hex_upper, quote_ident, quote_string};
+use crate::{
+    portable::CONFIG_ROW_PART_BYTES,
+    snapshot::{StoredRow, StoredTimestamp, logical_stored_row},
+};
 
 /// Error numbers of the script's `THROW`s (57300..57399).
 pub mod code {
@@ -174,6 +179,60 @@ pub struct ParamsRewrite {
     pub set_creation: bool,
 }
 
+/// A complete logical service-row replacement, including all old parts
+/// bound by the selected-input guard. Unlike the legacy MobileVersions
+/// single-row path, a Help index may span arbitrarily many transport parts.
+#[derive(Debug, Clone)]
+pub(crate) struct LogicalServiceRewrite {
+    pub table: LogicalServiceTable,
+    pub before: Vec<StoredRow>,
+    pub new_bytes: Vec<u8>,
+    pub set_creation: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogicalServiceTable {
+    Files,
+    Params,
+}
+
+impl LogicalServiceTable {
+    pub(crate) fn sql_name(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Params => "Params",
+        }
+    }
+}
+
+impl LogicalServiceRewrite {
+    pub(crate) fn new(
+        table: LogicalServiceTable,
+        mut before: Vec<StoredRow>,
+        new_bytes: Vec<u8>,
+        set_creation: bool,
+    ) -> Result<Self> {
+        before.sort_by_key(|r| r.part);
+        let first = before
+            .first()
+            .context("logical service replacement has no preimage")?;
+        let same_sql_row = before.iter().all(|r| {
+            r.name == first.name
+                && matches!(r.creation, StoredTimestamp::SqlServer(_))
+                && matches!(r.modified, StoredTimestamp::SqlServer(_))
+        });
+        ensure!(same_sql_row, "inconsistent logical service preimage");
+        logical_stored_row(table.sql_name(), &before, &first.name)?
+            .context("missing logical service preimage")?;
+        Ok(Self {
+            table,
+            before,
+            new_bytes,
+            set_creation,
+        })
+    }
+}
+
 /// A new object to register for every node, with the files it owns in the
 /// order they are listed.
 #[derive(Debug, Clone)]
@@ -235,6 +294,8 @@ pub struct ScriptInputs {
     /// Exact preimages used by the semantic marker decision. Rendered only by
     /// the bound descriptor planner, under the transaction's table locks.
     pub params_marker_guard_sql: String,
+    pub(crate) help_services_guard_sql: String,
+    pub(crate) help_service_rewrites: Vec<LogicalServiceRewrite>,
     /// Dynamic generations to fold into the ordinary rows, oldest first.
     pub generations: Vec<Uuid>,
     /// `_ConfigChngR` exists: reset the change registrations of the staged
@@ -511,6 +572,7 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     // Deciding marker/descriptor/history headers are frozen before any fold,
     // publication, marker cleanup, or ConfigSave consumption (including no-op).
     sql.push_str(&input.params_marker_guard_sql);
+    sql.push_str(&input.help_services_guard_sql);
     render_timestamps(&mut sql);
 
     // A restructuring the gate let through: the tables are rebuilt and the schema published inside
@@ -646,6 +708,7 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     // every node again, and new objects are registered.
     render_change_registrations(&mut sql, input);
     render_files_rewrites(&mut sql, input);
+    render_help_service_rewrites(&mut sql, input)?;
     for rewrite in &input.params_rewrites {
         let name = quote_string(&rewrite.file_name);
         throw(
@@ -829,6 +892,70 @@ fn render_files_rewrites(sql: &mut String, input: &ScriptInputs) {
             &format!("Files.{} was not rewritten", rewrite.file_name),
         );
     }
+}
+
+fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Result<()> {
+    for rewrite in &input.help_service_rewrites {
+        let first = rewrite
+            .before
+            .first()
+            .context("missing Help service preimage")?;
+        let table = rewrite.table.sql_name();
+        let name = quote_string(&first.name);
+        writeln!(sql, "DELETE FROM dbo.{table} WHERE FileName=N'{name}';").unwrap();
+        throw(
+            sql,
+            &format!("@@ROWCOUNT <> {}", rewrite.before.len()),
+            code::FILES_DRIFTED,
+            "the Help service part count changed",
+        );
+        let parts: Vec<&[u8]> = if rewrite.new_bytes.is_empty() {
+            vec![&[]]
+        } else {
+            rewrite.new_bytes.chunks(CONFIG_ROW_PART_BYTES).collect()
+        };
+        let total = i64::try_from(rewrite.new_bytes.len())?;
+        for (part, bytes) in parts.iter().enumerate() {
+            let prior = rewrite.before.get(part).unwrap_or(first);
+            let creation = if rewrite.set_creation {
+                "@now".to_owned()
+            } else {
+                let StoredTimestamp::SqlServer(value) = &prior.creation else {
+                    bail!("non-SQL Help creation stamp")
+                };
+                format!("CONVERT(datetime2,N'{}',126)", quote_string(value))
+            };
+            let attributes = i16::from_le_bytes(u16::try_from(prior.attributes)?.to_le_bytes());
+            let part = i32::try_from(part)?;
+            writeln!(sql, "INSERT dbo.{table}(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}',{creation},@now,{attributes},{total},0x{},{part});", hex_upper(bytes)).unwrap();
+            throw(
+                sql,
+                "@@ROWCOUNT <> 1",
+                code::FILES_WRITE,
+                "a Help service part was not written",
+            );
+            throw(
+                sql,
+                &format!(
+                    "NOT EXISTS (SELECT 1 FROM dbo.{table} WHERE FileName=N'{name}' AND PartNo={part} AND Creation={creation} AND Modified=@now AND Attributes={attributes} AND CONVERT(bigint,DataSize)={total} AND DATALENGTH(BinaryData)={} AND HASHBYTES('SHA2_256',BinaryData)=0x{})",
+                    bytes.len(),
+                    hex_upper(&Sha256::digest(bytes))
+                ),
+                code::FILES_WRITE,
+                "a Help service postimage differs",
+            );
+        }
+        throw(
+            sql,
+            &format!(
+                "(SELECT COUNT_BIG(*) FROM dbo.{table} WHERE FileName=N'{name}') <> {}",
+                parts.len()
+            ),
+            code::FILES_WRITE,
+            "the Help service postimage has unexpected parts",
+        );
+    }
+    Ok(())
 }
 
 /// The per-apply writes every apply of a stage makes besides moving its rows -- the change
@@ -1190,6 +1317,8 @@ mod tests {
             special_params: Fingerprint::default(),
             clear_params_marker: true,
             params_marker_guard_sql: String::new(),
+            help_services_guard_sql: String::new(),
+            help_service_rewrites: Vec::new(),
             generations: Vec::new(),
             reset_change_registrations: true,
             files_rewrites: Vec::new(),
@@ -1227,6 +1356,57 @@ mod tests {
         let publication = sql.find("INSERT dbo.Config").unwrap();
         assert!(locks < initial && initial < publication);
         assert!(sql[initial..publication].contains("HASHBYTES('SHA2_256', BinaryData)"));
+    }
+
+    #[test]
+    fn logical_help_rewrite_binds_complete_preimage_and_writes_complete_multipart_postimage() {
+        let first = StoredRow {
+            name: "userDocs_ru.bin".into(),
+            part: 0,
+            creation: StoredTimestamp::SqlServer("4026-12-03T01:02:03".into()),
+            modified: StoredTimestamp::SqlServer("4026-12-03T01:02:04".into()),
+            attributes: 0,
+            data_size: 4,
+            bytes: vec![1, 2],
+        };
+        let mut second = first.clone();
+        second.part = 1;
+        second.bytes = vec![3, 4];
+        assert!(
+            LogicalServiceRewrite::new(
+                LogicalServiceTable::Files,
+                vec![first.clone()],
+                vec![5],
+                false
+            )
+            .is_err()
+        );
+        let mut input = inputs();
+        input.help_services_guard_sql = crate::snapshot::mssql::guard_named_rows(
+            crate::snapshot::mssql::SelectedTable::Files,
+            &std::collections::BTreeSet::from([first.name.clone()]),
+            &[first.clone(), second.clone()],
+        )
+        .unwrap();
+        input.help_service_rewrites.push(
+            LogicalServiceRewrite::new(
+                LogicalServiceTable::Files,
+                vec![first, second],
+                vec![5; CONFIG_ROW_PART_BYTES + 1],
+                false,
+            )
+            .unwrap(),
+        );
+        let sql = render_apply_script(&input).unwrap();
+        let guard = sql.find("#ibcmd817_help_names_Files").unwrap();
+        let delete = sql
+            .find("DELETE FROM dbo.Files WHERE FileName=N'userDocs_ru.bin'")
+            .unwrap();
+        assert!(guard < delete && sql[delete..].contains("@@ROWCOUNT <> 2"));
+        assert_eq!(sql.matches("INSERT dbo.Files(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'userDocs_ru.bin'").count(),2);
+        assert_eq!(sql.matches("CONVERT(bigint,DataSize)=10000001").count(), 2);
+        assert!(sql.contains("CONVERT(datetime2,N'4026-12-03T01:02:03',126),@now"));
+        assert!(sql.contains("the Help service postimage has unexpected parts"));
     }
 
     #[test]

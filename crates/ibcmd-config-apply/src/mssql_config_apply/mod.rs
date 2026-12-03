@@ -28,6 +28,7 @@ mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
 mod existing_catalog;
+mod existing_help;
 mod first;
 pub mod gate;
 pub mod model;
@@ -1572,6 +1573,36 @@ pub fn plan_with_gate(
         timings.synonyms_ms = ms(synonyms_started);
     }
 
+    // Only the ordinary exclusive existing configuration is measured here.
+    // Dynamic folding and structural/owned-object lifecycle have their own
+    // effective-row semantics and must not reuse this physical overlay proof.
+    let help = if history.generations.is_empty()
+        && special.is_empty()
+        && structure.is_none()
+        && removals.rows.is_empty()
+        && new.is_empty()
+        && created.is_empty()
+    {
+        let profile = match options.platform_profile {
+            MssqlNativePlatformProfile::Platform8_5_1_1150
+            | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
+                ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+            }
+            _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
+        };
+        existing_help::plan(
+            client,
+            database,
+            &active_versions,
+            &staged_versions,
+            profile,
+            &mut params_rewrites,
+        )
+        .context("plan existing Help service publication")?
+    } else {
+        existing_help::HelpPublication::default()
+    };
+
     // The change registrations of the nodes of distributed infobases: the rows a node with no rows gets
     // for the objects this stage changes (docs/apply/own-apply.md, "Exchange plans").
     // A removed object is registered like an object that owns a staged row: its message numbers are reset and a
@@ -1603,7 +1634,14 @@ pub fn plan_with_gate(
     };
 
     let mut touched = vec!["Config", "ConfigSave"];
-    if config_marker.is_some() || params_marker.is_some() || !params_rewrites.is_empty() {
+    if config_marker.is_some()
+        || params_marker.is_some()
+        || !params_rewrites.is_empty()
+        || help
+            .rewrites
+            .iter()
+            .any(|r| r.table == sqlgen::LogicalServiceTable::Params)
+    {
         touched.push("Params");
     }
     if has_change_registrations {
@@ -1616,7 +1654,12 @@ pub fn plan_with_gate(
             touched.push("_ConfigChngR_ExtProps");
         }
     }
-    if !files_rewrites.is_empty() {
+    if !files_rewrites.is_empty()
+        || help
+            .rewrites
+            .iter()
+            .any(|r| r.table == sqlgen::LogicalServiceTable::Files)
+    {
         touched.push("Files");
     }
     report.tables_touched = touched.into_iter().map(str::to_owned).collect();
@@ -1780,6 +1823,8 @@ pub fn plan_with_gate(
         special_params: special_params_fp,
         clear_params_marker: marker_decision.clear,
         params_marker_guard_sql: marker_decision.guard_sql,
+        help_services_guard_sql: help.guard,
+        help_service_rewrites: help.rewrites,
         generations: history.generations.clone(),
         reset_change_registrations: has_change_registrations,
         files_rewrites,
@@ -1957,6 +2002,10 @@ pub fn apply_with_gate(
                     .inputs
                     .as_ref()
                     .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
+                help_service_rewrites: plan
+                    .inputs
+                    .as_ref()
+                    .map_or(&[][..], |inputs| inputs.help_service_rewrites.as_slice()),
                 bound_params_preimages: None,
                 backup: plan.report.backup.as_ref(),
                 dynamic_generation: None,
