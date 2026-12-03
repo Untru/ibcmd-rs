@@ -383,6 +383,63 @@ fn initial_help_attachment_is_not_limited_by_canonical_asset_quota() {
 }
 
 #[test]
+fn empty_help_search_files_follow_native_initial_rebuild_threshold_and_language() {
+    for (profile, language) in [
+        (BootstrapProfile::Platform83, "ru"),
+        (BootstrapProfile::Platform85, "en"),
+    ] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let baseline = member_source_input(profile, false, None, false, MemberSource::default());
+        let count = baseline.staged_rows.len();
+        assert!(count < 19);
+        // A CommonModule contributes a descriptor and its module asset.
+        // Probe the nearest counts on either side of the measured trigger.
+        let short = 20 - (20 - count) % 2;
+        for rows in [short, short + 2] {
+            let input = member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    extra_modules: (rows - count) / 2,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(input.staged_rows.len(), rows);
+            let plan = plan(&input, &opts).unwrap();
+            let mut help = plan
+                .files
+                .iter()
+                .filter(|row| row.name.starts_with("user"))
+                .map(|row| (&row.name, &row.bytes))
+                .collect::<Vec<_>>();
+            help.sort();
+            if rows <= 20 {
+                assert!(
+                    help.is_empty(),
+                    "short initial publication generated a HelpSearch index"
+                );
+            } else {
+                let expected = [
+                    format!("userDocs_{language}.bin"),
+                    format!("userPostings_{language}.bin"),
+                    format!("userVocabulary_{language}.bin"),
+                ];
+                assert_eq!(help.len(), 3);
+                for ((actual, payload), name) in help.iter().zip(&expected) {
+                    assert_eq!(*actual, name);
+                    assert_eq!(payload.as_slice(), [0x03, 0x00]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn initial_catalog_additional_index_preserves_new_generation_schema() {
     use ibcmd_restructure::{brace::Brace, schema::TableView};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {

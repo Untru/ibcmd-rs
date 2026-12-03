@@ -202,6 +202,27 @@ fn member_source_input(
                 "<ReturnValuesReuse>DuringSession",
             );
     }
+    if members.extra_modules != 0 {
+        let original_id = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+        let mut children = String::new();
+        for ordinal in 0..members.extra_modules {
+            let name = format!("GeneratedHelpThreshold{ordinal}");
+            let id = Uuid::from_u128(0x8170000 + ordinal as u128).to_string();
+            let xml = module
+                .replace(original_id, &id)
+                .replace("ФайловаяБазаПроверка", &name);
+            files.push((
+                source.join(format!("CommonModules/{name}.xml")),
+                Arc::new(xml.into_bytes()),
+            ));
+            children.push_str(&format!("<CommonModule>{name}</CommonModule>"));
+        }
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace("</ChildObjects>", &(children + "</ChildObjects>"))
+            .into_bytes();
+        files[0].1 = Arc::new(configuration.clone());
+    }
     files.push((module_path, Arc::new(module.into_bytes())));
     if members.common_form {
         let file = if profile == BootstrapProfile::Platform83 {
@@ -1903,6 +1924,7 @@ fn initial_section_line_number_length_controls_schema_and_xdto() {
 
 #[derive(Default)]
 struct MemberSource {
+    extra_modules: usize,
     enumerations: bool,
     coverage_enumerations: bool,
     own_attributes: bool,
