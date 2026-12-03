@@ -160,10 +160,10 @@ pub fn owned_command_members<'a>(
     kind: &str,
     row: &'a Brace,
 ) -> Result<(&'static str, &'a [Brace])> {
-    let (class, _, members) = owner_collections(kind, row)?
+    let collection = owner_collections(kind, row)?
         .into_iter()
-        .find(|(_, content, _)| matches!(content, Coll::Commands(_)))
-        .context("owner schema has no Commands collection")?;
+        .find(|(_, content, _)| matches!(content, Coll::Commands(_)));
+    let (class, _, members) = collection.context("owner schema has no Commands collection")?;
     Ok((class, members))
 }
 
