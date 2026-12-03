@@ -1350,6 +1350,46 @@ pub fn looks_like_eds_child(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn table_source_recompiles_the_existing_native_fixture_on_both_dialects() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+
+        let root = PathBuf::from("eds-child-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let expected = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/table.txt"
+        ))
+        .unwrap();
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (
+                    owner.clone(),
+                    Arc::new(
+                        root_xml
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                ),
+                (
+                    table.clone(),
+                    Arc::new(
+                        table_xml
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                ),
+            ];
+            let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let encoded =
+                compile_descriptor(schema::TABLE_KIND, &table, &files[1].1, &context).unwrap();
+            assert_eq!(parse_row(&encoded).unwrap(), expected, "{version}");
+        }
+    }
+
     // ServiceDesk 3.10.28 / 8.5.1.1529 row, independently documented by
     // `feat/rea-form-property-inventory-20261022`
     // (`docs/evidence/rea-external-data-source-20261022/README.md`). It has
