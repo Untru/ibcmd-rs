@@ -367,9 +367,12 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
     }
     for listener in &census.listeners {
         if !all.contains(&listener.pid) {
-            return Err(
-                listener_failure(listener, "CIM/TCP census", SHUTDOWN_LISTENER_MISSING).into(),
-            );
+            return Err(listener_failure(
+                listener,
+                SHUTDOWN_LISTENER_PHASE,
+                SHUTDOWN_LISTENER_MISSING,
+            )
+            .into());
         }
         if !owned.contains(&listener.pid) || !census.owned.iter().any(|row| row.pid == listener.pid)
         {
@@ -3722,11 +3725,12 @@ impl std::fmt::Display for ListenerFailure {
 
 impl std::error::Error for ListenerFailure {}
 
+const SHUTDOWN_LISTENER_PHASE: &str = "CIM/TCP census";
 const SHUTDOWN_LISTENER_MISSING: &str = "absent from the process snapshot";
 
 fn missing_shutdown_listener_pid(error: &anyhow::Error) -> Option<u32> {
     let failure = error.downcast_ref::<ListenerFailure>()?;
-    (failure.phase == "CIM/TCP census" && failure.reason == SHUTDOWN_LISTENER_MISSING)
+    (failure.phase == SHUTDOWN_LISTENER_PHASE && failure.reason == SHUTDOWN_LISTENER_MISSING)
         .then_some(failure.pid)
 }
 
