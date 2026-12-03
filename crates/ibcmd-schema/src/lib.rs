@@ -26,6 +26,7 @@ pub mod external_data_source_children;
 pub mod external_named;
 pub mod filter_service_cache;
 pub mod form_source_defaults;
+pub mod information_register;
 pub mod interface;
 pub mod role_rights;
 pub mod sequence;

@@ -128,6 +128,9 @@ and `verify-change` / `review-change` to each integrated increment.
   Implemented member subset: [initial Catalog/Document members](evidence/initial-object-members.md).
   Managed owned-form subset: [initial forms](evidence/initial-owned-managed-forms.md),
   with complete descriptor/bundle framing and root/member preorder.
+  Information-register subset: [initial information registers](evidence/initial-information-registers-20261203.md),
+  eighteen exact native planner and own File execution proofs; SQL backend,
+  full source cycle and complete-family acceptance remain open.
 - [ ] 6b1. Implement first publication of configuration-generated
   application records, starting with measured empty and ordered nonempty
   enumerations. Bind them to the shared typed table definitions and all
@@ -180,10 +183,12 @@ and `verify-change` / `review-change` to each integrated increment.
   Proposal: [compiler resource policy](design-compiler-resource-policy.md).
   Public slices: [intake/publication B](design-compiler-resource-public-intake.md).
   B1 component evidence: [normal CF-load Source intake](evidence/cf-load-source-resource-policy.md).
-- [ ] 6e. Implement an efficient fallible ordered V8 interval index preserving
+- [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
-  Keep the current ClaimIndex allocation frontier explicit until verified;
-  do not substitute a quadratic vector index in Source reader routing.
+  The verified fallible AVL arena preserves stable overlap diagnostics and
+  uses checked reservations. Both formats and policies passed 45 tests and
+  independent review; measured fragmented indexing improved 21–24%.
+  Evidence: [fallible V8 claims](evidence/v8-fallible-claim-index.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

@@ -59,6 +59,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub sequences: &'a [super::sequences::Sequence],
     pub journals: &'a [super::document_journals::Journal],
     pub nonpersistent: &'a [super::nonpersistent::Nonpersistent],
+    pub information_registers: &'a [super::information_registers::InformationRegister],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -112,6 +113,7 @@ pub(super) fn build(
         sequences,
         journals,
         nonpersistent,
+        information_registers,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -152,7 +154,10 @@ pub(super) fn build(
                     .all(|id| created.iter().any(|owner| owner.uuid == *id)
                         || exchange_plans.iter().any(|owner| owner.facts.uuid == *id)
                         || sequences.iter().any(|owner| owner.header.uuid == *id)
-                        || journals.iter().any(|owner| owner.header.uuid == *id)),
+                        || journals.iter().any(|owner| owner.header.uuid == *id)
+                        || information_registers
+                            .iter()
+                            .any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
@@ -162,10 +167,14 @@ pub(super) fn build(
     for journal in journals {
         journal.bind(&created)?;
     }
+    for register in information_registers {
+        register.bind(&created, &common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
         && constants.is_empty()
+        && information_registers.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -299,6 +308,9 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || journals
                     .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || information_registers
+                    .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
@@ -343,6 +355,12 @@ pub(super) fn build(
             count.checked_add(journal.allocation_count()?)
         })
         .context("initial DocumentJournal allocation overflow")?;
+    let information_register_allocations = information_registers
+        .iter()
+        .try_fold(0usize, |count, register| {
+            count.checked_add(register.allocation_count()?)
+        })
+        .context("initial information register allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -376,6 +394,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(sequence_allocations))
         .and_then(|count| count.checked_add(journal_allocations))
+        .and_then(|count| count.checked_add(information_register_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -493,6 +512,9 @@ pub(super) fn build(
     for sequence in sequences {
         sequence.allocate(&mut running, &common)?;
     }
+    for register in information_registers {
+        register.allocate(&mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -547,6 +569,9 @@ pub(super) fn build(
     for sequence in sequences {
         sequence.append_names(&running.names_after, &mut table_names)?;
     }
+    for register in information_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
+    }
     for exchange in exchange_plans {
         let facts = &exchange.facts;
         table_names.entries.push(
@@ -599,12 +624,20 @@ pub(super) fn build(
         sequence.validate_mapped_types(&created, &context.refs)?;
     }
     for option in functional_options {
-        let constant = constants
-            .iter()
-            .find(|item| item.uuid == option.location)
-            .context("functional option location has no represented physical store")?;
+        let mut valid = None;
+        if let Some(constant) = constants.iter().find(|item| item.uuid == option.location) {
+            valid = Some(super::constants::boolean_store(constant, &context.refs)?);
+        }
+        for register in information_registers {
+            if let Some(value) = register.boolean_store(&option.location, &context.refs)? {
+                ensure!(
+                    valid.replace(value).is_none(),
+                    "functional option has ambiguous physical store"
+                );
+            }
+        }
         ensure!(
-            super::constants::boolean_store(constant, &context.refs)?,
+            valid.context("functional option location has no represented physical store")?,
             "functional option requires a boolean store"
         );
     }
@@ -708,6 +741,16 @@ pub(super) fn build(
         sequence.append_tables(
             &running.names_after,
             &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for register in information_registers {
+        register.append_tables(
+            &running.names_after,
+            &context.refs,
+            &created,
             &context.common,
             &mut schema,
             &mut tables,
@@ -1028,6 +1071,14 @@ pub(super) fn build(
     // Native's complete mixed cohort establishes the exchange phase after
     // constants even across the section map's ninth-insertion rehash.
     super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
+    super::information_registers::append_caches(
+        information_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help.entries,
+    )?;
     super::document_journals::append_caches(
         journals,
         &journal_patterns,
@@ -1143,9 +1194,16 @@ pub(super) fn build(
             .collect(),
     };
     service.insert(rows::TYPE_INDEX, index.render());
+    let register_owners = information_registers
+        .iter()
+        .map(|register| register.recorder_owner(&created))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     service.insert(
         rows::OWNER_MAP,
-        OwnerMap::initial_catalogs(owner_entries)?.render(),
+        OwnerMap::initial_relations(register_owners, owner_entries)?.render(),
     );
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
@@ -1170,6 +1228,9 @@ pub(super) fn build(
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
     for sequence in sequences {
         sequence.append_xdto(&context.refs, &refs, &context.common, &mut model)?;
+    }
+    for register in information_registers {
+        register.append_xdto(&created, &context.refs, &refs, &context.common, &mut model)?;
     }
     super::constants::append_xdto(constants, &context.refs, &refs, &mut model)?;
     service.insert(rows::XDTO, model.render());

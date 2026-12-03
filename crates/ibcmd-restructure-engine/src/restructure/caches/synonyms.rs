@@ -26,6 +26,8 @@ pub const PROPERTY_SECTIONS: &[(&str, usize)] = &[
     ("ExtendedListPresentation", 2),
     ("ObjectPresentation", 3),
     ("ExtendedObjectPresentation", 4),
+    ("RecordPresentation", 5),
+    ("ExtendedRecordPresentation", 6),
     ("Explanation", 7),
 ];
 
@@ -70,6 +72,7 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     "Enum",
     "Report",
     "DataProcessor",
+    ibcmd_restructure::schema::information_register_layout::KIND,
 ];
 
 /// One section: key and the value's node, in row order.

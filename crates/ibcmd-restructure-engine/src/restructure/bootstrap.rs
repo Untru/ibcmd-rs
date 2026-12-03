@@ -14,6 +14,7 @@ mod filter_criteria;
 mod forms;
 mod functional_options;
 mod generated_types;
+mod information_registers;
 mod nonpersistent;
 mod owned_descriptors;
 mod owned_forms;
@@ -338,6 +339,7 @@ pub fn plan_with_clock(
     let mut sequences = Vec::new();
     let mut journals = Vec::new();
     let mut nonpersistent = Vec::new();
+    let mut information_registers = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -357,6 +359,7 @@ pub fn plan_with_clock(
     let mut filter_owners = Vec::new();
     let mut command_group_owners = Vec::new();
     let mut common_command_owners = Vec::new();
+    let mut owned_command_owners = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -474,6 +477,16 @@ pub fn plan_with_clock(
                             )?,
                         );
                         nonpersistent.push(owner);
+                        continue;
+                    }
+                    if let Some(register) = verified.information_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "information register identity differs from staged owner"
+                        );
+                        records.extend(register.records(&mut classes, &uuid)?);
+                        owned_command_owners.extend(register.commands.iter().cloned());
+                        information_registers.push(register);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -772,6 +785,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for register in &information_registers {
+        let owner = Uuid::parse_str(&register.header.uuid)?;
+        for id in &register.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial information register generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -937,7 +963,12 @@ pub fn plan_with_clock(
         );
     }
     forms::add(&mut service, &common_forms, &root_collections)?;
-    command_groups::add(&mut service, &command_group_owners, &common_command_owners)?;
+    command_groups::add(
+        &mut service,
+        &command_group_owners,
+        &common_command_owners,
+        &owned_command_owners,
+    )?;
     owned.add_service(
         &mut service,
         physical_objects.iter().map(|(_, facts, _)| facts),
@@ -948,6 +979,7 @@ pub fn plan_with_clock(
         &constants,
         &sequences,
         &nonpersistent,
+        &information_registers,
         &generated_owners,
     )?;
     let physical = physical::build(
@@ -963,6 +995,7 @@ pub fn plan_with_clock(
             sequences: &sequences,
             journals: &journals,
             nonpersistent: &nonpersistent,
+            information_registers: &information_registers,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,
@@ -985,6 +1018,11 @@ pub fn plan_with_clock(
                 .iter()
                 .map(|(_, facts, _)| facts.uuid.as_str())
                 .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+                .chain(
+                    information_registers
+                        .iter()
+                        .map(|item| item.header.uuid.as_str()),
+                )
                 .collect(),
             nonpersistent_order: &["DataProcessor", "Report"]
                 .into_iter()

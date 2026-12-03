@@ -70,8 +70,9 @@ pub(super) fn add(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     groups: &[CommandGroup],
     commands: &[CommonCommand],
+    owned_commands: &[CommonCommand],
 ) -> Result<()> {
-    if groups.is_empty() && commands.is_empty() {
+    if groups.is_empty() && commands.is_empty() && owned_commands.is_empty() {
         return Ok(());
     }
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
@@ -79,6 +80,7 @@ pub(super) fn add(
     let count = commands
         .len()
         .checked_add(groups.len())
+        .and_then(|count| count.checked_add(owned_commands.len()))
         .context("command property count overflow")?;
     i64::try_from(count).context("command property count not representable")?;
     entries.try_reserve_exact(count)?;
@@ -103,6 +105,11 @@ pub(super) fn add(
             key: key.clone(),
             props: vec![typed(layout::TOOLTIP, tooltip)],
         });
+    }
+    // Unlike root CommonCommands, owned register commands are emitted after
+    // command groups (independently measured on both first-apply profiles).
+    for command in owned_commands {
+        entries.push(super::common_commands::properties(command)?);
     }
     service.insert(rows::HELP_PROPS, help.render());
 

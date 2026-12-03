@@ -10,8 +10,8 @@ use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
 
 use super::{
-    constants::Constant, generated_types::Generated, nonpersistent::Nonpersistent,
-    sequences::Sequence,
+    constants::Constant, generated_types::Generated, information_registers::InformationRegister,
+    nonpersistent::Nonpersistent, sequences::Sequence,
 };
 
 /// Maintains the native order of direct uses (descriptor traversal) and of
@@ -48,6 +48,7 @@ impl Dependencies {
         constants: &[Constant],
         sequences: &[Sequence],
         nonpersistent: &[Nonpersistent],
+        information_registers: &[InformationRegister],
         generated: &[Generated],
     ) -> Result<Self> {
         let declared = generated
@@ -141,6 +142,20 @@ impl Dependencies {
                     add_use(&owner.facts.uuid, refs);
                 }
             }
+        }
+        for register in information_registers {
+            let mut owner_refs = Vec::new();
+            let mut seen = BTreeSet::new();
+            for member in &register.members {
+                let refs = pattern_refs(&member.pattern)?;
+                for id in &refs {
+                    if seen.insert(id.clone()) {
+                        owner_refs.push(id.clone());
+                    }
+                }
+                add_use(&member.header.uuid, refs);
+            }
+            add_use(&register.header.uuid, owner_refs);
         }
         Ok(Self { uses, dependants })
     }
@@ -290,7 +305,7 @@ mod tests {
             0x817a20,
             Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
         );
-        assert!(Dependencies::build(&[], &[], &[], &[base, alias]).is_err());
+        assert!(Dependencies::build(&[], &[], &[], &[], &[base, alias]).is_err());
     }
     #[test]
     fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {

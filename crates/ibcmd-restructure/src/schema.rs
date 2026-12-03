@@ -592,6 +592,16 @@ fn index_brace(name: &str, unique: bool, fields: &[&str]) -> Brace {
 }
 
 fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&str]) -> Brace {
+    declared_index_with_record_number(name, unique, clustered, false, fields)
+}
+
+fn declared_index_with_record_number(
+    name: &str,
+    unique: bool,
+    clustered: bool,
+    record_number: bool,
+    fields: &[&str],
+) -> Brace {
     let mut names = vec![Brace::atom(fields.len())];
     names.extend(fields.iter().map(|field| Brace::str(*field)));
     Brace::List(vec![
@@ -599,7 +609,7 @@ fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&st
         Brace::num(i64::from(unique)),
         Brace::List(names),
         Brace::num(i64::from(clustered)),
-        Brace::num(0),
+        Brace::flag(record_number),
         Brace::num(0),
         Brace::List(vec![Brace::num(0)]),
         Brace::num(0),
@@ -609,6 +619,7 @@ fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&st
 
 pub use ibcmd_schema::bot_queue;
 pub use ibcmd_schema::document_journal as document_journal_layout;
+pub use ibcmd_schema::information_register as information_register_layout;
 pub use ibcmd_schema::sequence as sequence_layout;
 
 /// New empty incoming-message queue for a base-configuration Bot, with
@@ -755,6 +766,134 @@ pub fn sequence_entries(
             boundary_indexes,
         ),
     ])
+}
+
+/// Typed relation inventory for an empty initial information register.
+pub struct InformationRegisterRelations {
+    pub main: u64,
+    pub options: Option<u64>,
+    pub last: Option<u64>,
+    pub first: Option<u64>,
+}
+
+/// The supported native relations, including virtual-query backing tables.
+/// All SQL/File providers interpret these same schema entries.
+pub fn information_register_entries(
+    numbers: &InformationRegisterRelations,
+    periodical: bool,
+    recorder: Option<u64>,
+    dimensions: &[FieldEntry],
+    values: &[FieldEntry],
+) -> Result<Vec<Brace>> {
+    use information_register_layout as l;
+    anyhow::ensure!(
+        numbers.main > 0 && !dimensions.is_empty(),
+        "invalid information register relation inventory"
+    );
+    anyhow::ensure!(
+        recorder.is_none() || !periodical,
+        "unmeasured periodical recorder register"
+    );
+    anyhow::ensure!(
+        numbers.options.is_some() == (numbers.first.is_some() || numbers.last.is_some())
+            && (numbers.options.is_none() || periodical),
+        "invalid information register totals relation inventory"
+    );
+    let mut fields = Vec::new();
+    if periodical {
+        fields.push(FieldEntry::new(
+            "Period",
+            false,
+            vec![TypeEntry::new("T", 0, 0, "", 0)],
+        ));
+    }
+    if let Some(number) = recorder {
+        anyhow::ensure!(number > 0, "invalid information register recorder number");
+        fields.extend([
+            FieldEntry::new(
+                "Recorder",
+                false,
+                vec![TypeEntry::new("R", 0, 0, &format!("Document{number}"), 3)],
+            ),
+            FieldEntry::new("LineNo", false, vec![TypeEntry::new("N", 9, 0, "", 0)]),
+            FieldEntry::new("Active", false, vec![TypeEntry::new("L", 0, 0, "", 0)]),
+        ]);
+    }
+    fields.extend_from_slice(dimensions);
+    fields.extend_from_slice(values);
+    let mut dims = dimensions
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect::<Vec<_>>();
+    let mut indexes = Vec::new();
+    if periodical {
+        let by_period = std::iter::once("Period")
+            .chain(dims.iter().copied())
+            .collect::<Vec<_>>();
+        indexes.push(declared_index_brace("ByPeriod", true, false, &by_period));
+        dims.push("Period");
+    }
+    if recorder.is_some() {
+        // Recorder indexes carry the native record-number flag in addition
+        // to uniqueness and clustering.
+        indexes.push(declared_index_with_record_number(
+            "ByRecorder",
+            true,
+            true,
+            true,
+            &["Recorder", "LineNo"],
+        ));
+    }
+    let by_dims = declared_index_brace("ByDims", recorder.is_none(), recorder.is_none(), &dims);
+    indexes.push(by_dims.clone());
+    let relation = |kind: &str, number: u64, fields: &[FieldEntry], indexes: Vec<Brace>| -> Brace {
+        brace_list![
+            Brace::str(format!("{kind}{number}")),
+            Brace::str("N"),
+            Brace::atom(number),
+            Brace::str(""),
+            Brace::List(
+                std::iter::once(Brace::atom(fields.len()))
+                    .chain(fields.iter().map(FieldEntry::to_brace))
+                    .collect()
+            ),
+            brace_list![Brace::num(0)],
+            Brace::List(
+                std::iter::once(Brace::atom(indexes.len()))
+                    .chain(indexes)
+                    .collect()
+            ),
+            Brace::num(1),
+            Brace::str("S"),
+            brace_list![Brace::num(0)],
+            brace_list![Brace::num(0)],
+            Brace::str(""),
+            Brace::num(0),
+            Brace::num(0)
+        ]
+    };
+    let mut result = vec![relation(l::TABLE_KIND, numbers.main, &fields, indexes)];
+    if let Some(number) = numbers.options {
+        result.push(relation(
+            l::OPTION_KIND,
+            number,
+            &[FieldEntry::new(
+                "SliceUsing",
+                false,
+                vec![TypeEntry::new("L", 0, 0, "", 0)],
+            )],
+            Vec::new(),
+        ));
+    }
+    for (kind, number) in [
+        (l::SLICE_LAST_KIND, numbers.last),
+        (l::SLICE_FIRST_KIND, numbers.first),
+    ] {
+        if let Some(number) = number {
+            result.push(relation(kind, number, &fields, vec![by_dims.clone()]));
+        }
+    }
+    Ok(result)
 }
 
 /// Initial empty journal relation. Column fields and the number are already
