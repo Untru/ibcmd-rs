@@ -107,13 +107,13 @@ n11), and the platform run against a database always takes it, since it sees no 
 | Platform | ibcmd-rs |
 |---|---|
 | default options | exclusive apply |
-| `--dynamic=auto`, `disable`, `prompt` | exclusive apply (the platform, run against a database, never asks and never updates dynamically when nobody blocks the lock); with sessions connected: the refusal below, never a dynamic update the user did not ask for. `auto` and `prompt` add the line `можно применить динамически: --dynamic=force` when the stage would qualify |
-| `--dynamic=force` | the dynamic apply (`dropin-dynamic.md`): a small stage of common-module and common-form bodies is published as a generation beside the active rows while sessions stay connected; any other stage `требуется штатный config apply: <reasons>` (exit 1); a platform without `mssql.config.apply.dynamic` (8.5.1.1150, 8.3.27.1989) `Параметр `--dynamic=force` ... не поддерживается для платформы ...` (exit 1) |
+| `--dynamic=auto`, `disable`, `prompt` | exclusive apply; `auto` and noninteractive `prompt` add the line `можно применить динамически: --dynamic=force` after a qualifying refusal. Interactive `prompt` may offer cancel, one exclusive retry or an explicit dynamic choice only on a typed pre-write SQL-session refusal and a qualifying stage; see [SQL-guard conditions](dropin-dynamic.md#sql-guard-interactive-fallback). No automatic dynamic fallback or session termination. |
+| `--dynamic=force` | [bounded MSSQL dynamic apply](dropin-dynamic.md): 8.3.27.2214 measured small stages including guarded generation history; 8.5.1.1150 initial five-row existing CommonModule or module-only CommonForm only. Published alongside active rows while sessions stay connected. Other shapes or unsupported exact profiles (e.g. 8.3.27.1989) refuse, exit 1. |
 | `--force`, `-F` | accepted; the own apply raises no warning that needs confirming |
 | `--session-terminate=disable` (default) | with other sessions connected: the refusal below; else the apply |
 | `--session-terminate=force`, `prompt` | with nobody connected: accepted, nothing to end. With sessions connected: `Параметр `--session-terminate=force` команды ... не поддерживается в этой версии ibcmd-rs`, the list of sessions, exit 1 (this version ends no session) |
 | `--session-terminate-message` | accepted, unused |
-| `--extension`, `-e` | not supported (exit 1), as for export and import |
+| `--extension`, `-e` | bounded exclusive MSSQL apply of an existing active extension on exact 8.3.27.2214 and 8.5.1.1150; [registration and admission requirements](../extensions/parity.md#sql-extension-import-and-apply-on-exact-builds). Other routes refuse. |
 | `--pid`, `--remote` (server mode) | not supported (exit 1), as for export and import |
 | `--user`, `--password` | accepted, not needed |
 | a stray argument | ignored, as the platform ignores it |
@@ -122,7 +122,7 @@ Own options (the platform has none of them): `--report=<file>` (the JSON report,
 refusal), `--platform=<version>`, `--settings`, `--db-pwd-env`, `--exclusivity=<sql|assumed>`
 (`sql`, the default: look at the sessions SQL Server shows, needs `VIEW SERVER STATE`; `assumed`:
 the operator answers for it), `--recovery-backup=<file>` and `--i-have-a-backup` (below). `--sqlcmd` is
-refused: the apply runs on the built-in client.
+refused for the main-configuration apply, which runs on the built-in client.
 
 ### The way back before a restructuring
 

@@ -260,15 +260,19 @@ pub(crate) fn preview_selected(
                 .is_some_and(|prefix| nested_metadata_in_scope(context, prefix, options.scopes));
         let contains_scoped_metadata = !resource_in_scope
             && resource.kind == TranslationResourceKind::Metadata
-            && options.format == TranslationSourceFormat::Edt
             && options.domain == Domain::Interface
-            && NESTED_METADATA_SCOPES.iter().any(|&(_, collection)| {
-                let directory = nested_metadata_directory(context, collection);
-                options
-                    .scopes
-                    .iter()
-                    .any(|scope| in_scope(scope, &[&directory]))
-            });
+            && ((options.format == TranslationSourceFormat::Edt
+                && NESTED_METADATA_SCOPES.iter().any(|&(_, collection)| {
+                    let directory = nested_metadata_directory(context, collection);
+                    options
+                        .scopes
+                        .iter()
+                        .any(|scope| in_scope(scope, &[&directory]))
+                }))
+                || (resource.key_prefix.is_none()
+                    && options.scopes.iter().any(|scope| {
+                        in_scope(scope, &[&nested_metadata_directory(context, "Commands")])
+                    })));
         if !resource_in_scope && !contains_scoped_metadata {
             continue;
         }
@@ -295,7 +299,20 @@ pub(crate) fn preview_selected(
             continue;
         }
         match read_fields(file.bytes(), options, resource, resource_in_scope) {
-            Ok(fields) => {
+            Ok((fields, unsupported_commands)) => {
+                for command in unsupported_commands {
+                    for &target in &caption_targets {
+                        let mut diagnostic = file_diagnostic(
+                            owner,
+                            file.path(),
+                            &command,
+                            PreviewStatus::Unsupported,
+                            "object command captions have no verified dictionary address",
+                        );
+                        diagnostic.target_language = Some(target.to_owned());
+                        entries.push(diagnostic);
+                    }
+                }
                 for (key, variants) in fields {
                     for &target in &caption_targets {
                         let mut entry = PreviewEntry {
@@ -586,10 +603,11 @@ fn read_fields(
     options: &PreviewOptions<'_>,
     resource: &TranslationResource,
     resource_in_scope: bool,
-) -> Result<Fields, TemplateProblem> {
+) -> Result<(Fields, Vec<String>), TemplateProblem> {
     let document = XmlReader::from_slice(bytes).map_err(|err| err.to_string())?;
     let root = document.root();
     let mut fields = Fields::new();
+    let mut unsupported_commands = Vec::new();
     match (resource.kind, options.domain) {
         (TranslationResourceKind::Metadata, Domain::Interface) => {
             let properties = metadata_properties(root, options.format)?;
@@ -628,6 +646,15 @@ fn read_fields(
                         )?;
                     }
                 }
+            }
+            if resource.key_prefix.is_none() {
+                unsupported_commands = unsupported_object_command_contexts(
+                    root,
+                    options.format,
+                    resource.dictionary_path.as_str(),
+                    options.scopes,
+                    resource_in_scope,
+                )?;
             }
         }
         (TranslationResourceKind::Metadata, Domain::Model) => {
@@ -683,7 +710,60 @@ fn read_fields(
         }
         _ => (),
     }
-    Ok(fields)
+    Ok((fields, unsupported_commands))
+}
+
+/// Object-command descriptors reside in the owner's metadata in both formats.
+/// Unlike form commands and CommandModule, their caption dictionary address is
+/// not measured. Report the physical owner and logical member without guessing
+/// a translation key or treating empty localized wrappers as actual strings.
+fn unsupported_object_command_contexts(
+    root: &XmlElement,
+    format: TranslationSourceFormat,
+    context: &str,
+    scopes: &[&str],
+    resource_in_scope: bool,
+) -> Result<Vec<String>, String> {
+    let (container, tag, name_tag) = match format {
+        TranslationSourceFormat::Edt => (root, "commands", "name"),
+        TranslationSourceFormat::DesignerXml => {
+            let Some(objects) = child(designer_metadata_object(root)?, "ChildObjects") else {
+                return Ok(Vec::new());
+            };
+            (objects, "Command", "Name")
+        }
+    };
+    let directory = nested_metadata_directory(context, "Commands");
+    let mut result = Vec::new();
+    for command in children(container).filter(|node| node.name().local() == tag) {
+        let properties = match format {
+            TranslationSourceFormat::Edt => command,
+            TranslationSourceFormat::DesignerXml => {
+                let Some(properties) = child(command, "Properties") else {
+                    continue;
+                };
+                properties
+            }
+        };
+        if !children(properties).any(|field| {
+            matches!(
+                canonical_field(field.name().local()),
+                Some("Synonym" | "ToolTip")
+            ) && children(field).next().is_some()
+        }) {
+            continue;
+        }
+        let name = child(properties, name_tag)
+            .map(leaf_text)
+            .transpose()?
+            .filter(|name| !name.is_empty())
+            .ok_or("localized object command has no name")?;
+        let command_context = format!("{directory}/{name}");
+        if resource_in_scope || in_scope(&command_context, scopes) {
+            result.push(command_context);
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn nested_edt_metadata_prefix(element: &XmlElement) -> Result<Option<String>, String> {
