@@ -17,10 +17,11 @@ use std::{
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
     storage::{
         CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageBuildError, StorageEntry,
-        StorageImage, StorageKey, StorageName, StorageOrigin, StoragePatch,
-        StoragePatchPreflightError, StoragePayloads, StorageProvenance,
+        StorageImage, StorageKey, StorageName, StorageOrigin, StoragePatch, StoragePatchBuildError,
+        StoragePatchOperationError, StoragePatchPreflightError, StoragePayloads, StorageProvenance,
     },
 };
 use ibcmd_v8::{
@@ -28,12 +29,15 @@ use ibcmd_v8::{
     format15, format16,
     writer::{
         Format15Document, Format15Element, Format16Document, Format16Element, Format16Payload,
-        make_element_header, write_format15,
+        make_element_header, make_element_header_checked, write_format15,
     },
 };
 
 use crate::{
-    archive::{CfDataState, CfEntryAttributes, CfEntryAttributesError, decode_archive_uniform},
+    archive::{
+        CfArchiveMetadata, CfDataState, CfEntryAttributes, CfEntryAttributesError,
+        decode_archive_uniform, decode_packed_archive_with_policy,
+    },
     payload::{PayloadDecodeError, PayloadDecoder, PayloadEncoding},
     preamble::{
         Format16ArchiveWriterError, PreambleMode, SemanticPreamble, SemanticPreambleEntry,
@@ -155,30 +159,64 @@ pub fn assemble_bootstrap_artifact(
     profile: BootstrapCfProfile,
     limits: ResourceLimits,
 ) -> Result<BootstrapArtifact, BootstrapError> {
+    assemble_bootstrap_artifact_with_policy(
+        patch,
+        profile,
+        limits,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+pub fn assemble_bootstrap_artifact_with_policy(
+    patch: StoragePatch,
+    profile: BootstrapCfProfile,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapArtifact, BootstrapError> {
+    check().map_err(BootstrapError::Storage)?;
     if profile.page_size == 0 {
         return Err(BootstrapError::ZeroPageSize);
     }
-    patch.preflight().map_err(BootstrapError::PatchBlocked)?;
+    if policy == SourceOperationPolicy::Bounded {
+        patch.preflight().map_err(BootstrapError::PatchBlocked)?;
+    } else {
+        patch
+            .preflight_checked(check)
+            .map_err(patch_operation_error)?;
+    }
     if profile.extension && profile.revision != Revision::Format15 {
         return Err(BootstrapError::InvalidPackageLayout {
             reason: "CFE bootstrap requires format15",
         });
     }
-    require_special_entries(&patch, profile.extension)?;
+    require_special_entries(&patch, profile.extension, check)?;
 
     let address_bytes = match profile.revision {
         Revision::Format15 => format15::ELEMENT_ADDRESS_SIZE,
         Revision::Format16 => format16::ELEMENT_ADDRESS_SIZE,
     };
     let origin_profile = profile.storage_profile.clone();
-    let mut decoder = PayloadDecoder::new(limits);
-    let mut entries = Vec::with_capacity(patch.len());
-    for (index, compiled) in patch
-        .into_compiled()
-        .map_err(BootstrapError::PatchBlocked)?
-        .into_iter()
-        .enumerate()
-    {
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    let mut entries = Vec::new();
+    reserve_entries(
+        &mut entries,
+        patch.len(),
+        policy,
+        "CF bootstrap storage image",
+    )?;
+    let compiled = if policy == SourceOperationPolicy::Bounded {
+        patch
+            .into_compiled()
+            .map_err(BootstrapError::PatchBlocked)?
+    } else {
+        patch
+            .into_compiled_checked(check)
+            .map_err(patch_operation_error)?
+    };
+    for (index, compiled) in compiled.into_iter().enumerate() {
+        check().map_err(BootstrapError::Storage)?;
         let (target, payload) = compiled.into_parts();
         let key = target.key().as_str();
         if target.multipart() != MultipartIdentity::single() {
@@ -190,7 +228,7 @@ pub fn assemble_bootstrap_artifact(
             });
         }
         let unpacked = decoder
-            .decode(PayloadEncoding::RawDeflate, payload.bytes())
+            .decode_with_check(PayloadEncoding::RawDeflate, payload.bytes(), check)
             .map_err(|source| BootstrapError::Payload {
                 index,
                 key: key.to_owned(),
@@ -200,16 +238,44 @@ pub fn assemble_bootstrap_artifact(
         let attributes = CfEntryAttributes::new(CfDataState::Present, vec![0; address_bytes])
             .map_err(BootstrapError::Attributes)?
             .encode();
+        let name =
+            StorageName::new_with_policy(key, policy, check).map_err(BootstrapError::Storage)?;
+        let key_name =
+            StorageKey::new_with_policy(key, policy, check).map_err(BootstrapError::Storage)?;
+        let (metadata, payloads, provenance) = if policy == SourceOperationPolicy::Source {
+            (
+                OpaqueStorageMetadata::from_owned_with_policy(
+                    attributes,
+                    make_element_header_checked(key)
+                        .map_err(|error| writer15_error(error, policy))?,
+                    policy,
+                    check,
+                )
+                .map_err(BootstrapError::Storage)?,
+                StoragePayloads::from_owned_packed(payload, unpacked, check)
+                    .map_err(BootstrapError::Storage)?,
+                target
+                    .provenance()
+                    .try_clone_owned(check)
+                    .map_err(BootstrapError::Storage)?,
+            )
+        } else {
+            (
+                OpaqueStorageMetadata::new(attributes, make_element_header(key))
+                    .map_err(BootstrapError::Storage)?,
+                StoragePayloads::new(payload.bytes().to_vec(), unpacked)
+                    .map_err(BootstrapError::Storage)?,
+                target.provenance().clone(),
+            )
+        };
         let entry = StorageEntry::new(
-            StorageName::new(key).map_err(BootstrapError::Storage)?,
-            StorageKey::new(key).map_err(BootstrapError::Storage)?,
+            name,
+            key_name,
             MultipartIdentity::single(),
-            OpaqueStorageMetadata::new(attributes, make_element_header(key))
-                .map_err(BootstrapError::Storage)?,
-            StoragePayloads::new(payload.bytes().to_vec(), unpacked)
-                .map_err(BootstrapError::Storage)?,
+            metadata,
+            payloads,
             CompressionKind::raw_deflate(),
-            StorageOrigin::new(origin_profile.clone(), target.provenance().clone()),
+            StorageOrigin::new(origin_profile.clone(), provenance),
         )
         .map_err(BootstrapError::Storage)?;
         entries.push(entry);
@@ -217,23 +283,40 @@ pub fn assemble_bootstrap_artifact(
     // The image holds packed and unpacked payloads of every entry; its
     // budget follows what it holds (an ERP-sized tree passes the 512 MiB
     // floor) instead of refusing a tree the patch already accepted.
-    let retained: usize = entries
-        .iter()
-        .map(|entry| {
-            entry.payloads().packed().bytes().len() + entry.payloads().unpacked().bytes().len()
-        })
-        .sum();
-    let image = StorageImage::with_retained_byte_limit(entries, retained.saturating_mul(2))
-        .map_err(BootstrapError::Storage)?;
+    let image = if policy == SourceOperationPolicy::Source {
+        StorageImage::from_owned_entries(entries, check).map_err(BootstrapError::Storage)?
+    } else {
+        let retained: usize = entries
+            .iter()
+            .map(|entry| {
+                entry.payloads().packed().bytes().len() + entry.payloads().unpacked().bytes().len()
+            })
+            .sum();
+        StorageImage::with_retained_byte_limit(entries, retained.saturating_mul(2))
+            .map_err(BootstrapError::Storage)?
+    };
+    check().map_err(BootstrapError::Storage)?;
     Ok(BootstrapArtifact { profile, image })
 }
 
-fn require_special_entries(patch: &StoragePatch, extension: bool) -> Result<(), BootstrapError> {
+fn require_special_entries(
+    patch: &StoragePatch,
+    extension: bool,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), BootstrapError> {
+    let mut present = [false; 4];
+    let names = ["root", "version", "versions", "configinfo"];
+    for entry in patch.entries() {
+        check().map_err(BootstrapError::Storage)?;
+        for (name, has) in names.iter().zip(&mut present) {
+            *has |= entry.target().key().as_str() == *name;
+        }
+    }
     let has = |name: &str| {
-        patch
-            .entries()
+        names
             .iter()
-            .any(|entry| entry.target().key().as_str() == name)
+            .zip(present)
+            .any(|(key, found)| *key == name && found)
     };
     if extension && REQUIRED_SPECIAL_ENTRIES.iter().any(|name| has(name))
         || !extension && has("configinfo")
@@ -248,13 +331,35 @@ fn require_special_entries(patch: &StoragePatch, extension: bool) -> Result<(), 
         &REQUIRED_SPECIAL_ENTRIES
     };
     for &required in required_entries {
-        if !patch
-            .entries()
-            .iter()
-            .any(|entry| entry.target().key().as_str() == required)
-        {
+        if !has(required) {
             return Err(BootstrapError::MissingSpecialEntry { key: required });
         }
+    }
+    Ok(())
+}
+
+fn patch_operation_error(error: StoragePatchOperationError) -> BootstrapError {
+    match error {
+        StoragePatchOperationError::Blocked(error) => BootstrapError::PatchBlocked(error),
+        StoragePatchOperationError::Build(error) => BootstrapError::PatchBuild(error),
+    }
+}
+
+fn reserve_entries<T>(
+    entries: &mut Vec<T>,
+    count: usize,
+    policy: SourceOperationPolicy,
+    resource: &'static str,
+) -> Result<(), BootstrapError> {
+    if policy == SourceOperationPolicy::Source {
+        entries.try_reserve_exact(count).map_err(|error| {
+            BootstrapError::Storage(StorageBuildError::AllocationFailed {
+                resource,
+                reason: error.to_string(),
+            })
+        })?;
+    } else {
+        entries.reserve_exact(count);
     }
     Ok(())
 }
@@ -264,25 +369,43 @@ pub fn write_bootstrap_artifact<W: Write>(
     target: &mut W,
     artifact: &BootstrapArtifact,
 ) -> Result<CfWriteReport, BootstrapError> {
+    write_bootstrap_artifact_with_policy(
+        target,
+        artifact,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+pub fn write_bootstrap_artifact_with_policy<W: Write>(
+    target: &mut W,
+    artifact: &BootstrapArtifact,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfWriteReport, BootstrapError> {
+    check().map_err(BootstrapError::Storage)?;
     match artifact.profile.revision {
         Revision::Format15 => {
-            let mut document = Format15Document::new(
-                artifact.profile.storage_version,
-                artifact
-                    .image
-                    .entries()
-                    .iter()
-                    .map(|entry| {
-                        Format15Element::preserved(
-                            entry.raw_header().to_vec(),
-                            Some(entry.packed_payload().to_vec()),
-                        )
-                    })
-                    .collect(),
-            );
+            let mut elements = Vec::new();
+            reserve_entries(
+                &mut elements,
+                artifact.image.entries().len(),
+                policy,
+                "Format15 bootstrap elements",
+            )?;
+            for entry in artifact.image.entries() {
+                elements.push(Format15Element::preserved(
+                    copy_bytes(entry.raw_header(), policy, check)?,
+                    Some(copy_bytes(entry.packed_payload(), policy, check)?),
+                ));
+            }
+            let mut document = Format15Document::new(artifact.profile.storage_version, elements);
             document.page_size = artifact.profile.page_size;
             document.reserved = artifact.profile.reserved;
-            let report = write_format15(target, &document).map_err(BootstrapError::Format15)?;
+            let report = with_checked_write(target, policy, check, |mut target| {
+                write_format15(&mut target, &document)
+                    .map_err(|error| writer15_error(error, policy))
+            })?;
             Ok(CfWriteReport {
                 revision: Revision::Format15,
                 bytes_written: report.bytes_written,
@@ -299,25 +422,30 @@ pub fn write_bootstrap_artifact<W: Write>(
             );
             preamble.page_size = format15::DEFAULT_PAGE_SIZE;
             preamble.reserved = artifact.profile.reserved;
-            let mut document = Format16Document::new(
-                artifact.profile.storage_version,
-                artifact
-                    .image
-                    .entries()
-                    .iter()
-                    .map(|entry| {
-                        Format16Element::preserved(
-                            entry.raw_header().to_vec(),
-                            Some(Format16Payload::from_bytes(entry.packed_payload())),
-                        )
-                    })
-                    .collect(),
-            );
+            let mut elements = Vec::new();
+            reserve_entries(
+                &mut elements,
+                artifact.image.entries().len(),
+                policy,
+                "Format16 bootstrap elements",
+            )?;
+            for entry in artifact.image.entries() {
+                elements.push(Format16Element::preserved(
+                    copy_bytes(entry.raw_header(), policy, check)?,
+                    Some(Format16Payload::from_bytes(entry.packed_payload())),
+                ));
+            }
+            let mut document = Format16Document::new(artifact.profile.storage_version, elements);
             document.page_size = artifact.profile.page_size;
             document.reserved = artifact.profile.reserved;
-            let report =
-                write_format16_archive(target, &PreambleMode::generate(preamble), &mut document)
-                    .map_err(BootstrapError::Format16)?;
+            let report = with_checked_write(target, policy, check, |mut target| {
+                write_format16_archive(
+                    &mut target,
+                    &PreambleMode::generate(preamble),
+                    &mut document,
+                )
+                .map_err(|error| writer16_error(error, policy))
+            })?;
             Ok(CfWriteReport {
                 revision: Revision::Format16,
                 bytes_written: report.bytes_written(),
@@ -325,6 +453,122 @@ pub fn write_bootstrap_artifact<W: Write>(
             })
         }
     }
+}
+
+fn copy_bytes(
+    bytes: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, BootstrapError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(bytes.to_vec());
+    }
+    check().map_err(BootstrapError::Storage)?;
+    let mut result = Vec::new();
+    reserve_entries(
+        &mut result,
+        bytes.len(),
+        policy,
+        "CF bootstrap writer buffer",
+    )?;
+    for chunk in bytes.chunks(8192) {
+        check().map_err(BootstrapError::Storage)?;
+        result.extend_from_slice(chunk);
+    }
+    Ok(result)
+}
+
+fn writer_allocation(resource: &'static str, reason: String) -> BootstrapError {
+    BootstrapError::Storage(StorageBuildError::AllocationFailed { resource, reason })
+}
+
+fn writer15_error(
+    error: ibcmd_v8::writer::WriterError,
+    policy: SourceOperationPolicy,
+) -> BootstrapError {
+    if policy == SourceOperationPolicy::Source
+        && matches!(
+            &error,
+            ibcmd_v8::writer::WriterError::Io {
+                kind: std::io::ErrorKind::OutOfMemory,
+                ..
+            }
+        )
+    {
+        writer_allocation("Format15 bootstrap writer", error.to_string())
+    } else {
+        BootstrapError::Format15(error)
+    }
+}
+fn writer16_error(
+    error: Format16ArchiveWriterError,
+    policy: SourceOperationPolicy,
+) -> BootstrapError {
+    if policy == SourceOperationPolicy::Source
+        && matches!(
+            &error,
+            Format16ArchiveWriterError::Primary(ibcmd_v8::writer::Format16WriterError::Io {
+                kind: std::io::ErrorKind::OutOfMemory,
+                ..
+            }) | Format16ArchiveWriterError::Preamble(crate::preamble::PreambleError::Writer(
+                ibcmd_v8::writer::WriterError::Io {
+                    kind: std::io::ErrorKind::OutOfMemory,
+                    ..
+                }
+            )) | Format16ArchiveWriterError::Output {
+                kind: std::io::ErrorKind::OutOfMemory
+            }
+        )
+    {
+        writer_allocation("Format16 bootstrap writer", error.to_string())
+    } else {
+        BootstrapError::Format16(error)
+    }
+}
+
+struct CheckedWriter<'a, W> {
+    target: &'a mut W,
+    check: &'a mut dyn FnMut() -> Result<(), StorageBuildError>,
+    failure: Option<StorageBuildError>,
+}
+impl<W: Write> Write for CheckedWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.failure.is_none() {
+            self.failure = (self.check)().err();
+        }
+        if self.failure.is_some() {
+            // Never return Interrupted here: Write::write_all retries that
+            // kind. The first typed cause is latched and recovered below.
+            return Err(std::io::Error::other("checked bootstrap write refused"));
+        }
+        self.target.write(&bytes[..bytes.len().min(8192)])
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.target.flush()
+    }
+}
+
+fn with_checked_write<W: Write, T>(
+    target: &mut W,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    write: impl FnOnce(&mut dyn Write) -> Result<T, BootstrapError>,
+) -> Result<T, BootstrapError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return write(target);
+    }
+    let mut writer = CheckedWriter {
+        target,
+        check,
+        failure: None,
+    };
+    let result = write(&mut writer);
+    if let Some(error) = writer.failure {
+        return Err(BootstrapError::Storage(error));
+    }
+    let value = result?;
+    (writer.check)().map_err(BootstrapError::Storage)?;
+    Ok(value)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -349,20 +593,7 @@ pub fn validate_bootstrap_artifact<R: Read + Seek>(
         PayloadEncoding::RawDeflate,
     )
     .map_err(BootstrapError::Reopen)?;
-    if archive.metadata().revision() != artifact.profile.revision {
-        return Err(BootstrapError::LayoutMismatch { field: "revision" });
-    }
-    if archive.metadata().page_size() != artifact.profile.page_size {
-        return Err(BootstrapError::LayoutMismatch { field: "page_size" });
-    }
-    if archive.metadata().storage_version() != artifact.profile.storage_version {
-        return Err(BootstrapError::LayoutMismatch {
-            field: "storage_version",
-        });
-    }
-    if archive.metadata().reserved() != artifact.profile.reserved {
-        return Err(BootstrapError::LayoutMismatch { field: "reserved" });
-    }
+    validate_layout(archive.metadata(), &artifact.profile)?;
     let actual = archive.image().entries();
     let expected = artifact.image.entries();
     if actual.len() != expected.len() {
@@ -401,6 +632,114 @@ pub fn validate_bootstrap_artifact<R: Read + Seek>(
     })
 }
 
+fn validate_layout(
+    metadata: &CfArchiveMetadata,
+    profile: &BootstrapCfProfile,
+) -> Result<(), BootstrapError> {
+    if metadata.revision() != profile.revision {
+        return Err(BootstrapError::LayoutMismatch { field: "revision" });
+    }
+    if metadata.page_size() != profile.page_size {
+        return Err(BootstrapError::LayoutMismatch { field: "page_size" });
+    }
+    if metadata.storage_version() != profile.storage_version {
+        return Err(BootstrapError::LayoutMismatch {
+            field: "storage_version",
+        });
+    }
+    if metadata.reserved() != profile.reserved {
+        return Err(BootstrapError::LayoutMismatch { field: "reserved" });
+    }
+    Ok(())
+}
+
+/// Source reopen compares the packed archive and one completely decoded row
+/// at a time. It does not construct another complete unpacked StorageImage.
+pub fn validate_bootstrap_artifact_with_policy<R: Read + Seek>(
+    source: R,
+    artifact: &BootstrapArtifact,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BootstrapValidationReport, BootstrapError> {
+    check().map_err(BootstrapError::Storage)?;
+    if policy == SourceOperationPolicy::Bounded {
+        return validate_bootstrap_artifact(source, artifact, limits);
+    }
+    let archive = decode_packed_archive_with_policy(
+        source,
+        limits,
+        artifact.profile.storage_profile.clone(),
+        policy,
+        check,
+    )
+    .map_err(BootstrapError::Reopen)?;
+    validate_layout(archive.metadata(), &artifact.profile)?;
+    let actual = archive.entries();
+    let expected = artifact.image.entries();
+    if actual.len() != expected.len() {
+        return Err(BootstrapError::EntryCountMismatch {
+            expected: expected.len(),
+            actual: actual.len(),
+        });
+    }
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+        check().map_err(BootstrapError::Storage)?;
+        let key = expected.logical_key().as_str();
+        if actual.name() != key {
+            return Err(BootstrapError::EntryMismatch {
+                index,
+                key: key.to_owned(),
+                field: "logical_key",
+            });
+        }
+        let decoded = decoder
+            .decode_with_check(PayloadEncoding::RawDeflate, actual.payload(), check)
+            .map_err(|source| BootstrapError::Payload {
+                index,
+                key: key.to_owned(),
+                source,
+            })?;
+        if !equal_checked(actual.payload(), expected.packed_payload(), check)? {
+            return Err(BootstrapError::EntryMismatch {
+                index,
+                key: key.to_owned(),
+                field: "packed_payload",
+            });
+        }
+        if !equal_checked(decoded.bytes(), expected.unpacked_payload(), check)? {
+            return Err(BootstrapError::EntryMismatch {
+                index,
+                key: key.to_owned(),
+                field: "unpacked_payload",
+            });
+        }
+    }
+    check().map_err(BootstrapError::Storage)?;
+    Ok(BootstrapValidationReport {
+        revision: artifact.profile.revision,
+        entries_validated: expected.len(),
+    })
+}
+
+fn equal_checked(
+    actual: &[u8],
+    expected: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<bool, BootstrapError> {
+    if actual.len() != expected.len() {
+        return Ok(false);
+    }
+    for (a, b) in actual.chunks(8192).zip(expected.chunks(8192)) {
+        check().map_err(BootstrapError::Storage)?;
+        if a != b {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AtomicBootstrapReport {
     pub write: CfWriteReport,
@@ -416,9 +755,28 @@ pub fn publish_bootstrap_patch_new(
     destination: impl AsRef<Path>,
     limits: ResourceLimits,
 ) -> Result<AtomicBootstrapReport, BootstrapError> {
+    publish_bootstrap_patch_new_with_policy(
+        patch,
+        profile,
+        destination,
+        limits,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+pub fn publish_bootstrap_patch_new_with_policy(
+    patch: StoragePatch,
+    profile: BootstrapCfProfile,
+    destination: impl AsRef<Path>,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<AtomicBootstrapReport, BootstrapError> {
     // Crucially, complete patch/payload preflight happens before even looking
     // for a temporary output name.
-    let artifact = assemble_bootstrap_artifact(patch, profile, limits)?;
+    let artifact = assemble_bootstrap_artifact_with_policy(patch, profile, limits, policy, check)?;
+    check().map_err(BootstrapError::Storage)?;
     let destination = destination.as_ref();
     destination_absent(destination)?;
     let filename = destination
@@ -432,7 +790,8 @@ pub fn publish_bootstrap_patch_new(
     let (temporary_path, mut temporary) = create_temporary(parent, filename)?;
     let mut guard = TemporaryGuard::new(temporary_path.clone());
 
-    let write = write_bootstrap_artifact(&mut temporary, &artifact)?;
+    let write = write_bootstrap_artifact_with_policy(&mut temporary, &artifact, policy, check)?;
+    check().map_err(BootstrapError::Storage)?;
     temporary
         .flush()
         .map_err(|error| atomic_io("flush temporary output", error))?;
@@ -447,13 +806,17 @@ pub fn publish_bootstrap_patch_new(
 
     let reopened =
         File::open(&temporary_path).map_err(|error| atomic_io("reopen temporary output", error))?;
-    let validation = validate_bootstrap_artifact(reopened, &artifact, limits)?;
+    let validation =
+        validate_bootstrap_artifact_with_policy(reopened, &artifact, limits, policy, check)?;
     if write.bytes_written != published_bytes {
         return Err(BootstrapError::LayoutMismatch {
             field: "reported_output_length",
         });
     }
 
+    // Publication is the commit point. No cancellation error is emitted
+    // after this irreversible, no-clobber link has succeeded.
+    check().map_err(BootstrapError::Storage)?;
     match fs::hard_link(&temporary_path, destination) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -539,6 +902,7 @@ pub enum BootstrapError {
         reason: &'static str,
     },
     PatchBlocked(StoragePatchPreflightError),
+    PatchBuild(StoragePatchBuildError),
     MissingSpecialEntry {
         key: &'static str,
     },
@@ -587,6 +951,9 @@ impl fmt::Display for BootstrapError {
                 write!(formatter, "invalid bootstrap package layout: {reason}")
             }
             Self::PatchBlocked(source) => write!(formatter, "bootstrap patch is blocked: {source}"),
+            Self::PatchBuild(source) => {
+                write!(formatter, "bootstrap patch processing failed: {source}")
+            }
             Self::MissingSpecialEntry { key } => {
                 write!(formatter, "bootstrap patch has no required `{key}` entry")
             }
@@ -640,6 +1007,7 @@ impl Error for BootstrapError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::PatchBlocked(source) => Some(source),
+            Self::PatchBuild(source) => Some(source),
             Self::Payload { source, .. } => Some(source),
             Self::Attributes(source) => Some(source),
             Self::Storage(source) => Some(source),
@@ -832,6 +1200,149 @@ mod tests {
                     REQUIRED_SPECIAL_ENTRIES
                 );
             }
+        }
+    }
+
+    #[test]
+    fn source_bootstrap_retains_exact_bytes_under_tiny_compatibility_limits() {
+        let tiny = ResourceLimits::new(1, 1, 1, 1, 1).unwrap();
+        for revision in [Revision::Format15, Revision::Format16] {
+            assert!(
+                assemble_bootstrap_artifact(compiled_patch(), profile(revision), tiny).is_err()
+            );
+            let bounded = assemble_bootstrap_artifact(
+                compiled_patch(),
+                profile(revision),
+                ResourceLimits::default(),
+            )
+            .unwrap();
+            let source = assemble_bootstrap_artifact_with_policy(
+                compiled_patch(),
+                profile(revision),
+                tiny,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let mut bounded_bytes = Vec::new();
+            write_bootstrap_artifact(&mut bounded_bytes, &bounded).unwrap();
+            let mut source_bytes = Vec::new();
+            write_bootstrap_artifact_with_policy(
+                &mut source_bytes,
+                &source,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(source_bytes, bounded_bytes);
+            let validation = validate_bootstrap_artifact_with_policy(
+                Cursor::new(&source_bytes),
+                &source,
+                tiny,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(validation.entries_validated, 4);
+            assert!(
+                validate_bootstrap_artifact(Cursor::new(&source_bytes), &source, tiny).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn source_writer16_preserves_typed_allocation_errors_at_every_writer_boundary() {
+        use crate::preamble::PreambleError;
+        use ibcmd_v8::writer::{Format16WriterError, WriterError};
+        use std::io::ErrorKind;
+
+        // Construct exact reachable writer errors, not a physical OOM. The
+        // normal semantic preamble uses the fallible Format15 writer too.
+        for error in [
+            Format16ArchiveWriterError::Primary(Format16WriterError::Io {
+                operation: "reserve primary plan",
+                kind: ErrorKind::OutOfMemory,
+            }),
+            Format16ArchiveWriterError::Preamble(PreambleError::Writer(WriterError::Io {
+                operation: "reserve semantic preamble",
+                kind: ErrorKind::OutOfMemory,
+            })),
+            Format16ArchiveWriterError::Output {
+                kind: ErrorKind::OutOfMemory,
+            },
+        ] {
+            let cause = error.to_string();
+            let source = writer16_error(error.clone(), SourceOperationPolicy::Source);
+            assert!(
+                matches!(source,
+                BootstrapError::Storage(StorageBuildError::AllocationFailed { resource: "Format16 bootstrap writer", reason }) if reason == cause),
+                "Source did not preserve typed allocation cause: {cause}"
+            );
+            let bounded = writer16_error(error.clone(), SourceOperationPolicy::Bounded);
+            assert!(matches!(bounded, BootstrapError::Format16(actual) if actual == error));
+        }
+        for error in [
+            Format16ArchiveWriterError::Preamble(PreambleError::Writer(WriterError::Io {
+                operation: "preamble write",
+                kind: ErrorKind::PermissionDenied,
+            })),
+            Format16ArchiveWriterError::Primary(Format16WriterError::Io {
+                operation: "primary write",
+                kind: ErrorKind::WriteZero,
+            }),
+            Format16ArchiveWriterError::Output {
+                kind: ErrorKind::InvalidData,
+            },
+            Format16ArchiveWriterError::Preamble(PreambleError::GeneratedTooLarge {
+                actual: 11,
+                maximum: 10,
+            }),
+            Format16ArchiveWriterError::ArtifactSizeOverflow,
+        ] {
+            for policy in [
+                SourceOperationPolicy::Bounded,
+                SourceOperationPolicy::Source,
+            ] {
+                assert!(
+                    matches!(writer16_error(error.clone(), policy), BootstrapError::Format16(actual) if actual == error)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_bootstrap_typed_write_interruption_does_not_publish_or_leave_temporary_file() {
+        for revision in [Revision::Format15, Revision::Format16] {
+            let temp = TempDirectory::new("source-cancel");
+            let destination = temp.0.join("configuration.cf");
+            let error = publish_bootstrap_patch_new_with_policy(
+                compiled_patch(),
+                profile(revision),
+                &destination,
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || {
+                    // Wait until the actual staged writer has published at least
+                    // one byte, rather than cancelling before any temporary file.
+                    if fs::read_dir(&temp.0)
+                        .unwrap()
+                        .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+                    {
+                        Err(StorageBuildError::Interrupted(
+                            "staged source write test".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                BootstrapError::Storage(StorageBuildError::Interrupted(_))
+            ));
+            assert!(!destination.exists());
+            assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
         }
     }
 

@@ -145,6 +145,58 @@ quotas are removed. Compression/profile identifiers and the unclassified
 vendor adaptation, generated schema JSON, dependency, native fallback, new
 resource cap or speculative replacement solver is part of B.
 
+## B2.1: ordinary standalone configuration bootstrap
+
+The first concrete public B2 scope is the existing ordinary configuration
+`cf bootstrap <source-dir> <output.cf>` branch, not the separate `--base-free`
+stage compiler, external package, extension, database or overlay path. The
+existing compiler already admits clean-room Configuration/CommonModule XML
+and a module body. Keep that exact admission/profile/language selection and
+storage inventory, not a newly constructed substitute graph or fallback to
+the base-free compiler.
+
+* Add explicit policy/checked ordinary source-tree intake, safe `SourcePath`,
+  owned `SourceEntry` and `SourceTree` construction/validation variants. Share
+  admission, sorting, case-folded file/parent and UUID conflict semantics.
+  Keep compatibility constructors/readers, strict external intake and output
+  tree writers bounded. Source uses actual counts/bytes and checked reservations,
+  cooperative checks, the real filesystem's representation and existing path
+  safety. Avoid an unbounded recursive filesystem descent; preserve ordinary
+  ignored-directory semantics and reject redirection. XML parser/semantic
+  model internals and immutable Arc metadata remain separately classified.
+* Carry the explicit policy into `compile_bootstrap_source_tree_with_policy`,
+  including its internal source-tree validation and retention-budget selection.
+  Existing A family/body codecs, ownership, semantic validation and physical
+  profile selection are unchanged.
+* Add explicit policy/checked bootstrap CF assembly, writer and publication
+  variants. Source uses checked patch preflight/consumption, existing complete
+  raw-DEFLATE decoder with Source accounting, owned payload/image construction,
+  and checked writer buffer copies. Reopen the exact existing V8 container
+  through the Source reader and shared complete decoder before publishing.
+  Verify every ordered record name, packed and unpacked bytes, and the physical
+  layout fields currently verified. No alternate codec or larger fixed limits.
+  Keep the existing Format15 and Format16 writers/layouts, no-override publication
+  and temporary guard. Check cancellations before irreversible final publication
+  and through reads/writes/validation, preserving typed resource causes.
+* Select Source only in the ordinary root configuration branch and bridge the
+  existing cancellation flag. This does not change `--base-free`, CFE/EPF/ERF,
+  normal File/SQL import/staging, CF overlay/load, export or EDT conversion.
+
+RED/GREEN: the real CLI in an empty PATH first bootstraps the existing tiny
+CommonModule fixture successfully. Its exact module file is replaced with
+32 MiB+1 bytes of valid BOM-prefixed comments-only UTF-8 BSL generated at runtime.
+The old explicit reader refuses that size; the old public command must fail at
+the reader quota. The candidate succeeds with both CF revisions and the same
+six-record inventory; independent StreamingReader, complete raw-DEFLATE and
+inner V8 `text` readback prove exact original bytes and digest. Verify a later
+unconsumed source refusal retains previous artifact/input, no output or temp
+file remains, and no platform tool or database is consulted. Explicit bounded
+API refusal, typed checked cancellation and writer/reopen failures are additional
+controls. This is not proof of all remaining arbitrary semantic-model, writer
+or backend allocation frontiers.
+
+Measured component receipt: [ordinary bootstrap Source policy](evidence/public-ordinary-bootstrap-source-policy.md).
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index

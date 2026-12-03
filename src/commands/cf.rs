@@ -15,7 +15,9 @@ use std::{
 
 use ibcmd_cf::{
     archive::{decode_archive_uniform, decode_packed_archive},
-    bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new},
+    bootstrap::{
+        BootstrapCfProfile, publish_bootstrap_patch_new, publish_bootstrap_patch_new_with_policy,
+    },
     overlay::{OverlayCodec, OverlayReport, PublishOverlayError, publish_overlay_new},
     payload::{PayloadDecoder, PayloadEncoding, decode_payload},
 };
@@ -23,9 +25,10 @@ use ibcmd_core::{
     artifact::{ProfileId, StorageProfileId},
     family::FamilyId,
     limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
     storage::{
-        MultipartIdentity, Sha256Digest, StorageEntry, StorageKey, StoragePatchTarget,
-        StorageProvenance,
+        MultipartIdentity, Sha256Digest, StorageBuildError, StorageEntry, StorageKey,
+        StoragePatchTarget, StorageProvenance,
     },
     version::XmlDialect,
 };
@@ -43,7 +46,7 @@ use crate::{
     commands::platform::PlatformFlag,
     compiler::{
         CompileAxes, CompileRequest, PrepackedSource, SourcePayload,
-        bootstrap::{BootstrapCompileError, compile_bootstrap_source_tree},
+        bootstrap::{BootstrapCompileError, compile_bootstrap_source_tree_with_policy},
         overlay::compile_overlay_with_retained_budget,
     },
     module_blob::{
@@ -803,26 +806,40 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         };
         return bootstrap_base_free(args, storage_profile);
     }
-    let tree = ibcmd_xml::source_tree::read_source_tree(&args.source_dir).map_err(|source| {
-        bootstrap_failure(
-            &args,
-            "source_tree_invalid",
-            format!(
-                "failed to read source tree `{}`: {source}",
-                args.source_dir.display()
-            ),
-        )
-    })?;
-    let source_bytes = tree
-        .entries()
-        .iter()
-        .map(|entry| entry.bytes().len())
-        .sum::<usize>();
-    let limits = limits_for_len(source_bytes)
+    // Ordinary authored configuration bootstrap selects the normal Source
+    // policy explicitly. The distinct stage/extension/external routes above
+    // retain their own admission and compatibility policy.
+    let policy = SourceOperationPolicy::Source;
+    let mut check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    let tree =
+        ibcmd_xml::source_tree::read_source_tree_with_policy(&args.source_dir, policy, &mut check)
+            .map_err(|source| {
+                bootstrap_failure_with_resource(
+                    &args,
+                    "source_tree_invalid",
+                    format!(
+                        "failed to read source tree `{}`: {source}",
+                        args.source_dir.display()
+                    ),
+                    &source,
+                )
+            })?;
+    // Retain validation of an explicit malformed operator override, but do
+    // not turn it or the source length into a fixed Source resource ceiling.
+    memory_budget_override()
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+    let limits = ResourceLimits::default();
     let axes = args.source_version.version_axes();
-    let compilation = compile_bootstrap_source_tree(&tree, axes.xml_dialect().clone(), target)
-        .map_err(|source| bootstrap_compile_failure(&args, &source))?;
+    let compilation = compile_bootstrap_source_tree_with_policy(
+        &tree,
+        axes.xml_dialect().clone(),
+        target,
+        policy,
+        &mut check,
+    )
+    .map_err(|source| bootstrap_compile_failure(&args, &source))?;
     let source_files = compilation.source_files();
     let metadata_files = compilation.metadata_files();
     let asset_files = compilation.asset_files();
@@ -841,15 +858,22 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let publication =
-        publish_bootstrap_patch_new(compilation.into_patch(), cf_profile, &args.output, limits)
-            .map_err(|source| {
-                bootstrap_failure(
-                    &args,
-                    "bootstrap_publish_failed",
-                    format!("failed to publish bootstrap CF: {source}"),
-                )
-            })?;
+    let publication = publish_bootstrap_patch_new_with_policy(
+        compilation.into_patch(),
+        cf_profile,
+        &args.output,
+        limits,
+        policy,
+        &mut check,
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "bootstrap_publish_failed",
+            format!("failed to publish bootstrap CF: {source}"),
+            &source,
+        )
+    })?;
 
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -1121,6 +1145,32 @@ fn bootstrap_failure(
     bootstrap_failure_many(args, vec![diagnostic(code, message)])
 }
 
+fn bootstrap_failure_with_resource(
+    args: &CfBootstrapArgs,
+    code: &'static str,
+    message: String,
+    error: &(dyn Error + 'static),
+) -> CfCommandError {
+    let mut diagnostics = vec![diagnostic(code, message)];
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(storage) = error.downcast_ref::<StorageBuildError>() {
+            let detail = match storage {
+                StorageBuildError::Interrupted(_) => Some("operation_interrupted"),
+                StorageBuildError::AllocationFailed { .. }
+                | StorageBuildError::RetainedByteCountOverflow => Some("resource_exhausted"),
+                _ => None,
+            };
+            if let Some(detail) = detail {
+                diagnostics.push(diagnostic(detail, storage.to_string()));
+                break;
+            }
+        }
+        cause = error.source();
+    }
+    bootstrap_failure_many(args, diagnostics)
+}
+
 /// Renders a [`BootstrapCompileError`] as two report entries: the stable
 /// `bootstrap_compile_failed` umbrella every consumer already keys on, followed
 /// by the typed record naming the structural rule that rejected the tree, the
@@ -1131,6 +1181,16 @@ fn bootstrap_compile_failure(
     args: &CfBootstrapArgs,
     error: &BootstrapCompileError,
 ) -> CfCommandError {
+    if matches!(error, BootstrapCompileError::Operation(_)) {
+        // A real resource/interruption refusal is not a reason to switch
+        // compiler routes. Preserve its exact typed diagnostic.
+        return bootstrap_failure_with_resource(
+            args,
+            "bootstrap_compile_failed",
+            format!("source tree cannot be bootstrapped: {error}"),
+            error,
+        );
+    }
     bootstrap_failure_many(
         args,
         vec![

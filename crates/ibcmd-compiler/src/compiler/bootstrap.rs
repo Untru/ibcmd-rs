@@ -516,8 +516,8 @@ pub fn compile_extension_module_overlay_with_policy(
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<BootstrapCompilation, BootstrapCompileError> {
     check().map_err(resource_error)?;
-    tree.validate()
-        .map_err(|source| BootstrapCompileError::SourceTree(source.to_string()))?;
+    tree.validate_with_policy(policy, check)
+        .map_err(source_tree_error)?;
     let storage_profile = target_profile
         .storage_profile
         .as_ref()
@@ -617,7 +617,7 @@ pub fn compile_extension_module_overlay_with_policy(
         insert_compiled(&mut compiled, entry, check)?;
     }
 
-    let patch_retained_budget = source_retained_budget(tree)?;
+    let patch_retained_budget = source_retained_budget(tree, policy)?;
     let patch = build_patch(
         sorted_compiled(compiled, check)?,
         patch_retained_budget,
@@ -674,8 +674,8 @@ fn compile_source_tree_mode(
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<BootstrapCompilation, BootstrapCompileError> {
     check().map_err(resource_error)?;
-    tree.validate()
-        .map_err(|source| BootstrapCompileError::SourceTree(source.to_string()))?;
+    tree.validate_with_policy(policy, check)
+        .map_err(source_tree_error)?;
     let platform_build = target_profile
         .platform_build
         .as_ref()
@@ -1117,7 +1117,7 @@ fn compile_source_tree_mode(
     // source tree that produced it, which this function already holds, instead
     // of a fixed constant that has no way to know how large the input was. The
     // constant remains the floor, so small trees behave exactly as before.
-    let patch_retained_budget = source_retained_budget(tree)?;
+    let patch_retained_budget = source_retained_budget(tree, policy)?;
     let without_versions = build_patch(
         sorted_compiled(compiled, check)?,
         patch_retained_budget,
@@ -1283,7 +1283,22 @@ fn resource_error(error: StorageBuildError) -> BootstrapCompileError {
     }
 }
 
-fn source_retained_budget(tree: &SourceTree) -> Result<usize, BootstrapCompileError> {
+fn source_tree_error(source: ibcmd_xml::source_tree::SourceTreeError) -> BootstrapCompileError {
+    match source {
+        ibcmd_xml::source_tree::SourceTreeError::Resource(error) => resource_error(error),
+        other => BootstrapCompileError::SourceTree(other.to_string()),
+    }
+}
+
+fn source_retained_budget(
+    tree: &SourceTree,
+    policy: SourceOperationPolicy,
+) -> Result<usize, BootstrapCompileError> {
+    if policy == SourceOperationPolicy::Source {
+        // Source already performed actual checked tree validation; its image
+        // construction does not consume a compatibility retention budget.
+        return Ok(0);
+    }
     let bytes = tree.entries().iter().try_fold(0_usize, |total, entry| {
         total
             .checked_add(entry.bytes().len())

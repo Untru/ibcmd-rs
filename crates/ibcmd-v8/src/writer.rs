@@ -162,9 +162,31 @@ pub fn format15_serialized_len(document: &Format15Document) -> Result<u64, Write
 #[must_use]
 pub fn make_element_header(name: &str) -> Vec<u8> {
     let mut header = vec![0; format15::ELEMENT_HEADER_PREFIX_SIZE];
+    append_element_header_name(&mut header, name);
+    header
+}
+
+/// Constructs the same logical element header with fallible allocation.
+pub fn make_element_header_checked(name: &str) -> Result<Vec<u8>, WriterError> {
+    let length = name
+        .encode_utf16()
+        .count()
+        .checked_mul(2)
+        .and_then(|size| size.checked_add(format15::ELEMENT_HEADER_PREFIX_SIZE + 4))
+        .ok_or(WriterError::LogicalSizeOverflow {
+            kind: "element header",
+            size: usize::MAX,
+        })?;
+    let mut header = Vec::new();
+    reserve_format15(&mut header, length, "reserve element header")?;
+    header.resize(format15::ELEMENT_HEADER_PREFIX_SIZE, 0);
+    append_element_header_name(&mut header, name);
+    Ok(header)
+}
+
+fn append_element_header_name(header: &mut Vec<u8>, name: &str) {
     header.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
     header.extend_from_slice(&[0; 4]);
-    header
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -566,7 +588,20 @@ fn write_u32(target: &mut Vec<u8>, value: u32) {
 /// into one aggregate allocation by the writer.
 pub struct Format16Payload<'a> {
     length: u64,
-    reader: Box<dyn Read + 'a>,
+    reader: Format16PayloadReader<'a>,
+}
+
+enum Format16PayloadReader<'a> {
+    Bytes(Cursor<&'a [u8]>),
+    Reader(Box<dyn Read + 'a>),
+}
+impl Read for Format16PayloadReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Bytes(reader) => reader.read(output),
+            Self::Reader(reader) => reader.read(output),
+        }
+    }
 }
 
 impl fmt::Debug for Format16Payload<'_> {
@@ -583,7 +618,7 @@ impl<'a> Format16Payload<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Self {
         Self {
             length: u64::try_from(bytes.len()).expect("slice length fits in u64"),
-            reader: Box::new(Cursor::new(bytes)),
+            reader: Format16PayloadReader::Bytes(Cursor::new(bytes)),
         }
     }
 
@@ -594,7 +629,7 @@ impl<'a> Format16Payload<'a> {
     {
         Self {
             length,
-            reader: Box::new(reader),
+            reader: Format16PayloadReader::Reader(Box::new(reader)),
         }
     }
 
@@ -831,7 +866,13 @@ fn plan_format16(document: &Format16Document<'_>) -> Result<Format16Plan, Format
         document.page_size,
         WideChainPolicy::Padded,
     )?;
-    let mut elements = Vec::with_capacity(document.elements.len());
+    let mut elements = Vec::new();
+    elements
+        .try_reserve_exact(document.elements.len())
+        .map_err(|_| Format16WriterError::Io {
+            operation: "reserve primary element plan",
+            kind: std::io::ErrorKind::OutOfMemory,
+        })?;
     let mut pages_written = toc.page_count;
     for element in &document.elements {
         let header_size = u64::try_from(element.header.len())
