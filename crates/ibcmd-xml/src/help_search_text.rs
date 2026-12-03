@@ -1,6 +1,8 @@
 //! Extract literal indexed text from a native stored Help HTML page.
-use quick_xml::{Reader, events::Event};
 use std::borrow::Cow;
+
+mod markup;
+mod references;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelpSearchText {
@@ -21,94 +23,104 @@ impl std::error::Error for HelpSearchTextError {}
 
 pub fn extract(page: &[u8]) -> Result<HelpSearchText, HelpSearchTextError> {
     let page = page_text(page)?;
-    let mut reader = Reader::from_str(page.strip_prefix('\u{feff}').unwrap_or(&page));
-    // Help is HTML, and normal void elements (such as <img>) need not
-    // have an XML-style end tag. No document is evaluated or executed.
-    reader.config_mut().check_end_names = false;
-    reader.config_mut().allow_unmatched_ends = true;
+    let mut remaining = page.strip_prefix('\u{feff}').unwrap_or(&page);
     let mut result = HelpSearchText {
         title: None,
         literals: Vec::new(),
     };
     let mut head = false;
-    let mut title = false;
-    let mut opaque: Option<String> = None;
     let mut pending = String::new();
-    loop {
-        let event = reader
-            .read_event()
-            .map_err(|error| problem(error.to_string()))?;
-        match event {
-            Event::Text(text) if opaque.is_none() && (title || !head) => {
-                pending.push_str(&text.decode().map_err(|error| problem(error.to_string()))?);
-            }
-            Event::CData(text) if opaque.is_none() && (title || !head) => {
-                pending.push_str(&text.decode().map_err(|error| problem(error.to_string()))?);
-            }
-            Event::GeneralRef(reference) if opaque.is_none() && (title || !head) => {
-                match reference.resolve_char_ref() {
-                    Ok(Some(character)) => pending.push(character),
-                    Ok(None) => {
-                        let name = reference
-                            .decode()
-                            .map_err(|error| problem(error.to_string()))?;
-                        if let Some(value) = named_entity(&name) {
-                            pending.push_str(value);
-                        } else {
-                            // Unknown named characters remain visible text
-                            // in HTML; do not mistake them for markup.
-                            pending.push('&');
-                            pending.push_str(&name);
-                            pending.push(';');
-                        }
-                    }
-                    Err(_) => pending.push('\u{fffd}'),
+    while !remaining.is_empty() {
+        let (fragment, tail) = markup::next(remaining)?;
+        remaining = tail;
+        match fragment {
+            markup::Fragment::Text(text) => {
+                let text = references::decode(text);
+                // An omitted </head> is implied by ordinary body data.
+                if head && !text.bytes().all(markup::space) {
+                    head = false;
+                }
+                if !head {
+                    pending.push_str(&text);
                 }
             }
-            Event::Start(tag) => {
-                flush(&mut pending, title, &mut result);
-                let name = String::from_utf8_lossy(tag.name().as_ref()).to_ascii_lowercase();
-                if opaque.is_none() {
-                    match name.as_str() {
-                        "head" => head = true,
-                        "title" => {
-                            title = true;
-                            result.title.get_or_insert_with(String::new);
-                        }
-                        "script" | "style" => opaque = Some(name),
-                        _ => {}
+            markup::Fragment::Cdata(text) if !head => pending.push_str(text),
+            markup::Fragment::Cdata(_) => {}
+            markup::Fragment::Boundary => flush_pending(&mut pending, &mut result),
+            markup::Fragment::Tag {
+                name,
+                closing,
+                empty,
+            } => {
+                flush_pending(&mut pending, &mut result);
+                let name = name.to_ascii_lowercase();
+                let kind = name.as_str();
+                if closing {
+                    if kind == "head" {
+                        head = false;
                     }
+                    continue;
+                }
+                if head && !head_content(kind) {
+                    head = false;
+                }
+                match kind {
+                    "head" => head = true,
+                    "title" if !empty => {
+                        let (text, tail) = markup::raw(remaining, kind)?;
+                        remaining = tail;
+                        emit(&references::decode(text), true, &mut result);
+                    }
+                    "script" if !empty => remaining = markup::script(remaining)?,
+                    "style" | "iframe" | "noembed" | "noframes" if !empty => {
+                        remaining = markup::raw(remaining, kind)?.1;
+                    }
+                    "template" if !empty => remaining = markup::template(remaining)?,
+                    // RCDATA accepts literal markup-shaped text and parses
+                    // character references until its own end-tag boundary.
+                    "textarea" if !empty => {
+                        let (text, tail) = markup::raw(remaining, kind)?;
+                        remaining = tail;
+                        emit(&references::decode(text), false, &mut result);
+                    }
+                    "xmp" if !empty => {
+                        let (text, tail) = markup::raw(remaining, kind)?;
+                        remaining = tail;
+                        emit(text, false, &mut result);
+                    }
+                    "plaintext" => {
+                        emit(remaining, false, &mut result);
+                        remaining = "";
+                    }
+                    _ => {}
                 }
             }
-            Event::End(tag) => {
-                flush(&mut pending, title, &mut result);
-                let name = String::from_utf8_lossy(tag.name().as_ref()).to_ascii_lowercase();
-                if opaque.as_deref() == Some(name.as_str()) {
-                    opaque = None;
-                } else if opaque.is_none() {
-                    match name.as_str() {
-                        "title" => title = false,
-                        "head" => head = false,
-                        _ => {}
-                    }
-                }
-            }
-            Event::Empty(_)
-            | Event::Comment(_)
-            | Event::DocType(_)
-            | Event::Decl(_)
-            | Event::PI(_) => flush(&mut pending, title, &mut result),
-            Event::Eof => {
-                flush(&mut pending, title, &mut result);
-                break;
-            }
-            _ => {}
         }
     }
+    flush_pending(&mut pending, &mut result);
     if let Some(title) = &mut result.title {
         *title = title.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ");
     }
     Ok(result)
+}
+
+fn head_content(kind: &str) -> bool {
+    matches!(
+        kind,
+        "html"
+            | "head"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "link"
+            | "meta"
+            | "title"
+            | "noscript"
+            | "noframes"
+            | "style"
+            | "script"
+            | "template"
+    )
 }
 
 fn problem(message: String) -> HelpSearchTextError {
@@ -141,25 +153,14 @@ fn page_text(page: &[u8]) -> Result<Cow<'_, str>, HelpSearchTextError> {
         .map_err(|error| problem(error.to_string()))
 }
 
-fn named_entity(name: &str) -> Option<&'static str> {
-    use crate::help_html_entities::HTML_ENTITIES;
-    HTML_ENTITIES
-        .binary_search_by_key(&name, |(key, _)| *key)
-        .ok()
-        .map(|index| HTML_ENTITIES[index].1)
-}
-
-fn flush(pending: &mut String, title: bool, result: &mut HelpSearchText) {
+fn emit(text: &str, title: bool, result: &mut HelpSearchText) {
     if title {
-        result
-            .title
-            .get_or_insert_with(String::new)
-            .push_str(pending);
+        result.title.get_or_insert_with(String::new).push_str(text);
     }
     // Native positions count lower-cased lexical words, not HTML bytes or
     // markup. Adjacent text nodes at element boundaries are distinct words.
     let mut token = String::new();
-    for character in pending.chars() {
+    for character in text.chars() {
         if character.is_alphanumeric() {
             token.extend(character.to_lowercase());
         } else if !token.is_empty() {
@@ -169,6 +170,10 @@ fn flush(pending: &mut String, title: bool, result: &mut HelpSearchText) {
     if !token.is_empty() {
         result.literals.push(token);
     }
+}
+
+fn flush_pending(pending: &mut String, result: &mut HelpSearchText) {
+    emit(pending, false, result);
     pending.clear();
 }
 
@@ -236,5 +241,60 @@ mod tests {
             assert_eq!(result.title.as_deref(), Some("Title"));
             assert_eq!(result.literals, ["title", "ёлка"]);
         }
+    }
+
+    #[test]
+    fn valid_html_head_end_can_be_implicit_and_script_or_style_can_contain_angle_signs() {
+        for page in [
+            "<html><head><title>Title</title><body>visible text</body></html>",
+            "<html><head><title>Title</title><p>visible text</p></html>",
+            "<html><head><title>Title</title></head><body><script>if(a < b) { x = 2; }</script>visible text</body></html>",
+            "<html><head><title>Title</title><style>a:before { content: '<'; }</STYLE></head><body>visible text</body></html>",
+            "<html><head><title>Title</title></head><body><script><!--<script></script>still hidden--></script>visible text</body></html>",
+        ] {
+            let result = extract(page.as_bytes()).unwrap_or_else(|error| panic!("{page}: {error}"));
+            assert_eq!(result.title.as_deref(), Some("Title"), "{page}");
+            assert_eq!(result.literals, ["title", "visible", "text"], "{page}");
+        }
+    }
+
+    #[test]
+    fn html_data_and_title_use_html_character_reference_boundaries() {
+        let page = "<html><head><title>A < B & C</title></head><body><p title=\"ignored > attribute\">l&#101ft &copycat &notit; &unknown; &amp; tail </p></body></html>";
+        let result = extract(page.as_bytes()).unwrap();
+        assert_eq!(result.title.as_deref(), Some("A < B & C"));
+        assert_eq!(
+            result.literals,
+            ["a", "b", "c", "left", "cat", "it", "unknown", "tail"]
+        );
+        let result =
+            extract(b"<title>&#x80; &#0; &#xD800; &#x110000; &nbsp; &copy</title>").unwrap();
+        assert_eq!(
+            result.title.as_deref(),
+            Some("\u{20ac} \u{fffd} \u{fffd} \u{fffd} \u{a0} \u{a9}")
+        );
+    }
+
+    #[test]
+    fn inert_fragments_cannot_change_visible_body_boundaries() {
+        let page = concat!(
+            "<head><title>Title</title><template><title>Hidden</title>",
+            "<template>Nested</template><script>const tag = '</template>';</script>",
+            "</template></head><body><iframe>unparsed <script></iframe>",
+            "<textarea>visible &amp; <b>text</textarea><p>after</p></body>"
+        );
+        let result = extract(page.as_bytes()).unwrap();
+        assert_eq!(result.title.as_deref(), Some("Title"));
+        assert_eq!(result.literals, ["title", "visible", "b", "text", "after"]);
+    }
+
+    #[test]
+    fn legacy_cdata_preserves_contiguous_text_and_incomplete_tag_is_reported() {
+        let result = extract(
+            b"<p>pre<![CDATA[fix]]>end</p><script src=http://example/>hidden</script><p>tail</p>",
+        )
+        .unwrap();
+        assert_eq!(result.literals, ["prefixend", "tail"]);
+        assert!(extract(b"<p>visible<p title=\"unfinished").is_err());
     }
 }
