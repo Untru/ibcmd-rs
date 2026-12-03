@@ -263,6 +263,148 @@ fn nested_form_descriptor_uses_owner_dictionary_and_prefixed_key() {
     }
 }
 
+fn assert_nested_object_command_diagnostic(format: TranslationSourceFormat) {
+    let temp = tempfile::tempdir().unwrap();
+    write(
+        temp.path(),
+        "src/Catalogs/Orders/Orders_ro.lstr",
+        "Synonym=Comenzi\n",
+    );
+    write(
+        temp.path(),
+        "src/Catalogs/Orders/Commands/Print/CommandModule_ro.lstr",
+        "Method.Caption.NStr.Print\\ order.Lines=Tipărește\n",
+    );
+    let dictionaries = [DictionaryProject::read(temp.path(), "Main").unwrap()];
+    // Object commands have inline descriptors in both formats; the BSL module
+    // has an independent resource address. No guessed command-caption key.
+    let (path, descriptor, module) = match format {
+        TranslationSourceFormat::DesignerXml => (
+            "Catalogs/Orders.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><Catalog uuid="10000000-0000-4000-8000-000000000010"><Properties><Name>Orders</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Order labels</v8:content></v8:item></Synonym></Properties><ChildObjects><Command uuid="10000000-0000-4000-8000-000000000011"><Properties><Name>Print</Name><Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Print order</v8:content></v8:item></Synonym><ToolTip/></Properties></Command><Command uuid="10000000-0000-4000-8000-000000000012"><Properties><Name>Empty</Name><Synonym/><ToolTip/></Properties></Command></ChildObjects></Catalog></MetaDataObject>"#,
+            "Catalogs/Orders/Commands/Print/Ext/CommandModule.bsl",
+        ),
+        TranslationSourceFormat::Edt => (
+            "src/Catalogs/Orders/Orders.mdo",
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-4000-8000-000000000010"><name>Orders</name><synonym><key>en</key><value>Order labels</value></synonym><commands uuid="10000000-0000-4000-8000-000000000011"><name>Print</name><synonym><key>en</key><value>Print order</value></synonym></commands><commands uuid="10000000-0000-4000-8000-000000000012"><name>Empty</name></commands></mdclass:Catalog>"#,
+            "src/Catalogs/Orders/Commands/Print/CommandModule.bsl",
+        ),
+    };
+    let tree = SourceTree::new(vec![
+        entry(path, descriptor),
+        entry(
+            module,
+            "Function Caption()\n Return NStr(\"en='Print order'\");\nEndFunction\n",
+        ),
+    ])
+    .unwrap();
+    let mut options = interface_options(format);
+    options.target_languages = &["ro"];
+    let report = preview(&tree, &dictionaries, &options).unwrap();
+    let diagnostics: Vec<_> = report
+        .entries
+        .iter()
+        .filter(|entry| entry.status == PreviewStatus::Unsupported)
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{format:?}: {report}");
+    let command = diagnostics[0];
+    assert_eq!(command.location.owner, "Main");
+    assert_eq!(command.location.resource, "Catalogs/Orders/Commands/Print");
+    assert_eq!(command.location.source_path, path);
+    assert_eq!(command.location.key, None);
+    assert_eq!(command.target_language.as_deref(), Some("ro"));
+    assert!(command.dictionary.is_empty() && command.value.is_none());
+    assert!(
+        command
+            .detail
+            .as_ref()
+            .unwrap()
+            .contains("dictionary address")
+    );
+    assert!(report.entries.iter().any(|entry| {
+        entry.location.resource == "Catalogs/Orders/Orders"
+            && entry.value.as_deref() == Some("Comenzi")
+            && entry.status == PreviewStatus::Translated
+    }));
+    assert!(report.entries.iter().any(|entry| {
+        entry.location.resource == "Catalogs/Orders/Commands/Print/CommandModule"
+            && entry.value.as_deref() == Some("Tipărește")
+            && entry.status == PreviewStatus::Translated
+    }));
+
+    options.scopes = &["Catalogs/Orders/Commands/Print"];
+    let scoped = preview(&tree, &dictionaries, &options).unwrap();
+    assert!(scoped.entries.contains(command));
+    assert_eq!(scoped.entries.len(), 2);
+    options.scopes = &["Catalogs/Orders/Commands/Print/CommandModule"];
+    let module_only = preview(&tree, &dictionaries, &options).unwrap();
+    assert_eq!(module_only.entries.len(), 1);
+    assert_eq!(module_only.entries[0].status, PreviewStatus::Translated);
+    options.scopes = &["Catalogs/Orders/Commands/Empty"];
+    assert!(
+        preview(&tree, &dictionaries, &options)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    options.scopes = &[];
+    options.target_languages = &["ro", "ru"];
+    let selection = InterfaceSelection::new(
+        &["ro".into(), "ru".into()],
+        BTreeMap::from([("ro".into(), vec![InterfacePart::Nstr])]),
+    )
+    .unwrap();
+    let selected = preview_interface(&tree, &dictionaries, &options, &selection).unwrap();
+    let diagnostics: Vec<_> = selected
+        .entries
+        .iter()
+        .filter(|entry| entry.status == PreviewStatus::Unsupported)
+        .collect();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].target_language.as_deref(), Some("ru"));
+}
+
+#[test]
+fn nested_object_command_designer_reports_unsupported() {
+    assert_nested_object_command_diagnostic(TranslationSourceFormat::DesignerXml);
+}
+
+#[test]
+fn nested_object_command_edt_reports_unsupported() {
+    assert_nested_object_command_diagnostic(TranslationSourceFormat::Edt);
+}
+
+#[test]
+fn nested_object_command_tooltip_only_reports_unsupported_in_both_formats() {
+    for (format, path, source) in [
+        (
+            TranslationSourceFormat::DesignerXml,
+            "Catalogs/Orders.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><Catalog><Properties><Name>Orders</Name></Properties><ChildObjects><Command uuid="10000000-0000-4000-8000-000000000011"><Properties><Name>Print</Name><Synonym/><ToolTip><v8:item><v8:lang>en</v8:lang><v8:content>Print order hint</v8:content></v8:item></ToolTip></Properties></Command></ChildObjects></Catalog></MetaDataObject>"#,
+        ),
+        (
+            TranslationSourceFormat::Edt,
+            "src/Catalogs/Orders/Orders.mdo",
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Orders</name><commands uuid="10000000-0000-4000-8000-000000000011"><name>Print</name><toolTip><key>en</key><value>Print order hint</value></toolTip></commands></mdclass:Catalog>"#,
+        ),
+    ] {
+        let tree = SourceTree::new(vec![entry(path, source)]).unwrap();
+        let mut options = interface_options(format);
+        options.target_languages = &["ro"];
+        options.scopes = &["Catalogs/Orders/Commands/Print"];
+        let report = preview(&tree, &[], &options).unwrap();
+        assert_eq!(report.entries.len(), 1, "{format:?}: {report}");
+        let finding = &report.entries[0];
+        assert_eq!(finding.status, PreviewStatus::Unsupported);
+        assert_eq!(finding.location.resource, "Catalogs/Orders/Commands/Print");
+        assert_eq!(finding.location.source_path, path);
+        assert_eq!(finding.location.key, None);
+        assert_eq!(finding.target_language.as_deref(), Some("ro"));
+        assert!(finding.dictionary.is_empty() && finding.value.is_none());
+    }
+}
+
 #[test]
 fn form_attribute_and_item_use_independent_keys() {
     let native = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChildItems><HTMLDocumentField name="Memo"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Document</v8:content></v8:item></Title></HTMLDocumentField></ChildItems><Attributes><Attribute name="Memo"><Title><v8:item><v8:lang>en</v8:lang><v8:content>Document</v8:content></v8:item></Title></Attribute></Attributes></Form>"#;
