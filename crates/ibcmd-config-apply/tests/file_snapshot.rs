@@ -946,20 +946,32 @@ fn existing_form_module_change_retains_the_complete_bundle() {
 #[test]
 fn existing_help_index_discards_only_documents_with_stale_help_versions() {
     for change_help in [false, true] {
-        check_existing_help_fingerprint(change_help, HelpFingerprint::Exact);
+        check_existing_help_fingerprint(change_help, HelpFingerprint::Exact, false);
     }
 }
 
 #[test]
 fn existing_help_index_does_not_bind_a_stale_version_to_a_form_body() {
-    check_existing_help_fingerprint(false, HelpFingerprint::Form);
+    check_existing_help_fingerprint(false, HelpFingerprint::Form, false);
 }
 
 #[test]
 fn existing_help_index_accepts_a_help_version_shared_with_a_form_body() {
     for change_help in [false, true] {
-        check_existing_help_fingerprint(change_help, HelpFingerprint::Shared);
+        check_existing_help_fingerprint(change_help, HelpFingerprint::Shared, false);
     }
+}
+
+#[test]
+fn existing_help_index_binds_configuration_to_its_module_group() {
+    for change_help in [false, true] {
+        check_existing_help_fingerprint(change_help, HelpFingerprint::Exact, true);
+    }
+}
+
+#[test]
+fn existing_help_body_changed_under_reused_fingerprint_is_refused() {
+    check_existing_help_fingerprint(true, HelpFingerprint::Reused, false);
 }
 
 #[derive(Clone, Copy)]
@@ -967,9 +979,14 @@ enum HelpFingerprint {
     Exact,
     Form,
     Shared,
+    Reused,
 }
 
-fn check_existing_help_fingerprint(change_help: bool, fingerprint: HelpFingerprint) {
+fn check_existing_help_fingerprint(
+    change_help: bool,
+    fingerprint: HelpFingerprint,
+    configuration_owner: bool,
+) {
     use ibcmd_config_apply::restructure::{bootstrap::BootstrapProfile, names::deflate};
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -981,8 +998,6 @@ fn check_existing_help_fingerprint(change_help: bool, fingerprint: HelpFingerpri
 
     {
         let scratch = fixture("default-button");
-        let owner = "00dcfeab-7ba1-4a50-996e-4fd693dd0514";
-        let help_name = format!("{owner}.1");
         let time = Timestamp::new(2026, 12, 3, 0, 0, 0).unwrap();
         let row = |file_name: String, binary: Vec<u8>| ConfigRow {
             file_name,
@@ -1001,6 +1016,32 @@ fn check_existing_help_fingerprint(change_help: bool, fingerprint: HelpFingerpri
         let mut active = db.config_rows("CONFIG").unwrap();
         let mut files = db.config_rows("FILES").unwrap();
         drop(db);
+        let (owner, help_name) = if configuration_owner {
+            use ibcmd_metadata_model::metadata_model::{
+                brace::parse_row_strict, root::export::configuration_service_facts,
+            };
+            let plain = |name: &str| {
+                inflate_complete_row(
+                    &active
+                        .iter()
+                        .find(|row| row.file_name == name)
+                        .unwrap()
+                        .binary,
+                )
+                .unwrap()
+            };
+            let root =
+                ibcmd_restructure::configuration_service::parse_root_plain(&plain("root")).unwrap();
+            let facts = configuration_service_facts(
+                &parse_row_strict(&plain(&root.configuration_uuid)).unwrap(),
+            )
+            .unwrap();
+            (facts.uuid, format!("{}.3", facts.module_group_uuid))
+        } else {
+            let owner = "00dcfeab-7ba1-4a50-996e-4fd693dd0514".to_owned();
+            let help_name = format!("{owner}.1");
+            (owner, help_name)
+        };
         // <html><body>old text</body></html>
         active.push(row(
             help_name.clone(),
@@ -1052,7 +1093,7 @@ fn check_existing_help_fingerprint(change_help: bool, fingerprint: HelpFingerpri
             version_le: Uuid::parse_str(&parsed.entries[fingerprint_name])
                 .unwrap()
                 .to_bytes_le(),
-            url: help_search_document_url(owner),
+            url: help_search_document_url(&owner),
             title: "Generated form".into(),
             positions: BTreeMap::from([("old".into(), vec![0]), ("text".into(), vec![1])]),
         };
@@ -1094,7 +1135,7 @@ fn check_existing_help_fingerprint(change_help: bool, fingerprint: HelpFingerpri
             .iter_mut()
             .find(|row| row.file_name == "versions")
             .unwrap();
-        let changes = if change_help {
+        let changes = if change_help && !matches!(fingerprint, HelpFingerprint::Reused) {
             vec![help_name]
         } else {
             Vec::new()
@@ -1109,8 +1150,18 @@ fn check_existing_help_fingerprint(change_help: bool, fingerprint: HelpFingerpri
             .unwrap()
             .replace("CONFIGSAVE", &active)
             .unwrap();
-        ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85))
-            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let result =
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85));
+        if matches!(fingerprint, HelpFingerprint::Reused) {
+            assert!(
+                format!("{:#}", result.unwrap_err())
+                    .contains("Help body changed without a fresh effective version")
+            );
+            assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+            return;
+        }
+        result.unwrap();
         let after = FileDb::open(&scratch.0)
             .unwrap()
             .config_rows("FILES")
