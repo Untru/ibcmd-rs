@@ -25,3 +25,24 @@ inverse applying the compatibility ratio quota to valid stored bytes
 source-verification override, or quota increase was used. This is an actual
 ordinary File route failure, not an existing-base SQL claim. B2.4 must also
 prove an edit over a previously published highly compressible base.
+
+## Subsequent public regression frontier
+
+The tracked `file_infobase::existing_file_import_accepts_complete_high_expansion_text`
+test failed before the Source adapter changes at the same 200:1 ratio
+refusal (ordinary File import). After integrating checked row construction,
+archive decode/repack, source compiler policy and packed-row readback at
+`9acf0b0c5`, the test reached the *apply* command: exact staged template
+bytes, late-malformed-source refusal and unchanged target/backup assertions
+had passed. The newly observed refusal is:
+
+```text
+S1: unknown-step: CommonTemplate.CovTemplateType_TextDocument: Template:
+staged body has invalid copy framing: copy body has no typed source-asset route
+```
+
+This is not a compression quota and cannot be fixed by weakening the
+verification guard. Bind existing Template changes to the captured active
+and effective metadata identities and complete native body codecs, then
+rerun the entire public lifecycle on both profiles including the second
+large-base edit. Live SQL evidence remains separate.

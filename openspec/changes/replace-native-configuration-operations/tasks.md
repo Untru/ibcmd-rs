@@ -284,6 +284,12 @@ and `verify-change` / `review-change` to each integrated increment.
   that high-expansion published base on both platforms, with malformed-input
   refusal unchanged. Keep explicit compatibility callers bounded.
   [Existing source RED](evidence/existing-template-source-policy-red-20261203.md).
+  [CF component proof](evidence/cf-repack-source-policy-b24-20261203.md):
+  checked Format15/16 reading/repack and database-row reconstruction pass.
+  The public File test now stages every edited byte and preserves the stage
+  on a malformed later import; apply reveals a separate missing typed
+  Template body admission. Both publication and second-generation edits
+  remain under the same required end-to-end test.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and
