@@ -6,7 +6,7 @@ pub use ibcmd_compiler_families::compiler::bodies::mxl::{
     decode_mxl,
 };
 
-use super::mxl_native::pack_moxel_spreadsheet_blob_from_xml_with_source_and_hint;
+use super::mxl_native::pack_moxel_spreadsheet_blob_for_configuration_xml_import;
 use ibcmd_metadata_blob::{MetadataSourceContext, SpreadsheetNumberFormatHint};
 
 pub fn compile_mxl(
@@ -25,7 +25,7 @@ pub(crate) fn compile_evidenced_mxl(
     number_format_hint: Option<&SpreadsheetNumberFormatHint>,
 ) -> Result<Vec<u8>, MxlCodecError> {
     let packed =
-        pack_moxel_spreadsheet_blob_from_xml_with_source_and_hint(xml, source, number_format_hint)
+        pack_moxel_spreadsheet_blob_for_configuration_xml_import(xml, source, number_format_hint)
             .map_err(|error| MxlCodecError::Source(error.to_string()))?;
     decode_evidenced_mxl(&packed.blob)?;
     Ok(packed.blob)
@@ -103,6 +103,26 @@ mod tests {
                 count
             );
             assert_eq!(language.last().unwrap().as_token(), Some("0"), "{settings}");
+
+            // Raw stored-row reconstruction remains a distinct explicit
+            // compatibility profile, while the public XML-to-blob packers
+            // all agree with the fresh-import compiler.
+            let historical =
+                super::super::mxl_native::write_native_moxel_body(xml.as_bytes(), None).unwrap();
+            let historical_root = outline(historical.as_bytes(), 4, 0).unwrap();
+            let historical_language =
+                required_list(&historical_root.head[3], "historical template language").unwrap();
+            assert_eq!(historical_language[2].as_token(), Some("1"));
+            assert_eq!(
+                historical_language.last().unwrap().as_token(),
+                Some(if count > 1 { "1" } else { "0" })
+            );
+            assert_eq!(
+                super::super::mxl_native::pack_moxel_spreadsheet_blob_from_xml(xml.as_bytes())
+                    .unwrap()
+                    .blob,
+                raw
+            );
         }
     }
 

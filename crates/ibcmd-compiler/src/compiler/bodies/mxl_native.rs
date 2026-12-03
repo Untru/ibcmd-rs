@@ -39,6 +39,7 @@ use quick_xml::events::{BytesStart, Event};
 use ibcmd_metadata_blob::{MetadataSourceContext, SpreadsheetNumberFormatHint};
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_module_blob::{PackedRawDeflatedBlob, deflate_raw, hex_sha256};
+use ibcmd_schema::spreadsheet_language::MoxelLanguageWriteProfile;
 
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 const CELL_LINE_KIND: &str = "f527dc88-1d39-40b3-bcbb-d98b690ead68";
@@ -54,11 +55,24 @@ const WINDOWS_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/windows";
 const CURRENT_CONFIG_NS: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 const SYSTEM_FONTS_NS: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
 
-/// The stored body of a `Template.xml`, from `{8,` to the closing brace, with
-/// the platform's line layout (CRLF before every `{` but the first and before
-/// a `}` that closes right behind another).
+/// Historical stored-row compatibility representation, from `{8,` to the
+/// closing brace, with the platform's line layout. This preserves the
+/// separately observed nonzero-language-flag profile for raw body research;
+/// the public XML-to-blob packer instead uses fresh configuration import.
 #[doc(hidden)]
 pub fn write_native_moxel_body(xml: &[u8], source: Option<&dyn MetadataSource>) -> Result<String> {
+    write_native_moxel_body_with_language_profile(
+        xml,
+        source,
+        MoxelLanguageWriteProfile::HistoricalStoredBody,
+    )
+}
+
+fn write_native_moxel_body_with_language_profile(
+    xml: &[u8],
+    source: Option<&dyn MetadataSource>,
+    language_profile: MoxelLanguageWriteProfile,
+) -> Result<String> {
     // Element spans index the text behind the byte-order mark.
     let xml = xml.strip_prefix(b"\xef\xbb\xbf").unwrap_or(xml);
     let root = parse_dom(xml)?;
@@ -70,7 +84,7 @@ pub fn write_native_moxel_body(xml: &[u8], source: Option<&dyn MetadataSource>) 
     }
     let source_text = std::str::from_utf8(xml).context("SpreadsheetDocument XML is not UTF-8")?;
     let document = Document::collect(&root, source_text)?;
-    let mut writer = BodyWriter::new(&document, source);
+    let mut writer = BodyWriter::new(&document, source, language_profile);
     let body = writer.write()?;
     Ok(layout(&body).replace('\n', "\r\n"))
 }
@@ -92,10 +106,26 @@ pub fn pack_moxel_spreadsheet_blob_from_xml_with_source(
 pub fn pack_moxel_spreadsheet_blob_from_xml_with_source_and_hint(
     xml: &[u8],
     source: Option<&MetadataSourceContext>,
+    number_format_hint: Option<&SpreadsheetNumberFormatHint>,
+) -> Result<PackedRawDeflatedBlob> {
+    pack_moxel_spreadsheet_blob_for_configuration_xml_import(xml, source, number_format_hint)
+}
+
+/// Fresh configuration XML import, including CF bootstrap. Unlike the
+/// historical stored-row writer, this route has its own native language
+/// envelope evidence. Partial import can separately preserve an unchanged
+/// existing language record after compilation.
+pub(crate) fn pack_moxel_spreadsheet_blob_for_configuration_xml_import(
+    xml: &[u8],
+    source: Option<&MetadataSourceContext>,
     _number_format_hint: Option<&SpreadsheetNumberFormatHint>,
 ) -> Result<PackedRawDeflatedBlob> {
     let source = source.map(|source| source as &dyn MetadataSource);
-    let body = crate::compiler::bodies::mxl_native::write_native_moxel_body(xml, source)?;
+    let body = write_native_moxel_body_with_language_profile(
+        xml,
+        source,
+        MoxelLanguageWriteProfile::ConfigurationXmlImport,
+    )?;
     let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
     let blob = deflate_raw(plain.as_bytes())?;
     let output_sha256 = hex_sha256(&blob);
@@ -777,6 +807,7 @@ impl ContentPool {
 struct BodyWriter<'a, 'd> {
     document: &'a Document<'d>,
     source: Option<&'a dyn MetadataSource>,
+    language_profile: MoxelLanguageWriteProfile,
     formats: IdentityPool,
     fonts: IdentityPool,
     lines: IdentityPool,
@@ -793,10 +824,15 @@ struct BodyWriter<'a, 'd> {
 }
 
 impl<'a, 'd> BodyWriter<'a, 'd> {
-    fn new(document: &'a Document<'d>, source: Option<&'a dyn MetadataSource>) -> Self {
+    fn new(
+        document: &'a Document<'d>,
+        source: Option<&'a dyn MetadataSource>,
+        language_profile: MoxelLanguageWriteProfile,
+    ) -> Self {
         Self {
             document,
             source,
+            language_profile,
             formats: IdentityPool::default(),
             fonts: IdentityPool::default(),
             lines: IdentityPool::default(),
@@ -1002,7 +1038,11 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
 
     fn language(&self, out: &mut Out) -> Result<()> {
         let Some(settings) = self.document.language else {
-            out.record("{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",0}");
+            let flags = self.language_profile.flags(1);
+            out.record(&format!(
+                "{{\"#\",\"\",{},1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{}}}",
+                flags.leading, flags.trailing,
+            ));
             return Ok(());
         };
         settings.only_children(
@@ -1012,7 +1052,14 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let current = settings.text_of("currentLanguage").unwrap_or_default();
         let default = settings.text_of("defaultLanguage").unwrap_or_default();
         let infos = settings.children_named("languageInfo").collect::<Vec<_>>();
-        let mut record = format!("{{{},{},1,{}", quote(current), quote(default), infos.len());
+        let flags = self.language_profile.flags(infos.len());
+        let mut record = format!(
+            "{{{},{},{},{}",
+            quote(current),
+            quote(default),
+            flags.leading,
+            infos.len()
+        );
         for info in &infos {
             info.only_children(&["id", "code", "description"], "languageInfo")?;
             record.push_str(&format!(
@@ -1022,10 +1069,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 quote(info.text_of("description").unwrap_or_default())
             ));
         }
-        // What a load from XML stores behind the descriptors: 0 for a
-        // single language and 1 for several, over every БСП row and every ERP
-        // УХ row that carries the load's own leading 1.
-        record.push_str(if infos.len() > 1 { ",1}" } else { ",0}" });
+        record.push_str(&format!(",{}}}", flags.trailing));
         out.record(&record);
         Ok(())
     }
@@ -3373,8 +3417,14 @@ mod tests {
         let compiled =
             super::super::mxl::compile_evidenced_mxl(&patch_fixture("spreadsheet.xml"), None, None)
                 .unwrap();
-        assert_eq!(inflate_template_patch(&compiled).unwrap(), own_plain);
         assert_ne!(own_plain, native_plain); // actual pre-fix compiler output
+        // The original partial-update regression still has its real
+        // pre-fix payload; its language-preservation contract is unchanged.
+        let old_result = preserve_spreadsheet_language(&base, &old_own).unwrap();
+        assert_eq!(inflate_template_patch(&old_result).unwrap(), native_plain);
+        // Fresh XML compilation now has the separately measured native
+        // import flags before the target-aware partial preservation step.
+        assert_eq!(inflate_template_patch(&compiled).unwrap(), native_plain);
         let result = preserve_spreadsheet_language(&base, &compiled).unwrap();
         assert_eq!(inflate_template_patch(&result).unwrap(), native_plain);
         assert_ne!(
@@ -3386,6 +3436,10 @@ mod tests {
             preserve_spreadsheet_language(&base, &native).unwrap(),
             native
         );
+        // Historical nonzero flags are still retained when their public
+        // language settings have not changed. Only the tuple is restored.
+        let historical = preserve_spreadsheet_language(&old_own, &compiled).unwrap();
+        assert_eq!(inflate_template_patch(&historical).unwrap(), own_plain);
     }
 
     #[test]
