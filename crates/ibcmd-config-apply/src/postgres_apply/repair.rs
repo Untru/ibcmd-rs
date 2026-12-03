@@ -20,6 +20,7 @@ use ibcmd_restructure_engine::restructure::{
     storage,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{catalog, physical, shape};
@@ -29,7 +30,8 @@ use crate::{
         ConfigurationSnapshot, logical_stored_row,
         postgres::{LockedSnapshot, read},
         repair::{
-            Disposition, classify, pending_files::project_pending_files,
+            Disposition, classify,
+            pending_files::{PendingFiles, project_pending_files},
             without_prepublication_clones,
         },
     },
@@ -47,6 +49,10 @@ const CORE_SCHEMA: &[u8] =
     include_bytes!("../../../../docs/apply/evidence/native-create-8.3.27/DBSchema.txt");
 const CORE_NAMES: &[u8] =
     include_bytes!("../../../../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
+const CORE_CATALOG: &str = include_str!("repair_core.sql");
+const CORE_CATALOG_DIGESTS: &str = include_str!(
+    "../../../../docs/apply/evidence/native-create-8.3.27/postgres-repair-core-sha256.json"
+);
 const PENDING_NAMES: &str = "DBNames.New";
 const CORE_DDL_TABLE_PREFIX: &str = "CREATE TABLE public.";
 const PENDING_SI_SUFFIX: &str = ".sinew";
@@ -106,8 +112,8 @@ fn repair_on(
     // actual serializable transaction. A changing preview cannot authorize
     // work on a different source.
     drop(preview);
-    let mut tx =
-        LockedSnapshot::begin_with_catalog_lockset(connection, &names, catalog::PERSISTENT)?;
+    let catalogs = catalog_lockset();
+    let mut tx = LockedSnapshot::begin_with_catalog_lockset(connection, &names, &catalogs)?;
     catalog::inventory_binding(&mut tx, &discovered)?;
     tx.require_preimage(&preview_snapshot)?;
     let Disposition::RollbackCreated(pending) = classify(tx.snapshot())? else {
@@ -116,7 +122,15 @@ fn repair_on(
     rollback_created(tx, &discovered, &pending, profile)
 }
 
-fn core_relations() -> Result<BTreeSet<String>> {
+pub(super) fn catalog_lockset() -> Vec<&'static str> {
+    catalog::PERSISTENT
+        .iter()
+        .copied()
+        .chain(["pg_am", "pg_collation", "pg_tablespace"])
+        .collect()
+}
+
+pub(super) fn core_relations() -> Result<BTreeSet<String>> {
     let mut relations = BTreeSet::new();
     for line in CORE_DDL.lines() {
         if let Some(relation) = line.strip_prefix(CORE_DDL_TABLE_PREFIX) {
@@ -134,6 +148,38 @@ fn core_relations() -> Result<BTreeSet<String>> {
         "retained PostgreSQL core relation inventory is empty"
     );
     Ok(relations)
+}
+
+/// Bind every retained measured core physical relation before a destructive
+/// rollback or first-publication continuation. The digest excludes only
+/// database-specific identities independently checked under the same locks.
+pub(super) fn require_core_catalog(
+    connection: &mut PgConnection,
+    core: &BTreeSet<String>,
+) -> Result<()> {
+    let expected: BTreeMap<String, String> = serde_json::from_str(CORE_CATALOG_DIGESTS)?;
+    ensure!(
+        expected.keys().cloned().collect::<BTreeSet<_>>() == *core,
+        "retained PostgreSQL core catalog census differs"
+    );
+    let mut seen = BTreeSet::new();
+    query_on(connection, CORE_CATALOG, &[], &mut |mut row| {
+        let name = row.take_text(0)?;
+        if let Some(digest) = expected.get(&name) {
+            let facts = row.take_text(1)?;
+            ensure!(
+                format!("{:x}", Sha256::digest(facts.as_bytes())) == *digest,
+                "PostgreSQL core physical layout differs from measured creation: {name}"
+            );
+            ensure!(
+                seen.insert(name),
+                "duplicate PostgreSQL core physical definition"
+            );
+        }
+        Ok(())
+    })?;
+    ensure!(seen == *core, "incomplete PostgreSQL physical core census");
+    Ok(())
 }
 
 fn names_row(snapshot: &ConfigurationSnapshot, name: &str) -> Result<DbNames> {
@@ -164,6 +210,74 @@ fn validate_names_prefix(core: &DbNames, current: &DbNames, intended: &DbNames) 
 struct PendingParameters {
     expected_names: Option<DbNames>,
     service_information: BTreeMap<String, Vec<u8>>,
+}
+
+/// A native status-100 first publication can retain its exact Config copies
+/// and prospective cache records after either a structure cut or repair.
+/// The projected planning view never authorizes writes without this proof.
+pub(super) struct PendingPreparation {
+    params: PendingParameters,
+    files: PendingFiles,
+}
+
+pub(super) fn planning_source<'a>(
+    raw: &'a ConfigurationSnapshot,
+    projection: &'a Option<(ConfigurationSnapshot, PendingPreparation)>,
+) -> &'a ConfigurationSnapshot {
+    projection.as_ref().map_or(raw, |(source, _)| source)
+}
+
+impl PendingPreparation {
+    pub(super) fn require_plan(&self, plan: &PublicationPlan) -> Result<()> {
+        self.params.require_plan(plan)?;
+        self.files.require_plan(plan)
+    }
+}
+
+pub(super) fn project_settled(
+    source: &ConfigurationSnapshot,
+) -> Result<Option<(ConfigurationSnapshot, PendingPreparation)>> {
+    let has_clones = source.active.iter().any(|row| {
+        row.name
+            .to_ascii_lowercase()
+            .ends_with(service::PREPUBLICATION_SUFFIX)
+    });
+    if !has_clones {
+        source.validate()?;
+        let orphan_params = source.params.iter().any(|row| {
+            row.name.eq_ignore_ascii_case(PENDING_NAMES)
+                || row.name.to_ascii_lowercase().ends_with(PENDING_SI_SUFFIX)
+        });
+        ensure!(
+            !orphan_params,
+            "prospective PostgreSQL parameters have no prepared Config copy"
+        );
+        return Ok(None);
+    }
+    let settled = matches!(classify(source)?, Disposition::Settled);
+    ensure!(
+        settled,
+        "PostgreSQL configuration must be repaired before continuation"
+    );
+    ensure!(
+        source.published_schema == CORE_SCHEMA,
+        "PostgreSQL continuation does not have the measured first core schema"
+    );
+    let mut projected = source.clone();
+    projected.active = without_prepublication_clones(source)?;
+    ensure!(
+        projected.active.is_empty()
+            && !projected.staged.is_empty()
+            && source.active.len() == projected.staged.len(),
+        "unclassified PostgreSQL prepublication configuration copies"
+    );
+    let params = PendingParameters::project(source, &mut projected)?;
+    let files = project_pending_files(source, &mut projected)?;
+    ensure!(
+        projected.validate()?.is_first_application(),
+        "PostgreSQL pending records are not a first preparation"
+    );
+    Ok(Some((projected, PendingPreparation { params, files })))
 }
 
 impl PendingParameters {
@@ -396,8 +510,9 @@ fn rollback_created(
         core.is_subset(discovered),
         "missing old PostgreSQL core relation"
     );
-    catalog::require_ddl_admission(&mut tx, catalog::PERSISTENT)?;
+    catalog::require_ddl_admission(&mut tx, &catalog_lockset())?;
     physical::require_core_layout(tx.connection())?;
+    require_core_catalog(tx.connection(), &core)?;
     physical::require_initial_extensions(tx.connection())?;
     physical::require_empty_gc_restructure(tx.connection())?;
     let expected_core_definitions = physical::core_definitions(tx.connection())?;
@@ -410,10 +525,8 @@ fn rollback_created(
     let settled = matches!(classify(&output)?, Disposition::Settled);
     ensure!(settled, "recovered PostgreSQL state is not settled");
     // This projection exists only for independently planning the exact stage.
-    let mut projected = output.clone();
-    projected.active = without_prepublication_clones(&source)?;
-    let params = PendingParameters::project(&source, &mut projected)?;
-    let files = project_pending_files(&source, &mut projected)?;
+    let (projected, pending_preparation) = project_settled(&output)?
+        .context("interrupted PostgreSQL generation has no prepared copies")?;
     let selected = profile
         .map(Ok)
         .unwrap_or_else(|| inferred_profile(&projected))?;
@@ -426,8 +539,7 @@ fn rollback_created(
         &super::clock(tx.connection())?,
         None,
     )?;
-    params.require_plan(&plan)?;
-    files.require_plan(&plan)?;
+    pending_preparation.require_plan(&plan)?;
 
     let models = pending_models(pending, &plan)?;
     let created = models
@@ -453,7 +565,7 @@ fn rollback_created(
             model,
             &plan,
             &renderer,
-            params.expected_names.is_none(),
+            pending_preparation.params.expected_names.is_none(),
             *is_enum && selected == BootstrapProfile::Platform85,
         )?;
     }

@@ -112,6 +112,8 @@ fn apply_on_with_name_allocation(
 
 struct Preview {
     plan: portable::PublicationPlan,
+    raw_source_fingerprint: [u8; 32],
+    pending_first: bool,
     physical_binding: String,
     structural_binding: Option<[u8; 32]>,
     populated: bool,
@@ -134,7 +136,9 @@ fn attempt(
     // public table before its first SELECT and binds its actual inventory.
     let discovered = physical::relations(connection)?;
     let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
-    let strict_catalogs = if preview.as_ref().is_some_and(|p| p.populated) {
+    let strict_catalogs = if preview.as_ref().is_some_and(|p| p.pending_first) {
+        repair::catalog_lockset()
+    } else if preview.as_ref().is_some_and(|p| p.populated) {
         populated::catalog_lockset()
     } else {
         catalog::PERSISTENT.to_vec()
@@ -145,10 +149,21 @@ fn attempt(
         LockedSnapshot::begin_with_full_inventory(connection, &names)?
     };
     catalog::inventory_binding(&mut transaction, &discovered)?;
+    let raw_source_fingerprint = transaction.snapshot().fingerprint()?;
+    let preparation = repair::project_settled(transaction.snapshot())?;
     if let Some(previous) = &preview {
-        previous.plan.require_source(transaction.snapshot())?;
+        ensure!(
+            previous.raw_source_fingerprint == raw_source_fingerprint,
+            "PostgreSQL raw preparation changed after read-only preview"
+        );
+        previous.plan.require_source(repair::planning_source(
+            transaction.snapshot(),
+            &preparation,
+        ))?;
     }
-    let first = transaction.snapshot().validate()?.is_first_application();
+    let first = repair::planning_source(transaction.snapshot(), &preparation)
+        .validate()?
+        .is_first_application();
     let mut report = Report {
         backend: if first {
             "postgres-own-first-apply"
@@ -178,6 +193,14 @@ fn attempt(
         physical::require_empty_gc_restructure(transaction.connection())?;
     }
     physical::require_core_layout(transaction.connection())?;
+    if preparation.is_some() {
+        let core = repair::core_relations()?;
+        ensure!(
+            discovered == core,
+            "PostgreSQL repaired first preparation has unclassified physical relations"
+        );
+        repair::require_core_catalog(transaction.connection(), &core)?;
+    }
     let preserved = physical::preserved(transaction.connection(), &discovered)?;
     let context = PhysicalContext::read(
         transaction.connection(),
@@ -201,7 +224,7 @@ fn attempt(
                 "first configuration publication is not retained dynamic Help"
             );
             portable::plan_first_with_empty_extension_store(
-                transaction.snapshot(),
+                repair::planning_source(transaction.snapshot(), &preparation),
                 &options.bootstrap,
                 &clock,
                 None,
@@ -221,12 +244,17 @@ fn attempt(
             }
         }
     };
-    plan.require_source(transaction.snapshot())?;
-    plan.require_context_binding(&context.binding(transaction.snapshot())?)?;
+    let source = repair::planning_source(transaction.snapshot(), &preparation);
+    plan.require_source(source)?;
+    plan.require_context_binding(&context.binding(source)?)?;
+    if let Some((_, pending)) = &preparation {
+        pending.require_plan(&plan)?;
+    }
     let bound = physical::identifier_bound(transaction.connection())?;
     let renderer = Renderer::new(bound)?;
     let mut populated = {
-        let (source, connection) = transaction.snapshot_connection();
+        let (raw, connection) = transaction.snapshot_connection();
+        let source = repair::planning_source(raw, &preparation);
         populated::Prepared::prepare(
             connection,
             source,
@@ -237,7 +265,8 @@ fn attempt(
         )?
     };
     let mut structural = if populated.is_none() {
-        let (source, connection) = transaction.snapshot_connection();
+        let (raw, connection) = transaction.snapshot_connection();
+        let source = repair::planning_source(raw, &preparation);
         empty::Prepared::prepare(
             connection,
             source,
@@ -253,7 +282,7 @@ fn attempt(
         plan.require_no_structural_operations()?;
     }
 
-    if !strict && catalog::required(&plan) {
+    if !strict && (catalog::required(&plan) || preparation.is_some()) {
         let structural_binding = populated
             .as_ref()
             .map(|p| p.binding())
@@ -263,6 +292,8 @@ fn attempt(
         drop(transaction);
         return Ok(Attempt::Preview(Box::new(Preview {
             plan,
+            raw_source_fingerprint,
+            pending_first: preparation.is_some(),
             physical_binding,
             structural_binding,
             populated: populated.is_some(),
@@ -282,7 +313,7 @@ fn attempt(
         );
     }
 
-    if strict && catalog::required(&plan) {
+    if strict && (catalog::required(&plan) || preparation.is_some()) {
         catalog::require_ddl_admission(&mut transaction, &strict_catalogs)?;
         populated::require_resolved_generation(transaction.connection())?;
     }
@@ -313,7 +344,15 @@ fn attempt(
         catalog::reserve_types(transaction.connection(), tables, &replaced, true)?;
     }
     let current = read(transaction.connection())?;
-    plan.require_source(&current)?;
+    ensure!(
+        current.fingerprint()? == raw_source_fingerprint,
+        "PostgreSQL physical preparation changed under publication locks"
+    );
+    let current_preparation = repair::project_settled(&current)?;
+    plan.require_source(repair::planning_source(&current, &current_preparation))?;
+    if let Some((_, pending)) = current_preparation {
+        pending.require_plan(&plan)?;
+    }
     context.verify(transaction.connection(), &[])?;
     context.verify_seeds(transaction.connection(), plan.existing_initial_rows())?;
     for group in plan.existing_initial_rows() {

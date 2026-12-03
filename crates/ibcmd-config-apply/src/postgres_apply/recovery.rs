@@ -248,12 +248,17 @@ pub(super) fn save(
     pack.file.sync_all()?;
     let seeded = !plan.initial_rows().is_empty();
     let core_seeded = !plan.existing_initial_rows().is_empty();
+    let preparation = super::repair::project_settled(source)?;
+    let planning_source = super::repair::planning_source(source, &preparation);
+    if let Some((_, pending)) = &preparation {
+        pending.require_plan(plan)?;
+    }
     let node_seed_parameters = (needs_node_parameters(plan.initial_rows()) || core_seeded)
         .then(|| NodeSeedParameters::from_snapshot(plan.output()))
         .transpose()?;
     ensure!(
         !(seeded || core_seeded)
-            || (source.validate()?.is_first_application()
+            || (planning_source.validate()?.is_first_application()
                 && structural.is_none()
                 && populated.is_none()),
         "initial records require a first-only recovery plan"
@@ -447,10 +452,12 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         source.fingerprint()? == manifest.source_fingerprint,
         "recovery source fingerprint differs"
     );
-    source.validate()?;
+    let preparation = super::repair::project_settled(&source)?;
+    let planning_source = super::repair::planning_source(&source, &preparation);
+    let source_state = planning_source.validate()?;
     if legacy {
         ensure!(
-            source.validate()?.is_first_application(),
+            preparation.is_none() && source_state.is_first_application(),
             "legacy recovery artifact cannot describe an existing publication"
         );
     } else {
@@ -470,6 +477,13 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
             && !((seeded || core_seeded)
                 && (manifest.populated.is_some() || manifest.structural.is_some())),
         "recovery physical strategy differs from format"
+    );
+    ensure!(
+        preparation.is_none()
+            || (source_state.is_first_application()
+                && manifest.populated.is_none()
+                && manifest.structural.is_none()),
+        "pending PostgreSQL recovery requires the first-only strategy"
     );
     if let Some(populated) = &manifest.populated {
         populated.validate(
@@ -498,7 +512,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         "missing existing core seed proof"
     );
     super::physical::seed_preimages(&manifest.preserved, &existing_initial_rows)?;
-    if source.validate()?.is_first_application() {
+    if source_state.is_first_application() {
         validate_first_record_proof(
             &source,
             &output_schema,
@@ -639,6 +653,8 @@ fn validate_first_record_proof(
     existing_rows: Option<&[InitialTableRows]>,
     node_parameters: Option<&NodeSeedParameters>,
 ) -> Result<()> {
+    let preparation = super::repair::project_settled(source)?;
+    let source = super::repair::planning_source(source, &preparation);
     let mut options = BootstrapOptions {
         profile: initial_profile(source, context)?,
         ..Default::default()
@@ -654,6 +670,13 @@ fn validate_first_record_proof(
     });
     let now = current_clock.as_ref().unwrap_or(staged_clock);
     let plan = crate::portable::plan_first(source, &options, now)?;
+    if let Some((_, pending)) = &preparation {
+        pending.require_plan(&plan)?;
+        ensure!(
+            plan.output().published_schema == output_schema,
+            "continued PostgreSQL recovery schema differs from staged preparation"
+        );
+    }
     require_record_proof(plan.initial_rows(), rows, seeded)?;
     // A downgraded or historical recovery format that omits a seed now
     // known to be required is not a complete proof of this first stage.
@@ -717,7 +740,9 @@ mod tests {
         // Intentionally no connection or recovery executor. This exercises
         // the complete immutable pack, format and typed initial-plan checks.
         let artifact = load(Path::new(&path))?;
-        artifact.source.validate()?;
+        let preparation = crate::postgres_apply::repair::project_settled(&artifact.source)?;
+        crate::postgres_apply::repair::planning_source(&artifact.source, &preparation)
+            .validate()?;
         Ok(())
     }
 }
