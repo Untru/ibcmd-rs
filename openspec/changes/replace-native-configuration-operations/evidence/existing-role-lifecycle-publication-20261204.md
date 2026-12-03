@@ -53,12 +53,59 @@ specific root, not a general exception for Configuration changes.
 - `cargo test --locked -p ibcmd-config-apply --no-default-features`:
   all 361 unit tests and enabled integration tests passed; the existing
   explicitly owned native/live SQL cases remained opt-in.
+- A separate exact multipart Rights gate regression passed: a missing,
+  different-name or different-kind projection cannot admit the body.
 - `cargo clippy --locked -p ibcmd-config-apply -p ibcmd-metadata-model
   --all-targets -- -D warnings`: passed.
 - Physical-adapter policy guard passed with its unchanged baseline;
   strict OpenSpec validation passed.
 - The immutable Role controls (30 isolated authored transitions, both
   exact profiles) were checked by the replay driver in read-only mode.
+
+## Compact actual File replay
+
+The `iter` build of `e30677b226b09a716bb26dff37097ecad1e19ac7`
+reported `dirty=false`, executable SHA-256
+`ca6af1743297b6d34b8e2aef6e7260e635b51181548b941c38e60b2e8cd4c8c3`.
+The independent reader SHA-256 was
+`9898015f135f74bbd7d3117671d92d80a84bcc8f95aa1528f38da26360ead123`.
+The Windows replay uses a single disposable compact database at a time,
+with empty PATH and no native process, validating the original controls
+before and after. It overlays the exact authored Role changes onto the
+own canonical baseline tree and checks the canonical metadata structure,
+Rights and default references; every unchanged non-Role source path
+must stay byte-exact. It also checks all retained physical data and schema,
+empty staging, forward/reverse export, complete restored inflated registry
+and idempotent repeated apply.
+
+The first corrected-format run (receipt
+`own-roles-registry-matrix-450da87fa0e24099a3ea2ddddc783f9d/manifest.json`,
+SHA-256 `cfa14db064fb08067860966124d83cd5555c15b959ef7a45f6216c7d85199fb8`)
+ran 312 commands. Twenty-four valid existing-stage cases (12 per
+profile) passed all logical checks and the exact reverse XML/data/schema
+and inflated registry checks; eight also had byte-identical compressed
+registry, sixteen differed only in its compression. The six historical
+first-Role preimages are not valid ordinary database versions maps:
+the 27 header says 55 for 55 nonempty pairs plus generation, and the 85
+header says 73 for 73 plus generation. This is the previously recorded
+malformed `roles-all` control, not a second accepted database dialect.
+All six imports succeeded but apply refused and kept the staged image
+unchanged, as it must under the existing count guard.
+
+The six first-Role cases were independently repeated on **valid**
+role-free images. On each isolated frozen, valid empty-role control, own
+remove-last-role first created the role-free preimage. The replay then
+used the same Role descriptor/Rights donor to test first empty, first
+Rights and first default Role (both profiles). All 96 commands passed,
+including exact compressed and inflated reverse registry. Receipt
+`own-roles-from-valid-registry-matrix-d9c48ee7aa274b63ac37dad0afc2551d/manifest.json`,
+SHA-256 `9d99e7fea7402bfff34a0d53eb6135c3b722627bab2b0f46be22b59470e9f041`.
+Thus all 30 intended Role cases have an actual valid own File roundtrip
+(14 exact compressed, 30 exact inflated); six additional malformed
+preimages were correctly refused. These are own roundtrips from measured
+native first-state controls or valid role-free images derived from them,
+not same-stage native export comparisons. The malformed-count guard and
+native-source parity baselines have not been relaxed.
 
 This is a real intermediate step, not complete #817 acceptance. Native
 same-stage publication and live PostgreSQL/MSSQL execution, the independent

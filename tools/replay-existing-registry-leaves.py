@@ -27,6 +27,8 @@ parser.add_argument('--execute', action='store_true', help='write disposable own
 parser.add_argument('--matrix', choices=('retained','membership','roles','all'), default='retained',
                     help='select retained descriptor edits, isolated membership cohorts, or the Role cohort')
 parser.add_argument('--controls', type=Path, help='immutable Role controls, required for roles')
+parser.add_argument('--role-free-from-valid', action='store_true',
+                    help='only first-Role cases, with a role-free preimage produced by own removal from a valid frozen empty-role control')
 args = parser.parse_args()
 lab = args.lab_root.resolve(strict=True)
 assert lab.is_dir() and os.name == 'nt' and lab.drive.upper() == 'F:'
@@ -121,16 +123,34 @@ def prepare_role_edit(case, old, old_entry, target, target_entry, donor, initial
         assert m is not None
         children=m.group(1)
         if authored_before[0]!=authored_after[0]:
-            children,count=re.subn(rb'<Role>[^<]*</Role>',b'',children)
-            assert count==len(own_before[0])
-            insert=b''.join(f'<Role>{name}</Role>'.encode() for name in ordered)
-            children+=insert
+            # Match the canonical XML emitter's one-member-per-line format.
+            # Inserting raw adjacent tags creates invalid source names for
+            # the line-oriented configuration inventory reader.
+            lines=list(re.finditer(rb'(?m)^\t\t\t<Role>[^<]*</Role>\r?\n',children))
+            assert len(lines)==len(own_before[0])
+            insert=b''.join(f'\t\t\t<Role>{name}</Role>\r\n'.encode() for name in ordered)
+            if lines:
+                assert all(a.end()==b.start() for a,b in zip(lines,lines[1:]))
+                children=children[:lines[0].start()]+insert+children[lines[-1].end():]
+            else:
+                # The measured Role group follows SessionParameter and
+                # precedes CommonTemplate in the schema's child XML order.
+                earlier={b'Language',b'Subsystem',b'StyleItem',b'Style',b'CommonPicture',b'Interface',b'SessionParameter'}
+                following=next((line for line in re.finditer(rb'(?m)^\t\t\t<(\w+)>[^<]*</\1>\r?\n',children) if line.group(1) not in earlier),None)
+                assert following is not None, 'first Role fixture lacks a following root member'
+                children=children[:following.start()]+insert+children[following.start():]
             data=data[:m.start(1)]+children+data[m.end(1):]
         if authored_before[1]!=authored_after[1]:
             pattern=rb'<DefaultRoles(?:\s*/>|>.*?</DefaultRoles>)'
-            desired_default=re.search(pattern,(desired/'Configuration.xml').read_bytes(),re.S)
-            assert desired_default is not None
-            data,count=re.subn(pattern,lambda _:desired_default.group(0),data,flags=re.S)
+            _,_,desired_defaults=role_root(desired)
+            refs=[node.text for node in desired_defaults]
+            if refs:
+                assert all(ref and ref.startswith('Role.') for ref in refs)
+                content=b''.join(f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">{ref}</xr:Item>\r\n'.encode() for ref in refs)
+                desired_default=b'<DefaultRoles>\r\n'+content+b'\t\t\t</DefaultRoles>'
+            else:
+                desired_default=b'<DefaultRoles/>'
+            data,count=re.subn(pattern,lambda _:desired_default,data,flags=re.S)
             assert count==1
         root.write_bytes(data)
     for relative in changed:
@@ -173,7 +193,16 @@ if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
     plans=list(native.role_cohort_plans(lab,args.controls))
+    if args.role_free_from_valid:
+        # The independent historical roles-all preimages have a malformed
+        # ordinary versions count. Keep their strict refusal as separate
+        # evidence; obtain a role-free image by a real reversible removal.
+        valid={p: (old,old_entry) for p,case,old,_,old_entry,_,_ in plans if case=='remove-last-role'}
+        plans=[(p,case,*([valid[p][0]]*2),*([valid[p][1]]*2),donor)
+               for p,case,_,_,_,_,donor in plans if case in native.FIRST_CASES]
 else:
+    if args.role_free_from_valid:
+        parser.error('--role-free-from-valid requires --matrix roles')
     selected = set(native.RETAINED_DESCRIPTORS if args.matrix != 'membership' else ())
     if args.matrix != 'retained':
         selected.update(native.REGISTRY_ONLY_CASES)
@@ -182,10 +211,10 @@ if not args.execute:
     print('Validated', len(plans), 'frozen source cases; no writes')
     raise SystemExit(0)
 check_space()
-run = lab / ('own-'+args.matrix+'-registry-matrix-' + uuid.uuid4().hex)
+run = lab / ('own-'+args.matrix+('-from-valid' if args.role_free_from_valid else '')+'-registry-matrix-' + uuid.uuid4().hex)
 run.mkdir()
 build_info = subprocess.run([str(binary), 'build-info'], env=env, capture_output=True, check=True, timeout=30)
-receipt = {'build_info': json.loads(build_info.stdout), 'binary_sha256': native.sha(binary), 'reader_sha256': native.sha(reader), 'driver_sha256': native.sha(driver), 'fixture_cases': len(plans), 'cases': []}
+receipt = {'build_info': json.loads(build_info.stdout), 'binary_sha256': native.sha(binary), 'reader_sha256': native.sha(reader), 'driver_sha256': native.sha(driver), 'replay_sha256': native.sha(Path(__file__).resolve()), 'role_free_from_valid':args.role_free_from_valid, 'fixture_cases': len(plans), 'cases': []}
 
 def save():
     (run/'manifest.json').write_text(json.dumps(receipt,indent=2,ensure_ascii=False),encoding='utf-8')
@@ -227,6 +256,28 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             source=root/'edit'
             initial_source=root/'initial'
             config('export',initial_source)
+            role_source,role_entry,role_target,role_target_entry=old,old_entry,target,target_entry
+            if args.role_free_from_valid:
+                assert case in native.FIRST_CASES
+                setup=root/'setup'
+                setup.mkdir()
+                setup_edit=root/'setup-edit'
+                expected_setup,changed_setup=prepare_role_edit('remove-last-role',old,old_entry,old,old_entry,None,initial_source,setup_edit,setup)
+                config('import',setup_edit)
+                config('apply','--force','--dynamic=disable')
+                role_free=snapshot('role-free')
+                assert tables(before)==tables(role_free) and not role_free['services']['CONFIGSAVE']
+                role_source=root/'derived'
+                role_source.mkdir()
+                initial_source=role_source/'source'
+                config('export',initial_source)
+                assert not role_root_signature(initial_source)[0] and not role_root_signature(initial_source)[1]
+                assert not role_export_differences(setup_edit,initial_source,expected_setup,tree(initial_source),changed_setup)
+                before=role_free
+                role_entry={'source':native.tree(initial_source)}
+                role_target,role_target_entry=role_source,role_entry
+                row['role_free_input_sha256']=native.sha(db)
+                row['role_free_setup']=True
             initial=tree(initial_source)
             membership=case in native.REGISTRY_ONLY_CASES
             role_case=args.matrix=='roles'
@@ -235,7 +286,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 counts={name:len(tables(before)[name]['data']['rows']) for name in security}
                 assert all(count==0 for count in counts.values())
                 row['security_counts']=counts
-                expected,changed=prepare_role_edit(case,old,old_entry,target,target_entry,donor,initial_source,source,root)
+                expected,changed=prepare_role_edit(case,role_source,role_entry,role_target,role_target_entry,donor,initial_source,source,root)
                 row['changed_source_paths']=changed
                 row['before_source_sha256']=hashlib.sha256(json.dumps(initial,sort_keys=True).encode()).hexdigest()
             elif membership:
