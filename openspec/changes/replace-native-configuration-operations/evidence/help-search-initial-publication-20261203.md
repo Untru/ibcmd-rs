@@ -49,6 +49,23 @@ Probe source SHA-256:
 Probe executable SHA-256:
 `ed7bc334488cee739fc57bfc6a80e09f4c63574748c672a95fb6824d12322f78`.
 
+## Unversioned Help assets after CF load
+
+Two additional native generated-CF reference controls deliberately place a
+Help body in the final undeclared archived version pair. On both target
+profiles the native loader stages that body with the nil version UUID and
+applies successfully. The three language indexes each contain nine of the
+original ten documents. The nil-version owner is the only exclusion; on
+8.3.27 it was previously document 1, and on 8.5.1 document 5. Surviving IDs
+are contiguous 1–9 in their original relative order. The stored Help body
+and HelpProps are still present. The aggregate native control receipt has
+SHA-256 `6071f2ae1891b0d8867ec562dab827cc220508679954d64e78ce512b3a1ca3f7`.
+The shared initial index constructor now omits only these nil fingerprints
+before assigning IDs, including the empty-index case when all owners have
+nil fingerprints. A failing-first test on both profiles previously refused
+the entire application with `HelpSearch document version is nil` and now
+checks the remaining document, contiguous ID and both stored assets.
+
 Verification:
 
 - `cargo test --locked -p ibcmd-restructure-engine --test bootstrap initial_populated_help_search_binds_owner_versions_and_literal_positions`

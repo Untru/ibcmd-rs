@@ -120,6 +120,7 @@ pub(super) fn plan_initial_help_search<'a>(
         "default HelpSearch language has no descriptor"
     );
     let mut sources = Vec::new();
+    let mut has_owner = false;
     for facts in objects {
         let Some(route) = SourceAssetRegistry.route(&facts.kind, SourceAssetRole::Help) else {
             continue;
@@ -128,6 +129,18 @@ pub(super) fn plan_initial_help_search<'a>(
         let Some(body) = staged.get(&name) else {
             continue;
         };
+        has_owner = true;
+        let version = versions
+            .entries
+            .get(&name)
+            .context("HelpSearch body has no version")?;
+        let version = Uuid::parse_str(version)?;
+        // Native CF load may leave an unversioned trailing Help asset. The
+        // body remains in the configuration, but the initial master index
+        // has no document until the asset obtains a real fingerprint.
+        if version.is_nil() {
+            continue;
+        }
         let pages = analyze_help_search_plaintext(&inflate_complete_row(body)?)?;
         let Ok(pages) = pages
             .into_iter()
@@ -138,11 +151,7 @@ pub(super) fn plan_initial_help_search<'a>(
             // would publish misleading positions for an unclassified HTML encoding.
             return Ok(None);
         };
-        let version = versions
-            .entries
-            .get(&name)
-            .context("HelpSearch body has no version")?;
-        let version_le = Uuid::parse_str(version)?.to_bytes_le();
+        let version_le = version.to_bytes_le();
         let label = protocol::help_search_kind_label(&facts.kind)
             .context("HelpSearch owner kind has no measured display label")?;
         let synonym = facts.synonym.iter().find(|(language, text)| {
@@ -159,7 +168,7 @@ pub(super) fn plan_initial_help_search<'a>(
             pages,
         ));
     }
-    ensure!(!sources.is_empty(), "HelpSearch body has no indexed owner");
+    ensure!(has_owner, "HelpSearch body has no indexed owner");
     let mut rows = Vec::new();
     for language in language_codes.values().collect::<BTreeSet<_>>() {
         let mut documents = Vec::with_capacity(sources.len());
