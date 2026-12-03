@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::{self as rights, Layout as Role};
+use ibcmd_compiler_families::compiler::bodies::style::{self, Layout as Style, StyleItemKind};
 use ibcmd_metadata_model::metadata_model::{
     common::{Header, validate_registry_identity},
     compile_descriptor,
@@ -193,6 +194,70 @@ fn verify_roles(
         );
     }
     Ok(result)
+}
+
+/// A retained Style body can depend on a leaf even when no byte of the
+/// body itself is staged. Rebind those references to each closed graph
+/// whenever the StyleItem cohort changes.
+fn verify_style_bodies(
+    graph: &Graph,
+    stored: &BTreeMap<String, &Vec<u8>>,
+    versions: &ConfigurationVersions,
+) -> Result<()> {
+    let mut items = BTreeMap::new();
+    for owner in graph
+        .facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == Style::ITEM_KIND)
+        .flat_map(|(_, ids)| ids)
+    {
+        let (_, xml) = graph.descriptor(owner)?;
+        let document = MetadataXml::parse(xml)?;
+        let kind = match document
+            .object()?
+            .child("Properties")
+            .and_then(|node| node.child_text("Type"))
+        {
+            Some(Style::XML_COLOR) => StyleItemKind::Color,
+            Some(Style::XML_FONT) => StyleItemKind::Font,
+            Some(Style::XML_BORDER) => StyleItemKind::Border,
+            _ => anyhow::bail!("unrepresented StyleItem type in existing registry projection"),
+        };
+        ensure!(
+            items.insert(owner.clone(), kind).is_none(),
+            "duplicate StyleItem identity in registry graph"
+        );
+    }
+    for owner in graph
+        .facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == Style::KIND)
+        .flat_map(|(_, ids)| ids)
+    {
+        let body = format!("{owner}.{}", Style::SUFFIX);
+        let physical = owner_census(stored, owner);
+        ensure!(
+            physical == owner_census(&versions.entries, owner) && physical.contains(owner),
+            "Style physical body and version census disagree"
+        );
+        ensure!(
+            physical.iter().all(|name| name == owner || name == &body),
+            "Style owns unmeasured auxiliary rows"
+        );
+        if physical.contains(&body) {
+            style::validate_plaintext(
+                &inflate_complete_row(stored[&body])?,
+                graph.compiler.is_xml_2_21(),
+                &|id| items.get(id).copied(),
+            )
+            .with_context(|| {
+                format!("Style {owner} body does not bind this generation's StyleItem inventory")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Result<bool> {
@@ -404,6 +469,15 @@ pub fn project_existing_root_registry(
     // even if the Role itself is not one of the edited root leaves.
     let old_roles = verify_roles(&previous, &old_stored, &old_versions)?;
     let new_roles = verify_roles(&effective, &new_stored, &new_versions)?;
+    if selected.iter().any(|owner| {
+        before_members
+            .get(*owner)
+            .or_else(|| after_members.get(*owner))
+            .is_some_and(|member| kind_of_class(&member.class) == Some(Style::ITEM_KIND))
+    }) {
+        verify_style_bodies(&previous, &old_stored, &old_versions)?;
+        verify_style_bodies(&effective, &new_stored, &new_versions)?;
+    }
     let registry = inflate_complete_row(input.registry)?;
     let main = si::parse(&registry)?;
     let mut removals = Vec::new();

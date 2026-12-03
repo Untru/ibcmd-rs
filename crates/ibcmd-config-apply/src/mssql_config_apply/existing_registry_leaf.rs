@@ -453,6 +453,7 @@ mod tests {
     fn membership_stage(
         profile: BootstrapProfile,
         add: bool,
+        dependent_style: bool,
     ) -> (ConfigurationSnapshot, String, String) {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
@@ -466,6 +467,12 @@ mod tests {
         let anchor = PathBuf::from("registry-membership-sql");
         let pack = |present: bool| {
             let mut xml = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap();
+            if dependent_style {
+                xml = xml.replace(
+                    "</ChildObjects>",
+                    "<Style>CovTemplate</Style><Style>CovErpParityStyle</Style></ChildObjects>",
+                );
+            }
             if present {
                 xml = xml.replace(
                     "</ChildObjects>",
@@ -482,6 +489,14 @@ mod tests {
                     Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
                 ),
             ];
+            if dependent_style {
+                for path in ["Styles/CovTemplate.xml", "Styles/CovErpParityStyle.xml"] {
+                    files.push((
+                        anchor.join(path),
+                        Arc::new(fs::read(public.join(path)).unwrap()),
+                    ));
+                }
+            }
             if present {
                 files.push((
                     anchor.join(item_path),
@@ -524,6 +539,12 @@ mod tests {
         let (next, next_config, new_item) = pack(add);
         assert_eq!(config, next_config);
         let item = old_item.or(new_item).unwrap();
+        if dependent_style {
+            assert!(!add);
+            let style = style_fixture::style_stage(profile);
+            assert_eq!(style.item, item);
+            old.insert(style.body.clone(), style.packed[&style.body].clone());
+        }
         let names = old.keys().cloned().collect::<Vec<_>>();
         old.insert(
             "versions".into(),
@@ -617,7 +638,7 @@ mod tests {
         };
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             for add in [true, false] {
-                let (mut source, config, item) = membership_stage(profile, add);
+                let (mut source, config, item) = membership_stage(profile, add, false);
                 let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
                 let names = staged
                     .iter()
@@ -690,6 +711,19 @@ mod tests {
                 assert_eq!(plan.output().active.iter().any(|row| row.name == item), add);
                 assert!(!plan.output().active.iter().any(|row| row.name == "deleted"));
             }
+        }
+    }
+
+    #[test]
+    fn removing_a_style_item_cannot_leave_a_retained_style_body_reference() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (source, _, _) = membership_stage(profile, false, true);
+            let check = check_change(&source, profile).unwrap();
+            assert!(crate::portable::registry_membership_candidate(&check));
+            assert!(
+                crate::portable::project_root_registry_stage(&source, profile).is_err(),
+                "a retained Style body still references the removed StyleItem"
+            );
         }
     }
 

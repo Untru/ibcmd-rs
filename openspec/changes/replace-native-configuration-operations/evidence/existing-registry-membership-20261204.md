@@ -45,6 +45,17 @@ marker, physical staged digest drift, preserved schema and no structural
 plan. The retained SQL tests and complete config-apply suite also passed.
 These tests do not substitute for live SQL Server/PostgreSQL publication.
 
+An additional synthetic regression showed that a conservative harmless
+removal verdict and successful registry projection were insufficient when
+an unchanged Style body still referenced the removed StyleItem. The new
+test `removing_a_style_item_cannot_leave_a_retained_style_body_reference`
+failed on the preceding commit, then passed on both profiles after binding
+the complete versioned Style body inventories to the old and effective
+typed StyleItem sets. No unknown Style asset or dangling reference is
+published. All five retained/membership SQL and portable tests and strict
+all-target clippy for both affected crates passed. The associated mixed
+Style-body-changing transition remains independent acceptance work.
+
 The expanded native File oracle validates four isolated membership stages
 on frozen ~4 MB native controls. The 8.3.27 source cases each change only
 24 descriptor paths plus Configuration; the 8.5.1 cases change 27 plus

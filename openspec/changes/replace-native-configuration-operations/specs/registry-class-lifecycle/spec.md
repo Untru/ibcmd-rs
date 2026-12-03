@@ -155,6 +155,13 @@ security, runtime and extension state.
 - **WHEN** the registry-only membership admission is evaluated
 - **THEN** it SHALL NOT authorize this mixed transition or discard any unrelated checker reason
 
+#### Scenario: A retained Style body names a removed StyleItem
+
+- **GIVEN** a StyleItem change and a retained, unchanged Style body that references the existing item
+- **WHEN** registry admission binds the old and effective descriptor inventories
+- **THEN** the body SHALL validate against both complete typed StyleItem inventories
+- **AND** a dangling or incompatible effective reference SHALL refuse before publication
+
 ### Requirement: A root registry projection is bound to the complete staged generation
 
 The portable planner SHALL bind the exact active and effective logical row
