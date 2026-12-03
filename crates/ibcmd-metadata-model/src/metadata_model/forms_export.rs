@@ -319,11 +319,33 @@ fn common_form(payload: &Brace, context: &ExportContext) -> Result<Element> {
 }
 
 /// An object's template: `{2,type,<header>}`.
-fn template(payload: &Brace) -> Result<Element> {
+fn template_members(payload: &Brace) -> Result<(&Brace, &Brace)> {
     let fields = record(payload, "2", "Template")?;
-    let head = header(item(fields, 2)?)?;
-    let properties =
-        header_properties(&head)?.child(coded("TemplateType", item(fields, 1)?, TEMPLATE_TYPES)?);
+    Ok((item(fields, 1)?, item(fields, 2)?))
+}
+
+pub(super) fn owned_template_service_facts(
+    row: &Brace,
+) -> Result<super::CommonResourceServiceFacts> {
+    let outer = list(row)?;
+    let [version, payload, tail] = outer else {
+        bail!("invalid owned Template envelope")
+    };
+    ensure!(
+        number(version)? == 1 && number(tail)? == 0 && list(payload)?.len() == 3,
+        "invalid owned Template record"
+    );
+    let (kind, header) = template_members(payload)?;
+    Ok(super::CommonResourceServiceFacts {
+        header: super::Header::from_stored(header)?,
+        template_type: Some(code_text(kind, TEMPLATE_TYPES)?),
+    })
+}
+
+fn template(payload: &Brace) -> Result<Element> {
+    let (kind, header_node) = template_members(payload)?;
+    let head = header(header_node)?;
+    let properties = header_properties(&head)?.child(coded("TemplateType", kind, TEMPLATE_TYPES)?);
     Ok(el("Template").attr("uuid", head.uuid).child(properties))
 }
 

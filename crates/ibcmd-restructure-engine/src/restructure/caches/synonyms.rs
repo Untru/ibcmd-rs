@@ -86,6 +86,12 @@ pub struct Synonyms {
     pub sections: Vec<Section>,
 }
 
+pub(crate) struct OwnedPresentation<'a> {
+    pub owner: &'a str,
+    pub identity: &'a str,
+    pub pairs: &'a [(String, String)],
+}
+
 /// The keys of a section in the order the platform fills it in: kind by kind ([`CLASS_ORDER`]), each in
 /// the order of its root collection. Fails when a key is not an object of a known kind of the root.
 pub fn insertion_order<'a>(
@@ -254,13 +260,13 @@ impl Synonyms {
         )
     }
 
-    /// Presentation-bearing owned forms are visited after the root
-    /// presentation owners, in their complete declared order. Construct the
-    /// final section once, with no unknown retained keys.
+    /// Presentation-bearing owned forms are visited immediately after each
+    /// respective root owner, not in a separate trailing form phase. The
+    /// colliding mixed native 8.3.27 control distinguishes the order.
     pub(crate) fn add_initial_owned(
         &mut self,
         property: &str,
-        owned: &[(&str, &[(String, String)])],
+        owned: &[OwnedPresentation<'_>],
         collections: &[Collection],
         kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
     ) -> Result<()> {
@@ -284,17 +290,32 @@ impl Synonyms {
             .keys()
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
-        let mut insertion = initial_insertion_order(&root_keys, collections, kind_of_class)?;
-        for (id, pairs) in owned {
-            if pairs.is_empty()
+        let mut owner_keys = root_keys.clone();
+        let mut children = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for form in owned {
+            if form.pairs.is_empty()
                 || values
-                    .insert((*id).to_owned(), Self::value(pairs))
+                    .insert(form.identity.to_owned(), Self::value(form.pairs))
                     .is_some()
             {
                 bail!("initial owned presentation inventory differs");
             }
-            insertion.push(id);
+            owner_keys.insert(form.owner.to_owned());
+            children.entry(form.owner).or_default().push(form.identity);
         }
+        let mut insertion = Vec::new();
+        for owner in initial_insertion_order(&owner_keys, collections, kind_of_class)? {
+            if root_keys.contains(owner) {
+                insertion.push(owner);
+            }
+            if let Some(forms) = children.remove(owner) {
+                insertion.extend(forms);
+            }
+        }
+        anyhow::ensure!(
+            children.is_empty() && insertion.len() == values.len(),
+            "initial owned presentation traversal differs"
+        );
         section.entries = iteration_order(insertion)?
             .into_iter()
             .map(|key| (key.to_owned(), values[key].clone()))

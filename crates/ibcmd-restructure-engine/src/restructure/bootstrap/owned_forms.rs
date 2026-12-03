@@ -193,17 +193,19 @@ impl InitialOwnedForms {
         service: &mut BTreeMap<&'static str, Vec<u8>>,
         collections: &[crate::restructure::caches::root::Collection],
     ) -> Result<()> {
-        use crate::restructure::caches::{root::kind_of_class, synonyms::Synonyms};
+        use crate::restructure::caches::{
+            root::kind_of_class,
+            synonyms::{OwnedPresentation, Synonyms},
+        };
         use ibcmd_restructure::service_cache::rows;
         let presentations = self
             .forms
             .iter()
             .filter(|form| !form.facts.extended_presentation.is_empty())
-            .map(|form| {
-                (
-                    form.facts.header.uuid.as_str(),
-                    form.facts.extended_presentation.as_slice(),
-                )
+            .map(|form| OwnedPresentation {
+                owner: &form.owner,
+                identity: &form.facts.header.uuid,
+                pairs: &form.facts.extended_presentation,
             })
             .collect::<Vec<_>>();
         if !presentations.is_empty() {

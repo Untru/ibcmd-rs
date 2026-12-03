@@ -1018,13 +1018,8 @@ pub fn plan_with_clock(
                 .iter()
                 .map(|(_, facts, _)| facts.uuid.as_str())
                 .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
-                .chain(
-                    information_registers
-                        .iter()
-                        .map(|item| item.header.uuid.as_str()),
-                )
                 .collect(),
-            nonpersistent_order: &["DataProcessor", "Report"]
+            post_reference_order: &[protocol::DATA_PROCESSOR_KIND, protocol::REPORT_KIND]
                 .into_iter()
                 .flat_map(|kind| {
                     nonpersistent
@@ -1032,6 +1027,11 @@ pub fn plan_with_clock(
                         .filter(move |owner| owner.facts.kind == kind)
                         .map(|owner| owner.facts.uuid.as_str())
                 })
+                .chain(
+                    information_registers
+                        .iter()
+                        .map(|owner| owner.header.uuid.as_str()),
+                )
                 .collect::<Vec<_>>(),
             exchange_owners: &exchange_plans
                 .iter()

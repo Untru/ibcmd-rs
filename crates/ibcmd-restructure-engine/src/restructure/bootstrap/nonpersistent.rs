@@ -8,12 +8,11 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::template_kind::TemplateKind;
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
-    common::CommonResourceServiceFacts,
+    common::{CommonResourceServiceFacts, owned_template_service_facts},
     compile_descriptor,
     export::{
         ExportContext, ObjectNames, decode_object, names::owned_objects_strict, write_document,
     },
-    xml::MetadataXml,
 };
 use ibcmd_restructure::{
     brace::{Brace, NIL_UUID, parse_row_strict},
@@ -105,25 +104,17 @@ pub(super) fn decode(
             parse_row_strict(&reconstructed)? == row,
             "owned Template descriptor has an unrepresented stored field"
         );
-        let document = MetadataXml::parse(xml.as_bytes())?;
-        let object = document.object()?;
-        let properties = object
-            .child("Properties")
-            .context("missing Template properties")?;
-        let header = ibcmd_metadata_model::metadata_model::common::Header::from_properties(
-            object.attr("uuid").context("missing Template identity")?,
-            properties,
+        let template = owned_template_service_facts(&row)?;
+        ensure!(
+            template.header.uuid == id,
+            "owned Template identity differs"
         );
-        ensure!(header.uuid == id, "owned Template identity differs");
-        let template_type = TemplateKind::parse(
-            properties
-                .child_text("TemplateType")
-                .context("missing Template kind")?,
+        TemplateKind::parse(
+            template
+                .template_type
+                .context("missing owned Template kind")?,
         )?;
-        templates.push(CommonResourceServiceFacts {
-            header,
-            template_type: Some(template_type.as_str()),
-        });
+        templates.push(template);
     }
     if kind == REPORT_KIND
         && let Some(id) = super::owned_forms::referenced_role(&facts, "MainDataCompositionSchema")?

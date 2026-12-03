@@ -157,6 +157,8 @@ pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
 /// form decoder retains its tolerant API for other historical owner kinds.
 pub struct OwnedFormRecord<'a> {
     pub interface_compatibility_mode: Option<&'a Brace>,
+    pub header: &'a Brace,
+    pub extended_presentation: Option<&'a Brace>,
 }
 
 pub fn owned_form_record(row: &Brace) -> Result<OwnedFormRecord<'_>> {
@@ -253,6 +255,8 @@ pub fn owned_form_record_for(row: &Brace, with_presentation: bool) -> Result<Own
     }
     Ok(OwnedFormRecord {
         interface_compatibility_mode: record.get(INTERFACE_MODE),
+        header: &record[RECORD_HEADER],
+        extended_presentation: with_presentation.then(|| &wrapper[TAIL]),
     })
 }
 

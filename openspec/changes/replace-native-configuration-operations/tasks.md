@@ -129,8 +129,12 @@ and `verify-change` / `review-change` to each integrated increment.
   Managed owned-form subset: [initial forms](evidence/initial-owned-managed-forms.md),
   with complete descriptor/bundle framing and root/member preorder.
   Information-register subset: [initial information registers](evidence/initial-information-registers-20261203.md),
-  eighteen exact native planner and own File execution proofs; SQL backend,
-  full source cycle and complete-family acceptance remain open.
+  eighteen exact native planner and own File execution proofs.
+  Report/DataProcessor, mixed service-order and 28 further own File proofs,
+  all four composed SQL backend/profile first-apply and recovery tests:
+  [composed first-publication checkpoint](evidence/initial-nonpersistent-composed-20261203.md).
+  Full source cycle, unrepresented valid InformationRegister layout,
+  and complete-family acceptance remain open.
 - [ ] 6b1. Implement first publication of configuration-generated
   application records, starting with measured empty and ordered nonempty
   enumerations. Bind them to the shared typed table definitions and all

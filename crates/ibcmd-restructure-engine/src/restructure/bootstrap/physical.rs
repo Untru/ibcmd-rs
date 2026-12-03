@@ -509,11 +509,11 @@ pub(super) fn build(
         running.allocate(&constant.uuid, CONSTANT_TABLE_KIND)?;
         running.allocate(&constant.uuid, CONSTANT_VALUE_KIND)?;
     }
-    for sequence in sequences {
-        sequence.allocate(&mut running, &common)?;
-    }
     for register in information_registers {
         register.allocate(&mut running, &common)?;
+    }
+    for sequence in sequences {
+        sequence.allocate(&mut running, &common)?;
     }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
@@ -566,11 +566,11 @@ pub(super) fn build(
     for journal in journals {
         journal.append_names(&running.names_after, &mut table_names)?;
     }
-    for sequence in sequences {
-        sequence.append_names(&running.names_after, &mut table_names)?;
-    }
     for register in information_registers {
         register.append_names(&running.names_after, &mut table_names)?;
+    }
+    for sequence in sequences {
+        sequence.append_names(&running.names_after, &mut table_names)?;
     }
     for exchange in exchange_plans {
         let facts = &exchange.facts;
@@ -737,20 +737,20 @@ pub(super) fn build(
         &mut tables,
         &mut initial_rows,
     )?;
-    for sequence in sequences {
-        sequence.append_tables(
-            &running.names_after,
-            &context.refs,
-            &context.common,
-            &mut schema,
-            &mut tables,
-        )?;
-    }
     for register in information_registers {
         register.append_tables(
             &running.names_after,
             &context.refs,
             &created,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for sequence in sequences {
+        sequence.append_tables(
+            &running.names_after,
+            &context.refs,
             &context.common,
             &mut schema,
             &mut tables,
@@ -1041,9 +1041,9 @@ pub(super) fn build(
             });
         }
     }
-    if !enumerations.is_empty() {
+    let enum_section = if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
-        sections.push(Section {
+        Some(Section {
             class: all
                 .iter()
                 .find(|collection| {
@@ -1066,11 +1066,12 @@ pub(super) fn build(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
-        });
-    }
-    // Native's complete mixed cohort establishes the exchange phase after
-    // constants even across the section map's ninth-insertion rehash.
-    super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
+        })
+    } else {
+        None
+    };
+    // The integrated Register/Sequence/Report/Enum controls distinguish
+    // the native section insertion history after the ninth-key rehash.
     super::information_registers::append_caches(
         information_registers,
         &all,
@@ -1079,6 +1080,7 @@ pub(super) fn build(
         &mut synonyms,
         &mut help.entries,
     )?;
+    super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
     super::document_journals::append_caches(
         journals,
         &journal_patterns,
@@ -1114,6 +1116,7 @@ pub(super) fn build(
         service.insert(CACHE_59274B8D, serialize_row(&Brace::List(relations)));
     }
     super::nonpersistent::append_type_index(nonpersistent, &all, &mut sections)?;
+    sections.extend(enum_section);
     super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     sections.extend(exchange_section);
     let exchange_sections = exchange_plans
@@ -1226,11 +1229,11 @@ pub(super) fn build(
         })
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
-    for sequence in sequences {
-        sequence.append_xdto(&context.refs, &refs, &context.common, &mut model)?;
-    }
     for register in information_registers {
         register.append_xdto(&created, &context.refs, &refs, &context.common, &mut model)?;
+    }
+    for sequence in sequences {
+        sequence.append_xdto(&context.refs, &refs, &context.common, &mut model)?;
     }
     super::constants::append_xdto(constants, &context.refs, &refs, &mut model)?;
     service.insert(rows::XDTO, model.render());

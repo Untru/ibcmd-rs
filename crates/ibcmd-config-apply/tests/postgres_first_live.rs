@@ -1,6 +1,8 @@
 //! Explicit first-apply/repeat/rehearse/recover evidence on an own-created
 //! disposable database containing a complete, unapplied synthetic stage.
 use anyhow::{Result, ensure};
+#[path = "support/first_publication_postimage.rs"]
+mod first_publication_postimage;
 #[path = "support/pg_recovery_fault.rs"]
 mod recovery_fault;
 use ibcmd_config_apply::{
@@ -617,9 +619,29 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     if let Ok(expected) = std::env::var("IBCMD_RS_PG_TEST_JOURNAL_COUNT") {
         ensure!(journal_tables.len() == expected.parse::<usize>()?);
     }
+    let information_tables = staged
+        .created_tables()
+        .iter()
+        .filter(|table| {
+            ["_InfoRgOpt", "_InfoRgSL", "_InfoRgSF", "_InfoRg"]
+                .iter()
+                .any(|kind| {
+                    table.name.strip_prefix(kind).is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    let verify_postimage =
+        if let Ok(expected) = std::env::var("IBCMD_RS_PG_TEST_INFORMATION_REGISTER_COUNT") {
+            ensure!(information_tables.len() == expected.parse::<usize>()?);
+            true
+        } else {
+            false
+        };
     let check_registration_tables = || -> Result<()> {
         client.with_session(|c| {
-            for table in sequence_tables.iter().chain(&journal_tables) {
+            for table in sequence_tables.iter().chain(&journal_tables).chain(&information_tables) {
                 let name = table.name.to_ascii_lowercase();
                 ensure!(staged.initial_rows_for(&table.name).is_none());
                 let mut counts = Vec::new();
@@ -679,10 +701,16 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let initial = rows()?;
     check_bot_queues()?;
     check_registration_tables()?;
+    if verify_postimage {
+        first_publication_postimage::check(staged.output(), &client.with_session(read)?)?;
+    }
     let after = client.with_session(read)?.fingerprint()?;
     ensure!(postgres_apply::apply(&client, &options)?.nothing_to_apply && rows()? == initial);
     check_bot_queues()?;
     check_registration_tables()?;
+    if verify_postimage {
+        first_publication_postimage::check(staged.output(), &client.with_session(read)?)?;
+    }
     let table = &tables[0];
     let cast = renderer.column_type(groups[0].columns().last().unwrap())?;
     run(&format!(

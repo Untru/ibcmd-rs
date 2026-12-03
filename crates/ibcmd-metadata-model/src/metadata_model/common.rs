@@ -122,6 +122,18 @@ impl Header {
         }
     }
 
+    /// The publication caches consume stored display text, not the
+    /// XML dialect's normalized line-break representation.
+    fn from_stored(node: &Brace) -> Result<Self> {
+        let raw = super::export::values::header(node)?;
+        Ok(Self {
+            uuid: raw.uuid.to_ascii_lowercase(),
+            name: raw.name,
+            synonym: stored_localized_pairs(&raw.synonym)?,
+            comment: raw.comment,
+        })
+    }
+
     pub fn of(object: &ObjectXml<'_>) -> Result<Self> {
         Ok(Self::from_properties(&object.uuid, object.properties()?))
     }
@@ -147,6 +159,40 @@ impl Header {
             Brace::num(0),
         ]
     }
+}
+
+fn stored_localized_pairs(node: &Brace) -> Result<Localized> {
+    let members = node
+        .as_list()
+        .context("stored localized string is not a list")?;
+    let (count, pairs) = members
+        .split_first()
+        .context("stored localized string has no count")?;
+    let count = count
+        .as_atom()
+        .and_then(|count| count.parse::<usize>().ok())
+        .context("stored localized string count is invalid")?;
+    anyhow::ensure!(
+        count.checked_mul(2) == Some(pairs.len()),
+        "stored localized string inventory differs"
+    );
+    pairs
+        .chunks_exact(2)
+        .map(|pair| {
+            let [language, text] = pair else {
+                unreachable!("checked localized pair width")
+            };
+            Ok((
+                language
+                    .as_str()
+                    .context("stored language is not a string")?
+                    .to_owned(),
+                text.as_str()
+                    .context("stored localized value is not a string")?
+                    .to_owned(),
+            ))
+        })
+        .collect()
 }
 
 fn child_properties(element: &Element) -> Result<&Element> {
@@ -768,6 +814,11 @@ pub fn common_resource_service_facts(
         header,
         template_type,
     })
+}
+
+/// Complete owned Template descriptor facts, with the native stored header.
+pub fn owned_template_service_facts(row: &Brace) -> Result<CommonResourceServiceFacts> {
+    forms_export::owned_template_service_facts(row)
 }
 
 // ---------------------------------------------------------------------------
@@ -2161,18 +2212,14 @@ pub fn owned_form_service_facts(
         .ok_or_else(|| anyhow!("owned Form has no properties"))?;
     let form_type = form_type_code(properties)?;
     Ok(FormServiceFacts {
-        header: Header::from_properties(
-            object
-                .attr("uuid")
-                .ok_or_else(|| anyhow!("owned Form has no UUID"))?,
-            properties,
-        ),
+        header: Header::from_stored(framing.header)?,
         include_help_in_contents: flag(properties, "IncludeHelpInContents")?,
         form_type,
         is_managed: form_type == code("Managed", FORM_TYPES, "FormType")?,
-        extended_presentation: properties
-            .child("ExtendedPresentation")
-            .map(Element::localized)
+        extended_presentation: framing
+            .extended_presentation
+            .map(stored_localized_pairs)
+            .transpose()?
             .unwrap_or_default(),
     })
 }

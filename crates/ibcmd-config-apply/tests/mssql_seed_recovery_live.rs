@@ -15,6 +15,8 @@ use std::{
     fs,
     path::PathBuf,
 };
+#[path = "support/first_publication_postimage.rs"]
+mod first_publication_postimage;
 #[derive(Debug)]
 struct UnusedActivation;
 impl MainActivationRowSource for UnusedActivation {
@@ -441,8 +443,32 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     if let Ok(expected) = std::env::var("IBCMD_TEST_SQL_SEED_JOURNAL_COUNT") {
         ensure!(journal_tables.len() == expected.parse::<usize>()?);
     }
+    let information_tables = plan
+        .created_tables()
+        .iter()
+        .filter(|table| {
+            ["_InfoRgOpt", "_InfoRgSL", "_InfoRgSF", "_InfoRg"]
+                .iter()
+                .any(|kind| {
+                    table.name.strip_prefix(kind).is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    let verify_postimage =
+        if let Ok(expected) = std::env::var("IBCMD_TEST_SQL_SEED_INFORMATION_REGISTER_COUNT") {
+            ensure!(information_tables.len() == expected.parse::<usize>()?);
+            true
+        } else {
+            false
+        };
     let check_registration_tables = || -> Result<()> {
-        for table in sequence_tables.iter().chain(&journal_tables) {
+        for table in sequence_tables
+            .iter()
+            .chain(&journal_tables)
+            .chain(&information_tables)
+        {
             ensure!(plan.initial_rows_for(&table.name).is_none());
             let counts = client.query_rows(
                 &format!(
@@ -506,6 +532,12 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let initial = rows()?;
     check_bot_queues()?;
     check_registration_tables()?;
+    if verify_postimage {
+        first_publication_postimage::check(
+            plan.output(),
+            &snapshot::mssql::read(client, &database)?,
+        )?;
+    }
     let after = snapshot::mssql::read(client, &database)?.fingerprint()?;
     ensure!(
         mssql_config_apply::apply_staged_configuration(&sql, &options)?.nothing_to_apply
@@ -513,6 +545,12 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     );
     check_bot_queues()?;
     check_registration_tables()?;
+    if verify_postimage {
+        first_publication_postimage::check(
+            plan.output(),
+            &snapshot::mssql::read(client, &database)?,
+        )?;
+    }
     let table = &tables[0];
     client.execute(&format!("{prefix}UPDATE {table} SET _RecordKey=0x32"), &[])?;
     ensure!(
