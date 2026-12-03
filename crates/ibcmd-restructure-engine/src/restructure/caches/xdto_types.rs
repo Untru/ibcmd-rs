@@ -71,15 +71,27 @@ pub(crate) struct InitialEnumeration<'a> {
 }
 
 fn object_block(definition: &InitialObject<'_>) -> String {
-    let mut block = definition.section_blocks.concat();
-    let object = definition.family.object();
-    let name = escape_xml_text(definition.name);
+    typed_object_block(
+        definition.family.object(),
+        definition.name,
+        &definition.section_blocks,
+        definition
+            .standard_lines
+            .iter()
+            .chain(&definition.attribute_lines),
+    )
+}
+
+fn typed_object_block<'a>(
+    object: &str,
+    name: &str,
+    section_blocks: &[String],
+    lines: impl Iterator<Item = &'a String>,
+) -> String {
+    let mut block = section_blocks.concat();
+    let name = escape_xml_text(name);
     block.push_str(&format!("\t\t<objectType name=\"{object}.{name}\">\r\n"));
-    for line in definition
-        .standard_lines
-        .iter()
-        .chain(&definition.attribute_lines)
-    {
+    for line in lines {
         block.push_str(line);
     }
     block.push_str("\t\t</objectType>\r\n");
@@ -299,6 +311,16 @@ impl XdtoModel {
         objects: &[InitialObject<'_>],
         enumerations: &[InitialEnumeration<'_>],
     ) -> Result<Self> {
+        Self::initial_objects_enumerations_and_accounting(objects, enumerations, &[])
+    }
+
+    /// Accounting records appear directly after the account-chart object
+    /// family, before the exchange plan/cat/doc object blocks.
+    pub(crate) fn initial_objects_enumerations_and_accounting(
+        objects: &[InitialObject<'_>],
+        enumerations: &[InitialEnumeration<'_>],
+        accounting: &[String],
+    ) -> Result<Self> {
         let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
         let close = "\t</package>";
         let at = model
@@ -321,8 +343,20 @@ impl XdtoModel {
             );
             types.push_str(&enumeration_block(enumeration)?);
         }
-        for object in objects {
+        let account_end = objects
+            .iter()
+            .rposition(|object| object.family == Family::AccountChart);
+        ensure!(
+            accounting.is_empty() || account_end.is_some(),
+            "accounting XDTO blocks require their verified chart family"
+        );
+        for (position, object) in objects.iter().enumerate() {
             types.push_str(&object_block(object));
+            if account_end == Some(position) {
+                for block in accounting {
+                    types.push_str(block);
+                }
+            }
         }
         model.xml.insert_str(at, &types);
         Ok(model)
@@ -934,12 +968,83 @@ pub fn section_property_line(
     line_number_length: LineNumberLength,
 ) -> String {
     let row = family.row();
-    let owner = escape_xml_text(owner);
-    let section = escape_xml_text(section);
-    format!(
-        "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{section}\" type=\"d4p1:{row}.{owner}.{section}\" lowerBound=\"0\" upperBound=\"{maximum}\"/>\r\n",
-        maximum = line_number_length.max_rows()
+    repeated_reference_property(
+        section,
+        &format!("{row}.{owner}.{section}"),
+        line_number_length.max_rows(),
     )
+}
+
+fn repeated_reference_property(name: &str, type_name: &str, maximum: u32) -> String {
+    let name = escape_xml_text(name);
+    let type_name = escape_xml_text(type_name);
+    format!(
+        "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{name}\" type=\"d4p1:{type_name}\" lowerBound=\"0\" upperBound=\"{maximum}\"/>\r\n"
+    )
+}
+
+/// Untyped composite property, shared with measured empty extra dimensions.
+fn untyped_property(name: &str, lower: &str) -> String {
+    let name = escape_xml_text(name);
+    format!("\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n")
+}
+
+/// The four native object blocks of an accounting register linked to a
+/// verified recorder and chart. ExtDimensions exists even when the chart
+/// has zero extra dimensions; its Type and Value remain untyped.
+pub(crate) fn accounting_register_blocks(
+    name: &str,
+    correspondence: bool,
+    recorder: &str,
+    account: &str,
+    properties: &[String],
+) -> Result<Vec<String>> {
+    use ibcmd_restructure::schema::accounting_register_layout as l;
+    let recorder_type = format!("DocumentRef.{recorder}");
+    let account_type = format!("{}.{}", account_layout::REFERENCE_XDTO, account);
+    let record_type = format!("{}.{name}", l::RECORD_XDTO);
+    ensure!(
+        is_ncname(&recorder_type) && is_ncname(&account_type) && is_ncname(&record_type),
+        "invalid accounting register XDTO type or reference name"
+    );
+    let recorder = reference_property("Recorder", &recorder_type, false);
+    let mut record = vec![
+        recorder.clone(),
+        primitive_property("Period", "xs:dateTime", false),
+    ];
+    if !correspondence {
+        record.push(namespaced_property(
+            "RecordType",
+            "AccountingRecordType",
+            ENTERPRISE,
+            false,
+        ));
+    }
+    record.push(primitive_property("Active", "xs:boolean", false));
+    if correspondence {
+        record.extend([
+            reference_property("AccountDr", &account_type, false),
+            reference_property("AccountCr", &account_type, false),
+        ]);
+    } else {
+        record.push(reference_property("Account", &account_type, false));
+    }
+    record.extend_from_slice(properties);
+    let set = [
+        namespaced_property("Filter", "Filter", ENTERPRISE, false),
+        repeated_reference_property("Record", &record_type, 999999999),
+    ];
+    let key = [
+        recorder,
+        primitive_property("LineNumber", "xs:decimal", false),
+    ];
+    let ext = [untyped_property("Type", ""), untyped_property("Value", "")];
+    Ok(vec![
+        typed_object_block(l::RECORD_XDTO, name, &[], record.iter()),
+        typed_object_block(l::RECORD_SET_XDTO, name, &[], set.iter()),
+        typed_object_block(l::RECORD_KEY_XDTO, name, &[], key.iter()),
+        typed_object_block(l::EXT_DIMENSIONS_XDTO, name, &[], ext.iter()),
+    ])
 }
 
 /// The row type block of a tabular section (`row_lines` are the property lines of its attributes).
@@ -1103,10 +1208,7 @@ pub fn attribute_property(
         if items.len() < 3 {
             bail!("the pattern of {name} has no type");
         }
-        let name = escape_xml_text(name);
-        return Ok(format!(
-            "\t\t\t<property name=\"{name}\"{lower} nillable=\"true\"/>\r\n"
-        ));
+        return Ok(untyped_property(name, lower));
     };
     let fields = item.as_list().context("a pattern item is not a list")?;
     let tag = fields

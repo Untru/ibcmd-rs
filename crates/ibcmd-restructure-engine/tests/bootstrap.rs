@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/account_charts.rs"]
 mod account_charts;
+#[path = "bootstrap/accounting_registers.rs"]
+mod accounting_registers;
 #[path = "bootstrap/accumulation_registers.rs"]
 mod accumulation_registers;
 #[path = "bootstrap/characteristic_charts.rs"]
@@ -461,6 +463,10 @@ fn member_source_input(
     }
     if let Some(mode) = members.account_charts {
         account_charts::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.accounting_registers {
+        accounting_registers::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1894,6 +1900,7 @@ struct MemberSource {
     accumulation_registers: Option<accumulation_registers::Mode>,
     characteristic_charts: Option<characteristic_charts::Mode>,
     account_charts: Option<account_charts::Mode>,
+    accounting_registers: Option<accounting_registers::Mode>,
 }
 
 #[test]

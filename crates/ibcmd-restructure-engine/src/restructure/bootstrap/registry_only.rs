@@ -78,6 +78,7 @@ pub(super) struct VerifiedDescriptor {
     pub accumulation_register: Option<super::accumulation_registers::AccumulationRegister>,
     pub characteristic_chart: Option<super::characteristic_charts::Chart>,
     pub account_chart: Option<super::account_charts::AccountChart>,
+    pub accounting_register: Option<super::accounting_registers::AccountingRegister>,
     style: bool,
     role: bool,
 }
@@ -104,6 +105,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::accumulation_registers::KIND
         || kind == super::characteristic_charts::KIND
         || kind == super::account_charts::KIND
+        || kind == super::accounting_registers::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -286,6 +288,7 @@ pub(super) fn verify(
                     || kind == super::accumulation_registers::KIND
                     || kind == super::characteristic_charts::KIND
                     || kind == super::account_charts::KIND
+                    || kind == super::accounting_registers::KIND
                 {
                     (None, None)
                 } else {
@@ -304,6 +307,7 @@ pub(super) fn verify(
                     || super::nonpersistent::admitted(kind)
                     || kind == super::information_registers::KIND
                     || kind == super::accumulation_registers::KIND
+                    || kind == super::accounting_registers::KIND
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -473,6 +477,16 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let accounting_register = (candidate.kind == super::accounting_registers::KIND)
+            .then(|| {
+                super::accounting_registers::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -495,6 +509,7 @@ pub(super) fn verify(
                         accumulation_register,
                         characteristic_chart,
                         account_chart,
+                        accounting_register,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

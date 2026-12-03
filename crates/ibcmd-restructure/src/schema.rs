@@ -618,6 +618,7 @@ fn declared_index_with_record_number(
 }
 
 pub use ibcmd_schema::account_chart as account_chart_layout;
+pub use ibcmd_schema::accounting_register as accounting_register_layout;
 pub use ibcmd_schema::accumulation_register as accumulation_register_layout;
 pub use ibcmd_schema::bot_queue;
 pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
@@ -630,6 +631,8 @@ mod accumulation;
 pub use accumulation::*;
 mod account_chart;
 pub use account_chart::*;
+mod accounting_register;
+pub use accounting_register::*;
 
 /// The measured reference table of a characteristic chart. Its actual
 /// characteristic value domain is the generated TypeSets pattern, not a

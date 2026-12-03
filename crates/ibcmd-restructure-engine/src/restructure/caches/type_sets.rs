@@ -97,6 +97,13 @@ const ACCUMULATION_REGISTER_FAMILIES: &[Family] = &[(
         ibcmd_restructure::schema::accumulation_register_layout::RECORD_SET_SLOT,
     )],
 )];
+const ACCOUNTING_REGISTER_FAMILIES: &[Family] = &[(
+    ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_TYPE_SET,
+    &[(
+        ibcmd_restructure::schema::accounting_register_layout::KIND,
+        ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_SLOT,
+    )],
+)];
 
 pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
     FAMILIES
@@ -104,6 +111,7 @@ pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
         .chain(SEQUENCE_FAMILIES)
         .chain(INFORMATION_REGISTER_FAMILIES)
         .chain(ACCUMULATION_REGISTER_FAMILIES)
+        .chain(ACCOUNTING_REGISTER_FAMILIES)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
