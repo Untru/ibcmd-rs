@@ -367,12 +367,9 @@ fn require_shutdown_census(census: &ShutdownCensus, seeds: &BTreeSet<u32>) -> Re
     }
     for listener in &census.listeners {
         if !all.contains(&listener.pid) {
-            return Err(listener_failure(
-                listener,
-                "CIM/TCP census",
-                "absent from the process snapshot",
-            )
-            .into());
+            return Err(
+                listener_failure(listener, "CIM/TCP census", SHUTDOWN_LISTENER_MISSING).into(),
+            );
         }
         if !owned.contains(&listener.pid) || !census.owned.iter().any(|row| row.pid == listener.pid)
         {
@@ -517,6 +514,7 @@ fn incomplete_selected_birth(error: &anyhow::Error) -> Option<(u32, u64)> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CensusPurpose {
     Standalone,
+    ColdShutdown,
     StartupBracket,
     #[cfg(windows)]
     AuthenticatedBracket,
@@ -1866,7 +1864,30 @@ impl NativeRuntime {
     }
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
-        Ok(self.collect_census(None, CensusPurpose::Standalone)?.owned)
+        self.operation_phase(self.options.timeout, |runtime| {
+            let ports = runtime.private_ports();
+            loop {
+                match runtime.collect_census(None, CensusPurpose::ColdShutdown) {
+                    Ok(census) => return Ok(census.owned),
+                    Err(error) => {
+                        if let Some(pid) = missing_shutdown_listener_pid(&error)
+                            && !runtime.failed
+                            && !runtime
+                                .endpoint_listeners(&ports)?
+                                .iter()
+                                .any(|row| row.pid == pid)
+                        {
+                            // Discard the whole sample. The next census must prove
+                            // every listener, including any replacement.
+                            runtime.startup_remaining()?;
+                            continue;
+                        }
+                        runtime.failed = true;
+                        return Err(error);
+                    }
+                }
+            }
+        })
     }
 
     fn collect_census(
@@ -1976,6 +1997,14 @@ impl NativeRuntime {
             Ok(census)
         })();
         if let Err(error) = &result {
+            if purpose == CensusPurpose::ColdShutdown
+                && missing_shutdown_listener_pid(error).is_some()
+                && self.collectors.len() == original_index + 1
+                && self.census_observers[slot].bound.is_some()
+                && self.collectors[original_index].terminal_proved()
+            {
+                return result;
+            }
             if (purpose.is_bracketed() && incomplete_selected_birth(error).is_some())
                 || (purpose == CensusPurpose::StartupBracket && is_cim_snapshot_failure(error))
             {
@@ -2488,7 +2517,7 @@ impl NativeRuntime {
         // Full identities are required only for the original graph, root
         // markers and selected listeners. Opaque foreign service facts grant
         // no registration, worker or signal authority.
-        self.shutdown_census()
+        Ok(self.collect_census(None, CensusPurpose::Standalone)?.owned)
     }
     fn endpoint_listeners(&mut self, ports: &[u16]) -> Result<Vec<Listener>> {
         #[cfg(windows)]
@@ -3693,6 +3722,14 @@ impl std::fmt::Display for ListenerFailure {
 
 impl std::error::Error for ListenerFailure {}
 
+const SHUTDOWN_LISTENER_MISSING: &str = "absent from the process snapshot";
+
+fn missing_shutdown_listener_pid(error: &anyhow::Error) -> Option<u32> {
+    let failure = error.downcast_ref::<ListenerFailure>()?;
+    (failure.phase == "CIM/TCP census" && failure.reason == SHUTDOWN_LISTENER_MISSING)
+        .then_some(failure.pid)
+}
+
 fn listener_failure(
     listener: &Listener,
     phase: &'static str,
@@ -4067,7 +4104,11 @@ mod tests {
             pid: 900,
             port: 7545,
         });
-        assert!(require_shutdown_census(&census, &seeds).is_err());
+        let foreign = require_shutdown_census(&census, &seeds).unwrap_err();
+        assert_eq!(missing_shutdown_listener_pid(&foreign), None);
+        census.listeners.last_mut().unwrap().pid = 901;
+        let missing = require_shutdown_census(&census, &seeds).unwrap_err();
+        assert_eq!(missing_shutdown_listener_pid(&missing), Some(901));
         census.listeners.pop();
         census.foreign[0].parent = 12;
         assert!(require_shutdown_census(&census, &seeds).is_err());

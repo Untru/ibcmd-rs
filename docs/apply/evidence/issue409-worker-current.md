@@ -531,3 +531,16 @@ post-replacement polls and exited normally. The journal then recorded
 `cold_shutdown_intent` and `cold_shutdown_unproved`, with no stop intent
 for either anchor. The CLI retained its original process, so cluster
 shutdown remains unproved.
+
+The public `caa999a1` repeat used another copy of the prepublication
+fixture on the same pair. It replaced worker PID 37128 with PID 36192.
+Thin-client PID 12640 kept RAC session
+`5719d001-403b-4ce7-9000-8e0a794d809d` and the same creation time. The
+server call count advanced from 138 to 717 and the client closed normally
+after three verified post-handoff polls. The independent SQL comparison
+confirmed the exact promotion of four staged rows, leaving 11 active and
+zero staged rows. Cold shutdown stopped before any stop intent because
+the TCP sample listed PID 53628 on port 22962 after the CIM process sample
+had omitted it. The CLI retained the original owner. The shutdown census
+now discards that sample only when a fresh TCP read no longer lists its
+PID, then requires a complete new census within the same phase deadline.
