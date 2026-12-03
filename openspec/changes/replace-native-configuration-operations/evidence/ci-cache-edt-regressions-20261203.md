@@ -75,3 +75,20 @@ retains an atomic refusal of an intentionally unmodeled Picture attribute.
 This is a focused correction to an old expectation after independent actual
 native proof, not a relaxation of the verification policy or full #817
 acceptance.
+
+## Final focused verification
+
+```text
+cargo test --locked -p ibcmd-rs --test integration --no-default-features -- cache_slot_inspection:: direct_edt_import:: --test-threads=2
+  12 passed, 0 failed, 0 ignored (8 cache-slot and 4 direct-EDT tests)
+pwsh -NoProfile -File tools/validate-physical-adapter-policy.ps1
+  passed without baseline changes
+```
+
+The corrected test requires three complete native body comparisons (17/17
+each for explicit 1150, settings-bound 1150 and explicit 1529). Its final
+negative case uses the exact original line endings and an intentionally
+unknown `unexpected` attribute on one Picture value. The actual integrated
+verification diagnostic is `picture value has unmodeled attributes` and names
+the affected template; the target `1Cv8.1CD` and typed source project are
+unchanged. The full integrated gate is separately required for #817.

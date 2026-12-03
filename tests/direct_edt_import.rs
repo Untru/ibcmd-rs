@@ -471,8 +471,11 @@ fn native_1150_edt_pictures_import_with_verification_on_both_builds() {
         !incompatible.status.success(),
         "1529 must refuse unmodeled picture attributes"
     );
+    let diagnostic = String::from_utf8_lossy(&incompatible.stderr);
     assert!(
-        String::from_utf8_lossy(&incompatible.stderr).contains("DCS Template codec rejected data")
+        diagnostic.contains("picture value has unmodeled attributes")
+            && diagnostic.contains("CovCompositionStandardPictures"),
+        "unexpected malformed Picture refusal: {diagnostic}"
     );
     assert_eq!(
         fs::read(data).unwrap(),
