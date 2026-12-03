@@ -783,9 +783,8 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.append_tables(
             &running.names_after,
-            &context.refs,
+            &context,
             &created,
-            &context.common,
             first_turnover,
             &mut schema,
             &mut tables,

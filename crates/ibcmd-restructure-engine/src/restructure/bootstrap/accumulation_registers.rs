@@ -13,7 +13,7 @@ use crate::{
             xdto_types::{RefNames, XdtoModel, attribute_property},
         },
         common::CommonAttributes,
-        create::Created,
+        create::{Context as PhysicalContext, Created},
         entry::{RefTables, attribute_pattern_types, verify_index_key},
         names::DbNames,
         object::ObjectKind,
@@ -457,13 +457,14 @@ impl AccumulationRegister {
     pub(super) fn append_tables(
         &self,
         names: &DbNames,
-        refs: &RefTables,
+        context: &PhysicalContext,
         created: &[Created],
-        common: &CommonAttributes,
         first_turnover: bool,
         schema: &mut DbSchema,
         tables: &mut Vec<PhysicalTable>,
     ) -> Result<()> {
+        let refs = &context.refs;
+        let common = &context.common;
         let number = |kind: &str| {
             names
                 .number_of(&self.header.uuid, kind)

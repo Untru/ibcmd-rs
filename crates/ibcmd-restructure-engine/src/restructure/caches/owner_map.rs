@@ -85,7 +85,7 @@ impl OwnerMap {
                 .map(|entry| entry.object.as_str())
                 .collect::<Vec<_>>();
             per_doc.sort_unstable();
-            for key in iteration_order(per_doc.into_iter())? {
+            for key in iteration_order(per_doc)? {
                 if seen.insert(key) {
                     inserted.push(key);
                 }
