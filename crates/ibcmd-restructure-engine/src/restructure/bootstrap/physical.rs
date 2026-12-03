@@ -58,6 +58,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub constants: &'a [super::constants::Constant],
     pub sequences: &'a [super::sequences::Sequence],
     pub journals: &'a [super::document_journals::Journal],
+    pub nonpersistent: &'a [super::nonpersistent::Nonpersistent],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -110,6 +111,7 @@ pub(super) fn build(
         constants,
         sequences,
         journals,
+        nonpersistent,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -201,7 +203,7 @@ pub(super) fn build(
             allocate_constants_name(&mut running)?;
             names = running.names_after;
         }
-        if !generated_owners.is_empty() || !filter_owners.is_empty() {
+        if !generated_owners.is_empty() || !filter_owners.is_empty() || !nonpersistent.is_empty() {
             let mut sections = Vec::new();
             let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
             if !filter_owners.is_empty() {
@@ -219,6 +221,7 @@ pub(super) fn build(
                 service.insert(rows::NAMES_TABLES, table_names.render());
                 service.insert(rows::SYNONYMS, synonyms.render());
             }
+            super::nonpersistent::append_type_index(nonpersistent, &all, &mut sections)?;
             super::generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
@@ -1019,9 +1022,8 @@ pub(super) fn build(
                 .collect::<Result<Vec<_>>>()?,
         });
     }
-    // Native TypeIndex insertion puts the Enum class before the Node class,
-    // the Constant class before the exchange's owned tabular section class.
-    sections.extend(exchange_section);
+    // Native's complete mixed cohort establishes the exchange phase after
+    // constants even across the section map's ninth-insertion rehash.
     super::sequences::append_caches(sequences, &mut sections, &mut sets)?;
     super::document_journals::append_caches(
         journals,
@@ -1057,7 +1059,9 @@ pub(super) fn build(
         }));
         service.insert(CACHE_59274B8D, serialize_row(&Brace::List(relations)));
     }
+    super::nonpersistent::append_type_index(nonpersistent, &all, &mut sections)?;
     super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
+    sections.extend(exchange_section);
     let exchange_sections = exchange_plans
         .iter()
         .flat_map(|item| item.facts.sections.iter())

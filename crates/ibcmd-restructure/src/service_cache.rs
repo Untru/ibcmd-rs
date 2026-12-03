@@ -14,9 +14,9 @@ pub use ibcmd_schema::filter_service_cache;
 pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
     ATTRIBUTE_KIND, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
-    COMMON_TEMPLATE_KIND, CONSTANT_CLASS, CONSTANT_KIND, DOCUMENT_KIND, ENUM_KIND,
-    EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND,
-    SCHEDULED_JOB_KIND, SUBSYSTEM_KIND,
+    COMMON_TEMPLATE_KIND, CONSTANT_CLASS, CONSTANT_KIND, DATA_PROCESSOR_KIND, DOCUMENT_KIND,
+    ENUM_KIND, EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND,
+    REPORT_KIND, SCHEDULED_JOB_KIND, SUBSYSTEM_KIND, TEMPLATE_KIND,
 };
 pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 
@@ -218,6 +218,9 @@ pub enum OwnedFormRole {
     Choice,
     Folder,
     FolderChoice,
+    Report,
+    ReportSettings,
+    ReportVariant,
 }
 impl OwnedFormRole {
     pub const fn wire_code(self) -> i64 {
@@ -227,6 +230,9 @@ impl OwnedFormRole {
             Self::List => 4,
             Self::Choice => 5,
             Self::FolderChoice => 6,
+            Self::Report => 8,
+            Self::ReportSettings => 9,
+            Self::ReportVariant => 12,
         }
     }
 }
@@ -245,6 +251,23 @@ pub const OWNED_FORM_REFERENCES: &[(&str, OwnedFormRole)] = &[
     ("DefaultFolderChoiceForm", OwnedFormRole::FolderChoice),
     ("AuxiliaryFolderChoiceForm", OwnedFormRole::FolderChoice),
 ];
+
+/// Both nonpersistent families use the same main/auxiliary form role.
+/// Report settings and variant forms add two distinct roles; on both
+/// profiles the main role takes precedence when the same form is reused.
+pub const NONPERSISTENT_FORM_REFERENCES: &[(&str, OwnedFormRole)] = &[
+    ("DefaultForm", OwnedFormRole::Report),
+    ("AuxiliaryForm", OwnedFormRole::Report),
+    ("DefaultSettingsForm", OwnedFormRole::ReportSettings),
+    ("AuxiliarySettingsForm", OwnedFormRole::ReportSettings),
+    ("DefaultVariantForm", OwnedFormRole::ReportVariant),
+];
+
+/// Native first-publication HelpProps keys for Report/DataProcessor owners.
+pub const NONPERSISTENT_FORM_PROPERTIES: &[(&str, &str)] =
+    &[("4", "DefaultForm"), ("11", "AuxiliaryForm")];
+pub const REPORT_COMPOSITION_PROPERTY: &str = "9";
+pub const REPORT_AUXILIARY_VARIANT_PROPERTY: &str = "AuxiliaryVariantForm";
 
 #[cfg(test)]
 mod tests {

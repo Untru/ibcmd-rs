@@ -15,7 +15,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    service_cache::{COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND},
+    service_cache::{COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, TEMPLATE_KIND},
 };
 
 pub(super) fn decode(
@@ -52,7 +52,7 @@ pub(super) fn validate(
             );
             decode_picture(blob)?;
         }
-        COMMON_TEMPLATE_KIND => {
+        COMMON_TEMPLATE_KIND | TEMPLATE_KIND => {
             ensure!(
                 Some(suffix) == body_row_suffix(kind),
                 "template row has an undeclared body suffix"

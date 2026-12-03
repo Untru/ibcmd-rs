@@ -91,6 +91,7 @@ changes as one verified operation without invoking native ibcmd.
 - **WHEN** their complete descriptor and asset graph is validated
 - **THEN** registry member traversal, generated Object/Manager and tabular-section type groups, localized presentations and native property cache SHALL follow measured native order
 - **AND** no application tables or reference types SHALL be invented for nonpersistent objects
+- **AND** native managed-form reference roles, presentation-bearing form wrappers, declared composition templates and direct member/ancestor type dependencies SHALL preserve complete owner identity and measured order
 - **AND** unbound generated identities, owned descriptors, invalid module payloads and unrepresented owned effects SHALL fail before publication.
 
 #### Scenario: Initial catalogs and documents

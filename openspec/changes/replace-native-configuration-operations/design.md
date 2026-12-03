@@ -364,9 +364,27 @@ member descriptor model, without creating application relations. Generate
 the native type-index root and tabular-section groups, registry preorder,
 localized presentations and form-related property cache in the common
 planner. Validate complete declared owned form and module inventory before
-publication; preserve their bytes. Native default/auxiliary roles and
-additional template/command/body consequences require their measured
-contract rather than inventing physical reference tables or XDTO types.
+publication; preserve their bytes. Main and auxiliary forms use the
+measured nonpersistent roles, with Report settings and variant form roles
+and the native priority on collisions. Owned templates are bound to the
+same owner collection; a MainDataCompositionSchema must name an actual
+owned composition template with a verified body. The existing complete
+resource codecs validate its payload, not a special-purpose fallback.
+Report/DataProcessor form wrappers carry their own localized presentation
+and both platforms retain their native command record layouts: 8.5 adds
+two typed roles after the legacy CurrentRowUse coordinate.
+
+Each direct DefinedType occurrence on a nonpersistent member contributes
+its own dependency and the enclosing tabular section/owner dependency.
+Repeated occurrences retain the native reverse-list order and duplicate
+owner occurrences. Global dependency and HelpProps insertion follows the
+measured hash-map traversal, preserving existing owner properties.
+Closed descriptor validation reads compatibility from its immutable input
+inventory, never an unrelated filesystem path or a previous profile's
+global cache. This admits both descriptor revisions in the same process.
+Owned command modules and further resource/body effects still require
+their respective measured contracts rather than invented application
+relations or reference/XDTO types.
 
 ## Alternatives
 

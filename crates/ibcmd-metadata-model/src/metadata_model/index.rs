@@ -340,8 +340,12 @@ fn parse_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<Option<Parsed>>
     if let Some(child_objects) = object.child("ChildObjects") {
         collect_children(child_objects, "", &mut children, &mut generated);
     }
-    let compatibility_mode = (object.name == "Configuration")
-        .then(|| object.path(&["Properties", "CompatibilityMode"]))
+    let compatibility_mode = (object.name == ibcmd_schema::metadata_kind::CONFIGURATION_KIND)
+        .then(|| {
+            object
+                .path(&["Properties", "CompatibilityMode"])
+                .or_else(|| object.path(&["Properties", "ConfigurationExtensionCompatibilityMode"]))
+        })
         .flatten()
         .map(|mode| mode.text.clone());
     Ok(Some(Parsed {

@@ -2033,16 +2033,22 @@ impl<'a> FormCommandSchema<'a> {
         picture_value: &[&str],
         picture_reference: &[&str],
     ) -> Option<Self> {
-        if !matches!(fields.first().map(|field| field.trim()), Some("9" | "11")) {
-            return None;
-        }
+        let revision = fields.first()?.trim();
         let bindings = fields
             .get(Self::ACTION_BINDING_COUNT_SLOT)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
         let member_count = Self::member_count_8_3_27(bindings)?;
-        if fields.len() != member_count {
-            return None;
+        match revision {
+            "9" if fields.len() == member_count => {}
+            // Platform 8.5 adds ActionPurpose and SelectedRowsUse after
+            // every legacy action binding and CurrentRowUse. The writer
+            // maps each of these typed choices to the codes 0, 1, 2.
+            "11" if fields.len() == member_count.checked_add(2)?
+                && fields[member_count..]
+                    .iter()
+                    .all(|field| matches!(field.trim(), "0" | "1" | "2")) => {}
+            _ => return None,
         }
         for index in 0..bindings.checked_sub(1)? {
             let handler = fields.get(17 + index * 2)?.trim();
@@ -2078,7 +2084,10 @@ impl<'a> FormCommandSchema<'a> {
             return None;
         }
 
-        let current_row_use = match fields.last().map(|field| field.trim()) {
+        let current_row_use = match fields
+            .get(member_count.checked_sub(1)?)
+            .map(|field| field.trim())
+        {
             Some("0") => Some(FormCommandCurrentRowUse::Use),
             Some("1") => Some(FormCommandCurrentRowUse::DontUse),
             Some("2") => None,

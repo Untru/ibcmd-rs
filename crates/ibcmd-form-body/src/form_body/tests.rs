@@ -9416,6 +9416,21 @@ fn extracts_primary_and_later_form_command_actions() {
 }
 
 #[test]
+fn native_modern_form_command_validates_appended_roles_and_keeps_current_row_use() {
+    let raw = r#"{11,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Probe",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"Probe",3,0,0,{0,0},1,0,1,0,0,2,1,2}"#;
+    let command = parse_form_command(raw, &BTreeMap::new())
+        .expect("native modern command has two appended roles");
+    assert_eq!(command.action, "Probe");
+    assert!(command.current_row_use.is_none());
+    for invalid in [
+        raw.replace(",2,1,2}", ",2,9,2}"),
+        raw.replace(",2,1,2}", ",2,1,2,0}"),
+    ] {
+        assert!(parse_form_command(&invalid, &BTreeMap::new()).is_none());
+    }
+}
+
+#[test]
 fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
     let command = parse_form_command(
         r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"",3,0,0,{0,0},1,0,3,0,"FirstHandler",1,"SecondHandler",1,0,2}"#,

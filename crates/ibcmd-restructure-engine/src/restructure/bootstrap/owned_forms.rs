@@ -45,6 +45,7 @@ impl InitialOwnedForms {
         self.bind_identities(
             owner,
             collection.class,
+            super::nonpersistent::admitted(kind),
             collection.identities,
             staged,
             context,
@@ -70,6 +71,7 @@ impl InitialOwnedForms {
         self.bind_identities(
             owner,
             ibcmd_restructure::schema::document_journal_layout::FORM_CLASS,
+            false,
             ids,
             staged,
             context,
@@ -81,6 +83,7 @@ impl InitialOwnedForms {
         &mut self,
         owner: &str,
         class: &'static str,
+        with_presentation: bool,
         identities: Vec<String>,
         staged: &BTreeMap<String, &Vec<u8>>,
         context: &mut ExportContext,
@@ -100,7 +103,7 @@ impl InitialOwnedForms {
                 .get(&id)
                 .with_context(|| format!("owner {owner} lists missing Form descriptor {id}"))?;
             let tree = parse_row(&inflate_complete_row(row)?)?;
-            let mut facts = owned_form_service_facts(&tree, context)?;
+            let mut facts = owned_form_service_facts(&tree, context, with_presentation)?;
             ensure!(
                 facts.header.uuid.eq_ignore_ascii_case(&id),
                 "owned Form descriptor identity differs from owner declaration"
@@ -182,6 +185,37 @@ impl InitialOwnedForms {
             }
         }
         service.insert(rows::HELP_PROPS, help.render());
+        Ok(())
+    }
+
+    pub fn add_presentations(
+        &self,
+        service: &mut BTreeMap<&'static str, Vec<u8>>,
+        collections: &[crate::restructure::caches::root::Collection],
+    ) -> Result<()> {
+        use crate::restructure::caches::{root::kind_of_class, synonyms::Synonyms};
+        use ibcmd_restructure::service_cache::rows;
+        let presentations = self
+            .forms
+            .iter()
+            .filter(|form| !form.facts.extended_presentation.is_empty())
+            .map(|form| {
+                (
+                    form.facts.header.uuid.as_str(),
+                    form.facts.extended_presentation.as_slice(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if !presentations.is_empty() {
+            let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
+            synonyms.add_initial_owned(
+                "ExtendedPresentation",
+                &presentations,
+                collections,
+                &kind_of_class,
+            )?;
+            service.insert(rows::SYNONYMS, synonyms.render());
+        }
         Ok(())
     }
 

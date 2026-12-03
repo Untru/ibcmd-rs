@@ -7,9 +7,13 @@
 /// The configuration's own common-template family (`CommonTemplates/`).
 pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
 pub const COMMON_PICTURE_KIND: &str = "CommonPicture";
+pub const CONFIGURATION_KIND: &str = "Configuration";
 pub const COMMON_FORM_KIND: &str = "CommonForm";
 pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
+pub const REPORT_KIND: &str = "Report";
+pub const DATA_PROCESSOR_KIND: &str = "DataProcessor";
+pub const TEMPLATE_KIND: &str = "Template";
 /// Exchange plan configuration-root collection and metadata kind.
 pub const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
 pub const EXCHANGE_PLAN_CLASS: &str = "857c4a91-e5f4-4fac-86ec-787626f1c108";

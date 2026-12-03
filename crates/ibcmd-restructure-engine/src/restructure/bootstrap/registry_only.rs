@@ -73,6 +73,7 @@ pub(super) struct VerifiedDescriptor {
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
     pub sequence: Option<super::sequences::Sequence>,
     pub journal: Option<super::document_journals::Journal>,
+    pub nonpersistent: Option<super::nonpersistent::Nonpersistent>,
     style: bool,
     role: bool,
 }
@@ -94,6 +95,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == COMMON_FORM_KIND
         || kind == super::sequences::KIND
         || kind == super::document_journals::KIND
+        || super::nonpersistent::admitted(kind)
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -271,6 +273,7 @@ pub(super) fn verify(
                 } else if kind == super::constants::KIND
                     || kind == super::sequences::KIND
                     || kind == super::document_journals::KIND
+                    || super::nonpersistent::admitted(kind)
                 {
                     (None, None)
                 } else {
@@ -286,6 +289,7 @@ pub(super) fn verify(
                 kind == SUBSYSTEM_KIND
                     || kind == super::sequences::KIND
                     || kind == super::document_journals::KIND
+                    || super::nonpersistent::admitted(kind)
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -393,6 +397,19 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let nonpersistent = super::nonpersistent::admitted(&candidate.kind)
+            .then(|| {
+                super::nonpersistent::decode(
+                    &candidate.kind,
+                    &candidate.tree,
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                    staged,
+                    context,
+                    owned,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -410,6 +427,7 @@ pub(super) fn verify(
                         common_form,
                         sequence,
                         journal,
+                        nonpersistent,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }
@@ -471,7 +489,14 @@ pub(super) fn verify(
                     || (verified.sequence.is_some()
                         && SourceAssetRegistry
                             .route_by_suffix(super::sequences::KIND, suffix)
-                            .is_some_and(|route| route.role() == SourceAssetRole::RecordSetModule)),
+                            .is_some_and(|route| route.role() == SourceAssetRole::RecordSetModule))
+                    || verified
+                        .nonpersistent
+                        .as_ref()
+                        .is_some_and(|owner| SourceAssetRegistry
+                            .route_by_suffix(&owner.facts.kind, suffix)
+                            .is_some_and(|route| route.role() == SourceAssetRole::ObjectModule
+                                || route.role() == SourceAssetRole::ManagerModule)),
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }

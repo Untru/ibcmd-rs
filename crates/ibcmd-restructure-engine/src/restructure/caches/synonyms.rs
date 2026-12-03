@@ -68,6 +68,8 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     "Document",
     ibcmd_restructure::schema::document_journal_layout::KIND,
     "Enum",
+    "Report",
+    "DataProcessor",
 ];
 
 /// One section: key and the value's node, in row order.
@@ -247,6 +249,54 @@ impl Synonyms {
             kind_of_class,
             INITIAL_CLASS_ORDER,
         )
+    }
+
+    /// Presentation-bearing owned forms are visited after the root
+    /// presentation owners, in their complete declared order. Construct the
+    /// final section once, with no unknown retained keys.
+    pub(crate) fn add_initial_owned(
+        &mut self,
+        property: &str,
+        owned: &[(&str, &[(String, String)])],
+        collections: &[Collection],
+        kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Result<()> {
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let &(_, index) = PROPERTY_SECTIONS
+            .iter()
+            .find(|(name, _)| *name == property)
+            .context("unknown initial owned presentation property")?;
+        let section = self
+            .sections
+            .get_mut(index)
+            .context("missing initial presentation section")?;
+        let mut values = section
+            .entries
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let root_keys = values
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut insertion = initial_insertion_order(&root_keys, collections, kind_of_class)?;
+        for (id, pairs) in owned {
+            if pairs.is_empty()
+                || values
+                    .insert((*id).to_owned(), Self::value(pairs))
+                    .is_some()
+            {
+                bail!("initial owned presentation inventory differs");
+            }
+            insertion.push(id);
+        }
+        section.entries = iteration_order(insertion)?
+            .into_iter()
+            .map(|key| (key.to_owned(), values[key].clone()))
+            .collect();
+        Ok(())
     }
 
     fn insert_object(

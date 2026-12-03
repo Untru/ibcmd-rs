@@ -61,8 +61,8 @@ fn closed_graph_resolves_separate_forms_before_service_family_admission() {
                 ..Default::default()
             },
         );
-        // Naming the owned descriptor is a separate prerequisite, not silent
-        // admission of a family with unimplemented physical/service facts.
+        // Naming the owned descriptor is a prerequisite to the verified
+        // registry and service generation for its owner family.
         let result = plan(
             &input,
             &BootstrapOptions {
@@ -71,10 +71,14 @@ fn closed_graph_resolves_separate_forms_before_service_family_admission() {
             },
         );
         if kind == "Report" {
-            let error = format!("{:#}", result.unwrap_err());
+            let result = result.unwrap();
+            let owner = descriptor_names(&input, kind).remove(0);
+            assert!(result.names.number_of(&owner, "Report").is_none());
             assert!(
-                error.contains("schema/service generation for Report is not implemented"),
-                "{error}"
+                result
+                    .asset_rows
+                    .iter()
+                    .any(|name| name == "2cae2a4f-1d1d-541a-97b0-1fd613e5fbe6.0")
             );
         } else {
             let result = result.unwrap();
@@ -129,7 +133,8 @@ fn closed_graph_resolves_separate_forms_before_service_family_admission() {
         assert!(
             error.contains("duplicate ownership or a cycle")
                 || error.contains("more than one metadata owner")
-                || error.contains("duplicate owned"),
+                || error.contains("duplicate owned")
+                || error.contains("owned form identity is duplicated"),
             "{error}"
         );
     }

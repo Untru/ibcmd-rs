@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::mssql_config_apply::si::{self, Insertion, NewRecord, SiMain};
 use crate::restructure::caches::facts::{ObjectFacts, tabular_class};
 use crate::restructure::caches::members::{
-    Member, Members, SECTION_ATTRIBUTES, SectionMember, attribute_class,
+    Member, Members, SECTION_ATTRIBUTES, SectionMember, attribute_class, section_attribute_class,
 };
 use crate::restructure::caches::root::class_of_kind;
 
@@ -67,6 +67,7 @@ fn section_records(
     section: &SectionMember,
     owner: &str,
     section_class: &str,
+    attribute_class: &str,
 ) -> Result<Vec<NewRecord>> {
     let mut out = vec![NewRecord {
         uuid: section.uuid.clone(),
@@ -81,7 +82,7 @@ fn section_records(
             resolve,
             attribute,
             &section.uuid,
-            SECTION_ATTRIBUTES,
+            attribute_class,
         )?);
     }
     Ok(out)
@@ -180,13 +181,17 @@ pub fn initial_object_records_with(
                     class,
                 )?);
             }
-        } else if matches!(collection, Coll::TabularSections { .. }) {
+        } else if let Coll::TabularSections {
+            attribute_class, ..
+        } = collection
+        {
             for section in &members.sections {
                 out.extend(section_records(
                     &mut |class| initial_class(&mut planned, class),
                     section,
                     &facts.uuid,
                     class,
+                    attribute_class,
                 )?);
             }
         } else {
@@ -240,7 +245,13 @@ fn object_records_with(
     }
     let sections = tabular_class(kind).context("the kind has no tabular sections")?;
     for section in &members.sections {
-        out.extend(section_records(resolve, section, &facts.uuid, sections)?);
+        out.extend(section_records(
+            resolve,
+            section,
+            &facts.uuid,
+            sections,
+            section_attribute_class(kind).context("object has no section attribute class")?,
+        )?);
     }
     Ok(out)
 }
@@ -290,7 +301,13 @@ pub fn add_section(
         previous.map(|section| section.uuid.as_str()),
         next.map(|section| section.uuid.as_str()),
     )?;
-    let records = section_records(&mut |class| kind_of(&main, class), section, owner, class)?;
+    let records = section_records(
+        &mut |class| kind_of(&main, class),
+        section,
+        owner,
+        class,
+        SECTION_ATTRIBUTES,
+    )?;
     si::insert_records(text, &main, &[Insertion { at, records }])
 }
 

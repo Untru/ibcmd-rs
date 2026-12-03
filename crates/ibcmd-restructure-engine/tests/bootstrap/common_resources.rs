@@ -226,7 +226,7 @@ fn initial_addin_uses_the_exact_binary_template_envelope() {
     }
 }
 
-fn coverage_body(profile: BootstrapProfile, set: &str, name: &str) -> Vec<u8> {
+pub(super) fn coverage_body(profile: BootstrapProfile, set: &str, name: &str) -> Vec<u8> {
     use ibcmd_cf::archive::decode_packed_archive;
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 

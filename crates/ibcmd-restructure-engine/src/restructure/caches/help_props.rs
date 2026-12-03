@@ -168,6 +168,41 @@ impl HelpProps {
         }
     }
 
+    /// Report/DataProcessor do not define a reference type. Their cache
+    /// instead contains the actual main and auxiliary form identities; the
+    /// measured Report composition property is nil without a main schema.
+    pub fn nonpersistent_entry(facts: &ObjectFacts) -> Result<Entry> {
+        use ibcmd_restructure::service_cache::{
+            NONPERSISTENT_FORM_PROPERTIES, REPORT_COMPOSITION_PROPERTY, REPORT_KIND,
+        };
+        let mut props = Vec::new();
+        let mut reference = |key: &str, property: &str| -> Result<()> {
+            let id = facts
+                .slot(property)?
+                .as_atom()
+                .context("invalid owner reference")?;
+            props.push((
+                key.to_owned(),
+                Brace::List(vec![
+                    Brace::str("#"),
+                    Brace::atom(TYPE_REF_CLASS),
+                    Brace::atom(id),
+                ]),
+            ));
+            Ok(())
+        };
+        for (key, property) in NONPERSISTENT_FORM_PROPERTIES {
+            reference(key, property)?;
+        }
+        if facts.kind == REPORT_KIND {
+            reference(REPORT_COMPOSITION_PROPERTY, "MainDataCompositionSchema")?;
+        }
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
     /// The entry of a catalog as the platform writes it, without property 24.
     pub fn catalog_entry(facts: &ObjectFacts, has_help: bool) -> Result<Entry> {
         let tagged = |tag: &str, value: i64| Brace::List(vec![Brace::str(tag), Brace::num(value)]);

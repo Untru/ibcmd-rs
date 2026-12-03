@@ -9,7 +9,10 @@ use uuid::Uuid;
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
 
-use super::{constants::Constant, generated_types::Generated, sequences::Sequence};
+use super::{
+    constants::Constant, generated_types::Generated, nonpersistent::Nonpersistent,
+    sequences::Sequence,
+};
 
 /// Maintains the native order of direct uses (descriptor traversal) and of
 /// defined identities (first occurrence in those canonical stored patterns).
@@ -44,6 +47,7 @@ impl Dependencies {
     pub(super) fn build(
         constants: &[Constant],
         sequences: &[Sequence],
+        nonpersistent: &[Nonpersistent],
         generated: &[Generated],
     ) -> Result<Self> {
         let declared = generated
@@ -66,7 +70,8 @@ impl Dependencies {
                 );
             }
         }
-        let mut uses = Vec::new();
+        let mut uses = Vec::<(String, Vec<String>)>::new();
+        let mut use_positions = BTreeMap::<String, usize>::new();
         let mut positions = BTreeMap::<String, usize>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
         let pattern_refs = |pattern: &Brace| -> Result<Vec<String>> {
@@ -94,7 +99,12 @@ impl Dependencies {
                 });
                 dependants[index].1.push(owner.to_owned());
             }
-            uses.push((owner.to_owned(), referenced));
+            if let Some(index) = use_positions.get(owner) {
+                uses[*index].1.extend(referenced);
+            } else {
+                use_positions.insert(owner.to_owned(), uses.len());
+                uses.push((owner.to_owned(), referenced));
+            }
         };
         for constant in constants {
             add_use(&constant.uuid, pattern_refs(constant.type_pattern())?);
@@ -113,6 +123,25 @@ impl Dependencies {
             }
             add_use(&sequence.header.uuid, owner_refs);
         }
+        // Each direct nonpersistent member occurrence contributes its own
+        // reverse dependency and the enclosing section/owner. Repeated
+        // alias references from distinct members are meaningful on the
+        // owner property, not duplicates to eliminate.
+        for owner in nonpersistent {
+            for attribute in &owner.members.attributes {
+                let refs = pattern_refs(&attribute.pattern)?;
+                add_use(&attribute.uuid, refs.clone());
+                add_use(&owner.facts.uuid, refs);
+            }
+            for section in &owner.members.sections {
+                for attribute in &section.attributes {
+                    let refs = pattern_refs(&attribute.pattern)?;
+                    add_use(&attribute.uuid, refs.clone());
+                    add_use(&section.uuid, refs.clone());
+                    add_use(&owner.facts.uuid, refs);
+                }
+            }
+        }
         Ok(Self { uses, dependants })
     }
 
@@ -128,21 +157,38 @@ impl Dependencies {
             insertion.push(global);
             return Ok(());
         }
+        use crate::restructure::caches::order::iteration_order;
         let mut occupied = insertion
             .iter()
-            .map(|entry| entry.key.clone())
-            .collect::<BTreeSet<_>>();
+            .enumerate()
+            .map(|(index, entry)| (entry.key.clone(), index))
+            .collect::<BTreeMap<_, _>>();
         ensure!(
-            occupied.insert(global.key.clone()),
+            occupied.len() == insertion.len(),
+            "duplicate initial property entry"
+        );
+        ensure!(
+            occupied.insert(global.key.clone(), usize::MAX).is_none(),
             "duplicate initial global property owner"
         );
-        for (id, subjects) in &self.dependants {
+        // The platform fills the global properties from the iteration
+        // order of its dependency maps, and inserts the new HelpProps keys
+        // in that same order. Colliding 27/85 member controls distinguish
+        // this from the chronological occurrence order of reverse lists.
+        let dependant_by_key = self
+            .dependants
+            .iter()
+            .map(|(id, subjects)| (id.as_str(), subjects))
+            .collect::<BTreeMap<_, _>>();
+        let dependant_order = iteration_order(self.dependants.iter().map(|(id, _)| id.as_str()))?;
+        for id in &dependant_order {
+            let subjects = dependant_by_key[id];
             ensure!(
-                occupied.insert(id.clone()),
+                occupied.insert((*id).to_owned(), insertion.len()).is_none(),
                 "type property key aliases an owner"
             );
             insertion.push(Entry {
-                key: id.clone(),
+                key: (*id).to_owned(),
                 props: vec![(
                     TYPE_DEPENDANTS_PROPERTY.into(),
                     property(subjects.iter().map(String::as_str)),
@@ -156,20 +202,40 @@ impl Dependencies {
             dependants_id == TYPE_DEPENDANTS_PROPERTY && uses_id == TYPE_DEPENDENCIES_PROPERTY,
             "initial global type property order differs"
         );
-        *dependants = property(self.dependants.iter().map(|(id, _)| id.as_str()));
-        *uses = property(self.uses.iter().map(|(id, _)| id.as_str()));
+        let use_order = iteration_order(self.uses.iter().map(|(id, _)| id.as_str()))?;
+        let use_by_key = self
+            .uses
+            .iter()
+            .map(|(id, types)| (id.as_str(), types))
+            .collect::<BTreeMap<_, _>>();
+        *dependants = property(dependant_order.into_iter());
+        *uses = property(use_order.iter().copied());
+        occupied.insert(global.key.clone(), insertion.len());
         insertion.push(global);
-        for (id, types) in &self.uses {
-            ensure!(
-                occupied.insert(id.clone()),
-                "type dependency property already has an owner entry"
+        for id in use_order {
+            let types = use_by_key[id];
+            let value = (
+                TYPE_DEPENDENCIES_PROPERTY.into(),
+                property(types.iter().map(String::as_str)),
             );
+            if let Some(index) = occupied.get(id) {
+                let existing = insertion
+                    .get_mut(*index)
+                    .context("missing existing type dependency owner")?;
+                ensure!(
+                    existing
+                        .props
+                        .iter()
+                        .all(|(key, _)| key != TYPE_DEPENDENCIES_PROPERTY),
+                    "duplicate type dependency property"
+                );
+                existing.props.push(value);
+                continue;
+            }
+            occupied.insert(id.to_owned(), insertion.len());
             insertion.push(Entry {
-                key: id.clone(),
-                props: vec![(
-                    TYPE_DEPENDENCIES_PROPERTY.into(),
-                    property(types.iter().map(String::as_str)),
-                )],
+                key: id.to_owned(),
+                props: vec![value],
             });
         }
         Ok(())
@@ -224,7 +290,7 @@ mod tests {
             0x817a20,
             Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
         );
-        assert!(Dependencies::build(&[], &[], &[base, alias]).is_err());
+        assert!(Dependencies::build(&[], &[], &[], &[base, alias]).is_err());
     }
     #[test]
     fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {

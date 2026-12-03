@@ -160,6 +160,12 @@ pub struct OwnedFormRecord<'a> {
 }
 
 pub fn owned_form_record(row: &Brace) -> Result<OwnedFormRecord<'_>> {
+    owned_form_record_for(row, false)
+}
+
+/// Validate the exact presentation-bearing envelope of a Report or
+/// DataProcessor form rather than treating it as a physical-owner form.
+pub fn owned_form_record_for(row: &Brace, with_presentation: bool) -> Result<OwnedFormRecord<'_>> {
     const VERSION: usize = 0;
     const PAYLOAD: usize = 1;
     const TAIL: usize = 2;
@@ -178,11 +184,43 @@ pub fn owned_form_record(row: &Brace) -> Result<OwnedFormRecord<'_>> {
             && root[TAIL].as_atom() == Some("0"),
         "invalid owned form descriptor envelope"
     );
-    let wrapper = root[PAYLOAD]
+    let outer = root[PAYLOAD]
         .as_list()
         .context("owned form has no versioned wrapper")?;
+    let wrapper = if with_presentation {
+        ensure!(
+            outer.len() == 2 && outer[VERSION].as_atom() == Some("1"),
+            "unsupported nonpersistent form wrapper"
+        );
+        let inner = outer[PAYLOAD]
+            .as_list()
+            .context("nonpersistent form wrapper has no payload")?;
+        ensure!(
+            inner.len() == 3 && inner[VERSION].as_atom() == Some("0"),
+            "nonpersistent form wrapper length differs"
+        );
+        let presentation = inner[TAIL]
+            .as_list()
+            .context("nonpersistent form presentation is not a record")?;
+        let (count, pairs) = presentation
+            .split_first()
+            .context("nonpersistent form presentation is empty")?;
+        let count = count
+            .as_atom()
+            .and_then(|count| count.parse::<usize>().ok())
+            .context("nonpersistent form presentation count is invalid")?;
+        ensure!(
+            count.checked_mul(2) == Some(pairs.len())
+                && pairs.iter().all(|item| item.as_str().is_some()),
+            "nonpersistent form presentation inventory differs"
+        );
+        inner
+    } else {
+        outer
+    };
     ensure!(
-        wrapper.len() == 2 && wrapper[VERSION].as_atom() == Some("0"),
+        wrapper.len() == if with_presentation { 3 } else { 2 }
+            && wrapper[VERSION].as_atom() == Some("0"),
         "unsupported owned form wrapper"
     );
     let record = wrapper[RECORD]

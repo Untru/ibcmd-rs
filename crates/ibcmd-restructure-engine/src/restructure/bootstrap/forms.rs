@@ -78,6 +78,7 @@ pub fn add(
 pub(super) struct PropertyTraversal<'a> {
     pub records: &'a [NewRecord],
     pub physical_owners: &'a std::collections::BTreeSet<&'a str>,
+    pub nonpersistent_order: &'a [&'a str],
     pub exchange_owners: &'a std::collections::BTreeSet<&'a str>,
     pub subsystems: &'a std::collections::BTreeSet<&'a str>,
     pub command_groups: &'a std::collections::BTreeSet<&'a str>,
@@ -91,6 +92,7 @@ pub(super) fn order_properties(
     let PropertyTraversal {
         records,
         physical_owners,
+        nonpersistent_order,
         exchange_owners,
         subsystems,
         command_groups,
@@ -111,38 +113,54 @@ pub(super) fn order_properties(
     // command groups, owned forms, and the global entry. The mixed
     // colliding-key controls on both profiles independently establish the
     // command-group phase after common forms, rather than registry order.
+    let nonpersistent_ids = nonpersistent_order
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
     let traversal = records
         .iter()
         .filter(|record| physical_owners.contains(record.uuid.as_str()))
-        .chain(records.iter().filter(|record| {
-            !physical_owners.contains(record.uuid.as_str())
-                && !exchange_owners.contains(record.uuid.as_str())
-                && !subsystems.contains(record.uuid.as_str())
-                && !command_groups.contains(record.uuid.as_str())
-                && !deferred_owned.contains(record.uuid.as_str())
-        }))
+        .map(|record| record.uuid.as_str())
+        .chain(nonpersistent_order.iter().copied())
         .chain(
             records
                 .iter()
-                .filter(|record| exchange_owners.contains(record.uuid.as_str())),
+                .filter(|record| {
+                    !physical_owners.contains(record.uuid.as_str())
+                        && !nonpersistent_ids.contains(record.uuid.as_str())
+                        && !exchange_owners.contains(record.uuid.as_str())
+                        && !subsystems.contains(record.uuid.as_str())
+                        && !command_groups.contains(record.uuid.as_str())
+                        && !deferred_owned.contains(record.uuid.as_str())
+                })
+                .map(|record| record.uuid.as_str()),
         )
         .chain(
             records
                 .iter()
-                .filter(|record| subsystems.contains(record.uuid.as_str())),
+                .filter(|record| exchange_owners.contains(record.uuid.as_str()))
+                .map(|record| record.uuid.as_str()),
         )
         .chain(
             records
                 .iter()
-                .filter(|record| command_groups.contains(record.uuid.as_str())),
+                .filter(|record| subsystems.contains(record.uuid.as_str()))
+                .map(|record| record.uuid.as_str()),
         )
         .chain(
             records
                 .iter()
-                .filter(|record| deferred_owned.contains(record.uuid.as_str())),
+                .filter(|record| command_groups.contains(record.uuid.as_str()))
+                .map(|record| record.uuid.as_str()),
+        )
+        .chain(
+            records
+                .iter()
+                .filter(|record| deferred_owned.contains(record.uuid.as_str()))
+                .map(|record| record.uuid.as_str()),
         );
-    for record in traversal {
-        if let Some(entry) = by_key.remove(&record.uuid) {
+    for id in traversal {
+        if let Some(entry) = by_key.remove(id) {
             insertion.push(entry);
         }
     }

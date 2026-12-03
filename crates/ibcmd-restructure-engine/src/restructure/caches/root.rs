@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use ibcmd_restructure::service_cache::{EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND};
+use ibcmd_restructure::service_cache::{
+    DATA_PROCESSOR_KIND, EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND, REPORT_KIND,
+};
 
 use crate::metadata_model::brace::Brace;
 
@@ -108,6 +110,11 @@ pub fn class_of_kind(kind: &str) -> Option<&'static str> {
         "Catalog" => Some(CATALOG_CLASS),
         "Document" => Some(DOCUMENT_CLASS),
         EXCHANGE_PLAN_KIND => Some(EXCHANGE_PLAN_CLASS),
+        REPORT_KIND | DATA_PROCESSOR_KIND => {
+            ibcmd_metadata_model::metadata_model::export::names::root_class_kinds()
+                .iter()
+                .find_map(|(class, candidate)| (*candidate == kind).then_some(*class))
+        }
         _ => None,
     }
 }

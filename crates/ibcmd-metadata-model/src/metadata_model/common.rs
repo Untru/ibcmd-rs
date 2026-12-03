@@ -2139,13 +2139,15 @@ pub struct FormServiceFacts {
     pub include_help_in_contents: bool,
     pub form_type: i64,
     pub is_managed: bool,
+    pub extended_presentation: Vec<(String, String)>,
 }
 
 pub fn owned_form_service_facts(
     row: &Brace,
     context: &super::export::ExportContext,
+    with_presentation: bool,
 ) -> Result<FormServiceFacts> {
-    let framing = ibcmd_restructure::descriptor::owned_form_record(row)?;
+    let framing = ibcmd_restructure::descriptor::owned_form_record_for(row, with_presentation)?;
     anyhow::ensure!(
         context.is_xml_2_21() || framing.interface_compatibility_mode.is_none(),
         "owned Form interface mode requires the modern descriptor profile"
@@ -2168,6 +2170,10 @@ pub fn owned_form_service_facts(
         include_help_in_contents: flag(properties, "IncludeHelpInContents")?,
         form_type,
         is_managed: form_type == code("Managed", FORM_TYPES, "FormType")?,
+        extended_presentation: properties
+            .child("ExtendedPresentation")
+            .map(Element::localized)
+            .unwrap_or_default(),
     })
 }
 

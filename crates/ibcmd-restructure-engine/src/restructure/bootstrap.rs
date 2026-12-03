@@ -14,6 +14,7 @@ mod filter_criteria;
 mod forms;
 mod functional_options;
 mod generated_types;
+mod nonpersistent;
 mod owned_descriptors;
 mod owned_forms;
 mod physical;
@@ -282,7 +283,9 @@ pub fn plan_with_clock(
         }
     }
     for (kind, objects) in &root_facts.children {
-        if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND) && kind != document_journals::KIND
+        if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
+            && kind != document_journals::KIND
+            && !nonpersistent::admitted(kind)
         {
             continue;
         }
@@ -334,6 +337,7 @@ pub fn plan_with_clock(
     let mut constants = Vec::new();
     let mut sequences = Vec::new();
     let mut journals = Vec::new();
+    let mut nonpersistent = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -437,6 +441,39 @@ pub fn plan_with_clock(
                             &mut classes,
                         )?);
                         journals.push(journal);
+                        continue;
+                    }
+                    if let Some(owner) = verified.nonpersistent {
+                        ensure!(
+                            owner.facts.uuid == object,
+                            "nonpersistent descriptor identity differs from staged owner"
+                        );
+                        for template in &owner.templates {
+                            let id = &template.header.uuid;
+                            ensure!(
+                                descriptors.insert(id.clone())
+                                    && kinds.insert(id.clone(), "Template".to_owned()).is_none()
+                                    && common_resources
+                                        .insert(id.clone(), template.clone())
+                                        .is_none(),
+                                "initial owned Template identity is duplicated"
+                            );
+                        }
+                        records.extend(
+                            crate::restructure::caches::registry::initial_object_records_with(
+                                &mut classes,
+                                kind,
+                                &owner.facts,
+                                &owner.members,
+                                &uuid,
+                                &mut |class, classes| {
+                                    let mut result = owned.records(&object, class, classes)?;
+                                    result.extend(owner.template_records(class, classes)?);
+                                    Ok(result)
+                                },
+                            )?,
+                        );
+                        nonpersistent.push(owner);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -722,6 +759,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for item in &nonpersistent {
+        let owner = Uuid::parse_str(&item.facts.uuid)?;
+        for id in &item.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial nonpersistent generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -892,9 +942,14 @@ pub fn plan_with_clock(
         &mut service,
         physical_objects.iter().map(|(_, facts, _)| facts),
     )?;
+    nonpersistent::add_services(&nonpersistent, &owned, &root_collections, &mut service)?;
     let consumed = owned.complete(&staged, &context)?;
-    let type_dependencies =
-        type_dependencies::Dependencies::build(&constants, &sequences, &generated_owners)?;
+    let type_dependencies = type_dependencies::Dependencies::build(
+        &constants,
+        &sequences,
+        &nonpersistent,
+        &generated_owners,
+    )?;
     let physical = physical::build(
         physical::PhysicalInput {
             staged: &staged,
@@ -907,6 +962,7 @@ pub fn plan_with_clock(
             constants: &constants,
             sequences: &sequences,
             journals: &journals,
+            nonpersistent: &nonpersistent,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,
@@ -920,6 +976,7 @@ pub fn plan_with_clock(
         &consumed,
     )?;
     subsystems::add(&mut service, &subsystem_owners, &root_collections)?;
+    owned.add_presentations(&mut service, &root_collections)?;
     forms::order_properties(
         &mut service,
         forms::PropertyTraversal {
@@ -929,6 +986,15 @@ pub fn plan_with_clock(
                 .map(|(_, facts, _)| facts.uuid.as_str())
                 .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
                 .collect(),
+            nonpersistent_order: &["DataProcessor", "Report"]
+                .into_iter()
+                .flat_map(|kind| {
+                    nonpersistent
+                        .iter()
+                        .filter(move |owner| owner.facts.kind == kind)
+                        .map(|owner| owner.facts.uuid.as_str())
+                })
+                .collect::<Vec<_>>(),
             exchange_owners: &exchange_plans
                 .iter()
                 .map(|item| item.facts.uuid.as_str())

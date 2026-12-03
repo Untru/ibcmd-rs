@@ -210,6 +210,10 @@ fn closed_context_layout_does_not_depend_on_reused_virtual_path() {
     assert!(!common::stores_layout_8_5_1(&legacy));
     assert!(common::stores_layout_8_5_1(&modern));
     assert!(common::stores_layout_8_5_1(&same_compat_modern));
+    use objects::parts::{Compat, compatibility};
+    assert_eq!(compatibility(&legacy), Compat(8, 3, 27));
+    assert_eq!(compatibility(&modern), Compat(8, 5, 1));
+    assert_eq!(compatibility(&same_compat_modern), Compat(8, 3, 27));
     let old = compile_descriptor("StyleItem", &style_path, &style, &legacy).unwrap();
     let new = compile_descriptor("StyleItem", &style_path, &style, &modern).unwrap();
     assert_ne!(old, new);
