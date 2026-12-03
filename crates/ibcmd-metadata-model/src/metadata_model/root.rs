@@ -20,6 +20,7 @@
 
 #[path = "root_export.rs"]
 pub mod export;
+pub use ibcmd_schema::configuration_root::PALETTE_COLOR_KIND;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -157,22 +158,88 @@ pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
     // The format follows the compatibility, not the tuple: the configuration
     // 8.5.1.1529 saved in the `{76,...}` tuple at compatibility 8.3.27 stores
     // `{216,0,{80327,0}}` (`home_page/one_column_v85/input.cf`).
-    let format = version_storage_format(facts.compatibility)?;
+    let version = ibcmd_restructure::configuration_service::ConfigurationVersion {
+        format: version_storage_format(facts.compatibility)?,
+        compatibility: facts.compatibility,
+        features: facts
+            .features
+            .iter()
+            .map(|feature| (*feature).to_owned())
+            .collect(),
+    };
+    Ok(render_version_row(&version))
+}
+
+pub fn render_version_row(
+    version: &ibcmd_restructure::configuration_service::ConfigurationVersion,
+) -> Vec<u8> {
     let mut record = vec![
-        Brace::num(facts.compatibility as i64),
-        Brace::num(facts.features.len() as i64),
+        Brace::num(version.compatibility as i64),
+        Brace::num(version.features.len() as i64),
     ];
     record.extend(
-        facts
+        version
             .features
             .iter()
             .map(|uuid| brace_list![Brace::uuid(uuid)]),
     );
-    Ok(serialize_row(&brace_list![brace_list![
-        Brace::num(i64::from(format.code())),
+    serialize_row(&brace_list![brace_list![
+        Brace::num(i64::from(version.format.code())),
         Brace::num(0),
         Brace::List(record),
-    ]]))
+    ]])
+}
+
+/// The first and last PaletteColor affect the independently stored
+/// restricted-compatibility feature list. Derive the transition from the
+/// exact old/new root membership, retaining every unrelated feature.
+pub fn project_palette_version(
+    before: &Brace,
+    after: &Brace,
+    old_version: &[u8],
+) -> Result<Option<ibcmd_restructure::configuration_service::ConfigurationVersion>> {
+    use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
+    use ibcmd_schema::configuration_root::PALETTE_COLOR_KIND;
+    let old = export::configuration_service_facts(before)?;
+    let new = export::configuration_service_facts(after)?;
+    let present = |facts: &export::ConfigurationServiceFacts| {
+        facts
+            .children
+            .iter()
+            .any(|(kind, ids)| kind == PALETTE_COLOR_KIND && !ids.is_empty())
+    };
+    let before_present = present(&old);
+    let after_present = present(&new);
+    if !before_present && !after_present {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        export::stored_shape(before)? == ConfigurationShape::V76
+            && export::stored_shape(after)? == ConfigurationShape::V76
+            && old.uuid == new.uuid
+            && old.compatibility == new.compatibility,
+        "palette feature transition changed Configuration identity, compatibility or layout"
+    );
+    let mut version = validate_service_version_plain(old_version, old.compatibility, "2.21")?;
+    let palette = ibcmd_platform::feature_uuid(ibcmd_platform::FEATURE_PALETTE_COLORS)?;
+    anyhow::ensure!(
+        version.features.iter().any(|id| id == palette) == before_present,
+        "active palette feature and Configuration membership disagree"
+    );
+    if before_present == after_present {
+        return Ok(None);
+    }
+    if after_present {
+        version.features.push(palette.to_owned());
+    } else {
+        version.features.retain(|id| id != palette);
+    }
+    version.format = if version.features.is_empty() {
+        ConfigurationVersionFormat::V216
+    } else {
+        version_storage_format(version.compatibility)?
+    };
+    Ok(Some(version))
 }
 
 /// The measured native service format follows compatibility, independently
@@ -469,6 +536,17 @@ pub(super) fn configuration_class_ids() -> impl Iterator<Item = &'static str> {
     SECTIONS.iter().flat_map(|section| {
         std::iter::once(section.class_id).chain(section.slots.iter().map(|slot| slot.class_id))
     })
+}
+
+/// Resolve a configuration root membership slot from the shared model
+/// layout. This includes V76-only families; writers still validate the
+/// slot's actual presence in the stored shape.
+pub fn configuration_family_kind(class_id: &str) -> Option<&'static str> {
+    SECTIONS
+        .iter()
+        .flat_map(|section| section.slots)
+        .find(|slot| slot.class_id.eq_ignore_ascii_case(class_id))
+        .and_then(|slot| slot.kind)
 }
 
 const DESIGN_TIME_REFERENCE_CLASS_ID: &str =

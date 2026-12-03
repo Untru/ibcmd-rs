@@ -70,3 +70,40 @@ the paired SQL peak is 2,885,681,152 bytes above a 20 GiB reserve. At the
 check F had 16,158,760,960 bytes free; both native plans were ineligible.
 The full same-stage evidence, exact SQL profile admission, Role/security
 membership and the remaining families are still acceptance work.
+
+## Frozen native cohort replay and PaletteColor follow-up
+
+The sealed `d19d74e406a40038ae36707edf5a95cdccb763a6` test binary (SHA-256
+`ac46e057231b1744d67fd229f18b3fb740ee4094d526f54a704589332f2a9b2d`)
+was exercised on the four generated native before images. The original
+authored source and the canonical native export are not the same file map.
+The amended driver verifies the independent saved export hashes and
+isolates only the membership delta. It preserves and separately records
+unrelated differences already present in the own baseline (three Form.xml
+paths on each profile); full native source equality is not claimed.
+
+The first real own publication receipt SHA-256
+`bcaf203d1f5b4133fc44e9c53f538248711cac612c789a25c43e8ce7cd701bfe`
+records all twelve commands succeeding on each of the two 8.3.27 cases
+(24 descriptors added or removed, then the reverse). Exact edited XML,
+application data, physical schema, empty stage and repeat checks passed in
+both directions. The reverse **compressed** registry bytes differed, so
+the raw strict classification remains failed pending complete inflated
+payload comparison; the driver now records both comparisons independently.
+The two 8.5.1 cases refused at source import before publication: a missing
+PaletteColor root family and a mismatching Configuration readback.
+
+The versioned root model already proves PaletteColor is a V76 root slot.
+The legacy source-overlaid family lookup omitted it. The permanent File
+test was red with `Configuration.xml names a child kind PaletteColor no
+family holds` and, after the folder mapping correction, `the root row has
+no family for the tree's PaletteColor objects`. Both source and dump now
+use the shared shape-aware slot vocabulary. A further red assertion proved
+that the first PaletteColor was staged with a stale version feature.
+Native saved 8.5 controls have exact `216/{80501,0}` without palette and
+`217/{80501,1,{palette-feature}}` with it. The source overlay and the
+source-bound membership planner now reconcile this feature without changing
+unrelated feature identities or compatibility. The File regression passes
+the complete first/last PaletteColor cycle, including the effective version
+feature, on 8.5.1.1529; the two EventSubscription cases continue to pass.
+Live SQL and isolated native same-stage comparisons are still required.

@@ -1680,6 +1680,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             active: &active,
             accepted_new_rows: &none_names,
             accepted_owner_descriptors: &none_names,
+            accepted_palette_version: false,
             new_object_kinds: &none_kinds,
             // a list of removals that passed is no row the check judges
             consumed_rows: &consumed_names,

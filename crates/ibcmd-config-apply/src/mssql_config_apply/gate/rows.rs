@@ -45,6 +45,7 @@ pub struct ConservativeInput<'a> {
     pub active: &'a HashMap<(String, i32), ConservativeRow>,
     pub accepted_new_rows: &'a HashSet<String>,
     pub accepted_owner_descriptors: &'a HashSet<String>,
+    pub accepted_palette_version: bool,
     pub new_object_kinds: &'a HashMap<String, &'static str>,
     pub consumed_rows: &'a HashSet<String>,
     pub removed_rows: &'a HashSet<String>,

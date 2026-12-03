@@ -62,6 +62,13 @@ pub const ROOT_COLLECTIONS: &[(&str, &str)] = &[
     ("Languages", "Language"),
     ("Subsystems", "Subsystem"),
     ("StyleItems", "StyleItem"),
+    // The V76 configuration-root slot owns PaletteColor, independently of
+    // palette references in other objects. Runtime dialect validation
+    // belongs to the root descriptor and feature codec.
+    (
+        ibcmd_schema::configuration_root::PALETTE_COLOR_FOLDER,
+        ibcmd_schema::configuration_root::PALETTE_COLOR_KIND,
+    ),
     ("Styles", "Style"),
     ("CommonPictures", "CommonPicture"),
     ("SessionParameters", "SessionParameter"),
@@ -121,7 +128,6 @@ pub const NESTED_COLLECTIONS: &[(&str, &str)] = &[
     ("Forms", "Form"),
     ("Templates", "Template"),
     ("Recalculations", "Recalculation"),
-    ("PaletteColors", "PaletteColor"),
     // ExternalDataSource children; their owner chain is EDS -> Cube -> DimensionTable.
     ("Cubes", "Cube"),
     ("Tables", "Table"),

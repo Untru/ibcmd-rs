@@ -136,6 +136,8 @@ pub struct GateInput<'a> {
     /// Descriptors that differ from the active row only by the references to
     /// accepted new objects (lower-cased names).
     pub accepted_owner_descriptors: &'a HashSet<String>,
+    /// Complete source-bound first/last PaletteColor version transition.
+    pub accepted_palette_version: bool,
     /// The kind of every accepted new object, by uuid, for the role check of
     /// its bodies.
     pub new_object_kinds: &'a HashMap<String, &'static str>,
@@ -318,6 +320,7 @@ impl StructuralGate for ConservativeGate {
             active: &active,
             accepted_new_rows: input.accepted_new_rows,
             accepted_owner_descriptors: input.accepted_owner_descriptors,
+            accepted_palette_version: input.accepted_palette_version,
             new_object_kinds: input.new_object_kinds,
             consumed_rows: input.consumed_rows,
             removed_rows: input.removed_rows,
@@ -379,7 +382,11 @@ impl ConservativeGate {
                         // the row that names the configuration's descriptor: the platform stores it as a
                         // stored block, the importer deflates it; the text is what counts
                         root_to_compare = true;
-                    } else if name != "versions" && !identical {
+                    } else if name != ibcmd_restructure::service_cache::configuration_rows::VERSIONS
+                        && !identical
+                        && !(name == ibcmd_restructure::service_cache::configuration_rows::VERSION
+                            && input.accepted_palette_version)
+                    {
                         verdict.block(&row.name, format!("the service row {name} changes"));
                     }
                 }

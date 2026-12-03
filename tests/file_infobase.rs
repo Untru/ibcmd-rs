@@ -3060,7 +3060,6 @@ fn existing_event_subscription_change_preserves_registry_and_application_rows() 
 fn existing_registry_leaf_membership_inserts_and_removes_exact_registry_records() {
     use ibcmd_filedb::FileDb;
     use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
-    const PATH: &str = "EventSubscriptions/CovEvent_OnWrite.xml";
     let data_census = |db: &mut FileDb| {
         let names = db
             .tables()
@@ -3072,16 +3071,30 @@ fn existing_registry_leaf_membership_inserts_and_removes_exact_registry_records(
             .map(|name| (name.clone(), db.rows(&name).unwrap()))
             .collect::<BTreeMap<_, _>>()
     };
-    for (version, fixture, profile) in [
+    for (version, fixture, profile, kind, name, relative) in [
         (
             "8.3.27.2214",
             "empty-xml-8.3.27",
             BootstrapProfile::Platform83,
+            "EventSubscription",
+            "CovEvent_OnWrite",
+            "EventSubscriptions/CovEvent_OnWrite.xml",
         ),
         (
             "8.5.1.1529",
             "empty-xml-8.5.1",
             BootstrapProfile::Platform85,
+            "EventSubscription",
+            "CovEvent_OnWrite",
+            "EventSubscriptions/CovEvent_OnWrite.xml",
+        ),
+        (
+            "8.5.1.1529",
+            "empty-xml-8.5.1",
+            BootstrapProfile::Platform85,
+            "PaletteColor",
+            "CovTemplate",
+            "PaletteColors/CovTemplate.xml",
         ),
     ] {
         let dir = scratch("own-root-leaf-membership");
@@ -3149,6 +3162,34 @@ fn existing_registry_leaf_membership_inserts_and_removes_exact_registry_records(
                 .configuration
         };
         let before_snapshot = read_snapshot();
+        let has_palette_feature =
+            |snapshot: &ibcmd_config_apply::snapshot::ConfigurationSnapshot| {
+                use ibcmd_restructure::configuration_service::{
+                    inflate_complete_row, parse_version_plain,
+                };
+                let mut parts = snapshot
+                    .staged
+                    .iter()
+                    .filter(|row| row.name.eq_ignore_ascii_case("version"))
+                    .collect::<Vec<_>>();
+                if parts.is_empty() {
+                    parts = snapshot
+                        .active
+                        .iter()
+                        .filter(|row| row.name.eq_ignore_ascii_case("version"))
+                        .collect();
+                }
+                parts.sort_by_key(|row| row.part);
+                let packed = parts
+                    .into_iter()
+                    .flat_map(|row| row.bytes.iter().copied())
+                    .collect::<Vec<_>>();
+                let version = parse_version_plain(&inflate_complete_row(&packed).unwrap()).unwrap();
+                let palette =
+                    ibcmd_platform::feature_uuid(ibcmd_platform::FEATURE_PALETTE_COLORS).unwrap();
+                version.features.iter().any(|feature| feature == palette)
+            };
+        assert!(!has_palette_feature(&before_snapshot));
         let registry = |snapshot: &ibcmd_config_apply::snapshot::ConfigurationSnapshot| {
             let mut parts = snapshot
                 .params
@@ -3181,26 +3222,34 @@ fn existing_registry_leaf_membership_inserts_and_removes_exact_registry_records(
             &root,
             xml.replace(
                 marker,
-                &format!(
-                    "\t\t\t<EventSubscription>CovEvent_OnWrite</EventSubscription>\r\n{marker}"
-                ),
+                &format!("\t\t\t<{kind}>{name}</{kind}>\r\n{marker}"),
             ),
         )
         .unwrap();
-        fs::create_dir_all(edit.join("EventSubscriptions")).unwrap();
-        fs::copy(public.join(PATH), edit.join(PATH)).unwrap();
+        let target = edit.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(public.join(relative), target).unwrap();
         ok(&command("import", &[edit.clone().into_os_string()]));
         let staged = read_snapshot();
+        if kind == "PaletteColor" {
+            assert!(
+                has_palette_feature(&staged),
+                "introducing PaletteColor must publish its version feature"
+            );
+        }
         let projection =
             ibcmd_config_apply::portable::project_root_registry_stage(&staged, profile).unwrap();
         assert_eq!(projection.registry.added.len(), 1);
         assert!(projection.registry.removed.is_empty());
-        assert_eq!(projection.registry.added[0].kind, "EventSubscription");
+        assert_eq!(projection.registry.added[0].kind, kind);
         assert_ne!(projection.registry.registry.bytes, before_registry);
         assert_eq!(staged.active, before_snapshot.active);
         assert_eq!(staged.params, before_snapshot.params);
         ok(&apply());
         let applied = read_snapshot();
+        if kind == "PaletteColor" {
+            assert!(has_palette_feature(&applied));
+        }
         assert_eq!(registry(&applied), projection.registry.registry.bytes);
         assert!(applied.staged.is_empty());
         assert_eq!(applied.published_schema, before_snapshot.published_schema);
@@ -3220,6 +3269,7 @@ fn existing_registry_leaf_membership_inserts_and_removes_exact_registry_records(
         assert_eq!(projection.registry.registry.bytes, before_registry);
         ok(&apply());
         let final_snapshot = read_snapshot();
+        assert!(!has_palette_feature(&final_snapshot));
         assert_eq!(registry(&final_snapshot), before_registry);
         assert!(final_snapshot.staged.is_empty());
         assert_eq!(

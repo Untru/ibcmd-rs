@@ -29,6 +29,7 @@ pub(super) struct BoundRegistryEdit {
     pub(super) descriptors: BTreeSet<String>,
     pub(super) added_rows: BTreeSet<String>,
     pub(super) removed_rows: Vec<String>,
+    pub(super) palette_version_changed: bool,
     pub(super) registry: ServiceRow,
     pub(super) old_registry: Vec<u8>,
     pub(super) header_changes: usize,
@@ -304,6 +305,7 @@ fn bind(
         descriptors,
         added_rows: proof.added_rows,
         removed_rows,
+        palette_version_changed: proof.palette_version_changed,
         registry: proof.registry.registry,
         old_registry,
         header_changes,
@@ -454,6 +456,7 @@ mod tests {
         profile: BootstrapProfile,
         add: bool,
         dependent_style: bool,
+        palette: bool,
     ) -> (ConfigurationSnapshot, String, String) {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
@@ -463,7 +466,21 @@ mod tests {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let scaffold = fixtures.join("file-infobase").join(empty);
         let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
-        let item_path = "StyleItems/CovStyleColorTomato.xml";
+        let (kind, name, item_path) = if palette {
+            assert_eq!(profile, BootstrapProfile::Platform85);
+            assert!(!dependent_style);
+            (
+                "PaletteColor",
+                "CovTemplate",
+                "PaletteColors/CovTemplate.xml",
+            )
+        } else {
+            (
+                "StyleItem",
+                "CovStyleColorTomato",
+                "StyleItems/CovStyleColorTomato.xml",
+            )
+        };
         let anchor = PathBuf::from("registry-membership-sql");
         let pack = |present: bool| {
             let mut xml = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap();
@@ -476,7 +493,7 @@ mod tests {
             if present {
                 xml = xml.replace(
                     "</ChildObjects>",
-                    "<StyleItem>CovStyleColorTomato</StyleItem></ChildObjects>",
+                    &format!("<{kind}>{name}</{kind}></ChildObjects>"),
                 );
             }
             let mut files = vec![
@@ -531,7 +548,7 @@ mod tests {
                 facts.uuid,
                 context
                     .index
-                    .uuid_of("StyleItem.CovStyleColorTomato")
+                    .uuid_of(&format!("{kind}.{name}"))
                     .map(str::to_owned),
             )
         };
@@ -564,6 +581,11 @@ mod tests {
         versions
             .entries
             .insert(config.clone(), uuid::Uuid::new_v4().to_string());
+        if palette {
+            versions
+                .entries
+                .insert("version".into(), uuid::Uuid::new_v4().to_string());
+        }
         if add {
             assert!(
                 versions
@@ -589,6 +611,35 @@ mod tests {
             ("versions".into(), versions),
             ("deleted".into(), deleted),
         ]);
+        if palette {
+            let before = ibcmd_restructure::brace::parse_row_strict(
+                &inflate_complete_row(
+                    &logical_stored_row("Config", &source.active, &config)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let after = ibcmd_restructure::brace::parse_row_strict(
+                &inflate_complete_row(&next[&config]).unwrap(),
+            )
+            .unwrap();
+            let base_version = logical_stored_row("Config", &source.active, "version")
+                .unwrap()
+                .unwrap();
+            let projection = root::project_palette_version(
+                &before,
+                &after,
+                &inflate_complete_row(&base_version).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            staged.insert(
+                "version".into(),
+                deflate(&root::render_version_row(&projection)).unwrap(),
+            );
+        }
         if add {
             staged.insert(item.clone(), next[&item].clone());
         }
@@ -636,9 +687,13 @@ mod tests {
             portable::{ChangeContext, StructuralFacts, plan_change},
             restructure::extensions::ExtensionInputs,
         };
-        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (profile, palette) in [
+            (BootstrapProfile::Platform83, false),
+            (BootstrapProfile::Platform85, false),
+            (BootstrapProfile::Platform85, true),
+        ] {
             for add in [true, false] {
-                let (mut source, config, item) = membership_stage(profile, add, false);
+                let (mut source, config, item) = membership_stage(profile, add, false, palette);
                 let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
                 let names = staged
                     .iter()
@@ -654,6 +709,7 @@ mod tests {
                     })
                     .collect();
                 let proof = bind(&source, profile, &staged, &active).unwrap().unwrap();
+                assert_eq!(proof.palette_version_changed, palette);
                 assert_eq!(proof.descriptors, BTreeSet::from([config]));
                 if add {
                     assert_eq!(proof.added_rows, BTreeSet::from([item.clone()]));
@@ -671,6 +727,13 @@ mod tests {
                     let mut missing = source.clone();
                     missing.staged.retain(|row| row.name != "deleted");
                     assert!(bind(&missing, profile, &staged, &active).is_err());
+                }
+                if palette {
+                    let mut missing = source.clone();
+                    missing.staged.retain(|row| row.name != "version");
+                    assert!(
+                        crate::portable::project_root_registry_stage(&missing, profile).is_err()
+                    );
                 }
                 let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
                 for row in source
@@ -710,6 +773,12 @@ mod tests {
                 );
                 assert_eq!(plan.output().active.iter().any(|row| row.name == item), add);
                 assert!(!plan.output().active.iter().any(|row| row.name == "deleted"));
+                if palette {
+                    assert_eq!(
+                        logical_stored_row("Config", &plan.output().active, "version").unwrap(),
+                        logical_stored_row("ConfigSave", &source.staged, "version").unwrap()
+                    );
+                }
             }
         }
     }
@@ -717,7 +786,7 @@ mod tests {
     #[test]
     fn removing_a_style_item_cannot_leave_a_retained_style_body_reference() {
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            let (source, _, _) = membership_stage(profile, false, true);
+            let (source, _, _) = membership_stage(profile, false, true, false);
             let check = check_change(&source, profile).unwrap();
             assert!(crate::portable::registry_membership_candidate(&check));
             assert!(

@@ -160,6 +160,8 @@ def registry_cohort_plans(lab):
         for case,old,old_entry in ((REGISTRY_ONLY_CASES[0],auxiliary,a),(REGISTRY_ONLY_CASES[1],mixed,b)):
             expected=planned_source(case,mixed,b)
             changed=verified_delta(case,old_entry['source'],expected)
+            _,_,_,_,canonical_changed=planned_membership_export(case,old,old_entry,mixed,b)
+            assert canonical_changed==changed, 'canonical membership changed a different descriptor census'
             print(profile,case,len(changed),'controlled source paths')
             yield profile,case,old,mixed,old_entry,b,None
         for case, (relative, _, _) in RETAINED_DESCRIPTORS.items():
@@ -176,13 +178,13 @@ def replace_bytes_once(data, old, new):
     return data.replace(old, new, 1)
 
 
-def filtered_registry_source(case,target,expected):
+def filtered_registry_source(case,target,expected,source_folder='source'):
     """Isolate only registry-only kinds with existing harmless checker rules.
     The other descriptor families and WebSocket runtime remain independent.
     Never claim this filtered tree is a previously applied native state."""
     assert case in REGISTRY_ONLY_CASES
     omitted=OTHER_REGISTRY_KINDS if case==REGISTRY_ONLY_CASES[0] else REGISTRY_ONLY_KINDS
-    root=(target/'source/Configuration.xml').read_bytes()
+    root=(target/source_folder/'Configuration.xml').read_bytes()
     removed=[]
     for relative in sorted(expected):
         parts=Path(relative).parts
@@ -194,6 +196,49 @@ def filtered_registry_source(case,target,expected):
         removed.append(relative)
     assert removed
     return root,removed
+
+
+def canonical_source_hashes(path):
+    return {name:digest for name,digest in tree(path).items() if name!='ConfigDumpInfo.xml'}
+
+
+def planned_membership_export(case,before,before_entry,target,target_entry):
+    """Use independently frozen native exports, not their noncanonical build inputs."""
+    for folder,entry in ((before,before_entry),(target,target_entry)):
+        assert tree(folder/'native-export')==entry['export'], 'native control export drifted'
+    old={name:digest for name,digest in before_entry['export'].items() if name!='ConfigDumpInfo.xml'}
+    expected={name:digest for name,digest in target_entry['export'].items() if name!='ConfigDumpInfo.xml'}
+    root,removed=filtered_registry_source(case,target,expected,'native-export')
+    expected['Configuration.xml']=hashlib.sha256(root).hexdigest()
+    for relative in removed:
+        assert expected.pop(relative)
+    changed=verified_delta(case,old,expected)
+    return old,expected,root,removed,changed
+
+
+def prepare_membership_export(case,before,before_entry,target,target_entry,source,before_export,allow_retained_baseline_drift=False):
+    old,expected,root,removed,changed=planned_membership_export(case,before,before_entry,target,target_entry)
+    actual=canonical_source_hashes(before_export)
+    different=sorted(name for name in old.keys()|actual.keys() if old.get(name)!=actual.get(name))
+    assert not different or (allow_retained_baseline_drift and actual.keys()==old.keys() and set(different).isdisjoint(changed)), f'before export differs from frozen native control: {different}'
+    # Overlay the exact native-vouched membership delta on the actual
+    # baseline; never overwrite unrelated XML with a different exporter.
+    shutil.copytree(before_export,source)
+    removed_from_before=set(actual)-set(expected)
+    for relative in sorted(removed_from_before|{'ConfigDumpInfo.xml'}):
+        path=source/relative
+        assert path.resolve().is_relative_to(source.resolve()) and path.is_file()
+        path.unlink()
+    (source/'Configuration.xml').write_bytes(root)
+    for relative in sorted(set(expected)-set(actual)):
+        path=source/relative
+        assert path.resolve().is_relative_to(source.resolve()) and not path.exists()
+        path.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(target/'native-export'/relative,path)
+    projected={name:actual.get(name,digest) if name not in changed else digest for name,digest in expected.items()}
+    assert tree(source)==projected, 'materialized canonical membership differs from frozen plan'
+    assert verified_delta(case,actual,projected)==changed
+    return projected,changed,different
 
 
 def rename_reference(case, relative, data, old, new):
@@ -426,10 +471,13 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     shutil.copyfile(before / 'applied.1CD', db)
     assert sha(db) == before_entry['applied_sha256']
     source = work / 'source'
-    prepare_source(case, target, source, donor)
-    source_hashes = tree(source)
-    assert source_hashes == planned_source(case, target, target_entry, donor)
-    changed = verified_delta(case, before_entry['source'], source_hashes)
+    if case in REGISTRY_ONLY_CASES:
+        _,source_hashes,_,_,changed=planned_membership_export(case,before,before_entry,target,target_entry)
+    else:
+        prepare_source(case, target, source, donor)
+        source_hashes = tree(source)
+        assert source_hashes == planned_source(case, target, target_entry, donor)
+        changed = verified_delta(case, before_entry['source'], source_hashes)
     record.update({'profile': profile, 'case': case, 'source_hashes': source_hashes, 'changed_source_paths': changed, 'native_input_sha256': sha(db), 'steps': []})
     if case in REGISTRY_CASES:
         record['independent_first_state_control'] = {'file_sha256': target_entry['applied_sha256'], 'rows_sha256': target_entry['readback_sha256']}
@@ -464,6 +512,9 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     empty_security = ('V8USERPWDPLCS', 'V8USERS', 'V8USERSMATKEYS', '_USERSWORKHISTORY', '_EXTENSIONSINFO', '_EXTENSIONSINFONGS', '_EXTENSIONSRESTRUCT', '_EXTENSIONSRESTRUCTNGS')
     assert all(record['before']['table_census'].get(name, {}).get('rows') == 0 for name in empty_security)
     invoke('export-before', [native, 'infobase', 'config', 'export', *common, work / 'before-export'])
+    if case in REGISTRY_ONLY_CASES:
+        actual_hashes,actual_changed,_=prepare_membership_export(case,before,before_entry,target,target_entry,source,work/'before-export')
+        assert actual_hashes==source_hashes and actual_changed==changed
     invoke('import', [native, 'infobase', 'config', 'import', *common, source])
     snapshot('staged')
     invoke('apply', [native, 'infobase', 'config', 'apply', *common, '--dynamic=disable', '--force'])

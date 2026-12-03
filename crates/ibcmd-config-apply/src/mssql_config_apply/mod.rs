@@ -1728,6 +1728,9 @@ pub fn plan_with_gate(
         active: &active,
         accepted_new_rows: &accepted_new_rows,
         accepted_owner_descriptors: &accepted_owners,
+        accepted_palette_version: registry_leaf
+            .as_ref()
+            .is_some_and(|proof| proof.palette_version_changed),
         new_object_kinds: &new.kinds,
         consumed_rows: &consumed,
         removed_rows: &removed_names,

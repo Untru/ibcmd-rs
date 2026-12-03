@@ -274,8 +274,7 @@ class Case:
         original=source_tree(original_source)
         membership=self.case in fixture.REGISTRY_ONLY_CASES
         if membership:
-            fixture.prepare_source(self.case,self.target,edit)
-            require(source_tree(edit)=={n:h for n,h in fixture.planned_source(self.case,self.target,self.target_entry).items() if n!='ConfigDumpInfo.xml'}, 'unexpected materialized membership source')
+            fixture.prepare_membership_export(self.case,self.source,self.entry,self.target,self.target_entry,edit,original_source)
         else:
             shutil.copytree(original_source,edit)
             relative,old,new=fixture.RETAINED_DESCRIPTORS[self.case]

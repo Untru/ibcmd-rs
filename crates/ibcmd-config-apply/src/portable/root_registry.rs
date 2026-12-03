@@ -24,6 +24,7 @@ pub struct RootRegistryStageProjection {
     pub registry: ExistingRootRegistryProjection,
     pub added_rows: BTreeSet<String>,
     pub removed_rows: BTreeSet<String>,
+    pub palette_version_changed: bool,
     /// Keep the measured staging protocol kinds separate from physical rows.
     pub deleted_entries: Vec<(String, DeletedEntryKind)>,
 }
@@ -125,7 +126,10 @@ pub(crate) fn registry_membership_candidate(verdict: &Verdict) -> bool {
         || verdict.stats.unreadable != 0
         || verdict.stats.format_upgrades != 0
         || verdict.stats.eds_service_changes != 0
-        || !verdict.reasons.iter().all(deletion_marker_reason)
+        || !verdict
+            .reasons
+            .iter()
+            .all(|reason| deletion_marker_reason(reason) || palette_version_reason(reason))
         || verdict.needs_restructuring == verdict.reasons.is_empty()
     {
         return false;
@@ -133,6 +137,7 @@ pub(crate) fn registry_membership_candidate(verdict: &Verdict) -> bool {
     let mut root = 0;
     let mut membership = 0;
     let mut removals = 0;
+    let mut palette_membership = false;
     for object in verdict.objects.iter().filter(|object| object.changes != 0) {
         if object.class.is_some() {
             return false;
@@ -142,6 +147,8 @@ pub(crate) fn registry_membership_candidate(verdict: &Verdict) -> bool {
         } else if is_registry_only_root_leaf_kind(&object.kind) {
             if object.op != ObjectOp::Changed {
                 membership += 1;
+                palette_membership |=
+                    object.kind == ibcmd_metadata_model::metadata_model::root::PALETTE_COLOR_KIND;
             }
             if object.op == ObjectOp::Removed {
                 removals += 1;
@@ -150,12 +157,21 @@ pub(crate) fn registry_membership_candidate(verdict: &Verdict) -> bool {
             return false;
         }
     }
-    root == 1 && membership != 0 && (verdict.reasons.is_empty() || removals != 0)
+    root == 1
+        && membership != 0
+        && verdict.reasons.iter().all(|reason| {
+            (deletion_marker_reason(reason) && removals != 0)
+                || (palette_version_reason(reason) && palette_membership)
+        })
 }
 
 fn deletion_marker_reason(reason: &ibcmd_apply_check::apply_check::Reason) -> bool {
     reason.rule == RuleId::DeletedRowNotEmpty
         && reason.file_name.eq_ignore_ascii_case(rows::DELETED)
+}
+
+fn palette_version_reason(reason: &ibcmd_apply_check::apply_check::Reason) -> bool {
+    reason.rule == RuleId::VersionRowChanged && reason.file_name.eq_ignore_ascii_case(rows::VERSION)
 }
 
 pub(crate) fn admit_registry_membership(
@@ -243,10 +259,20 @@ pub(crate) fn admit_registry_membership(
         projected.is_empty(),
         "registry-only membership checker misses projected objects"
     );
+    ensure!(
+        verdict.reasons.iter().any(palette_version_reason) == proof.palette_version_changed,
+        "root membership version reason differs from its typed palette feature projection"
+    );
     if !proof.removed_rows.is_empty() {
         verdict
             .reasons
             .retain(|reason| !deletion_marker_reason(reason));
+        verdict.needs_restructuring = !verdict.reasons.is_empty();
+    }
+    if proof.palette_version_changed {
+        verdict
+            .reasons
+            .retain(|reason| !palette_version_reason(reason));
         verdict.needs_restructuring = !verdict.reasons.is_empty();
     }
     Ok(Some(proof))
@@ -366,6 +392,47 @@ pub fn project_root_registry_stage(
         registry: &active_registry,
         profile,
     })?;
+    let palette_version_changed = {
+        use ibcmd_metadata_model::metadata_model::root::project_palette_version;
+        use ibcmd_restructure::{
+            brace::parse_row_strict,
+            configuration_service::{parse_root_plain, parse_version_plain},
+        };
+        let configuration = parse_root_plain(
+            &old.complete_content(rows::ROOT)?
+                .context("registry root pointer missing")?,
+        )?
+        .configuration_uuid;
+        let before = parse_row_strict(
+            &old.complete_content(&configuration)?
+                .context("registry root descriptor missing")?,
+        )?;
+        let after = parse_row_strict(
+            &effective
+                .complete_content(&configuration)?
+                .context("effective registry root descriptor missing")?,
+        )?;
+        let expected = project_palette_version(
+            &before,
+            &after,
+            &old.complete_content(rows::VERSION)?
+                .context("registry version missing")?,
+        )?;
+        if let Some(expected) = expected {
+            let actual = parse_version_plain(
+                &effective
+                    .complete_content(rows::VERSION)?
+                    .context("effective registry version missing")?,
+            )?;
+            ensure!(
+                actual == expected,
+                "staged version does not match the PaletteColor feature transition"
+            );
+            true
+        } else {
+            false
+        }
+    };
     let removed_owners = registry
         .removed
         .iter()
@@ -419,6 +486,7 @@ pub fn project_root_registry_stage(
         registry,
         added_rows,
         removed_rows,
+        palette_version_changed,
         deleted_entries,
     })
 }
@@ -506,6 +574,23 @@ mod tests {
             ..Reason::default()
         });
         assert!(!registry_membership_candidate(&verdict));
+        verdict.reasons.pop();
+        verdict.push_reason(Reason {
+            class: ReasonClass::Structure,
+            rule: RuleId::VersionRowChanged,
+            file_name: rows::VERSION.into(),
+            ..Reason::default()
+        });
+        assert!(
+            !registry_membership_candidate(&verdict),
+            "EventSubscription cannot resolve a version change"
+        );
+        verdict.objects[1].kind =
+            ibcmd_metadata_model::metadata_model::root::PALETTE_COLOR_KIND.into();
+        assert!(
+            registry_membership_candidate(&verdict),
+            "a PaletteColor membership is only a candidate, not proof"
+        );
         verdict.reasons.pop();
         verdict.incomplete = true;
         assert!(!registry_membership_candidate(&verdict));

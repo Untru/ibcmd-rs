@@ -259,6 +259,7 @@ fn conservative(
         active: &active,
         accepted_new_rows: &empty,
         accepted_owner_descriptors: &empty,
+        accepted_palette_version: false,
         new_object_kinds: &kinds,
         consumed_rows: &empty,
         removed_rows: &empty,

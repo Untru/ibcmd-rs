@@ -162,6 +162,13 @@ security, runtime and extension state.
 - **THEN** the body SHALL validate against both complete typed StyleItem inventories
 - **AND** a dangling or incompatible effective reference SHALL refuse before publication
 
+#### Scenario: The first or last PaletteColor changes the version feature
+
+- **GIVEN** a V76 configuration with a compatible, validated version service row
+- **WHEN** a source membership edit introduces its first or removes its last PaletteColor
+- **THEN** XML staging SHALL reconcile the palette feature in the version service row, preserving unrelated compatibility and feature identities
+- **AND** apply SHALL resolve only the exact proven palette-related version-row change; stale feature membership or another feature change SHALL refuse before publication
+
 ### Requirement: A root registry projection is bound to the complete staged generation
 
 The portable planner SHALL bind the exact active and effective logical row

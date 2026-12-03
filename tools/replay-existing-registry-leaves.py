@@ -1,6 +1,8 @@
 """Read-only frozen native preimages, disposable own File lifecycle per leaf."""
 from pathlib import Path
 import argparse
+import difflib
+import hashlib
 import importlib.util
 import json
 import os
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 
 sys.dont_write_bytecode = True
 parser = argparse.ArgumentParser(description=__doc__)
@@ -51,6 +54,13 @@ def registry_bytes(snapshot):
     parts = sorted((r for r in snapshot['services']['PARAMS'] if r['name'].lower() == registry), key=lambda row: row['part'])
     assert parts
     return ''.join(p['hex'] for p in parts)
+
+def registry_plain(snapshot):
+    encoded=bytes.fromhex(registry_bytes(snapshot))
+    decoder=zlib.decompressobj(-15)
+    plain=decoder.decompress(encoded)+decoder.flush()
+    assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail, 'registry does not contain exactly one complete raw-DEFLATE stream'
+    return plain
 
 def tree(root):
     return {p: h for p, h in native.tree(root).items() if p != 'ConfigDumpInfo.xml'}
@@ -111,10 +121,18 @@ for profile, case, old, target, old_entry, target_entry, _ in plans:
             initial=tree(initial_source)
             membership=case in native.REGISTRY_ONLY_CASES
             if membership:
-                native.prepare_source(case,target,source)
-                expected=tree(source)
-                assert expected=={p:h for p,h in native.planned_source(case,target,target_entry).items() if p!='ConfigDumpInfo.xml'}
-                row['changed_source_paths']=native.verified_delta(case,initial,expected)
+                expected,changed,baseline_diff=native.prepare_membership_export(case,old,old_entry,target,target_entry,source,initial_source,allow_retained_baseline_drift=True)
+                row['changed_source_paths']=changed
+                row['baseline_native_diff_paths']=baseline_diff
+                row['baseline_native_equal']=not baseline_diff
+                if baseline_diff:
+                    diff_file=run/f'{profile}-{case}-baseline-diffs.txt'
+                    with diff_file.open('x',encoding='utf-8',newline='\n') as handle:
+                        for relative in baseline_diff:
+                            native_xml=(old/'native-export'/relative).read_text(encoding='utf-8-sig').splitlines(keepends=True)
+                            own_xml=(initial_source/relative).read_text(encoding='utf-8-sig').splitlines(keepends=True)
+                            handle.writelines(difflib.unified_diff(native_xml,own_xml,fromfile='native/'+relative,tofile='own/'+relative))
+                    row['baseline_diff_sha256']=native.sha(diff_file)
             else:
                 shutil.copytree(initial_source,source)
                 relative,prior,next_value=native.RETAINED_DESCRIPTORS[case]
@@ -148,6 +166,15 @@ for profile, case, old, target, old_entry, target_entry, _ in plans:
                 reverse=snapshot('reverse')
                 row['reverse_data_schema_exact']=tables(before)==tables(reverse)
                 row['reverse_registry_exact']=registry_bytes(before)==registry_bytes(reverse)
+                before_plain,reverse_plain=registry_plain(before),registry_plain(reverse)
+                row['reverse_registry_plain_exact']=before_plain==reverse_plain
+                row['before_registry_plain_sha256']=hashlib.sha256(before_plain).hexdigest()
+                row['reverse_registry_plain_sha256']=hashlib.sha256(reverse_plain).hexdigest()
+                if before_plain!=reverse_plain:
+                    diff_file=run/f'{profile}-{case}-reverse-registry-diff.txt'
+                    with diff_file.open('x',encoding='utf-8',newline='\n') as handle:
+                        handle.writelines(difflib.unified_diff(before_plain.decode('utf-8-sig').splitlines(keepends=True),reverse_plain.decode('utf-8-sig').splitlines(keepends=True),fromfile='before',tofile='reverse'))
+                    row['reverse_registry_diff_sha256']=native.sha(diff_file)
                 row['reverse_stage_empty']=not reverse['services']['CONFIGSAVE']
                 config('export',root/'reverse-export')
                 row['reverse_xml_exact']=tree(root/'reverse-export')==initial
@@ -156,6 +183,9 @@ for profile, case, old, target, old_entry, target_entry, _ in plans:
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
             row['strict_pass']=all(row[name] for name in required)
+            if membership:
+                row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
+                row['native_source_complete']=row['strict_pass'] and row['baseline_native_equal']
         except Exception as e:
             row['strict_pass']=False
             row['error']=str(e)

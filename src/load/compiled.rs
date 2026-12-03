@@ -229,6 +229,9 @@ fn compile_edit_with_policy(
     let base_root = root_key
         .as_ref()
         .and_then(|key| base_rows.get(key).cloned());
+    let base_version = base_rows
+        .get(ibcmd_restructure::service_cache::configuration_rows::VERSION)
+        .cloned();
     let compiled = if prefixes.is_empty() {
         crate::mssql::CompiledContainerRows::default()
     } else {
@@ -300,11 +303,25 @@ fn compile_edit_with_policy(
         let current = rows
             .get(&key)
             .cloned()
-            .or(base_root)
+            .or_else(|| base_root.clone())
             .context("the base has no configuration entry")?;
         let plain = String::from_utf8(inflate_raw(&current)?)
             .context("the configuration row is not UTF-8")?;
         let patched = with_tree_families(&plain, &tree_root_children(edited)?)?;
+        if let (Some(base_root), Some(base_version)) = (&base_root, &base_version) {
+            use crate::metadata_model::root::{project_palette_version, render_version_row};
+            use ibcmd_restructure::{brace::parse_row_strict, service_cache::configuration_rows};
+            let before = parse_row_strict(&inflate_raw(base_root)?)?;
+            let after = parse_row_strict(patched.as_bytes())?;
+            if let Some(version) =
+                project_palette_version(&before, &after, &inflate_raw(base_version)?)?
+            {
+                rows.insert(
+                    configuration_rows::VERSION.into(),
+                    crate::module_blob::deflate_raw(&render_version_row(&version))?,
+                );
+            }
+        }
         rows.insert(key, crate::module_blob::deflate_raw(patched.as_bytes())?);
     }
     // The module edits, unless their entry was compiled (a form whose
@@ -698,7 +715,7 @@ fn with_tree_families(plain: &str, children: &BTreeMap<String, Vec<String>>) -> 
         let Some(class) = plain.get(start + 1..start + 37) else {
             continue;
         };
-        let Some(kind) = crate::compiler::root::configuration_family_kind(class) else {
+        let Some(kind) = crate::metadata_model::root::configuration_family_kind(class) else {
             continue;
         };
         // `{<class>,<count>` then `,<uuid>` * count then `}`.

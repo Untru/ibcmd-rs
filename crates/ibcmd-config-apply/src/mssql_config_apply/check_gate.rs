@@ -46,7 +46,16 @@ impl StructuralGate for ApplyCheckGate<'_> {
     }
 
     fn check(&self, input: &GateInput<'_>) -> Result<GateVerdict> {
-        let verdict = check_staged(self.sql, input.database, self.xml_version)?;
+        let mut verdict = check_staged(self.sql, input.database, self.xml_version)?;
+        if input.accepted_palette_version {
+            verdict.reasons.retain(|reason| {
+                reason.rule != crate::apply_check::RuleId::VersionRowChanged
+                    || !reason.file_name.eq_ignore_ascii_case(
+                        ibcmd_restructure::service_cache::configuration_rows::VERSION,
+                    )
+            });
+            verdict.needs_restructuring = !verdict.reasons.is_empty();
+        }
         Ok(gate_verdict(verdict, input.consumed_rows))
     }
 }

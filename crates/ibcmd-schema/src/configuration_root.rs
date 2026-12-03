@@ -6,6 +6,10 @@
 /// The measured DefaultLanguage reference within the Configuration properties tuple.
 pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
 
+/// V76-only configuration root membership for palette colors.
+pub const PALETTE_COLOR_KIND: &str = "PaletteColor";
+pub const PALETTE_COLOR_FOLDER: &str = "PaletteColors";
+
 /// The measured ordered default-Role references in V67/V68/V76. The
 /// first UUID repeats the first list member (or nil for an empty list).
 pub struct ConfigurationDefaultRolesLayout;
@@ -102,7 +106,7 @@ const CHILD_XML_ORDER: &[&str] = &[
     "FunctionalOptionsParameter",
     "DefinedType",
     "Bot",
-    "PaletteColor",
+    PALETTE_COLOR_KIND,
     "CommonCommand",
     "CommandGroup",
     "Constant",
