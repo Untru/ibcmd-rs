@@ -192,3 +192,99 @@ fn present_common_form_bodies_and_descriptor_envelopes_are_not_guessed() {
         assert!(plan(&invalid, &opts).is_err());
     }
 }
+
+#[test]
+fn geographical_schema_field_preserves_the_native_managed_form_bundle() {
+    use ibcmd_form_body::{
+        DcsTypeIndex, FormBodyContainer, InformationRegisterMasterDimensionIndex,
+        form_body::{FormParseContext, extract_form_body_xml_from_body_timed},
+        layout_8_5_1::down_convert_form_body_8_5_1,
+        parse_form_body_plain,
+    };
+    use ibcmd_form_writer::form::xml_2_21_writer::apply_form_facts_8_5_1;
+
+    let xml = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native/\
+         CommonForms/CovHybridGeographicalSchema/Ext/Form.xml",
+    ))
+    .unwrap();
+    // The same native field participates in any managed-form descriptor.
+    let mut source = input(BootstrapProfile::Platform85, false, true);
+    let opts = BootstrapOptions {
+        profile: BootstrapProfile::Platform85,
+        ..options()
+    };
+    let baseline = plan(&source, &opts).unwrap();
+    let owner = descriptor_names(&source, "CommonForm")
+        .into_iter()
+        .find(|id| {
+            String::from_utf8_lossy(&inflate(&source.staged_rows[id]).unwrap())
+                .contains("\"CovFormType_Managed\"")
+        })
+        .unwrap();
+    let name = format!("{owner}.0");
+    let packed =
+        ibcmd_form_writer::pack_native_form_body_blob_through(&xml, None, None, None).unwrap();
+    let native = inflate(&packed.blob).unwrap();
+    let text = std::str::from_utf8(&native).unwrap();
+    source.staged_rows.insert(name.clone(), packed.blob);
+    regenerate_versions(&mut source);
+    let staged = source.staged_rows.clone();
+    let result = plan(&source, &opts).expect("native geographical field must be admitted");
+    assert!(result.asset_rows.contains(&name));
+    assert_eq!(source.staged_rows, staged);
+    assert_eq!(result.schema, baseline.schema);
+    assert_eq!(result.names, baseline.names);
+    // Exact native staged- and applied-row plaintext SHA in the public 8.5
+    // English and Russian Coverage first-publication snapshots.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&native)),
+        "163511d363472b6a1d216e8331015a07c02ad6076a34a924cf729e29e7414c67"
+    );
+
+    let parsed = parse_form_body_plain(text).unwrap();
+    let (classic, facts) = down_convert_form_body_8_5_1(&parsed).unwrap();
+    let refs = BTreeMap::new();
+    let classic_xml = extract_form_body_xml_from_body_timed(
+        &classic,
+        &FormParseContext::new(
+            &refs,
+            &std::collections::BTreeSet::new(),
+            &DcsTypeIndex::new(),
+            &refs,
+            &Arc::new(BTreeMap::new()),
+            &BTreeMap::new(),
+            &Arc::new(InformationRegisterMasterDimensionIndex::new()),
+            None,
+            None,
+        ),
+        None,
+    )
+    .unwrap();
+    let (written, assets) =
+        apply_form_facts_8_5_1(classic_xml, &facts, &refs, None, false).unwrap();
+    assert!(assets.is_empty());
+    let start = written
+        .find("<GeographicalSchemaField name=\"Probe\" id=\"1\">")
+        .unwrap();
+    let end = written[start..].find("</GeographicalSchemaField>").unwrap() + start;
+    let item = &written[start..end];
+    assert!(
+        item.contains("<ContextMenu name=\"ProbeContextMenu\" id=\"2\"/>"),
+        "{item}"
+    );
+    assert!(
+        item.contains("<ExtendedTooltip name=\"ProbeExtendedTooltip\" id=\"3\"/>"),
+        "{item}"
+    );
+    assert!(
+        !item.contains("<Width>") && !item.contains("<Height>"),
+        "{item}"
+    );
+
+    // An unexplained non-default option is not admitted just because the
+    // form record has a known class and bag revision.
+    let wrong = text.replace("{2,50,10,1,1,0,", "{2,51,10,1,1,0,");
+    assert_ne!(wrong, text);
+    assert!(FormBodyContainer::parse_complete(&wrong, &refs).is_err());
+}
