@@ -26,6 +26,28 @@ dependencies of register members, full-text index effects and indexed
 totals-splitting combinations are not inferred. This is not the completion
 of issue #817 or arbitrary post-creation register restructuring.
 
+Review specifically identified an applicable plain-indexed common
+attribute combined with totals splitting as a valid but unmeasured
+input shape. The splitting controls have no common attributes and
+the plain shared-index controls do not split totals. An independent
+two-profile native probe and exact movement/totals/options readback
+for this combination are still required. The planner therefore refuses
+it before allocating physical relations; common attributes explicitly
+excluded from the splitting register do not trigger this guard.
+The test-only commit `6de599affe43dd72f856d35fa3bd83fe5e361df4`
+failed on the prior accepted plan, then the guard made it pass on both
+profiles. The scoped exclusion regression verifies the existing
+document index is allocated but no shared field or index is placed on
+the splitting register. The final 34 read-only replay reports
+(`accumulation-register-replay-v4-*`) are byte-identical to their v3
+predecessors; v4 executable SHA-256
+`7e71245b20c72fe1a833c25b6cef343ae2b6e840901c8ac3264d5eaec60e8042`.
+The previous successful File receipts remain the measured control
+evidence; no new File or native database was written for this guard.
+The guard follow-up passes all 133 bootstrap tests, clippy
+(`ibcmd-restructure-engine --all-targets -D warnings`) and the unchanged
+physical-adapter policy gate.
+
 ## Native controls and exact receipts
 
 Clean-room controls generated from the pinned public Coverage subset were

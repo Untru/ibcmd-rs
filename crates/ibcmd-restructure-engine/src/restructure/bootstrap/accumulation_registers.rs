@@ -280,8 +280,16 @@ impl AccumulationRegister {
         );
         Ok(result)
     }
-    pub(super) fn bind(&self, created: &[Created]) -> Result<()> {
+    pub(super) fn bind(&self, created: &[Created], common: &CommonAttributes) -> Result<()> {
         self.recorders(created)?;
+        ensure!(
+            !self.splitting
+                || common
+                    .applying(&self.header.uuid)
+                    .iter()
+                    .all(|attribute| attribute.indexing != 1),
+            "shared-indexed totals-splitting combination is not measured"
+        );
         Ok(())
     }
     pub(super) fn recorder_owner(&self, created: &[Created]) -> Result<OwnerEntry> {

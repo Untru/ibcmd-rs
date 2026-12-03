@@ -425,6 +425,13 @@ runtime publication clock. File is measured directly; SQL Server uses
 the existing verified YearOffset storage rule and PostgreSQL the
 unshifted logical calendar. Native SQL option-row readback remains a
 separate live-backend proof.
+Splitting combined with an ordinary indexed member or an applicable
+plain-indexed common attribute has no measured relation contract and
+is refused before allocation. An index on a common attribute excluded
+from the splitting register does not activate that guard. Exact
+two-profile native controls for the valid applicable-index
+combination, including totals/option schema and seed readback, remain
+required before admitting the combination.
 Names and virtual balance/turnover names, six-slot TypeIndex,
 RecordSet type set, recorder map, presentation and XDTO
 Record/RecordSet/RecordKey types follow the complete graph.

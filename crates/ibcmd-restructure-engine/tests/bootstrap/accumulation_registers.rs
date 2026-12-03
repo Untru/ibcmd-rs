@@ -857,9 +857,9 @@ fn accumulation_register_splitting_requires_measured_applicable_shared_index_con
             ..options()
         };
         let candidate = input(profile, Mode::SplitSharedIndexPlain);
-        let error = plan(&candidate, &options)
-            .err()
-            .expect("unmeasured shared-indexed split register must be refused");
+        let Err(error) = plan(&candidate, &options) else {
+            panic!("unmeasured shared-indexed split register must be refused");
+        };
         assert!(
             format!("{error:#}").contains("shared-indexed totals-splitting"),
             "{error:#}"

@@ -174,7 +174,7 @@ pub(super) fn build(
         register.bind(&created, &common)?;
     }
     for register in accumulation_registers {
-        register.bind(&created)?;
+        register.bind(&created, &common)?;
     }
     if created.is_empty()
         && enumerations.is_empty()
