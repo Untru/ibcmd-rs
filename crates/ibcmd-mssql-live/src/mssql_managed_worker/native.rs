@@ -1829,8 +1829,12 @@ impl NativeRuntime {
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
         self.operation_phase(self.options.timeout, |runtime| {
+            #[cfg(windows)]
+            let ports = runtime.protected.as_ref().map(|_| runtime.private_ports());
+            #[cfg(not(windows))]
+            let ports: Option<Vec<u16>> = None;
             loop {
-                match runtime.collect_census(None, CensusPurpose::ColdShutdown) {
+                match runtime.collect_census(ports.as_deref(), CensusPurpose::ColdShutdown) {
                     Ok(census) => return Ok(census.owned),
                     Err(error)
                         if missing_shutdown_listener_pid(&error).is_some() && !runtime.failed =>
