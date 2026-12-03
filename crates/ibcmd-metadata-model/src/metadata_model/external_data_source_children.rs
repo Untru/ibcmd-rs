@@ -1390,6 +1390,68 @@ mod tests {
     }
 
     #[test]
+    fn dimension_table_source_creates_fresh_coherent_hidden_field_pairs() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-dimension-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let cube = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1.xml");
+        let dimension = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1/DimensionTables/ТаблицаИзмерения1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let cube_xml = include_str!("../../../../tests/fixtures/eds-matrix/cube.xml");
+        let dimension_xml = include_str!("../../../../tests/fixtures/eds-matrix/dimension.xml");
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (owner.clone(), root_xml),
+                (cube.clone(), cube_xml),
+                (dimension.clone(), dimension_xml),
+            ]
+            .map(|(path, source)| {
+                (
+                    path,
+                    Arc::new(
+                        source
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                )
+            });
+            let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let first = compile_descriptor(
+                schema::DIMENSION_TABLE_KIND,
+                &dimension,
+                &files[2].1,
+                &context,
+            )
+            .unwrap();
+            let second = compile_descriptor(
+                schema::DIMENSION_TABLE_KIND,
+                &dimension,
+                &files[2].1,
+                &context,
+            )
+            .unwrap();
+            let first_ids =
+                dimension_table_builtin_field_ids(std::str::from_utf8(&first).unwrap()).unwrap();
+            let second_ids =
+                dimension_table_builtin_field_ids(std::str::from_utf8(&second).unwrap()).unwrap();
+            let all = first_ids
+                .iter()
+                .chain(second_ids.iter())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                all.len(),
+                4,
+                "fresh native import must not retain hidden field IDs"
+            );
+            assert!(
+                all.iter()
+                    .all(|id| uuid::Uuid::parse_str(id).unwrap().get_version_num() == 4)
+            );
+        }
+    }
+
+    #[test]
     fn table_source_recompiles_the_existing_native_fixture_on_both_dialects() {
         use crate::metadata_model::{DescriptorContext, compile_descriptor};
         use std::{path::PathBuf, sync::Arc};
