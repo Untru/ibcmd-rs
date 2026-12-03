@@ -428,6 +428,62 @@ fn an_existing_file_module_change_uses_shared_admission_and_advances_mobile_stat
 }
 
 #[test]
+fn a_complete_identical_stage_reuses_its_generation_and_promotes_only_stage_headers() {
+    use ibcmd_config_apply::restructure::bootstrap::BootstrapProfile;
+    let scratch = staged_tiny();
+    let profile = Some(BootstrapProfile::Platform85);
+    ibcmd_config_apply::file_apply::apply(&scratch.0, profile).unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    let mut stage = db.config_rows("CONFIG").unwrap();
+    let params_before = db.config_rows("PARAMS").unwrap();
+    let files_before = db.config_rows("FILES").unwrap();
+    drop(db);
+    let stamp = Timestamp::new(2026, 12, 3, 12, 0, 0).unwrap();
+    for row in &mut stage {
+        row.creation = stamp;
+        row.modified = stamp;
+    }
+    let expected = stage.clone();
+    let deleted =
+        ibcmd_config_apply::mssql_config_apply::versions::deflate_row(b"\xef\xbb\xbf0").unwrap();
+    stage.push(ConfigRow {
+        file_name: "deleted".into(),
+        part_no: 0,
+        creation: stamp,
+        modified: stamp,
+        attributes: 0,
+        data_size: deleted.len() as u64,
+        binary: deleted,
+    });
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &stage)
+        .unwrap();
+    let result = ibcmd_config_apply::file_apply::apply(&scratch.0, profile).unwrap();
+    assert!(!result.nothing_to_apply);
+    let mut after = FileDb::open(&scratch.0).unwrap();
+    assert_eq!(after.config_rows("CONFIG").unwrap(), expected);
+    assert!(after.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert_service_epoch(&params_before, &after.config_rows("PARAMS").unwrap(), &[]);
+    let after_files = after.config_rows("FILES").unwrap();
+    assert!(
+        files_before
+            .iter()
+            .filter(|row| !row.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .all(|row| after_files.contains(row))
+    );
+    assert_ne!(files_before, after_files);
+    drop(after);
+    let settled = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    assert!(
+        ibcmd_config_apply::file_apply::apply(&scratch.0, profile)
+            .unwrap()
+            .nothing_to_apply
+    );
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), settled);
+}
+
+#[test]
 fn stale_backend_context_cannot_be_rebound_to_a_fresh_semantic_snapshot() {
     use ibcmd_config_apply::{portable::plan_change, restructure::bootstrap::BootstrapProfile};
     use ibcmd_filedb::{Cell, Field, FieldKind, Mutation, TableDefinition};

@@ -166,6 +166,44 @@ fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
     Ok(versions)
 }
 
+/// A full import of precisely the active configuration may carry the same
+/// versions map and complete ordinary rows with freshly prepared timestamps.
+/// Native applies those headers and consumes the explicit empty deletion
+/// list. A sparse, changed, or extra row carrying a reused generation is not
+/// such a stage, even if its versions map alone claims to be unchanged.
+fn prove_identical_ordinary_stage(active: &RowGroups<'_>, staged: &RowGroups<'_>) -> Result<()> {
+    let deleted = ibcmd_restructure::service_cache::configuration_rows::DELETED;
+    ensure!(
+        !active.contains_key(deleted) && active.len().checked_add(1) == Some(staged.len()),
+        "staged generation reuses an active generation without a complete identical inventory"
+    );
+    let removal = logical_row(staged, deleted)
+        .context("same-generation stage has no explicit deletion list")?;
+    let removal = inflate_complete_row(&removal).context("same-generation deletion list")?;
+    ensure!(
+        ibcmd_module_blob::parse_deleted_plain(&removal)?.is_empty(),
+        "same-generation stage has a nonempty deletion list"
+    );
+    for (name, before) in active {
+        let after = staged
+            .get(name)
+            .context("same-generation stage omitted an active row")?;
+        ensure!(
+            before.len() == after.len()
+                && before.iter().all(|(part, previous)| {
+                    after.get(part).is_some_and(|next| {
+                        previous.name == next.name
+                            && previous.attributes == next.attributes
+                            && previous.data_size == next.data_size
+                            && previous.bytes == next.bytes
+                    })
+                }),
+            "same-generation stage changed stored data or non-clock headers for {name}"
+        );
+    }
+    Ok(())
+}
+
 impl ConfigurationSnapshot {
     /// Validate initial/applied state, without admitting any schema mutation.
     pub fn validate(&self) -> Result<ConfigurationState> {
@@ -201,10 +239,16 @@ impl ConfigurationSnapshot {
             let versions = read_versions(&staged, "ConfigSave")?;
             if let ActiveConfiguration::Applied(ordinary) = &active {
                 ensure!(
-                    ordinary.generation != versions.generation
-                        && !history.generations.contains(&versions.generation),
+                    !history.generations.contains(&versions.generation),
                     "staged generation reuses an active generation"
                 );
+                if ordinary.generation == versions.generation {
+                    ensure!(
+                        config_marker.is_none() && params_marker.is_none() && ordinary == &versions,
+                        "staged generation reuses an active generation with a changed history or versions map"
+                    );
+                    prove_identical_ordinary_stage(&config, &staged)?;
+                }
             } else {
                 let root = logical_row(&staged, "root")
                     .context("first application needs ConfigSave.root")?;

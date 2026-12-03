@@ -152,3 +152,28 @@ Focused verification at the checkpoint (exact pinned public fixture checkout):
   3 passed (including native owner-vector count boundaries and decoder).
 - Physical-adapter policy guard: passed. Only two new empty file records
   were added to the baseline (both measured zero policy occurrences).
+
+## Identical full-stage generation control
+
+The frozen `own-unchanged` control on each profile contains 32 exact active
+physical Config parts and all 32 corresponding ConfigSave parts with freshly
+prepared timestamps, plus one explicit empty `deleted` row. Every active
+versus staged non-clock header and packed payload is equal; both versions
+maps retain the active generation. Native apply consumes ConfigSave,
+promotes all 32 exact staged parts (including their new clocks), renews the
+SI epoch and MobileVersions, and keeps the EDB owner records/vector exact.
+The automatic repeat is nonmutating. Native `.ui` licensing records remain
+outside the candidate publication contract.
+
+A shared portable admission test initially failed with `staged generation
+reuses an active generation`, reproducing the actual File refusal. The
+admission now proves a complete identical ordinary preimage (every part,
+stored name, attribute, size and packed bytes) with explicit empty deletions,
+the same complete versions map and absent dynamic history. It rejects a
+sparse or changed stage, undesired extra rows, modified attributes and a
+nonempty/missing deletion list. It does not admit arbitrary reuse of an old
+generation. A public File executor test promotes the exact stage headers,
+refreshes SI and mobile state, preserves unrelated Files and proves repeat
+by full database hash. All 15 snapshot tests and 32 File snapshot tests pass.
+The separate direct MSSQL generation gate and live exact-stage replay across
+both profiles/backends still require proof.

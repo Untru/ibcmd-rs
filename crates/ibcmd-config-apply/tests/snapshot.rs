@@ -198,6 +198,52 @@ fn staged_generation_cannot_reuse_active_generation() {
 }
 
 #[test]
+fn only_a_complete_unchanged_stage_with_explicit_empty_deletions_reuses_generation() {
+    let mut s = snapshot();
+    s.active = s.staged.clone();
+    s.staged
+        .push(row("deleted", &deflate_row(b"\xef\xbb\xbf0").unwrap()));
+    assert!(s.validate().is_ok());
+
+    for edit in 0..6 {
+        let mut changed = s.clone();
+        match edit {
+            0 => changed.staged.retain(|r| r.name != "root"),
+            1 => changed.staged.push(row("surplus", b"new")),
+            2 => {
+                let descriptor = changed
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "22222222-2222-4222-8222-222222222222")
+                    .unwrap();
+                descriptor.bytes = deflate_row(b"{changed}").unwrap();
+                descriptor.data_size = descriptor.bytes.len() as u64;
+            }
+            3 => {
+                changed
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "version")
+                    .unwrap()
+                    .attributes = 1
+            }
+            4 => {
+                *changed
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "deleted")
+                    .unwrap() = row("deleted", &deflate_row(b"1").unwrap())
+            }
+            _ => changed.staged.retain(|r| r.name != "deleted"),
+        }
+        assert!(
+            changed.validate().is_err(),
+            "accepted same-generation mutation {edit}"
+        );
+    }
+}
+
+#[test]
 fn malformed_versions_and_duplicate_entries_are_not_an_initial_stage() {
     for text in [
         "{bad}",
