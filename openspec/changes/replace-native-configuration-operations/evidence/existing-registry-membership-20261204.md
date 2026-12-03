@@ -107,3 +107,23 @@ unrelated feature identities or compatibility. The File regression passes
 the complete first/last PaletteColor cycle, including the effective version
 feature, on 8.5.1.1529; the two EventSubscription cases continue to pass.
 Live SQL and isolated native same-stage comparisons are still required.
+
+The sealed iter build from `b6ff4184ce2275e476d4d4a1c5f3ee79e61ce935`
+(SHA-256 `e1257805a010b3a13ce1edbce5a28dd381d99d6c1c1c979060dfb1b6cfb41efd`)
+ran all four compact own File cases, receipt SHA-256
+`d092c014c67499a347a85c6adf9ca9c0a50cf4776a9825f8d088a9e0382404e8`.
+Each completed 12 commands: source forward and reverse imports/applies,
+all corresponding exports, both repeat applies and physical snapshots.
+All **4/4** passed exact own XML, schema, application-data and full inflated
+registry restoration; the original native registry's compressed stream
+was encoded differently on reversal in **4/4**, but the complete decoded
+bytes and hashes matched. The raw strict result therefore remains 0/4;
+this is not four failed publication transitions or four full native source
+parity passes. The three pre-existing Form.xml differences on each profile
+were explicitly preserved, with every other retained source file unchanged.
+Their common missing node is `<AutoCommandBar name="" id="-1"/>` before
+`<Attributes/>`. The body from the saved common form has exactly the same
+inflated hash as the sparse writer witness on each platform. The native
+export/corpus distinction is recorded in the [sparse form evidence](sparse-empty-managed-form-20261203.md).
+No baseline was weakened; a generated native corpus variant and decoder
+correction still need their independent verification.

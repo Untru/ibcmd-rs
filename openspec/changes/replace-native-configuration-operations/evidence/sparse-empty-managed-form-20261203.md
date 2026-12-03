@@ -3,8 +3,7 @@
 The generated accumulation-register control contains three independent form
 owners: a catalog, a document and a common form. Each was authored with an
 empty managed `Form.xml` root, no module and no item assets. The native
-platform accepted and applied them; its frozen native configuration exports
-each body as `<Form ...><Attributes/></Form>`. All three complete inflated
+platform accepted and applied them; all three complete inflated
 body rows agree on each selected platform:
 
 | Build | Body framing | Bytes including BOM | SHA-256 |
@@ -29,7 +28,7 @@ existing empty Settings payload, 64-character Base64 line framing with
 CR/CR/LF measured on each build, and the ordinary 8.5 root migration with
 its measured default group facts. No raw fixture body is copied into the
 writer. The permanent regression compares complete inflated body hashes
-for both compact and canonical source spellings. A nonempty source module
+for both compact and Attributes-only source spellings. A nonempty source module
 is not discarded, and unknown properties, attributes, child nodes or
 different editions remain distinct in strict verification. Unused
 namespace declarations can differ only when the complete expected and
@@ -39,3 +38,24 @@ contains the native canonical Attributes container.
 All affected portable crate unit suites pass (49 form-native, 69
 form-writer, 368 XML; two previously ignored tests). The physical-adapter
 policy guard passes without modification to its baseline.
+
+## Canonical native export correction (2026-12-04)
+
+The later independently preserved registry cohort has real native export
+trees bound to its manifest (`1e7885aca063e88f99a46a7dc48a8656e387c81aa3e0350b2fd241dbf5d3867b`).
+The earlier manifests above capture create/import/apply/readback, but do not
+contain a native export hash or tree; they establish the exact body, not
+its native XML spelling. The canonical native export on both exact builds
+includes `<AutoCommandBar name="" id="-1"/>` before `<Attributes/>`, here
+for all three independent sparse owners. The own export is missing that
+node even though the common-form body SHA-256 is exactly the earlier
+writer witness listed above (1025 and 1158 bytes respectively). The sealed
+own cohort receipt `d092c014c67499a347a85c6adf9ca9c0a50cf4776a9825f8d088a9e0382404e8`
+contains all four before-source difference reports; the six logical native
+paths differ only by this node, not by any metadata family transition.
+The writer proof remains valid for its authored compact source and stored
+bytes; the statement that Attributes-only is the native canonical export
+is superseded. No matching named-empty-bar case was found in the current
+two-profile fixture XML corpus. A native-proven generated Coverage variant
+and corresponding reader/writer parity correction remain open; do not
+normalise the node away in the strict native comparison.
