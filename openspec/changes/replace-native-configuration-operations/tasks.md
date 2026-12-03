@@ -199,6 +199,14 @@ and `verify-change` / `review-change` to each integrated increment.
   Typed EDT remains RED on both exact profiles at nested Cube membership;
   the installed model and writer rules and exact pending vendor adaptation
   scope are recorded in [nested EDT writer evidence](evidence/nested-eds-edt-writer-scope-20261203.md).
+  Existing Role Rights now have closed descriptor/target graph validation,
+  native dependent field denial projection and guarded source readback.
+  [Planner evidence](evidence/existing-role-rights-20261203.md),
+  [source intake](evidence/existing-role-source-intake-20261203.md) and
+  [stage guard](evidence/role-stage-source-guard-20261203.md) cover both
+  profiles; the [exact File donor replay](evidence/role-existing-file-replay-plan-20261203.md)
+  is prepared but needs its disk reserve. Native existing membership changes
+  remain open in [the Role structural matrix](evidence/role-structural-oracle-plan-20261203.md).
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.
@@ -286,10 +294,11 @@ and `verify-change` / `review-change` to each integrated increment.
   [Existing source RED](evidence/existing-template-source-policy-red-20261203.md).
   [CF component proof](evidence/cf-repack-source-policy-b24-20261203.md):
   checked Format15/16 reading/repack and database-row reconstruction pass.
-  The public File test now stages every edited byte and preserves the stage
-  on a malformed later import; apply reveals a separate missing typed
-  Template body admission. Both publication and second-generation edits
-  remain under the same required end-to-end test.
+  [Typed existing Template admission](evidence/existing-template-copy-admission-20261203.md)
+  now closes the additional apply refusal. The full File test passes on both
+  exact profiles: two successive large body edits each import, preserve
+  stage and backup on malformed input, apply, export exact bytes and repeat.
+  Live SQL and the remaining general source compiler acceptance stay open.
 - [ ] 6d-B2.5. Carry explicit Source resources through the module-only
   existing-main overlay, including exact retained body/header accounting
   and checked native module/versions packing. Prove an independent module

@@ -46,3 +46,19 @@ verification guard. Bind existing Template changes to the captured active
 and effective metadata identities and complete native body codecs, then
 rerun the entire public lifecycle on both profiles including the second
 large-base edit. Live SQL evidence remains separate.
+
+## Integrated public File GREEN
+
+At `367961e83`, the full `file_infobase::existing_file_import_accepts_complete_high_expansion_text`
+test passes. Both runtime profiles first create/import/apply a tiny template,
+then perform two independent 2,430,003-byte TextDocument edits (including an
+edit over a previously high-expansion published base). After each stage, a
+malformed late descriptor refuses with target and backup unchanged. Each
+apply promotes the complete exact template raw body, empties CONFIGSAVE,
+exports the exact expected text bytes and repeats as a byte no-op. The
+module-only retained-body test passes in the same command: **2 tests, 0
+failures**, covering both platform profiles in each. There is no native tool
+in candidate PATH; this is an actual own File cycle and not a live SQL claim.
+
+Shared typed admission proof and SQL exact selected preimage tests:
+[existing Template copy admission](existing-template-copy-admission-20261203.md).
