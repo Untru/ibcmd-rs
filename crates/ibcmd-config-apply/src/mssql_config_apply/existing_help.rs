@@ -16,11 +16,13 @@ use ibcmd_restructure::{
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 
 use super::{
+    dynamic_overlay,
     model::{RowMeta, RowName, classify_name, hex_upper},
     si,
     sqlgen::{LogicalServiceRewrite, LogicalServiceTable, ParamsRewrite},
-    versions::{VersionsRow, parse_versions_plain},
+    versions::{DynamicHistory, VersionsRow, parse_dynamic_history, parse_versions_plain},
 };
+use crate::apply_check::roles::DYNAMIC_MARKER;
 use crate::{
     apply_check::{ObjectOp, Verdict},
     portable::{display, help_props, help_search},
@@ -357,6 +359,13 @@ struct HelpInputs {
     snapshot: ConfigurationSnapshot,
     guard: String,
     typed_assets: BTreeSet<String>,
+    history_rows: Vec<StoredRow>,
+}
+
+struct InputSelection<'a> {
+    params: BTreeSet<String>,
+    include_mobile: bool,
+    history_names: &'a BTreeSet<String>,
 }
 
 fn read_inputs(
@@ -365,9 +374,13 @@ fn read_inputs(
     active_versions: &VersionsRow,
     staged_versions: &VersionsRow,
     profile: BootstrapProfile,
-    selected_params: BTreeSet<String>,
-    include_mobile: bool,
+    selection: InputSelection<'_>,
 ) -> Result<HelpInputs> {
+    let InputSelection {
+        params: selected_params,
+        include_mobile,
+        history_names,
+    } = selection;
     let mut selected = descriptor_names(active_versions, staged_versions)?;
     let mut active = read_named_rows(client, database, SelectedTable::Config, &selected)?;
     let mut staged = read_named_rows(client, database, SelectedTable::ConfigSave, &selected)?;
@@ -413,10 +426,17 @@ fn read_inputs(
         &assets,
     )?);
     selected.extend(assets);
+    // Keep physical alias names/headers intact for CAS. Only the semantic
+    // projection below renames them in memory.
+    let history_rows = read_named_rows(client, database, SelectedTable::Config, history_names)?;
+    let mut active_physical = active.clone();
+    active_physical.extend(history_rows.iter().cloned());
+    let mut active_names = selected.clone();
+    active_names.extend(history_names.iter().cloned());
     let params = read_named_rows(client, database, SelectedTable::Params, &selected_params)?;
     let mut guard = String::new();
     for (table, names, rows) in [
-        (SelectedTable::Config, &selected, &active),
+        (SelectedTable::Config, &active_names, &active_physical),
         (SelectedTable::ConfigSave, &selected, &staged),
         (SelectedTable::Files, &selected_files, &files),
         (SelectedTable::Params, &selected_params, &params),
@@ -436,6 +456,7 @@ fn read_inputs(
         snapshot,
         guard,
         typed_assets,
+        history_rows,
     })
 }
 
@@ -452,14 +473,18 @@ pub(super) fn plan(
         snapshot,
         guard,
         typed_assets,
+        ..
     } = read_inputs(
         client,
         database,
         active_versions,
         staged_versions,
         profile,
-        epoch_names(),
-        false,
+        InputSelection {
+            params: epoch_names(),
+            include_mobile: false,
+            history_names: &BTreeSet::new(),
+        },
     )?;
     let mut publication = HelpPublication {
         guard,
@@ -520,6 +545,7 @@ pub(super) struct DynamicHelpPublication {
     pub(super) service_rewrites: Vec<LogicalServiceRewrite>,
     pub(super) help_payload: Option<Vec<u8>>,
     pub(super) mobile_before: Vec<u8>,
+    pub(super) bound_markers: Option<Vec<super::recovery::BoundSpecialRow>>,
 }
 
 fn require_changed_help_version(
@@ -548,6 +574,389 @@ fn require_changed_help_version(
     Ok(())
 }
 
+/// A retained Help generation may not introduce removed or unrelated versions.
+fn require_history_version_delta(
+    previous: &VersionsRow,
+    next: &VersionsRow,
+    owner: &str,
+    body: &str,
+    generation: uuid::Uuid,
+) -> Result<()> {
+    require_changed_help_version(previous, next, body)?;
+    let previous_names: BTreeMap<_, _> = previous
+        .entries
+        .iter()
+        .map(|(n, v)| (n.to_ascii_lowercase(), v))
+        .collect();
+    let next_names: BTreeMap<_, _> = next
+        .entries
+        .iter()
+        .map(|(n, v)| (n.to_ascii_lowercase(), v))
+        .collect();
+    let allowed = BTreeSet::from([
+        owner.to_ascii_lowercase(),
+        body.to_ascii_lowercase(),
+        configuration_rows::ROOT.to_owned(),
+        configuration_rows::VERSION.to_owned(),
+        configuration_rows::VERSIONS.to_owned(),
+    ]);
+    ensure!(
+        !generation.is_nil()
+            && previous.generation != generation
+            && next.generation == generation
+            && previous_names.len() == previous.entries.len()
+            && next_names.len() == next.entries.len()
+            && previous_names.keys().eq(next_names.keys())
+            && previous_names.contains_key(&owner.to_ascii_lowercase())
+            && next_names
+                .iter()
+                .all(|(name, version)| previous_names.get(name) == Some(version)
+                    || allowed.contains(name)),
+        "retained owner Help history changes unmeasured versions or generation identity"
+    );
+    Ok(())
+}
+
+/// The marker is not sufficient evidence: every declared generation must
+/// carry exactly one retained typed owner/Help pair and its versions map.
+/// Aliases are physically immutable; the renamed copies are only a semantic
+/// projection of the effective active configuration.
+struct HistoryStep {
+    generation: uuid::Uuid,
+    owner: String,
+    body: String,
+    aliases: Vec<StoredRow>,
+}
+
+fn history_steps(
+    history: &DynamicHistory,
+    aliases: &[StoredRow],
+    assets: &BTreeSet<String>,
+) -> Result<Vec<HistoryStep>> {
+    let generations: Vec<_> = history
+        .generations
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut steps = BTreeMap::<String, Vec<StoredRow>>::new();
+    for row in aliases {
+        if row.name.eq_ignore_ascii_case(DYNAMIC_MARKER) {
+            continue;
+        }
+        ensure!(
+            row.part == 0
+                && row.attributes == 0
+                && row.data_size == row.bytes.len() as u64
+                && seen.insert(row.name.to_ascii_lowercase()),
+            "unmeasured or duplicate Help history alias"
+        );
+        let (ordinary, generation) = dynamic_overlay::alias(&row.name, &generations)?;
+        let mut semantic = row.clone();
+        semantic.name = ordinary;
+        steps.entry(generation).or_default().push(semantic);
+    }
+    let mut output = Vec::new();
+    for generation in &history.generations {
+        let rows = steps
+            .remove(&generation.to_string())
+            .context("missing Help history generation")?;
+        let bodies: Vec<_> = rows.iter().filter(|r| assets.contains(&r.name)).collect();
+        ensure!(
+            rows.len() == 3 && bodies.len() == 1,
+            "history generation is not one retained typed Help pair"
+        );
+        let body = bodies[0].name.clone();
+        let RowName::Body { owner, .. } = classify_name(&body) else {
+            anyhow::bail!("typed Help history asset has no owner");
+        };
+        let owner = owner.to_ascii_lowercase();
+        let names: BTreeSet<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        ensure!(
+            names == BTreeSet::from([owner.as_str(), body.as_str(), configuration_rows::VERSIONS]),
+            "history alias names differ from the complete owner/Help pair"
+        );
+        output.push(HistoryStep {
+            generation: *generation,
+            owner,
+            body,
+            aliases: rows,
+        });
+    }
+    ensure!(
+        steps.is_empty(),
+        "unbound or duplicate Help history generation"
+    );
+    Ok(output)
+}
+
+fn help_props_alias(generation: uuid::Uuid) -> Result<String> {
+    let stem = rows::HELP_PROPS
+        .strip_suffix(ibcmd_restructure::service_cache::SI_SUFFIX)
+        .context("HelpProps has no SI suffix")?;
+    Ok(format!(
+        "{stem}_dynupdate_{generation}{}",
+        ibcmd_restructure::service_cache::SI_SUFFIX
+    ))
+}
+
+fn project_history(
+    source: &mut ConfigurationSnapshot,
+    history: &DynamicHistory,
+    history_rows: &[StoredRow],
+    assets: &BTreeSet<String>,
+    ordinary: &VersionsRow,
+    profile: BootstrapProfile,
+) -> Result<(VersionsRow, Vec<u8>)> {
+    let ConfigSnapshotMarker { config, params } = bound_history_markers(source, history_rows)?;
+    ensure!(
+        &parse_dynamic_history(Some(&config.bytes), Some(&params.bytes))? == history
+            && history.ordinary == Some(ordinary.generation)
+            && !ordinary.generation.is_nil()
+            && !history.generations.is_empty()
+            && history
+                .generations
+                .iter()
+                .all(|g| !g.is_nil() && *g != ordinary.generation)
+            && history.generations.iter().collect::<BTreeSet<_>>().len()
+                == history.generations.len(),
+        "Help history marker/base generation identity differs"
+    );
+    let mut versions = ordinary.clone();
+    let mut props = logical_stored_row("Params", &source.params, rows::HELP_PROPS)?
+        .context("ordinary HelpProps missing")?;
+    for step in history_steps(history, history_rows, assets)? {
+        let old = |name| -> Result<Vec<u8>> {
+            logical_stored_row("Config", &source.active, name)?.context("history preimage missing")
+        };
+        let new = |name| -> Result<Vec<u8>> {
+            logical_stored_row("Config alias", &step.aliases, name)?
+                .context("history alias missing")
+        };
+        let old_owner = inflate_complete_row(&old(&step.owner)?)?;
+        let next_owner = inflate_complete_row(&new(&step.owner)?)?;
+        ensure!(
+            old_owner == next_owner,
+            "Help history changes owner descriptor semantics"
+        );
+        let old_body = inflate_complete_row(&old(&step.body)?)?;
+        let next_body = inflate_complete_row(&new(&step.body)?)?;
+        validate_help_plaintext(&old_body)?;
+        validate_help_plaintext(&next_body)?;
+        ensure!(
+            old_body != next_body,
+            "Help history lacks a real body change"
+        );
+        let next_versions =
+            parse_versions_plain(&inflate_complete_row(&new(configuration_rows::VERSIONS)?)?)?;
+        require_history_version_delta(
+            &versions,
+            &next_versions,
+            &step.owner,
+            &step.body,
+            step.generation,
+        )?;
+        let next = effective(&source.active, &step.aliases);
+        let expected = help_props::reconcile(&next, &next_versions, profile, Some(props.clone()))?
+            .unwrap_or(props);
+        let actual = logical_stored_row(
+            "Params",
+            &source.params,
+            &help_props_alias(step.generation)?,
+        )?
+        .context("Help history lacks effective HelpProps alias")?;
+        ensure!(
+            inflate_complete_row(&expected)? == inflate_complete_row(&actual)?,
+            "Help history alias payload disagrees with typed source"
+        );
+        source.active = next;
+        versions = next_versions;
+        props = actual;
+    }
+    Ok((versions, props))
+}
+
+struct ConfigSnapshotMarker<'a> {
+    config: &'a StoredRow,
+    params: &'a StoredRow,
+}
+
+fn bound_history_markers<'a>(
+    source: &'a ConfigurationSnapshot,
+    history_rows: &'a [StoredRow],
+) -> Result<ConfigSnapshotMarker<'a>> {
+    fn marker(source: &[StoredRow]) -> Result<&StoredRow> {
+        let mut matches = source
+            .iter()
+            .filter(|row| row.name.eq_ignore_ascii_case(DYNAMIC_MARKER));
+        let row = matches
+            .next()
+            .context("missing bound Help history marker")?;
+        ensure!(
+            matches.next().is_none()
+                && row.part == 0
+                && row.attributes == 0
+                && row.data_size == row.bytes.len() as u64,
+            "unmeasured Help history marker metadata"
+        );
+        Ok(row)
+    }
+    Ok(ConfigSnapshotMarker {
+        config: marker(history_rows)?,
+        params: marker(&source.params)?,
+    })
+}
+
+/// All past generations are admitted as one exact semantic history, never as
+/// independent aliases whose names merely resemble a supported Help route.
+pub(super) struct HistoryAdmission<'a> {
+    pub(super) history: &'a DynamicHistory,
+    pub(super) config_inventory: &'a [RowMeta],
+    pub(super) effective_versions: &'a VersionsRow,
+    pub(super) staged_versions: &'a VersionsRow,
+    pub(super) profile: BootstrapProfile,
+    pub(super) body_name: &'a str,
+}
+
+pub(super) fn plan_continuation(
+    client: &dyn SqlClient,
+    database: &str,
+    scope: HistoryAdmission<'_>,
+) -> Result<DynamicHelpPublication> {
+    let ordinary_rows = read_named_rows(
+        client,
+        database,
+        SelectedTable::Config,
+        &BTreeSet::from([configuration_rows::VERSIONS.to_owned()]),
+    )?;
+    let ordinary = parse_versions_plain(&inflate_complete_row(
+        &logical_stored_row("Config", &ordinary_rows, configuration_rows::VERSIONS)?
+            .context("ordinary versions missing")?,
+    )?)?;
+    let history_names = scope
+        .config_inventory
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    let mut selected_params =
+        BTreeSet::from([rows::HELP_PROPS.to_owned(), DYNAMIC_MARKER.to_owned()]);
+    for generation in &scope.history.generations {
+        selected_params.insert(help_props_alias(*generation)?);
+    }
+    let HelpInputs {
+        mut snapshot,
+        guard,
+        typed_assets,
+        history_rows,
+    } = read_inputs(
+        client,
+        database,
+        &ordinary,
+        scope.staged_versions,
+        scope.profile,
+        InputSelection {
+            params: selected_params,
+            include_mobile: true,
+            history_names: &history_names,
+        },
+    )?;
+    ensure!(
+        typed_assets.contains(&scope.body_name.to_ascii_lowercase()),
+        "continued Help body does not belong to the exact owner graph"
+    );
+    let (projected, before_props) = project_history(
+        &mut snapshot,
+        scope.history,
+        &history_rows,
+        &typed_assets,
+        &ordinary,
+        scope.profile,
+    )?;
+    ensure!(
+        &projected == scope.effective_versions,
+        "effective Help history changed during planning"
+    );
+    let RowName::Body { owner, .. } = classify_name(scope.body_name) else {
+        anyhow::bail!("continued Help body has no typed owner");
+    };
+    require_history_version_delta(
+        &projected,
+        scope.staged_versions,
+        owner,
+        scope.body_name,
+        scope.staged_versions.generation,
+    )?;
+    let help_payload = Some(
+        help_props::reconcile(
+            &effective(&snapshot.active, &snapshot.staged),
+            scope.staged_versions,
+            scope.profile,
+            Some(before_props.clone()),
+        )?
+        .unwrap_or(before_props),
+    );
+    // Subsequent warm dynamic generations renew Modified in all the
+    // master streams, including unchanged payloads, while preserving Creation.
+    let mut master: BTreeMap<_, _> = help_search::plan_master_invalidation(
+        &snapshot,
+        &projected,
+        scope.staged_versions,
+        scope.profile,
+    )?
+    .into_iter()
+    .map(|row| (row.name, row.bytes))
+    .collect();
+    let measured_master = help_search::master_file_names(&snapshot.active, scope.profile)?;
+    ensure!(
+        !measured_master.is_empty(),
+        "dynamic continuation lacks native master stream closure"
+    );
+    let mut service_rewrites = Vec::new();
+    for name in measured_master {
+        let before = source_parts("Files", &snapshot.files, &name)?;
+        let next = match master.remove(&name) {
+            Some(bytes) => bytes,
+            None => {
+                logical_stored_row("Files", &before, &name)?.context("master preimage missing")?
+            }
+        };
+        service_rewrites.push(LogicalServiceRewrite::new(
+            LogicalServiceTable::Files,
+            before,
+            next,
+            false,
+        )?);
+    }
+    ensure!(master.is_empty(), "unmeasured master stream rewrite");
+    let mobile_parts = source_parts("Files", &snapshot.files, MOBILE_VERSIONS)?;
+    ensure!(
+        mobile_parts.len() == 1,
+        "continued dynamic Help requires the native single-part mobile ring"
+    );
+    let mobile_before = logical_stored_row("Files", &mobile_parts, MOBILE_VERSIONS)?
+        .context("dynamic mobile ring missing")?;
+    let mobile_next =
+        super::versions::mobile_versions_prepend(&mobile_before, uuid::Uuid::new_v4())?;
+    service_rewrites.push(LogicalServiceRewrite::new(
+        LogicalServiceTable::Files,
+        mobile_parts,
+        mobile_next,
+        true,
+    )?);
+    let markers = bound_history_markers(&snapshot, &history_rows)?;
+    let bound_markers = Some(vec![
+        super::recovery::BoundSpecialRow::new(SelectedTable::Config, markers.config.clone())?,
+        super::recovery::BoundSpecialRow::new(SelectedTable::Params, markers.params.clone())?,
+    ]);
+    Ok(DynamicHelpPublication {
+        guard,
+        service_rewrites,
+        help_payload,
+        mobile_before,
+        bound_markers,
+    })
+}
+
 pub(super) fn plan_first_dynamic(
     client: &dyn SqlClient,
     database: &str,
@@ -561,14 +970,18 @@ pub(super) fn plan_first_dynamic(
         snapshot,
         guard,
         typed_assets,
+        ..
     } = read_inputs(
         client,
         database,
         active_versions,
         staged_versions,
         profile,
-        BTreeSet::from([rows::HELP_PROPS.to_owned()]),
-        true,
+        InputSelection {
+            params: BTreeSet::from([rows::HELP_PROPS.to_owned()]),
+            include_mobile: true,
+            history_names: &BTreeSet::new(),
+        },
     )?;
     ensure!(
         typed_assets.contains(&body_name.to_ascii_lowercase()),
@@ -628,6 +1041,7 @@ pub(super) fn plan_first_dynamic(
         service_rewrites,
         help_payload,
         mobile_before,
+        bound_markers: None,
     })
 }
 
@@ -636,6 +1050,103 @@ mod tests {
     use super::*;
     use crate::apply_check::ObjectChange;
     use uuid::Uuid;
+
+    #[test]
+    fn history_admits_only_a_complete_typed_pair_in_every_declared_generation() {
+        use crate::snapshot::StoredTimestamp;
+        let owner = Uuid::from_u128(7).to_string();
+        let body = format!("{owner}.1");
+        let generation = Uuid::from_u128(8);
+        let other_generation = Uuid::from_u128(9);
+        let history = DynamicHistory {
+            ordinary: Some(Uuid::from_u128(6)),
+            generations: vec![generation, other_generation],
+        };
+        let assets = BTreeSet::from([body.clone()]);
+        let timestamp = StoredTimestamp::SqlServer("4026-12-03T10:00:00".into());
+        let row = |name| StoredRow {
+            name,
+            part: 0,
+            creation: timestamp.clone(),
+            modified: timestamp.clone(),
+            attributes: 0,
+            data_size: 1,
+            bytes: vec![1],
+        };
+        let rows: Vec<_> = history
+            .generations
+            .iter()
+            .flat_map(|g| {
+                [
+                    row(format!("{owner}_dynupdate_{g}")),
+                    row(format!("{owner}_dynupdate_{g}.1")),
+                    row(format!("versions_dynupdate_{g}")),
+                ]
+            })
+            .collect();
+        let plan = history_steps(&history, &rows, &assets).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[1].generation, other_generation);
+        assert_eq!(plan[1].body, body);
+        assert!(history_steps(&history, &rows[..3], &assets).is_err());
+        let mut wrong = rows.clone();
+        wrong[1].name = format!("{owner}_dynupdate_{generation}.2");
+        assert!(history_steps(&history, &wrong, &assets).is_err());
+        wrong = rows.clone();
+        wrong.push(row(format!(
+            "{}_dynupdate_{generation}",
+            Uuid::from_u128(20)
+        )));
+        assert!(history_steps(&history, &wrong, &assets).is_err());
+        wrong = rows.clone();
+        wrong[3].attributes = 1;
+        assert!(history_steps(&history, &wrong, &assets).is_err());
+    }
+
+    #[test]
+    fn history_requires_exact_retained_owner_delta_and_declared_generation() {
+        let owner = Uuid::from_u128(100).to_string();
+        let body = format!("{owner}.1");
+        let unrelated = Uuid::from_u128(101).to_string();
+        let generation = Uuid::from_u128(202);
+        let previous = VersionsRow {
+            generation: Uuid::from_u128(201),
+            count: 4,
+            entries: vec![
+                (owner.clone(), Uuid::from_u128(300)),
+                (body.clone(), Uuid::from_u128(301)),
+                (unrelated.clone(), Uuid::from_u128(302)),
+            ],
+        };
+        let mut next = previous.clone();
+        next.generation = generation;
+        next.entries[1].1 = Uuid::from_u128(304);
+        assert!(require_history_version_delta(&previous, &next, &owner, &body, generation).is_ok());
+        let mut mixed = next.clone();
+        mixed.entries[2].1 = Uuid::from_u128(305);
+        assert!(
+            require_history_version_delta(&previous, &mixed, &owner, &body, generation).is_err(),
+            "a retained Help alias must not change unrelated versions"
+        );
+        assert!(
+            require_history_version_delta(&previous, &next, &owner, &body, previous.generation)
+                .is_err()
+        );
+        mixed = next.clone();
+        mixed.entries.pop();
+        mixed.count -= 1;
+        assert!(
+            require_history_version_delta(&previous, &mixed, &owner, &body, generation).is_err()
+        );
+        mixed = next.clone();
+        mixed
+            .entries
+            .push((owner.to_ascii_uppercase(), Uuid::from_u128(306)));
+        mixed.count += 1;
+        assert!(
+            require_history_version_delta(&previous, &mixed, &owner, &body, generation).is_err()
+        );
+    }
 
     #[test]
     fn changed_help_requires_unique_nonnil_distinct_effective_versions_even_without_master_document()

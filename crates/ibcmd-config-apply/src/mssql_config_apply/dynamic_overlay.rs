@@ -80,7 +80,7 @@ fn bounded(rows: &[RowMeta]) -> Result<()> {
 }
 
 /// Strict alias grammar; a generation must be canonical and present in the bound marker history.
-fn alias(name: &str, history: &[String]) -> Result<(String, String)> {
+pub(super) fn alias(name: &str, history: &[String]) -> Result<(String, String)> {
     let lower = name.to_ascii_lowercase();
     let (head, tail) = lower
         .split_once("_dynupdate_")
@@ -304,7 +304,7 @@ fn version_names(plain: &[u8]) -> Result<BTreeSet<String>> {
 }
 
 pub(super) fn collect(client: &dyn SqlClient, db: &str, history: &[String]) -> Result<Collection> {
-    collect_mode(client, db, history, false, None)
+    collect_mode(client, db, history, ServiceScope::Legacy, None)
 }
 
 pub(super) fn collect_first_help(
@@ -319,22 +319,47 @@ pub(super) fn collect_first_help(
             .is_none_or(|bytes| bytes.len() <= MAX_ROW_BYTES),
         "effective HelpProps exceeds measured single-row dynamic collection"
     );
-    collect_mode(client, db, history, true, help_payload)
+    collect_mode(client, db, history, ServiceScope::FirstHelp, help_payload)
+}
+
+/// A typed history proof separately binds every HelpProps alias to its owner
+/// assets and version map. Only in that scope may the alias differ from
+/// ordinary HelpProps; every other SI row remains a literal ordinary copy.
+pub(super) fn collect_continued_help(
+    client: &dyn SqlClient,
+    db: &str,
+    history: &[String],
+    effective_help_payload: Vec<u8>,
+) -> Result<Collection> {
+    ensure!(
+        !history.is_empty() && effective_help_payload.len() <= MAX_ROW_BYTES,
+        "continued Help collection requires a bound effective payload/history"
+    );
+    collect_mode(
+        client,
+        db,
+        history,
+        ServiceScope::ContinuedHelp,
+        Some(effective_help_payload),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServiceScope {
+    Legacy,
+    FirstHelp,
+    ContinuedHelp,
 }
 
 fn collect_mode(
     client: &dyn SqlClient,
     db: &str,
     history: &[String],
-    first_help: bool,
+    scope: ServiceScope,
     help_payload: Option<Vec<u8>>,
 ) -> Result<Collection> {
     let rows = read_inventory(client, db, "Params", PARAMS_FILTER)?;
-    let ordinary = if first_help {
-        validate_service_rows_for(&rows, history, true)?
-    } else {
-        validate_service_rows(&rows, history)?
-    };
+    let ordinary = validate_service_scope(&rows, history, scope)?;
     let by_name: HashMap<_, _> = rows
         .iter()
         .map(|r| (r.name.to_ascii_lowercase(), r))
@@ -346,7 +371,7 @@ fn collect_mode(
     let preimage = super::recovery::BoundParamsPreimage::new((*version).clone(), bytes.clone())?;
     // siVersions is RAW BOM brace text, unlike ordinary `.si` payloads. Preserve that storage
     // encoding; wrapped/deflated variants are unmeasured and fail the flat-map validator.
-    let plain = if first_help {
+    let plain = if scope != ServiceScope::Legacy {
         si::renew_cache_versions(&bytes)?
     } else {
         let mut plain = bytes;
@@ -370,14 +395,29 @@ fn collect_mode(
     })
 }
 
+#[cfg(test)]
 fn validate_service_rows(rows: &[RowMeta], history: &[String]) -> Result<Vec<RowMeta>> {
     validate_service_rows_for(rows, history, false)
 }
 
+#[cfg(test)]
 fn validate_service_rows_for(
     rows: &[RowMeta],
     history: &[String],
     first_help: bool,
+) -> Result<Vec<RowMeta>> {
+    let scope = if first_help {
+        ServiceScope::FirstHelp
+    } else {
+        ServiceScope::Legacy
+    };
+    validate_service_scope(rows, history, scope)
+}
+
+fn validate_service_scope(
+    rows: &[RowMeta],
+    history: &[String],
+    scope: ServiceScope,
 ) -> Result<Vec<RowMeta>> {
     bounded(rows)?;
     let expected = service_names();
@@ -403,7 +443,9 @@ fn validate_service_rows_for(
                 .get(&base)
                 .ok_or_else(|| anyhow!("SI alias lacks ordinary source"))?;
             ensure!(
-                row.sha256 == source.sha256 && row.data_size == source.data_size,
+                (scope == ServiceScope::ContinuedHelp
+                    && base.eq_ignore_ascii_case(rows::HELP_PROPS))
+                    || (row.sha256 == source.sha256 && row.data_size == source.data_size),
                 "Params alias payload differs from ordinary source {}",
                 row.name
             );
@@ -428,10 +470,18 @@ fn validate_service_rows_for(
     // Every subsequent force measured here adds all sixteen: absence of an entire later set is
     // corruption, not an empty collection. A complete first set has not been measured here and is
     // also refused. `history` is the ordered, equal Config/Params marker sequence, never a set.
-    if first_help {
+    if scope == ServiceScope::FirstHelp {
         ensure!(
             history.is_empty() && generations.is_empty(),
             "first owner Help collection requires no pending generation"
+        );
+    } else if scope == ServiceScope::ContinuedHelp {
+        ensure!(
+            !history.is_empty()
+                && history
+                    .iter()
+                    .all(|generation| generations.contains_key(generation)),
+            "continued owner Help history lacks a complete SI collection"
         );
     } else {
         ensure!(
@@ -1151,6 +1201,44 @@ mod tests {
         assert_eq!(sql.matches("SI alias postimage differs").count(), 16);
         input.pop();
         assert!(validate_service_rows_for(&input, &[], true).is_err());
+    }
+
+    #[test]
+    fn continued_help_requires_every_collection_and_only_typed_props_may_differ() {
+        let mut input: Vec<_> = service_names().iter().map(|n| meta(n)).collect();
+        input.push(meta("siVersions"));
+        let first = Uuid::new_v4().to_string();
+        let second = Uuid::new_v4().to_string();
+        let history = vec![first.clone(), second.clone()];
+        for g in &history {
+            for name in service_names() {
+                let mut row = meta(&format!(
+                    "{}_dynupdate_{g}.si",
+                    name.strip_suffix(".si").unwrap()
+                ));
+                if name == rows::HELP_PROPS {
+                    row.sha256 = "A".repeat(64);
+                }
+                input.push(row);
+            }
+        }
+        assert!(validate_service_scope(&input, &history, ServiceScope::ContinuedHelp).is_ok());
+        assert!(validate_service_rows(&input, &history).is_err());
+        let mut missing = input.clone();
+        missing.pop();
+        assert!(validate_service_scope(&missing, &history, ServiceScope::ContinuedHelp).is_err());
+        let mut wrong = input.clone();
+        wrong
+            .iter_mut()
+            .find(|r| {
+                r.name.contains(&first)
+                    && !r
+                        .name
+                        .starts_with(rows::HELP_PROPS.strip_suffix(".si").unwrap())
+            })
+            .unwrap()
+            .sha256 = "B".repeat(64);
+        assert!(validate_service_scope(&wrong, &history, ServiceScope::ContinuedHelp).is_err());
     }
 
     #[test]

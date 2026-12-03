@@ -2056,6 +2056,7 @@ pub fn apply_with_gate(
                     .as_ref()
                     .map_or(&[][..], |inputs| inputs.help_service_rewrites.as_slice()),
                 bound_params_preimages: None,
+                bound_special_rows: None,
                 backup: plan.report.backup.as_ref(),
                 dynamic_generation: None,
                 appended_existing_rows: &[],

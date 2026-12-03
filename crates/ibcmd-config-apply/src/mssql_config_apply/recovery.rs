@@ -71,6 +71,9 @@ pub struct RecoveryRequest<'a> {
     /// Dynamic-only immutable Params preimages captured against the publication plan.
     /// None retains the legacy capture route; Some requires exact rewrite coverage.
     pub bound_params_preimages: Option<&'a [BoundParamsPreimage]>,
+    /// Exact planner-bound marker/alias physical preimages for a typed
+    /// history publication. Legacy routes retain their existing capture.
+    pub(crate) bound_special_rows: Option<&'a [BoundSpecialRow]>,
     /// The backup taken (or acknowledged) before a restructuring; the artifact
     /// names it.
     pub backup: Option<&'a super::BackupRecord>,
@@ -95,6 +98,34 @@ pub struct AppendedExistingRow {
 pub struct BoundParamsPreimage {
     meta: RowMeta,
     bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BoundSpecialRow {
+    table: crate::snapshot::mssql::SelectedTable,
+    row: crate::snapshot::StoredRow,
+}
+
+impl BoundSpecialRow {
+    pub(super) fn new(
+        table: crate::snapshot::mssql::SelectedTable,
+        row: crate::snapshot::StoredRow,
+    ) -> Result<Self> {
+        use crate::snapshot::StoredTimestamp;
+        use crate::snapshot::mssql::SelectedTable;
+        let supported_table = matches!(table, SelectedTable::Config | SelectedTable::Params);
+        ensure!(supported_table, "unmeasured history recovery table");
+        let sql_timestamps = matches!(&row.creation, StoredTimestamp::SqlServer(_))
+            && matches!(&row.modified, StoredTimestamp::SqlServer(_));
+        ensure!(
+            row.part == 0
+                && row.attributes == 0
+                && row.data_size == row.bytes.len() as u64
+                && sql_timestamps,
+            "unmeasured typed history recovery row"
+        );
+        Ok(Self { table, row })
+    }
 }
 
 impl BoundParamsPreimage {
@@ -372,30 +403,59 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
     } else {
         "FileName = N'DynamicallyUpdated' OR FileName LIKE N'%\\_dynupdate\\_%' ESCAPE N'\\'"
     };
-    for (table, filter) in [
-        ("Config", config_special.to_owned()),
-        ("Params", "FileName = N'DynamicallyUpdated'".to_owned()),
-    ] {
-        let query = format!(
-            "SELECT FileName, PartNo, CONVERT(int, Attributes), CONVERT(varchar(27), Creation, 121), CONVERT(varchar(27), Modified, 121), BinaryData FROM {db}.dbo.{table} WHERE {filter} ORDER BY FileName, PartNo"
-        );
-        client.read_rows(&query, &[], &mut |mut row| {
-            let name = row.take_text(0)?;
-            let part = row.i64(1)?;
-            let attributes = row.i64(2)?;
-            let creation = row.text(3)?.to_owned();
-            let modified = row.text(4)?.to_owned();
-            let bytes = row.take_binary(5)?;
-            let file = pack.add(&bytes)?;
-            saved_bytes += bytes.len() as u64;
+    if let Some(bound) = request.bound_special_rows {
+        let mut seen = std::collections::BTreeSet::new();
+        for BoundSpecialRow { table, row } in bound {
+            use crate::snapshot::StoredTimestamp;
+            let (StoredTimestamp::SqlServer(creation), StoredTimestamp::SqlServer(modified)) =
+                (&row.creation, &row.modified)
+            else {
+                anyhow::bail!("invalid bound history SQL timestamps");
+            };
+            let table = table.sql_name();
+            ensure!(
+                seen.insert((table, row.name.to_ascii_lowercase(), row.part)),
+                "duplicate bound history recovery row"
+            );
+            let file = pack.add(&row.bytes)?;
+            saved_bytes += row.bytes.len() as u64;
             special_count += 1;
             writeln!(
                 special_file,
-                "{table}\t{}\t{part}\t{attributes}\t{creation}\t{modified}\t{file}",
-                tsv(&name)
+                "{table}\t{}\t{}\t{}\t{}\t{}\t{file}",
+                tsv(&row.name),
+                row.part,
+                row.attributes,
+                creation.replace('T', " "),
+                modified.replace('T', " ")
             )?;
-            Ok(())
-        })?;
+        }
+    } else {
+        for (table, filter) in [
+            ("Config", config_special.to_owned()),
+            ("Params", "FileName = N'DynamicallyUpdated'".to_owned()),
+        ] {
+            let query = format!(
+                "SELECT FileName, PartNo, CONVERT(int, Attributes), CONVERT(varchar(27), Creation, 121), CONVERT(varchar(27), Modified, 121), BinaryData FROM {db}.dbo.{table} WHERE {filter} ORDER BY FileName, PartNo"
+            );
+            client.read_rows(&query, &[], &mut |mut row| {
+                let name = row.take_text(0)?;
+                let part = row.i64(1)?;
+                let attributes = row.i64(2)?;
+                let creation = row.text(3)?.to_owned();
+                let modified = row.text(4)?.to_owned();
+                let bytes = row.take_binary(5)?;
+                let file = pack.add(&bytes)?;
+                saved_bytes += bytes.len() as u64;
+                special_count += 1;
+                writeln!(
+                    special_file,
+                    "{table}\t{}\t{part}\t{attributes}\t{creation}\t{modified}\t{file}",
+                    tsv(&name)
+                )?;
+                Ok(())
+            })?;
+        }
     }
     special_file.flush()?;
 
@@ -712,7 +772,7 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
         && !request.help_service_rewrites.is_empty()
     {
         dynamic_note
-            + "\nA measured first owner Help generation writes the sixteen Params service aliases without a deleted alias.\nWhen help_services_before.tsv is present, restore the complete bound service parts\n(Help master streams and any listed MobileVersions.dat header/payload)\nusing help_services_restore.txt and this same rows.pack; do not substitute later reads.\n"
+            + "\nA measured owner Help generation writes the sixteen Params service aliases without a deleted alias.\nRetain all prior aliases untouched. If a previously absent marker is not in special_rows.tsv, remove only that marker created by this generation.\nWhen help_services_before.tsv is present, restore the complete bound service parts\n(Help master streams and any listed MobileVersions.dat header/payload)\nusing help_services_restore.txt and this same rows.pack; do not substitute later reads.\n"
     } else {
         dynamic_note
     };
@@ -929,6 +989,7 @@ mod tests {
                 params_rewrites: &rewrites,
                 help_service_rewrites: &[],
                 bound_params_preimages: Some(&preimages),
+                bound_special_rows: None,
                 backup: None,
                 dynamic_generation: Some("11111111-1111-4111-8111-111111111111"),
                 appended_existing_rows: &[],
@@ -1008,6 +1069,7 @@ mod tests {
                 params_rewrites: &rewrites,
                 help_service_rewrites: &[],
                 bound_params_preimages: Some(&images),
+                bound_special_rows: None,
                 backup: None,
                 dynamic_generation: None,
                 appended_existing_rows: &[],
@@ -1039,6 +1101,7 @@ mod tests {
                 params_rewrites: &rewrites,
                 help_service_rewrites: &[],
                 bound_params_preimages: Some(&images),
+                bound_special_rows: None,
                 backup: None,
                 dynamic_generation: None,
                 appended_existing_rows: &[],
@@ -1116,6 +1179,7 @@ mod tests {
             params_rewrites: &[],
             help_service_rewrites: &[],
             bound_params_preimages: None,
+            bound_special_rows: None,
             backup: None,
             dynamic_generation: Some("11111111-1111-4111-8111-111111111111"),
             appended_existing_rows: &rows,

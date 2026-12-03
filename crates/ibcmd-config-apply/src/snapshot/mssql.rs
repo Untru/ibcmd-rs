@@ -99,7 +99,7 @@ pub(crate) enum SelectedTable {
 }
 
 impl SelectedTable {
-    fn sql_name(self) -> &'static str {
+    pub(crate) fn sql_name(self) -> &'static str {
         match self {
             Self::Config => "Config",
             Self::ConfigSave => "ConfigSave",

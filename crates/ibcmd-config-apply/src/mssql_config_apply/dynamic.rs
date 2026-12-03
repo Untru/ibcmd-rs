@@ -290,6 +290,7 @@ pub struct DynamicPlan {
     params_rewrites: Vec<sqlgen::ParamsRewrite>,
     params_preimages: Vec<recovery::BoundParamsPreimage>,
     help_service_rewrites: Vec<sqlgen::LogicalServiceRewrite>,
+    bound_special_rows: Option<Vec<recovery::BoundSpecialRow>>,
     appended_existing_rows: Vec<recovery::AppendedExistingRow>,
 }
 
@@ -497,8 +498,26 @@ fn first_owner_help_body<'a>(
     owners: &Owners,
     pending: bool,
 ) -> Option<&'a RowMeta> {
+    if pending {
+        return None;
+    }
+    let body = paired_owner_help_body(staged, active, owners)?;
+    active
+        .get(&body.key())
+        .filter(|old| old.sha256 != body.sha256)?;
+    Some(body)
+}
+
+/// The physical shape common to first and cumulative Help. The latter
+/// compares content to the effective generation rather than the ordinary
+/// base, so a legitimate reversion is not confused with a no-op.
+fn paired_owner_help_body<'a>(
+    staged: &'a [RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    owners: &Owners,
+) -> Option<&'a RowMeta> {
     use ibcmd_restructure::service_cache::configuration_rows as names;
-    if pending || staged.len() != 5 {
+    if staged.len() != 5 {
         return None;
     }
     let bodies: Vec<_> = staged
@@ -541,9 +560,6 @@ fn first_owner_help_body<'a>(
         || staged
             .iter()
             .any(|r| r.part != 0 || r.attributes != 0 || !active.contains_key(&r.key()))
-        || active
-            .get(&body.key())
-            .is_none_or(|old| old.sha256 == body.sha256)
     {
         return None;
     }
@@ -1262,6 +1278,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             params_rewrites: Vec::new(),
             params_preimages: Vec::new(),
             help_service_rewrites: Vec::new(),
+            bound_special_rows: None,
             appended_existing_rows: Vec::new(),
         });
     }
@@ -1331,7 +1348,17 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         (Owners::default(), Vec::new())
     };
     let initial_85 = options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
-    if !initial_85 {
+    let measured_help_profile = matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    );
+    // This is a candidate only. Retained metadata may bypass the legacy
+    // classifier solely when the complete typed history proof below succeeds.
+    let continued_help_body = (measured_help_profile && !history_names.is_empty())
+        .then(|| paired_owner_help_body(&staged, &active, &kinds))
+        .flatten();
+    if !initial_85 && continued_help_body.is_none() {
         validate_pending_metadata(
             client,
             &db,
@@ -1370,11 +1397,6 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         }
         same_semantic_text(name, &active_bytes, &staged_bytes, options.platform_profile)
     };
-    let measured_help_profile = matches!(
-        options.platform_profile,
-        MssqlNativePlatformProfile::Platform8_3_27_2214
-            | MssqlNativePlatformProfile::Platform8_5_1_1529
-    );
     let first_help_body = measured_help_profile
         .then(|| {
             first_owner_help_body(
@@ -1388,17 +1410,18 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             )
         })
         .flatten();
-    let first_help = first_help_body.is_some();
+    let owner_help_body = first_help_body.or(continued_help_body);
+    let first_help = owner_help_body.is_some();
     let mut reasons =
         judge_rows_with_owner_help(&staged, &active, &kinds, first_help, &mut same_text)?;
     if limited_help && !first_help {
-        reasons.push("exact 1529 dynamic publication is measured only for the first paired retained Catalog/Document Help body".to_owned());
+        reasons.push("exact 1529 dynamic publication is measured only for paired retained Catalog/Document Help bodies".to_owned());
     }
-    if let Some(body) = first_help_body
+    if let Some(body) = owner_help_body
         && same_text(&body.name)?
     {
         reasons.push(
-            "the measured initial owner Help generation requires a real Help content change"
+            "the measured owner Help generation requires a real effective Help content change"
                 .to_owned(),
         );
     }
@@ -1563,10 +1586,10 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             }
         }
     }
-    // Independently measured first Help generation; reuse the ordinary
+    // Independently measured first and continued Help generations; reuse the ordinary
     // typed owner, effective HelpProps and master-index planning without
     // mutating ordinary Params.
-    let owner_help_plan = if let Some(body) = first_help_body
+    let owner_help_plan = if let Some(body) = owner_help_body
         && reasons.is_empty()
     {
         let profile = if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529
@@ -1575,7 +1598,20 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         } else {
             ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83
         };
-        Some(
+        let result = if continued_help_body.is_some() {
+            super::existing_help::plan_continuation(
+                client,
+                database,
+                super::existing_help::HistoryAdmission {
+                    history: &history,
+                    config_inventory: &overlay,
+                    effective_versions: &old_versions,
+                    staged_versions: &new_versions,
+                    profile,
+                    body_name: &body.name,
+                },
+            )
+        } else {
             super::existing_help::plan_first_dynamic(
                 client,
                 database,
@@ -1584,27 +1620,36 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 profile,
                 &body.name,
             )
-            .map_err(|error| {
-                NeedsNativeApply::apply(format!("initial owner Help service state: {error:#}"))
-            })?,
-        )
+        };
+        Some(result.map_err(|error| {
+            NeedsNativeApply::apply(format!("owner Help service state: {error:#}"))
+        })?)
     } else {
         None
     };
     // Historical service collections retain their own removal-inventory
-    // requirement. The first owner Help cohort is a separate native proof.
+    // requirement. The typed owner Help cohort is a separate native proof.
     let collection = if let Some(help) = &owner_help_plan {
-        Some(
+        let result = if continued_help_body.is_some() {
+            dynamic_overlay::collect_continued_help(
+                client,
+                &db,
+                &history_names,
+                help.help_payload
+                    .clone()
+                    .context("continued owner Help requires effective HelpProps")?,
+            )
+        } else {
             dynamic_overlay::collect_first_help(
                 client,
                 &db,
                 &history_names,
                 help.help_payload.clone(),
             )
-            .map_err(|error| {
-                NeedsNativeApply::apply(format!("initial Help service collection: {error:#}"))
-            })?,
-        )
+        };
+        Some(result.map_err(|error| {
+            NeedsNativeApply::apply(format!("Help service collection: {error:#}"))
+        })?)
     } else if initial_85 {
         // The measured initial 8.5 generation creates no SI aliases and does not
         // update siVersions. Refuse existing aliases; never run the 8.3 collector.
@@ -1816,8 +1861,8 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             "SELECT COUNT_BIG(*) FROM (SELECT DISTINCT _NodeTRef, _NodeRRef FROM {db}.dbo._ConfigChngR) d"
         ))?).map_err(|_| anyhow!("invalid registered-node count"))?
     };
-    let (help_services_guard_sql, help_service_rewrites) = owner_help_plan
-        .map(|help| (help.guard, help.service_rewrites))
+    let (help_services_guard_sql, help_service_rewrites, bound_special_rows) = owner_help_plan
+        .map(|help| (help.guard, help.service_rewrites, help.bound_markers))
         .unwrap_or_default();
     let parity = ScriptInputs {
         database: database.to_owned(),
@@ -1947,7 +1992,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         });
     }
     if first_help && !unchanged {
-        report.warnings.push("native measured first owner Help: sixteen service aliases and fresh siVersions epoch, typed effective HelpProps alias and master index recovery preimages".into());
+        report.warnings.push("native measured owner Help: sixteen service aliases and fresh siVersions epoch, typed effective HelpProps alias and master index recovery preimages".into());
     } else if collection.is_some() && !unchanged {
         report.warnings.push(format!("native measured service collection: 16 unchanged raw SI aliases and siVersions tokens; {} exact additions to existing register file lists are saved for stopped-database recovery", appends.rows.len()));
     }
@@ -2032,6 +2077,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         } else {
             parity.help_service_rewrites
         },
+        bound_special_rows,
         appended_existing_rows: if unchanged { Vec::new() } else { appends.rows },
     })
 }
@@ -2097,6 +2143,7 @@ pub fn apply_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Conf
             params_rewrites: &plan.params_rewrites,
             help_service_rewrites: &plan.help_service_rewrites,
             bound_params_preimages: Some(&plan.params_preimages),
+            bound_special_rows: plan.bound_special_rows.as_deref(),
             backup: None,
             dynamic_generation: generation.as_deref(),
             appended_existing_rows: &plan.appended_existing_rows,
