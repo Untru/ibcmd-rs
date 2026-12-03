@@ -324,6 +324,150 @@ fn success(result: Output) -> Value {
     report
 }
 
+#[test]
+fn base_free_configuration_bootstrap_accepts_complete_high_ratio_module() {
+    use ibcmd_cf::payload::{PayloadDecodeError, PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{
+        limits::{ResourceLimitError, ResourceLimits},
+        source_policy::SourceOperationPolicy,
+        storage::Sha256Digest,
+    };
+    use ibcmd_v8::reader::StreamingReader;
+    use std::io::Cursor;
+
+    const MODULE_UUID: &str = "30000000-0000-4000-8000-000000000099";
+    const MODULE_KEY: &str = "30000000-0000-4000-8000-000000000099.0";
+    const MODULE_PATH: &str = "CommonModules/Portable/Ext/Module.bsl";
+    const MODULE_XML: &str =
+        include_str!("fixtures/bootstrap/8.3.27.1989/xcf-2.20/minimal/CommonModules/Portable.xml");
+    const LEN: usize = 2_430_003;
+
+    // A complete generated BSL document; it is small in actual bytes but
+    // its exact module container expands beyond the historical 200:1 quota.
+    let mut source_text = vec![b'x'; LEN];
+    source_text[..3].copy_from_slice(b"\xef\xbb\xbf");
+    for line in source_text[3..].chunks_mut(128) {
+        line[..2].copy_from_slice(b"//");
+        if line.len() == 128 {
+            line[126..].copy_from_slice(b"\r\n");
+        }
+    }
+    for (platform, version, root) in [
+        ("8.3.27.2214", "2.20", configuration()),
+        ("8.5.1.1529", "2.21", older_v85_configuration()),
+    ] {
+        let scratch = Scratch::new();
+        let root = root.replace(
+            "<ChildObjects/>",
+            "<ChildObjects><CommonModule>Portable</CommonModule></ChildObjects>",
+        );
+        let source = scratch.source("Configuration.xml", &root);
+        let module = source.join(MODULE_PATH);
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        let module_xml = MODULE_XML
+            .replace("20000000-0000-4000-8000-000000000001", MODULE_UUID)
+            .replace("version=\"2.20\"", &format!("version=\"{version}\""));
+        fs::write(source.join("CommonModules/Portable.xml"), module_xml).unwrap();
+        let run = |output: &Path| {
+            Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+                .arg(&source)
+                .arg(output)
+                .env("PATH", "")
+                .env_remove("IBCMD_MEMORY_BUDGET_BYTES")
+                .output()
+                .unwrap()
+        };
+        let inspect = |output: &Path, expected: &[u8], high_ratio: bool| {
+            let limits = ResourceLimits::default();
+            let mut no_check = || Ok(());
+            let mut outer = StreamingReader::open_with_policy(
+                fs::File::open(output).unwrap(),
+                limits,
+                SourceOperationPolicy::Source,
+                &mut no_check,
+            )
+            .unwrap();
+            let names = outer
+                .index()
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                [
+                    ROOT_UUID,
+                    MODULE_UUID,
+                    MODULE_KEY,
+                    "root",
+                    "version",
+                    "versions"
+                ]
+            );
+            let packed = outer.read_named_data(MODULE_KEY).unwrap().unwrap();
+            if high_ratio {
+                assert!(matches!(
+                    PayloadDecoder::new(limits).decode(PayloadEncoding::RawDeflate, &packed),
+                    Err(PayloadDecodeError::Limit(
+                        ResourceLimitError::CompressionRatioExceeded { .. }
+                    ))
+                ));
+            }
+            let inner = PayloadDecoder::with_policy(limits, SourceOperationPolicy::Source)
+                .decode_with_check(PayloadEncoding::RawDeflate, &packed, &mut no_check)
+                .unwrap()
+                .into_bytes();
+            let mut inner = StreamingReader::open_with_policy(
+                Cursor::new(inner),
+                limits,
+                SourceOperationPolicy::Source,
+                &mut no_check,
+            )
+            .unwrap();
+            let actual = inner.read_named_data("text").unwrap().unwrap();
+            assert_eq!(
+                Sha256Digest::for_bytes(&actual),
+                Sha256Digest::for_bytes(expected)
+            );
+            assert_eq!(actual.as_slice(), expected);
+        };
+        let small_source = b"// valid control\r\n";
+        fs::write(&module, small_source).unwrap();
+        let small = scratch.0.join("small.cf");
+        let report = success(run(&small));
+        assert_eq!(report["storage_entries"], 6);
+        inspect(&small, small_source, false);
+
+        let large = scratch.0.join("high-ratio.cf");
+        fs::write(&module, &source_text).unwrap();
+        let report = success(run(&large));
+        assert_eq!(report["storage_entries"], 6);
+        assert_eq!(report["publication"]["entries_validated"], 6);
+        inspect(&large, &source_text, true);
+        let published = fs::read(&large).unwrap();
+        assert!(!run(&large).status.success());
+        assert_eq!(fs::read(&large).unwrap(), published);
+
+        // A late addressed invalid descriptor must not publish a partial
+        // stage, even after the valid high-ratio source module was admitted.
+        fs::write(source.join("CommonModules/Broken.xml"), b"<invalid").unwrap();
+        let failed = scratch.0.join("failed.cf");
+        let result = run(&failed);
+        assert!(!result.status.success());
+        assert!(!failed.exists());
+        assert_eq!(fs::read(&large).unwrap(), published);
+        assert_eq!(fs::read(&module).unwrap(), source_text);
+        assert!(fs::read_dir(&scratch.0).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".ibcmd-cf-bootstrap-")
+        }));
+    }
+}
+
 fn export(cf: &Path, output: &Path, version: &str) {
     let report = success(
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))

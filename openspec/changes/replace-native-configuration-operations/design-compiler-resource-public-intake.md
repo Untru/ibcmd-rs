@@ -197,6 +197,70 @@ or backend allocation frontiers.
 
 Measured component receipt: [ordinary bootstrap Source policy](evidence/public-ordinary-bootstrap-source-policy.md).
 
+## B2.2: ordinary `--base-free` bootstrap through the stage compiler
+
+This is the distinct ordinary Configuration command
+`cf bootstrap --base-free --platform <version> <source-dir> <output.cf>`.
+It already calls `mssql::base_free_cf::base_free_patch` and the actual
+`empty_stage::prepare_empty_stage` compiler, whose descriptor/body writers
+are shared with database staging. Keep that compiler's own complete native
+descriptor graph, module/body family dispatch, duplicate-row diagnostics,
+root/version/versions, target version, unpaged Format15 selection and
+deterministic sorted output. Do not route this command through the limited
+B2.1 standalone compiler or manufacture a base/SqlClient.
+
+Traced concrete limits: the stage's current `source_listing::walk` has no
+fixed byte/count quota; graph/listing/metadata parser allocation internals
+and some semantic body encoders remain separately classified. However, the
+stage dispatcher `compile_mssql_source` selects `compile_source`'s old
+512 MiB source/prepacked quota, and `compiled_entry_body`/module body
+extraction copies the resulting payload. `base_free_patch` rebuilds each
+entry through a bounded `StoragePatchOutcome`, then the bounded patch's
+entry count/retention factor. `publish_bootstrap_patch_new` reconstructs
+bounded payloads/images, complete inflate ratio/count and bounded reopen.
+
+* Introduce explicit per-operation stage resource context carrying policy
+  and the thread-safe root cancellation check; adapt the existing callback
+  for checked compiler APIs per parallel object. Bounded wrappers/default
+  callers retain their old behavior; no process-global resource-policy flag
+  or policy added to a native format/version coordinate. Preserve the stage
+  compiler's existing body-family coverage and order. Pass Source through
+  the actual generic compiler dispatcher and raw/prepacked/module/command
+  interface dependency/outcome adapters reached by it, retaining real
+  unsupported/base-dependent refusals. Use existing checked payload APIs;
+  no new body codec or guessed source identity. Stage failure collection
+  and actual cancellations must refuse before any output exists.
+* Source stage row collection takes owned payloads (no second copy of all
+  rows), detects duplicate conflicting compiled entries in stage order with
+  a fallible membership index, sorts the unique keys deterministically, and
+  constructs Source `StoragePatch`/checked outcomes with actual accounting.
+  Explicit compatibility `base_free_entries`/`base_free_patch` remain; no
+  larger constants or input-ratio budgets disguise Source quota removal.
+* Only ordinary Configuration `--base-free` public portable bootstrap
+  selects this policy. Reuse B2.1 checked Source CF assembly, writer, complete
+  exact reopen and atomic no-clobber publication; keep real Format15 address
+  limits and existing profile mapping. The distinct explicit `platform-oracle`
+  research feature's diagnostic substitution remains separate. No changes
+  to live File/SQL/extension stage routing, EPF/ERF, overlay, EDT or export.
+  Existing metadata graph/listing I/O/allocations, legacy ModuleContainer
+  parser and specialized model/body encoder semantics are still frontiers;
+  this is not an all-allocation-safe compiler claim.
+
+Permanent actual CLI control: complete clean-room Configuration (all native
+root section identities) plus one valid CommonModule; first successful tiny
+source control on 8.3.27 and 8.5.1. Replace its BSL with 2,430,003 bytes of
+BOM-prefixed comments-only UTF-8 generated at runtime. The old command must
+refuse a genuine fixed compression quota while the tree itself is valid.
+Candidate keeps the six-record inventory and exactly matches complete inner
+V8 `text` bytes and digest from Source outer DEFLATE readback, without a native
+tool, input override or a second compiler. Explicit bounded decoder must
+still refuse the measured ratio. A late invalid descriptor, duplicate
+conflict, writer refusal and cancellation leave previous artifact and source
+unchanged, no new output or temporary residue. This small high-ratio RED avoids
+new >32 MiB laboratory fixtures during the disk-reserve condition. The previous
+A actual >512 MiB compiler proof remains a dependency; do not claim public
+>512 MiB/base-free large-file proof from this smaller route control.
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index
