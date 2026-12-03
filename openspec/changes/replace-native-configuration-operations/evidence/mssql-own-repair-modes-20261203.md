@@ -21,12 +21,16 @@ raw retained row and catalogue entry remains unchanged.
 |---|---|---|---|
 | 8.3.27.2214 | default | exact + own check + continuation/repeated apply | `e52979510a013f7cc3a9889f25e8b4136f2ceb5146a898a0fe20f3565e032566` |
 | 8.3.27.2214 | `--commit` | exact + check0 + repeat0 unchanged | `d470dfb3cac12f743d299ce888bbbd848d6e0cb60388544759d3633b7dc18c43` |
-| 8.3.27.2214 | `--rollback` | not yet rerun on candidate | — |
+| 8.3.27.2214 | `--rollback` | exact + check0 + repeat0 unchanged | `dc27e351705922267b9ac25b8dc1175d6c7062f31dd582ce7bdfca63e3578a3b` |
 | 8.3.27.2214 | `--fix-metadata` | exact + check0 + repeat0 unchanged | `683a31e00e1f66992eaa8413f3d9621cd9b6a33959278e0a1f57a0bedb6dbb72` |
 | 8.5.1.1529 | default | exact + own check + continuation/repeated apply | `e030fd93fc7dd2a61dcc095fd624bf87f4e538eed269b6ad7051d965c62859b3` |
-| 8.5.1.1529 | `--commit` | not yet rerun on candidate | — |
+| 8.5.1.1529 | `--commit` | exact + check0 + repeat0 unchanged | `652700232d66b8495ae5898871176f01bcfaac5a4d557b07f0cf56e844088a83` |
 | 8.5.1.1529 | `--rollback` | exact + check0 + repeat0 unchanged | `ce0d5a13d078201ef0d105c85280fb58f3056cfb60baf09455a56e6b62c59fdd` |
-| 8.5.1.1529 | `--fix-metadata` | not yet rerun on candidate | — |
+| 8.5.1.1529 | `--fix-metadata` | exact + check0 + repeat0 unchanged | `652700232d66b8495ae5898871176f01bcfaac5a4d557b07f0cf56e844088a83` |
+
+All eight actual Cartesian combinations are now completed; the joint 8.5.1
+receipt contains two independently restored databases. Default-mode cases
+also have their complete own continuation and repeated ordinary apply.
 
 ## Status 100, compact missing descriptors and invalid service records
 
@@ -59,8 +63,7 @@ Together: 56 actual state×mode results and 56 same-mode repeats, each exact
 unchanged complete physical row/catalogue snapshot, plus fourteen own
 checks matching the native oracle and leaving the preimage unchanged.
 All fourteen owned databases were verified and dropped after their final
-snapshots. Remaining actual Status 200 candidate flag cases will be sealed
-from the completed receipts, not inferred from shared dispatch.
+snapshots. No candidate flag case was inferred from shared dispatch.
 
 ## Actual destructive/visibility rejection controls
 
