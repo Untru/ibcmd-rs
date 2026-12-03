@@ -944,6 +944,158 @@ fn existing_form_module_change_retains_the_complete_bundle() {
 }
 
 #[test]
+fn existing_help_index_discards_only_documents_with_stale_help_versions() {
+    use ibcmd_config_apply::restructure::{bootstrap::BootstrapProfile, names::deflate};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        help_search::{self, HelpDocument, HelpSearchIndex},
+        service_cache::{help_search_document_url, help_search_file_names},
+    };
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    for change_help in [false, true] {
+        let scratch = fixture("default-button");
+        let owner = "00dcfeab-7ba1-4a50-996e-4fd693dd0514";
+        let help_name = format!("{owner}.1");
+        let time = Timestamp::new(2026, 12, 3, 0, 0, 0).unwrap();
+        let row = |file_name: String, binary: Vec<u8>| ConfigRow {
+            file_name,
+            part_no: 0,
+            creation: time,
+            modified: time,
+            attributes: 0,
+            data_size: binary.len() as u64,
+            binary,
+        };
+        let help_body = |base64: &str| {
+            let body = format!("\u{feff}{{5,1,\"ru\",\r\n{{#base64:{base64}}},0}}");
+            deflate(body.as_bytes()).unwrap()
+        };
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let mut active = db.config_rows("CONFIG").unwrap();
+        let mut files = db.config_rows("FILES").unwrap();
+        drop(db);
+        // <html><body>old text</body></html>
+        active.push(row(
+            help_name.clone(),
+            help_body("PGh0bWw+PGJvZHk+b2xkIHRleHQ8L2JvZHk+PC9odG1sPg=="),
+        ));
+        let versions = active
+            .iter_mut()
+            .find(|row| row.file_name == "versions")
+            .unwrap();
+        *versions = row(
+            "versions".into(),
+            ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+                &versions.binary,
+                std::slice::from_ref(&help_name),
+                false,
+            )
+            .unwrap()
+            .blob,
+        );
+        let parsed = ibcmd_restructure::configuration_service::parse_versions_plain(
+            &inflate_complete_row(&versions.binary).unwrap(),
+        )
+        .unwrap();
+        let document = HelpDocument {
+            id: 9,
+            version_le: Uuid::parse_str(&parsed.entries[&help_name])
+                .unwrap()
+                .to_bytes_le(),
+            url: help_search_document_url(owner),
+            title: "Generated form".into(),
+            positions: BTreeMap::from([("old".into(), vec![0]), ("text".into(), vec![1])]),
+        };
+        let index = help_search::encode(std::slice::from_ref(&document)).unwrap();
+        let names = help_search_file_names("ru").collect::<Vec<_>>();
+        files.retain(|row| !names.contains(&row.file_name));
+        files.extend(
+            names
+                .iter()
+                .cloned()
+                .zip([index.documents, index.postings, index.vocabulary])
+                .map(|(name, payload)| row(name, deflate(&payload).unwrap())),
+        );
+        let shard = row(
+            "userDocs_ru_0123456789abcdef0123456789abcdef01234567.bin".into(),
+            vec![4, 1, 8],
+        );
+        files.push(shard.clone());
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIG", &active)
+            .unwrap();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("FILES", &files)
+            .unwrap();
+        if change_help {
+            let changed = active
+                .iter_mut()
+                .find(|row| row.file_name == help_name)
+                .unwrap();
+            // <html><body>new text</body></html>
+            *changed = row(
+                help_name.clone(),
+                help_body("PGh0bWw+PGJvZHk+bmV3IHRleHQ8L2JvZHk+PC9odG1sPg=="),
+            );
+        }
+        let versions = active
+            .iter_mut()
+            .find(|row| row.file_name == "versions")
+            .unwrap();
+        let changes = if change_help {
+            vec![help_name]
+        } else {
+            Vec::new()
+        };
+        *versions = row(
+            "versions".into(),
+            ibcmd_module_blob::patch_versions_blob_bytes(&versions.binary, &changes, false)
+                .unwrap()
+                .blob,
+        );
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("CONFIGSAVE", &active)
+            .unwrap();
+        ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85))
+            .unwrap();
+        let after = FileDb::open(&scratch.0)
+            .unwrap()
+            .config_rows("FILES")
+            .unwrap();
+        let payload = |name: &str| {
+            inflate_complete_row(
+                &after
+                    .iter()
+                    .find(|row| row.file_name == name)
+                    .unwrap()
+                    .binary,
+            )
+            .unwrap()
+        };
+        let index = HelpSearchIndex {
+            documents: payload(&names[0]),
+            postings: payload(&names[1]),
+            vocabulary: payload(&names[2]),
+        };
+        let expected = if change_help {
+            Vec::new()
+        } else {
+            vec![document]
+        };
+        assert_eq!(help_search::decode(&index).unwrap(), expected);
+        assert!(
+            after.contains(&shard),
+            "a per-SHA HelpSearch shard was rewritten"
+        );
+    }
+}
+
+#[test]
 fn existing_plain_module_requires_a_complete_deflate_stream() {
     use ibcmd_config_apply::restructure::bootstrap::{BootstrapProfile, validate_module_payload};
     let text = b"\xEF\xBB\xBFProcedure P()\r\nEndProcedure";
