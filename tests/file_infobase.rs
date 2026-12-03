@@ -403,6 +403,120 @@ fn existing_file_import_accepts_complete_high_expansion_text() {
     }
 }
 
+#[test]
+fn existing_file_module_edit_retains_high_expansion_template() {
+    for (platform, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("existing-module-over-large-base");
+        let (source, body) = base_free_text_template_source(&dir, platform, fixture);
+        // Reuse the clean-room native module descriptor, adapting only XML dialect.
+        let module_name = "ФайловаяБазаПроверка";
+        let configuration = source.join("Configuration.xml");
+        let xml = fs::read_to_string(&configuration).unwrap();
+        let xml = xml.replacen(
+            "<Language>Русский</Language>",
+            &format!(
+                "<Language>Русский</Language>\r\n\t\t\t<CommonModule>{module_name}</CommonModule>"
+            ),
+            1,
+        );
+        fs::write(configuration, xml).unwrap();
+        for (relative, mut bytes) in files(&fixtures().join("tiny-source")) {
+            if !relative.starts_with("CommonModules/") {
+                continue;
+            }
+            if platform.starts_with("8.3.") && relative.ends_with(".xml") {
+                bytes = String::from_utf8(bytes)
+                    .unwrap()
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    )
+                    .into_bytes();
+            }
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let large = high_expansion_text();
+        fs::write(&body, &large).unwrap();
+        let base = dir.join("base");
+        let platform_arg: std::ffi::OsString = format!("--platform={platform}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            "--create-database".into(),
+        ]));
+        let import = |tree: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                tree.as_os_str().to_owned(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
+        let export = |target: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                target.as_os_str().to_owned(),
+            ])
+        };
+        ok(&import(&source));
+        ok(&apply());
+        let edited = dir.join("edited");
+        ok(&export(&edited));
+        let module_relative = format!("CommonModules/{module_name}/Ext/Module.bsl");
+        let module = edited.join(&module_relative);
+        assert!(module.is_file());
+        let before_module = fs::read(&module).unwrap();
+        let mut text = before_module;
+        text.extend_from_slice(b"\r\n// changed independently of the large template\r\n");
+        fs::write(&module, &text).unwrap();
+        ok(&import(&edited));
+        assert_template_stage(
+            &ibcmd_filedb::FileDb::open(&base)
+                .unwrap()
+                .config_rows("CONFIGSAVE")
+                .unwrap(),
+            &large,
+        );
+        ok(&apply());
+        let output = dir.join("exported");
+        ok(&export(&output));
+        assert_eq!(fs::read(output.join(&module_relative)).unwrap(), text);
+        assert_eq!(
+            fs::read(output.join(format!("CommonTemplates/{TEXT_TEMPLATE}/Ext/Template.txt")))
+                .unwrap(),
+            large
+        );
+        let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+    }
+}
+
 fn assert_bulk_template_stage(report: &Output, expected: &[u8]) -> PathBuf {
     ok(report);
     let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();

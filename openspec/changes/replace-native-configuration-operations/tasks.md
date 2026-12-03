@@ -290,6 +290,12 @@ and `verify-change` / `review-change` to each integrated increment.
   on a malformed later import; apply reveals a separate missing typed
   Template body admission. Both publication and second-generation edits
   remain under the same required end-to-end test.
+- [ ] 6d-B2.5. Carry explicit Source resources through the module-only
+  existing-main overlay, including exact retained body/header accounting
+  and checked native module/versions packing. Prove an independent module
+  edit over a previously published high-expansion resource on both exact
+  runtimes; the unrelated resource and its native stored bytes are preserved.
+  Keep compatibility and other format routes separate.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and

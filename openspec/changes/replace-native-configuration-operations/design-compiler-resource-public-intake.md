@@ -339,6 +339,30 @@ payload paths. Late invalid source leaves both target and backup unchanged.
 Cover the underlying Format15/16 native archive metadata and full checked
 repack behavior independently. Live SQL remains a separate acceptance proof.
 
+## B2.5: existing main module-only overlay
+
+The module-only `load_plan` deliberately preserves existing native module
+headers and info rather than recompiling an unrelated form or metadata body.
+Selecting Source for compilation alone does not remove the bounded overlay
+writer's refusal of an unrelated, valid high-expansion retained body. The
+checked component RED changes a small module and versions while retaining
+the 2.43 MiB native-framed body; the old repack refuses 200:1 compression.
+
+Add explicit policy-aware overlay and codec entrypoints with a typed
+resource failure and no Source fallback to compatibility packers. Use the
+same preflight target and base identities, exact image digest, checked
+copies, full packed/plain validation and atomic reopen-and-publish. Do not
+change native module info/header semantics, generation allocation,
+or the format's genuine addressability limits. Select this at the ordinary
+main existing module-only adapter. Explicit compatibility, CFE, EPF/ERF and
+unmeasured managed form module packers keep their own tracked frontiers;
+never discard a form or metadata property to fit an unsupported writer.
+
+The lasting File test first publishes the large TextDocument and a native
+clean-room CommonModule, exports the canonical tree, edits only its BSL,
+then checks the full staged template, applies, compares both module and
+template bytes and repeats. Both selected platform profiles are required.
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index
