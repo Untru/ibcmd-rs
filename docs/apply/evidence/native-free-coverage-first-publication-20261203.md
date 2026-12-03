@@ -55,3 +55,15 @@ The raw discrepancy classifier SHA-256:
 This is first-publication evidence, not a claim of universal apply, EDT,
 dynamic-update, extension or existing-state migration parity. Remaining
 differences and mandatory checks are not waived.
+
+Follow-up: independently re-exported disposable copies of the frozen
+CF-route File databases with sealed `bdff3959ecef34994f5d843e1bc6e8e460800e33`
+(binary SHA-256 `5eadbaf16559f641772271e3446b666543228fae064cfa047304f7b3717db0ca`,
+dirty=false, empty PATH). Compared against the actual native PostgreSQL
+CF-route export for each exact profile. The nil-version attribute correction
+now matches the **entire** export: 2627/2627 on 27, 4411/4411 on 1529,
+including ConfigDumpInfo, without missing, additional or changed files.
+Both database-copy hashes remained unchanged. Derived receipt SHA-256:
+`d9a5dbd75388e72f9241c406d29c8658612860651f2a30eda63172d1210bb2ea`.
+The separate exact SQL Server lock-option and recovery measurements are in
+[native first-publication lock options](native-first-mssql-lock-options.md).

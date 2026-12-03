@@ -25,15 +25,19 @@ pub const FILE_OWNER_VECTOR: &str = "{B938CB6A-A220-433D-9459-39751741348C}";
 pub const INITIAL_OWNER_STATE: &str = "\u{feff}{1,\r\n{0,\r\n{0}\r\n}\r\n}";
 
 /// Typed owner-vector wire layout. Native controls on both supported builds
-/// prove inline 1..9, byte 10..255, and word counts beginning at 256.
+/// prove inline 1..9, byte 10..255, word counts beginning at 256,
+/// and the native-emitted dword count at 65,536.
 pub mod owner_vector {
     pub const SMALL_COUNT_BASE: u8 = 0x41;
     pub const SMALL_COUNT_MAX: usize = 9;
     pub const BYTE_COUNT_TAG: u8 = 0x4b;
     pub const WORD_COUNT_TAG: u8 = 0x4d;
+    pub const DWORD_COUNT_TAG: u8 = 0x4f;
     pub const UUID_TAG: u8 = 0x95;
     pub const GENERATION_TAG: u8 = 0x81;
     pub const END_TAG: u8 = 0x20;
+    pub const UUID_TOKEN_LEN: usize = 17;
+    pub const TRAILER_LEN: usize = UUID_TOKEN_LEN + 2;
 }
 pub const OUTER_ARITY: usize = 6;
 pub const BODY_ARITY: usize = 10;

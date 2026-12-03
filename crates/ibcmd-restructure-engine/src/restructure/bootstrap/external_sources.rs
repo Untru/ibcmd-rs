@@ -29,8 +29,14 @@ fn count_prefix(count: usize) -> Result<Vec<u8>> {
     if let Ok(count) = u8::try_from(count) {
         return Ok(vec![wire::BYTE_COUNT_TAG, count]);
     }
-    let count = u16::try_from(count).context("unmeasured external source owner count encoding")?;
-    let mut result = vec![wire::WORD_COUNT_TAG];
+    if let Ok(count) = u16::try_from(count) {
+        let mut result = vec![wire::WORD_COUNT_TAG];
+        result.extend(count.to_le_bytes());
+        return Ok(result);
+    }
+    let count = u32::try_from(count)
+        .context("external source owner count exceeds the measured native dword representation")?;
+    let mut result = vec![wire::DWORD_COUNT_TAG];
     result.extend(count.to_le_bytes());
     Ok(result)
 }
@@ -66,8 +72,20 @@ pub(super) fn plan(
         "nil external source configuration generation"
     );
     let mut vector = count_prefix(owners.len())?;
+    let tail_bytes = owners
+        .len()
+        .checked_mul(layout::owner_vector::UUID_TOKEN_LEN)
+        .and_then(|len| len.checked_add(layout::owner_vector::TRAILER_LEN))
+        .context("external source owner vector size overflow")?;
+    vector.try_reserve_exact(tail_bytes)?;
     let owner_state = deflate(layout::INITIAL_OWNER_STATE.as_bytes())?;
     let mut files = Vec::new();
+    files.try_reserve_exact(
+        owners
+            .len()
+            .checked_add(1)
+            .context("external source row count overflow")?,
+    )?;
     for owner in owners {
         // Uuid's ordering follows the canonical UUID string, not the native
         // byte-swapped storage representation.
@@ -103,9 +121,39 @@ mod tests {
             (128, vec![0x4b, 128]),
             (255, vec![0x4b, 255]),
             (256, vec![0x4d, 0, 1]),
+            (65535, vec![0x4d, 0xff, 0xff]),
+            (65536, vec![0x4f, 0, 0, 1, 0]),
+            (u32::MAX as usize, vec![0x4f, 0xff, 0xff, 0xff, 0xff]),
         ] {
             assert_eq!(count_prefix(count).unwrap(), expected);
         }
         assert!(count_prefix(0).is_err());
+    }
+
+    #[test]
+    fn complete_dword_owner_vector_does_not_truncate() {
+        let ids = (1..=65536u128)
+            .rev()
+            .map(|id| Uuid::from_u128(id).to_string())
+            .collect();
+        let generation = Uuid::from_u128(1u128 << 126);
+        let files = plan(&[(layout::KIND.to_owned(), ids)], &generation.to_string()).unwrap();
+        assert_eq!(files.len(), 65537);
+        let bytes = &files.last().unwrap().bytes;
+        assert_eq!(bytes.len(), 1114136);
+        assert_eq!(&bytes[..5], &[0x4f, 0, 0, 1, 0]);
+        for (offset, member) in bytes[5..bytes.len() - 19].chunks_exact(17).enumerate() {
+            assert_eq!(member[0], 0x95);
+            assert_eq!(
+                &member[1..],
+                &Uuid::from_u128(offset as u128 + 1).to_bytes_le()
+            );
+        }
+        assert_eq!(&bytes[bytes.len() - 19..bytes.len() - 17], &[0x81, 0x95]);
+        assert_eq!(
+            &bytes[bytes.len() - 17..bytes.len() - 1],
+            &generation.to_bytes_le()
+        );
+        assert_eq!(bytes[bytes.len() - 1], 0x20);
     }
 }
