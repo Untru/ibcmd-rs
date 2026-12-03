@@ -66,6 +66,10 @@ pub const FLOWCHART_SCHEME_VERSION: i64 = 1;
 pub const ITEM_BASE_VERSION: i64 = 4;
 pub const POINT_HEAD_VERSION: i64 = 4;
 pub const CONNECTION: i64 = 1;
+pub const DECORATION: i64 = 0;
+pub const DECORATION_VERSION: i64 = 2;
+pub const DECORATION_GEOMETRY_VERSION: i64 = 6;
+pub const DECORATION_PICTURE_SIZES: &[i64] = &[0, 2, 4];
 pub const ACTIVITY: i64 = 5;
 pub const CONDITION: i64 = 4;
 /// Native measured point code, wrapper version, wrapper field count, and

@@ -165,6 +165,36 @@ fn skip_space(bytes: &[u8], mut position: usize) -> usize {
     position
 }
 
+/// A native `#base64:` atom is the sole bare token that carries internal
+/// physical line breaks. The platform wraps payloads at 64 base64 characters
+/// with CR CR LF. Keep those bytes as part of one atom; never allow general
+/// whitespace to substitute for a field delimiter in strict mode.
+fn wrapped_base64_end(text: &str, start: usize) -> Result<usize> {
+    let bytes = text.as_bytes();
+    let mut position = start + "#base64:".len();
+    let mut column = 0usize;
+    while let Some(&byte) = bytes.get(position) {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => {
+                column = column
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("base64 column overflow"))?;
+                position += 1;
+            }
+            b'\r' if bytes[position..].starts_with(b"\r\r\n") => {
+                if column != 64 {
+                    bail!("invalid wrapped base64 line at byte {position}");
+                }
+                position += 3;
+                column = 0;
+            }
+            b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n' => return Ok(position),
+            _ => bail!("invalid base64 token at byte {position}"),
+        }
+    }
+    Ok(position)
+}
+
 fn parse_list(text: &str, start: usize, strict: bool) -> Result<(Brace, usize)> {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'{') {
@@ -179,6 +209,21 @@ fn parse_list(text: &str, start: usize, strict: bool) -> Result<(Brace, usize)> 
         let Some(&byte) = bytes.get(position) else {
             bail!("unclosed list opened at byte {start}");
         };
+        if strict
+            && byte == b'#'
+            && token_start.is_none()
+            && bytes[position..].starts_with(b"#base64:")
+        {
+            if needs_separator {
+                bail!("missing field delimiter at byte {position}");
+            }
+            let end = wrapped_base64_end(text, position)?;
+            items.push(Brace::Atom(text[position..end].to_owned()));
+            position = end;
+            needs_separator = true;
+            after_separator = false;
+            continue;
+        }
         match byte {
             b'{' => {
                 if strict && (needs_separator || token_start.is_some()) {
@@ -301,6 +346,26 @@ mod tests {
             "{0}{}",
         ] {
             assert!(parse_row_strict(text.as_bytes()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn strict_native_wrapped_base64_atom_retains_the_complete_payload() {
+        let token = format!("#base64:{}\r\r\nYWJjZA==", "A".repeat(64));
+        let text = format!("{{1,{{{token}}},2}}");
+        let tree = parse_row_strict(text.as_bytes()).unwrap();
+        assert_eq!(tree.at(&[1, 0]), Some(&Brace::atom(&token)));
+        assert_eq!(parse_row_strict(&serialize_row(&tree)).unwrap(), tree);
+        for bad in [
+            format!("{{#base64:{}\r\nYWJjZA==}}", "A".repeat(64)),
+            format!("{{#base64:{}\r\r\nYWJjZA==}}", "A".repeat(63)),
+            "{#base64:YWJjZA== 2}".to_owned(),
+            "{#base64:YWJjZA==_}".to_owned(),
+        ] {
+            assert!(
+                parse_row_strict(bad.as_bytes()).is_err(),
+                "invalid base64 framing: {bad:?}"
+            );
         }
     }
 

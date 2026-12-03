@@ -8,6 +8,7 @@ use ibcmd_compiler_families::compiler::families::{
     template_payload,
 };
 use ibcmd_metadata_model::metadata_model::{
+    bodies_flowchart::validate_graphical_template,
     bodies_rows::body_row_suffix,
     brace::parse_row_strict,
     common::{CommonResourceServiceFacts, common_resource_service_facts},
@@ -71,6 +72,9 @@ pub(super) fn validate(
                 }
                 TemplateKind::DataCompositionSchema => {
                     dcs_frame::validate_native_schema(blob, style_reference_types)?;
+                }
+                TemplateKind::GraphicalSchema => {
+                    validate_graphical_template(&inflate_complete_row(blob)?)?
                 }
                 other => bail!("initial template body codec for {other} is unsupported"),
             }

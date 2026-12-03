@@ -214,6 +214,33 @@ fn initial_graphical_template_native_body_is_preserved_without_service_changes()
             plan(&input, &opts).is_err(),
             "malformed graphical body accepted"
         );
+        input.staged_rows = staged;
+        fn corrupt_png(node: &mut Brace) -> bool {
+            match node {
+                Brace::Atom(value) if value.starts_with("#base64:") => {
+                    let mut bytes = ibcmd_1c_text::decode_base64_mime_lenient(
+                        value.strip_prefix("#base64:").unwrap(),
+                    )
+                    .unwrap();
+                    bytes[0] ^= 1;
+                    *value = format!("#base64:{}", ibcmd_1c_text::encode_base64(&bytes));
+                    true
+                }
+                Brace::List(items) => items.iter_mut().any(corrupt_png),
+                _ => false,
+            }
+        }
+        let png = &body_names[3];
+        let mut corrupt = parse_row_strict(&inflate(&input.staged_rows[png]).unwrap()).unwrap();
+        assert!(corrupt_png(&mut corrupt));
+        input
+            .staged_rows
+            .insert(png.clone(), deflate(&serialize_row(&corrupt)).unwrap());
+        regenerate_versions(&mut input);
+        assert!(
+            plan(&input, &opts).is_err(),
+            "malformed inline image accepted"
+        );
     }
 }
 

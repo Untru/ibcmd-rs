@@ -196,20 +196,91 @@ fn picture(value: &Brace) -> Result<()> {
                 .context("invalid flowchart inline picture base64")?;
             const GIF_SIGNATURES: [&[u8]; 2] = [b"GIF87a", b"GIF89a"];
             const GIF_TRAILER: u8 = 0x3b;
+            let gif = bytes.len() >= 14
+                && GIF_SIGNATURES
+                    .iter()
+                    .any(|signature| bytes.starts_with(signature))
+                && bytes.last() == Some(&GIF_TRAILER)
+                && bytes[6..8] != [0, 0]
+                && bytes[8..10] != [0, 0];
             ensure!(
-                bytes.len() >= 14
-                    && GIF_SIGNATURES
-                        .iter()
-                        .any(|signature| bytes.starts_with(signature))
-                    && bytes.last() == Some(&GIF_TRAILER)
-                    && bytes[6..8] != [0, 0]
-                    && bytes[8..10] != [0, 0],
+                gif || png_container(&bytes),
                 "unmeasured inline flowchart picture kind"
             );
         }
         _ => anyhow::bail!("unmeasured flowchart picture kind"),
     }
     Ok(())
+}
+
+// A graphical template's inline PNG uses the same storage envelope as a GIF.
+// Check the complete PNG chunk framing and checksums without decoding pixels
+// or imposing a synthetic size limit on a preserved asset.
+fn png_container(bytes: &[u8]) -> bool {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let Some(mut rest) = bytes.strip_prefix(SIGNATURE) else {
+        return false;
+    };
+    let mut first = true;
+    let mut data = false;
+    while !rest.is_empty() {
+        let Some((length, next)) = rest.split_at_checked(4) else {
+            return false;
+        };
+        let length = u32::from_be_bytes(length.try_into().expect("four bytes")) as usize;
+        let Some(chunk_size) = length.checked_add(4) else {
+            return false;
+        };
+        let Some((chunk, next)) = next.split_at_checked(chunk_size) else {
+            return false;
+        };
+        let Some((checksum, next)) = next.split_at_checked(4) else {
+            return false;
+        };
+        let (kind, payload) = chunk.split_at(4);
+        if !kind.iter().all(u8::is_ascii_alphabetic) {
+            return false;
+        }
+        let mut crc = !0u32;
+        for byte in chunk {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        if !crc != u32::from_be_bytes(checksum.try_into().expect("four bytes")) {
+            return false;
+        }
+        if first {
+            if kind != b"IHDR"
+                || payload.len() != 13
+                || payload[..4] == [0; 4]
+                || payload[4..8] == [0; 4]
+            {
+                return false;
+            }
+            let valid_depth = match payload[9] {
+                0 => matches!(payload[8], 1 | 2 | 4 | 8 | 16),
+                2 | 4 | 6 => matches!(payload[8], 8 | 16),
+                3 => matches!(payload[8], 1 | 2 | 4 | 8),
+                _ => false,
+            };
+            if !valid_depth || payload[10] != 0 || payload[11] != 0 || payload[12] > 1 {
+                return false;
+            }
+            first = false;
+        } else if kind == b"IHDR" {
+            return false;
+        }
+        if kind == b"IDAT" {
+            data = true;
+        }
+        if kind == b"IEND" {
+            return payload.is_empty() && data && next.is_empty();
+        }
+        rest = next;
+    }
+    false
 }
 fn geometry(value: &Brace, modern: bool) -> Result<()> {
     let fields = list(value)?;
@@ -345,7 +416,7 @@ fn scheme(value: &Brace) -> Result<bool> {
     }
     Ok(modern)
 }
-fn base(value: &Brace) -> Result<(i64, u64)> {
+fn base_fields(value: &Brace) -> Result<(i64, u64)> {
     let [_, id, title, name, order] = has_version(value, l::ITEM_BASE_VERSION, 5)? else {
         unreachable!()
     };
@@ -354,11 +425,96 @@ fn base(value: &Brace) -> Result<(i64, u64)> {
     localized(title)?;
     ensure!(!text(name)?.is_empty(), "empty flowchart item name");
     let order = u64::try_from(num(order)?).context("negative flowchart item order")?;
+    Ok((id, order))
+}
+
+fn base(value: &Brace) -> Result<(i64, u64)> {
+    let (id, order) = base_fields(value)?;
     ensure!(
         order <= l::MAX_ROUTE_ORDER,
         "flowchart order exceeds route field"
     );
     Ok((id, order))
+}
+
+/// Verify the graphical-template storage grammar independently of application
+/// route-point materialization. Decorations have no route table or service
+/// consequence. Retain the original stored body after checking every field.
+pub fn validate_graphical_template(plain: &[u8]) -> Result<()> {
+    let row = parse_row_strict(plain)?;
+    let [version, graph, n, items @ ..] = list(&row)? else {
+        anyhow::bail!("invalid graphical template root")
+    };
+    ensure!(
+        num(version)? == l::FLOWCHART_VERSION,
+        "unknown graphical template root version"
+    );
+    let modern = scheme(graph)?;
+    let n = count(n)?;
+    let (trailer, items) = items
+        .split_last()
+        .context("missing graphical template trailing counter")?;
+    ensure!(
+        n.checked_mul(2) == Some(items.len()) && count(trailer)? >= n,
+        "graphical template counts differ"
+    );
+    let mut ids = BTreeSet::new();
+    for pair in items.chunks_exact(2) {
+        ensure!(
+            num(&pair[0])? == l::DECORATION,
+            "unmeasured graphical template item kind"
+        );
+        let [base, revision, wrapper] = list(&pair[1])? else {
+            anyhow::bail!("invalid decoration record")
+        };
+        ensure!(
+            num(revision)? == l::DECORATION_VERSION,
+            "unknown graphical decoration version"
+        );
+        let (id, _) = base_fields(base)?;
+        ensure!(ids.insert(id), "duplicate graphical template item number");
+        let [decoration] = list(wrapper)? else {
+            anyhow::bail!("invalid decoration wrapper")
+        };
+        let [
+            visual,
+            revision,
+            left,
+            top,
+            right,
+            bottom,
+            size,
+            image,
+            transparent,
+            shape,
+            zero_a,
+            zero_b,
+        ] = list(decoration)?
+        else {
+            anyhow::bail!("invalid decoration geometry")
+        };
+        style(visual, modern)?;
+        ensure!(
+            num(revision)? == l::DECORATION_GEOMETRY_VERSION,
+            "unknown graphical decoration geometry revision"
+        );
+        for coordinate in [left, top, right, bottom] {
+            num(coordinate)?;
+        }
+        ensure!(
+            l::DECORATION_PICTURE_SIZES.contains(&num(size)?),
+            "unknown graphical decoration picture size"
+        );
+        picture(image)?;
+        flag(transparent)?;
+        ensure!(
+            super::decoration_shape_name(&num(shape)?.to_string()).is_some()
+                && num(zero_a)? == 0
+                && num(zero_b)? == 0,
+            "unknown graphical decoration shape or opaque tail"
+        );
+    }
+    Ok(())
 }
 /// Extract the measured route point and addressing facts from the original
 /// body. Counts, record tags, graph bindings and typed item headers are
