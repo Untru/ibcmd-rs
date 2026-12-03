@@ -140,6 +140,13 @@ pub fn infobase_help(program: &str) -> String {
                 --force | -F
                     Не ослабляет проверку и не применяет подготовленные изменения
 
+            extension list
+                Список активного реестра расширений File, PostgreSQL и MSSQLServer.
+                Не изменяет базу; подготовленный ConfigCAS не заменяет активный хеш.
+
+            extension info --name=<name>
+                Информация об одном расширении по точному имени из того же реестра.
+
             repair
                 Восстановление измеренных состояний основной конфигурации
                 File, PostgreSQL и MSSQLServer без платформы; незавершенное первое создание поколения
@@ -488,12 +495,18 @@ mod tests {
             "ibcmd infobase dump",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
-            "ibcmd infobase config extension",
+            "ibcmd infobase config extension create",
+            "ibcmd infobase config extension update",
+            "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
         }
         assert!(help.contains("--commit | --rollback | --fix-metadata"));
         assert!(!help.contains("ibcmd infobase config repair"));
+        assert!(help.contains("extension list"));
+        assert!(help.contains("extension info --name=<name>"));
+        assert!(!help.contains("ibcmd infobase config extension list"));
+        assert!(!help.contains("ibcmd infobase config extension info"));
         // create is served: described with its options, not listed as refused
         assert!(!help.contains("ibcmd infobase create"));
         for word in [

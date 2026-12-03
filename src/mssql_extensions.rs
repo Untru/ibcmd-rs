@@ -13,6 +13,7 @@ use crate::sql::{SqlBackend, SqlExec, SqlOptions};
 
 #[cfg(test)]
 const EXTENSION_INFO_MAGIC_8_3_27: [u8; 4] = L::MAGIC;
+#[cfg(test)]
 const ENVELOPE_PREFIX_BYTES: usize = L::PREFIX_BYTES;
 const MAX_EXTENSION_NAME_BYTES: usize = SqlExtensionStorageLayout::EXTENSION_NAME_UTF16_UNITS * 2;
 
@@ -102,7 +103,7 @@ pub(crate) fn replace_extension_registry_version(bytes: &[u8], version: &str) ->
     if version.len() > u8::MAX as usize {
         anyhow::bail!("extension registry Version exceeds its native encoding");
     }
-    let range = registry_version_range(bytes);
+    let range = registry_version_range(bytes)?;
     let start = range.start;
     let end = range.end;
     let mut output = bytes[..start].to_vec();
@@ -125,8 +126,8 @@ pub(crate) fn replace_extension_registry_version(bytes: &[u8], version: &str) ->
 pub(crate) fn restore_extension_registry_version(bytes: &[u8], prior: &[u8]) -> Result<Vec<u8>> {
     decode_extension_zipped_info(bytes)?;
     let expected = decode_extension_zipped_info(prior)?;
-    let range = registry_version_range(bytes);
-    let previous = registry_version_range(prior);
+    let range = registry_version_range(bytes)?;
+    let previous = registry_version_range(prior)?;
     let mut output = bytes[..range.start].to_vec();
     output.extend_from_slice(&prior[previous]);
     output.extend_from_slice(&bytes[range.end..]);
@@ -136,15 +137,8 @@ pub(crate) fn restore_extension_registry_version(bytes: &[u8], prior: &[u8]) -> 
     Ok(output)
 }
 
-// Only called after the full envelope decoder establishes these bounds.
-fn registry_version_range(bytes: &[u8]) -> std::ops::Range<usize> {
-    let units = usize::from(bytes[ENVELOPE_PREFIX_BYTES + L::METADATA_UNITS]);
-    let width = if bytes[ENVELOPE_PREFIX_BYTES + L::METADATA_ENCODING] == L::UTF16_MARKER {
-        2
-    } else {
-        1
-    };
-    (ENVELOPE_PREFIX_BYTES + L::BODY_HEADER_BYTES + units * width)..(bytes.len() - L::TRAILER_BYTES)
+fn registry_version_range(bytes: &[u8]) -> Result<std::ops::Range<usize>> {
+    Ok(ibcmd_mssql_extensions::registry::extension_registry_version_range(bytes)?)
 }
 
 struct RawExtensionRegistryRow {
@@ -282,9 +276,7 @@ fn decode_registry_row(row: RawExtensionRegistryRow) -> Result<MssqlExtensionInf
         purpose: MssqlExtensionPurpose::decode(row.purpose)?,
         scope: MssqlExtensionScope::decode(row.scope)?,
         safe_mode: MssqlExtensionField::Available(decoded.safe_mode),
-        // No non-empty security profile was evidenced in the 8.3.27 fixture.
-        // Keep absence explicit instead of guessing a field inside the envelope.
-        security_profile_name: MssqlExtensionField::Unavailable,
+        security_profile_name: MssqlExtensionField::Available(decoded.security_profile_name),
         unsafe_action_protection: MssqlExtensionField::Available(decoded.unsafe_action_protection),
         used_in_distributed_infobase: row.used_in_distributed_infobase,
         update_timestamp: row.update_timestamp,
@@ -737,7 +729,7 @@ mod tests {
             .trim(),
         )
         .unwrap();
-        let range = registry_version_range(&original);
+        let range = registry_version_range(&original).unwrap();
         let long = "Версия".repeat(25);
         let units = long.encode_utf16().collect::<Vec<_>>();
         assert!(long.len() > u8::MAX as usize);
@@ -761,7 +753,7 @@ mod tests {
             prior.extend_from_slice(&original[range.end..]);
             let mut current = replace_extension_registry_version(&prior, "2.0.0.0").unwrap();
             current[4..24].fill(0x55);
-            let current_range = registry_version_range(&current);
+            let current_range = registry_version_range(&current).unwrap();
             let expected = [
                 current[..current_range.start].to_vec(),
                 encoded,
@@ -817,11 +809,32 @@ mod tests {
     #[test]
     fn decodes_true_security_boolean_markers() {
         let mut bytes = decode_hex(SERVICE_DESK_HEX).unwrap();
-        bytes[ENVELOPE_PREFIX_BYTES + 11] = 0x82;
-        bytes[ENVELOPE_PREFIX_BYTES + 12] = 0x82;
+        bytes[ENVELOPE_PREFIX_BYTES..ENVELOPE_PREFIX_BYTES + L::UNSAFE_ENABLED_HEADER.len()]
+            .copy_from_slice(&L::UNSAFE_ENABLED_HEADER);
+        bytes[ENVELOPE_PREFIX_BYTES + L::SAFE_MODE] = 0x82;
         let decoded = decode_extension_zipped_info(&bytes).unwrap();
         assert!(decoded.safe_mode);
         assert!(decoded.unsafe_action_protection);
+        assert!(decoded.security_profile_name.is_empty());
+    }
+
+    #[test]
+    fn version_rewrite_preserves_variable_security_profile_bytes() {
+        let mut original = decode_hex(SERVICE_DESK_HEX).unwrap();
+        let offset = ENVELOPE_PREFIX_BYTES + L::SECURITY_PROFILE;
+        let mut encoded = vec![L::UTF8_MARKER, 5];
+        encoded.extend_from_slice(b"Probe");
+        original.splice(offset..offset + 1, encoded);
+        let range = registry_version_range(&original).unwrap();
+        let changed = replace_extension_registry_version(&original, "2.0.0.0").unwrap();
+        let decoded = decode_extension_zipped_info(&changed).unwrap();
+        assert_eq!(decoded.version, "2.0.0.0");
+        assert_eq!(decoded.security_profile_name, "Probe");
+        assert_eq!(&changed[..range.start], &original[..range.start]);
+        assert_eq!(
+            restore_extension_registry_version(&changed, &original).unwrap(),
+            original
+        );
     }
 
     #[test]

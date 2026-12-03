@@ -215,7 +215,13 @@ impl FileDb {
     /// The measured 8.3.27 extension registry, with next-generation states
     /// rejected before any image is selected.
     pub fn extension_registry(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
-        extensions::read_registry(&mut self.pager, &self.tables)
+        extensions::read_registry(&mut self.pager, &self.tables, false)
+    }
+
+    /// A read-only inventory also reports the native distributed-use flag on
+    /// a local master. It does not admit a distributed export/apply transition.
+    pub fn extension_registry_inventory(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        extensions::read_registry(&mut self.pager, &self.tables, true)
     }
 
     pub fn table(&self, name: &str) -> Option<&Table> {

@@ -35,6 +35,7 @@ mod check;
 mod create_apply;
 mod export_queries;
 mod extension;
+mod extension_query;
 mod file_apply;
 mod generation_id;
 pub mod help;
@@ -129,6 +130,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::Check(common)) => check::run(common),
+        Ok(Invocation::ExtensionQuery(common, name)) => extension_query::run(common, name),
         Ok(Invocation::Repair(request)) => repair::run(request),
         Ok(Invocation::Reset(common)) => reset::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
