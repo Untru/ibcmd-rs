@@ -1188,7 +1188,7 @@ pub(super) fn build(
     let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
-    let refs = RefNames::build(&context_names);
+    let refs = RefNames::build(&context_names).with_defined_types(&context.refs);
     // Native publishes BusinessProcess/Point and Task types before account
     // charts, exchange plans, and ordinary reference owners in both passes.
     for owner in business_task {

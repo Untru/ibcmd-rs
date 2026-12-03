@@ -134,7 +134,7 @@ impl RefTables {
     /// The items of a pattern with the defined types replaced by their own items.
     /// Use the active path, not a global visited set: a shared descendant must
     /// be expanded on each occurrence, in the same order as its parent pattern.
-    fn expand<'a>(&'a self, items: &'a [Brace]) -> Result<Vec<&'a Brace>> {
+    pub(super) fn expand<'a>(&'a self, items: &'a [Brace]) -> Result<Vec<&'a Brace>> {
         struct Frame<'a> {
             items: std::slice::Iter<'a, Brace>,
             defined: Option<&'a str>,
@@ -196,6 +196,10 @@ impl RefTables {
             }
         }
         Ok(out)
+    }
+
+    pub(super) fn has_defined_types(&self) -> bool {
+        !self.defined.is_empty()
     }
 
     /// Semantic type pattern for an XDTO property: the same closed,
