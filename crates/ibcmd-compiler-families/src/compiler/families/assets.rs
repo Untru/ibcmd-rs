@@ -1400,6 +1400,19 @@ pub fn validate_help_plaintext(plain: &[u8]) -> Result<(), AssetCodecError> {
     })
 }
 
+/// Inspect the declared language pages without materializing the HTML text
+/// or attachments. All native Help framing and base64 data remain checked.
+pub fn has_help_language_page(plain: &[u8], language: &str) -> Result<bool, AssetCodecError> {
+    let mut present = false;
+    visit_help_plaintext(plain, |is_page, name, body| {
+        let payload = base64_field_payload(body)?;
+        visit_base64(&payload, |_| {})?;
+        present |= is_page && name == language;
+        Ok(())
+    })?;
+    Ok(present)
+}
+
 pub use ibcmd_xml::help_search_text::{HelpSearchText, HelpSearchTextError};
 
 /// Analyze each language page without materializing or imposing the neutral

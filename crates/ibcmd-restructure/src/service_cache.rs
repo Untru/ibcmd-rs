@@ -43,6 +43,10 @@ pub const HELP_SEARCH_FILE_PREFIXES: &[&str] = &["userDocs", "userPostings", "us
 /// Shared native metadata help page UUID (HelpProps and the index URL use
 /// different URL paths but the same page identity).
 pub const HELP_PAGE_UUID: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+/// HelpProps stores the page URL immediately before the Ref-type property
+/// for Catalog and Document owner entries.
+pub const HELP_REFERENCE_PROPERTY: &str = "0";
+pub const HELP_REF_TYPE_PROPERTY: &str = "3";
 
 pub fn help_search_document_url(owner: &str) -> String {
     format!("v8config://mdobject/id{owner}/{HELP_PAGE_UUID}")

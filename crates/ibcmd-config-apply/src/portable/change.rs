@@ -181,6 +181,7 @@ pub fn plan_change(
     if let Some(changes) = &display {
         super::display::publish(&mut output, changes, now)?;
     }
+    super::help_props::publish(&mut output, &staged, context.profile, now)?;
     let help =
         super::help_search::plan_master_invalidation(source, &active, &staged, context.profile)?;
     super::merge_services(&mut output.files, &help, now)?;

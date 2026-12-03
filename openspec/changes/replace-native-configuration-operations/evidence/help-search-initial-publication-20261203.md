@@ -66,6 +66,20 @@ nil fingerprints. A failing-first test on both profiles previously refused
 the entire application with `HelpSearch document version is nil` and now
 checks the remaining document, contiguous ID and both stored assets.
 
+## HTML lexical boundary correction
+
+Independent review found ordinary HTML cases where XML lexical parsing
+could lose body text after optional head termination or raw script/style,
+or reject a literal ampersand. A dependency-free HTML tokenizer now handles
+those measured regression shapes, including quoted attributes, RCDATA,
+named/numeric references and inert nested content. The focused native-free
+bootstrap test verifies the resulting HelpSearch index on both profiles.
+All 14 frozen replay receipts remained identical to their original baseline;
+the aggregate SHA-256 is `00cc0213c89c6fa832a5f759b008d35d8ec80e3bbd2139c72471f13872208ab4`.
+Independent review approved the lexical fix after 8/8 lexical tests and the
+bootstrap regression, with the explicit wider linguistic/encoding gaps
+retained.
+
 Verification:
 
 - `cargo test --locked -p ibcmd-restructure-engine --test bootstrap initial_populated_help_search_binds_owner_versions_and_literal_positions`

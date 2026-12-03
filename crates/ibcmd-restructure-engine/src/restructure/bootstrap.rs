@@ -1407,10 +1407,20 @@ pub fn validate_module_payload(blob: &[u8]) -> Result<()> {
 pub fn help_search_language_codes(
     root: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts,
     profile: BootstrapProfile,
-    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+    load: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<BTreeSet<String>> {
+    Ok(configuration_language_codes(root, profile, load)?
+        .into_values()
+        .collect())
+}
+
+pub fn configuration_language_codes(
+    root: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts,
+    profile: BootstrapProfile,
+    mut load: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<BTreeMap<String, String>> {
     let context = profile.context(root.compatibility)?;
-    let mut codes = BTreeSet::new();
+    let mut codes = BTreeMap::new();
     for (_, identities) in root
         .children
         .iter()
@@ -1418,7 +1428,15 @@ pub fn help_search_language_codes(
     {
         for identity in identities {
             let (_, code) = decoded_header(LANGUAGE_KIND, &load(identity)?, &context)?;
-            codes.insert(code.context("declared Language has no code")?);
+            ensure!(
+                codes
+                    .insert(
+                        identity.clone(),
+                        code.context("declared Language has no code")?
+                    )
+                    .is_none(),
+                "duplicate language descriptor identity"
+            );
         }
     }
     Ok(codes)

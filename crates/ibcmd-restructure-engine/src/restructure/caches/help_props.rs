@@ -25,17 +25,20 @@
 //! byte-exact. The row is a cache the platform tolerates stale (measured, `docs/apply/restructuring.md`
 //! 12.5); it rewrites it at the next native apply.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ibcmd_restructure::descriptor::{
     CHOICE_MODE_BOTH_WAYS, CHOICE_MODE_FROM_FORM, CHOICE_MODE_QUICK_CHOICE,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 use crate::restructure::caches::facts::ObjectFacts;
 use crate::restructure::caches::order::{bucket_count, uuid_hash};
 
 const TYPE_REF_CLASS: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
-use ibcmd_restructure::service_cache::HELP_PAGE_UUID;
+use ibcmd_restructure::service_cache::{
+    HELP_PAGE_UUID, HELP_REF_TYPE_PROPERTY, HELP_REFERENCE_PROPERTY,
+};
 
 /// `{"S","v8config://v8cfgHelp/mdobject/id<uuid>/038b5c85-..."}`
 fn help_reference(uuid: &str) -> Brace {
@@ -49,7 +52,7 @@ fn help_reference(uuid: &str) -> Brace {
 
 pub(crate) fn initial_ref_type_property(type_id: &str) -> (String, Brace) {
     (
-        "3".to_owned(),
+        HELP_REF_TYPE_PROPERTY.to_owned(),
         Brace::List(vec![
             Brace::str("#"),
             Brace::atom(TYPE_REF_CLASS),
@@ -90,7 +93,14 @@ impl HelpProps {
             .as_atom()
             .and_then(|count| count.parse().ok())
             .context("c4629235 has no entry count")?;
-        let mut entries = Vec::with_capacity(count);
+        ensure!(
+            count <= rest.len() / 2,
+            "c4629235 entry count exceeds the complete payload"
+        );
+        let mut entries = Vec::new();
+        entries
+            .try_reserve(count)
+            .context("HelpProps entries allocation failed")?;
         for _ in 0..count {
             let [key, n, tail @ ..] = rest else {
                 bail!("c4629235 ends inside an entry");
@@ -99,10 +109,11 @@ impl HelpProps {
                 .as_atom()
                 .and_then(|n| n.parse().ok())
                 .context("c4629235 entry has no property count")?;
-            if tail.len() < 2 * n {
-                bail!("c4629235 ends inside the properties of an entry");
-            }
-            let props = tail[..2 * n]
+            let fields = n
+                .checked_mul(2)
+                .filter(|fields| *fields <= tail.len())
+                .context("c4629235 ends inside the properties of an entry")?;
+            let props = tail[..fields]
                 .chunks(2)
                 .map(|pair| {
                     Ok((
@@ -121,7 +132,7 @@ impl HelpProps {
                     .to_owned(),
                 props,
             });
-            rest = &tail[2 * n..];
+            rest = &tail[fields..];
         }
         if !rest.is_empty() {
             bail!("c4629235 has {} tokens after its entries", rest.len());
@@ -140,6 +151,64 @@ impl HelpProps {
             }
         }
         serialize_row(&Brace::List(vec![Brace::atom("0"), Brace::List(body)]))
+    }
+
+    /// Subsequent native publication recalculates Catalog/Document Help
+    /// URLs using the configuration's default language. The entry/key
+    /// ordering and every unrelated property are preserved.
+    pub fn reconcile_catalog_document_help(
+        &mut self,
+        desired: &BTreeMap<String, bool>,
+    ) -> Result<bool> {
+        let mut seen = BTreeSet::new();
+        let mut changed = false;
+        for entry in &mut self.entries {
+            let Some(has_page) = desired.get(&entry.key.to_ascii_lowercase()) else {
+                continue;
+            };
+            ensure!(
+                seen.insert(entry.key.to_ascii_lowercase()),
+                "duplicate HelpProps owner key"
+            );
+            let refs = entry
+                .props
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, _))| id == HELP_REFERENCE_PROPERTY)
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>();
+            ensure!(refs.len() <= 1, "duplicate HelpProps page reference");
+            if let Some(&at) = refs.first() {
+                ensure!(
+                    entry.props[at].1 == help_reference(&entry.key),
+                    "unclassified HelpProps page reference for {}",
+                    entry.key
+                );
+                if !has_page {
+                    entry.props.remove(at);
+                    changed = true;
+                }
+            } else if *has_page {
+                let at = entry
+                    .props
+                    .iter()
+                    .position(|(id, _)| id == HELP_REF_TYPE_PROPERTY)
+                    .context("Catalog/Document HelpProps entry has no Ref-type property")?;
+                entry.props.insert(
+                    at,
+                    (
+                        HELP_REFERENCE_PROPERTY.to_owned(),
+                        help_reference(&entry.key),
+                    ),
+                );
+                changed = true;
+            }
+        }
+        ensure!(
+            seen.len() == desired.len(),
+            "Catalog/Document HelpProps owner missing"
+        );
+        Ok(changed)
     }
 
     /// Common form's native form-kind property. Its code is supplied by
@@ -238,7 +307,10 @@ impl HelpProps {
             props.push(("10".to_owned(), tagged("B", 1)));
         }
         if has_help {
-            props.push(("0".to_owned(), help_reference(&facts.uuid)));
+            props.push((
+                HELP_REFERENCE_PROPERTY.to_owned(),
+                help_reference(&facts.uuid),
+            ));
         }
         props.push(ref_type_property(facts)?);
         Ok(Entry {
@@ -297,7 +369,10 @@ impl HelpProps {
             ),
         ];
         if has_help {
-            props.push(("0".to_owned(), help_reference(&facts.uuid)));
+            props.push((
+                HELP_REFERENCE_PROPERTY.to_owned(),
+                help_reference(&facts.uuid),
+            ));
         }
         props.push(ref_type_property(facts)?);
         Ok(Entry {
@@ -386,5 +461,71 @@ impl HelpProps {
         }
         self.entries.insert(at, entry);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn default_language_reference_is_removed_and_restored_at_native_position() {
+        let key = uuid::Uuid::from_u128(17).to_string();
+        let other = uuid::Uuid::from_u128(18).to_string();
+        let before = HelpProps {
+            entries: vec![
+                Entry {
+                    key: key.clone(),
+                    props: vec![
+                        (
+                            "2".into(),
+                            Brace::list(vec![Brace::str("N"), Brace::num(1)]),
+                        ),
+                        (HELP_REFERENCE_PROPERTY.into(), help_reference(&key)),
+                        initial_ref_type_property(&other),
+                        ("24".into(), Brace::list(vec![Brace::num(0)])),
+                    ],
+                },
+                Entry {
+                    key: other.clone(),
+                    props: vec![initial_ref_type_property(&key)],
+                },
+            ],
+        };
+        let mut value = before.clone();
+        assert!(
+            value
+                .reconcile_catalog_document_help(&BTreeMap::from([(key.clone(), false)]))
+                .unwrap()
+        );
+        assert_eq!(
+            value.entries[0].props,
+            vec![
+                before.entries[0].props[0].clone(),
+                before.entries[0].props[2].clone(),
+                before.entries[0].props[3].clone()
+            ]
+        );
+        assert_eq!(value.entries[1], before.entries[1]);
+        assert!(
+            !value
+                .reconcile_catalog_document_help(&BTreeMap::from([(key.clone(), false)]))
+                .unwrap()
+        );
+        assert!(
+            value
+                .reconcile_catalog_document_help(&BTreeMap::from([(key.clone(), true)]))
+                .unwrap()
+        );
+        assert_eq!(value, before);
+        assert_eq!(HelpProps::parse(&value.render()).unwrap(), before);
+        assert!(
+            value
+                .reconcile_catalog_document_help(&BTreeMap::from([(
+                    uuid::Uuid::from_u128(19).to_string(),
+                    true
+                )]))
+                .is_err()
+        );
     }
 }

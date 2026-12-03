@@ -5,7 +5,9 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     common::validate_registry_identity,
-    root::export::configuration_service_facts,
+    root::export::{
+        configuration_descriptor_footer, configuration_service_facts, unsigned_configuration_footer,
+    },
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
@@ -141,7 +143,30 @@ pub(super) fn admit(
                 .context("changed staged descriptor absent")?,
         )?)?;
         let mut local = BTreeMap::new();
-        if !compare(&before, &after, &mut local)? {
+        let same_display_only = if object.kind == "Configuration" {
+            if let (Some((previous, old_footer)), Some((next, new_footer))) = (
+                configuration_descriptor_footer(&before),
+                configuration_descriptor_footer(&after),
+            ) {
+                if old_footer == new_footer
+                    || (unsigned_configuration_footer(old_footer).is_some()
+                        && unsigned_configuration_footer(new_footer).is_some())
+                {
+                    compare(
+                        &Brace::list(previous.to_vec()),
+                        &Brace::list(next.to_vec()),
+                        &mut local,
+                    )?
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            compare(&before, &after, &mut local)?
+        };
+        if !same_display_only {
             return Ok(None);
         }
         if object.kind == "Configuration" && !local.is_empty() {
