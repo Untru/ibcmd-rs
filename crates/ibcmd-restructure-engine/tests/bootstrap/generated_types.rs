@@ -200,7 +200,11 @@ pub(super) fn extend_standalone(
 }
 
 #[test]
-fn external_data_source_roots_generate_three_registry_slots_without_external_relations() {
+fn external_data_source_roots_generate_three_slots_and_empty_parameter_relation() {
+    use ibcmd_restructure::{
+        brace::NIL_UUID,
+        schema::{FieldEntry, TypeEntry},
+    };
     use ibcmd_restructure_engine::restructure::caches::{
         order::iteration_order, root::class_of_kind,
     };
@@ -240,12 +244,58 @@ fn external_data_source_roots_generate_three_registry_slots_without_external_rel
                         continue;
                     }
                 };
-                assert_eq!(result.schema.to_text(), control.schema.to_text());
-                assert_eq!(result.created_tables, control.created_tables);
+                let parameter_number = result
+                    .names
+                    .number_of(NIL_UUID, "ExtDataSrcPrms")
+                    .expect("global external parameter relation allocation");
+                let relation = result.schema.named("ExtDataSrcPrms").unwrap();
+                assert_eq!(relation.number().unwrap(), parameter_number);
+                assert_eq!(
+                    relation.fields().unwrap(),
+                    [
+                        FieldEntry::new("UserId", false, vec![TypeEntry::new("B", 16, 0, "", 0)]),
+                        FieldEntry::new(
+                            "ExtDataSrcId",
+                            false,
+                            vec![TypeEntry::new("B", 16, 0, "", 0)]
+                        ),
+                        FieldEntry::new(
+                            "ConnectPrms",
+                            true,
+                            vec![TypeEntry::new("B", 2147483648, 0, "", 0)]
+                        ),
+                    ]
+                );
+                let indexes = relation.indexes().unwrap();
+                assert_eq!(indexes.len(), 1);
+                assert_eq!(indexes[0].name, "ByUsrExtDataSrc");
+                assert!(indexes[0].unique && indexes[0].clustered);
+                assert_eq!(indexes[0].fields, ["UserId", "ExtDataSrcId"]);
+                let mut schema_without_parameters = result.schema.clone();
+                schema_without_parameters.remove("ExtDataSrcPrms").unwrap();
+                assert_eq!(
+                    schema_without_parameters.to_text(),
+                    control.schema.to_text()
+                );
+                let others = result
+                    .created_tables
+                    .iter()
+                    .filter(|table| table.name != "_ExtDataSrcPrms")
+                    .collect::<Vec<_>>();
+                assert_eq!(others, control.created_tables.iter().collect::<Vec<_>>());
+                assert_eq!(
+                    result.created_tables.len(),
+                    control.created_tables.len() + 1
+                );
                 assert_eq!(result.initial_rows, control.initial_rows);
-                if mixed {
-                    assert_eq!(result.names, control.names);
-                }
+                assert_eq!(
+                    result.names.max,
+                    control.names.max + if mixed { 1 } else { 2 }
+                );
+                assert_eq!(
+                    result.names.number_of(NIL_UUID, "Consts"),
+                    Some(result.names.max)
+                );
                 let params=|plan:&ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan|->BTreeMap<String,Vec<u8>>{plan.params.iter().filter(|row|row.name.ends_with(".si")).map(|row|(row.name.clone(),inflate(&row.bytes).unwrap())).collect()};
                 let control_rows = params(&control);
                 let result_rows = params(&result);
