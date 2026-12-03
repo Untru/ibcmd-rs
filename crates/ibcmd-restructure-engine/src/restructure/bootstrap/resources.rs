@@ -1,26 +1,31 @@
 //! Strict resource descriptors and unchanged, owner-bound payloads.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_compiler_families::compiler::bodies::{dcs_frame, mxl, template_kind::TemplateKind};
 use ibcmd_compiler_families::compiler::families::{
     assets::{
-        SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, decode_picture,
-        validate_help_plaintext,
+        SourceAssetCodec, SourceAssetRegistry, SourceAssetRole, analyze_help_search_plaintext,
+        decode_picture, validate_help_plaintext,
     },
     template_payload,
 };
 use ibcmd_metadata_model::metadata_model::{
     bodies_flowchart::validate_graphical_template,
     bodies_rows::body_row_suffix,
-    brace::parse_row_strict,
+    brace::{NIL_UUID, parse_row_strict},
     common::{CommonResourceServiceFacts, common_resource_service_facts},
     export::ExportContext,
 };
 use ibcmd_restructure::{
-    configuration_service::inflate_complete_row,
-    service_cache::{COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, TEMPLATE_KIND},
+    configuration_service::{ConfigurationVersions, inflate_complete_row},
+    help_search::{self, HelpDocument},
+    service_cache::{self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, TEMPLATE_KIND},
 };
+use uuid::Uuid;
+
+use super::ServiceRow;
+use crate::restructure::{caches::facts::ObjectFacts, names::deflate};
 
 pub(super) fn decode(
     kind: &str,
@@ -98,4 +103,99 @@ pub(super) fn has_help(staged: &BTreeMap<String, &Vec<u8>>, kind: &str, owner: &
     SourceAssetRegistry
         .route(kind, SourceAssetRole::Help)
         .is_some_and(|route| staged.contains_key(&format!("{owner}{}", route.suffix())))
+}
+
+/// Build the literal index from the same staged Help bodies and version IDs
+/// that the transaction promotes to Config. Linguistic expansion is separate.
+pub(super) fn plan_initial_help_search<'a>(
+    staged: &BTreeMap<String, &Vec<u8>>,
+    objects: impl IntoIterator<Item = &'a ObjectFacts>,
+    language_codes: &BTreeMap<String, String>,
+    default_language_uuid: &str,
+    versions: &ConfigurationVersions,
+) -> Result<Option<Vec<ServiceRow>>> {
+    let default_language = language_codes.get(default_language_uuid);
+    ensure!(
+        default_language.is_some() || default_language_uuid == NIL_UUID,
+        "default HelpSearch language has no descriptor"
+    );
+    let mut sources = Vec::new();
+    for facts in objects {
+        let Some(route) = SourceAssetRegistry.route(&facts.kind, SourceAssetRole::Help) else {
+            continue;
+        };
+        let name = format!("{}{}", facts.uuid, route.suffix());
+        let Some(body) = staged.get(&name) else {
+            continue;
+        };
+        let pages = analyze_help_search_plaintext(&inflate_complete_row(body)?)?;
+        let Ok(pages) = pages
+            .into_iter()
+            .map(|(language, page)| page.map(|text| (language, text)))
+            .collect::<Result<BTreeMap<_, _>, _>>()
+        else {
+            // Keep the complete stored Help body. A partially indexed page
+            // would publish misleading positions for an unclassified HTML encoding.
+            return Ok(None);
+        };
+        let version = versions
+            .entries
+            .get(&name)
+            .context("HelpSearch body has no version")?;
+        let version_le = Uuid::parse_str(version)?.to_bytes_le();
+        let label = protocol::help_search_kind_label(&facts.kind)
+            .context("HelpSearch owner kind has no measured display label")?;
+        let synonym = facts.synonym.iter().find(|(language, text)| {
+            default_language.is_some_and(|default| language == default) && !text.is_empty()
+        });
+        let name = synonym.map_or(facts.name.as_str(), |(_, text)| text.as_str());
+        let fallback_title = format!("{label} {name}")
+            .replace("\r\n", " ")
+            .replace(['\r', '\n', '\t'], " ");
+        sources.push((
+            version_le,
+            protocol::help_search_document_url(&facts.uuid),
+            fallback_title,
+            pages,
+        ));
+    }
+    ensure!(!sources.is_empty(), "HelpSearch body has no indexed owner");
+    let mut rows = Vec::new();
+    for language in language_codes.values().collect::<BTreeSet<_>>() {
+        let mut documents = Vec::with_capacity(sources.len());
+        for (at, (version_le, url, fallback_title, pages)) in sources.iter().enumerate() {
+            let mut positions = BTreeMap::<String, Vec<u32>>::new();
+            let page = pages.get(language);
+            if let Some(page) = page {
+                for (position, literal) in page.literals.iter().enumerate() {
+                    positions
+                        .entry(literal.clone())
+                        .or_default()
+                        .push(u32::try_from(position)?);
+                }
+            }
+            documents.push(HelpDocument {
+                id: u32::try_from(at + 1)?,
+                version_le: *version_le,
+                url: url.clone(),
+                title: page
+                    .and_then(|page| page.title.as_ref())
+                    .unwrap_or(fallback_title)
+                    .clone(),
+                positions,
+            });
+        }
+        let index = help_search::encode(&documents)?;
+        for (name, payload) in protocol::help_search_file_names(language).zip([
+            index.documents,
+            index.postings,
+            index.vocabulary,
+        ]) {
+            rows.push(ServiceRow {
+                name,
+                bytes: deflate(&payload)?,
+            });
+        }
+    }
+    Ok(Some(rows))
 }

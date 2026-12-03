@@ -1,6 +1,6 @@
 //! Profile-gated source-asset routes and standalone body codecs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -1398,6 +1398,30 @@ pub fn validate_help_plaintext(plain: &[u8]) -> Result<(), AssetCodecError> {
         let payload = base64_field_payload(body)?;
         visit_base64(&payload, |_| {})
     })
+}
+
+pub use ibcmd_xml::help_search_text::{HelpSearchText, HelpSearchTextError};
+
+/// Analyze each language page without materializing or imposing the neutral
+/// Asset quota on attachments. Complete Help framing is still validated.
+pub fn analyze_help_search_plaintext(
+    plain: &[u8],
+) -> Result<BTreeMap<String, Result<HelpSearchText, HelpSearchTextError>>, AssetCodecError> {
+    let mut pages = BTreeMap::new();
+    visit_help_plaintext(plain, |is_page, name, body| {
+        if is_page {
+            let bytes = decode_base64_field(body)?;
+            pages.insert(
+                name.to_owned(),
+                ibcmd_xml::help_search_text::extract(&bytes),
+            );
+            Ok(())
+        } else {
+            let payload = base64_field_payload(body)?;
+            visit_base64(&payload, |_| {})
+        }
+    })?;
+    Ok(pages)
 }
 
 fn visit_help_plaintext(

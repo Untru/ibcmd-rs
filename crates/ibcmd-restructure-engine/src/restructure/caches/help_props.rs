@@ -32,14 +32,14 @@ use crate::restructure::caches::facts::ObjectFacts;
 use crate::restructure::caches::order::{bucket_count, uuid_hash};
 
 const TYPE_REF_CLASS: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
-const HELP_PAGE: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+use ibcmd_restructure::service_cache::HELP_PAGE_UUID;
 
 /// `{"S","v8config://v8cfgHelp/mdobject/id<uuid>/038b5c85-..."}`
 fn help_reference(uuid: &str) -> Brace {
     Brace::List(vec![
         Brace::str("S"),
         Brace::str(format!(
-            "v8config://v8cfgHelp/mdobject/id{uuid}/{HELP_PAGE}"
+            "v8config://v8cfgHelp/mdobject/id{uuid}/{HELP_PAGE_UUID}"
         )),
     ])
 }

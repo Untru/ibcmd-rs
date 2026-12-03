@@ -40,6 +40,24 @@ pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
 /// on the number of staged rows.
 pub const HELP_SEARCH_REBUILD_ROW_THRESHOLD: usize = 20;
 pub const HELP_SEARCH_FILE_PREFIXES: &[&str] = &["userDocs", "userPostings", "userVocabulary"];
+/// Shared native metadata help page UUID (HelpProps and the index URL use
+/// different URL paths but the same page identity).
+pub const HELP_PAGE_UUID: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
+
+pub fn help_search_document_url(owner: &str) -> String {
+    format!("v8config://mdobject/id{owner}/{HELP_PAGE_UUID}")
+}
+
+/// The native reference process uses Russian metadata-kind display names
+/// regardless of database collation or the configuration's default language.
+/// Other process UI locales still need dedicated native measurements.
+pub fn help_search_kind_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        CATALOG_KIND => Some("Справочник"),
+        DOCUMENT_KIND => Some("Документ"),
+        _ => None,
+    }
+}
 
 pub fn help_search_file_names(language: &str) -> impl Iterator<Item = String> + '_ {
     HELP_SEARCH_FILE_PREFIXES

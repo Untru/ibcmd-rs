@@ -3,6 +3,9 @@
 //! ExternalDataSource is witnessed immediately before IntegrationService on
 //! native 8.3.27.2214 and 8.5.1.1529. Interface follows CommonPicture; native 8.5.1 puts Bot before PaletteColor.
 
+/// The measured DefaultLanguage reference within the Configuration properties tuple.
+pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
+
 const CHILD_XML_ORDER: &[&str] = &[
     "Language",
     "Subsystem",

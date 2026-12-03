@@ -330,8 +330,9 @@ pub fn plan_with_clock(
     )?;
     let versions = inflate_complete_row(staged[configuration_rows::VERSIONS])
         .context("ConfigSave.versions")?;
-    parse_versions_plain(&versions)?
-        .validate_initial_inventory(&staged.keys().cloned().collect())?;
+    let staged_versions = parse_versions_plain(&versions)?;
+    staged_versions.validate_initial_inventory(&staged.keys().cloned().collect())?;
+    let default_help_language = root_facts.default_language_uuid.clone();
     let mut records = vec![NewRecord {
         uuid: uuid.clone(),
         parent: NIL_UUID.to_owned(),
@@ -398,7 +399,7 @@ pub fn plan_with_clock(
         }
     }
     let root_collections = collections(&root);
-    let mut help_languages = BTreeSet::new();
+    let mut help_languages = BTreeMap::new();
     let class_by_kind = root_collections
         .iter()
         .map(|collection| {
@@ -421,7 +422,7 @@ pub fn plan_with_clock(
                 LANGUAGE_KIND | COMMON_MODULE_KIND => {
                     let (header, language) = decoded_header(&kind, blob, &context)?;
                     if let Some(language) = language {
-                        help_languages.insert(language);
+                        help_languages.insert(object.clone(), language);
                     }
                     (header, (0, 0))
                 }
@@ -1349,13 +1350,25 @@ pub fn plan_with_clock(
         "Files ConfigCAS/extension GC timestamp bookkeeping is not generated",
     ];
     if has_help_assets {
-        preserved_platform_state
-            .push("Files populated help-search index rebuilding is not implemented");
+        if let Some(indexes) = resources::plan_initial_help_search(
+            &staged,
+            physical_objects.iter().map(|(_, facts, _)| facts),
+            &help_languages,
+            &default_help_language,
+            &staged_versions,
+        )? {
+            files.extend(indexes);
+            preserved_platform_state
+                .push("Files HelpSearch native linguistic variants remain unimplemented");
+        } else {
+            preserved_platform_state
+                .push("Files populated help-search HTML text extraction remains unclassified");
+        }
     } else if staged.len() > protocol::HELP_SEARCH_REBUILD_ROW_THRESHOLD {
         // The measured long initial-publication path with no help bodies
         // emits three complete empty raw-DEFLATE streams per language.
         let empty = deflate(&[])?;
-        for language in &help_languages {
+        for language in help_languages.values().collect::<BTreeSet<_>>() {
             files.extend(
                 protocol::help_search_file_names(language).map(|name| ServiceRow {
                     name,

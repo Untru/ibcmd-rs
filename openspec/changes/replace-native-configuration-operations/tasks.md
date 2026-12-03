@@ -213,8 +213,12 @@ and `verify-change` / `review-change` to each integrated increment.
   staged help version identities, validate complete range/varint structure,
   compare actual native Docs/Vocabulary/Postings, preserve the partial update
   and transaction/recovery boundaries, and prove search behavior without
-  the platform. Empty-index generation has a measured initial implementation;
-  populated indexes and complete linguistic/incremental acceptance remain open.
+  the platform. Empty-index generation and first publication of literal
+  document indexes are implemented; all 16 current/historical Coverage indexes
+  matched byte-for-byte on both profiles and database collations. See
+  [initial HelpSearch publication](evidence/help-search-initial-publication-20261203.md).
+  Native linguistic expansion, additional Help owners, process locales,
+  incremental and real backend acceptance remain open.
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
