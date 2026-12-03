@@ -62,6 +62,25 @@ Compact generated mixed Catalog/Document/EDS native structure interruptions
 on both builds (12 exact stage copies) have index SHA-256
 `e66b6ad91e7ca34a751f9441b5946b20e6d383edb619239d5aecf54da99e847b`.
 
+### Candidate File continuation (development checkpoint)
+
+In a development binary with SHA-256
+`38c1d18aadf79dbbee9e6f0e7241c64d780d049829816b2beeb0483bdf32a015`,
+with native discovery variables removed and an empty `PATH`, both the compact
+structure interruption and the full combined Coverage data interruption on
+each platform passed `check --force`, `repair`, `check --force`,
+`apply --force --dynamic=disable`, `check --force`, `export`, and repeated
+`apply --force --dynamic=disable`. All 28 command exits were zero. The two
+structure repairs were byte-identical no-ops; the two data repairs changed
+only their disposable copies. Both checks, export and repeated apply retained
+the complete file hash, and the original frozen inputs retained their hashes.
+Full export against the original independently proven combined fixture
+(pin `5c77f42b`) matched 2,626/2,626 and 4,410/4,410 files, respectively,
+excluding `ConfigDumpInfo.xml` from that comparison. The run index SHA-256 is
+`246aa13610721eef5cd864c9e613970fda49428148f6e8e582834c27c899c686`.
+This is a development smoke checkpoint, not the final sealed binary or the
+six-mode raw postimage replay. Those remain explicit separate gates.
+
 ## Native PostgreSQL controls
 
 The native compact 27/85 matrix has 32 cases per build; receipt SHA-256
