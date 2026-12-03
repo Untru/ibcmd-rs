@@ -464,6 +464,8 @@ fn verify_loaded(
                 }))
     };
     let (tree, back) = (relative_files(edited)?, relative_files(&scratch.0)?);
+    let role_source =
+        ibcmd_metadata_blob::role_rights_writer::SourceTreeRoleRightsSource::new(edited);
     let mut differ = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let same = match (tree.contains(path), back.contains(path)) {
@@ -473,6 +475,12 @@ fn verify_loaded(
                     fs::read(scratch.0.join(path)).context("exported file")?,
                 );
                 edited_source_matches_export(path, &mine, &theirs)
+                    || matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["Roles", owner, "Ext", "Rights.xml"] if !owner.is_empty())
+                        && ibcmd_metadata_blob::role_rights_writer::role_source_matches_export(
+                            &mine,
+                            &theirs,
+                            &role_source,
+                        )
             }
             _ => false,
         };
