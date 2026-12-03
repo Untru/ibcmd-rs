@@ -126,6 +126,41 @@ pub(super) fn extend_standalone(
     let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));
+    if family == "ExternalDataSourceNested" {
+        // Existing compact clean-room matrix fixture, no private config.
+        let matrix =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/eds-matrix");
+        let version = if profile == BootstrapProfile::Platform83 {
+            "2.20"
+        } else {
+            "2.21"
+        };
+        let owner = "ВнешнийИсточникДанных1";
+        append(configuration, "ExternalDataSource", owner);
+        for (name, path) in [
+            ("root", format!("ExternalDataSources/{owner}.xml")),
+            (
+                "table",
+                format!("ExternalDataSources/{owner}/Tables/Таблица1.xml"),
+            ),
+            (
+                "cube",
+                format!("ExternalDataSources/{owner}/Cubes/Куб1.xml"),
+            ),
+            (
+                "dimension",
+                format!(
+                    "ExternalDataSources/{owner}/Cubes/Куб1/DimensionTables/ТаблицаИзмерения1.xml"
+                ),
+            ),
+        ] {
+            let xml = std::fs::read_to_string(matrix.join(format!("{name}.xml")))
+                .unwrap()
+                .replace("version=\"2.20\"", &format!("version=\"{version}\""));
+            files.push((source.join(path), Arc::new(xml.into_bytes())));
+        }
+        return;
+    }
     if matches!(family, "IntegrationService" | "IntegrationServiceMultiple") {
         let relative = "IntegrationServices/CovTemplate.xml";
         append(configuration, "IntegrationService", "CovTemplate");
@@ -301,6 +336,115 @@ fn initial_external_source_inline_function_enters_complete_native_registry() {
                 "{profile:?}: {name}"
             );
         }
+    }
+}
+
+#[test]
+fn initial_nested_external_source_matches_native_virtual_relations_and_cache_shapes() {
+    use ibcmd_restructure::schema::{
+        external_data_source_child_layout as eds, external_data_source_layout as e,
+    };
+    use ibcmd_restructure_engine::restructure::caches::{
+        help_props::HelpProps, names_tables::NamesTables, xdto_types::XdtoModel,
+    };
+    let owner = "35f0f3eb-6bc6-455e-8200-2a8c1664122b";
+    let table = "87f7ae12-3120-4257-92a1-11beacd7b790";
+    let cube = "959bb0a7-39af-49f7-97cd-b9702bcf6cf0";
+    let dim = "79581bb0-b72d-43bb-b988-8f45c602139a";
+    let expected_edb = r#"{1,{0,{3,{"EDBT53","N",53,"",{1,{"_Поле1",1,{1,{"S",2147483658,0,"",0}},"Test",0}},{0},{0},1,"S",{0},{0},"Test",0,0},{"EDBT55","N",55,"",{2,{"_Измерение1",1,{1,{"S",2147484648,0,"EDBT54",3}},"Dimension:0:0:Test:0:[MEMBER_UNIQUE_NAME]:StringType:0:1",0},{"_Ресурс1",1,{1,{"S",2147483658,0,"",0}},"Measure:Test:StringType:0",0}},{0},{0},1,"S",{0},{0},"Test",0,0},{"EDBT54","N",54,"",{3,{"_Поле1",1,{1,{"S",2147483658,0,"",0}},"Dimension:0:0:Test:0:Test:StringType:3:1",0},{"_MEMBER_UNIQUE_NAME",1,{1,{"S",2147484648,0,"EDBT54",2}},"Dimension:0:0:Test:0:[MEMBER_UNIQUE_NAME]:StringType:0:1",0},{"_PARENT_UNIQUE_NAME",1,{1,{"S",2147484648,0,"EDBT54",3}},"Dimension:0:0:Test:0:[PARENT_UNIQUE_NAME]:StringType:2:1",0}},{0},{0},1,"S",{0},{0},"Test+Test",0,0}}}}"#;
+    let expected_edb = ibcmd_restructure::brace::serialize_row(
+        &parse_row_strict(expected_edb.as_bytes()).unwrap(),
+    );
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let stage = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                generated_type_standalone: Some("ExternalDataSourceNested"),
+                ..Default::default()
+            },
+        );
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let result = plan(&stage, &opts).unwrap();
+        assert_eq!(result.created_tables.len(), 1); // only _ExtDataSrcPrms, never EDBT
+        for (id, n) in [(table, 53), (dim, 54), (cube, 55)] {
+            assert_eq!(result.names.number_of(id, e::VIRTUAL_TABLE_KIND), Some(n),"{profile:?}: {id} in {:?}",result.names.entries);
+        }
+        assert_eq!(
+            result
+                .names
+                .number_of(ibcmd_restructure::brace::NIL_UUID, e::PARAMETERS_TABLE_KIND),
+            Some(56)
+        );
+        let owner_file = format!("{}{owner}_{}", e::FILE_OWNER_PREFIX, Uuid::nil());
+        assert_eq!(
+            inflate(
+                &result
+                    .files
+                    .iter()
+                    .find(|r| r.name == owner_file)
+                    .unwrap()
+                    .bytes
+            )
+            .unwrap(),
+            expected_edb
+        );
+        let cache = |name: &str| {
+            inflate(&result.params.iter().find(|r| r.name == name).unwrap().bytes).unwrap()
+        };
+        let types = TypeIndex::parse(&cache(rows::TYPE_INDEX)).unwrap();
+        for (class, id, codes) in [
+            (eds::ROOT_TABLES_COLLECTION, table, vec![5, 4, 2, 3, 7]),
+            (eds::ROOT_CUBES_COLLECTION, cube, vec![3, 2, 0, 1, 4, 6]),
+            (eds::CUBE_DIMENSION_TABLES_COLLECTION, dim, vec![2, 1, 0]),
+        ] {
+            let entry = &types
+                .sections
+                .iter()
+                .find(|s| s.class == class)
+                .unwrap()
+                .entries[0];
+            assert_eq!(entry.object, id);
+            assert_eq!(
+                entry.types.iter().map(|s| s.index).collect::<Vec<_>>(),
+                codes
+            );
+        }
+        let names = NamesTables::parse(&cache(rows::NAMES_TABLES)).unwrap();
+        assert_eq!(
+            names
+                .entries
+                .iter()
+                .map(|v| v.object.as_str())
+                .collect::<Vec<_>>(),
+            vec![table, cube, dim]
+        );
+        let help = HelpProps::parse(&cache(rows::HELP_PROPS)).unwrap();
+        assert_eq!(
+            help.entries
+                .iter()
+                .find(|entry| entry.key == dim)
+                .unwrap()
+                .props[0]
+                .0,
+            "3"
+        );
+        let model = XdtoModel::parse(&cache(rows::XDTO)).unwrap();
+        assert_eq!(model.xml.matches("<objectType").count(), 8);
+        assert!(model.xml.contains(
+            "ExternalDataSourceCubeDimensionTableRef.ВнешнийИсточникДанных1.Куб1.ТаблицаИзмерения1"
+        ));
+        let mut invalid = stage.clone();
+        invalid
+            .staged_rows
+            .insert(format!("{table}.999"), deflate(b"unclassified").unwrap());
+        regenerate_versions(&mut invalid);
+        assert!(plan(&invalid, &opts).is_err());
     }
 }
 

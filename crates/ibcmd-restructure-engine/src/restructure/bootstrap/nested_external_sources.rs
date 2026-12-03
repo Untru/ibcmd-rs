@@ -36,6 +36,8 @@ use crate::restructure::{
 };
 use crate::si::NewRecord;
 
+const UUID_TYPE: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+
 pub(super) fn is_child(kind: &str) -> bool {
     matches!(
         kind,
@@ -103,6 +105,10 @@ impl Descriptor {
         let doc = MetadataXml::parse(xml)?;
         let object = doc.object()?;
         let props = object.child("Properties").context("EDS lacks Properties")?;
+        ensure!(
+            !header.name.contains('.'),
+            "EDS metadata name is not a single logical path segment"
+        );
         let full = context
             .index
             .objects_by_uuid
@@ -151,6 +157,10 @@ impl Descriptor {
                 );
                 let header = super::restore_projected_header(Header::of_child(child)?);
                 let cp = child.child("Properties").context("EDS member properties")?;
+                ensure!(
+                    !bool_prop(cp, "ReadOnly")?,
+                    "unmeasured EDS ReadOnly field service"
+                );
                 ensure!(
                     context
                         .index
@@ -211,13 +221,27 @@ impl Descriptor {
                 "EDS ObjectData requires a single native key field"
             );
             ensure!(
+                !object_data
+                    || members
+                        .iter()
+                        .filter(|m| keys.contains(&m.header.name))
+                        .all(|m| !m.nullable),
+                "unmeasured nullable ObjectData key"
+            );
+            ensure!(
+                props
+                    .child_text("TransactionsIsolationLevel")
+                    .is_none_or(|v| v == "Auto"),
+                "unmeasured EDS isolation mode"
+            );
+            ensure!(
                 props
                     .child_text("ExpressionInDataSource")
                     .is_none_or(str::is_empty),
                 "unmeasured EDS table expression"
             );
         }
-        for field in ["QuickChoice", "ReadOnly"] {
+        for field in ["QuickChoice", "ReadOnly", "IncludeHelpInContents"] {
             ensure!(!bool_prop(props, field)?, "unmeasured EDS {field} service");
         }
         for field in [
@@ -252,14 +276,12 @@ impl Descriptor {
             generated,
             refs,
             members,
-            source: props
-                .child_text("NameInDataSource")
-                .unwrap_or_default()
-                .to_owned(),
-            hierarchy: props
-                .child_text("HierarchyNameInDataSource")
-                .unwrap_or_default()
-                .to_owned(),
+            source: native_text(props.child_text("NameInDataSource").unwrap_or_default()),
+            hierarchy: native_text(
+                props
+                    .child_text("HierarchyNameInDataSource")
+                    .unwrap_or_default(),
+            ),
             level,
             hierarchical: bool_prop(props, "Hierarchical")?,
             object_data,
@@ -470,6 +492,9 @@ impl Graph {
                             && seen.insert(id)
                             && !registry.contains(&id)
                             && !declared.contains(&id)
+                            && ibcmd_restructure::service_cache::TYPE_SET_ORDER
+                                .iter()
+                                .all(|reserved| !reserved.eq_ignore_ascii_case(&id.to_string()))
                             && all
                                 .get(&id)
                                 .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
@@ -481,6 +506,9 @@ impl Graph {
         Ok(())
     }
     fn descriptor_by_type(&self, id: &str) -> Option<&Descriptor> {
+        if id == NIL_UUID {
+            return None;
+        }
         self.nodes()
             .into_iter()
             .map(|n| &n.descriptor)
@@ -602,6 +630,10 @@ fn reference_id(m: &Member) -> Result<Option<&str>> {
 fn column(m: &Member) -> Result<(TypeEntry, &'static str)> {
     let f = pattern_item(&m.pattern)?;
     let tag = f.first().and_then(Brace::as_str).context("EDS type tag")?;
+    ensure!(
+        tag != "#" || reference_id(m)? == Some(UUID_TYPE),
+        "unmeasured EDS platform/reference field type"
+    );
     let num = |i: usize| -> Result<u64> {
         f.get(i)
             .and_then(Brace::as_atom)
@@ -739,6 +771,10 @@ pub(super) fn owner_states(graphs: &[Graph], names: &DbNames) -> Result<BTreeMap
                             ));
                         } else {
                             let (ty, label) = column(m)?;
+                            ensure!(
+                                matches!(label, "StringType" | "NumericType"),
+                                "unmeasured EDS OLAP measure type"
+                            );
                             fields.push(field(
                                 &m.header.name,
                                 true,
@@ -754,6 +790,10 @@ pub(super) fn owner_states(graphs: &[Graph], names: &DbNames) -> Result<BTreeMap
                         let mut fs = Vec::new();
                         for m in &dim.members {
                             let (ty, label) = column(m)?;
+                            ensure!(
+                                label == "StringType",
+                                "unmeasured EDS OLAP dimension field type"
+                            );
                             fs.push(field(
                                 &m.header.name,
                                 m.nullable,
@@ -823,7 +863,7 @@ fn property(m: &Member, g: &Graph, lower: bool) -> Result<String> {
         "N" => "xs:decimal",
         "L" => "xs:boolean",
         "T" => "xs:dateTime",
-        "B" if ty.a == 16 => {
+        "B" if reference_id(m)? == Some(UUID_TYPE) => {
             return Ok(format!(
                 "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/core\" name=\"{}\" type=\"d4p1:UUID\"/>\r\n",
                 m.header.name

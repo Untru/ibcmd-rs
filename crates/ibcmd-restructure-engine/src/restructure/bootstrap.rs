@@ -332,8 +332,15 @@ pub fn plan_with_clock(
         subsystems::bind(subsystem_roots, &uuid, &staged, &mut context, &mut declared)?;
     let owned_descriptors =
         owned_descriptors::bind(&root_facts.children, &staged, &mut context, &mut declared)?;
+    let mut hidden_external_ids = BTreeSet::new();
     for child in &owned_descriptors {
         if nested_external_sources::is_child(child.kind) {
+            if child.kind == "DimensionTable" {
+                let text = row_bytes(staged[&child.id]);
+                for id in ibcmd_metadata_model::metadata_model::external_data_source_children::dimension_table_builtin_field_ids(std::str::from_utf8(&text)?)? {
+                    ensure!(hidden_external_ids.insert(Uuid::parse_str(&id)?),"duplicate hidden EDS dimension identity across descriptors");
+                }
+            }
             let tree = parse_row(&row_bytes(staged[&child.id]))?;
             let full = context.names.name(&child.id).context("EDS child scope")?;
             let (prefix, _) = full.rsplit_once('.').context("EDS child name")?;
@@ -912,6 +919,14 @@ pub fn plan_with_clock(
             &declared_identities,
         )?;
     }
+    ensure!(
+        hidden_external_ids
+            .iter()
+            .all(|id| !registry_identities.contains(id)
+                && !declared_identities.contains(id)
+                && !initial_type_owners.contains_key(id)),
+        "hidden EDS dimension identity aliases published metadata"
+    );
     for constant in &constants {
         let owner = Uuid::parse_str(&constant.uuid)?;
         for id in &constant.generated_identities {
