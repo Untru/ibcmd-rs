@@ -81,6 +81,33 @@ excluding `ConfigDumpInfo.xml` from that comparison. The run index SHA-256 is
 This is a development smoke checkpoint, not the final sealed binary or the
 six-mode raw postimage replay. Those remain explicit separate gates.
 
+### Sealed candidate File repair matrix
+
+The subsequent compact serial replay used the clean `iter` candidate built
+from `26322258d0a63485b917dcc0957e77acccf45881` (embedded dirty flag false,
+binary SHA-256 `ce34512ea55ce1dc4d1b2b4cb676d642be6a69bf8a3046dac2837f8877e9aa2d`).
+With empty PATH and native discovery variables removed, all **24/24**
+profile/phase/mode combinations passed `repair`, `check --force`, full
+physical readback and repeated `repair`. Native mode postimages are the
+immutable 24-case oracle above. Every decoded service row, complete table
+definition (except physical allocation page ordinals), record and index
+inventory matched its native postimage. All twelve structure repairs were
+byte-identical no-ops and all twelve data repairs retained exactly 70 old
+tables. Check and repeat retained the exact candidate file hashes, and every
+frozen source remained unchanged.
+
+The compact harness kept an independent lossless compressed physical JSON
+postimage per case, all command logs, original and decompressed hashes and
+an atomic case receipt. Temporary test copies were removed by their owned
+lifetime, reducing retained evidence to approximately 212 MiB. An additional
+audit decompressed and rehashed all 24 snapshots, compared every normalized
+table/service value to the corresponding native snapshot, and rehashed the
+four frozen source files. No test scratch remained. The complete run-index
+SHA-256 is `d389ee2a0a3c0f2f65ab55fffc6cc0738b19cc425ad9ac6bae1259a67cd8c97e`.
+This proves the sealed File repair modes for the measured first-publication
+phases; the later interruption states, full final-integrated continuation
+matrix and unsupported scopes are not implied by it.
+
 ## Native PostgreSQL controls
 
 The native compact 27/85 matrix has 32 cases per build; receipt SHA-256
