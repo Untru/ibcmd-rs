@@ -6,7 +6,10 @@ use crate::sql::{
     postgres::{PgConnection, query_on},
 };
 use anyhow::{Context, Result, ensure};
-use ibcmd_restructure::{postgres::Renderer, schema::PhysicalTable};
+use ibcmd_restructure::{
+    postgres::Renderer,
+    schema::{PhysicalTable, SqlType},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -253,7 +256,13 @@ pub(super) fn witness(
     expected: &Facts,
     renderer: &Renderer,
 ) -> Result<()> {
-    witness_inner(connection, model, expected, renderer, false)
+    witness_inner(
+        connection,
+        model,
+        expected,
+        renderer,
+        StorageWitness::Restorable,
+    )
 }
 pub(super) fn witness_created(
     connection: &mut PgConnection,
@@ -261,14 +270,71 @@ pub(super) fn witness_created(
     expected: &Facts,
     renderer: &Renderer,
 ) -> Result<()> {
-    witness_inner(connection, model, expected, renderer, true)
+    witness_inner(connection, model, expected, renderer, StorageWitness::Exact)
 }
+
+/// The native 8.5 first publication changes the populated enumeration's
+/// typed reference column (and its covering index) from extended to plain.
+/// No other physical storage policy is relaxed for repair.
+pub(super) fn witness_pending_enum(
+    connection: &mut PgConnection,
+    model: &PhysicalTable,
+    expected: &Facts,
+    renderer: &Renderer,
+) -> Result<()> {
+    witness_inner(
+        connection,
+        model,
+        expected,
+        renderer,
+        StorageWitness::PopulatedEnum85,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum StorageWitness {
+    Restorable,
+    Exact,
+    PopulatedEnum85,
+}
+
+impl StorageWitness {
+    fn admits(
+        self,
+        model: &PhysicalTable,
+        own: &[(String, String)],
+        native: &[(String, String)],
+    ) -> bool {
+        const PLAIN: &str = "p";
+        const EXTENDED: &str = "x";
+        match self {
+            Self::Restorable => true,
+            Self::Exact => own == native,
+            Self::PopulatedEnum85 => {
+                own.len() == native.len()
+                    && own.iter().zip(native).all(
+                        |((own_name, own_code), (native_name, native_code))| {
+                            own_name == native_name
+                                && (own_code == native_code
+                                    || (own_code == EXTENDED
+                                        && native_code == PLAIN
+                                        && model.columns.iter().any(|column| {
+                                            column.name.eq_ignore_ascii_case(own_name)
+                                                && column.sql_type == SqlType::Reference
+                                        })))
+                        },
+                    )
+            }
+        }
+    }
+}
+
 fn witness_inner(
     connection: &mut PgConnection,
     model: &PhysicalTable,
     expected: &Facts,
     renderer: &Renderer,
-    strict_storage: bool,
+    storage_policy: StorageWitness,
 ) -> Result<()> {
     expected.validate_restore()?;
     let expected_shape = expected.witness_shape()?;
@@ -289,7 +355,7 @@ fn witness_inner(
     physical::verify_created(connection, &probe, renderer)?;
     let actual = read(connection, &probe)?;
     ensure!(
-        !strict_storage || actual.storage == expected.storage,
+        storage_policy.admits(model, &actual.storage, &expected.storage),
         "new PostgreSQL storage policy differs"
     );
     ensure!(
@@ -709,6 +775,43 @@ mod tests {
             }],
             index_types: vec![],
         }
+    }
+
+    #[test]
+    fn populated_enum_storage_exception_is_reference_only() {
+        let group = ibcmd_restructure::initial::enumeration(53, &[[1; 16]]).unwrap();
+        let model = group.records.definition();
+        let own = model
+            .columns
+            .iter()
+            .map(|column| {
+                let code = if column.sql_type == SqlType::Reference {
+                    "x"
+                } else {
+                    "m"
+                };
+                (column.name.to_ascii_lowercase(), code.to_owned())
+            })
+            .collect::<Vec<_>>();
+        let ref_index = model
+            .columns
+            .iter()
+            .position(|column| column.sql_type == SqlType::Reference)
+            .unwrap();
+        let mut observed = own.clone();
+        observed[ref_index].1 = "p".to_owned();
+        assert!(!StorageWitness::Exact.admits(model, &own, &observed));
+        assert!(StorageWitness::PopulatedEnum85.admits(model, &own, &observed));
+        let numeric_index = model
+            .columns
+            .iter()
+            .position(|column| column.sql_type != SqlType::Reference)
+            .unwrap();
+        observed[numeric_index].1 = "p".to_owned();
+        assert!(!StorageWitness::PopulatedEnum85.admits(model, &own, &observed));
+        observed = own.clone();
+        observed[ref_index].1 = "m".to_owned();
+        assert!(!StorageWitness::PopulatedEnum85.admits(model, &own, &observed));
     }
 
     #[test]

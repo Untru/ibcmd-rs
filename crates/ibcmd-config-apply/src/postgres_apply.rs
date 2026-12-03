@@ -8,7 +8,10 @@ mod index_types;
 mod physical;
 mod populated;
 mod recovery;
+mod repair;
 mod shape;
+
+pub use repair::{PostgresRepairReport, repair};
 
 use std::path::PathBuf;
 
