@@ -8036,7 +8036,7 @@ fn source_xml_version(path: &Path) -> Result<Option<String>> {
         .with_context(|| format!("failed to read source XML version from {}", path.display()))
 }
 
-fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
+pub(crate) fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
 

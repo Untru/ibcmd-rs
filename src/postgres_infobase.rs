@@ -28,6 +28,41 @@ pub(crate) fn import(
     let database = target.database.clone();
     PgClient::new(target).with_session(|connection| {
         begin_stage(connection)?;
+        if !args.files.is_empty() {
+            let result = (|| {
+                let saved = read_rows(connection, "configsave")?;
+                let before = saved.len();
+                let plan = crate::file_infobase::native_files::plan(
+                    read_rows(connection, "config")?,
+                    saved,
+                    &source_root,
+                    source_version,
+                    config.xml_version_given,
+                    args,
+                )?;
+                let after = if plan.write {
+                    write_xml_stage_checked(connection, &plan.stage.rows, true, || {
+                        plan.require_unchanged()
+                    })?;
+                    plan.stage.rows.len()
+                } else {
+                    plan.require_unchanged()?;
+                    connection.query("COMMIT", &mut |_| Ok(()))?;
+                    before
+                };
+                Ok(plan.report(
+                    config,
+                    source_root,
+                    "postgres-configsave-stage",
+                    (before, after),
+                    None,
+                ))
+            })();
+            if result.is_err() {
+                let _ = connection.query("ROLLBACK", &mut |_| Ok(()));
+            }
+            return result;
+        }
         let stage = crate::file_infobase::plan_stage(
             read_rows(connection, "config")?,
             &source_root,
@@ -119,6 +154,15 @@ fn read_rows(connection: &mut PgConnection, table: &str) -> Result<Vec<ConfigRow
 }
 
 fn write_xml_stage(connection: &mut PgConnection, rows: &[ConfigRow]) -> Result<usize> {
+    write_xml_stage_checked(connection, rows, false, || Ok(()))
+}
+
+fn write_xml_stage_checked(
+    connection: &mut PgConnection,
+    rows: &[ConfigRow],
+    verify_rows: bool,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<usize> {
     let written = (|| -> Result<usize> {
         let mut metadata = None;
         connection.query(
@@ -141,6 +185,10 @@ fn write_xml_stage(connection: &mut PgConnection, rows: &[ConfigRow]) -> Result<
             "COPY configsave (filename, creation, modified, attributes, datasize, binarydata, partno) FROM STDIN WITH (FORMAT csv)",
             rows.iter().map(|row| copy_row(row, &timestamp)),
         )?;
+        if verify_rows {
+            verify_selected_postimage(connection, rows, &timestamp)?;
+        }
+        check()?;
         Ok(before)
     })();
     match written {
@@ -153,6 +201,36 @@ fn write_xml_stage(connection: &mut PgConnection, rows: &[ConfigRow]) -> Result<
             Err(error)
         }
     }
+}
+
+fn verify_selected_postimage(
+    connection: &mut PgConnection,
+    rows: &[ConfigRow],
+    timestamp: &str,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    let mut expected = BTreeMap::new();
+    for row in rows {
+        anyhow::ensure!(
+            expected
+                .insert((row.file_name.clone(), row.part_no), row)
+                .is_none(),
+            "duplicate planned stage part"
+        );
+    }
+    connection.query("SELECT filename::text,partno,datasize,attributes,encode(binarydata,'hex'),creation::text,modified::text FROM configsave", &mut |columns| {
+        let text = |i: usize| -> Result<&str> { Ok(std::str::from_utf8(columns.get(i).and_then(Option::as_deref).context("missing selected stage column")?)?) };
+        let name = text(0)?;
+        let part = text(1)?.parse::<u32>()?;
+        let row = expected.remove(&(name.to_owned(), part)).with_context(|| format!("unexpected selected stage part {name}/{part}"))?;
+        anyhow::ensure!(text(2)?.parse::<u64>()? == row.data_size && text(3)?.parse::<u32>()? == row.attributes && decode_bytea(text(4)?.as_bytes())? == row.binary && text(5)? == timestamp && text(6)? == timestamp, "selected stage postimage differs at {name}/{part}");
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        expected.is_empty(),
+        "selected stage postimage is incomplete"
+    );
+    Ok(())
 }
 
 fn copy_row(row: &ConfigRow, timestamp: &str) -> Vec<u8> {

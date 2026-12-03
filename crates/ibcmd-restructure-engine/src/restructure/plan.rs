@@ -644,30 +644,7 @@ fn check_files(image: &StagedImage) -> Result<()> {
 /// `0` for a stage that removes nothing). The platform's import writes one whenever the stage removes a
 /// metadata element that has an id -- an attribute is one -- and lists the ids with the flag 1.
 pub fn parse_deleted(stored: &[u8]) -> Result<Vec<(String, i64)>> {
-    let bytes = row_bytes(stored);
-    let text = String::from_utf8(bytes).context("the deleted row is not UTF-8")?;
-    let text = text.trim_start_matches('\u{feff}').trim();
-    let mut tokens = text.split(',').map(str::trim);
-    let count: usize = tokens
-        .next()
-        .and_then(|token| token.parse().ok())
-        .context("the deleted row has no count")?;
-    let mut list = Vec::with_capacity(count);
-    for _ in 0..count {
-        let id = tokens
-            .next()
-            .and_then(|token| token.strip_prefix('"')?.strip_suffix('"'))
-            .context("the deleted row lists fewer names than it counts")?;
-        let flag: i64 = tokens
-            .next()
-            .and_then(|token| token.parse().ok())
-            .context("the deleted row has a name without a flag")?;
-        list.push((id.to_ascii_lowercase(), flag));
-    }
-    if tokens.next().is_some() {
-        bail!("the deleted row has text after its list");
-    }
-    Ok(list)
+    ibcmd_module_blob::parse_deleted_plain(&row_bytes(stored))
 }
 
 /// A row of an online update the target has pending: `DynamicallyUpdated`, `versions_dynupdate_<g>`,

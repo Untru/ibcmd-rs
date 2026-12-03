@@ -28,6 +28,8 @@ use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImpo
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
+pub(crate) mod native_files;
+
 /// A stored row longer than this is written as several parts, each carrying
 /// the whole row's size, as the platform splits it (10 000 000 bytes,
 /// measured on 8.5.1.1150 file infobases).
@@ -46,6 +48,34 @@ pub(crate) fn import(
     // is written: an open infobase is refused at once, and nothing changes
     // CONFIG between the read the stage is built on and the write.
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
+    if !args.files.is_empty() {
+        let saved = session.config_rows("CONFIGSAVE")?;
+        let before = saved.len();
+        let plan = native_files::plan(
+            session.config_rows("CONFIG")?,
+            saved,
+            &source_root,
+            source_version,
+            config.xml_version_given,
+            args,
+        )?;
+        let (after, backup) = if plan.write {
+            let written = session.replace_checked("CONFIGSAVE", &plan.stage.rows, || {
+                plan.require_unchanged()
+                    .map_err(|error| ibcmd_filedb::Error::Refused(format!("{error:#}")))
+            })?;
+            (written.rows_after, Some(written.backup))
+        } else {
+            (before, None)
+        };
+        return Ok(plan.report(
+            config,
+            source_root,
+            "file-infobase-configsave-stage",
+            (before, after),
+            backup,
+        ));
+    }
     let stage = plan_stage(
         session
             .config_rows("CONFIG")
@@ -78,9 +108,6 @@ pub(crate) fn import_source(
             "path-prefix is not supported by whole-tree file import; use the verified editor partial import API"
         );
     }
-    if !args.files.is_empty() {
-        bail!("Частичная загрузка файлов в эту информационную базу пока не поддерживается");
-    }
     let source_root = absolute_path(&args.source_dir)?;
     if !source_root.is_dir() {
         bail!(
@@ -91,8 +118,11 @@ pub(crate) fn import_source(
     let source_version = if config.xml_version_given {
         config.legacy_source_version()?
     } else {
-        let found = crate::metadata_model::export::tree_version(&source_root)
-            .unwrap_or_else(|| InfobaseConfigSourceVersion::V2_20.as_str().to_string());
+        let found = match crate::metadata_model::export::tree_version(&source_root) {
+            Some(version) => version,
+            None if !args.files.is_empty() => config.legacy_source_version()?.as_str().to_string(),
+            None => InfobaseConfigSourceVersion::V2_20.as_str().to_string(),
+        };
         <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&found, true).map_err(|_| {
             anyhow!(
                 "версия XML {found} дерева {} не поддерживается",
@@ -124,6 +154,15 @@ pub(crate) fn plan_stage(
     args: &InfobaseConfigImportArgs,
 ) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
+    plan_stage_on_target(target, source_root, source_version, args)
+}
+
+fn plan_stage_on_target(
+    target: crate::mssql_dump::FileInfobaseConfig,
+    source_root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    args: &InfobaseConfigImportArgs,
+) -> Result<Stage> {
     let configuration = tree_configuration_uuid(source_root)?;
     let (base_free, reason) = match args.stage_mode {
         InfobaseImportStageMode::BaseFree => (true, "asked for (--base-free)".to_string()),

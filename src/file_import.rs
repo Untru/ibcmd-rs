@@ -20,12 +20,12 @@ use std::{
 
 // Owns only a private directory created by this request. No Plan needs the
 // compiled scratch once its verified rows have been materialized.
-struct ImportScratch {
+pub(crate) struct ImportScratch {
     path: PathBuf,
     identity: fs::Metadata,
 }
 impl ImportScratch {
-    fn create() -> Result<Self> {
+    pub(crate) fn create() -> Result<Self> {
         let path =
             std::env::temp_dir().join(format!("ibcmd-editor-import-{}", uuid::Uuid::new_v4()));
         let mut builder = fs::DirBuilder::new();
@@ -40,7 +40,7 @@ impl ImportScratch {
             path,
         })
     }
-    fn join(&self, path: &str) -> PathBuf {
+    pub(crate) fn join(&self, path: &str) -> PathBuf {
         self.path.join(path)
     }
 }

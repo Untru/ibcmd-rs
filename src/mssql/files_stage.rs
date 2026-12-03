@@ -357,7 +357,7 @@ fn source_folder(source: &str) -> Option<String> {
 
 /// Whether a relative path is the metadata file of an object the patch stage
 /// prepares (the configuration's own is refused before this is asked).
-fn is_owner_xml(relative: &str) -> bool {
+pub(crate) fn is_owner_xml(relative: &str) -> bool {
     is_stage_metadata_xml(relative) || is_root_common_module_xml(relative)
 }
 
@@ -452,7 +452,7 @@ fn owner_of(root: &Path, relative: &str) -> Result<String, FilesRefused> {
 /// A listed path made relative to the directory: a relative one is taken
 /// from the directory, an absolute one must lie inside it; `..` may not
 /// leave it. `None` for a path outside.
-fn relative_inside(root: &Path, canonical_root: &Path, given: &str) -> Option<String> {
+pub(crate) fn relative_inside(root: &Path, canonical_root: &Path, given: &str) -> Option<String> {
     let given = PathBuf::from(given.replace('\\', "/"));
     let relative = if given.is_absolute() {
         match given

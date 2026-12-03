@@ -35,6 +35,175 @@ const NOT_THE_TREE: &[&str] = &["manifest.json"];
 /// The versions of the objects (`configVersion`) move with every staged row.
 const VERSIONS_FILE: &str = "ConfigDumpInfo.xml";
 
+#[test]
+fn native_selected_file_import_accumulates_sparse_file_infobase_changes() {
+    use std::io::Read;
+    let scratch = Scratch::new("native-sparse-file");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+    let database = scratch.join("db");
+    fs::create_dir(&database).unwrap();
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(fixture.join("tiny.1CD.gz")).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    fs::write(database.join("1Cv8.1CD"), bytes).unwrap();
+    let sparse = scratch.join("sparse");
+    fs::create_dir(&sparse).unwrap();
+    const MOD: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
+    const DESC: &str = "CommonModules/ФайловаяБазаПроверка.xml";
+    let module = fs::read_to_string(fixture.join("tiny-xml").join(MOD)).unwrap();
+    let module = module.replace("Возврат 42;", "Возврат 43;");
+    fs::create_dir_all(sparse.join(MOD).parent().unwrap()).unwrap();
+    fs::write(sparse.join(MOD), &module).unwrap();
+    let db = format!("--db-path={}", database.display());
+    let base = format!("--base-dir={}", sparse.display());
+    let import = |file: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "infobase",
+                "config",
+                "import",
+                "files",
+                "--partial",
+                &db,
+                &base,
+                file,
+            ])
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let output = import(MOD);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    let descriptor = fs::read_to_string(fixture.join("tiny-xml").join(DESC)).unwrap();
+    let descriptor = descriptor.replace("<Comment/>", "<Comment>selected second stage</Comment>");
+    assert!(descriptor.contains("selected second stage"));
+    fs::write(sparse.join(DESC), &descriptor).unwrap();
+    // The next selected object is sparse: do not undo the staged body edit.
+    fs::remove_file(sparse.join(MOD)).unwrap();
+    let output = import(DESC);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    let before = fs::read(database.join("1Cv8.1CD")).unwrap();
+    let output = import(MOD); // missing under --partial is a no-op
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    assert_eq!(fs::read(database.join("1Cv8.1CD")).unwrap(), before);
+    let output = import("../outside.xml");
+    assert!(!output.status.success());
+    assert_eq!(fs::read(database.join("1Cv8.1CD")).unwrap(), before);
+    let exported = scratch.join("exported");
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "export", "--platform=8.5.1", &db])
+        .arg(&exported)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(exported.join(MOD)).unwrap(), module);
+    assert_eq!(fs::read_to_string(exported.join(DESC)).unwrap(), descriptor);
+    assert_eq!(
+        fs::read(exported.join("Languages/English.xml")).unwrap(),
+        fs::read(fixture.join("tiny-xml/Languages/English.xml")).unwrap()
+    );
+    let apply = || {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "infobase",
+                "config",
+                "apply",
+                "--platform=8.5.1.1529",
+                "--dynamic=disable",
+                &db,
+            ])
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let output = apply();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    let mut opened = ibcmd_filedb::FileDb::open(&database).unwrap();
+    assert!(opened.config_rows("CONFIGSAVE").unwrap().is_empty());
+    drop(opened);
+    let after = fs::read(database.join("1Cv8.1CD")).unwrap();
+    let output = apply();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    assert_eq!(fs::read(database.join("1Cv8.1CD")).unwrap(), after);
+}
+
+#[test]
+fn selected_root_import_does_not_discard_an_incomplete_stage() {
+    use std::io::Read;
+    let scratch = Scratch::new("selected-root-incomplete-stage");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+    let database = scratch.join("db");
+    fs::create_dir(&database).unwrap();
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(fixture.join("tiny.1CD.gz")).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    fs::write(database.join("1Cv8.1CD"), bytes).unwrap();
+    let mut session = ibcmd_filedb::open_for_write(&database).unwrap();
+    let root = session
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.file_name.eq_ignore_ascii_case("root"))
+        .collect::<Vec<_>>();
+    assert!(!root.is_empty());
+    session.replace("CONFIGSAVE", &root).unwrap();
+    let before = fs::read(database.join("1Cv8.1CD")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "files",
+            "--partial",
+            &format!("--db-path={}", database.display()),
+            &format!("--base-dir={}", fixture.join("tiny-xml").display()),
+            "Configuration.xml",
+        ])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert!(
+        text(&output.stderr).contains("incomplete"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(fs::read(database.join("1Cv8.1CD")).unwrap(), before);
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {

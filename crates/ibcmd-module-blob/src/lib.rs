@@ -35,7 +35,7 @@ mod raw;
 pub mod v8_container;
 mod versions;
 
-pub use deleted::deleted_row;
+pub use deleted::{deleted_row, parse_deleted_plain};
 pub use module::{
     PackedModuleBlob, module_blob_text_sha256, pack_module_blob_bytes,
     pack_module_blob_bytes_base_free, pack_module_blob_bytes_base_free_checked,

@@ -116,11 +116,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
             println!("ibcmd-rs {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        // Route supported PostgreSQL operations explicitly. Refused modes
-        // never launch the platform as a fallback.
-        Ok(Invocation::ImportFiles(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config import files")
-        }
+        // Route supported PostgreSQL operations explicitly.
         Ok(Invocation::Apply(request)) if postgres_apply::requested(&request.common) => {
             postgres_apply::run(request)
         }
@@ -129,9 +125,6 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::Import(request)) => run_import(request),
         // Whole-file apply uses its own descriptor-bound publication executor.
-        Ok(Invocation::ImportFiles(request)) if request.common.db_path.is_some() => {
-            refuse_file_infobase()
-        }
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
             file_apply::run(request)
         }
@@ -154,24 +147,12 @@ fn is_postgres(common: &parse::Common) -> bool {
         .is_some_and(crate::infobase::is_postgres)
 }
 
-fn refuse_postgres(command: &str) -> i32 {
-    let refusal = Refusal::Unsupported(postgres_refusal(command));
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
-}
-
 /// A command ibcmd-rs does not run on PostgreSQL yet, from the `--dbms`
 /// flag here or from the settings in the library (`infobase::import_config`).
 pub(crate) fn postgres_refusal(command: &str) -> String {
     format!(
         "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load; доступны также config save и первоначальный config apply"
     )
-}
-
-fn refuse_file_infobase() -> i32 {
-    let refusal = Refusal::FileInfobase;
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
 }
 
 /// `ibcmd server ...` and the platform's other modes: refused.
@@ -830,6 +811,13 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
             IMPORT_FILES.fail_with(&refused.message, report.as_deref())
         }
     };
+    let args = import_files_args(&request);
+    if crate::infobase::portable_selected_import_requested(&args) {
+        return match crate::infobase::import_config(&args) {
+            Ok(value) => IMPORT_FILES.succeed(report.as_deref(), &value),
+            Err(error) => IMPORT_FILES.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
+    }
     // The files are checked against the directory before any connection.
     // A directory with part of the files is taken with `--partial` and
     // without alike (8.5.1.1529, `docs/import/import-files.md`).
@@ -850,7 +838,6 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
             }),
         );
     }
-    let args = import_files_args(&request);
     match crate::infobase::import_config(&args) {
         Ok(value) => IMPORT_FILES.succeed(report.as_deref(), &value),
         Err(error) => match error.downcast_ref::<FilesRefused>() {

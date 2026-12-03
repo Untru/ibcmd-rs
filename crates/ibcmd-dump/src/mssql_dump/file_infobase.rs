@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_filedb::{ConfigRow, FileDb};
 
 use super::offline_rows::OfflineRows;
@@ -248,6 +248,25 @@ pub fn file_infobase_effective(
     config: Vec<ConfigRow>,
     saved: Vec<ConfigRow>,
 ) -> Result<FileInfobaseConfig> {
+    effective_import_base(config, saved, false)
+}
+
+/// The native selected-file command accumulates proven physical row deletions
+/// from an earlier stage as well as additions/updates. Editor admission keeps
+/// its deliberately narrower confirmation contract.
+#[doc(hidden)]
+pub fn file_infobase_effective_selected(
+    config: Vec<ConfigRow>,
+    saved: Vec<ConfigRow>,
+) -> Result<FileInfobaseConfig> {
+    effective_import_base(config, saved, true)
+}
+
+fn effective_import_base(
+    config: Vec<ConfigRow>,
+    saved: Vec<ConfigRow>,
+    allow_deleted_rows: bool,
+) -> Result<FileInfobaseConfig> {
     let target = file_infobase_config(config)?;
     if saved.is_empty() {
         return Ok(target);
@@ -259,12 +278,23 @@ pub fn file_infobase_effective(
     {
         bail!("CONFIGSAVE is incomplete; partial import refused before writes");
     }
-    if staged
-        .get("deleted")
-        .is_some_and(|bytes| ibcmd_module_blob::deleted_row(&[]).ok().as_ref() != Some(bytes))
-    {
+    let deleted = if let Some(bytes) = staged.get("deleted") {
+        ibcmd_module_blob::parse_deleted_plain(
+            &ibcmd_restructure::configuration_service::inflate_complete_row(bytes)?,
+        )?
+    } else {
+        Vec::new()
+    };
+    if !allow_deleted_rows && !deleted.is_empty() {
         bail!(
             "partial import over staged deletions is not supported; apply the existing stage first"
+        );
+    }
+    let mut removed = BTreeSet::new();
+    for (name, flag) in deleted {
+        ensure!(
+            flag == 0 && removed.insert(name),
+            "CONFIGSAVE deletion list must contain unique physical row names; metadata-element deletion needs its separate structural proof"
         );
     }
     let unlisted = super::config_dump_info::unlisted_entries(
@@ -278,10 +308,36 @@ pub fn file_infobase_effective(
     if staged.keys().any(|name| unlisted.contains(name)) {
         bail!("CONFIGSAVE has rows absent from versions; partial import refused before writes");
     }
+    ensure!(
+        staged
+            .keys()
+            .all(|name| !removed.contains(&name.to_ascii_lowercase())),
+        "CONFIGSAVE both stages and deletes a row"
+    );
+    let physical_removed = target
+        .published
+        .keys()
+        .filter(|name| removed.contains(&name.to_ascii_lowercase()))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let omitted = target
+        .published
+        .keys()
+        .filter(|name| unlisted.contains(*name))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        physical_removed == omitted && physical_removed.len() == removed.len(),
+        "CONFIGSAVE physical deletion list differs from its effective versions inventory"
+    );
     staged.remove("deleted");
+    let physical_removed = physical_removed.into_iter().collect::<Vec<_>>();
     let mut published =
         OfflineRows::from_memory(target.published.into_iter().map(|(n, b)| (n, Arc::new(b))))
-            .with_staged(staged.into_iter().map(|(n, b)| (n, Arc::new(b))), &[])?
+            .with_staged(
+                staged.into_iter().map(|(n, b)| (n, Arc::new(b))),
+                &physical_removed,
+            )?
             .into_rows()?;
     published.remove("deleted");
     super::config_dump_info::validate_effective_inventory(
@@ -462,4 +518,104 @@ pub(super) fn assemble_parts(
             Ok((name, parts.into_values().flatten().collect()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod effective_stage_tests {
+    use super::*;
+
+    fn packed_row(file_name: &str, binary: Vec<u8>) -> ConfigRow {
+        let now = ibcmd_filedb::Timestamp::now_utc();
+        ConfigRow {
+            file_name: file_name.into(),
+            part_no: 0,
+            creation: now,
+            modified: now,
+            attributes: 0,
+            data_size: binary.len() as u64,
+            binary,
+        }
+    }
+
+    fn versions(names: &[&str]) -> ConfigRow {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let mut text = format!("{{1,{},\"\",{id}", names.len() + 4);
+        for name in ["root", "version", "versions"]
+            .into_iter()
+            .chain(names.iter().copied())
+        {
+            text.push_str(&format!(",\"{name}\",{id}"));
+        }
+        text.push('}');
+        packed_row(
+            "versions",
+            ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap(),
+        )
+    }
+
+    fn initial() -> Vec<ConfigRow> {
+        let mut result = ["root", "version", "kept", "removed.1"]
+            .into_iter()
+            .map(|name| {
+                packed_row(
+                    name,
+                    ibcmd_module_blob::deflate_raw(name.as_bytes()).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        result.push(versions(&["kept", "removed.1"]));
+        result
+    }
+
+    #[test]
+    fn selected_import_accumulates_only_exact_prior_physical_deletions() {
+        let row = |text: &str| {
+            packed_row(
+                "deleted",
+                ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap(),
+            )
+        };
+        let saved = vec![versions(&["kept"]), row("\u{feff}1,\"removed.1\",0")];
+        let effective = file_infobase_effective_selected(initial(), saved.clone()).unwrap();
+        assert!(effective.stored_names.contains("removed.1"));
+        assert!(!effective.published.contains_key("removed.1"));
+        assert!(effective.published.contains_key("kept"));
+        assert!(file_infobase_effective(initial(), saved).is_err());
+        for text in [
+            "0",
+            "1,\"removed.1\",1",
+            "2,\"removed.1\",0,\"removed.1\",0",
+            "1,\"kept\",0",
+            "1,\"removed.1\",0,trailer",
+        ] {
+            assert!(
+                file_infobase_effective_selected(initial(), vec![versions(&["kept"]), row(text)])
+                    .is_err(),
+                "{text}"
+            );
+        }
+        assert!(file_infobase_effective_selected(initial(), vec![versions(&["kept"])]).is_err());
+        assert!(
+            file_infobase_effective_selected(
+                initial(),
+                vec![versions(&["kept", "removed.1"]), row("1,\"unknown.1\",0")]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn alternate_native_zero_deleted_compression_is_not_a_deletion() {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(b"\xef\xbb\xbf0").unwrap();
+        let encoded = encoder.finish().unwrap();
+        assert_ne!(encoded, ibcmd_module_blob::deleted_row(&[]).unwrap());
+        let saved = vec![
+            versions(&["kept", "removed.1"]),
+            packed_row("deleted", encoded),
+        ];
+        assert!(file_infobase_effective(initial(), saved).is_ok());
+    }
 }

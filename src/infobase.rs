@@ -798,7 +798,6 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         return crate::file_infobase::import(&config, args).map(finish_report);
     }
     if config.postgres()?.is_some() {
-        refuse_postgres_files(args)?;
         return crate::postgres_infobase::import(&config, args).map(finish_report);
     }
     ensure_mssql(&config.dbms)?;
@@ -1515,15 +1514,11 @@ pub(crate) fn is_postgres(dbms: &str) -> bool {
 /// `import files` on PostgreSQL, the DBMS named by the settings too: the
 /// PostgreSQL import replaces the whole stage, so a file list is refused
 /// rather than ignored.
-fn refuse_postgres_files(args: &InfobaseConfigImportArgs) -> Result<()> {
-    if args.files.is_empty() {
-        return Ok(());
-    }
-    Err(crate::mssql::files_stage::FilesRefused {
-        message: crate::dropin::postgres_refusal("infobase config import files"),
-        unsupported: true,
-    }
-    .into())
+pub(crate) fn portable_selected_import_requested(args: &InfobaseConfigImportArgs) -> bool {
+    args.db_path.is_some()
+        || args.dbms.as_deref().is_some_and(is_postgres)
+        || resolve_connection(args.connection())
+            .is_ok_and(|config| config.file_infobase.is_some() || is_postgres(&config.dbms))
 }
 
 pub(crate) fn ensure_mssql(dbms: &str) -> Result<()> {
@@ -1757,16 +1752,14 @@ mod tests {
     }
 
     #[test]
-    fn import_files_on_postgres_is_refused_not_widened() {
+    fn selected_import_routes_file_and_postgres_to_the_portable_planner() {
         let mut args = import_args();
-        assert!(refuse_postgres_files(&args).is_ok());
         args.files = vec!["Catalogs/Валюты.xml".to_string()];
-        let error = refuse_postgres_files(&args).unwrap_err();
-        let refused = error
-            .downcast_ref::<crate::mssql::files_stage::FilesRefused>()
-            .unwrap();
-        assert!(refused.unsupported);
-        assert!(refused.message.contains("для PostgreSQL не поддерживается"));
+        args.dbms = Some("PostgreSQL".into());
+        assert!(portable_selected_import_requested(&args));
+        args.dbms = Some("MSSQLServer".into());
+        args.db_path = Some(PathBuf::from("disposable.1CD"));
+        assert!(portable_selected_import_requested(&args));
     }
 
     fn import_args() -> InfobaseConfigImportArgs {
