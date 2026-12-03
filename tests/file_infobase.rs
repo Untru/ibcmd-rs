@@ -1274,6 +1274,337 @@ fn own_file_module_change_roundtrips_on_both_profiles_without_platform_tools() {
 }
 
 #[test]
+fn own_file_role_rights_change_preserves_native_dependency_and_unrelated_state() {
+    use ibcmd_filedb::{ConfigRow, FileDb, Row};
+    use ibcmd_metadata_blob::role_rights_writer::{RightsObject, RightsRight, parse_rights_xml};
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+
+    const RIGHTS: &str = "Roles/CovObjectRights/Ext/Rights.xml";
+    const TARGET: &str = "Catalog.CovRightsCatalog.StandardAttribute.Ref";
+    fn unrelated_rows(db: &mut FileDb) -> BTreeMap<String, Vec<Row>> {
+        let names = db
+            .tables()
+            .map(|table| table.name.clone())
+            .filter(|name| !matches!(name.as_str(), "CONFIG" | "CONFIGSAVE" | "PARAMS" | "FILES"))
+            .collect::<Vec<_>>();
+        names
+            .into_iter()
+            .map(|name| {
+                let rows = db
+                    .rows(&name)
+                    .unwrap_or_else(|error| panic!("read unchanged table {name}: {error}"));
+                (name, rows)
+            })
+            .collect()
+    }
+    fn keyed(rows: Vec<ConfigRow>) -> BTreeMap<(String, u32), ConfigRow> {
+        let count = rows.len();
+        let map = rows
+            .into_iter()
+            .map(|row| ((row.file_name.to_ascii_lowercase(), row.part_no), row))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(map.len(), count, "duplicate stored configuration part");
+        map
+    }
+    fn packed_body(rows: &BTreeMap<(String, u32), ConfigRow>, name: &str) -> Vec<u8> {
+        let parts = rows
+            .iter()
+            .filter(|((owner, _), _)| owner == name)
+            .collect::<Vec<_>>();
+        assert!(!parts.is_empty(), "missing body {name}");
+        let bytes = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(index, ((_, part), row))| {
+                assert_eq!(*part as usize, index);
+                row.binary.iter().copied()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            parts
+                .iter()
+                .all(|(_, row)| row.data_size == bytes.len() as u64)
+        );
+        bytes
+    }
+
+    for (platform_version, fixture_version) in
+        [("8.3.27.2214", "8.3.27.2214"), ("8.5.1.1529", "8.5.1.1150")]
+    {
+        // The pinned public compact 2.21 Role fixture is stored under 1150;
+        // the runtime tested here is the separately measured 1529 profile.
+        let dir = scratch("own-role-rights-change");
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform = std::ffi::OsString::from(format!("--platform={platform_version}"));
+        let mut dataarg = std::ffi::OsString::from("--data=");
+        dataarg.push(dir.join("data"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform.clone(),
+            dataarg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/1c-fixtures/coverage/{fixture_version}/corpus-role-object-rights/native"
+        ));
+        let source = dir.join("source");
+        for (relative, bytes) in files(&fixture) {
+            if relative == "ConfigDumpInfo.xml" {
+                continue;
+            }
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let role = ibcmd_metadata_blob::xml::MetadataXml::parse(
+            &fs::read(source.join("Roles/CovObjectRights.xml")).unwrap(),
+        )
+        .unwrap();
+        let body_key = format!(
+            "{}.0",
+            role.object()
+                .unwrap()
+                .attr("uuid")
+                .unwrap()
+                .to_ascii_lowercase()
+        );
+        let import = |tree: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                dbarg.clone(),
+                platform.clone(),
+                dataarg.clone(),
+                tree.to_owned().into_os_string(),
+            ])
+        };
+        let apply = vec![
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+            platform.clone(),
+            dataarg.clone(),
+            "--force".into(),
+            "--dynamic=disable".into(),
+        ];
+        let export = |out: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg.clone(),
+                platform.clone(),
+                dataarg.clone(),
+                out.to_owned().into_os_string(),
+            ])
+        };
+        ok(&import(&source));
+        ok(&run_without_platform(&apply));
+        let baseline = dir.join("baseline");
+        ok(&export(&baseline));
+        let old_image = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let catalog = ibcmd_filedb::catalog_from_image(old_image).unwrap();
+        let mut active = FileDb::open(&db).unwrap();
+        assert!(active.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let before = keyed(active.config_rows("CONFIG").unwrap());
+        let params = active.config_rows("PARAMS").unwrap();
+        let before_files = keyed(active.config_rows("FILES").unwrap());
+        let unchanged_rows = unrelated_rows(&mut active);
+        drop(active);
+
+        let edited = dir.join("edited");
+        for (relative, bytes) in files(&baseline) {
+            if relative == "ConfigDumpInfo.xml" {
+                continue;
+            }
+            let path = edited.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let old_xml = fs::read_to_string(edited.join(RIGHTS)).unwrap();
+        assert_eq!(old_xml.matches("</Rights>").count(), 1);
+        // Deliberately noncanonical but valid source. The measured native
+        // main-field rule must materialize Edit=false after this View=false.
+        let changed = old_xml.replace("</Rights>", &format!("\n  <object><name>{TARGET}</name><right><name>View</name><value>false</value></right></object>\n</Rights>"));
+        fs::write(edited.join(RIGHTS), changed.as_bytes()).unwrap();
+        ok(&import(&edited));
+
+        let mut staged = FileDb::open(&db).unwrap();
+        assert_eq!(keyed(staged.config_rows("CONFIG").unwrap()), before);
+        assert_eq!(staged.config_rows("PARAMS").unwrap(), params);
+        assert_eq!(keyed(staged.config_rows("FILES").unwrap()), before_files);
+        assert_eq!(unrelated_rows(&mut staged), unchanged_rows);
+        let staged_rows = keyed(staged.config_rows("CONFIGSAVE").unwrap());
+        assert_eq!(
+            String::from_utf8(inflate_complete_row(&packed_body(&staged_rows, "deleted")).unwrap())
+                .unwrap()
+                .trim_start_matches('\u{feff}')
+                .trim(),
+            "0"
+        );
+        let staged_body = packed_body(&staged_rows, &body_key);
+        let staged_plain = inflate_complete_row(&staged_body).unwrap();
+        let pair = format!(
+            "{{0,{},-1,{},-1}}",
+            ibcmd_1c_vocab::role_right_uuid("View").unwrap(),
+            ibcmd_1c_vocab::role_right_uuid("Edit").unwrap()
+        );
+        assert!(String::from_utf8_lossy(&staged_plain).contains(&pair));
+        assert_ne!(
+            inflate_complete_row(&packed_body(&before, &body_key)).unwrap(),
+            staged_plain
+        );
+        let replaced = staged_rows
+            .keys()
+            .filter(|(name, _)| name != "deleted")
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>();
+        let mut expected = before.clone();
+        expected.retain(|(name, _), _| !replaced.contains(name));
+        expected.extend(
+            staged_rows
+                .into_iter()
+                .filter(|((name, _), _)| name != "deleted"),
+        );
+        drop(staged);
+
+        let previous_clock = params
+            .iter()
+            .find(|row| {
+                row.file_name
+                    .eq_ignore_ascii_case(ibcmd_restructure::service_cache::SI_VERSIONS)
+            })
+            .unwrap()
+            .modified;
+        if ibcmd_filedb::Timestamp::now_local().unwrap() <= previous_clock {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let staged_image = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&run_without_platform(&apply));
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            staged_image
+        );
+        let mut post = FileDb::open(&db).unwrap();
+        assert!(post.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let after = keyed(post.config_rows("CONFIG").unwrap());
+        assert_eq!(after, expected, "{platform_version}: exact stage promotion");
+        assert_eq!(packed_body(&after, &body_key), staged_body);
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>()
+        );
+        for (key, row) in &before {
+            if key.0 != body_key && key.0 != "versions" {
+                assert_eq!(after[key].binary, row.binary, "{} unrelated payload", key.0);
+            }
+        }
+        assert_module_only_service_epoch(&params, &post.config_rows("PARAMS").unwrap());
+        assert_eq!(unrelated_rows(&mut post), unchanged_rows);
+        let after_files = keyed(post.config_rows("FILES").unwrap());
+        assert_eq!(
+            after_files.keys().collect::<Vec<_>>(),
+            before_files.keys().collect::<Vec<_>>()
+        );
+        for (key, row) in &before_files {
+            if key.0 != "mobileversions.dat" {
+                assert_eq!(after_files[key], *row, "{} unrelated Files", key.0);
+            }
+        }
+        let old_mobile = packed_body(&before_files, "mobileversions.dat");
+        let new_mobile = packed_body(&after_files, "mobileversions.dat");
+        let mobile_text = String::from_utf8(new_mobile.clone()).unwrap();
+        let fresh = uuid::Uuid::parse_str(
+            mobile_text
+                .trim_start_matches('\u{feff}')
+                .trim_matches(['{', '}'])
+                .split(',')
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fresh.get_version(), Some(uuid::Version::Random));
+        assert!(!String::from_utf8_lossy(&old_mobile).contains(&fresh.to_string()));
+        assert_eq!(
+            ibcmd_config_apply::mssql_config_apply::versions::mobile_versions_prepend(
+                &old_mobile,
+                fresh
+            )
+            .unwrap(),
+            new_mobile
+        );
+        drop(post);
+        assert_eq!(
+            ibcmd_filedb::catalog_from_image(fs::read(db.join("1Cv8.1CD")).unwrap()).unwrap(),
+            catalog
+        );
+
+        let exported = dir.join("post-export");
+        ok(&export(&exported));
+        assert_same_tree(&baseline, &exported, &["ConfigDumpInfo.xml", RIGHTS]);
+        let mut expected_xml = parse_rights_xml(old_xml.as_bytes()).unwrap();
+        expected_xml.objects.push(RightsObject {
+            name: TARGET.to_owned(),
+            rights: vec![
+                RightsRight {
+                    name: "View".to_owned(),
+                    value: false,
+                    restrictions: vec![],
+                },
+                RightsRight {
+                    name: "Edit".to_owned(),
+                    value: false,
+                    restrictions: vec![],
+                },
+            ],
+        });
+        let exported_bytes = fs::read(exported.join(RIGHTS)).unwrap();
+        let mut actual_xml = parse_rights_xml(&exported_bytes).unwrap();
+        expected_xml.objects.sort_by(|a, b| a.name.cmp(&b.name));
+        actual_xml.objects.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(actual_xml, expected_xml);
+        let canonical = old_xml.replace("</Rights>", &format!("\t<object>\r\n\t\t<name>{TARGET}</name>\r\n\t\t<right>\r\n\t\t\t<name>View</name>\r\n\t\t\t<value>false</value>\r\n\t\t</right>\r\n\t\t<right>\r\n\t\t\t<name>Edit</name>\r\n\t\t\t<value>false</value>\r\n\t\t</right>\r\n\t</object>\r\n</Rights>"));
+        assert_eq!(exported_bytes, canonical.as_bytes());
+
+        let applied_image = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        ok(&run_without_platform(&apply));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied_image);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+        let malformed = canonical.replace(TARGET, "Catalog.CovRightsCatalog.Attribute.Unbound");
+        assert_ne!(malformed, canonical);
+        fs::write(edited.join(RIGHTS), malformed).unwrap();
+        let refusal = import(&edited);
+        assert!(
+            !refusal.status.success(),
+            "unbound Rights reference admitted on {platform_version}"
+        );
+        let diagnostic = String::from_utf8_lossy(&refusal.stderr);
+        assert!(
+            diagnostic.contains("Unbound")
+                || diagnostic.contains("Rights.xml")
+                || diagnostic.contains("Role rights"),
+            "unexpected refusal: {diagnostic}"
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied_image);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+        assert!(
+            FileDb::open(&db)
+                .unwrap()
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");
