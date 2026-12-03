@@ -732,7 +732,7 @@ fn finish_descriptor(
     validate_identity_graph(obj, kind, &row)?;
 
     let export = ExportContext {
-        names: NameIndex::from_config_index(&context.index),
+        names: NameIndex::from_descriptor_context(context),
         version: context.version.clone(),
         compat: compatibility(context),
     };
