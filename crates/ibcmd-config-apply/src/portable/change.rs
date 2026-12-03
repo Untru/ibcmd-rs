@@ -98,7 +98,7 @@ pub fn plan_change(
     let (verdict, lifecycle) = check_change_with_lifecycle(source, context.profile)?;
     let display = super::display::admit(source, &verdict)?;
     let needs_structural = display.is_none();
-    let structural = if needs_structural {
+    let mut structural = if needs_structural {
         ensure!(
             lifecycle.is_none(),
             "mixed structural and Help lifecycle needs its shared transition"
@@ -207,8 +207,12 @@ pub fn plan_change(
         super::display::publish(&mut output, changes, now)?;
     }
     super::help_props::publish(&mut output, &staged, context.profile, now)?;
-    if structural.is_none() {
-        publish_cache_epoch(&source.params, &mut output.params, now)?;
+    publish_cache_epoch(&source.params, &mut output.params, now)?;
+    if let Some(plan) = &mut structural {
+        // The returned structure plan and the complete portable output must
+        // describe the same cache generation, for the backend recovery and
+        // structural postcondition checks.
+        super::structural::bind_epoch_caches(plan, &output.params)?;
     }
     let help =
         super::help_search::plan_master_invalidation(source, &active, &staged, context.profile)?;

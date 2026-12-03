@@ -35,6 +35,7 @@ use sha2::{Digest, Sha256};
 pub(super) struct HelpPublication {
     pub(super) guard: String,
     pub(super) rewrites: Vec<LogicalServiceRewrite>,
+    pub(super) master_reconciled: bool,
 }
 
 /// Only the exact-build capability uses this additional proof. The ordinary
@@ -325,6 +326,32 @@ fn compose_cache_epoch(
     Ok(services)
 }
 
+fn epoch_names() -> BTreeSet<String> {
+    CACHE_ORDER
+        .iter()
+        .copied()
+        .chain([SI_VERSIONS])
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Structural decisions already carry the typed changed cache payloads.
+/// Bind the same complete existing SI epoch without re-running the ordinary
+/// Help owner/body decision, which needs a distinct lifecycle proof.
+pub(super) fn plan_structural_epoch(
+    client: &dyn SqlClient,
+    database: &str,
+    params_rewrites: &mut Vec<ParamsRewrite>,
+) -> Result<HelpPublication> {
+    let names = epoch_names();
+    let params = read_named_rows(client, database, SelectedTable::Params, &names)?;
+    Ok(HelpPublication {
+        guard: guard_named_rows(SelectedTable::Params, &names, &params)?,
+        rewrites: compose_cache_epoch(&params, params_rewrites, None)?,
+        master_reconciled: false,
+    })
+}
+
 pub(super) fn plan(
     client: &dyn SqlClient,
     database: &str,
@@ -376,12 +403,7 @@ pub(super) fn plan(
         &assets,
     )?);
     selected.extend(assets);
-    let selected_params = CACHE_ORDER
-        .iter()
-        .copied()
-        .chain([SI_VERSIONS])
-        .map(str::to_owned)
-        .collect();
+    let selected_params = epoch_names();
     let params = read_named_rows(client, database, SelectedTable::Params, &selected_params)?;
     let mut publication = HelpPublication::default();
     for (table, names, rows) in [
@@ -445,6 +467,7 @@ pub(super) fn plan(
             false,
         )?);
     }
+    publication.master_reconciled = true;
     Ok(publication)
 }
 

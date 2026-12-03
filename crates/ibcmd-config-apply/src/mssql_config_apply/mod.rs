@@ -1632,6 +1632,9 @@ pub fn plan_with_gate(
             },
         )
         .context("plan existing Help service publication")?
+    } else if history.generations.is_empty() && special.is_empty() && structure.is_some() {
+        existing_help::plan_structural_epoch(client, database, &mut params_rewrites)
+            .context("plan structural SI service publication")?
     } else {
         let help_scope = matches!(limited_scope, Some(LimitedExistingScope::Help(_)));
         anyhow::ensure!(
@@ -1800,10 +1803,14 @@ pub fn plan_with_gate(
         );
     }
     if help.guard.is_empty() {
-        report.not_written.extend([
+        report.not_written.push(
             "the complete Params .si service epoch for this nonordinary transition".to_owned(),
-            "the help/search index in Files for this nonordinary transition".to_owned(),
-        ]);
+        );
+    }
+    if !help.master_reconciled {
+        report
+            .not_written
+            .push("the help/search index in Files for this nonordinary transition".to_owned());
     }
     report.not_written.extend([
         "the extension CAS garbage collection (ConfigCAS, Files CAS_GC_Info, extd_props_cached/gc.mrk)".to_owned(),

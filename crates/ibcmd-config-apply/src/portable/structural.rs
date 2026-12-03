@@ -5,13 +5,13 @@ use crate::mssql_config_apply::gate::{
 };
 use crate::restructure::{
     extensions::ExtensionInputs,
-    plan::{Inputs, NameAllocation, Plan, PlanOptions, StagedImage},
+    plan::{CacheUpdate, Inputs, NameAllocation, Plan, PlanOptions, StagedImage},
     storage,
 };
-use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
+use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row};
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::service_cache::{
-    DB_NAMES, DB_NAMES_EXTENSION_PREFIX, DB_NAMES_VERSION, SI_SUFFIX, SI_VERSIONS,
+    CACHE_ORDER, DB_NAMES, DB_NAMES_EXTENSION_PREFIX, DB_NAMES_VERSION, SI_SUFFIX, SI_VERSIONS,
     configuration_rows,
 };
 use sha2::{Digest, Sha256};
@@ -347,6 +347,42 @@ pub(super) fn publish(
     main.current_schema = plan.new_schema.clone();
     main.new_generation_created = storage::EMPTY_GENERATION.to_vec();
     main.new_generation_dropped = storage::EMPTY_GENERATION.to_vec();
+    Ok(())
+}
+
+/// Synchronize the already source-bound structural plan with the whole
+/// publication's final cache epoch. Preserve typed structural cache edits
+/// (and their descriptions); unchanged known payloads receive the same new
+/// headers as the changed ones. The standalone planner's diagnostic/skip
+/// behavior is not modified.
+pub(super) fn bind_epoch_caches(plan: &mut Plan, params: &[StoredRow]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    ensure!(
+        plan.caches
+            .iter()
+            .all(|c| seen.insert(c.row_name.to_ascii_lowercase())),
+        "duplicate structural cache update"
+    );
+    for name in CACHE_ORDER.iter().copied().chain([SI_VERSIONS]) {
+        let bytes = logical_stored_row("Params", params, name)?
+            .context("final structural cache missing")?;
+        let set_creation = name != SI_VERSIONS;
+        if let Some(cache) = plan
+            .caches
+            .iter_mut()
+            .find(|c| c.row_name.eq_ignore_ascii_case(name))
+        {
+            cache.row = bytes;
+            cache.set_creation = set_creation;
+        } else {
+            plan.caches.push(CacheUpdate {
+                row_name: name.into(),
+                row: bytes,
+                what: "renew native service epoch".into(),
+                set_creation,
+            });
+        }
+    }
     Ok(())
 }
 

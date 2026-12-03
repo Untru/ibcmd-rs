@@ -887,6 +887,52 @@ fn planned(
 }
 
 #[test]
+fn structural_cache_epoch_remains_bound_to_the_complete_final_plan() {
+    use ibcmd_restructure::service_cache::{CACHE_ORDER, SI_VERSIONS};
+    use uuid::Uuid;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let (scratch, _, _) = staged(profile);
+        let (_session, source, plan) = planned(&scratch, profile);
+        let structure = plan.structural_plan().unwrap();
+        for name in CACHE_ORDER.iter().copied().chain([SI_VERSIONS]) {
+            let updates = structure
+                .caches
+                .iter()
+                .filter(|cache| cache.row_name.eq_ignore_ascii_case(name))
+                .collect::<Vec<_>>();
+            assert_eq!(updates.len(), 1, "{name}");
+            let actual = crate::snapshot::logical_stored_row("Params", &plan.output().params, name)
+                .unwrap()
+                .unwrap();
+            assert_eq!(updates[0].row, actual);
+            assert_eq!(updates[0].set_creation, name != SI_VERSIONS);
+        }
+        let old = crate::snapshot::logical_stored_row(
+            "Params",
+            &source.configuration.params,
+            SI_VERSIONS,
+        )
+        .unwrap()
+        .unwrap();
+        let new = crate::snapshot::logical_stored_row("Params", &plan.output().params, SI_VERSIONS)
+            .unwrap()
+            .unwrap();
+        let versions = |bytes: &[u8]| {
+            crate::mssql_config_apply::si::validate_cache_versions(bytes).unwrap();
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .trim_matches(|ch| ch == '{' || ch == '}' || ch == '\u{feff}')
+                .split(',')
+                .filter_map(|field| Uuid::parse_str(field.trim()).ok())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(versions(&old).len(), CACHE_ORDER.len());
+        assert_eq!(versions(&new).len(), CACHE_ORDER.len());
+        assert!(versions(&old).is_disjoint(&versions(&new)));
+    }
+}
+
+#[test]
 fn final_structural_failure_keeps_every_source_and_the_previous_backup() {
     let (scratch, _, _) = staged(BootstrapProfile::Platform83);
     let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
