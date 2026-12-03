@@ -617,6 +617,7 @@ fn declared_index_with_record_number(
     ])
 }
 
+pub use ibcmd_schema::account_chart as account_chart_layout;
 pub use ibcmd_schema::accumulation_register as accumulation_register_layout;
 pub use ibcmd_schema::bot_queue;
 pub use ibcmd_schema::calculation_families as calculation_layout;
@@ -628,6 +629,8 @@ pub use ibcmd_schema::integration_service as integration_service_layout;
 pub use ibcmd_schema::sequence as sequence_layout;
 mod accumulation;
 pub use accumulation::*;
+mod account_chart;
+pub use account_chart::*;
 mod calculation;
 pub use calculation::*;
 

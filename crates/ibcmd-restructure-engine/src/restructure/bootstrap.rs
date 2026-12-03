@@ -4,6 +4,7 @@
 //! previous generation. The executor must publish these rows, the schema and
 //! configuration promotion together under its own snapshot/transaction guard.
 
+mod account_charts;
 mod accumulation_registers;
 mod calculation_families;
 mod characteristic_charts;
@@ -347,6 +348,7 @@ pub fn plan_with_clock(
     let mut calculation_charts = Vec::new();
     let mut calculation_registers = Vec::new();
     let mut characteristic_charts = Vec::new();
+    let mut account_charts = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -512,6 +514,15 @@ pub fn plan_with_clock(
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
                         characteristic_charts.push(chart);
+                        continue;
+                    }
+                    if let Some(chart) = verified.account_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "account chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        account_charts.push(chart);
                         continue;
                     }
                     if let Some(chart) = verified.calculation_chart {
@@ -882,6 +893,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for chart in &account_charts {
+        let owner = Uuid::parse_str(&chart.facts.uuid)?;
+        for id in &chart.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial account chart generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -1085,6 +1109,7 @@ pub fn plan_with_clock(
             calculation_charts: &calculation_charts,
             calculation_registers: &calculation_registers,
             characteristic_charts: &characteristic_charts,
+            account_charts: &account_charts,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,

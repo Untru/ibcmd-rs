@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account_chart;
 pub mod accumulation_register;
 pub mod bot_queue;
 pub mod calculation_families;

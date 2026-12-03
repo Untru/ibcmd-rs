@@ -468,7 +468,7 @@ fn calculation_register_localized_cache_retains_native_line_breaks() {
 }
 
 #[test]
-fn calculation_and_characteristic_charts_follow_native_family_phases() {
+fn calculation_characteristic_and_account_charts_follow_native_family_phases() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let input = member_source_input(
             profile,
@@ -478,6 +478,7 @@ fn calculation_and_characteristic_charts_follow_native_family_phases() {
             MemberSource {
                 calculation_families: Some(Mode::AllShared),
                 characteristic_charts: Some(characteristic_charts::Mode::AllShared),
+                account_charts: Some(account_charts::Mode::AllShared),
                 common_attributes: Some(common_attributes::Mode::Automatic),
                 ..Default::default()
             },
@@ -497,12 +498,15 @@ fn calculation_and_characteristic_charts_follow_native_family_phases() {
                 .collect::<Vec<_>>()
         };
         let chrcs = numbers("ChartOfCharacteristicTypes", "Chrc");
+        let accounts = numbers("ChartOfAccounts", "Acc");
         let kinds = numbers(CHART, "CKinds");
         let regs = numbers(REGISTER, "CRg");
         assert_eq!(chrcs.len(), 16);
+        assert_eq!(accounts.len(), 16);
         assert_eq!(kinds.len(), 12);
         assert_eq!(regs.len(), 4);
         assert!(chrcs.iter().max() < kinds.iter().min());
+        assert!(accounts.iter().max() < chrcs.iter().min());
         assert!(kinds.iter().max() < regs.iter().min());
         let names = NamesTables::parse(
             &inflate(
@@ -524,6 +528,8 @@ fn calculation_and_characteristic_charts_follow_native_family_phases() {
                 .unwrap()
         };
         assert!(first("ChartOfCharacteristicTypes") < first(CHART));
+        assert!(first("ChartOfCharacteristicTypes") < first("ChartOfAccounts"));
+        assert!(first("ChartOfAccounts") < first(CHART));
         assert!(first(CHART) < first(REGISTER));
         let xml = XdtoModel::parse(
             &inflate(
@@ -541,6 +547,8 @@ fn calculation_and_characteristic_charts_follow_native_family_phases() {
         assert!(
             xml.find("ChartOfCharacteristicTypesRef.") < xml.find("ChartOfCalculationTypesRef.")
         );
+        assert!(xml.find("ChartOfAccountsRef.") < xml.find("ChartOfCharacteristicTypesRef."));
+        assert!(xml.find("ChartOfAccountsObject.") < xml.find("ChartOfCharacteristicTypesObject."));
         assert!(
             xml.find("ChartOfCharacteristicTypesObject.")
                 < xml.find("ChartOfCalculationTypesObject.")
