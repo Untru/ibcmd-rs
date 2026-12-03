@@ -88,3 +88,13 @@ pairs. At this time the free bytes were 16,168,927,232, reserve
 execution was not eligible. The plan performed no new native execution or
 laboratory write. Separate temporary test materialization matched all four
 new exact source trees (69/34 and 72/34 files), then was cleaned up.
+
+Integrated Cargo-built example SHA-256
+`1462b03eec0173a23821dcd057aaf458b2a33e5d0ad5b06751d4b6241bb1a49b`
+reproduced all four whole-registry comparisons on the combined source.
+Full `cargo test --locked -p ibcmd-restructure-engine` and
+`cargo test --locked -p ibcmd-config-apply`, both example builds and
+`cargo clippy --locked -p ibcmd-restructure-engine -p ibcmd-config-apply
+--all-targets -- -D warnings` passed; external disposable SQL probes were
+not executed by these local commands. Physical-adapter guard passed
+without baseline changes.
