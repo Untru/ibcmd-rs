@@ -43,9 +43,21 @@ would reintroduce the mixed-generation failure this increment removes.
 
 An exact SQL Server build may have only first-publication evidence. For
 8.5.1.1529 the separately declared initial-only capability checks its own
-storage fingerprints and permits bootstrap or an empty-stage no-op; an
-existing configuration with a nonempty stage still requires the broader
-exclusive apply capability. See [native measurement](evidence/initial-mssql-851529-20261203.md).
+storage fingerprints and permits bootstrap or an empty-stage no-op. A
+distinct capability admits the measured existing plain Catalog Comment and
+own variable-string additions with complete typed and physical preimages;
+other existing SQL Server stages still require the broader exclusive apply
+capability. See [first publication](evidence/initial-mssql-851529-20261203.md)
+and [existing Catalog](evidence/existing-mssql-851529-catalog-20261203.md).
+
+File and PostgreSQL pass the explicitly selected exact-build allocation
+contract through their locked portable change contexts; fields are allocated
+by the same typed planner before any backend storage write. The 1529
+reservation rule applies when new ledger identities are requested. Earlier
+build and family-only selection retains the append-only contract. The exact
+allocator validates the complete observed ledger/schema and must refuse
+unmeasured allocation or historical-cleanup transitions until those are
+modelled. See [three-backend numbering evidence](evidence/portable-existing-1529-name-allocation-20261203.md).
 
 The XML stage compiler and verification share the exact compact root source
 defaults for the independently observed CommonModule and Document shapes.

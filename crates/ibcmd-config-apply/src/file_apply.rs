@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use crate::portable::{ChangeContext, PublicationPlan, plan_change, plan_first};
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+use crate::restructure::plan::NameAllocation;
 use crate::snapshot::{
     ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp,
     file::{self, FileSnapshot},
@@ -56,6 +57,16 @@ fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
 
 /// Plan from the same physical descriptor that will publish the result.
 pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApplyReport> {
+    apply_with_name_allocation(path, profile, NameAllocation::default())
+}
+
+/// Use the exact native numbering contract when that build is explicitly
+/// selected. The family-only API retains its historical allocation behavior.
+pub fn apply_with_name_allocation(
+    path: &Path,
+    profile: Option<BootstrapProfile>,
+    name_allocation: NameAllocation,
+) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
     let source = file::read(&mut session)?;
     let state = source.configuration.validate()?;
@@ -79,7 +90,8 @@ pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApply
     let plan = if state.is_first_application() {
         plan_first(&source.configuration, &options, &now)?
     } else {
-        let context = read_change_context(&mut session, &source, profile)?;
+        let context = read_change_context(&mut session, &source, profile)?
+            .with_name_allocation(name_allocation);
         plan_change(&source.configuration, &context, &now)?
     };
     apply_plan(session, &source, &plan)

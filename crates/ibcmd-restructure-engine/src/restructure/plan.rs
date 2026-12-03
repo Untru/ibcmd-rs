@@ -24,6 +24,7 @@
 //! property of another object that changes its table (a register's dimension order, ...). Run this only on
 //! an image the check has passed.
 
+mod exact_name_allocation;
 mod references;
 pub mod value;
 
@@ -52,6 +53,7 @@ use crate::restructure::schema::{
 };
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::restructure::xdto;
+use exact_name_allocation::ReusableNames;
 
 /// The staged image against the stored one, reduced to what the plan reads.
 #[derive(Clone, Debug, Default)]
@@ -107,6 +109,17 @@ pub struct PlanOptions {
     pub skip_xdto: bool,
     /// Leave the object registry (`Params` `1a621f0f-....si`) as it is, stale.
     pub skip_registry: bool,
+    /// Native numbering policy for existing configurations. The historical
+    /// monotonically increasing policy remains the default.
+    pub name_allocation: NameAllocation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NameAllocation {
+    #[default]
+    AppendOnly,
+    /// Exact 8.5.1.1529 native allocation behavior, independently measured.
+    Platform85_1529,
 }
 
 /// How the changed table gets its new column.
@@ -329,6 +342,7 @@ pub struct Plan {
     pub old_names_size: usize,
     pub old_names_sha256: String,
     pub method: Method,
+    pub name_allocation: NameAllocation,
     /// The derived caches rewritten with the plan.
     pub caches: Vec<CacheUpdate>,
 }
@@ -1110,6 +1124,16 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     // Numbers come from the counter shared with the extensions.
     let mut counter_sources: Vec<&DbNames> = extension_names.iter().collect();
     counter_sources.push(&main_names);
+    let mut reusable = match options.name_allocation {
+        NameAllocation::AppendOnly => None,
+        NameAllocation::Platform85_1529 => Some(ReusableNames::measured_catalog_scope(
+            inputs,
+            &schema,
+            &main_names,
+            &prepared,
+            !created.is_empty(),
+        )?),
+    };
     let mut running = Running {
         next: next_number(counter_sources.iter().copied()),
         names_after: main_names.clone(),
@@ -1172,7 +1196,8 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             reserves.remove(0);
             running.reserve();
         }
-        let (object, entry) = plan_object(&stored, &mut running, item, options.method)?;
+        let (object, entry) =
+            plan_object(&stored, &mut running, &mut reusable, item, options.method)?;
         entries.push((object.object.clone(), entry));
         objects.push(object);
     }
@@ -1311,6 +1336,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         old_names_size: inputs.main_names.len(),
         old_names_sha256: sha256_hex(&inputs.main_names),
         method: options.method,
+        name_allocation: options.name_allocation,
         caches,
     })
 }
@@ -1319,6 +1345,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
 fn plan_object(
     stored: &Stored<'_>,
     running: &mut Running,
+    reusable: &mut Option<ReusableNames>,
     item: &Prepared,
     method: Method,
 ) -> Result<(ObjectPlan, Brace)> {
@@ -1479,7 +1506,10 @@ fn plan_object(
             .types(attribute)
             .with_context(|| format!("attribute {}", attribute.name))?;
         let nullable = new_facts.nullable(attribute, has_folder);
-        let number = running.allocate(&attribute.uuid, "Fld")?;
+        let number = match reusable {
+            Some(reusable) => reusable.allocate(running, &attribute.uuid)?,
+            None => running.allocate(&attribute.uuid, "Fld")?,
+        };
         let field = FieldEntry::new(&format!("Fld{number}"), nullable, entries);
         // After the field of the attribute before it; the first attribute goes after the
         // standard fields.

@@ -24,6 +24,15 @@ remain a backend operation. Production cache skip options SHALL be false.
 - **THEN** it SHALL refuse without substituting an empty active state, fake SQL source or bootstrap plan
 - **AND** complete source/physical bindings SHALL remain mandatory.
 
+#### Scenario: Exact-build existing Catalog name allocation
+
+- **GIVEN** a File or PostgreSQL infobase targeted explicitly at 8.5.1.1529 and a staged addition of own variable-string attributes within the measured plain Catalog scope
+- **WHEN** a locked snapshot binds the complete existing `DBNames`, physical schema, typed metadata and application table state
+- **THEN** the portable structural decision SHALL select the same exact-build allocation policy as SQL Server, reusing the lowest verified available ledger number within the recorded header before advancing it
+- **AND** existing records and unrelated definitions SHALL be preserved, and new fields SHALL have the measured native default
+- **AND** an unproved hole or historical allocation-cleanup transition SHALL fail before publication
+- **AND** legacy 2214/1150 and family-only selection SHALL retain the previous append-only numbering semantics.
+
 ### Requirement: PostgreSQL publishes admitted empty-table structural changes atomically
 
 PostgreSQL SHALL consume the complete typed structural plan under its complete

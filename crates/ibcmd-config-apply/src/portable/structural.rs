@@ -5,7 +5,7 @@ use crate::mssql_config_apply::gate::{
 };
 use crate::restructure::{
     extensions::ExtensionInputs,
-    plan::{Inputs, Plan, PlanOptions, StagedImage},
+    plan::{Inputs, NameAllocation, Plan, PlanOptions, StagedImage},
     storage,
 };
 use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
@@ -228,12 +228,32 @@ pub(super) fn decide(
     binding: &str,
     facts: &StructuralFacts,
     check: &crate::apply_check::Verdict,
+    name_allocation: NameAllocation,
 ) -> Result<Plan> {
     facts.require_source(source, binding)?;
     let conservative = conservative(source)?;
     let input = inputs(source, facts)?;
+    // Exact-build numbering is relevant when the structural transition adds
+    // ledger identities. The same typed planner still handles transitions
+    // that do not allocate names; unsupported new-name scopes are refused
+    // by the exact allocator before publication.
+    use crate::apply_check::s1::{S1Operation, classify};
+    let name_allocation = if classify(check).operations.iter().any(|operation| {
+        matches!(
+            operation,
+            S1Operation::AddAttribute { .. }
+                | S1Operation::AddObject { .. }
+                | S1Operation::AddTabularSection { .. }
+                | S1Operation::AddSectionAttribute { .. }
+        )
+    }) {
+        name_allocation
+    } else {
+        NameAllocation::default()
+    };
     let options = PlanOptions {
         names_version: Some(facts.names_version.to_string()),
+        name_allocation,
         ..PlanOptions::default()
     };
     let (verdict, plan) =

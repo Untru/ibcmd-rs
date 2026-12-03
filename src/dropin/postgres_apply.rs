@@ -98,7 +98,11 @@ pub(super) fn execute(request: &ApplyRequest) -> Result<Report> {
         .data
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("ibcmd-rs"));
-    postgres_apply::apply(
+    let name_allocation = super::apply::portable_name_allocation(
+        request.common.platform,
+        config.legacy_adapter.version_axes().platform_build(),
+    );
+    postgres_apply::apply_with_name_allocation(
         &PgClient::new(target),
         &Options {
             bootstrap: BootstrapOptions {
@@ -108,5 +112,6 @@ pub(super) fn execute(request: &ApplyRequest) -> Result<Report> {
             recovery_root: root.join("config-apply-recovery"),
             rehearse: false,
         },
+        name_allocation,
     )
 }

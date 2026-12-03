@@ -56,3 +56,10 @@ before and after every case.
   discrepancy; separate asset lifecycle work). No acceptance claim for them.
 - Engine lib: 190 passed, 1 historical ignored; bootstrap: 191 passed;
   config-apply lib: 282 passed, 13 existing ignored; File snapshot: 31 passed.
+
+The complete 214-case previously frozen initial-publication replay (unchanged
+stage and applied hashes, same schema, DBNames, all sixteen SI and CONFIG
+promotion) passed **214/214**, rather than only the multilingual cases. Replay
+helper SHA-256 `6c9c9060707a9fc1240141458f5bf13f03d029852c578623778bfd00f1de30b9`;
+aggregate receipt SHA-256
+`60a41c4136b250bb721a346e963c4caba0dfe03827f0519a964a232d7d77769b`.

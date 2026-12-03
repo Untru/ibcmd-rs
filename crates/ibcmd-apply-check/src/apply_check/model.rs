@@ -130,6 +130,22 @@ pub struct Note {
     pub file_name: String,
     pub property: String,
     pub change: String,
+    /// Machine-readable provenance for narrower platform capabilities. It is
+    /// not part of the historical human-readable report shape.
+    #[serde(skip)]
+    pub evidence: NoteEvidence,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum NoteEvidence {
+    #[default]
+    Other,
+    RootRestamped,
+    Descriptor {
+        kind: String,
+        path: Vec<Seg>,
+        op: ChangeOp,
+    },
 }
 
 /// What happened to an object between the two sides.
@@ -413,6 +429,7 @@ mod tests {
                 file_name: String::new(),
                 property: String::new(),
                 change: "x".to_string(),
+                evidence: NoteEvidence::Other,
             });
         }
         assert_eq!(verdict.notes.len(), MAX_NOTES);

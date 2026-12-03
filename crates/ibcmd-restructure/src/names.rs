@@ -18,6 +18,9 @@ use flate2::write::DeflateEncoder;
 use crate::brace::{Brace, parse_row, serialize_row};
 use crate::brace_list;
 
+/// DBNames kind and logical-schema prefix for an allocated attribute field.
+pub const ATTRIBUTE_FIELD_KIND: &str = "Fld";
+
 /// One `{<uuid>,"<kind>",<number>}` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameEntry {
