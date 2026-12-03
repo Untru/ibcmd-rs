@@ -546,10 +546,40 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let groups = staged
         .initial_rows()
         .iter()
-        .filter(|g| g.rows()[0].last() == Some(&InitialValue::ConstantRecordKey))
+        .filter(|g| {
+            g.rows().first().and_then(|row| row.last()) == Some(&InitialValue::ConstantRecordKey)
+        })
         .collect::<Vec<_>>();
     ensure!(!groups.is_empty());
     let renderer = Renderer::new(63)?;
+    let bot_queues = staged
+        .created_tables()
+        .iter()
+        .filter(|table| table.name.starts_with("_EcsBotInQueue"))
+        .collect::<Vec<_>>();
+    if let Ok(expected) = std::env::var("IBCMD_RS_PG_TEST_BOT_COUNT") {
+        ensure!(bot_queues.len() == expected.parse::<usize>()?);
+    }
+    let check_bot_queues = || -> Result<()> {
+        client.with_session(|c| {
+            for queue in &bot_queues {
+                let name = queue.name.to_ascii_lowercase();
+                ensure!(staged.initial_rows_for(&queue.name).is_none());
+                let mut counts = Vec::new();
+                query_on(
+                    c,
+                    &format!("SELECT count(*)::text FROM public.{}", renderer.identifier(&queue.name)?),
+                    &[],
+                    &mut |mut row| { counts.push(row.take_text(0)?); Ok(()) },
+                )?;
+                ensure!(counts == ["0"]);
+                let mut indexes = Vec::new();
+                query_on(c, "SELECT count(*)::text FROM pg_indexes WHERE schemaname='public' AND tablename=$1 AND indexdef LIKE 'CREATE UNIQUE INDEX %'", &[SqlParam::Text(&name)], &mut |mut row| { indexes.push(row.take_text(0)?); Ok(()) })?;
+                ensure!(indexes == ["2"]);
+            }
+            Ok(())
+        })
+    };
     let tables = groups
         .iter()
         .map(|g| Ok(format!("public.{}", renderer.identifier(g.table())?)))
@@ -595,8 +625,10 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
         .recovery_dir
         .context("sealed constant recovery artifact")?;
     let initial = rows()?;
+    check_bot_queues()?;
     let after = client.with_session(read)?.fingerprint()?;
     ensure!(postgres_apply::apply(&client, &options)?.nothing_to_apply && rows()? == initial);
+    check_bot_queues()?;
     let table = &tables[0];
     let cast = renderer.column_type(groups[0].columns().last().unwrap())?;
     run(&format!(
@@ -613,8 +645,9 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     postgres_apply::recover(&client, &artifact)?;
     ensure!(client.with_session(read)?.fingerprint()? == before);
     eprintln!(
-        "PostgreSQL constants: {} populated singleton relations, repeat and guarded exact recovery",
-        groups.len()
+        "PostgreSQL constants: {} populated singleton relations, {} empty Bot queues, repeat and guarded exact recovery",
+        groups.len(),
+        bot_queues.len()
     );
     Ok(())
 }

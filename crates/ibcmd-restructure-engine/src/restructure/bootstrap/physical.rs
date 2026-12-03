@@ -54,6 +54,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub enumerations: &'a [super::enumerations::Enumeration],
     pub exchange_plans: &'a [ExchangePlan],
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
+    pub bots: &'a [String],
     pub constants: &'a [super::constants::Constant],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
@@ -61,6 +62,32 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub publication_identity: uuid::Uuid,
     pub generated_owners: Vec<super::generated_types::Generated>,
     pub filter_owners: &'a [super::filter_criteria::Filter],
+}
+
+fn allocate_bots(bots: &[String], running: &mut Running) -> Result<()> {
+    for id in bots {
+        running.allocate(id, ibcmd_restructure::schema::bot_queue::TABLE_KIND)?;
+    }
+    Ok(())
+}
+
+fn append_bot_queues(
+    bots: &[String],
+    names: &DbNames,
+    schema: &mut DbSchema,
+    tables: &mut Vec<PhysicalTable>,
+) -> Result<()> {
+    for id in bots {
+        let number = names
+            .number_of(id, ibcmd_restructure::schema::bot_queue::TABLE_KIND)
+            .context("initial Bot queue DBNames allocation missing")?;
+        let entry = ibcmd_restructure::schema::bot_queue_entry(number)?;
+        tables.extend(ibcmd_restructure::schema::physical_tables(
+            &ibcmd_restructure::schema::TableView::new(&entry)?,
+        )?);
+        schema.append_initial(entry)?;
+    }
+    Ok(())
 }
 
 pub(super) fn build(
@@ -77,6 +104,7 @@ pub(super) fn build(
         enumerations,
         exchange_plans,
         scheduled_jobs,
+        bots,
         constants,
         functional_options,
         configuration_uuid,
@@ -131,6 +159,7 @@ pub(super) fn build(
         );
         let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
         if !scheduled_jobs.is_empty()
+            || !bots.is_empty()
             || !filter_owners.is_empty()
             || generated_owners
                 .iter()
@@ -142,6 +171,8 @@ pub(super) fn build(
                 .context("DBNames counter exhausted")?;
             next.checked_add(
                 u64::try_from(scheduled_jobs.len())?
+                    .checked_add(u64::try_from(bots.len())?)
+                    .context("initial Bot allocation count overflow")?
                     .checked_add(1)
                     .context("initial allocation count overflow")?,
             )
@@ -151,6 +182,7 @@ pub(super) fn build(
                 next,
                 names_after: names,
             };
+            allocate_bots(bots, &mut running)?;
             for job in scheduled_jobs {
                 running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
             }
@@ -181,6 +213,7 @@ pub(super) fn build(
         }
         let mut tables = Vec::new();
         let mut initial_rows = Vec::new();
+        append_bot_queues(bots, &names, &mut schema, &mut tables)?;
         super::scheduled_jobs::append_tables(
             scheduled_jobs,
             &names,
@@ -298,6 +331,7 @@ pub(super) fn build(
         })
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(scheduled_jobs.len()))
+        .and_then(|count| count.checked_add(bots.len()))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .context("initial DBNames allocation count overflow")?;
     let next = names
@@ -369,6 +403,7 @@ pub(super) fn build(
             running.allocate(&item.uuid, &format!("{}ChngR", item.kind.table_kind()))?;
         }
     }
+    allocate_bots(bots, &mut running)?;
     for exchange in exchange_plans {
         for attribute in &exchange.members.attributes {
             running.allocate(&attribute.uuid, "Fld")?;
@@ -547,6 +582,7 @@ pub(super) fn build(
             schema.insert_rebuilt(entry);
         }
     }
+    append_bot_queues(bots, &running.names_after, &mut schema, &mut tables)?;
     let mut initial_rows = Vec::new();
     for exchange in exchange_plans {
         let number = running

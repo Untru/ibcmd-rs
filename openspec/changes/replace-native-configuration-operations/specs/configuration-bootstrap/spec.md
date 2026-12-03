@@ -50,6 +50,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** it initializes MobileVersions.dat with the planned generation
 - **AND** both platform profiles reproduce the independently measured cache semantics
 
+#### Scenario: Initial Bot queues
+
+- **GIVEN** an admitted first stage contains Bot descriptors with either predefined flag value and a represented picture reference
+- **WHEN** the planner validates the descriptors in the closed metadata graph
+- **THEN** it SHALL allocate one incoming-message queue per descriptor in native order, with its two unique indexes
+- **AND** the queue and the existing system Bots table SHALL remain empty on first publication
+- **AND** the registry and all schema/service rows SHALL match the native reference, including composed reference owners, enumeration, exchange plan and constant allocations
+- **AND** an unrepresented auxiliary asset SHALL be refused before publication.
+
 #### Scenario: Initial catalogs and documents
 
 - **GIVEN** a complete staged configuration containing admitted Catalog and Document objects

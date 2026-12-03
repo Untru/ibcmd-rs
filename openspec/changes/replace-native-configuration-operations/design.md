@@ -304,6 +304,16 @@ validate the whole content list before publication. An unmodeled location
 family or non-boolean storage is not silently dropped. InformationRegister
 resource stores need their independently measured physical contract.
 
+### Initial Bot queues
+
+The two supported profiles allocate one `EcsBotInQueue` relation per
+Bot descriptor irrespective of its predefined flag. The allocation follows
+catalog/document members and precedes exchange plan members and constants
+in composed controls. Its physical fields and two unique indexes use the
+shared schema lowering. No runtime Bot instance or message is seeded.
+The descriptor uses the closed reconstruction gate; its registry entry
+has no generated type or child records.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

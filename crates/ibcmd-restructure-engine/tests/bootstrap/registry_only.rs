@@ -151,6 +151,107 @@ fn append(configuration: &mut Vec<u8>, kind: &str, name: &str) {
         .into_bytes();
 }
 
+pub(super) fn extend_bots(
+    profile: BootstrapProfile,
+    source: &std::path::Path,
+    configuration: &mut Vec<u8>,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let platform = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native/Bots"
+    ));
+    for name in ["CovPredefined_false", "CovTemplate"] {
+        let file = format!("{name}.xml");
+        append(configuration, "Bot", name);
+        files.push((
+            source.join("Bots").join(&file),
+            Arc::new(std::fs::read(public.join(file)).unwrap()),
+        ));
+    }
+}
+
+#[test]
+fn bot_queues_are_allocated_for_each_descriptor_and_do_not_seed_instances() {
+    use ibcmd_restructure::service_cache::rows;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mixed in [false, true] {
+            let make = |bots| {
+                member_source_input(
+                    profile,
+                    false,
+                    mixed.then_some(1),
+                    mixed,
+                    MemberSource {
+                        bots,
+                        own_attributes: mixed,
+                        ..Default::default()
+                    },
+                )
+            };
+            let opts = BootstrapOptions {
+                profile,
+                ..options()
+            };
+            let baseline = plan(&make(false), &opts).unwrap();
+            let input = make(true);
+            let actual =
+                plan(&input, &opts).expect("Bot first apply must create its incoming queue");
+            let bot_ids = descriptor_names(&input, "Bot");
+            assert_eq!(bot_ids.len(), 2);
+            let queue_kind = "EcsBotInQueue";
+            let mut numbers = bot_ids
+                .iter()
+                .map(|id| actual.names.number_of(id, queue_kind).unwrap())
+                .collect::<Vec<_>>();
+            numbers.sort();
+            assert_eq!(numbers[0] + 1, numbers[1]);
+            let queues = actual
+                .created_tables
+                .iter()
+                .filter(|table| table.name.starts_with("_EcsBotInQueue"))
+                .collect::<Vec<_>>();
+            assert_eq!(queues.len(), 2);
+            assert_eq!(
+                actual.created_tables.len(),
+                baseline.created_tables.len() + 2
+            );
+            assert_eq!(actual.initial_rows, baseline.initial_rows);
+            for queue in queues {
+                assert_eq!(
+                    queue
+                        .columns
+                        .iter()
+                        .map(|col| col.name.to_ascii_lowercase())
+                        .collect::<Vec<_>>(),
+                    [
+                        "_messageid",
+                        "_position",
+                        "_recipientcode",
+                        "_expirationdate",
+                        "_processed",
+                        "_messageheader",
+                        "_messagebody"
+                    ]
+                );
+                assert_eq!(queue.indexes.len(), 2);
+                assert!(queue.indexes.iter().all(|idx| idx.unique));
+            }
+            let params = |p: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+                p.params
+                    .iter()
+                    .filter(|row| row.name.ends_with(".si") && row.name != rows::REGISTRY)
+                    .map(|r| (r.name.clone(), inflate(&r.bytes).unwrap()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(params(&actual), params(&baseline));
+        }
+    }
+}
+
 pub(super) fn extend_roles(
     profile: BootstrapProfile,
     source: &std::path::Path,

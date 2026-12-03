@@ -323,6 +323,7 @@ pub fn plan_with_clock(
     let mut enumerations = Vec::new();
     let mut exchange_plans = Vec::new();
     let mut scheduled_jobs = Vec::new();
+    let mut bots = Vec::new();
     let mut constants = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
@@ -406,6 +407,9 @@ pub fn plan_with_clock(
                     let verified = registry_only_headers
                         .remove(&object)
                         .context("registry-only owner lacks its verified descriptor")?;
+                    if kind == ibcmd_restructure::schema::bot_queue::KIND {
+                        bots.push(object.clone());
+                    }
                     if let Some(job) = verified.scheduled_job {
                         scheduled_jobs.push(job);
                     }
@@ -845,6 +849,7 @@ pub fn plan_with_clock(
             enumerations: &enumerations,
             exchange_plans: &exchange_plans,
             scheduled_jobs: &scheduled_jobs,
+            bots: &bots,
             constants: &constants,
             functional_options: &functional_options,
             configuration_uuid: &uuid,

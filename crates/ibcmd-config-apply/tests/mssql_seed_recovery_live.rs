@@ -369,10 +369,41 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let groups = plan
         .initial_rows()
         .iter()
-        .filter(|g| g.rows()[0].last() == Some(&InitialValue::ConstantRecordKey))
+        .filter(|g| {
+            g.rows().first().and_then(|row| row.last()) == Some(&InitialValue::ConstantRecordKey)
+        })
         .collect::<Vec<_>>();
     ensure!(!groups.is_empty());
     let prefix = format!("USE [{database}];");
+    let bot_queues = plan
+        .created_tables()
+        .iter()
+        .filter(|table| table.name.starts_with("_EcsBotInQueue"))
+        .collect::<Vec<_>>();
+    if let Ok(expected) = std::env::var("IBCMD_TEST_SQL_SEED_BOT_COUNT") {
+        ensure!(bot_queues.len() == expected.parse::<usize>()?);
+    }
+    let check_bot_queues = || -> Result<()> {
+        for queue in &bot_queues {
+            ensure!(
+                queue.name.strip_prefix("_EcsBotInQueue").is_some_and(
+                    |suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                )
+            );
+            ensure!(plan.initial_rows_for(&queue.name).is_none());
+            let result = client.query_rows(
+                &format!(
+                    "{prefix}SELECT CONVERT(varchar(20),COUNT(*)) FROM dbo.[{}]",
+                    queue.name
+                ),
+                &[],
+            )?;
+            ensure!(result.len() == 1 && result[0].text(0)? == "0");
+            let result = client.query_rows(&format!("{prefix}SELECT CONVERT(varchar(20),COUNT(*)) FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{}') AND is_unique=1",queue.name),&[])?;
+            ensure!(result.len() == 1 && result[0].text(0)? == "2");
+        }
+        Ok(())
+    };
     let tables = groups
         .iter()
         .map(|g| {
@@ -410,11 +441,13 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
         .context("sealed constant recovery artifact")?;
     let restore = fs::read_to_string(artifact.join("restore.sql"))?;
     let initial = rows()?;
+    check_bot_queues()?;
     let after = snapshot::mssql::read(client, &database)?.fingerprint()?;
     ensure!(
         mssql_config_apply::apply_staged_configuration(&sql, &options)?.nothing_to_apply
             && rows()? == initial
     );
+    check_bot_queues()?;
     let table = &tables[0];
     client.execute(&format!("{prefix}UPDATE {table} SET _RecordKey=0x32"), &[])?;
     ensure!(
@@ -428,8 +461,9 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     client.run_script(&restore, ScriptVariables::Refuse)?;
     ensure!(snapshot::mssql::read(client, &database)?.fingerprint()? == before);
     eprintln!(
-        "MSSQL constants: {} populated singleton relations, repeat and guarded exact recovery",
-        groups.len()
+        "MSSQL constants: {} populated singleton relations, {} empty Bot queues, repeat and guarded exact recovery",
+        groups.len(),
+        bot_queues.len()
     );
     Ok(())
 }

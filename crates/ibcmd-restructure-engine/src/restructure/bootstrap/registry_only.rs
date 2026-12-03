@@ -47,6 +47,7 @@ pub(super) fn admitted(kind: &str) -> bool {
             | WebSocketClientLayout::KIND
             | "XDTOPackage"
             | "PaletteColor"
+            | ibcmd_restructure::schema::bot_queue::KIND
     )
 }
 

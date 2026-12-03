@@ -607,6 +607,46 @@ fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&st
     ])
 }
 
+pub use ibcmd_schema::bot_queue;
+
+/// New empty incoming-message queue for a base-configuration Bot, with
+/// the native unique recipient/message and recipient/position indexes.
+pub fn bot_queue_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("Bot queue DBNames number is outside the native range");
+    }
+    let fields = bot_queue::FIELDS.iter().map(|(name, tag, a, b, nullable)| {
+        FieldEntry::new(name, *nullable, vec![TypeEntry::new(tag, *a, *b, "", 0)]).to_brace()
+    });
+    let indexes = bot_queue::INDEXES
+        .iter()
+        .map(|(name, clustered, fields)| declared_index_brace(name, true, *clustered, fields));
+    Ok(brace_list![
+        Brace::str(format!("{}{number}", bot_queue::TABLE_KIND)),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        Brace::List(
+            std::iter::once(Brace::atom(bot_queue::FIELDS.len()))
+                .chain(fields)
+                .collect()
+        ),
+        brace_list![Brace::num(0)],
+        Brace::List(
+            std::iter::once(Brace::atom(bot_queue::INDEXES.len()))
+                .chain(indexes)
+                .collect()
+        ),
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
 /// The native main table of an enumeration without data separators. The
 /// enum values are records, not additional fields or DBNames allocations.
 /// The common physical table lowering owns the implicit reference primary
