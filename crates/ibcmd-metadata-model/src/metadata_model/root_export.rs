@@ -25,6 +25,8 @@ use crate::metadata_model::export::{
 };
 use crate::metadata_model::xml::Element;
 
+pub use ibcmd_schema::configuration_root::UnsignedConfigurationFooter;
+
 /// The row taken apart: its identity, the seven sections' contained objects
 /// and slots, and the properties tuple.
 struct RootRow<'a> {
@@ -196,6 +198,37 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
         properties_header: properties_header
             .ok_or_else(|| anyhow!("the Configuration row has no properties header"))?,
     })
+}
+
+/// Split only a recognized Configuration descriptor envelope. The footer
+/// is deliberately returned unclassified, so callers can distinguish an
+/// unknown/signature-bearing footer from a row of an unrelated layout.
+pub fn configuration_descriptor_footer(row: &Brace) -> Option<(&[Brace], &Brace)> {
+    read_row(row).ok()?;
+    let (footer, prefix) = row.as_list()?.split_last()?;
+    Some((prefix, footer))
+}
+
+/// Read the exact unsigned footer shapes; accept no additional fields,
+/// nonempty string, quoted integer, or unmeasured stamp encoding.
+pub fn unsigned_configuration_footer(footer: &Brace) -> Option<UnsignedConfigurationFooter> {
+    let (header, stamp) = match footer.as_list()? {
+        [header] => (header, None),
+        [header, stamp] => {
+            let [value] = stamp.as_list()? else {
+                return None;
+            };
+            (header, Some(value.as_atom()?))
+        }
+        _ => return None,
+    };
+    let [tag, Brace::Str(first), Brace::Str(second)] = header.as_list()? else {
+        return None;
+    };
+    if !first.is_empty() || !second.is_empty() {
+        return None;
+    }
+    UnsignedConfigurationFooter::from_parts(tag.as_atom()?, stamp)
 }
 
 /// A Configuration row a later platform staged, in the `{68}` shape, whose

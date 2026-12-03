@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_schema::configuration_mobile::FUNCTIONALITIES;
+pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 
 use super::brace::{Brace, serialize_row};
 use super::xml::{Element, MetadataXml};
@@ -348,8 +349,8 @@ const SECTION_1: &[Slot] = &[
     slot("8657032e-7740-4e1d-a3ba-5dd6e8afb78f", "WebService"),
     slot("9cd510ce-abfc-11d4-9434-004095e12fc7", "Language"),
     Slot {
-        class_id: ibcmd_schema::websocket_client::WebSocketClientLayout::FAMILY_UUID,
-        kind: Some(ibcmd_schema::websocket_client::WebSocketClientLayout::KIND),
+        class_id: WebSocketClientLayout::FAMILY_UUID,
+        kind: Some(WebSocketClientLayout::KIND),
         since: SlotSince::V68,
     },
     slot("af547940-3268-434f-a3e7-e47d6d2638c3", "FunctionalOption"),
@@ -548,11 +549,10 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
         };
         row.push(brace_list![Brace::atom(section.class_id), body]);
     }
-    // Every Config-stored 8.3 row ends with the bare footer; a CF-built one
-    // and БСП 8.5's carry `{1,"",""},{<n>}` instead, a counter no source
-    // holds.
+    // XML has no native import stamp. Compile the shared bare unsigned
+    // descriptor footer; the native importer may attach a volatile stamp.
     row.push(brace_list![brace_list![
-        Brace::num(0),
+        Brace::atom(ibcmd_schema::configuration_root::UnsignedConfigurationFooter::BARE_TAG),
         Brace::str(""),
         Brace::str(""),
     ]]);
