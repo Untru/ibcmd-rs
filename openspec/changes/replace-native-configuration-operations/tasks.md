@@ -214,6 +214,10 @@ and `verify-change` / `review-change` to each integrated increment.
   passes both profiles, including unchanged data and malformed reference refusal.
   Native existing membership changes
   remain open in [the Role structural matrix](evidence/role-structural-oracle-plan-20261203.md).
+  [First/last Role audit](evidence/role-registry-first-last-20261203.md)
+  verifies exact first-state registry insert/remove reuse, complete reader
+  compatibility and a 30-case plan including genuine role-free and retained
+  absent-body preimages. Native existing application remains open.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)

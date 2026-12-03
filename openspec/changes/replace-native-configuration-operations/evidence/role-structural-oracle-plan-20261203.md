@@ -12,7 +12,7 @@ security-state transition. The historical external lab described in the
 report was not available for a complete raw before/stage/applied recheck.
 
 The independent initial Role controls on both selected profiles are complete
-and show empty, populated and default-Role variations, but none is an
+and show target-Role-free, populated and default-Role variations, but none is an
 existing-state add, removal, rename or assigned-user transition. The
 existing Rights-only witness changes the retained body, not membership.
 All six frozen initial snapshots contain zero rows in the three user tables,
@@ -38,7 +38,7 @@ follow-up reserve must be at least 20 GiB.
 
 | Native same-stage transition | Start | Only source change | Paths |
 | --- | --- | --- | ---: |
-| Add empty Role | Empty-role control | root member and new descriptor, no Rights sidecar | 2 |
+| Add empty Role | Empty-role control (retains scaffold Role) | root member and new descriptor, no Rights sidecar | 2 |
 | Add Role with rights | Empty-role control | root member, new descriptor and Rights body | 3 |
 | Remove nondefault Role | Rights-role control | remove root member, descriptor and body | 3 |
 | Rename existing Role | Rights-role control | root member/name and descriptor/body paths, same UUID and actual body | 5 |
@@ -47,6 +47,12 @@ follow-up reserve must be at least 20 GiB.
 | Assign default selection | Rights-role control | add only the DefaultRoles reference | 1 |
 | Rename default Role | Default-role control | root member, DefaultRoles reference and name/path rename, same UUID/body | 5 |
 | Remove optional Rights body | Rights-role control | remove only Rights.xml, retain declared Role | 1 |
+| Remove last Role | Target-Role-free control, one scaffold Role | remove scaffold root member and descriptor | 2 |
+| Remove all roles including default | Default-Role control, both roles | remove both root members/descriptors and target body/default reference | 4 |
+| Add first empty Role | Independent truly role-free control | root member and new descriptor | 2 |
+| Add first populated Role | Independent truly role-free control | root member, descriptor and Rights | 3 |
+| Add first default populated Role | Independent truly role-free control | root member, descriptor and Rights plus DefaultRoles in root | 3 |
+| Add Rights to a retained empty Role | Target-Role-free control, scaffold Role with no physical body | add only its Rights.xml | 1 |
 
 Each case is repeated independently on 8.3.27.2214 and 8.5.1.1529. The
 native before application, actual ConfigSave stage, applied result and
@@ -72,7 +78,12 @@ disposable test scratch and removed on exit. No native command or lab
 write was performed. The existing empty-to-populated Rights-body transition
 can additionally use the future successful add-empty native postimage as
 its own frozen before state; it is not assumed from the first-publication
-empty-role-free control.
+target-Role-free control. The later [first/last Role audit](role-registry-first-last-20261203.md)
+establishes that this initial control has one other declared Role and an
+absent physical Rights body for it. The final 15-case plan on each profile
+(30 in total) covers real role-free before states, last-class removal and
+addition of an optional body to this retained empty Role without needing
+an unmeasured intermediate before state.
 
 ## Current own File structural blockers
 

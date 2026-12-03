@@ -48,6 +48,38 @@ unrecognized stored list envelopes SHALL be refused before publication.
 - **WHEN** the edited default role list is compiled
 - **THEN** compilation SHALL fail before publishing the prepared image
 
+### Requirement: Existing Role lifecycle preserves membership and security state
+
+The existing-publication planner SHALL support Role additions, removals,
+renames, default reference changes, and addition or removal of their
+optional Rights bodies. It SHALL distinguish an absent optional body with
+no active version entry from a missing body whose active version is
+declared; the latter is an invalid preimage. It SHALL derive the exact
+native registry class and record transition for first and last Role class
+membership, preserve unrelated record identities and application rows, and
+apply the measured assigned-user and security-service transitions rather
+than treating Role metadata as harmless opaque copy rows.
+
+#### Scenario: A retained empty Role acquires a body
+
+- **GIVEN** a declared active Role with no physical Rights body and no active body version
+- **WHEN** a valid target-bound Rights body is staged for the retained owner
+- **THEN** body classification SHALL bind its verified absence and effective target graph
+- **AND** active publication SHALL use the corresponding native-measured body and security lifecycle
+
+#### Scenario: The first Role is added or the last Role removed
+
+- **GIVEN** a measured old registry and complete root membership, including a genuinely role-free generation or a generation with its last declared Role
+- **WHEN** exclusive apply stages the first or last Role lifecycle
+- **THEN** the active registry class inventory, kind ranks, records, default references and user security relations SHALL match the native transition
+- **AND** unrelated records, rows, data and recovery SHALL be preserved on each supported backend and runtime
+
+#### Scenario: A missing active Rights preimage was declared
+
+- **GIVEN** the active versions inventory names a Rights body whose physical row is absent
+- **WHEN** an edited Rights body is classified
+- **THEN** the planner SHALL refuse this inconsistent preimage before publication
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

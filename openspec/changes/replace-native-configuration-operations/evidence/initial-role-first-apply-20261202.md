@@ -5,7 +5,8 @@ family on the previously integrated planner. Red log SHA-256
 `90D22090CC242AF71128B15F52C1F438C70D26A777B59CE875B0535DF1E3185E`.
 The prior six independent native measurements (empty, populated and default
 role × 8.3.27.2214 and 8.5.1.1529) show that only the registry SI changes
-relative to its Role-free matched control. The optional Rights row is retained
+relative to its target-Role-free matched control (it retains another Role,
+as established in the subsequent first/last-class audit). The optional Rights row is retained
 as staged, not derived or rewritten by apply.
 
 The existing codec is shared from compiler-families without changing its

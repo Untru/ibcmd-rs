@@ -16,12 +16,24 @@ import subprocess
 import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
 
 
 PROFILES = ('8.3.27.2214', '8.5.1.1529')
+GIB = 1024**3
+MIB = 1024**2
+FILE_RESERVE = 15 * GIB
 CONTROL_MANIFEST = 'ffe301d03a7b96cc4fae7baf14b7f43cbb329142929a3c5f39b4fd5fa8668b02'
 ROLE = 'CovObjectRights'
 RENAMED = 'RoleLifecycleRenamed'
+SCAFFOLD_ROLE = 'CovTemplate'
+FIRST_ROLE_CONTROLS = {
+    PROFILES[0]: ('initial-nonpersistent-roles-all-e0fd606aee', '82725a62dc6c79118e2ab972aa68ff893a2592dd640e20bf416441d9e6222dd4'),
+    PROFILES[1]: ('initial-nonpersistent-roles-all-69fdb96785', '8be74114ce30c231482101839adf7a3d3f119c66648369a8d1fa981c83e957c8'),
+}
+FIRST_CASES = ('add-first-empty', 'add-first-rights', 'add-first-default')
+LAST_CASES = ('remove-last-role', 'remove-all-roles')
+RETAINED_BODY_CASE = 'add-body-to-retained-role'
 CASES = (
     ('add-empty', 'empty-role', 'rights-role'),
     ('add-rights', 'empty-role', 'rights-role'),
@@ -32,6 +44,8 @@ CASES = (
     ('set-default', 'rights-role', 'default-role'),
     ('rename-default', 'default-role', 'default-role'),
     ('remove-rights-body', 'rights-role', 'rights-role'),
+    ('remove-last-role', 'empty-role', 'empty-role'),
+    ('remove-all-roles', 'default-role', 'default-role'),
 )
 
 
@@ -49,6 +63,33 @@ def reserve(root, backend='file'):
     minimum = 15 if backend == 'file' else 20
     if shutil.disk_usage(root).free < minimum * 1024**3:
         raise RuntimeError(f'{backend}: free lab reserve below {minimum} GiB')
+
+
+def estimated_peak(root, plans):
+    """Conservative preflight, not a product size or actual peak ceiling."""
+    retained = 0
+    transient = 0
+    for _, _, old, new, _, _, donor in plans:
+        folders = {old, new}
+        if donor is not None:
+            folders.add(donor[0])
+        db = max((folder / 'applied.1CD').stat().st_size for folder in folders)
+        rows = max((folder / 'applied-rows.json').stat().st_size for folder in folders)
+        sources = sum(sum(path.stat().st_size for path in (folder / 'source').rglob('*') if path.is_file()) for folder in folders)
+        # Base, four retained database snapshots, possible native backup,
+        # source/before/after exports, snapshot JSON and log allowance.
+        retained += 8 * db + 4 * rows + 3 * sources + 8 * MIB
+        transient = max(transient, 4 * db + 2 * rows + 2 * sources)
+    # Only one fresh native cache is live at a time. Keep an allowance above
+    # the observed previous sub-GiB native rebuild caches, and recheck the
+    # real reserve before every invocation.
+    cache = 2 * GIB
+    total = retained + transient + cache
+    free = shutil.disk_usage(root).free
+    return {'free_bytes': free, 'reserve_bytes': FILE_RESERVE, 'retained_allowance_bytes': retained,
+            'serial_temporary_allowance_bytes': transient, 'serial_native_cache_allowance_bytes': cache,
+            'estimated_peak_bytes': total, 'margin_bytes': free - FILE_RESERVE - total,
+            'eligible': free >= FILE_RESERVE + total}
 
 
 def control(root, manifest, profile, mode):
@@ -73,7 +114,78 @@ def rename_reference(case, relative, data, old, new):
     return data
 
 
-def planned_source(case, target, target_entry):
+def root_members(source):
+    ns = '{http://v8.1c.ru/8.3/MDClasses}'
+    root = ET.parse(source / 'Configuration.xml').getroot().find(ns + 'Configuration')
+    assert root is not None
+    return root.find(ns + 'ChildObjects')
+
+
+def first_role_root(case, target, donor):
+    assert case in FIRST_CASES
+    source = target / 'source'
+    role_source = donor / 'source'
+    members = root_members(source)
+    assert members is not None
+    ns = '{http://v8.1c.ru/8.3/MDClasses}'
+    assert not any(x.tag == ns + 'Role' for x in members)
+    assert sum(x.tag == ns + 'Catalog' and x.text == SCAFFOLD_ROLE for x in members) == 1
+    role = ET.parse(role_source / f'Roles/{ROLE}.xml').getroot().find(ns + 'Role')
+    assert role is not None and role.find(ns + 'Properties').find(ns + 'Name').text == ROLE
+    role_id = str(uuid.UUID(role.attrib['uuid']))
+    # This is a fresh owner in the entire closed source, not an adopted or
+    # unrelated descriptor reusing the fixture's identity.
+    for path in source.rglob('*.xml'):
+        meta = ET.parse(path).getroot()
+        if meta.tag == ns + 'MetaDataObject':
+            assert all(str(uuid.UUID(x.attrib['uuid'])) != role_id for x in meta if 'uuid' in x.attrib)
+    rights = ET.parse(role_source / f'Roles/{ROLE}/Ext/Rights.xml').getroot()
+    rights_ns = '{http://v8.1c.ru/8.2/roles}'
+    assert {obj.find(rights_ns + 'name').text for obj in rights.findall(rights_ns + 'object')} == {f'Catalog.{SCAFFOLD_ROLE}'}
+    data = (source / 'Configuration.xml').read_bytes()
+    data = replace_bytes_once(data, b'</ChildObjects>', f'<Role>{ROLE}</Role></ChildObjects>'.encode())
+    if case == 'add-first-default':
+        data = replace_bytes_once(data, b'<DefaultRoles/>', f'<DefaultRoles><xr:Item xsi:type="xr:MDObjectRef">Role.{ROLE}</xr:Item></DefaultRoles>'.encode())
+    return data
+
+
+def last_role_root(case, target):
+    assert case in LAST_CASES
+    source = target / 'source'
+    members = root_members(source)
+    ns = '{http://v8.1c.ru/8.3/MDClasses}'
+    roles = {x.text for x in members if x.tag == ns + 'Role'}
+    expected = {SCAFFOLD_ROLE} if case == 'remove-last-role' else {SCAFFOLD_ROLE, ROLE}
+    assert roles == expected
+    data = (source / 'Configuration.xml').read_bytes()
+    for role in sorted(roles):
+        data = replace_bytes_once(data, f'<Role>{role}</Role>'.encode(), b'')
+    if case == 'remove-all-roles':
+        data = replace_bytes_once(data, f'<DefaultRoles><xr:Item xsi:type="xr:MDObjectRef">Role.{ROLE}</xr:Item></DefaultRoles>'.encode(), b'<DefaultRoles/>')
+    return data, roles
+
+
+def retained_empty_role_body(target, donor):
+    ns = '{http://v8.1c.ru/8.3/MDClasses}'
+    source = target / 'source'
+    members = root_members(source)
+    assert [x.text for x in members if x.tag == ns + 'Role'] == [SCAFFOLD_ROLE]
+    assert sum(x.tag == ns + 'Catalog' and x.text == SCAFFOLD_ROLE for x in members) == 1
+    role = ET.parse(source / f'Roles/{SCAFFOLD_ROLE}.xml').getroot().find(ns + 'Role')
+    owner = str(uuid.UUID(role.attrib['uuid']))
+    rows = json.loads((target / 'applied-rows.json').read_bytes())['services']['CONFIG']
+    assert any(row['name'].lower() == owner for row in rows)
+    assert not any(row['name'].lower() == owner + '.0' for row in rows)
+    relative = f'Roles/{SCAFFOLD_ROLE}/Ext/Rights.xml'
+    assert not (source / relative).exists()
+    data = (donor / 'source' / f'Roles/{ROLE}/Ext/Rights.xml').read_bytes()
+    rights_ns = '{http://v8.1c.ru/8.2/roles}'
+    rights = ET.fromstring(data)
+    assert {obj.find(rights_ns + 'name').text for obj in rights.findall(rights_ns + 'object')} == {f'Catalog.{SCAFFOLD_ROLE}'}
+    return relative, data
+
+
+def planned_source(case, target, target_entry, role_donor=None):
     """Validate the exact future source edits without creating directories."""
     expected = dict(target_entry['source'])
     if case in ('add-empty', 'remove-rights-body'):
@@ -87,17 +199,42 @@ def planned_source(case, target, target_entry):
             expected.pop(path)
             expected[renamed] = hashlib.sha256(rename_reference(case, path, data, marker.encode(), replacement.encode())).hexdigest()
         expected[f'Roles/{RENAMED}/Ext/Rights.xml'] = expected.pop(f'Roles/{ROLE}/Ext/Rights.xml')
+    elif case in FIRST_CASES:
+        donor, donor_entry = role_donor
+        expected['Configuration.xml'] = hashlib.sha256(first_role_root(case, target, donor)).hexdigest()
+        descriptor = f'Roles/{ROLE}.xml'
+        assert descriptor not in expected
+        expected[descriptor] = donor_entry['source'][descriptor]
+        if case != 'add-first-empty':
+            rights = f'Roles/{ROLE}/Ext/Rights.xml'
+            assert rights not in expected
+            expected[rights] = donor_entry['source'][rights]
+    elif case in LAST_CASES:
+        data, roles = last_role_root(case, target)
+        expected['Configuration.xml'] = hashlib.sha256(data).hexdigest()
+        for role in roles:
+            assert expected.pop(f'Roles/{role}.xml')
+            for path in list(expected):
+                if path.startswith(f'Roles/{role}/'):
+                    assert path == f'Roles/{ROLE}/Ext/Rights.xml'
+                    expected.pop(path)
+    elif case == RETAINED_BODY_CASE:
+        donor, donor_entry = role_donor
+        relative, data = retained_empty_role_body(target, donor)
+        assert relative not in expected
+        expected[relative] = hashlib.sha256(data).hexdigest()
+        assert expected[relative] == donor_entry['source'][f'Roles/{ROLE}/Ext/Rights.xml']
     return expected
 
 
 def source_delta(before, expected):
     changed = sorted(k for k in before.keys() | expected.keys() if before.get(k) != expected.get(k))
-    allowed = {'Configuration.xml', f'Roles/{ROLE}.xml', f'Roles/{ROLE}/Ext/Rights.xml', f'Roles/{RENAMED}.xml', f'Roles/{RENAMED}/Ext/Rights.xml'}
+    allowed = {'Configuration.xml', f'Roles/{ROLE}.xml', f'Roles/{ROLE}/Ext/Rights.xml', f'Roles/{RENAMED}.xml', f'Roles/{RENAMED}/Ext/Rights.xml', f'Roles/{SCAFFOLD_ROLE}.xml', f'Roles/{SCAFFOLD_ROLE}/Ext/Rights.xml'}
     assert changed and set(changed) <= allowed, changed
     return changed
 
 
-def prepare_source(case, target, source):
+def prepare_source(case, target, source, role_donor=None):
     shutil.copytree(target / 'source', source)
     if case in ('add-empty', 'remove-rights-body'):
         # Keep the Role descriptor/member and omit its optional rights
@@ -110,6 +247,28 @@ def prepare_source(case, target, source):
         descriptor.write_bytes(rename_reference(case, f'Roles/{ROLE}.xml', descriptor.read_bytes(), f'<Name>{ROLE}</Name>'.encode(), f'<Name>{RENAMED}</Name>'.encode()))
         descriptor.rename(source / f'Roles/{RENAMED}.xml')
         (source / 'Roles' / ROLE).rename(source / 'Roles' / RENAMED)
+    elif case in FIRST_CASES:
+        donor, _ = role_donor
+        (source / 'Configuration.xml').write_bytes(first_role_root(case, target, donor))
+        role_root = source / 'Roles'
+        role_root.mkdir(exist_ok=True)
+        shutil.copyfile(donor / 'source' / f'Roles/{ROLE}.xml', role_root / f'{ROLE}.xml')
+        if case != 'add-first-empty':
+            rights = role_root / ROLE / 'Ext' / 'Rights.xml'
+            rights.parent.mkdir(parents=True)
+            shutil.copyfile(donor / 'source' / f'Roles/{ROLE}/Ext/Rights.xml', rights)
+    elif case in LAST_CASES:
+        data, roles = last_role_root(case, target)
+        (source / 'Configuration.xml').write_bytes(data)
+        for role in roles:
+            (source / f'Roles/{role}.xml').unlink()
+        if case == 'remove-all-roles':
+            (source / f'Roles/{ROLE}/Ext/Rights.xml').unlink()
+    elif case == RETAINED_BODY_CASE:
+        relative, data = retained_empty_role_body(target, role_donor[0])
+        path = source / relative
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
 
 
 def security_census(snapshot):
@@ -126,7 +285,7 @@ def security_census(snapshot):
     return result
 
 
-def run_case(root, cache, native, reader, profile, case, before, target, before_entry, target_entry, record, save):
+def run_case(root, cache, native, reader, profile, case, before, target, before_entry, target_entry, donor, record, save):
     reserve(root)
     work = root / profile / case
     work.mkdir(parents=True)
@@ -136,9 +295,9 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     shutil.copyfile(before / 'applied.1CD', db)
     assert sha(db) == before_entry['applied_sha256']
     source = work / 'source'
-    prepare_source(case, target, source)
+    prepare_source(case, target, source, donor)
     source_hashes = tree(source)
-    assert source_hashes == planned_source(case, target, target_entry)
+    assert source_hashes == planned_source(case, target, target_entry, donor)
     changed = source_delta(before_entry['source'], source_hashes)
     record.update({'profile': profile, 'case': case, 'source_hashes': source_hashes, 'changed_source_paths': changed, 'native_input_sha256': sha(db), 'steps': []})
     save()
@@ -182,6 +341,9 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     snapshot('repeat')
     assert sha(before / 'applied.1CD') == before_entry['applied_sha256']
     assert tree(before / 'source') == before_entry['source'] and tree(target / 'source') == target_entry['source']
+    if donor is not None:
+        folder, entry = donor
+        assert sha(folder / 'applied.1CD') == entry['applied_sha256'] and tree(folder / 'source') == entry['source']
     assert tree(source) == source_hashes
     record['success'] = True
     save()
@@ -214,14 +376,33 @@ def main():
             new, new_entry = control(controls, manifest, profile, target_mode)
             changed = source_delta(old_entry['source'], planned_source(case, new, new_entry))
             print(profile, case, len(changed), 'controlled source paths')
-            plans.append((profile, case, old, new, old_entry, new_entry))
+            plans.append((profile, case, old, new, old_entry, new_entry, None))
+        first_folder, first_manifest_sha = FIRST_ROLE_CONTROLS[profile]
+        first_root = (lab / first_folder).resolve(strict=True)
+        assert first_root.is_relative_to(lab)
+        first_manifest = first_root / 'manifest.json'
+        assert sha(first_manifest) == first_manifest_sha
+        old, old_entry = control(first_root, json.loads(first_manifest.read_bytes()), profile, 'roles-all')
+        donor = control(controls, manifest, profile, 'rights-role')
+        for case in FIRST_CASES:
+            changed = source_delta(old_entry['source'], planned_source(case, old, old_entry, donor))
+            print(profile, case, len(changed), 'controlled source paths')
+            plans.append((profile, case, old, old, old_entry, old_entry, donor))
+        old, old_entry = control(controls, manifest, profile, 'empty-role')
+        changed = source_delta(old_entry['source'], planned_source(RETAINED_BODY_CASE, old, old_entry, donor))
+        print(profile, RETAINED_BODY_CASE, len(changed), 'controlled source paths')
+        plans.append((profile, RETAINED_BODY_CASE, old, old, old_entry, old_entry, donor))
     print('Validated controls; planned native existing stages:', len(plans), 'File reserve 15 GiB; SQL follow-up reserve 20 GiB')
+    disk = estimated_peak(lab, plans)
+    print(json.dumps(disk, indent=2))
     if not args.execute:
         return
+    if not disk['eligible']:
+        raise RuntimeError('F: reserve plus conservative planned native peak is insufficient; no run directory created')
     reserve(lab)
     root = lab / ('native-existing-role-lifecycle-' + uuid.uuid4().hex)
     root.mkdir()
-    receipt = {'control_manifest_sha256': CONTROL_MANIFEST, 'reader_sha256': sha(reader), 'native_sha256': {p: sha(exe) for p, exe in executables.items()}, 'cases': []}
+    receipt = {'control_manifest_sha256': CONTROL_MANIFEST, 'first_role_control_manifests': {p: pair[1] for p, pair in FIRST_ROLE_CONTROLS.items()}, 'reader_sha256': sha(reader), 'native_sha256': {p: sha(exe) for p, exe in executables.items()}, 'preflight': disk, 'cases': []}
 
     def save():
         (root / 'manifest.json').write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding='utf8')
@@ -230,12 +411,12 @@ def main():
     # lab cache. Retain all source/snapshot/log evidence even on a refusal.
     for profile in PROFILES:
         with tempfile.TemporaryDirectory(prefix='role-native-cache-', dir=root) as cache:
-            for p, case, old, new, old_entry, new_entry in plans:
+            for p, case, old, new, old_entry, new_entry, donor in plans:
                 if p != profile:
                     continue
                 record = {}
                 receipt['cases'].append(record)
-                run_case(root, Path(cache), executables[p], reader, p, case, old, new, old_entry, new_entry, record, save)
+                run_case(root, Path(cache), executables[p], reader, p, case, old, new, old_entry, new_entry, donor, record, save)
     receipt['complete'] = True
     save()
     print('Manifest', root / 'manifest.json', sha(root / 'manifest.json'))
