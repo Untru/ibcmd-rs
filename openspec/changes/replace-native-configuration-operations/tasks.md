@@ -238,6 +238,12 @@ and `verify-change` / `review-change` to each integrated increment.
   publication on both exact File profiles; the native existing reference,
   PostgreSQL live execution and MSSQL admission remain open. The expanded
   native lifecycle plan also includes the retained event edit.
+  [SQL projection and sealed File replay](evidence/retained-registry-sql-projection-20261204.md)
+  binds the common retained-leaf transition to the MSSQL complete snapshot
+  and ordinary cache epoch, checks PostgreSQL locked-context planning,
+  and confirms 15/19 strict File cases on a sealed build. Native/live SQL
+  publication, exact 1529 SQL capability declaration, and the two unresolved
+  property families remain open.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)

@@ -32,3 +32,7 @@ pub use ibcmd_metadata_model::brace_list;
 // The scratch-path guard of the moved unit tests; a copy of `ibcmd-filedb`'s.
 #[cfg(test)]
 mod test_scratch;
+
+#[cfg(test)]
+#[path = "../tests/support/styles.rs"]
+mod style_fixture;

@@ -30,6 +30,7 @@ pub mod errors;
 mod existing_catalog;
 mod existing_eds;
 mod existing_help;
+mod existing_registry_leaf;
 mod first;
 pub mod gate;
 pub mod model;
@@ -74,6 +75,7 @@ enum LimitedExistingScope {
     Catalog(existing_catalog::ExistingCatalog),
     Eds(Box<crate::apply_check::Verdict>),
     Help(Box<crate::apply_check::Verdict>),
+    RegistryLeaf,
     HelpFold,
     Identical,
 }
@@ -1084,6 +1086,11 @@ pub fn plan_with_gate(
             .or_else(|_| {
                 options
                     .platform_profile
+                    .require_existing_registry_leaf_apply_supported()
+            })
+            .or_else(|_| {
+                options
+                    .platform_profile
                     .require_identical_stage_apply_supported()
             })?;
     }
@@ -1523,6 +1530,38 @@ pub fn plan_with_gate(
         }
     }
 
+    let bootstrap_profile = match options.platform_profile {
+        MssqlNativePlatformProfile::Platform8_5_1_1150
+        | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+        }
+        _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
+    };
+    let registry_possible = matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    ) && identical_generation.is_none()
+        && !has_change_registrations
+        && config_marker.is_none()
+        && params_marker.is_none()
+        && history.generations.is_empty()
+        && special.is_empty()
+        && removals.is_empty()
+        && new.is_empty()
+        && !judged_deleted
+        && dropped_rows.is_empty()
+        && consumed
+            .iter()
+            .all(|name| name == configuration_rows::DELETED);
+    let mut registry_leaf = if !limited_existing
+        && registry_possible
+        && existing_registry_leaf::candidate(client, database, &staged, &active)?
+    {
+        existing_registry_leaf::plan(client, database, bootstrap_profile, &staged, &active)?
+    } else {
+        None
+    };
     let limited_scope = if limited_existing && identical_generation.is_some() {
         options
             .platform_profile
@@ -1571,26 +1610,47 @@ pub fn plan_with_gate(
             database,
             xml_version_of(options.platform_profile),
         )?;
-        let catalog = options
-            .platform_profile
-            .require_existing_catalog_apply_supported()
-            .and_then(|()| existing_catalog::admit(&check, &staged, &active, &consumed));
-        match catalog {
-            Ok(scope) => Some(LimitedExistingScope::Catalog(scope)),
-            Err(_) if existing_eds::candidate(&check) => {
-                options
-                    .platform_profile
-                    .require_existing_eds_apply_supported()?;
-                Some(LimitedExistingScope::Eds(Box::new(check)))
-            }
-            Err(catalog_error) => {
-                options
-                    .platform_profile
-                    .require_existing_help_apply_supported()
-                    .with_context(|| {
-                        format!("existing Catalog admission refused: {catalog_error:#}")
-                    })?;
-                Some(LimitedExistingScope::Help(Box::new(check)))
+        if crate::portable::retained_leaf_candidate(&check) {
+            options
+                .platform_profile
+                .require_existing_registry_leaf_apply_supported()?;
+            anyhow::ensure!(
+                registry_possible,
+                "retained root leaf requires an ordinary exclusive stage"
+            );
+            registry_leaf = Some(
+                existing_registry_leaf::plan(
+                    client,
+                    database,
+                    bootstrap_profile,
+                    &staged,
+                    &active,
+                )?
+                .context("exact-build retained root leaf scope was not proved")?,
+            );
+            Some(LimitedExistingScope::RegistryLeaf)
+        } else {
+            let catalog = options
+                .platform_profile
+                .require_existing_catalog_apply_supported()
+                .and_then(|()| existing_catalog::admit(&check, &staged, &active, &consumed));
+            match catalog {
+                Ok(scope) => Some(LimitedExistingScope::Catalog(scope)),
+                Err(_) if existing_eds::candidate(&check) => {
+                    options
+                        .platform_profile
+                        .require_existing_eds_apply_supported()?;
+                    Some(LimitedExistingScope::Eds(Box::new(check)))
+                }
+                Err(catalog_error) => {
+                    options
+                        .platform_profile
+                        .require_existing_help_apply_supported()
+                        .with_context(|| {
+                            format!("existing Catalog admission refused: {catalog_error:#}")
+                        })?;
+                    Some(LimitedExistingScope::Help(Box::new(check)))
+                }
             }
         }
     } else {
@@ -1598,13 +1658,18 @@ pub fn plan_with_gate(
     };
 
     // The structural gate.
-    // The owners' descriptors that differ from the active ones by references only: to the new objects
-    // and from the removed ones. The names the apply deletes itself (the removed objects' rows and the
+    // Owners proved to differ by references to new/removed objects, or by
+    // the exact complete retained leaf projection above. The names the apply deletes itself (the removed objects' rows and the
     // rows of a dynamic update) are not for a gate that judges the list to look at.
     let accepted_owners: std::collections::HashSet<String> = new
         .owners
         .iter()
         .chain(removals.owners.iter())
+        .chain(
+            registry_leaf
+                .iter()
+                .flat_map(|proof| proof.descriptors.iter()),
+        )
         .cloned()
         .collect();
     let removed_names: std::collections::HashSet<String> = removals
@@ -1628,6 +1693,10 @@ pub fn plan_with_gate(
     // A gate that lets a restructuring through hands over the structure work: T-SQL for this
     // transaction and the cache rows it makes stale (docs/apply/own-apply.md, "Restructuring").
     let structure = structural_gate.take_structure();
+    anyhow::ensure!(
+        registry_leaf.is_none() || structure.is_none(),
+        "retained root leaf scope cannot mix structural work"
+    );
     let eds_service_required = verdict.requires_eds_service_projection;
     if eds_service_required {
         anyhow::ensure!(
@@ -1655,6 +1724,7 @@ pub fn plan_with_gate(
                 | LimitedExistingScope::Eds(_)
                 | LimitedExistingScope::Identical
                 | LimitedExistingScope::Help(_)
+                | LimitedExistingScope::RegistryLeaf
                 | LimitedExistingScope::HelpFold => structure.is_none(),
                 LimitedExistingScope::Catalog(
                     existing_catalog::ExistingCatalog::AddOwnAttributes,
@@ -1767,9 +1837,11 @@ pub fn plan_with_gate(
         })
         .map(|row| row.name.clone())
         .collect();
-    let mut synonym_records = 0usize;
+    let mut synonym_records = registry_leaf
+        .as_ref()
+        .map_or(0, |proof| proof.header_changes);
     let synonyms_started = Instant::now();
-    if identical_generation.is_none() && !staged_descriptors.is_empty() {
+    if registry_leaf.is_none() && identical_generation.is_none() && !staged_descriptors.is_empty() {
         let synonym_error = |error: anyhow::Error| {
             anyhow::Error::from(NeedsNativeApply::apply(format!(
                 "the object registry cannot be edited for the changed synonyms: {error:#}; run the native `ibcmd infobase config apply`"
@@ -1796,13 +1868,6 @@ pub fn plan_with_gate(
         && removals.rows.is_empty()
         && new.is_empty()
         && created.is_empty();
-    let bootstrap_profile = match options.platform_profile {
-        MssqlNativePlatformProfile::Platform8_5_1_1150
-        | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
-            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
-        }
-        _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
-    };
     let mut help = if let Some(body_name) = help_fold_body {
         anyhow::ensure!(
             structure.is_none() && removals.rows.is_empty() && new.is_empty() && created.is_empty(),
@@ -1841,23 +1906,27 @@ pub fn plan_with_gate(
             &staged_versions,
             bootstrap_profile,
             &mut params_rewrites,
-            match &limited_scope {
-                Some(LimitedExistingScope::Help(check)) => Some(
-                    existing_help::OrdinaryScope::Help(existing_help::ScopedAdmission {
-                        check,
-                        staged: &staged,
-                        active: &active,
-                    }),
-                ),
-                Some(LimitedExistingScope::Eds(check)) => Some(existing_help::OrdinaryScope::Eds(
-                    existing_eds::ScopedAdmission {
-                        check,
-                        staged: &staged,
-                        active: &active,
-                        consumed: &consumed,
-                    },
-                )),
-                _ => None,
+            if let Some(proof) = &registry_leaf {
+                Some(existing_help::OrdinaryScope::RegistryLeaf(proof))
+            } else {
+                match &limited_scope {
+                    Some(LimitedExistingScope::Help(check)) => Some(
+                        existing_help::OrdinaryScope::Help(existing_help::ScopedAdmission {
+                            check,
+                            staged: &staged,
+                            active: &active,
+                        }),
+                    ),
+                    Some(LimitedExistingScope::Eds(check)) => Some(
+                        existing_help::OrdinaryScope::Eds(existing_eds::ScopedAdmission {
+                            check,
+                            staged: &staged,
+                            active: &active,
+                            consumed: &consumed,
+                        }),
+                    ),
+                    _ => None,
+                }
             },
             &staged,
         )
@@ -1868,10 +1937,14 @@ pub fn plan_with_gate(
     } else {
         let help_scope = matches!(
             limited_scope,
-            Some(LimitedExistingScope::Help(_) | LimitedExistingScope::Eds(_))
+            Some(
+                LimitedExistingScope::Help(_)
+                    | LimitedExistingScope::Eds(_)
+                    | LimitedExistingScope::RegistryLeaf
+            )
         );
         anyhow::ensure!(
-            !help_scope,
+            !help_scope && registry_leaf.is_none(),
             "exact 1529 Help admission requires ordinary exclusive publication"
         );
         existing_help::HelpPublication::default()

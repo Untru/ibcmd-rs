@@ -245,16 +245,33 @@ impl PhysicalContext {
         }
         let registered = usize::try_from(physical::row_count(connection, "_extensionsinfo")?)?;
         let mut extension_tables = BTreeSet::new();
-        for state in source.schema_storage.iter().filter(|state| state.id == 1) {
-            let schema = ibcmd_restructure::schema::DbSchema::parse(&state.current_schema)?;
-            for index in 0..schema.len() {
-                extension_tables.insert(schema.view(index)?.name().to_owned());
+        let mut schema_busy = None;
+        for state in source.schema_storage.iter().filter(|state| state.id != 0) {
+            if state.id == 1 {
+                let schema = ibcmd_restructure::schema::DbSchema::parse(&state.current_schema)?;
+                for index in 0..schema.len() {
+                    extension_tables.insert(schema.view(index)?.name().to_owned());
+                }
+            } else {
+                schema_busy = Some(format!(
+                    "PostgreSQL extension schema role {} is not classified",
+                    state.id
+                ));
             }
+        }
+        if registered == 0
+            && (physical::row_count(connection, "_extensionsrestruct")? != 0
+                || physical::row_count(connection, "_extensionsrestructngs")? != 0
+                || !extension_tables.is_empty())
+        {
+            schema_busy =
+                Some("PostgreSQL has orphan extension schema or restructuring state".into());
         }
         let extensions = crate::restructure::extensions::ExtensionInputs {
             registered,
             adoptions_read: registered == 0,
             tables: extension_tables,
+            schema_busy,
             ..Default::default()
         };
         let facts = crate::portable::StructuralFacts::verified(

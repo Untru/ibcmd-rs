@@ -34,6 +34,11 @@ pub const CAPABILITY_CONFIG_APPLY_EXISTING_HELP: &str = "mssql.config.apply.exis
 /// Retained EDS root Comment and hidden DimensionTable identity regeneration.
 /// Declare only after the independent native MSSQL same-stage proof.
 pub const CAPABILITY_CONFIG_APPLY_EXISTING_EDS: &str = "mssql.config.apply.existing-eds";
+/// Existing retained registry-only descriptors, subject to the full bound
+/// ordinary service projection. Exact-build-only profiles declare this
+/// separately after the corresponding native SQL same-stage comparison.
+pub const CAPABILITY_CONFIG_APPLY_EXISTING_REGISTRY_LEAF: &str =
+    "mssql.config.apply.existing-registry-leaf";
 pub const CAPABILITY_CONFIG_APPLY_IDENTICAL_STAGE: &str = "mssql.config.apply.identical-stage";
 /// The dynamic (online) `config apply` of the drop-in (`--dynamic=force`): a small delta stage
 /// published as a generation while sessions are connected, with the writes the platform's own
@@ -133,6 +138,10 @@ impl MssqlNativePlatformProfile {
 
     pub fn require_existing_eds_apply_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_EDS)
+    }
+
+    pub fn require_existing_registry_leaf_apply_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_REGISTRY_LEAF)
     }
 
     /// Separate full-stage header promotion is not an unrestricted existing
@@ -1862,6 +1871,12 @@ esac
         initial.require_existing_catalog_apply_supported().unwrap();
         initial.require_existing_help_apply_supported().unwrap();
         initial.require_dynamic_help_apply_supported().unwrap();
+        assert!(
+            initial
+                .require_existing_registry_leaf_apply_supported()
+                .is_err(),
+            "File-only evidence must not declare a new exact SQL capability"
+        );
         assert!(
             initial.require_identical_stage_apply_supported().is_err(),
             "the native File identical-stage oracle must not declare a SQL capability"

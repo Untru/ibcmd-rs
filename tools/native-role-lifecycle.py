@@ -447,6 +447,8 @@ def main():
     parser.add_argument('--native85', type=Path, required=True)
     parser.add_argument('--execute', action='store_true', help='run native references; default is read-only plan')
     parser.add_argument('--matrix', choices=('roles', 'registry', 'all'), default='roles', help='choose Role, descriptor-only registry cohort, or both')
+    parser.add_argument('--case', action='append', choices=sorted({case for case, *_ in CASES} | set(FIRST_CASES) | {RETAINED_BODY_CASE} | set(REGISTRY_CASES) | set(RETAINED_DESCRIPTORS)), help='run only these isolated cases (repeatable); default is the complete selected matrix')
+    parser.add_argument('--profile', action='append', choices=PROFILES, help='select one or both exact profiles; default is both')
     args = parser.parse_args()
     lab = args.lab_root.resolve(strict=True)
     assert os.name == 'nt' and lab.drive.upper() == 'F:' and lab.is_dir()
@@ -483,6 +485,15 @@ def main():
         plans.append((profile, RETAINED_BODY_CASE, old, old, old_entry, old_entry, donor))
     if args.matrix != 'roles':
         plans.extend(registry_cohort_plans(lab))
+    if args.profile:
+        plans = [plan for plan in plans if plan[0] in args.profile]
+    if args.case:
+        absent = set(args.case) - {plan[1] for plan in plans}
+        if absent:
+            parser.error('cases absent from the selected matrix/profiles: ' + ', '.join(sorted(absent)))
+        plans = [plan for plan in plans if plan[1] in args.case]
+    if not plans:
+        parser.error('selection leaves no native cases')
     print('Validated controls; planned native existing stages:', len(plans), 'File reserve 15 GiB; SQL follow-up reserve 20 GiB')
     disk = estimated_peak(lab, plans)
     print(json.dumps(disk, indent=2))
@@ -494,7 +505,7 @@ def main():
     lane = 'role' if args.matrix == 'roles' else 'registry' if args.matrix == 'registry' else 'role-registry'
     root = lab / ('native-existing-' + lane + '-lifecycle-' + uuid.uuid4().hex)
     root.mkdir()
-    receipt = {'control_manifest_sha256': CONTROL_MANIFEST, 'first_role_control_manifests': {p: pair[1] for p, pair in FIRST_ROLE_CONTROLS.items()}, 'reader_sha256': sha(reader), 'native_sha256': {p: sha(exe) for p, exe in executables.items()}, 'preflight': disk, 'cases': []}
+    receipt = {'control_manifest_sha256': CONTROL_MANIFEST, 'first_role_control_manifests': {p: pair[1] for p, pair in FIRST_ROLE_CONTROLS.items()}, 'reader_sha256': sha(reader), 'native_sha256': {p: sha(exe) for p, exe in executables.items()}, 'preflight': disk, 'planned_cases': [{'profile': p, 'case': case} for p, case, *_ in plans], 'cases': []}
     if args.matrix != 'roles':
         receipt['registry_control_manifests'] = [REGISTRY_COHORT[1], REGISTRY_AUX27[1]]
 
@@ -504,6 +515,8 @@ def main():
     # One newly owned native cache per profile, no shared process or prior
     # lab cache. Retain all source/snapshot/log evidence even on a refusal.
     for profile in PROFILES:
+        if not any(p == profile for p, *_ in plans):
+            continue
         with tempfile.TemporaryDirectory(prefix='role-native-cache-', dir=root) as cache:
             for p, case, old, new, old_entry, new_entry, donor in plans:
                 if p != profile:

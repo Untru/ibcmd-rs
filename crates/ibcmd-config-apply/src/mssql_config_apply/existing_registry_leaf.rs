@@ -1,0 +1,576 @@
+//! Existing registry-only root leaf publication on SQL Server. A route hint
+//! never grants admission: the complete portable graph and the exact SQL
+//! preimage are bound before the ordinary service executor can use it.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_restructure::{
+    configuration_service::{inflate_complete_row, parse_root_plain},
+    service_cache::{configuration_rows, rows::REGISTRY},
+};
+use ibcmd_restructure_engine::restructure::bootstrap::{
+    BootstrapProfile, ServiceRow, is_registry_only_root_leaf_kind,
+};
+use sha2::{Digest, Sha256};
+
+use super::model::{RowMeta, RowName, classify_name, hex_lower, quote_ident};
+use crate::{
+    portable::{admit_retained_leaves, check_change},
+    snapshot::{
+        ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
+        mssql::{self, SelectedTable},
+    },
+    sql::SqlClient,
+};
+
+pub(super) struct BoundRegistryEdit {
+    pub(super) descriptors: BTreeSet<String>,
+    pub(super) registry: ServiceRow,
+    pub(super) old_registry: Vec<u8>,
+    pub(super) header_changes: usize,
+    pub(super) guard: String,
+}
+
+impl BoundRegistryEdit {
+    /// The ordinary cache reader runs after the full proof. Bind its exact
+    /// selected preimage as well, before composing anything with the epoch.
+    pub(super) fn registry_for_epoch(&self, params: &[StoredRow]) -> Result<ServiceRow> {
+        ensure!(
+            logical_stored_row("Params", params, REGISTRY)?.as_ref() == Some(&self.old_registry),
+            "retained root leaf registry changed after the complete snapshot"
+        );
+        Ok(self.registry.clone())
+    }
+}
+
+/// Recognize at least one changed root leaf using only the root descriptor
+/// and the caller's row digests. Mixed changes are rejected by the real
+/// planner, not guessed from this optimization.
+pub(super) fn candidate(
+    client: &dyn SqlClient,
+    database: &str,
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+) -> Result<bool> {
+    let changed = staged
+        .iter()
+        .filter(|row| {
+            matches!(classify_name(&row.name), RowName::Descriptor(_))
+                && active
+                    .get(&row.key())
+                    .is_some_and(|old| old.sha256 != row.sha256)
+        })
+        .map(|row| row.name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    let packed = |name: &str| -> Result<Vec<u8>> {
+        let rows = mssql::read_named_rows(
+            client,
+            database,
+            SelectedTable::Config,
+            &BTreeSet::from([name.to_owned()]),
+        )?;
+        logical_stored_row("Config", &rows, name)?.context("root leaf hint missing a root row")
+    };
+    let root = parse_root_plain(&inflate_complete_row(&packed(configuration_rows::ROOT)?)?)?;
+    let tree = ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&packed(
+        &root.configuration_uuid,
+    )?)?)?;
+    let kinds = crate::metadata_model::export::names::root_kinds(&tree);
+    Ok(changed.iter().any(|id| {
+        kinds
+            .get(id)
+            .is_some_and(|kind| is_registry_only_root_leaf_kind(kind))
+    }))
+}
+
+const EXTENSION_STATE_TABLES: &[&str] = &[
+    "ConfigCAS",
+    "ConfigCASSave",
+    "_ExtensionsInfo",
+    "_ExtensionsInfoNGS",
+    "_ExtensionsRestruct",
+    "_ExtensionsRestructNGS",
+];
+
+fn append_empty_scope_guard(guard: &mut String) {
+    guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THROW 57316, 'retained root leaf registration preimage drifted', 1;\nDECLARE @ibcmd817_leaf_scope_touch int;\n");
+    for table in EXTENSION_STATE_TABLES {
+        writeln!(guard, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57316, 'retained root leaf extension-state table missing', 1; SELECT TOP(1) @ibcmd817_leaf_scope_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57316, 'retained root leaf extension preimage drifted', 1;").unwrap();
+    }
+}
+
+pub(super) fn plan(
+    client: &dyn SqlClient,
+    database: &str,
+    profile: BootstrapProfile,
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+) -> Result<Option<BoundRegistryEdit>> {
+    let db = quote_ident(database)?;
+    let mut query = format!(
+        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL"
+    );
+    for table in EXTENSION_STATE_TABLES {
+        write!(query, " OR EXISTS (SELECT 1 FROM {db}.dbo.{table})").unwrap();
+    }
+    query.push_str(" THEN 0 ELSE 1 END");
+    if super::scalar_i64(client, &query)? != 1 {
+        return Ok(None);
+    }
+    let source = mssql::read(client, database)?;
+    bind(&source, profile, staged, active)
+}
+
+fn same_clock(clock: &StoredTimestamp, meta: &str) -> bool {
+    // RowMeta uses SQL style 121 and Snapshot style 126. Both retain the
+    // complete date/time value; normalize the separator and trailing zero
+    // fractional digits only.
+    fn canonical(s: &str) -> String {
+        let s = s.replace('T', " ");
+        match s.split_once('.') {
+            Some((whole, part)) if part.bytes().all(|b| b.is_ascii_digit()) => {
+                let part = part.trim_end_matches('0');
+                if part.is_empty() {
+                    whole.to_owned()
+                } else {
+                    format!("{whole}.{part}")
+                }
+            }
+            _ => s,
+        }
+    }
+    matches!(clock,StoredTimestamp::SqlServer(value) if canonical(value)==canonical(meta))
+}
+
+fn bind_row(row: &StoredRow, meta: &RowMeta) -> Result<()> {
+    ensure!(
+        row.name == meta.name
+            && i32::try_from(row.part)? == meta.part
+            && i64::try_from(row.data_size)? == meta.data_size
+            && i64::try_from(row.bytes.len())? == meta.byte_len
+            && i16::from_le_bytes(u16::try_from(row.attributes)?.to_le_bytes()) == meta.attributes
+            && hex_lower(&Sha256::digest(&row.bytes)).eq_ignore_ascii_case(&meta.sha256)
+            && same_clock(&row.creation, &meta.creation)
+            && same_clock(&row.modified, &meta.modified),
+        "retained root leaf physical census changed for {}",
+        row.name
+    );
+    Ok(())
+}
+
+fn bind(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+) -> Result<Option<BoundRegistryEdit>> {
+    let check = check_change(source, profile)?;
+    let Some(proof) = admit_retained_leaves(source, profile, &check)? else {
+        return Ok(None);
+    };
+    for state in source.schema_storage.iter().filter(|state| state.id != 0) {
+        ensure!(
+            state.id == 1
+                && ibcmd_restructure::schema::DbSchema::parse(&state.current_schema)?.is_empty(),
+            "retained root leaf requires settled empty extension schema"
+        );
+    }
+    let dbnames = logical_stored_row(
+        "Params",
+        &source.params,
+        ibcmd_restructure::service_cache::DB_NAMES,
+    )?
+    .context("retained root leaf DBNames absent")?;
+    ensure!(
+        ibcmd_restructure::names::DbNames::parse_row(&dbnames)?
+            .numbers_of("Node")
+            .next()
+            .is_none(),
+        "retained root leaf requires no pending registration service work"
+    );
+    let metas = staged
+        .iter()
+        .map(|r| (r.key(), r))
+        .collect::<HashMap<_, _>>();
+    ensure!(
+        metas.len() == staged.len() && metas.len() == source.staged.len(),
+        "retained root leaf staged census differs"
+    );
+    for row in &source.staged {
+        bind_row(
+            row,
+            metas
+                .get(&(row.name.to_lowercase(), i32::try_from(row.part)?))
+                .context("retained root leaf staged part not in census")?,
+        )?;
+    }
+    // The ordinary SQL plan's active map contains exactly the parts of
+    // every active logical name represented in ConfigSave, not all Config.
+    let names = staged
+        .iter()
+        .map(|r| r.name.to_lowercase())
+        .collect::<BTreeSet<_>>();
+    let replaced = source
+        .active
+        .iter()
+        .filter(|r| names.contains(&r.name.to_lowercase()))
+        .collect::<Vec<_>>();
+    ensure!(
+        replaced.len() == active.len(),
+        "retained root leaf replaced census differs"
+    );
+    for row in replaced {
+        bind_row(
+            row,
+            active
+                .get(&(row.name.to_lowercase(), i32::try_from(row.part)?))
+                .context("retained root leaf active part not in census")?,
+        )?;
+    }
+    ensure!(
+        proof.source_fingerprint() == source.fingerprint()?,
+        "retained root leaf snapshot changed"
+    );
+    let old_registry = logical_stored_row("Params", &source.params, REGISTRY)?
+        .context("retained root leaf registry absent")?;
+    let descriptors = proof
+        .registry
+        .modified
+        .iter()
+        .map(|change| change.before.uuid.clone())
+        .collect();
+    let header_changes = proof
+        .registry
+        .modified
+        .iter()
+        .filter(|change| change.registry_header_changed)
+        .count();
+    let mut guard = mssql::guard_sql(source)?;
+    append_empty_scope_guard(&mut guard);
+    Ok(Some(BoundRegistryEdit {
+        descriptors,
+        registry: proof.registry.registry,
+        old_registry,
+        header_changes,
+        guard,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style_fixture;
+    use crate::{
+        portable::plan_first,
+        snapshot::{StoredRow, StoredTimestamp, file},
+        test_scratch::TestScratch,
+    };
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+    use ibcmd_restructure::{
+        names::deflate,
+        service_cache::{SI_VERSIONS, rows::REGISTRY},
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
+    use sha2::{Digest, Sha256};
+    use std::{fs, io::Read, path::PathBuf, sync::Arc};
+
+    fn style_edit_stage(
+        profile: BootstrapProfile,
+        header_change: bool,
+    ) -> (ConfigurationSnapshot, String) {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/tiny.1CD.gz");
+        let path =
+            std::env::temp_dir().join(format!("ibcmd-sql-registry-leaf-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        let scratch = TestScratch::adopt(path);
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        fs::write(scratch.join("1Cv8.1CD"), bytes).unwrap();
+        let mut session = ibcmd_filedb::open_for_write(&scratch).unwrap();
+        let mut initial = file::read(&mut session).unwrap().configuration;
+        drop(session);
+        let style = style_fixture::style_stage(profile);
+        assert_ne!(style.packed[&style.body], style.changed);
+        let stamp = initial.active[0].modified.clone();
+        let row = |name: String, bytes: Vec<u8>| StoredRow {
+            name,
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        };
+        initial.active.clear();
+        initial.staged = style
+            .packed
+            .into_iter()
+            .map(|(name, bytes)| row(name, bytes))
+            .collect();
+        initial
+            .params
+            .retain(|r| !r.name.ends_with(".si") && !r.name.eq_ignore_ascii_case(SI_VERSIONS));
+        initial
+            .files
+            .retain(|r| !r.name.eq_ignore_ascii_case("MobileVersions.dat"));
+        let first = plan_first(
+            &initial,
+            &BootstrapOptions {
+                profile,
+                ..Default::default()
+            },
+            &stamp,
+        )
+        .unwrap();
+        let mut source = first.output().clone();
+        let (runtime, dialect) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21"),
+        };
+        let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../tests/fixtures/1c-fixtures/coverage/{runtime}/combined/native"
+        ));
+        let anchor = PathBuf::from("retained-sql-style-item");
+        let relative = "StyleItems/CovStyleColorTomato.xml";
+        let xml = fs::read_to_string(public.join(relative)).unwrap();
+        assert_eq!(xml.matches("web:Tomato").count(), 1);
+        let mut edited = xml.replace("web:Tomato", "web:Linen");
+        if header_change {
+            assert_eq!(edited.matches("<Synonym/>").count(), 1);
+            edited=edited.replace("<Synonym/>","<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Verified retained leaf</v8:content></v8:item></Synonym>");
+        }
+        let edited = edited.into_bytes();
+        let path = anchor.join(relative);
+        let context = DescriptorContext::with_files(
+            &anchor,
+            dialect,
+            &[(path.clone(), Arc::new(edited.clone()))],
+        )
+        .unwrap();
+        let changed =
+            deflate(&compile_descriptor("StyleItem", &path, &edited, &context).unwrap()).unwrap();
+        let versions = source.active.iter().find(|r| r.name == "versions").unwrap();
+        let next = ibcmd_module_blob::patch_versions_blob_bytes(
+            &versions.bytes,
+            std::slice::from_ref(&style.item),
+            false,
+        )
+        .unwrap()
+        .blob;
+        source.staged = vec![
+            row(style.item.clone(), changed),
+            row("versions".into(), next),
+            row("deleted".into(), deflate(b"0").unwrap()),
+        ];
+        let clock = StoredTimestamp::SqlServer("4026-12-04T01:02:03".into());
+        for row in source
+            .active
+            .iter_mut()
+            .chain(&mut source.staged)
+            .chain(&mut source.params)
+            .chain(&mut source.files)
+        {
+            row.creation = clock.clone();
+            row.modified = clock.clone();
+        }
+        (source, style.item)
+    }
+
+    fn meta(row: &StoredRow) -> RowMeta {
+        RowMeta {
+            name: row.name.clone(),
+            part: row.part.try_into().unwrap(),
+            data_size: row.data_size.try_into().unwrap(),
+            byte_len: row.bytes.len().try_into().unwrap(),
+            attributes: row.attributes.try_into().unwrap(),
+            creation: "4026-12-04 01:02:03.000".into(),
+            modified: "4026-12-04 01:02:03.000".into(),
+            sha256: super::super::model::hex_lower(&Sha256::digest(&row.bytes)),
+        }
+    }
+
+    #[test]
+    fn retained_sql_descriptor_edit_binds_actual_registry_and_both_physical_censuses() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (source, owner) = style_edit_stage(profile, false);
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|r| names.contains(r.name.as_str()))
+                .map(|r| {
+                    let m = meta(r);
+                    (m.key(), m)
+                })
+                .collect();
+            let proof = bind(&source, profile, &staged, &active)
+                .unwrap()
+                .expect("retained root leaf SQL scope must be admitted");
+            assert_eq!(proof.descriptors, BTreeSet::from([owner]));
+            assert_eq!(proof.registry.name, REGISTRY);
+            assert_eq!(
+                proof.registry.bytes,
+                crate::snapshot::logical_stored_row("Params", &source.params, REGISTRY)
+                    .unwrap()
+                    .unwrap()
+            );
+            assert!(
+                proof.guard.contains("ConfigSave snapshot preimage changed")
+                    && proof.guard.contains("DBSchema snapshot changed")
+                    && proof.guard.contains("_ExtensionsInfoNGS")
+            );
+            for table in EXTENSION_STATE_TABLES {
+                assert!(
+                    proof
+                        .guard
+                        .contains(&format!("FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK)"))
+                );
+            }
+            let mut drifted = staged.clone();
+            drifted[0].sha256.clear();
+            assert!(bind(&source, profile, &drifted, &active).is_err());
+            let mut changed = active.clone();
+            changed.values_mut().next().unwrap().modified = "4026-12-04 01:02:04.000".into();
+            assert!(bind(&source, profile, &staged, &changed).is_err());
+            let mut orphan = source.clone();
+            let mut other = orphan.schema_storage[0].clone();
+            other.id = 2;
+            orphan.schema_storage.push(other);
+            assert!(bind(&orphan, profile, &staged, &active).is_err());
+        }
+    }
+
+    #[test]
+    fn retained_sql_header_and_property_edit_composes_the_exact_registry_into_the_epoch() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (source, owner) = style_edit_stage(profile, true);
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|r| names.contains(r.name.as_str()))
+                .map(|r| {
+                    let m = meta(r);
+                    (m.key(), m)
+                })
+                .collect();
+            let proof = bind(&source, profile, &staged, &active).unwrap().unwrap();
+            assert_eq!(proof.descriptors, BTreeSet::from([owner]));
+            assert_eq!(proof.header_changes, 1);
+            let registry = proof.registry_for_epoch(&source.params).unwrap();
+            assert_ne!(registry.bytes, proof.old_registry);
+            let mut earlier = Vec::new();
+            let composed = super::super::existing_help::compose_cache_epoch_with_projection(
+                &source.params,
+                &mut earlier,
+                None,
+                vec![registry.clone()],
+            )
+            .unwrap();
+            assert!(earlier.is_empty());
+            let update = composed
+                .iter()
+                .find(|r| r.before[0].name.eq_ignore_ascii_case(REGISTRY))
+                .unwrap();
+            assert_eq!(update.new_bytes, registry.bytes);
+            assert_eq!(
+                update
+                    .before
+                    .iter()
+                    .flat_map(|r| r.bytes.iter().copied())
+                    .collect::<Vec<_>>(),
+                proof.old_registry
+            );
+            assert!(update.set_creation);
+            let versions = composed
+                .iter()
+                .find(|r| r.before[0].name.eq_ignore_ascii_case(SI_VERSIONS))
+                .unwrap();
+            assert_ne!(versions.new_bytes, versions.before[0].bytes);
+            assert!(!versions.set_creation);
+            let mut drifted = source.params.clone();
+            drifted
+                .iter_mut()
+                .find(|r| r.name.eq_ignore_ascii_case(REGISTRY))
+                .unwrap()
+                .bytes[0] ^= 1;
+            assert!(proof.registry_for_epoch(&drifted).is_err());
+        }
+    }
+
+    #[test]
+    fn retained_leaf_shared_postgres_plan_preserves_schema_and_requires_bound_extension_facts() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (mut source, _) = style_edit_stage(profile, true);
+            let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+            for row in source
+                .active
+                .iter_mut()
+                .chain(&mut source.staged)
+                .chain(&mut source.params)
+                .chain(&mut source.files)
+            {
+                row.creation = stamp.clone();
+                row.modified = stamp.clone();
+            }
+            let binding = "synthetic PostgreSQL locked preimage".to_owned();
+            let now = StoredTimestamp::PostgreSql("4026-12-04 01:03:00".into());
+            let context =
+                ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+            assert!(plan_change(&source, &context, &now).is_err());
+            let fact = |extensions| {
+                StructuralFacts::verified(&source, binding.clone(), BTreeSet::new(), extensions)
+                    .unwrap()
+            };
+            let empty = ExtensionInputs {
+                adoptions_read: true,
+                ..Default::default()
+            };
+            let context = context
+                .with_structural_facts(&source, fact(empty.clone()))
+                .unwrap();
+            let plan = plan_change(&source, &context, &now).unwrap();
+            let projection =
+                crate::portable::project_root_registry_stage(&source, profile).unwrap();
+            assert!(plan.output().staged.is_empty());
+            assert!(plan.created_tables().is_empty());
+            assert_eq!(plan.output().published_schema, source.published_schema);
+            assert_eq!(plan.output().schema_storage, source.schema_storage);
+            assert_eq!(
+                crate::snapshot::logical_stored_row("Params", &plan.output().params, REGISTRY)
+                    .unwrap()
+                    .unwrap(),
+                projection.registry.registry.bytes
+            );
+            let busy = ExtensionInputs {
+                schema_busy: Some("orphan extension transition".into()),
+                ..empty
+            };
+            let context = ChangeContext::verified(&source, binding.clone(), profile, false)
+                .unwrap()
+                .with_structural_facts(&source, fact(busy))
+                .unwrap();
+            assert!(plan_change(&source, &context, &now).is_err());
+        }
+    }
+}

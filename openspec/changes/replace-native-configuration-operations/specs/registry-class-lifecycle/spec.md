@@ -123,6 +123,13 @@ structural changes SHALL NOT use this route.
 - **THEN** exclusive apply SHALL promote the exact staged generation, consume the stage, and preserve the unrelated registry and application data
 - **AND** the configuration SHALL export and re-import without loss on each supported backend and profile
 
+#### Scenario: SQL Server publishes a retained registry-only descriptor
+
+- **GIVEN** an ordinary stage whose root-leaf projection agrees with the complete conclusive descriptor check and whose SQL profile has the measured existing-publication capability
+- **WHEN** the exclusive SQL Server executor prepares the ordinary publication
+- **THEN** it SHALL bind the complete physical preimage to its staged and replaced row censuses, revalidate configuration, schema, registration and extension state in its transaction, and compose the exact registry projection into the existing service epoch
+- **AND** a changed preimage, distinct service obligation or unproved profile SHALL fail before the transaction changes the stored configuration
+
 ### Requirement: A root registry projection is bound to the complete staged generation
 
 The portable planner SHALL bind the exact active and effective logical row

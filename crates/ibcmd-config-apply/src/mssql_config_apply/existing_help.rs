@@ -64,6 +64,7 @@ pub(super) struct ScopedAdmission<'a> {
 pub(super) enum OrdinaryScope<'a> {
     Help(ScopedAdmission<'a>),
     Eds(super::existing_eds::ScopedAdmission<'a>),
+    RegistryLeaf(&'a super::existing_registry_leaf::BoundRegistryEdit),
 }
 
 fn admit_inventory(
@@ -309,7 +310,7 @@ fn compose_cache_epoch(
     compose_cache_epoch_with_projection(params, rewrites, changed_help, Vec::new())
 }
 
-fn compose_cache_epoch_with_projection(
+pub(super) fn compose_cache_epoch_with_projection(
     params: &[StoredRow],
     rewrites: &mut Vec<ParamsRewrite>,
     mut changed_help: Option<Vec<u8>>,
@@ -320,13 +321,13 @@ fn compose_cache_epoch_with_projection(
         ensure!(
             [rows::REGISTRY, rows::XDTO].contains(&row.name.as_str())
                 && typed.insert(row.name.clone(), row.bytes).is_none(),
-            "unclassified or duplicate EDS typed cache update"
+            "unclassified or duplicate typed cache update"
         );
         ensure!(
             !rewrites
                 .iter()
                 .any(|other| other.file_name.eq_ignore_ascii_case(&row.name)),
-            "EDS typed cache cannot mix an earlier edit of the same service row"
+            "typed cache cannot mix an earlier edit of the same service row"
         );
     }
     let (before, planned_map) = compose_cache_row(params, rewrites, SI_VERSIONS)?;
@@ -361,7 +362,7 @@ fn compose_cache_epoch_with_projection(
     }
     ensure!(
         typed.is_empty(),
-        "EDS typed cache was not consumed by the service epoch"
+        "typed cache was not consumed by the service epoch"
     );
     Ok(services)
 }
@@ -724,6 +725,7 @@ pub(super) fn plan(
         guard,
         ..HelpPublication::default()
     };
+    let mut registry_projection = None;
     match scope {
         Some(OrdinaryScope::Help(scope)) => admit_scope(
             &scope,
@@ -734,6 +736,10 @@ pub(super) fn plan(
         )?,
         Some(OrdinaryScope::Eds(scope)) => {
             super::existing_eds::admit(&scope, &snapshot, active_versions, staged_versions)?
+        }
+        Some(OrdinaryScope::RegistryLeaf(scope)) => {
+            publication.guard.push_str(&scope.guard);
+            registry_projection = Some(scope.registry_for_epoch(&snapshot.params)?);
         }
         None => {}
     }
@@ -763,6 +769,14 @@ pub(super) fn plan(
         profile,
     )?;
     publication.eds_service_reconciled = !eds.files.is_empty();
+    let mut typed_projection = eds.params;
+    if let Some(registry) = registry_projection {
+        ensure!(
+            typed_projection.is_empty() && eds.files.is_empty(),
+            "retained root leaf cannot mix a distinct EDS service projection"
+        );
+        typed_projection.push(registry);
+    }
     // Native ordinary publications recreate every known SI cache header,
     // including unchanged payloads; siVersions only renews Modified.
     publication
@@ -771,7 +785,7 @@ pub(super) fn plan(
             &snapshot.params,
             params_rewrites,
             changed_help,
-            eds.params,
+            typed_projection,
         )?);
     for service in
         help_search::plan_master_invalidation(&snapshot, active_versions, staged_versions, profile)?

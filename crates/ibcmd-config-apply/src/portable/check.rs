@@ -548,8 +548,7 @@ mod role_fixture;
 mod template_fixture;
 
 #[cfg(test)]
-#[path = "../../tests/support/styles.rs"]
-mod style_fixture;
+use crate::style_fixture;
 
 #[cfg(test)]
 mod style_tests {
