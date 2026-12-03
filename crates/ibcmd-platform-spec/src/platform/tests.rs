@@ -7,6 +7,27 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
     let palette = "2dd2d9e1-40c8-430b-a433-a81ec6856ab0";
     for (name, xml, layout, exact, features) in [
         (
+            "8.3.24.1819",
+            InfobaseConfigSourceVersion::V2_17,
+            FormLayout::V8_3,
+            true,
+            &[][..],
+        ),
+        (
+            "8.3.25.1633",
+            InfobaseConfigSourceVersion::V2_18,
+            FormLayout::V8_3,
+            true,
+            &[][..],
+        ),
+        (
+            "8.3.26.1656",
+            InfobaseConfigSourceVersion::V2_19,
+            FormLayout::V8_3,
+            true,
+            &[][..],
+        ),
+        (
             "8.3.27",
             InfobaseConfigSourceVersion::V2_20,
             FormLayout::V8_3,
@@ -142,21 +163,17 @@ fn a_platform_maps_to_its_xml_format_and_back() {
 fn unknown_and_unsupported_versions_are_refused_by_name() {
     let message = |text: &str| format!("{:#}", parse(text).unwrap_err());
 
-    let unsupported = message("8.3.24.1819");
-    assert!(
-        unsupported.contains("8.3.24.1819 is not supported"),
-        "{unsupported}"
-    );
-    assert!(unsupported.contains("8.3.27.2214"), "{unsupported}");
-
     let build = message("8.3.27.9999");
     assert!(
         build.contains("unknown platform build 8.3.27.9999"),
         "{build}"
     );
-    assert!(build.contains("releases 8.3.27, 8.5.1"), "{build}");
     assert!(
-        build.contains("builds 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529"),
+        build.contains("releases 8.3.24, 8.3.25, 8.3.26, 8.3.27, 8.5.1"),
+        "{build}"
+    );
+    assert!(
+        build.contains("builds 8.3.24.1819, 8.3.25.1633, 8.3.26.1656, 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529"),
         "{build}"
     );
 

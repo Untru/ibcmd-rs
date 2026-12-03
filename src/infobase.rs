@@ -1452,6 +1452,9 @@ fn parse_format(value: &str) -> Option<InfobaseConfigFormat> {
 fn parse_legacy_source_selector(value: &str) -> Option<InfobaseConfigSourceVersion> {
     let normalized = value.trim().to_ascii_lowercase();
     match normalized.as_str() {
+        "2.17" => Some(InfobaseConfigSourceVersion::V2_17),
+        "2.18" => Some(InfobaseConfigSourceVersion::V2_18),
+        "2.19" => Some(InfobaseConfigSourceVersion::V2_19),
         "2.20" | "20" | "8.3" | "8.3.27" => Some(InfobaseConfigSourceVersion::V2_20),
         "2.21" | "21" | "8.5" | "8.5.1" => Some(InfobaseConfigSourceVersion::V2_21),
         _ if normalized.starts_with("8.3.27.") => Some(InfobaseConfigSourceVersion::V2_20),
@@ -1694,10 +1697,24 @@ mod tests {
             "2.20"
         );
 
+        for (build, dialect) in [
+            ("8.3.24.1819", "2.17"),
+            ("8.3.25.1633", "2.18"),
+            ("8.3.26.1656", "2.19"),
+        ] {
+            for setting in [
+                serde_json::json!({"ibcmd-rs": {"platform-version": build}}),
+                serde_json::json!({"ibcmd-rs": {"xml-version": dialect}}),
+            ] {
+                let axes = resolve_legacy_adapter(&Some(setting), None).unwrap();
+                assert_eq!(axes.xml_dialect().to_string(), dialect);
+            }
+        }
+
         // Only builds the registry knows map; nothing is mapped to the
         // nearest version.
         for (build, expected) in [
-            ("8.3.24.1819", "is not supported"),
+            ("8.3.24.9999", "unknown platform build"),
             ("8.4.2.1", "unknown platform build"),
         ] {
             let unknown = Some(serde_json::json!({
@@ -1707,7 +1724,7 @@ mod tests {
             assert!(error.contains(expected), "{build}: {error}");
         }
 
-        for dialect in ["2.17", "2.99"] {
+        for dialect in ["2.16", "2.99"] {
             let settings = Some(serde_json::json!({
                 "ibcmd-rs": { "xml-version": dialect }
             }));

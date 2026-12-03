@@ -1466,6 +1466,9 @@ fn uses_base_free_compiler(target: &EffectiveProfile) -> bool {
 
 fn legacy_xml_selector(profile: &EffectiveProfile) -> Option<InfobaseConfigSourceVersion> {
     match profile.xml_dialect.as_ref()?.value.to_string().as_str() {
+        "2.17" => Some(InfobaseConfigSourceVersion::V2_17),
+        "2.18" => Some(InfobaseConfigSourceVersion::V2_18),
+        "2.19" => Some(InfobaseConfigSourceVersion::V2_19),
         "2.20" => Some(InfobaseConfigSourceVersion::V2_20),
         "2.21" => Some(InfobaseConfigSourceVersion::V2_21),
         _ => None,

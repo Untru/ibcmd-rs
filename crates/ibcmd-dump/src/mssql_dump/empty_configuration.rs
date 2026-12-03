@@ -25,6 +25,30 @@ struct Templates {
     config_dump_info: &'static str,
 }
 
+const V2_17: Templates = Templates {
+    configuration: include_str!("empty_configuration/Configuration_8_3_24.xml"),
+    language: include_str!("empty_configuration/Language_8_3_24.xml"),
+    config_dump_info: include_str!(
+        "../../../../tests/fixtures/native-export-commands/empty-info-2.17.xml"
+    ),
+};
+
+const V2_18: Templates = Templates {
+    configuration: include_str!("empty_configuration/Configuration_8_3_25.xml"),
+    language: include_str!("empty_configuration/Language_8_3_25.xml"),
+    config_dump_info: include_str!(
+        "../../../../tests/fixtures/native-export-commands/empty-info-2.18.xml"
+    ),
+};
+
+const V2_19: Templates = Templates {
+    configuration: include_str!("empty_configuration/Configuration_8_3_26.xml"),
+    language: include_str!("empty_configuration/Language_8_3_26.xml"),
+    config_dump_info: include_str!(
+        "../../../../tests/fixtures/native-export-commands/empty-info-2.19.xml"
+    ),
+};
+
 const V2_20: Templates = Templates {
     configuration: include_str!("empty_configuration/Configuration_8_3_27.xml"),
     language: include_str!("empty_configuration/Language_8_3_27.xml"),
@@ -67,6 +91,9 @@ pub(super) fn write(
     language: &Language,
 ) -> Result<()> {
     let templates = match source_version {
+        InfobaseConfigSourceVersion::V2_17 => &V2_17,
+        InfobaseConfigSourceVersion::V2_18 => &V2_18,
+        InfobaseConfigSourceVersion::V2_19 => &V2_19,
         InfobaseConfigSourceVersion::V2_20 => &V2_20,
         InfobaseConfigSourceVersion::V2_21 => &V2_21,
     };
