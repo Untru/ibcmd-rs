@@ -22,15 +22,10 @@
 //!   `Catalog.X.TabularSection.T.Attribute.A`, `Enum.E.EnumValue.V`) -> uuid.
 //! - [`ref_type_id`]: `Catalog.X` -> the TypeId of `CatalogRef.X`.
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-
 use anyhow::{Result, anyhow, bail};
 
 use super::brace::{Brace, NIL_UUID};
-use super::xml::{Element, parse_element_tree};
+use super::xml::Element;
 use super::{DescriptorContext, native_text};
 use ibcmd_restructure::brace_list;
 
@@ -515,13 +510,6 @@ pub fn design_time_ref_ids(text: &str, context: &DescriptorContext) -> Result<(S
     Ok((type_id, value_id))
 }
 
-type PredefinedMap = Arc<HashMap<String, String>>;
-
-fn predefined_cache() -> &'static Mutex<HashMap<PathBuf, PredefinedMap>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PredefinedMap>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// A predefined item of a catalog or chart by name, from the object's
 /// `Ext/Predefined.xml`.
 pub fn predefined_item_id(
@@ -535,50 +523,12 @@ pub fn predefined_item_id(
         .objects
         .get(&format!("{kind}.{name}"))
         .ok_or_else(|| anyhow!("unknown object {kind}.{name}"))?;
-    let path = entry
-        .path
-        .with_extension("")
-        .join("Ext")
-        .join("Predefined.xml");
-    let cached = predefined_cache()
-        .lock()
-        .map_err(|_| anyhow!("predefined cache poisoned"))?
-        .get(&path)
-        .cloned();
-    let items = match cached {
-        Some(items) => items,
-        None => {
-            let items = Arc::new(read_predefined(&path)?);
-            predefined_cache()
-                .lock()
-                .map_err(|_| anyhow!("predefined cache poisoned"))?
-                .insert(path, items.clone());
-            items
-        }
-    };
+    let path = super::bodies_predefined::predefined_path(&entry.path);
+    let items = context.source.descriptor_predefined_names(&path)?;
     items
-        .get(item)
-        .cloned()
+        .id(item)
+        .map(str::to_owned)
         .ok_or_else(|| anyhow!("unknown predefined item {kind}.{name}.{item}"))
-}
-
-fn read_predefined(path: &PathBuf) -> Result<HashMap<String, String>> {
-    fn visit(element: &Element, out: &mut HashMap<String, String>) {
-        for item in element.children_named("Item") {
-            if let (Some(id), Some(name)) = (item.attr("id"), item.child_text("Name")) {
-                out.insert(name.to_string(), id.to_ascii_lowercase());
-            }
-            if let Some(children) = item.child("ChildItems") {
-                visit(children, out);
-            }
-        }
-    }
-    let mut out = HashMap::new();
-    let Ok(bytes) = fs::read(path) else {
-        return Ok(out);
-    };
-    visit(&parse_element_tree(&bytes)?, &mut out);
-    Ok(out)
 }
 
 /// `{"#",157fa490-...,{1,<uuid>}}`: a metadata object reference by full name.
@@ -978,6 +928,66 @@ pub(crate) mod tests {
     use super::super::xml::parse_element_tree;
     use super::*;
     use ibcmd_metadata_blob::MetadataSourceContext;
+    use std::{fs, path::PathBuf, sync::Arc};
+
+    #[test]
+    fn predefined_references_resolve_only_the_operation_source() {
+        struct TestTree(PathBuf);
+        impl Drop for TestTree {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tree = TestTree(
+            std::env::temp_dir().join(format!("ibcmd-predefined-source-{}", uuid::Uuid::new_v4())),
+        );
+        let owner = tree.0.join("Catalogs/Fixture.xml");
+        let sidecar = owner.with_extension("").join("Ext/Predefined.xml");
+        let descriptor = Arc::new(br#"<MetaDataObject><Catalog uuid="b21704f3-6453-4e2f-a5ce-961efab26764"><Properties><Name>Fixture</Name></Properties></Catalog></MetaDataObject>"#.to_vec());
+        let first = "7702bc18-0fab-4bc6-a0ea-a88854186f39";
+        let second = "f948e148-e6e9-4f55-a83b-f3972f548925";
+        let predefined = |id: &str| {
+            format!(r#"<PredefinedData><Item id="4cbbf4a1-0c60-4f61-9029-75fb3b0fadf6"><Name>Folder</Name><ChildItems><Item id="{id}"><Name>Nested</Name></Item></ChildItems></Item></PredefinedData>"#)
+                .into_bytes()
+        };
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        fs::write(&sidecar, predefined(first)).unwrap();
+        let make_context = |id: &str| {
+            let files = [
+                (owner.clone(), descriptor.clone()),
+                (sidecar.clone(), Arc::new(predefined(id))),
+            ];
+            DescriptorContext::with_files(&tree.0, "2.20", &files).unwrap()
+        };
+        // Both captures use the same path. The live file happens to match the
+        // first, but a new operation is bound to its own bytes instead.
+        let first_context = make_context(first);
+        let second_context = make_context(second);
+        let item = |context: &DescriptorContext| {
+            predefined_item_id("Catalog", "Fixture", "Nested", context)
+        };
+        assert_eq!(item(&first_context).unwrap(), first);
+        assert_eq!(item(&second_context).unwrap(), second);
+        let names = super::super::export::NameIndex::from_descriptor_context(&second_context);
+        assert_eq!(
+            names.predefined_in("Catalog.Fixture", second),
+            Some("Nested")
+        );
+        assert_eq!(names.predefined_in("Catalog.Fixture", first), None);
+        fs::write(&sidecar, predefined(second)).unwrap();
+        assert_eq!(item(&first_context).unwrap(), first);
+        let closed = DescriptorContext::with_closed_files(
+            &tree.0,
+            "2.20",
+            &[(owner, descriptor)],
+            super::super::root::ConfigurationShape::V68,
+        )
+        .unwrap();
+        assert!(item(&closed).is_err(), "uncaptured sidecar was resolved");
+        let closed_names = super::super::export::NameIndex::from_descriptor_context(&closed);
+        assert_eq!(closed_names.predefined_in("Catalog.Fixture", second), None);
+    }
 
     #[test]
     fn journal_column_pattern_union_preserves_distinct_types_and_refuses_unmeasured_qualifiers() {

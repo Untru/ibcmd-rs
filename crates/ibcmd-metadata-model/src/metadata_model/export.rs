@@ -83,6 +83,31 @@ impl NameIndex {
         result
     }
 
+    /// Reverse the descriptor compiler's bindings and predefined sidecars
+    /// using the same operation source. In particular a generated closed
+    /// inventory does not admit uncaptured sidecars from the host path.
+    pub fn from_descriptor_context(context: &super::DescriptorContext) -> Self {
+        let mut result = Self::from_closed_config_index(&context.index);
+        for entry in context.index.objects.values() {
+            if super::bodies_predefined::predefined_suffix(&entry.kind).is_none() {
+                continue;
+            }
+            let path = super::bodies_predefined::predefined_path(&entry.path);
+            // Not every catalog/chart has a predefined-data sidecar. An
+            // unresolved reference is refused by the descriptor compiler.
+            if let Ok(items) = context.source.descriptor_predefined_names(&path) {
+                for (uuid, name) in items.bindings() {
+                    result
+                        .predefined
+                        .entry(uuid.clone())
+                        .or_default()
+                        .push((entry.full_name.clone(), name.clone()));
+                }
+            }
+        }
+        result
+    }
+
     /// The reverse of the load direction's index, plus the predefined items
     /// of every `Ext/Predefined.xml` of the tree.
     pub fn from_config_index(index: &ConfigIndex) -> Self {

@@ -28,6 +28,8 @@
 //! the slice at once and fails the guard until its record is reviewed.
 
 mod interface_assets;
+mod predefined_names;
+pub use predefined_names::DescriptorPredefinedNames;
 pub mod role_rights_writer;
 pub mod xml;
 
@@ -376,6 +378,9 @@ pub struct MetadataSourceContext {
     /// name, memoised hit and miss alike: a report names the same catalog
     /// from many fields and a tree has many reports.
     generated_type_ids: Arc<Mutex<BTreeMap<String, Option<String>>>>,
+    /// Descriptor predefined names keyed by sidecar path, scoped to this
+    /// operation's captured source rather than the lifetime of a process.
+    descriptor_predefined_names: Arc<Mutex<predefined_names::DescriptorPredefinedNameMemo>>,
     /// `StyleItems/*.xml`: uuid -> name, read once.
     style_items: Arc<std::sync::OnceLock<BTreeMap<String, String>>>,
     /// The uuid each readable name of a help page resolves to, or why it does
@@ -415,6 +420,7 @@ impl MetadataSourceContext {
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
             generated_type_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            descriptor_predefined_names: Arc::new(Mutex::new(HashMap::new())),
             style_items: Arc::new(std::sync::OnceLock::new()),
             help_references: Arc::new(Mutex::new(BTreeMap::new())),
             configuration_uuid: Arc::new(std::sync::OnceLock::new()),
@@ -462,6 +468,25 @@ impl MetadataSourceContext {
         self.original_source
             .as_ref()
             .and_then(|source| source.bound_form_layout())
+    }
+
+    /// The named items of an owner's predefined sidecar, when that sidecar
+    /// is available in this operation's source. Clones share the memo, never
+    /// another operation even if its source paths are identical.
+    pub fn descriptor_predefined_names(
+        &self,
+        path: &Path,
+    ) -> Result<Arc<DescriptorPredefinedNames>> {
+        let mut memo = self
+            .descriptor_predefined_names
+            .lock()
+            .map_err(|_| anyhow!("descriptor predefined name memo poisoned"))?;
+        memo.entry(path.to_owned())
+            .or_insert_with(|| {
+                predefined_names::read_names(path, self).map_err(|error| format!("{error:#}"))
+            })
+            .clone()
+            .map_err(|message| anyhow!("{message}"))
     }
 
     /// The bytes of a source file: shared from memory when preloaded, else
