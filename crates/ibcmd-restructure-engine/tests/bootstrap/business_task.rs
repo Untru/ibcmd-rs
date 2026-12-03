@@ -17,6 +17,7 @@ use std::path::Path;
 pub(super) enum Mode {
     Plain,
     Routes,
+    Multiline,
     Full,
 }
 
@@ -43,7 +44,7 @@ pub(super) fn extend_source(
             ("BusinessProcess", "BusinessProcesses", &["CovTemplate"]),
             ("Task", "Tasks", &["CovTask", "CovTemplate"]),
         ],
-        Mode::Routes => &[
+        Mode::Routes | Mode::Multiline => &[
             (
                 "BusinessProcess",
                 "BusinessProcesses",
@@ -112,10 +113,16 @@ pub(super) fn extend_source(
     for &(kind, folder, names) in families {
         for &name in names {
             let relative = format!("{folder}/{name}.xml");
-            files.push((
-                source.join(&relative),
-                Arc::new(std::fs::read(public.join(&relative)).unwrap()),
-            ));
+            let mut xml = std::fs::read(public.join(&relative)).unwrap();
+            if mode == Mode::Multiline && matches!(name, "CovAddressedProcess" | "CovAddressedTask")
+            {
+                xml = String::from_utf8(xml).unwrap()
+                    .replace("<Synonym/>", "<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Owner one\nOwner two</v8:content></v8:item></Synonym>")
+                    .replace("<ListPresentation/>", "<ListPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>List one\nList two</v8:content></v8:item></ListPresentation>")
+                    .replace("<Explanation/>", "<Explanation><v8:item><v8:lang>ru</v8:lang><v8:content>Explain one&#13;\nExplain two</v8:content></v8:item></Explanation>")
+                    .into_bytes();
+            }
+            files.push((source.join(&relative), Arc::new(xml)));
             children.push_str(&format!("<{kind}>{name}</{kind}>"));
             if kind == "BusinessProcess" && mode != Mode::Plain {
                 let relative = format!("{folder}/{name}/Ext/Flowchart.xml");
@@ -603,5 +610,39 @@ fn business_task_reserved_atoms_preserve_every_effective_service_row() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn business_task_multiline_display_values_preserve_native_crlf_and_explicit_cr() {
+    use ibcmd_restructure_engine::restructure::caches::synonyms::Synonyms;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let result = plan(
+            &input(profile, Mode::Multiline),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let registry = String::from_utf8(inflate(cache(&result, rows::REGISTRY)).unwrap()).unwrap();
+        assert_eq!(registry.matches("Owner one\r\nOwner two").count(), 6);
+        let syn = Synonyms::parse(&inflate(cache(&result, rows::SYNONYMS)).unwrap()).unwrap();
+        for (folder, name) in [
+            ("BusinessProcesses", "CovAddressedProcess"),
+            ("Tasks", "CovAddressedTask"),
+        ] {
+            let id = owner(profile, folder, name);
+            for text in ["List one\r\nList two", "Explain one\r\r\nExplain two"] {
+                let expected = Synonyms::value(&[("ru".into(), text.into())]);
+                assert!(
+                    syn.sections.iter().any(|section| section
+                        .entries
+                        .iter()
+                        .any(|entry| entry == &(id.clone(), expected.clone()))),
+                    "{profile:?}/{folder} missing stored presentation {text:?}"
+                );
+            }
+        }
     }
 }
