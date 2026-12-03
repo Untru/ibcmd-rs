@@ -1,6 +1,9 @@
 //! Native HelpSearch logical document and three-stream storage format.
-use anyhow::{Result, bail};
-use std::collections::BTreeMap;
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelpDocument {
@@ -19,8 +22,147 @@ pub struct HelpSearchIndex {
     pub postings: Vec<u8>,
 }
 
-pub fn encode(_documents: &[HelpDocument]) -> Result<HelpSearchIndex> {
-    bail!("HelpSearch wire writer has not been implemented")
+/// Serialize complete native logical records, independently of the text
+/// extractor and linguistic analyzer. The caller supplies the exact term
+/// occurrences; no lexical words are inferred by this representation codec.
+pub fn encode(documents: &[HelpDocument]) -> Result<HelpSearchIndex> {
+    let mut doc_text = String::new();
+    let mut inverted: BTreeMap<&str, Vec<(u32, &[u32])>> = BTreeMap::new();
+    let mut urls = BTreeSet::new();
+    let mut prior = 0;
+    for document in documents {
+        ensure!(
+            document.id > prior,
+            "HelpSearch document identities are zero, duplicate or unordered"
+        );
+        prior = document.id;
+        ensure!(
+            document.version_le != [0; 16],
+            "HelpSearch document version is nil"
+        );
+        ensure!(
+            !document.url.is_empty()
+                && urls.insert(document.url.as_str())
+                && !document.url.contains(['\t', '\r', '\n']),
+            "HelpSearch document URL is absent, duplicated or not record-safe"
+        );
+        ensure!(
+            !document.title.contains(['\t', '\r', '\n']),
+            "HelpSearch title contains record delimiters"
+        );
+        let mut maximum = 0;
+        for (term, positions) in &document.positions {
+            ensure!(
+                !term.is_empty() && !term.chars().any(char::is_whitespace),
+                "HelpSearch term has invalid record framing"
+            );
+            ensure!(
+                !positions.is_empty() && positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "HelpSearch term positions are empty, duplicate or unordered"
+            );
+            maximum = maximum.max(positions.len());
+            inverted
+                .entry(term)
+                .or_default()
+                .push((document.id, positions));
+        }
+        write!(
+            &mut doc_text,
+            "{}\t{}\t",
+            document.id,
+            u32::try_from(maximum).context("HelpSearch maximum frequency does not fit u32")?
+        )?;
+        for byte in document.version_le {
+            write!(&mut doc_text, "{byte:02x}")?;
+        }
+        write!(
+            &mut doc_text,
+            "00000000\t{}\t{}\r\n",
+            document.url, document.title
+        )?;
+    }
+    let mut terms: Vec<_> = inverted.into_iter().collect();
+    // The stored vocabulary is an ordinal Unicode string map, in UTF-16
+    // storage order, independently of a database's SQL collation.
+    terms.sort_unstable_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+    let mut vocabulary = String::new();
+    let mut postings = Vec::new();
+    for (term, records) in terms {
+        let offset = postings.len();
+        for (document, positions) in records {
+            let mut previous = 0;
+            let mut length = 0usize;
+            for position in positions {
+                let delta = position
+                    .checked_sub(previous)
+                    .context("HelpSearch position delta underflows")?;
+                previous = *position;
+                length = length
+                    .checked_add(varint_length(delta))
+                    .context("HelpSearch position stream length overflows")?;
+            }
+            let stream_length = u32::try_from(length)
+                .context("HelpSearch position stream exceeds its u32 wire representation")?;
+            let record_length = length
+                .checked_add(varint_length(document))
+                .and_then(|n| n.checked_add(varint_length(stream_length)))
+                .context("HelpSearch posting record length overflows")?;
+            postings
+                .try_reserve(record_length)
+                .context("HelpSearch postings allocation failed")?;
+            push_varint(&mut postings, document);
+            push_varint(&mut postings, stream_length);
+            let mut previous = 0;
+            for position in positions {
+                push_varint(&mut postings, *position - previous);
+                previous = *position;
+            }
+        }
+        write!(
+            &mut vocabulary,
+            "{term} {} {offset}\r\n",
+            postings.len() - offset
+        )?;
+    }
+    Ok(HelpSearchIndex {
+        documents: utf16le(&doc_text)?,
+        vocabulary: utf16le(&vocabulary)?,
+        postings,
+    })
+}
+
+fn utf16le(text: &str) -> Result<Vec<u8>> {
+    let byte_bound = text
+        .len()
+        .checked_mul(2)
+        .context("HelpSearch UTF-16 size overflows")?;
+    let mut output = Vec::new();
+    output
+        .try_reserve(byte_bound)
+        .context("HelpSearch UTF-16 allocation failed")?;
+    for unit in text.encode_utf16() {
+        output.extend(unit.to_le_bytes());
+    }
+    Ok(output)
+}
+
+fn varint_length(value: u32) -> usize {
+    let bits = (u32::BITS - value.leading_zeros()).max(1);
+    bits.div_ceil(7) as usize
+}
+
+fn push_varint(output: &mut Vec<u8>, mut value: u32) {
+    // Native big-endian groups, high bit signals the final byte.
+    let mut bytes = [0; 5];
+    let mut index = bytes.len() - 1;
+    bytes[index] = (value as u8 & 0x7f) | 0x80;
+    value >>= 7;
+    while value != 0 {
+        index -= 1;
+        bytes[index] = value as u8 & 0x7f;
+        value >>= 7;
+    }
+    output.extend_from_slice(&bytes[index..]);
 }
 
 #[cfg(test)]
