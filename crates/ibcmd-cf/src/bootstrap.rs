@@ -1244,6 +1244,66 @@ mod tests {
     }
 
     #[test]
+    fn source_writer16_preserves_typed_allocation_errors_at_every_writer_boundary() {
+        use crate::preamble::PreambleError;
+        use ibcmd_v8::writer::{Format16WriterError, WriterError};
+        use std::io::ErrorKind;
+
+        // Construct exact reachable writer errors, not a physical OOM. The
+        // normal semantic preamble uses the fallible Format15 writer too.
+        for error in [
+            Format16ArchiveWriterError::Primary(Format16WriterError::Io {
+                operation: "reserve primary plan",
+                kind: ErrorKind::OutOfMemory,
+            }),
+            Format16ArchiveWriterError::Preamble(PreambleError::Writer(WriterError::Io {
+                operation: "reserve semantic preamble",
+                kind: ErrorKind::OutOfMemory,
+            })),
+            Format16ArchiveWriterError::Output {
+                kind: ErrorKind::OutOfMemory,
+            },
+        ] {
+            let cause = error.to_string();
+            let source = writer16_error(error.clone(), SourceOperationPolicy::Source);
+            assert!(
+                matches!(source,
+                BootstrapError::Storage(StorageBuildError::AllocationFailed { resource: "Format16 bootstrap writer", reason }) if reason == cause),
+                "Source did not preserve typed allocation cause: {cause}"
+            );
+            let bounded = writer16_error(error.clone(), SourceOperationPolicy::Bounded);
+            assert!(matches!(bounded, BootstrapError::Format16(actual) if actual == error));
+        }
+        for error in [
+            Format16ArchiveWriterError::Preamble(PreambleError::Writer(WriterError::Io {
+                operation: "preamble write",
+                kind: ErrorKind::PermissionDenied,
+            })),
+            Format16ArchiveWriterError::Primary(Format16WriterError::Io {
+                operation: "primary write",
+                kind: ErrorKind::WriteZero,
+            }),
+            Format16ArchiveWriterError::Output {
+                kind: ErrorKind::InvalidData,
+            },
+            Format16ArchiveWriterError::Preamble(PreambleError::GeneratedTooLarge {
+                actual: 11,
+                maximum: 10,
+            }),
+            Format16ArchiveWriterError::ArtifactSizeOverflow,
+        ] {
+            for policy in [
+                SourceOperationPolicy::Bounded,
+                SourceOperationPolicy::Source,
+            ] {
+                assert!(
+                    matches!(writer16_error(error.clone(), policy), BootstrapError::Format16(actual) if actual == error)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn source_bootstrap_typed_write_interruption_does_not_publish_or_leave_temporary_file() {
         for revision in [Revision::Format15, Revision::Format16] {
             let temp = TempDirectory::new("source-cancel");

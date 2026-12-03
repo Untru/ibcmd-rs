@@ -748,6 +748,142 @@ mod tests {
     }
 
     #[test]
+    fn path_classification_preserves_ascii_case_and_precedence() {
+        use SourceKind::*;
+        // Root-vs-interior components, extension-only input, precedence of
+        // module/forms/templates, and exact parent-resource scope all match
+        // the historical lowercased whole-path classification.
+        for (path, expected) in [
+            ("CONFIGURATION.XML", ConfigurationRoot),
+            ("Nested/Configuration.XML", OtherXml),
+            ("BSL", Module),
+            ("Catalogs/A/Forms/Main/Ext/Module.BSL", Module),
+            ("Templates/A/Ext/Module.BSL", Module),
+            ("Forms/A.xml", OtherXml),
+            ("Catalogs/A/FORMS/Main/Picture.PNG", Form),
+            ("Anything/FORM.XML", Form),
+            ("Form.XML", OtherXml),
+            ("Templates/A.xml", OtherXml),
+            ("Catalogs/A/TEMPLATES/Layout.xml", Template),
+            ("Anything/TEMPLATE.XML", Template),
+            ("Anything.MXL", Template),
+            ("Catalogs/A/Forms/Main/Templates/X.XML", Form),
+            ("EXT/Sidecar.XML", MetadataXml),
+            ("Nested/EXT/Sidecar.XML", MetadataXml),
+            ("Ext/ParentConfigurations/target/payload.XML", Binary),
+            (
+                ".ibcmd-provenance/xml/Configuration/ParentConfigurations/raw.bsl",
+                Binary,
+            ),
+            ("src/Configuration/ParentConfigurations/.git/config", Binary),
+            ("Ext/ParentConfigurations/", Other),
+            ("ext/ParentConfigurations/payload.XML", MetadataXml),
+            ("Ext/ParentConfigurationsExtra/payload.XML", MetadataXml),
+            ("Catalogs/A/ParentConfigurations/payload.XML", MetadataXml),
+            ("CĀtalogs/A.XML", OtherXml),
+            ("Nested/XML", Other),
+            ("XML", OtherXml),
+            ("file.XML/child", Other),
+            ("ordinary.DAT", Other),
+        ] {
+            assert_eq!(classify_source_path(path), expected, "{path}");
+        }
+        for component in [
+            "Catalogs",
+            "Documents",
+            "InformationRegisters",
+            "AccumulationRegisters",
+            "AccountingRegisters",
+            "CalculationRegisters",
+            "ChartsOfCharacteristicTypes",
+            "ChartsOfAccounts",
+            "ChartsOfCalculationTypes",
+            "ChartsOfCalculationRegisters",
+            "CommonModules",
+            "CommonForms",
+            "CommonPictures",
+            "CommonTemplates",
+            "CommonAttributes",
+            "CommandGroups",
+            "DocumentJournals",
+            "Reports",
+            "DataProcessors",
+            "Enums",
+            "ExchangePlans",
+            "EventSubscriptions",
+            "FilterCriteria",
+            "FunctionalOptions",
+            "FunctionalOptionsParameters",
+            "HTTPServices",
+            "Languages",
+            "ScheduledJobs",
+            "SessionParameters",
+            "SettingsStorages",
+            "StyleItems",
+            "Styles",
+            "Subsystems",
+            "Roles",
+            "CommonCommands",
+            "BusinessProcesses",
+            "Bots",
+            "DefinedTypes",
+            "Tasks",
+            "Constants",
+            "DocumentNumerators",
+            "IntegrationServices",
+            "Sequences",
+            "WebServices",
+            "WSReferences",
+            "XDTOPackages",
+        ] {
+            for spelling in [
+                component.to_ascii_uppercase(),
+                component.to_ascii_lowercase(),
+                component.to_owned(),
+            ] {
+                for path in [
+                    format!("{spelling}/Owner.XML"),
+                    format!("Outer/{spelling}/Owner.xml"),
+                ] {
+                    assert_eq!(classify_source_path(&path), MetadataXml, "{path}");
+                }
+                let near = format!("{spelling}Extra/Owner.XML");
+                assert_eq!(classify_source_path(&near), OtherXml, "{near}");
+            }
+        }
+        for extension in ["bin", "png", "jpg", "jpeg", "gif", "ico", "svg", "zip"] {
+            assert_eq!(
+                classify_source_path(&format!("file.{}", extension.to_ascii_uppercase())),
+                Binary
+            );
+        }
+        for policy in [
+            SourceOperationPolicy::Bounded,
+            SourceOperationPolicy::Source,
+        ] {
+            let path = SourcePath::new_with_policy("Ordinary.XML", policy, &mut || Ok(())).unwrap();
+            assert!(
+                SourceEntry::from_owned_bytes_with_policy(
+                    path,
+                    b"<invalid".to_vec(),
+                    policy,
+                    &mut || Ok(())
+                )
+                .is_err()
+            );
+            let path = SourcePath::new_with_policy("Ordinary.XML", policy, &mut || Ok(())).unwrap();
+            let entry = SourceEntry::from_owned_bytes_with_policy(
+                path,
+                b"<MetaDataObject/>".to_vec(),
+                policy,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(entry.kind(), MetadataXml);
+        }
+    }
+
+    #[test]
     fn streaming_identity_keeps_shallow_uuid_precedence() {
         let path = SourcePath::new("Roles/R/Ext/Rights.xml").unwrap();
         let u = "12345678-90ab-cdef-0123-456789abcdef";
