@@ -129,6 +129,54 @@ pub(crate) fn require_history_version_delta(
     Ok(())
 }
 
+fn require_file_first_version_delta(
+    previous: &VersionsRow,
+    next: &VersionsRow,
+    owner: &str,
+    body: &str,
+    generation: Uuid,
+) -> Result<()> {
+    // File's independently measured initial native map omits its three
+    // physical embedded service rows. The first partial stage normalizes
+    // exactly that roster. SQL and later generations keep exact inventory.
+    let embedded = [
+        configuration_rows::ROOT,
+        configuration_rows::VERSION,
+        configuration_rows::VERSIONS,
+    ];
+    let is_embedded = |name: &str| embedded.iter().any(|n| name.eq_ignore_ascii_case(n));
+    let old_count = previous
+        .entries
+        .iter()
+        .filter(|(n, _)| is_embedded(n))
+        .count();
+    let new_entries = next
+        .entries
+        .iter()
+        .filter(|(n, _)| is_embedded(n))
+        .collect::<Vec<_>>();
+    ensure!(
+        new_entries.len() == embedded.len()
+            && embedded.iter().all(|name| new_entries
+                .iter()
+                .filter(|(n, v)| n.eq_ignore_ascii_case(name) && !v.is_nil())
+                .count()
+                == 1),
+        "File first dynamic Help has an unmeasured embedded service inventory"
+    );
+    if old_count == embedded.len() {
+        return require_history_version_delta(previous, next, owner, body, generation);
+    }
+    ensure!(
+        old_count == 0,
+        "File ordinary map has a partial embedded service inventory"
+    );
+    let mut normalized = next.clone();
+    normalized.entries.retain(|(name, _)| !is_embedded(name));
+    normalized.count = normalized.entries.len() + 1;
+    require_history_version_delta(previous, &normalized, owner, body, generation)
+}
+
 /// Exact five-row retained pair. This semantic gate is shared by every
 /// backend; only acquisition and publication of physical rows differ.
 pub(crate) fn admit_pair(
@@ -136,6 +184,7 @@ pub(crate) fn admit_pair(
     previous: &VersionsRow,
     staged: &VersionsRow,
     assets: &BTreeSet<String>,
+    file_first: bool,
 ) -> Result<String> {
     ensure!(
         source.staged.len() == 5 && source.staged.iter().all(singleton),
@@ -171,7 +220,11 @@ pub(crate) fn admit_pair(
             ]),
         "owner Help stage changes unrelated metadata or service rows"
     );
-    require_history_version_delta(previous, staged, &owner, &body, staged.generation)?;
+    if file_first {
+        require_file_first_version_delta(previous, staged, &owner, &body, staged.generation)?;
+    } else {
+        require_history_version_delta(previous, staged, &owner, &body, staged.generation)?;
+    }
     for row in &source.staged {
         let mut old = source
             .active
@@ -321,7 +374,15 @@ pub(crate) fn project_history(
     let mut versions = ordinary.clone();
     let mut props = logical_stored_row("Params", &source.params, rows::HELP_PROPS)?
         .context("ordinary HelpProps missing")?;
-    for step in history_steps(history, history_rows, assets)? {
+    let file_storage = source
+        .active
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(configuration_rows::VERSIONS))
+        .is_some_and(|row| matches!(&row.creation, StoredTimestamp::File(_)));
+    for (index, step) in history_steps(history, history_rows, assets)?
+        .into_iter()
+        .enumerate()
+    {
         let old = |name| -> Result<Vec<u8>> {
             logical_stored_row("Config", &source.active, name)?.context("history preimage missing")
         };
@@ -345,13 +406,23 @@ pub(crate) fn project_history(
         );
         let next_versions =
             parse_versions_plain(&inflate_complete_row(&new(configuration_rows::VERSIONS)?)?)?;
-        require_history_version_delta(
-            &versions,
-            &next_versions,
-            &step.owner,
-            &step.body,
-            step.generation,
-        )?;
+        if file_storage && index == 0 {
+            require_file_first_version_delta(
+                &versions,
+                &next_versions,
+                &step.owner,
+                &step.body,
+                step.generation,
+            )?;
+        } else {
+            require_history_version_delta(
+                &versions,
+                &next_versions,
+                &step.owner,
+                &step.body,
+                step.generation,
+            )?;
+        }
         let next = effective(&source.active, &step.aliases);
         let expected = help_props::reconcile(&next, &next_versions, profile, Some(props.clone()))?
             .unwrap_or(props);
@@ -648,7 +719,19 @@ pub(super) fn plan_transition(
             profile,
         )?
     };
-    admit_pair(&projected, &previous, &staged, &assets)?;
+    let file_first = history.generations.is_empty() && matches!(now, StoredTimestamp::File(_));
+    admit_pair(&projected, &previous, &staged, &assets, file_first)?;
+    // The exact File-first embedded normalization above is not a metadata
+    // lifecycle change, but the shared checker counts its inventory entries.
+    let expected_added = if file_first {
+        staged
+            .entries
+            .len()
+            .checked_sub(previous.entries.len())
+            .context("File embedded inventory shrank")?
+    } else {
+        0
+    };
     // The structural checker sees the actual effective metadata, not the
     // stale ordinary map or the physical history marker of the base.
     projected.params.retain(|row| !special(&row.name));
@@ -658,7 +741,7 @@ pub(super) fn plan_transition(
             && verdict.is_conclusive()
             && verdict.stats.unreadable == 0
             && verdict.stats.body_files_not_compared == 0
-            && verdict.stats.added_files == 0
+            && verdict.stats.added_files == expected_added
             && verdict.stats.removed_files == 0
             && verdict.stats.format_upgrades == 0,
         "dynamic owner Help needs a conclusive in-place metadata comparison"
@@ -761,6 +844,63 @@ pub(super) fn plan_transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_first_version_inventory_adds_only_the_three_embedded_service_entries() {
+        let owner = Uuid::from_u128(100).to_string();
+        let body = format!("{owner}.1");
+        let previous = VersionsRow {
+            generation: Uuid::from_u128(1),
+            count: 3,
+            entries: vec![
+                (owner.clone(), Uuid::from_u128(2)),
+                (body.clone(), Uuid::from_u128(3)),
+            ],
+        };
+        let generation = Uuid::from_u128(4);
+        let mut next = previous.clone();
+        next.generation = generation;
+        next.entries[1].1 = Uuid::from_u128(5);
+        for (i, name) in [
+            configuration_rows::ROOT,
+            configuration_rows::VERSION,
+            configuration_rows::VERSIONS,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            next.entries
+                .push((name.into(), Uuid::from_u128(10 + i as u128)));
+            next.count += 1;
+        }
+        assert!(
+            require_history_version_delta(&previous, &next, &owner, &body, generation).is_err()
+        );
+        assert!(
+            require_file_first_version_delta(&previous, &next, &owner, &body, generation).is_ok(),
+            "File initial native map adds exactly root/version/versions"
+        );
+        let mut wrong = next.clone();
+        wrong.entries.pop();
+        wrong.count -= 1;
+        assert!(
+            require_file_first_version_delta(&previous, &wrong, &owner, &body, generation).is_err()
+        );
+        wrong = next.clone();
+        wrong
+            .entries
+            .push((Uuid::from_u128(99).to_string(), Uuid::from_u128(19)));
+        wrong.count += 1;
+        assert!(
+            require_file_first_version_delta(&previous, &wrong, &owner, &body, generation).is_err()
+        );
+        wrong = next.clone();
+        wrong.entries.remove(0);
+        wrong.count -= 1;
+        assert!(
+            require_file_first_version_delta(&previous, &wrong, &owner, &body, generation).is_err()
+        );
+    }
 
     #[test]
     fn portable_si_history_requires_all_sixteen_exact_aliases_per_generation() {

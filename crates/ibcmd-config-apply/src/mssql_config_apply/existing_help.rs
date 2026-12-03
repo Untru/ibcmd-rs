@@ -656,8 +656,14 @@ fn read_projected_history(
         "effective Help history changed during planning"
     );
     ensure!(
-        admit_pair(&snapshot, &projected, scope.staged_versions, &typed_assets)?
-            .eq_ignore_ascii_case(scope.body_name),
+        admit_pair(
+            &snapshot,
+            &projected,
+            scope.staged_versions,
+            &typed_assets,
+            false
+        )?
+        .eq_ignore_ascii_case(scope.body_name),
         "continued Help body does not match the admitted typed pair"
     );
     let help_payload = help_props::reconcile(
@@ -945,8 +951,14 @@ pub(super) fn plan_first_dynamic(
         },
     )?;
     ensure!(
-        admit_pair(&snapshot, active_versions, staged_versions, &typed_assets)?
-            .eq_ignore_ascii_case(body_name),
+        admit_pair(
+            &snapshot,
+            active_versions,
+            staged_versions,
+            &typed_assets,
+            false
+        )?
+        .eq_ignore_ascii_case(body_name),
         "dynamic Help body does not belong to the exact root owner graph"
     );
     let before = logical_stored_row("Params", &snapshot.params, rows::HELP_PROPS)?
