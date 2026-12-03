@@ -22,8 +22,195 @@ pub struct HelpSearchIndex {
     pub postings: Vec<u8>,
 }
 
-pub fn decode(_index: &HelpSearchIndex) -> Result<Vec<HelpDocument>> {
-    anyhow::bail!("HelpSearch wire reader has not been implemented")
+/// Read the complete native master index. Every vocabulary byte range and
+/// posting must bind to a real document; no incomplete prefix is returned.
+pub fn decode(index: &HelpSearchIndex) -> Result<Vec<HelpDocument>> {
+    let document_text = decode_utf16le(&index.documents)?;
+    let vocabulary = decode_utf16le(&index.vocabulary)?;
+    let mut documents = Vec::new();
+    let mut expected_maximum = Vec::new();
+    let mut by_id = BTreeMap::new();
+    let mut urls = BTreeSet::new();
+    let mut previous = 0;
+    for line in lines(&document_text)? {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        let [id, maximum, version, url, title] = fields.as_slice() else {
+            anyhow::bail!("HelpSearch document record has an invalid field count")
+        };
+        let id: u32 = decimal(id, "HelpSearch document ID")?;
+        ensure!(
+            id > previous,
+            "HelpSearch document identities are zero, duplicate or unordered"
+        );
+        previous = id;
+        let maximum: u32 = decimal(maximum, "HelpSearch maximum frequency")?;
+        ensure!(
+            !url.is_empty() && urls.insert(*url) && !url.contains(['\r', '\n']),
+            "HelpSearch URL absent, duplicate or malformed"
+        );
+        ensure!(!title.contains(['\r', '\n']), "HelpSearch malformed title");
+        let version_le = fingerprint(version)?;
+        by_id.insert(id, documents.len());
+        documents.push(HelpDocument {
+            id,
+            version_le,
+            url: (*url).to_owned(),
+            title: (*title).to_owned(),
+            positions: BTreeMap::new(),
+        });
+        expected_maximum.push(maximum);
+    }
+    let mut offset = 0usize;
+    let mut previous_term: Option<&str> = None;
+    for line in lines(&vocabulary)? {
+        let fields = line.split(' ').collect::<Vec<_>>();
+        let [term, length, start] = fields.as_slice() else {
+            anyhow::bail!("HelpSearch vocabulary record has an invalid field count")
+        };
+        ensure!(
+            !term.is_empty() && !term.chars().any(char::is_whitespace),
+            "HelpSearch invalid term"
+        );
+        if let Some(prior) = previous_term {
+            ensure!(
+                prior.encode_utf16().cmp(term.encode_utf16()).is_lt(),
+                "HelpSearch vocabulary not in unique ordinal order"
+            );
+        }
+        previous_term = Some(*term);
+        let start: usize = decimal(start, "HelpSearch vocabulary byte offset")?;
+        let length: usize = decimal(length, "HelpSearch vocabulary byte length")?;
+        ensure!(
+            start == offset && length != 0,
+            "HelpSearch vocabulary ranges are not a complete consecutive partition"
+        );
+        offset = start
+            .checked_add(length)
+            .context("HelpSearch vocabulary range overflow")?;
+        let mut range = index
+            .postings
+            .get(start..offset)
+            .context("HelpSearch vocabulary range lies outside postings")?;
+        let mut previous_document = 0;
+        while !range.is_empty() {
+            let id = read_varint(&mut range)?;
+            ensure!(
+                id > previous_document,
+                "HelpSearch posting document is zero, duplicate or out of order"
+            );
+            previous_document = id;
+            let document = by_id
+                .get(&id)
+                .context("HelpSearch posting has no document")?;
+            let length = usize::try_from(read_varint(&mut range)?)?;
+            ensure!(length != 0, "HelpSearch posting position stream is empty");
+            let (mut stream, remaining) = range
+                .split_at_checked(length)
+                .context("HelpSearch position stream exceeds its term range")?;
+            range = remaining;
+            let mut positions = Vec::new();
+            let mut position = 0u32;
+            while !stream.is_empty() {
+                let delta = read_varint(&mut stream)?;
+                ensure!(
+                    positions.is_empty() || delta != 0,
+                    "HelpSearch duplicate term position"
+                );
+                position = position
+                    .checked_add(delta)
+                    .context("HelpSearch position overflow")?;
+                positions.push(position);
+            }
+            ensure!(
+                documents[*document]
+                    .positions
+                    .insert((*term).to_owned(), positions)
+                    .is_none(),
+                "HelpSearch duplicate term in one document"
+            );
+        }
+    }
+    ensure!(
+        offset == index.postings.len(),
+        "HelpSearch unreferenced posting bytes"
+    );
+    for (doc, maximum) in documents.iter().zip(expected_maximum) {
+        let actual = doc.positions.values().map(Vec::len).max().unwrap_or(0);
+        ensure!(
+            actual == usize::try_from(maximum)?,
+            "HelpSearch document maximum frequency differs from postings"
+        );
+    }
+    Ok(documents)
+}
+
+fn decode_utf16le(bytes: &[u8]) -> Result<String> {
+    ensure!(
+        bytes.len().is_multiple_of(2),
+        "HelpSearch UTF-16 payload has a partial code unit"
+    );
+    let units = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    String::from_utf16(&units).context("HelpSearch invalid UTF-16 text")
+}
+
+fn lines(text: &str) -> Result<impl Iterator<Item = &str>> {
+    ensure!(
+        text.is_empty() || text.ends_with("\r\n"),
+        "HelpSearch partial text record"
+    );
+    Ok(text.split_terminator("\r\n"))
+}
+
+fn decimal<T: std::str::FromStr + ToString>(value: &str, label: &str) -> Result<T> {
+    let number: T = value
+        .parse()
+        .ok()
+        .with_context(|| format!("invalid {label}"))?;
+    ensure!(number.to_string() == value, "noncanonical {label}");
+    Ok(number)
+}
+
+fn fingerprint(value: &str) -> Result<[u8; 16]> {
+    ensure!(
+        value.len() == 40
+            && value
+                .as_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            && value.ends_with("00000000"),
+        "HelpSearch unknown version fingerprint shape"
+    );
+    let mut bytes = [0; 16];
+    for (at, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[at * 2..at * 2 + 2], 16)?;
+    }
+    ensure!(bytes != [0; 16], "HelpSearch document version is nil");
+    Ok(bytes)
+}
+
+fn read_varint(input: &mut &[u8]) -> Result<u32> {
+    let mut value = 0u32;
+    for at in 0..5 {
+        let (byte, tail) = input
+            .split_first()
+            .context("HelpSearch truncated variable integer")?;
+        *input = tail;
+        ensure!(
+            at != 0 || *byte != 0,
+            "HelpSearch noncanonical leading zero group"
+        );
+        value = value
+            .checked_mul(128)
+            .and_then(|number| number.checked_add(u32::from(*byte & 0x7f)))
+            .context("HelpSearch variable integer exceeds u32")?;
+        if *byte & 0x80 != 0 {
+            return Ok(value);
+        }
+    }
+    anyhow::bail!("HelpSearch unterminated variable integer")
 }
 
 /// Serialize complete native logical records, independently of the text
