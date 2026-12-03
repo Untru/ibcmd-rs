@@ -4,7 +4,7 @@
 //! data page headers. Entry payload bytes are fetched on an explicit read.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet},
     error::Error,
     fmt,
     io::{self, Read, Seek, SeekFrom},
@@ -14,6 +14,9 @@ use ibcmd_core::limits::{ResourceLimitError, ResourceLimits};
 use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 
 use crate::{format::Revision, format15, format16};
+
+mod claim_index;
+use claim_index::ClaimIndex;
 
 const ELEMENT_HEADER_PREFIX_SIZE: usize = 20;
 const PAGE_MULTIPLIER: usize = 16;
@@ -460,88 +463,6 @@ struct BlockFields {
     next_page_address: u64,
 }
 
-#[derive(Clone, Copy)]
-struct ClaimedRange {
-    start: u64,
-    end: u64,
-    owner: u64,
-    order: usize,
-}
-
-struct ClaimIndex {
-    by_start: BTreeMap<u64, ClaimedRange>,
-    next_order: usize,
-}
-
-impl ClaimIndex {
-    fn with_initial(start: u64, end: u64, owner: u64) -> Self {
-        let mut index = Self {
-            by_start: BTreeMap::new(),
-            next_order: 0,
-        };
-        index.insert_unchecked(start, end, owner);
-        index
-    }
-
-    fn ensure_unclaimed(&self, address: u64, end: u64) -> Result<(), ReaderError> {
-        let predecessor = self
-            .by_start
-            .range(..address)
-            .next_back()
-            .map(|(_, claimed)| claimed)
-            .filter(|claimed| address < claimed.end);
-        let mut successors = self
-            .by_start
-            .range(address..end)
-            .map(|(_, claimed)| claimed);
-        let successor = successors.next();
-        let Some(mut conflict) = predecessor.or(successor) else {
-            return Ok(());
-        };
-
-        // A malformed candidate may span multiple existing ranges. Preserve the
-        // former linear check's observable error by reporting the earliest claim.
-        if let Some(claimed) = successor
-            && claimed.order < conflict.order
-        {
-            conflict = claimed;
-        }
-        for claimed in successors {
-            if claimed.order < conflict.order {
-                conflict = claimed;
-            }
-        }
-
-        if address == conflict.start {
-            return Err(ReaderError::RepeatedAddress {
-                address,
-                claimed_by: conflict.owner,
-            });
-        }
-        Err(ReaderError::Overlap {
-            address,
-            end,
-            conflicting_address: conflict.start,
-            conflicting_end: conflict.end,
-        })
-    }
-
-    fn insert_unchecked(&mut self, start: u64, end: u64, owner: u64) {
-        let order = self.next_order;
-        self.next_order += 1;
-        let previous = self.by_start.insert(
-            start,
-            ClaimedRange {
-                start,
-                end,
-                owner,
-                order,
-            },
-        );
-        debug_assert!(previous.is_none());
-    }
-}
-
 struct IndexState {
     claims: ClaimIndex,
     pages: usize,
@@ -625,7 +546,7 @@ fn build_index<R: Read + Seek>(
             layout.base_offset,
             layout.base_offset + layout.file_header_size as u64,
             0,
-        ),
+        )?,
         pages: 0,
         maximum_pages,
         policy,
@@ -859,7 +780,7 @@ fn index_free_pages<R: Read + Seek>(
             });
         }
         state.claims.ensure_unclaimed(physical, end)?;
-        state.claims.insert_unchecked(physical, end, start);
+        state.claims.insert_unchecked(physical, end, start)?;
         state.pages = state
             .pages
             .checked_add(1)
@@ -960,7 +881,7 @@ fn index_chain<R: Read + Seek>(
             })?;
         state
             .claims
-            .insert_unchecked(physical, page_end, start_address);
+            .insert_unchecked(physical, page_end, start_address)?;
         if state.policy == SourceOperationPolicy::Source {
             pages
                 .try_reserve(1)
@@ -1221,7 +1142,7 @@ mod tests {
 
     use ibcmd_core::limits::ResourceLimits;
 
-    use super::{ClaimIndex, ClaimedRange, ReaderError, StreamingReader};
+    use super::{ClaimIndex, ReaderError, StreamingReader};
     use crate::format15;
 
     #[test]
@@ -1320,21 +1241,21 @@ mod tests {
     fn legacy_ensure_unclaimed(
         address: u64,
         end: u64,
-        claims: &[ClaimedRange],
+        claims: &[(u64, u64, u64)],
     ) -> Result<(), ReaderError> {
-        for claimed in claims {
-            if address == claimed.start {
+        for &(start, claimed_end, owner) in claims {
+            if address == start {
                 return Err(ReaderError::RepeatedAddress {
                     address,
-                    claimed_by: claimed.owner,
+                    claimed_by: owner,
                 });
             }
-            if address < claimed.end && claimed.start < end {
+            if address < claimed_end && start < end {
                 return Err(ReaderError::Overlap {
                     address,
                     end,
-                    conflicting_address: claimed.start,
-                    conflicting_end: claimed.end,
+                    conflicting_address: start,
+                    conflicting_end: claimed_end,
                 });
             }
         }
@@ -1344,26 +1265,16 @@ mod tests {
     #[test]
     fn claim_index_matches_legacy_overlap_errors() {
         let ranges = [(40, 50, 4), (0, 10, 0), (20, 30, 2), (60, 70, 6)];
-        let mut index = ClaimIndex::with_initial(ranges[0].0, ranges[0].1, ranges[0].2);
+        let mut index = ClaimIndex::with_initial(ranges[0].0, ranges[0].1, ranges[0].2).unwrap();
         for &(start, end, owner) in &ranges[1..] {
-            index.insert_unchecked(start, end, owner);
+            index.insert_unchecked(start, end, owner).unwrap();
         }
-        let legacy = ranges
-            .into_iter()
-            .enumerate()
-            .map(|(order, (start, end, owner))| ClaimedRange {
-                start,
-                end,
-                owner,
-                order,
-            })
-            .collect::<Vec<_>>();
 
         for address in 0..80 {
             for end in address + 1..=80 {
                 assert_eq!(
                     index.ensure_unclaimed(address, end),
-                    legacy_ensure_unclaimed(address, end, &legacy),
+                    legacy_ensure_unclaimed(address, end, &ranges),
                     "candidate range {address}..{end}"
                 );
             }
@@ -1372,7 +1283,7 @@ mod tests {
 
     #[test]
     fn claim_index_accepts_adjacent_ranges() {
-        let index = ClaimIndex::with_initial(10, 20, 10);
+        let index = ClaimIndex::with_initial(10, 20, 10).unwrap();
 
         assert_eq!(index.ensure_unclaimed(0, 10), Ok(()));
         assert_eq!(index.ensure_unclaimed(20, 30), Ok(()));
@@ -1512,6 +1423,105 @@ mod tests {
         assert_eq!(reader.index().entries.len(), 5);
         assert_eq!(reader.read_named_data("root").unwrap(), Some(expected));
         assert_eq!(reader.read_named_data("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn fragmented_containers_preserve_index_and_payload_under_both_policies() {
+        use std::time::Instant;
+
+        use super::Layout;
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+
+        const PAGE_COUNT: usize = 8192;
+        const PAYLOAD_SIZE: usize = 8;
+        let expected: Vec<u8> = (0..PAGE_COUNT as u64).flat_map(u64::to_le_bytes).collect();
+        for layout in [Layout::format15(), Layout::format16()] {
+            let base = layout.base_offset as usize;
+            let toc = layout.file_header_size;
+            let named = toc + layout.block_header_size + layout.record_size;
+            let name = element_header("fragmented");
+            let data = named + layout.block_header_size + name.len();
+            let page_width = layout.block_header_size + PAYLOAD_SIZE;
+            // Traverse a full permutation of densely packed physical pages;
+            // the odd multiplier is invertible modulo the power-of-two count.
+            let page = |ordinal: usize| data + ((ordinal * 4051) % PAGE_COUNT) * page_width;
+            let address_bytes =
+                |address: u64| address.to_le_bytes()[..layout.address_width].to_vec();
+            let mut bytes = vec![0; base + data + PAGE_COUNT * page_width];
+            if base != 0 {
+                let preamble = decode_base64(include_str!(
+                    "../../../tests/fixtures/cf/format16-clean-room.cf.b64"
+                ));
+                bytes[..base].copy_from_slice(&preamble[..base]);
+            }
+            let mut file_header = address_bytes(layout.sentinel);
+            file_header.extend_from_slice(&512_u32.to_le_bytes());
+            file_header.extend_from_slice(&1_u32.to_le_bytes());
+            file_header.extend_from_slice(&0_u32.to_le_bytes());
+            bytes[base..base + toc].copy_from_slice(&file_header);
+
+            let mut record = address_bytes(named as u64);
+            record.extend(address_bytes(page(0) as u64));
+            record.extend(address_bytes(layout.sentinel));
+            let mut write_page = |address: usize, total: u64, next: u64, payload: &[u8]| {
+                let header = block_header(total, payload.len() as u64, next, layout.field_width);
+                let start = base + address;
+                let payload_start = start + layout.block_header_size;
+                bytes[start..payload_start].copy_from_slice(&header);
+                bytes[payload_start..payload_start + payload.len()].copy_from_slice(payload);
+            };
+            write_page(toc, record.len() as u64, layout.sentinel, &record);
+            write_page(named, name.len() as u64, layout.sentinel, &name);
+            for ordinal in 0..PAGE_COUNT {
+                let next = if ordinal + 1 == PAGE_COUNT {
+                    layout.sentinel
+                } else {
+                    page(ordinal + 1) as u64
+                };
+                let total = if ordinal == 0 {
+                    expected.len() as u64
+                } else {
+                    0
+                };
+                write_page(page(ordinal), total, next, &(ordinal as u64).to_le_bytes());
+            }
+
+            let limits =
+                ResourceLimits::new(8, PAGE_COUNT, bytes.len() as u64, bytes.len() as u64, 200)
+                    .unwrap();
+            let started = Instant::now();
+            let mut bounded = StreamingReader::open(Cursor::new(&bytes), limits).unwrap();
+            let bounded_index_time = started.elapsed();
+            let started = Instant::now();
+            let mut source = StreamingReader::open_with_policy(
+                Cursor::new(&bytes),
+                limits,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let source_index_time = started.elapsed();
+            println!(
+                "{:?}: {} fragmented pages; Bounded index {:?}, Source index {:?}",
+                layout.revision, PAGE_COUNT, bounded_index_time, source_index_time
+            );
+            assert_eq!(bounded.index().revision, layout.revision);
+            assert_eq!(source.index(), bounded.index());
+            assert_eq!(source.index().indexed_pages, PAGE_COUNT + 2);
+            let chain = source.index().entries[0].data.as_ref().unwrap();
+            assert_eq!(chain.pages.len(), PAGE_COUNT);
+            for (ordinal, indexed) in chain.pages.iter().enumerate() {
+                assert_eq!(indexed.address, page(ordinal) as u64);
+            }
+            assert_eq!(
+                bounded.read_named_data("fragmented").unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+            assert_eq!(
+                source.read_named_data("fragmented").unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+        }
     }
 
     fn block_header(data: u64, page: u64, next: u64, width: usize) -> Vec<u8> {

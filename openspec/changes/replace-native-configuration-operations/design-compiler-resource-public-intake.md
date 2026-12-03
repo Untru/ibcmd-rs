@@ -145,7 +145,36 @@ quotas are removed. Compression/profile identifiers and the unclassified
 vendor adaptation, generated schema JSON, dependency, native fallback, new
 resource cap or speculative replacement solver is part of B.
 
-Follow-up owner task: implement an efficient fallible ordered interval index for
-V8 ClaimIndex with the same predecessor/successor overlap and first-claim
-diagnostics, supported fragmented-page measurements and no asymptotic regression.
-Until that task is proven, B1 is not an all-allocation-safe Source reader claim.
+## Follow-up task 6e: fallible ordered V8 claims
+
+Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index
+over an append-only node arena. Stable arena handles provide claim order as well
+as links; rotations update links, never claim order. A one-node reservation
+using `Vec::try_reserve` precedes every insertion, including the file-header
+claim. After a successful reservation the append and rotations allocate
+nothing. A failed reservation returns `StorageBuildError::AllocationFailed`
+for the interval claim index, leaving its previous state intact. Both policies
+use the same path; explicit bounded quotas and the existing order of container
+validation and cancellation checks do not change.
+
+The index only stores positive, disjoint, already validated physical ranges.
+Ordered search prunes the subtrees that cannot intersect the candidate; if
+several claims intersect, choose the earliest appended claim, not the nearest
+address. This preserves repeated-address ownership and overlap diagnostics,
+including candidates intersecting a predecessor and multiple successors. With
+`n` claims and `k` intersecting ranges, insertion and disjoint search are
+`O(log n)`, a conflict search is `O(log n + k)`, and storage is `O(n)`. There
+is no sorted-vector shift, linear full-index scan, new page ceiling or extra
+representation quota. The arena grows with actual claims, not possible pages
+in a sparse file.
+
+Evidence: compare diagnostics to the former insertion-order linear oracle;
+inject deterministic reservation failure before inserting a claim and confirm
+that the error is typed and the former diagnostics and state survive unchanged;
+check tree balance and reachability after ascending, descending and permuted
+large claim sequences; generate fragmented Format15 and Format16 containers
+with physically non-monotonic page links and verify full index and data bytes
+under both policies. Measure the fragmented control rather than declaring
+success merely because the crate builds. This remains a specific allocation
+frontier: even when proven, it does not make B1 an all-allocation-safe Source
+reader claim.
