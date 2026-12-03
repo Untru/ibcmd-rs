@@ -23,6 +23,8 @@ pub(super) enum Mode {
     PlainChart,
     AllShared,
     MissingRecorder,
+    MultilineLf,
+    MultilineCrlf,
 }
 
 fn public(profile: BootstrapProfile) -> PathBuf {
@@ -64,14 +66,27 @@ pub(super) fn extend_source(
         };
         for name in names {
             let relative = format!("{folder}/{name}.xml");
-            files.push((
-                source.join(&relative),
-                Arc::new(std::fs::read(tree.join(&relative)).unwrap()),
-            ));
+            let mut bytes = std::fs::read(tree.join(&relative)).unwrap();
+            if kind == REGISTER && matches!(mode, Mode::MultilineLf | Mode::MultilineCrlf) {
+                let eol = if mode == Mode::MultilineCrlf {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                let mut xml = String::from_utf8(bytes).unwrap();
+                for (property, prefix) in [("Synonym", "Synonym"), ("ListPresentation", "Line")] {
+                    let localized = format!(
+                        "<{property}><v8:item><v8:lang>ru</v8:lang><v8:content>{prefix} one{eol}{prefix} two &#13;{eol}{prefix} three &amp; &quot;quote&quot;</v8:content></v8:item></{property}>"
+                    );
+                    xml = xml.replace(&format!("<{property}/>"), &localized);
+                }
+                bytes = xml.into_bytes();
+            }
+            files.push((source.join(&relative), Arc::new(bytes)));
             children.push_str(&format!("<{kind}>{name}</{kind}>"));
         }
     }
-    if mode == Mode::AllShared {
+    if !matches!(mode, Mode::PlainChart | Mode::MissingRecorder) {
         let relative = "Documents/CovCalculationRecorder.xml";
         files.push((
             source.join(relative),
@@ -414,5 +429,40 @@ fn calculation_initial_graph_rejects_missing_recorder_and_generated_alias() {
             plan(&candidate, &opts).is_err(),
             "duplicate generated type accepted"
         );
+    }
+}
+
+#[test]
+fn calculation_register_localized_cache_retains_native_line_breaks() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mode in [Mode::MultilineLf, Mode::MultilineCrlf] {
+            let result = plan(
+                &staged(profile, mode),
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let stored_eol = if mode == Mode::MultilineCrlf {
+                "\r\r\n"
+            } else {
+                "\r\n"
+            };
+            for (key, prefix) in [(rows::REGISTRY, "Synonym"), (rows::SYNONYMS, "Line")] {
+                let expected = format!(
+                    "{prefix} one{stored_eol}{prefix} two \r{stored_eol}{prefix} three & \"\"quote\"\""
+                );
+                let raw = String::from_utf8(
+                    inflate(&result.params.iter().find(|r| r.name == key).unwrap().bytes).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    raw.matches(&expected).count(),
+                    4,
+                    "{profile:?}/{mode:?}/{key}"
+                );
+            }
+        }
     }
 }
