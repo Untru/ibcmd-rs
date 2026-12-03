@@ -293,7 +293,7 @@ fn table_properties(
     // corpus and the branch row carry it the same way).
     let table_data_type = code_text(
         item(p, schema::TABLE_TABLE_DATA_TYPE_SLOT)?,
-        &[("NonobjectData", 1), ("ObjectData", 0)],
+        schema::TABLE_DATA_TYPE_CODES,
     )?;
     let (key_fields, input_by_string) = table_ref_lists(row)?;
     let modes = list(item(p, schema::TABLE_SEARCH_MODES_SLOT)?)?;
@@ -1618,6 +1618,85 @@ mod tests {
                 compile_descriptor(schema::TABLE_KIND, &table, invalid.as_bytes(), &context)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn native_table_import_canonicalizes_zero_and_multiple_object_keys_to_record_data() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-multi-key-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let field_start = table_xml.find("<Field uuid=").unwrap();
+        let field_end =
+            table_xml[field_start..].find("</Field>").unwrap() + field_start + "</Field>".len();
+        let second = table_xml[field_start..field_end]
+            .replace(
+                "63ec6041-a6b3-40b5-88d9-ba4a95747bbb",
+                "27c39344-e0e3-4ad1-92d7-c8f7e1f0c265",
+            )
+            .replace("<Name>Поле1</Name>", "<Name>SecondField</Name>");
+        let original=table_xml.replace("</ChildObjects>",&format!("{second}</ChildObjects>"))
+            .replace("<TableDataType>NonobjectData</TableDataType>","<TableDataType>ObjectData</TableDataType>")
+            .replace("<KeyFields/>","<KeyFields><xr:Field>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.Поле1</xr:Field><xr:Field>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.SecondField</xr:Field></KeyFields>");
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (owner.clone(), root_xml),
+                (table.clone(), original.as_str()),
+            ]
+            .map(|(path, source)| {
+                (
+                    path,
+                    Arc::new(
+                        source
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                )
+            });
+            let cx = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let encoded = compile_descriptor(schema::TABLE_KIND, &table, &files[1].1, &cx).unwrap();
+            let row = parse_row(&encoded).unwrap();
+            let parsed = Row::parse(&row, schema::TABLE_KIND).unwrap();
+            assert_eq!(
+                parsed.payload[schema::TABLE_TABLE_DATA_TYPE_SLOT],
+                Brace::num(1),
+                "native import normalizes multi-key ObjectData to NonobjectData"
+            );
+            assert_eq!(
+                table_ref_lists(&parsed).unwrap().0,
+                ["Поле1", "SecondField"]
+            );
+            let zero = table_xml.replace(
+                "<TableDataType>NonobjectData</TableDataType>",
+                "<TableDataType>ObjectData</TableDataType>",
+            );
+            let zero_files = [(owner.clone(), root_xml), (table.clone(), zero.as_str())].map(
+                |(path, source)| {
+                    (
+                        path,
+                        Arc::new(
+                            source
+                                .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                                .into_bytes(),
+                        ),
+                    )
+                },
+            );
+            let zero_cx = DescriptorContext::with_files(&root, version, &zero_files).unwrap();
+            let zero_encoded =
+                compile_descriptor(schema::TABLE_KIND, &table, &zero_files[1].1, &zero_cx).unwrap();
+            let zero_row = parse_row(&zero_encoded).unwrap();
+            let zero_parsed = Row::parse(&zero_row, schema::TABLE_KIND).unwrap();
+            assert_eq!(
+                zero_parsed.payload[schema::TABLE_TABLE_DATA_TYPE_SLOT],
+                Brace::num(1),
+                "zero-key ObjectData also normalizes"
+            );
+            assert!(table_ref_lists(&zero_parsed).unwrap().0.is_empty());
         }
     }
 

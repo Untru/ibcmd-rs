@@ -249,8 +249,19 @@ pub(super) fn compile_table(
     let obj = Obj::new(object, context)?;
     let mut body = complete_body(&obj, schema::TABLE_KIND)?;
     body[schema::TABLE_TYPE_SLOT] = obj.code("TableType", &[("Table", 0), ("Expression", 1)])?;
-    body[schema::TABLE_TABLE_DATA_TYPE_SLOT] =
-        obj.code("TableDataType", &[("NonobjectData", 1), ("ObjectData", 0)])?;
+    let data_type = obj.text(schema::TABLE_DATA_TYPE_PROPERTY);
+    let normalized = schema::normalize_table_data_type(
+        data_type,
+        obj.props
+            .child("KeyFields")
+            .map_or(0, |keys| keys.children.len()),
+    );
+    let data_type_normalized = data_type != normalized;
+    let code = schema::TABLE_DATA_TYPE_CODES
+        .iter()
+        .find_map(|(name, code)| (*name == normalized).then_some(*code))
+        .ok_or_else(|| anyhow!("unknown external-source TableDataType {data_type}"))?;
+    body[schema::TABLE_TABLE_DATA_TYPE_SLOT] = Brace::num(code);
     body[schema::TABLE_NAME_IN_DATA_SOURCE_SLOT] = string_prop(obj.props, "NameInDataSource");
     body[schema::TABLE_EXPRESSION_IN_DATA_SOURCE_SLOT] = brace_list![
         Brace::num(0),
@@ -362,6 +373,7 @@ pub(super) fn compile_table(
         body,
         owner_collections(&obj, full, schema::TABLE_KIND)?,
         original,
+        data_type_normalized,
     )
 }
 
@@ -491,6 +503,7 @@ pub(super) fn compile_cube(
         body,
         cube_collections(&obj, full)?,
         original,
+        false,
     )
 }
 
@@ -711,6 +724,7 @@ pub(super) fn compile_dimension_table(
         body,
         owner_collections(&obj, full, schema::DIMENSION_TABLE_KIND)?,
         original,
+        false,
     )
 }
 
@@ -720,6 +734,7 @@ fn finish_descriptor(
     body: Vec<Brace>,
     collections: Vec<Brace>,
     original: &[u8],
+    data_type_normalized: bool,
 ) -> Result<Brace> {
     let context = obj.cx;
     let mut row = vec![
@@ -737,7 +752,7 @@ fn finish_descriptor(
         compat: compatibility(context),
     };
     let rendered = write_document(&decode_row(kind, &row, &export)?, &context.version);
-    verify_roundtrip(original, rendered.as_bytes())?;
+    verify_roundtrip(original, rendered.as_bytes(), data_type_normalized)?;
     Ok(row)
 }
 
@@ -915,11 +930,45 @@ fn signature(element: &XmlElement, inherited: &Namespaces) -> Result<Signature> 
     })
 }
 
-fn verify_roundtrip(original: &[u8], rendered: &[u8]) -> Result<()> {
+fn verify_roundtrip(original: &[u8], rendered: &[u8], data_type_normalized: bool) -> Result<()> {
     let source = XmlReader::from_slice(original)?;
     let result = XmlReader::from_slice(rendered)?;
-    let source = signature(source.root(), &Namespaces::new())?;
+    let mut source = signature(source.root(), &Namespaces::new())?;
     let result = signature(result.root(), &Namespaces::new())?;
+    if data_type_normalized {
+        // Exactly one namespace-bound property may differ when the measured
+        // native multi/zero-key normalization is selected by the compiler.
+        let [table] = source.children.as_mut_slice() else {
+            bail!("invalid EDS Table source envelope")
+        };
+        ensure!(
+            table.name.0 == schema::XML_METADATA_NAMESPACE && table.name.1 == schema::TABLE_KIND,
+            "invalid EDS Table source namespace"
+        );
+        let properties = table
+            .children
+            .iter_mut()
+            .find(|node| {
+                node.name.0 == schema::XML_METADATA_NAMESPACE
+                    && node.name.1 == schema::XML_PROPERTIES
+            })
+            .ok_or_else(|| anyhow!("missing EDS Table properties"))?;
+        let mut matching = properties.children.iter_mut().filter(|node| {
+            node.name.0 == schema::XML_METADATA_NAMESPACE
+                && node.name.1 == schema::TABLE_DATA_TYPE_PROPERTY
+        });
+        let prop = matching
+            .next()
+            .ok_or_else(|| anyhow!("missing EDS TableDataType"))?;
+        ensure!(
+            matching.next().is_none()
+                && prop.attrs.is_empty()
+                && prop.children.is_empty()
+                && prop.text == schema::TABLE_DATA_TYPE_OBJECT,
+            "invalid native EDS TableDataType normalization"
+        );
+        prop.text = schema::TABLE_DATA_TYPE_RECORD.to_owned();
+    }
     ensure!(
         source == result,
         "EDS child source contains a property, identity, or child not represented by the native descriptor"

@@ -25,6 +25,23 @@ pub const XML_TYPE_NAME: &str = "Type";
 pub const XML_TYPE_ATTRIBUTE: &str = "type";
 pub const XML_SCHEMA_INSTANCE_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 pub const XML_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
+pub const XML_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
+
+pub const TABLE_DATA_TYPE_PROPERTY: &str = "TableDataType";
+pub const TABLE_DATA_TYPE_OBJECT: &str = "ObjectData";
+pub const TABLE_DATA_TYPE_RECORD: &str = "NonobjectData";
+pub const TABLE_DATA_TYPE_CODES: &[(&str, i64)] =
+    &[(TABLE_DATA_TYPE_RECORD, 1), (TABLE_DATA_TYPE_OBJECT, 0)];
+
+/// Native XML import uses object-data storage only with exactly one key
+/// field. Both zero and multiple keys normalize to record data on 27/85.
+pub fn normalize_table_data_type(source: &str, key_count: usize) -> &str {
+    if source == TABLE_DATA_TYPE_OBJECT && key_count != 1 {
+        TABLE_DATA_TYPE_RECORD
+    } else {
+        source
+    }
+}
 
 /// Inline EDS member wrappers around the shared attribute body.
 pub const INLINE_FIELD_RECORD_CODE: i64 = 1;
