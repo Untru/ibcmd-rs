@@ -144,6 +144,9 @@ pub struct BootstrapPlan {
     /// Complete configuration-generated records in newly created relations.
     /// Executors must consume these together with the exact created definitions.
     pub initial_rows: Vec<InitialTableRows>,
+    /// Configuration-generated records in an already existing core relation.
+    /// These are independent of newly created application relations.
+    pub existing_initial_rows: Vec<InitialTableRows>,
     /// Declared module assets whose bytes the apply moves unchanged. They
     /// do not contribute schema or service-cache entries. This includes
     /// protected modules; this planner does not rewrite their payloads.
@@ -1385,6 +1388,7 @@ pub fn plan_with_clock(
         files,
         created_tables: physical.tables,
         initial_rows: physical.initial_rows,
+        existing_initial_rows: Vec::new(),
         asset_rows,
         preserved_platform_state,
     })
