@@ -1123,6 +1123,9 @@ pub fn retained_diagnostic(error: &anyhow::Error) -> Option<String> {
     if let Some(census) = error.downcast_ref::<CensusCollectorFailure>() {
         return Some(census.to_string());
     }
+    if let Some(binding) = error.downcast_ref::<ShutdownHandleBinding>() {
+        return Some(binding.to_string());
+    }
     #[cfg(windows)]
     if let Some(com) = error.downcast_ref::<infobase_com::ComStatus>() {
         return Some(com.to_string());
@@ -1877,11 +1880,22 @@ impl NativeRuntime {
         }
         for row in current {
             if row.pid != self.binding.agent.pid && row.pid != self.binding.ras.pid {
-                self.shutdown_handles.insert(
-                    row.pid,
-                    KernelProcess::bind_for_shutdown(row)
-                        .context("owned shutdown descendant handle")?,
-                );
+                let handle = match KernelProcess::bind_for_shutdown(row) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        let current = self.shutdown_census()?;
+                        if !current.iter().any(|process| process.pid == row.pid) {
+                            // Never signal from the older sample. Rebuild the graph
+                            // if the failed binding is gone in a complete census.
+                            return Err(ShutdownMembershipChanged.into());
+                        }
+                        let code = error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error);
+                        return Err(error).context(ShutdownHandleBinding { pid: row.pid, code });
+                    }
+                };
+                self.shutdown_handles.insert(row.pid, handle);
             }
         }
         let rows = self
@@ -3407,6 +3421,24 @@ impl std::fmt::Display for ShutdownMembershipChanged {
 }
 
 impl std::error::Error for ShutdownMembershipChanged {}
+
+#[derive(Debug)]
+struct ShutdownHandleBinding {
+    pid: u32,
+    code: Option<i32>,
+}
+
+impl std::fmt::Display for ShutdownHandleBinding {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "cold descendant handle for PID {} unproved", self.pid)?;
+        if let Some(code) = self.code {
+            write!(out, " (Win32 code {code})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ShutdownHandleBinding {}
 
 fn require_shutdown_graph(
     first: &[&CensusIdentity],

@@ -555,3 +555,14 @@ A listener can appear between the two reads. The shutdown controller now
 repeats a complete census after this specific mismatch within the phase
 deadline. Any change to the graph between handle acquisition and the
 first stop also requires a fresh graph and fresh original handles.
+
+On `3300d8bc` with earlier private owners stopped, the public command
+replaced PID 51424 with PID 62944. Client PID 4484 retained RAC session
+`3e25acf5-9508-4004-9462-ac012db19acf`, advanced its server call count
+from 114 to 566, and closed normally after three verified polls. The
+cold graph reached descendant handle acquisition and refused before any
+stop. Subsequent read-only checks bound the original anchors and the
+current manager, worker, and helper. The helper PID changed from 89276
+to 44736 during those checks. A failed descendant binding now requires
+a new complete graph when that PID is absent in a fresh census. A PID
+that remains present still requires its original handle and identity.
