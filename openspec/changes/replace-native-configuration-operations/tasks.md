@@ -147,6 +147,9 @@ and `verify-change` / `review-change` to each integrated increment.
   32 exact native planner/own File cases, independent correction review
   approved; live SQL, unmeasured valid shared-index/splitting combination
   and complete-family acceptance remain open.
+  [Integrated initial-family replay](evidence/integrated-initial-families-fe2baae4.md):
+  198 exact saved native stages, and all four full Coverage stages now advance
+  through both register families to the next chart-family boundary.
 - [ ] 6b1. Implement first publication of configuration-generated
   application records, starting with measured empty and ordered nonempty
   enumerations. Bind them to the shared typed table definitions and all
