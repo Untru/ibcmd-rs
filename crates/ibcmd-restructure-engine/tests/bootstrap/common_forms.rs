@@ -225,66 +225,95 @@ fn geographical_schema_field_preserves_the_native_managed_form_bundle() {
     let name = format!("{owner}.0");
     let packed =
         ibcmd_form_writer::pack_native_form_body_blob_through(&xml, None, None, None).unwrap();
-    let native = inflate(&packed.blob).unwrap();
-    let text = std::str::from_utf8(&native).unwrap();
-    source.staged_rows.insert(name.clone(), packed.blob);
-    regenerate_versions(&mut source);
-    let staged = source.staged_rows.clone();
-    let result = plan(&source, &opts).expect("native geographical field must be admitted");
-    assert!(result.asset_rows.contains(&name));
-    assert_eq!(source.staged_rows, staged);
-    assert_eq!(result.schema, baseline.schema);
-    assert_eq!(result.names, baseline.names);
-    // Exact native staged- and applied-row plaintext SHA in the public 8.5
-    // English and Russian Coverage first-publication snapshots.
+    let written_body = inflate(&packed.blob).unwrap();
+    let written_text = std::str::from_utf8(&written_body).unwrap();
+    // Native Coverage stores the omitted embedded services as anonymous
+    // identities and the generated action panel with the English suffix.
+    // Reconstruct these three measured wire differences in test data only:
+    // no actual native body is kept in the repository. The frozen digest
+    // below independently proves the reconstruction is the exact native row.
+    let native_text = written_text
+        .replace(
+            "{2,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,\"ProbeContextMenu\"",
+            "{0},0,0,0,8,\"ProbeContextMenu\"",
+        )
+        .replace(
+            "{3,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,0,\"ProbeExtendedTooltip\"",
+            "{0},0,0,0,0,\"ProbeExtendedTooltip\"",
+        )
+        .replace(
+            "ProbeПанельДействийВыделенныхСтрок",
+            "ProbeSelectedRowsActionsPanel",
+        );
     assert_eq!(
-        format!("{:x}", Sha256::digest(&native)),
+        format!("{:x}", Sha256::digest(native_text.as_bytes())),
         "163511d363472b6a1d216e8331015a07c02ad6076a34a924cf729e29e7414c67"
     );
 
-    let parsed = parse_form_body_plain(text).unwrap();
-    let (classic, facts) = down_convert_form_body_8_5_1(&parsed).unwrap();
+    fn geographical_item(document: &str) -> Vec<&str> {
+        let start = document
+            .find("<GeographicalSchemaField name=\"Probe\" id=\"1\">")
+            .unwrap();
+        let closing = "</GeographicalSchemaField>";
+        let end = document[start..].find(closing).unwrap() + start + closing.len();
+        document[start..end].lines().map(str::trim).collect()
+    }
+    let expected_item = geographical_item(std::str::from_utf8(&xml).unwrap());
     let refs = BTreeMap::new();
-    let classic_xml = extract_form_body_xml_from_body_timed(
-        &classic,
-        &FormParseContext::new(
-            &refs,
-            &std::collections::BTreeSet::new(),
-            &DcsTypeIndex::new(),
-            &refs,
-            &Arc::new(BTreeMap::new()),
-            &BTreeMap::new(),
-            &Arc::new(InformationRegisterMasterDimensionIndex::new()),
-            None,
-            None,
+    for (body, text) in [
+        (packed.blob, written_text),
+        (
+            deflate(native_text.as_bytes()).unwrap(),
+            native_text.as_str(),
         ),
-        None,
-    )
-    .unwrap();
-    let (written, assets) =
-        apply_form_facts_8_5_1(classic_xml, &facts, &refs, None, false).unwrap();
-    assert!(assets.is_empty());
-    let start = written
-        .find("<GeographicalSchemaField name=\"Probe\" id=\"1\">")
+    ] {
+        source.staged_rows.insert(name.clone(), body);
+        regenerate_versions(&mut source);
+        let staged = source.staged_rows.clone();
+        let result = plan(&source, &opts).expect("native geographical field must be admitted");
+        assert!(result.asset_rows.contains(&name));
+        assert_eq!(source.staged_rows, staged);
+        assert_eq!(result.schema, baseline.schema);
+        assert_eq!(result.names, baseline.names);
+        for row in result.params.iter().filter(|row| row.name.ends_with(".si")) {
+            let old = baseline
+                .params
+                .iter()
+                .find(|old| old.name == row.name)
+                .unwrap();
+            assert_eq!(inflate(&row.bytes).unwrap(), inflate(&old.bytes).unwrap());
+        }
+        let parsed = parse_form_body_plain(text).unwrap();
+        let (classic, facts) = down_convert_form_body_8_5_1(&parsed).unwrap();
+        let classic_xml = extract_form_body_xml_from_body_timed(
+            &classic,
+            &FormParseContext::new(
+                &refs,
+                &std::collections::BTreeSet::new(),
+                &DcsTypeIndex::new(),
+                &refs,
+                &Arc::new(BTreeMap::new()),
+                &BTreeMap::new(),
+                &Arc::new(InformationRegisterMasterDimensionIndex::new()),
+                None,
+                None,
+            ),
+            None,
+        )
         .unwrap();
-    let end = written[start..].find("</GeographicalSchemaField>").unwrap() + start;
-    let item = &written[start..end];
-    assert!(
-        item.contains("<ContextMenu name=\"ProbeContextMenu\" id=\"2\"/>"),
-        "{item}"
-    );
-    assert!(
-        item.contains("<ExtendedTooltip name=\"ProbeExtendedTooltip\" id=\"3\"/>"),
-        "{item}"
-    );
-    assert!(
-        !item.contains("<Width>") && !item.contains("<Height>"),
-        "{item}"
-    );
+        let (written, assets) =
+            apply_form_facts_8_5_1(classic_xml, &facts, &refs, None, false).unwrap();
+        assert!(assets.is_empty());
+        assert_eq!(
+            geographical_item(&written),
+            expected_item,
+            "default field values and generated XML service identities must match native"
+        );
 
-    // An unexplained non-default option is not admitted just because the
-    // form record has a known class and bag revision.
-    let wrong = text.replace("{2,50,10,1,1,0,", "{2,51,10,1,1,0,");
-    assert_ne!(wrong, text);
-    assert!(FormBodyContainer::parse_complete(&wrong, &refs).is_err());
+        // An unexplained non-default option is not admitted just because the
+        // form record has a known class and bag revision.
+        let wrong = text.replace("{2,50,10,1,1,0,", "{2,51,10,1,1,0,");
+        assert_ne!(wrong, text);
+        assert!(FormBodyContainer::parse_complete(&wrong, &refs).is_err());
+    }
 }
