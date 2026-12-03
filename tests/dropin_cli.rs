@@ -204,7 +204,7 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::ExportObjects => {
                 assert_malformed(&args, "Не указано значение параметра: out");
             }
-            NodeKind::ExportInfo => {
+            NodeKind::ExportInfo | NodeKind::GenerationId => {
                 args.push("--db-user=sa");
                 assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
             }
