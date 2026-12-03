@@ -128,14 +128,14 @@ fn the_table_is_exactly_the_two_it_replaced() {
         .iter()
         .map(|&(kind, folder)| (folder, kind))
         .collect();
-    assert_eq!(ROOT_COLLECTIONS.len(), 48);
+    assert_eq!(ROOT_COLLECTIONS.len(), ROOT_KINDS.len());
     assert_eq!(table, expected);
     let nested: BTreeSet<_> = NESTED_COLLECTIONS.iter().copied().collect();
     let expected_nested: BTreeSet<_> = NESTED_KINDS
         .iter()
         .map(|&(kind, folder)| (folder, kind))
         .collect();
-    assert_eq!(NESTED_COLLECTIONS.len(), 7);
+    assert_eq!(NESTED_COLLECTIONS.len(), NESTED_KINDS.len());
     assert_eq!(nested, expected_nested);
     // One folder per kind and one kind per folder, root and nested together.
     let all: Vec<_> = ROOT_COLLECTIONS.iter().chain(NESTED_COLLECTIONS).collect();
