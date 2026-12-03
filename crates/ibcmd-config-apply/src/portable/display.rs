@@ -197,6 +197,41 @@ pub(super) fn admit(
     ))
 }
 
+pub(super) fn publish(
+    output: &mut ConfigurationSnapshot,
+    changes: &[SynonymChange],
+    now: &StoredTimestamp,
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let params = Rows::new(&output.params);
+    let registry = inflate_complete_row(
+        &params
+            .stored(REGISTRY_ROW)
+            .context("metadata registry missing")?,
+    )?;
+    let (registry, count) = rewrite_registry(&registry, changes)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let versions = si::set_si_version(
+        &params
+            .stored(SI_VERSIONS)
+            .context("service version map missing")?,
+        REGISTRY_ROW,
+        Uuid::new_v4(),
+    )?;
+    super::structural::replace(
+        &mut output.params,
+        REGISTRY_ROW,
+        &deflate(&registry)?,
+        true,
+        now,
+    )?;
+    super::structural::replace(&mut output.params, SI_VERSIONS, &versions, false, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,39 +271,4 @@ mod tests {
             .is_err()
         );
     }
-}
-
-pub(super) fn publish(
-    output: &mut ConfigurationSnapshot,
-    changes: &[SynonymChange],
-    now: &StoredTimestamp,
-) -> Result<()> {
-    if changes.is_empty() {
-        return Ok(());
-    }
-    let params = Rows::new(&output.params);
-    let registry = inflate_complete_row(
-        &params
-            .stored(REGISTRY_ROW)
-            .context("metadata registry missing")?,
-    )?;
-    let (registry, count) = rewrite_registry(&registry, changes)?;
-    if count == 0 {
-        return Ok(());
-    }
-    let versions = si::set_si_version(
-        &params
-            .stored(SI_VERSIONS)
-            .context("service version map missing")?,
-        REGISTRY_ROW,
-        Uuid::new_v4(),
-    )?;
-    super::structural::replace(
-        &mut output.params,
-        REGISTRY_ROW,
-        &deflate(&registry)?,
-        true,
-        now,
-    )?;
-    super::structural::replace(&mut output.params, SI_VERSIONS, &versions, false, now)
 }
