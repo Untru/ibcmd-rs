@@ -54,6 +54,8 @@ mod generated_types;
 mod information_registers;
 #[path = "bootstrap/nonpersistent.rs"]
 mod nonpersistent;
+#[path = "bootstrap/physical_help_dependencies.rs"]
+mod physical_help_dependencies;
 #[path = "bootstrap/publication_gaps.rs"]
 mod publication_gaps;
 #[path = "bootstrap/registry_identity.rs"]
@@ -515,6 +517,10 @@ fn member_source_input(
     }
     if members.defined_xdto {
         defined_xdto::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if members.physical_help_dependencies {
+        physical_help_dependencies::extend_source(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mode) = members.publication_gaps {
@@ -1975,6 +1981,7 @@ struct MemberSource {
     accounting_registers: Option<accounting_registers::Mode>,
     publication_gaps: Option<publication_gaps::Mode>,
     defined_xdto: bool,
+    physical_help_dependencies: bool,
 }
 
 #[test]

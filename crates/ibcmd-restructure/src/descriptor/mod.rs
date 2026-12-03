@@ -168,7 +168,14 @@ pub const TS_ATTRIBUTES: &str = "888744e1-b616-11d4-9436-004095e12fc7";
 
 // Enumerations as the rows store them.
 pub const EDIT_TYPE: Codes = &[("InList", 0), ("InDialog", 1), ("BothWays", 2)];
-pub const CHOICE_MODE: Codes = &[("FromForm", 0), ("QuickChoice", 1), ("BothWays", 2)];
+pub const CHOICE_MODE_FROM_FORM: i64 = 0;
+pub const CHOICE_MODE_QUICK_CHOICE: i64 = 1;
+pub const CHOICE_MODE_BOTH_WAYS: i64 = 2;
+pub const CHOICE_MODE: Codes = &[
+    ("FromForm", CHOICE_MODE_FROM_FORM),
+    ("QuickChoice", CHOICE_MODE_QUICK_CHOICE),
+    ("BothWays", CHOICE_MODE_BOTH_WAYS),
+];
 pub const CODE_TYPE: Codes = &[("Number", 0), ("String", 1)];
 pub const DEFAULT_PRESENTATION: Codes = &[("AsCode", 0), ("AsDescription", 1)];
 /// A Task has no code, so its own set is `AsNumber`, `AsDescription`, and its

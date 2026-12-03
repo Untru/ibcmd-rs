@@ -88,8 +88,9 @@ const TYPE_CLASS_IDS: &[&str] = &[
 
 /// Serialized native class orders, grouped by identical inventories. Indexes
 /// refer to the independent class-ID legend above. The original 194 cases
-/// include four complete Coverage snapshots; the final seven inventories
+/// include four complete Coverage snapshots; the next seven inventories
 /// add 24 independently measured chart/service/task composition controls.
+/// The final inventory adds two mixed physical HelpProps controls.
 const NATIVE_TYPE_INDEX_INVENTORIES: &[(usize, &[usize])] = &[
     (2, &[0, 10, 3, 1, 2, 9, 8, 7]),
     (2, &[0, 10, 3, 1, 2, 9, 8, 7, 13, 25]),
@@ -128,6 +129,7 @@ const NATIVE_TYPE_INDEX_INVENTORIES: &[(usize, &[usize])] = &[
     (4, &[15, 16]),
     (4, &[17]),
     (6, &[27]),
+    (2, &[0, 10, 3, 1, 2, 9, 8, 5, 7, 4, 13, 25]),
 ];
 
 #[test]
@@ -147,7 +149,47 @@ fn declared_type_index_phases_match_frozen_native_inventories() {
         assert_eq!(iteration_order(insertion).unwrap(), expected);
         matched += count;
     }
-    assert_eq!(matched, 218);
+    assert_eq!(matched, 220);
+}
+
+#[test]
+fn physical_help_mixed_type_index_class_order_matches_native() {
+    // Independently observed on 8.3.27 and 8.5.1: the class-collection
+    // expansion at the ninth insertion distinguishes the IR phase when
+    // Report/DataProcessor both own tabular sections.
+    let expected = [0, 10, 3, 1, 2, 9, 8, 5, 7, 4, 13, 25].map(|index| TYPE_CLASS_IDS[index]);
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                physical_help_dependencies: true,
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &source,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let row = result
+            .params
+            .iter()
+            .find(|row| row.name == rows::TYPE_INDEX)
+            .unwrap();
+        let index = TypeIndex::parse(&inflate(&row.bytes).unwrap()).unwrap();
+        let actual = index
+            .sections
+            .iter()
+            .map(|section| section.class.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{profile:?}");
+    }
 }
 
 #[test]
