@@ -528,6 +528,81 @@ fn initial_populated_help_search_binds_owner_versions_and_literal_positions() {
 }
 
 #[test]
+fn initial_help_search_omits_nil_asset_versions_and_renumbers_survivors() {
+    use ibcmd_restructure::{
+        configuration_service::parse_versions_plain,
+        help_search::{self, HelpSearchIndex},
+        service_cache::help_search_document_url,
+    };
+    for (profile, language) in [
+        (BootstrapProfile::Platform83, "ru"),
+        (BootstrapProfile::Platform85, "en"),
+    ] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut source = object_input(profile, false, Some(1));
+        let mut owners = Vec::new();
+        for kind in ["Catalog", "Document"] {
+            let owner = descriptor_names(&source, kind).remove(0);
+            let name = format!("{owner}.1");
+            let body = format!(
+                "\u{feff}{{5,1,\"{language}\",\r\n{},0}}",
+                ibcmd_1c_text::platform_base64_token(b"<html><body>coverage</body></html>")
+            );
+            source
+                .staged_rows
+                .insert(name.clone(), deflate(body.as_bytes()).unwrap());
+            owners.push((owner, name));
+        }
+        regenerate_versions(&mut source);
+        let plain = inflate(&source.staged_rows["versions"]).unwrap();
+        let versions = parse_versions_plain(&plain).unwrap();
+        for omitted in [1, 2] {
+            let mut input = source.clone();
+            let mut text = String::from_utf8(plain.clone()).unwrap();
+            for (_, name) in &owners[..omitted] {
+                text = text.replace(&versions.entries[name], &Uuid::nil().to_string());
+            }
+            input
+                .staged_rows
+                .insert("versions".into(), deflate(text.as_bytes()).unwrap());
+            let result = plan(&input, &opts).unwrap();
+            let file = |prefix: &str| {
+                let name = format!("{prefix}_{language}.bin");
+                inflate(
+                    &result
+                        .files
+                        .iter()
+                        .find(|row| row.name == name)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap()
+            };
+            let docs = help_search::decode(&HelpSearchIndex {
+                documents: file("userDocs"),
+                postings: file("userPostings"),
+                vocabulary: file("userVocabulary"),
+            })
+            .unwrap();
+            assert_eq!(docs.len(), 2 - omitted);
+            if let Some(doc) = docs.first() {
+                assert_eq!(doc.id, 1);
+                assert_eq!(doc.url, help_search_document_url(&owners[1].0));
+            }
+            assert!(
+                owners
+                    .iter()
+                    .all(|(_, name)| result.asset_rows.contains(name)),
+                "nil versions must not remove stored help bodies"
+            );
+        }
+    }
+}
+
+#[test]
 fn initial_catalog_additional_index_preserves_new_generation_schema() {
     use ibcmd_restructure::{brace::Brace, schema::TableView};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
