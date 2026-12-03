@@ -5,6 +5,12 @@ pub const TASK_PREFIX: &str = "Task.";
 pub const FORM_KIND: &str = "Form";
 pub const PROCESS_CLASS: &str = "fcd3404e-1523-48ce-9bc0-ecdb822684a1";
 pub const TASK_CLASS: &str = "3e63355c-1378-4953-be9b-1deb5fb6bec5";
+pub const TASK_OWNER_TAG: i64 = 33;
+pub const TASK_OWNER_FIELDS: usize = 52;
+/// Native CF staging/promotion can retain non-nil UUIDs at these two nil
+/// layout positions. Neither position has an XML property or a measured
+/// first-publication cache/schema consequence. No other slot is projected.
+pub const TASK_RESERVED_UUID_SLOTS: [usize; 2] = [13, 14];
 pub const ADDRESS_CLASS: &str = "e97c0570-251c-4566-b0f1-10686820f143";
 pub const TASK_FORM_CLASS: &str = "3f58cbfb-4172-4e54-be49-561a579bb38b";
 pub const PROCESS_REF_SET: &str = "214fa4d8-6ba4-4748-a5e1-6332b5887780";

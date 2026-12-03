@@ -574,6 +574,7 @@ fn business_task_reserved_atoms_preserve_every_effective_service_row() {
             (14, Brace::atom(&first)),
             (13, Brace::atom(&slot.type_id)),
             (14, Brace::atom(&slot.value_id)),
+            (13, Brace::atom("5b918780-8c0e-53b7-8eee-cbe3225d612f")),
             (
                 13,
                 Brace::atom(ibcmd_restructure::service_cache::TYPE_SET_ORDER[0]),
@@ -582,6 +583,7 @@ fn business_task_reserved_atoms_preserve_every_effective_service_row() {
                 14,
                 Brace::atom(ibcmd_restructure::service_cache::CONFIGURATION_CLASS),
             ),
+            (15, Brace::atom(&a)),
             (0, Brace::num(999)),
         ] {
             let mut corrupt = staged.clone();
@@ -591,5 +593,15 @@ fn business_task_reserved_atoms_preserve_every_effective_service_row() {
                 "{profile:?}: admitted invalid Task field {field}: {bad:?}"
             );
         }
+
+        let canonical = parse_row_strict(&inflate(&original.staged_rows[&first]).unwrap()).unwrap();
+        let mut short = parse_row_strict(&inflate(&staged.staged_rows[&first]).unwrap()).unwrap();
+        short.as_list_mut().unwrap()[1].as_list_mut().unwrap().pop();
+        assert!(
+            ibcmd_metadata_model::metadata_model::objects::matches_native_task_projection(
+                &short, &canonical,
+            )
+            .is_err()
+        );
     }
 }

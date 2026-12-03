@@ -52,9 +52,30 @@ references are bound to the process's declared Task.
 The descriptor audit using the pinned full source compiler originally
 matched 94/128 native BP/Task/Form descriptors exactly. The remaining
 34 Task rows differed only in two stored nil-layout UUID positions
-which the native XML projection does not expose. Their exact treatment
-requires a separate schema-owned comparison proof; arbitrary hidden
-fields are not ignored.
+which the native XML projection does not expose. The separate native audit
+`task-reserved-slots-audit-v1.json` (SHA-256
+`9b6598c26c17613c37dc94721fabef5fa3f33b69a3f1bee789632279c7f2515b`)
+proved 56/56 original Task descriptors remained byte-identical through native
+publication, 66/112 UUID atoms nonnil, all atoms canonical, and zero
+collisions with metadata, generated identities, registry classes or type
+sets. All 62 cross-profile logical process/task owner service facts matched,
+and each native Task inverse process map followed its own root declaration
+order. The four source/locale witnesses are not four independent generated
+configuration designs; the two locales share each profile's public CF.
+
+The test-first red `4af53973b7a5da9e6a0756d9b15c99d0bd8b7d8c` failed
+specifically on the strict Task descriptor comparison. The schema-owned
+comparison projects only tag 33's fixed 52-field owner positions 13 and
+14, requiring canonical UUID atoms and a nil XML reconstruction. Every
+other field remains in exact tree comparison. The planner separately
+rejects aliases with the closed metadata, generated type/value, route point,
+registered class and reserved service namespaces, retaining the original
+staged bytes. The portable regression compares all 16 typed service caches,
+physical definitions, names, initial rows and staged bytes, and rejects
+malformed, noncanonical, colliding and neighbouring-field changes. Actual
+read-only replay `business-task-native-descriptor-projection-v1.log` now
+reports 94/128 strict, 34/128 exact narrow projection; total 128/128,
+without rewriting any descriptor. No arbitrary hidden fields are ignored.
 
 ## Source regressions and gate
 

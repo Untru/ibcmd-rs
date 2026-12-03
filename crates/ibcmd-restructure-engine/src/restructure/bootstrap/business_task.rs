@@ -375,6 +375,11 @@ impl Owner {
     pub(super) fn is_task(&self) -> bool {
         self.kind == Kind::Task
     }
+    pub(super) fn owns_route_point(&self, id: Uuid) -> bool {
+        self.flowchart
+            .as_ref()
+            .is_some_and(|route| route.points.iter().any(|point| point.uuid == id))
+    }
     fn inverse<'a>(&self, owners: &'a [Owner]) -> Vec<&'a Owner> {
         owners
             .iter()

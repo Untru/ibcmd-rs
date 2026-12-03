@@ -22,7 +22,9 @@ pub(crate) mod export;
 #[doc(hidden)]
 pub mod parts;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
+use ibcmd_schema::business_task as task_layout;
+use uuid::Uuid;
 
 use self::parts::{Obj, restore_crlf};
 use super::brace::Brace;
@@ -40,6 +42,65 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
     let mut tree = Obj::new(object, context)?.compile(layout)?;
     restore_crlf(&mut tree);
     Ok(tree)
+}
+
+/// Inspect the native Task tag/layout's two reserved UUID positions. Their
+/// atoms are preserved in the original CF descriptor; callers admitting a
+/// closed configuration must also exclude collisions with published IDs.
+pub fn task_reserved_uuids(row: &Brace) -> Result<Vec<Uuid>> {
+    let fields = row.as_list().context("Task descriptor is not a list")?;
+    let [version, owner, ..] = fields else {
+        anyhow::bail!("invalid Task descriptor envelope")
+    };
+    let owner = owner
+        .as_list()
+        .context("Task descriptor owner is not a list")?;
+    ensure!(
+        version == &Brace::num(1)
+            && owner.len() == task_layout::TASK_OWNER_FIELDS
+            && owner.first() == Some(&Brace::num(task_layout::TASK_OWNER_TAG)),
+        "unmeasured Task reserved UUID layout"
+    );
+    let mut values = Vec::new();
+    for slot in task_layout::TASK_RESERVED_UUID_SLOTS {
+        let text = owner[slot]
+            .as_atom()
+            .context("Task reserved UUID is not an atom")?;
+        let id = Uuid::parse_str(text).context("invalid Task reserved UUID")?;
+        ensure!(
+            id.hyphenated().to_string() == text,
+            "noncanonical Task reserved UUID spelling"
+        );
+        if !id.is_nil() {
+            values.push(id);
+        }
+    }
+    Ok(values)
+}
+
+/// Compare the complete typed Task descriptor after projecting only the two
+/// measured dormant CF positions to the nil values of its XML compiler.
+/// No stored descriptor bytes are changed; namespace collisions are checked
+/// by the complete first-publication planner before returning its result.
+pub fn matches_native_task_projection(stored: &Brace, rebuilt: &Brace) -> Result<bool> {
+    if stored == rebuilt {
+        return Ok(true);
+    }
+    task_reserved_uuids(stored)?;
+    ensure!(
+        task_reserved_uuids(rebuilt)?.is_empty(),
+        "Task XML reconstruction has a nonnil reserved UUID"
+    );
+    let mut projected = stored.clone();
+    let owner = projected
+        .as_list_mut()
+        .and_then(|fields| fields.get_mut(1))
+        .and_then(Brace::as_list_mut)
+        .context("Task descriptor owner is not a list")?;
+    for slot in task_layout::TASK_RESERVED_UUID_SLOTS {
+        owner[slot] = Brace::nil_uuid();
+    }
+    Ok(projected == *rebuilt)
 }
 
 /// Body-owning collection identities from the existing typed layouts.

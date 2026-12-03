@@ -342,6 +342,11 @@ pub(super) fn verify(
             ibcmd_metadata_model::metadata_model::registers::matches_native_information_register_projection(
                 &candidate.tree, &rebuilt, context,
             )?
+        } else if candidate.kind == ibcmd_restructure::schema::business_task_layout::TASK {
+            ibcmd_metadata_model::metadata_model::objects::matches_native_task_projection(
+                &candidate.tree,
+                &rebuilt,
+            )?
         } else {
             rebuilt == candidate.tree
         };

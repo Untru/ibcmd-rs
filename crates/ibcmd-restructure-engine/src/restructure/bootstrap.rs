@@ -844,6 +844,31 @@ pub fn plan_with_clock(
         }
     }
     for item in &business_task_owners {
+        if item.is_task() {
+            let tree = parse_row(&row_bytes(staged[&item.header.uuid]))?;
+            for id in ibcmd_metadata_model::metadata_model::objects::task_reserved_uuids(&tree)? {
+                let raw = id.hyphenated().to_string();
+                let builtin = ibcmd_metadata_model::metadata_model::types::builtin_type_qname(&raw)
+                    .is_some();
+                ensure!(
+                    !registry_identities.contains(&id)
+                        && !declared_identities.contains(&id)
+                        && !initial_type_owners.contains_key(&id)
+                        && context.names.name(&raw).is_none()
+                        && context.names.type_name(&raw).is_none()
+                        && !business_task_owners
+                            .iter()
+                            .any(|owner| owner.owns_route_point(id))
+                        && !classes.contains(&raw)
+                        && kind_of_class(&raw).is_none()
+                        && !protocol::TYPE_SET_ORDER.contains(&raw.as_str())
+                        && !protocol::GLOBAL_PROPERTY_IDS.contains(&raw.as_str())
+                        && raw != protocol::TYPE_PATTERN_CLASS
+                        && !builtin,
+                    "Task reserved UUID aliases a registered metadata or service identity"
+                );
+            }
+        }
         let owner = Uuid::parse_str(&item.header.uuid)?;
         for id in &item.generated_identities {
             ensure!(
