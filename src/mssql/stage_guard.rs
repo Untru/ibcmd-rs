@@ -44,6 +44,8 @@ use crate::source::{SourceManifest, is_metadata_collection};
 use crate::source_listing;
 use crate::sql::SqlExec;
 
+mod role_rights;
+
 /// Environment switch for scripts: `0`/`off` skips the guard, `1`/`on` runs
 /// it whatever the command line and the stage mode say.
 pub(super) const VERIFY_ENV: &str = "IBCMD_RS_STAGE_VERIFY";
@@ -663,9 +665,13 @@ impl FileSink for TreeComparer {
                 // Even byte-identical results must not carry a known
                 // noncanonical native spelling into the staged export. The
                 // digest already binds `bytes` to the source, so no reopen.
-                self.native_expected(&relative, bytes)
-                    .and_then(|expected| compare_content(&relative, bytes, &expected))
-                    .map(|leaves| Difference::Changed { leaves })
+                if let Some(result) = role_rights::compare(self, &relative, bytes, bytes, true) {
+                    result.err().map(role_rights_difference)
+                } else {
+                    self.native_expected(&relative, bytes)
+                        .and_then(|expected| compare_content(&relative, bytes, &expected))
+                        .map(|leaves| Difference::Changed { leaves })
+                }
             }
             Some(file) => {
                 let tree_path = relative
@@ -681,16 +687,22 @@ impl FileSink for TreeComparer {
                 }
                 // Only inputs bound to the source census may be rewritten by
                 // a measured native rule. Never rewrite the actual export.
-                let canonical = file
-                    .sha256
-                    .as_ref()
-                    .and_then(|_| self.native_expected(&relative, &tree_bytes));
-                compare_content(
-                    &relative,
-                    bytes,
-                    canonical.as_deref().unwrap_or(&tree_bytes),
-                )
-                .map(|leaves| Difference::Changed { leaves })
+                if let Some(result) =
+                    role_rights::compare(self, &relative, bytes, &tree_bytes, file.sha256.is_some())
+                {
+                    result.err().map(role_rights_difference)
+                } else {
+                    let canonical = file
+                        .sha256
+                        .as_ref()
+                        .and_then(|_| self.native_expected(&relative, &tree_bytes));
+                    compare_content(
+                        &relative,
+                        bytes,
+                        canonical.as_deref().unwrap_or(&tree_bytes),
+                    )
+                    .map(|leaves| Difference::Changed { leaves })
+                }
             }
         };
         let mut outcome = self
@@ -707,6 +719,14 @@ impl FileSink for TreeComparer {
             None => outcome.identical += 1,
         }
         Ok(())
+    }
+}
+
+fn role_rights_difference(error: anyhow::Error) -> Difference {
+    Difference::Changed {
+        leaves: vec![format!(
+            "права роли отличаются от подтверждённой штатной проекции исходника: {error:#}"
+        )],
     }
 }
 
@@ -1521,6 +1541,112 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn native_role_dependency_uses_only_bound_source_metadata() {
+        const PATH: &str = "Roles/CovObjectRights/Ext/Rights.xml";
+        for (profile, dialect, empty) in [
+            ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        ] {
+            let fixture =
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            let configuration = fs::read_to_string(
+                fixture
+                    .join("file-infobase")
+                    .join(empty)
+                    .join("Configuration.xml"),
+            )
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<Catalog>CovOwnedUnits</Catalog><Catalog>CovOwnedProducts</Catalog><Role>CovObjectRights</Role></ChildObjects>",
+            );
+            let source_root =
+                fixture.join(format!("1c-fixtures/coverage/{profile}/combined/native"));
+            let catalog = fs::read(source_root.join("Catalogs/CovOwnedProducts.xml")).unwrap();
+            let units = fs::read(source_root.join("Catalogs/CovOwnedUnits.xml")).unwrap();
+            let role = fs::read(source_root.join("Roles/CovObjectRights.xml")).unwrap();
+            let envelope = |objects: &str| {
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="{dialect}"><setForNewObjects>false</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault><independentRightsOfChildObjects>false</independentRightsOfChildObjects>{objects}</Rights>"#
+                )
+            };
+            let original = envelope(
+                "<object><name>Catalog.CovOwnedProducts.StandardAttribute.Ref</name><right><name>View</name><value>false</value></right></object><object><name>Catalog.CovOwnedProducts.Attribute.UnitOfMeasure</name><right><name>View</name><value>false</value></right></object>",
+            );
+            let canonical = envelope(
+                "\n<object><name>Catalog.CovOwnedProducts.Attribute.UnitOfMeasure</name><right><name>View</name><value>false</value></right><right><name>Edit</name><value>false</value></right></object>\n<object><name>Catalog.CovOwnedProducts.StandardAttribute.Ref</name><right><name>View</name><value>false</value></right><right><name>Edit</name><value>false</value></right></object>",
+            );
+            let all = [
+                ("Configuration.xml", configuration.as_bytes()),
+                ("Catalogs/CovOwnedProducts.xml", catalog.as_slice()),
+                ("Catalogs/CovOwnedUnits.xml", units.as_slice()),
+                ("Roles/CovObjectRights.xml", role.as_slice()),
+                (PATH, original.as_bytes()),
+            ];
+            assert!(
+                compare_content(PATH, canonical.as_bytes(), original.as_bytes()).is_some(),
+                "the generic pre-fix comparator must reject the native Role projection"
+            );
+            let (verified, _root) = comparer(&all, &[]);
+            for (path, bytes) in all.iter().take(all.len() - 1) {
+                produce(&verified, path, bytes);
+            }
+            produce(&verified, PATH, canonical.as_bytes());
+            let differences = verified.finish().unwrap().differences;
+            assert!(
+                differences.is_empty(),
+                "{profile}: native dependent denial/order differs from original source: {differences:#?}"
+            );
+            for bad in [
+                original.clone(),
+                canonical.replace(
+                    "<name>Edit</name><value>false",
+                    "<name>Edit</name><value>true",
+                ),
+                canonical.replace("<name>Edit", "<name extra=\"1\">Edit"),
+            ] {
+                let (refused, _root) = comparer(&all, &[]);
+                for (path, bytes) in all.iter().take(all.len() - 1) {
+                    produce(&refused, path, bytes);
+                }
+                produce(&refused, PATH, bad.as_bytes());
+                assert_eq!(
+                    refused.finish().unwrap().differences.len(),
+                    1,
+                    "{profile}: missing/changed native denial admitted"
+                );
+            }
+            let (unbound, _root) = comparer(&[(PATH, original.as_bytes())], &[]);
+            produce(&unbound, PATH, canonical.as_bytes());
+            assert_eq!(
+                unbound.finish().unwrap().differences.len(),
+                1,
+                "unbound root admitted"
+            );
+
+            for drift_path in [
+                "Configuration.xml",
+                "Catalogs/CovOwnedProducts.xml",
+                "Roles/CovObjectRights.xml",
+            ] {
+                let (drifted, scratch) = comparer(&all, &[]);
+                for (path, bytes) in all.iter().take(all.len() - 1) {
+                    produce(&drifted, path, bytes);
+                }
+                let mut changed = fs::read(scratch.join(drift_path)).unwrap();
+                changed.extend_from_slice(b"\r\n");
+                fs::write(scratch.join(drift_path), changed).unwrap();
+                produce(&drifted, PATH, canonical.as_bytes());
+                assert_eq!(
+                    drifted.finish().unwrap().differences.len(),
+                    1,
+                    "context drift at {drift_path} admitted"
+                );
+            }
+        }
     }
 
     #[test]

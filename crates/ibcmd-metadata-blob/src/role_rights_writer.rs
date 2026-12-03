@@ -46,7 +46,7 @@
 //!   `4294967295`, `independentRightsOfChildObjects` is `1` or `0`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -286,13 +286,7 @@ pub fn native_source_document<'a>(
         return Ok(normalized);
     }
     for (index, object) in document.objects.iter().enumerate() {
-        if !ibcmd_schema::role_rights::catalog_field_view_denial(
-            &object.name,
-            document.set_for_new_objects,
-            document.set_for_attributes_by_default,
-            document.independent_rights_of_child_objects,
-        ) || !matches!(object.rights.as_slice(), [right] if right.name == RoleRightsLayout::VIEW && !right.value && right.restrictions.is_empty())
-        {
+        if !implicit_edit_denial_candidate(document, object) {
             continue;
         }
         if source
@@ -308,6 +302,39 @@ pub fn native_source_document<'a>(
         });
     }
     Ok(normalized)
+}
+
+fn implicit_edit_denial_candidate(document: &RightsDocument, object: &RightsObject) -> bool {
+    ibcmd_schema::role_rights::catalog_field_view_denial(
+        &object.name,
+        document.set_for_new_objects,
+        document.set_for_attributes_by_default,
+        document.independent_rights_of_child_objects,
+    ) && matches!(object.rights.as_slice(), [right] if right.name == RoleRightsLayout::VIEW && !right.value && right.restrictions.is_empty())
+}
+
+/// Only the declared Catalog owners needed to prove the single native
+/// implicit-denial rule. The verifier can capture these from its existing
+/// hash census rather than reopening arbitrary metadata or the entire tree.
+/// `None` is outside the measured native XML envelope.
+pub fn role_verification_catalogs(xml: &[u8]) -> Option<BTreeSet<String>> {
+    native_rights_envelope(xml)?;
+    let document = parse_rights_xml(xml).ok()?;
+    let mut catalogs = BTreeSet::new();
+    for object in document
+        .objects
+        .iter()
+        .filter(|object| implicit_edit_denial_candidate(&document, object))
+    {
+        let name = object.name.split('.').nth(1)?;
+        if !matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(part)] if *part == std::ffi::OsStr::new(name))
+            || name.contains(['/', '\\', ':'])
+        {
+            return None;
+        }
+        catalogs.insert(name.to_owned());
+    }
+    Some(catalogs)
 }
 
 /// A Role source is compared as its complete typed native-intake document,
@@ -1175,6 +1202,7 @@ pub struct SourceTreeRoleRightsSource {
     files: Mutex<HashMap<PathBuf, Option<Arc<UuidNode>>>>,
     /// Files already in memory (`MetadataSourceContext::with_preloaded`).
     preloaded: crate::PreloadedSourceFiles,
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -1201,6 +1229,16 @@ impl SourceTreeRoleRightsSource {
             root: root.into(),
             files: Mutex::new(HashMap::new()),
             preloaded,
+            closed: false,
+        }
+    }
+
+    /// A verification-time source census. An unbound descriptor is absent,
+    /// even if a same-named file later appears on disk.
+    pub fn from_closed_files(root: PathBuf, files: Arc<HashMap<PathBuf, Arc<Vec<u8>>>>) -> Self {
+        Self {
+            closed: true,
+            ..Self::with_preloaded(root, crate::PreloadedSourceFiles(files))
         }
     }
 
@@ -1216,6 +1254,7 @@ impl SourceTreeRoleRightsSource {
         }
         let parsed = match self.preloaded.0.get(&path) {
             Some(xml) => parse_uuid_tree(xml),
+            None if self.closed => None,
             None => std::fs::read(&path)
                 .ok()
                 .and_then(|xml| parse_uuid_tree(&xml)),
@@ -1702,6 +1741,35 @@ mod tests {
         }
         assert!(!parse_uuid_tree(root("<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>").as_bytes()).unwrap().extension_marker);
         assert!(!parse_uuid_tree(root("<Comment><ConfigurationExtensionPurpose>not a package property</ConfigurationExtensionPurpose></Comment>").as_bytes()).unwrap().extension_marker);
+    }
+
+    #[test]
+    fn closed_role_verification_does_not_reopen_an_uncensused_descriptor() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/native");
+        let config = root.join("Configuration.xml");
+        let catalog = root.join("Catalogs/CovTemplate.xml");
+        assert!(catalog.is_file());
+        let root_bytes = Arc::new(std::fs::read(&config).unwrap());
+        let source = SourceTreeRoleRightsSource::from_closed_files(
+            root.clone(),
+            Arc::new(HashMap::from([(config.clone(), root_bytes.clone())])),
+        );
+        assert!(source.is_main_configuration());
+        assert!(source.metadata_object_uuid("Catalog.CovTemplate").is_err());
+        let captured = SourceTreeRoleRightsSource::from_closed_files(
+            root,
+            Arc::new(HashMap::from([
+                (config, root_bytes),
+                (catalog.clone(), Arc::new(std::fs::read(catalog).unwrap())),
+            ])),
+        );
+        assert!(captured.metadata_object_uuid("Catalog.CovTemplate").is_ok());
+        assert!(
+            !captured
+                .is_adopted_object("Catalog.CovTemplate.StandardAttribute.Ref")
+                .unwrap()
+        );
     }
 
     #[test]
