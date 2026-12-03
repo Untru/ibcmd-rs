@@ -62,6 +62,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub nonpersistent: &'a [super::nonpersistent::Nonpersistent],
     pub information_registers: &'a [super::information_registers::InformationRegister],
     pub accumulation_registers: &'a [super::accumulation_registers::AccumulationRegister],
+    pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -173,6 +174,7 @@ pub(super) fn build(
         nonpersistent,
         information_registers,
         accumulation_registers,
+        characteristic_charts,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -233,7 +235,10 @@ pub(super) fn build(
                             .any(|owner| owner.header.uuid == *id)
                         || accumulation_registers
                             .iter()
-                            .any(|owner| owner.header.uuid == *id)),
+                            .any(|owner| owner.header.uuid == *id)
+                        || characteristic_charts
+                            .iter()
+                            .any(|owner| owner.facts.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
@@ -249,12 +254,16 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.bind(&created, &common)?;
     }
+    for chart in characteristic_charts {
+        chart.bind(&common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
+        && characteristic_charts.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -407,7 +416,10 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || accumulation_registers
                     .iter()
-                    .any(|owner| attribute.applies_to(&owner.header.uuid));
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || characteristic_charts
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
                     owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
@@ -510,6 +522,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
+        .and_then(|count| count.checked_add(characteristic_charts.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -536,6 +549,9 @@ pub(super) fn build(
             &enumeration.facts.uuid,
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
+    }
+    for chart in characteristic_charts {
+        chart.allocate_main(&mut running)?;
     }
     // Native allocates one global parameter table at the catalog/document
     // boundary, not per source root. This also covers a missing catalog or
@@ -648,6 +664,9 @@ pub(super) fn build(
     for sequence in sequences {
         sequence.allocate(&mut running, &common)?;
     }
+    for chart in characteristic_charts {
+        chart.allocate_shared(&mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -695,6 +714,9 @@ pub(super) fn build(
             }
             .entry()?,
         );
+    }
+    for chart in characteristic_charts {
+        chart.append_names(&running.names_after, &mut table_names)?;
     }
     for journal in journals {
         journal.append_names(&running.names_after, &mut table_names)?;
@@ -921,6 +943,15 @@ pub(super) fn build(
     }
     for sequence in sequences {
         sequence.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for chart in characteristic_charts {
+        chart.append_tables(
             &running.names_after,
             &context.refs,
             &context.common,
@@ -1213,6 +1244,17 @@ pub(super) fn build(
             });
         }
     }
+    for chart in characteristic_charts {
+        xdto.push(chart.xdto(&common, &refs)?);
+    }
+    super::characteristic_charts::append_caches(
+        characteristic_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
     let enum_section = if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
         Some(Section {

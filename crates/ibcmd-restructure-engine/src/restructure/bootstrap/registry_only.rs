@@ -76,6 +76,7 @@ pub(super) struct VerifiedDescriptor {
     pub nonpersistent: Option<super::nonpersistent::Nonpersistent>,
     pub information_register: Option<super::information_registers::InformationRegister>,
     pub accumulation_register: Option<super::accumulation_registers::AccumulationRegister>,
+    pub characteristic_chart: Option<super::characteristic_charts::Chart>,
     style: bool,
     role: bool,
 }
@@ -100,6 +101,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || super::nonpersistent::admitted(kind)
         || kind == super::information_registers::KIND
         || kind == super::accumulation_registers::KIND
+        || kind == super::characteristic_charts::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -280,6 +282,7 @@ pub(super) fn verify(
                     || super::nonpersistent::admitted(kind)
                     || kind == super::information_registers::KIND
                     || kind == super::accumulation_registers::KIND
+                    || kind == super::characteristic_charts::KIND
                 {
                     (None, None)
                 } else {
@@ -447,6 +450,16 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let characteristic_chart = (candidate.kind == super::characteristic_charts::KIND)
+            .then(|| {
+                super::characteristic_charts::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    &candidate.tree,
+                    object_names(&candidate.kind, &candidate.tree)?,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -467,6 +480,7 @@ pub(super) fn verify(
                         nonpersistent,
                         information_register,
                         accumulation_register,
+                        characteristic_chart,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

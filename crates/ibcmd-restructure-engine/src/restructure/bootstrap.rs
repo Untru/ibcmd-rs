@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod accumulation_registers;
+mod characteristic_charts;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -342,6 +343,7 @@ pub fn plan_with_clock(
     let mut nonpersistent = Vec::new();
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
+    let mut characteristic_charts = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -498,6 +500,15 @@ pub fn plan_with_clock(
                         );
                         records.extend(register.records(&mut classes, &uuid)?);
                         accumulation_registers.push(register);
+                        continue;
+                    }
+                    if let Some(chart) = verified.characteristic_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "characteristic chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        characteristic_charts.push(chart);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -824,6 +835,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for chart in &characteristic_charts {
+        let owner = Uuid::parse_str(&chart.facts.uuid)?;
+        for id in &chart.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial characteristic chart generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -1024,6 +1048,7 @@ pub fn plan_with_clock(
             nonpersistent: &nonpersistent,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            characteristic_charts: &characteristic_charts,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,

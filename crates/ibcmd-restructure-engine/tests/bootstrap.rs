@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/accumulation_registers.rs"]
 mod accumulation_registers;
+#[path = "bootstrap/characteristic_charts.rs"]
+mod characteristic_charts;
 #[path = "bootstrap/command_groups.rs"]
 mod command_groups;
 #[path = "bootstrap/common_attributes.rs"]
@@ -437,6 +439,16 @@ fn member_source_input(
     }
     if let Some(mode) = members.accumulation_registers {
         accumulation_registers::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            mode,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.characteristic_charts {
+        characteristic_charts::extend_source(
             profile,
             &source,
             &mut configuration,
@@ -1874,6 +1886,7 @@ struct MemberSource {
     nonpersistent: Option<nonpersistent::Mode>,
     information_registers: Option<information_registers::Mode>,
     accumulation_registers: Option<accumulation_registers::Mode>,
+    characteristic_charts: Option<characteristic_charts::Mode>,
 }
 
 #[test]
