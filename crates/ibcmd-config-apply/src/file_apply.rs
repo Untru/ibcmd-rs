@@ -226,19 +226,22 @@ fn apply_plan_guarded(
             &ibcmd_restructure::schema::DbSchema::parse(&output.published_schema)?,
             group.definition(),
         )?;
+        // The native File catalog stores physical names in uppercase; the
+        // portable DBSchema definition preserves the mixed-case SQL name.
+        let actual_name = group.table().to_ascii_uppercase();
         let actual = session
-            .table(group.table())
+            .table(&actual_name)
             .context("File initial core seed table is absent")?;
         ensure!(
             actual.fields == definition.fields && actual.indexes == definition.indexes,
             "File existing core seed definition differs from the measured schema"
         );
         ensure!(
-            session.rows(group.table())?.is_empty(),
+            session.rows(&actual_name)?.is_empty(),
             "File initial core seed preimage is not empty"
         );
         existing_records.push((
-            definition.name.clone(),
+            actual_name,
             tables::initial_records(&definition, Some(group))?,
         ));
     }

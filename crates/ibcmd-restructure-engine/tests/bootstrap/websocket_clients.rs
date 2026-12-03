@@ -92,6 +92,25 @@ fn expected_payload(text: &str) -> InitialValue {
     InitialValue::Blob(result)
 }
 
+pub(super) fn core_schema() -> Vec<u8> {
+    // Minimal generated core schema projection; unlike application
+    // fixtures it is present in every measured empty native infobase.
+    concat!(
+        r#"{0,{1,{"WebSocketClients","N",3,"",{8,"#,
+        r#"{"ID",0,{1,{"B",16,0,"",0}},"",0},"#,
+        r#"{"WSCKey",0,{1,{"S",2147483748,0,"",0}},"",0},"#,
+        r#"{"MetadataID",0,{1,{"B",16,0,"",0}},"",0},"#,
+        r#"{"ServerURL",0,{1,{"S",2147483903,0,"",0}},"",0},"#,
+        r#"{"Predefined",0,{1,{"L",0,0,"",0}},"",0},"#,
+        r#"{"ConnectionParameters",0,{1,{"B",2147483648,0,"",0}},"",0},"#,
+        r#"{"IBUserName",1,{1,{"S",2147483748,0,"",0}},"",0},"#,
+        r#"{"AutoConnect",0,{1,{"L",0,0,"",0}},"",0}"#,
+        r#"},{0},{0},1,"S",{0},{0},"",0,0}}}"#,
+    )
+    .as_bytes()
+    .to_vec()
+}
+
 #[test]
 fn predefined_websocket_clients_seed_existing_core_relation() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
@@ -109,22 +128,7 @@ fn predefined_websocket_clients_seed_existing_core_relation() {
                 ..Default::default()
             },
         );
-        // Minimal generated core schema projection; unlike application
-        // fixtures it is present in every measured empty native infobase.
-        input.schema = concat!(
-            r#"{0,{1,{"WebSocketClients","N",3,"",{8,"#,
-            r#"{"ID",0,{1,{"B",16,0,"",0}},"",0},"#,
-            r#"{"WSCKey",0,{1,{"S",2147483748,0,"",0}},"",0},"#,
-            r#"{"MetadataID",0,{1,{"B",16,0,"",0}},"",0},"#,
-            r#"{"ServerURL",0,{1,{"S",2147483903,0,"",0}},"",0},"#,
-            r#"{"Predefined",0,{1,{"L",0,0,"",0}},"",0},"#,
-            r#"{"ConnectionParameters",0,{1,{"B",2147483648,0,"",0}},"",0},"#,
-            r#"{"IBUserName",1,{1,{"S",2147483748,0,"",0}},"",0},"#,
-            r#"{"AutoConnect",0,{1,{"L",0,0,"",0}},"",0}"#,
-            r#"},{0},{0},1,"S",{0},{0},"",0,0}}}"#,
-        )
-        .as_bytes()
-        .to_vec();
+        input.schema = core_schema();
         let seed = plan(&input, &opts).unwrap();
         assert!(
             !seed

@@ -581,7 +581,7 @@ pub(super) fn extend_source(
 }
 
 fn cohort(profile: BootstrapProfile, mixed: bool) -> BootstrapInput {
-    member_source_input(
+    let mut input = member_source_input(
         profile,
         false,
         Some(1),
@@ -592,7 +592,9 @@ fn cohort(profile: BootstrapProfile, mixed: bool) -> BootstrapInput {
             common_resources: Some(common_resources::Case::Mixed),
             ..Default::default()
         },
-    )
+    );
+    input.schema = super::websocket_clients::core_schema();
+    input
 }
 
 #[test]
@@ -620,6 +622,12 @@ fn measured_descriptor_only_roots_change_registry_and_no_other_native_cache() {
         assert_eq!(mixed.names.to_text(), control.names.to_text());
         assert_eq!(mixed.created_tables, control.created_tables);
         assert_eq!(mixed.initial_rows, control.initial_rows);
+        assert!(control.existing_initial_rows.is_empty());
+        let [websocket] = mixed.existing_initial_rows.as_slice() else {
+            panic!("mixed public fixture includes one predefined WebSocket client");
+        };
+        assert_eq!(websocket.table(), "_WebSocketClients");
+        assert_eq!(websocket.rows().len(), 1);
         let payloads = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| -> BTreeMap<String,Vec<u8>> { plan.params.iter().filter(|row| row.name.ends_with(".si") || row.name.eq_ignore_ascii_case(DB_NAMES)).map(|row| (row.name.clone(), inflate(&row.bytes).unwrap())).collect() };
         let mut first = payloads(&control);
         let mut second = payloads(&mixed);

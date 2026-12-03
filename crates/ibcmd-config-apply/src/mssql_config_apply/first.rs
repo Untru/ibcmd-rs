@@ -121,6 +121,7 @@ pub(super) fn plan(
     report
         .tables_touched
         .extend(publication.created_tables().iter().map(|t| t.name.clone()));
+    report.tables_touched.extend(publication.existing_initial_rows().iter().map(|group| group.table().to_owned()));
     report.not_written.extend(
         publication
             .preserved_platform_state()
