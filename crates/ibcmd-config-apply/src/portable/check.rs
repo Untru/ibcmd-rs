@@ -178,12 +178,22 @@ impl RoleInventories {
         else {
             anyhow::bail!("Rights body has no metadata owner");
         };
-        let before = old
-            .stored(name)
-            .context("changed existing Role has no active Rights body")?;
-        self.role_inventory(old, &self.old_roles)?
-            .validate_stored(owner, &before)
-            .context("active Role Rights preimage")?;
+        let old_inventory = self.role_inventory(old, &self.old_roles)?;
+        if let Some(before) = old.stored(name) {
+            old_inventory
+                .validate_stored(owner, &before)
+                .context("active Role Rights preimage")?;
+        } else {
+            // A newly declared Role has no active body by definition. Bind
+            // that absence to the complete old graph and the physical owner
+            // row, rather than treating a missing retained body as creation.
+            // This classifies the body only; the structural publication
+            // planner still owns admission of a new Role and its registry.
+            ensure!(
+                !old.contains(owner) && !old_inventory.contains_declared_role(owner)?,
+                "changed existing Role has no active Rights body"
+            );
+        }
         self.role_inventory(effective, &self.effective_roles)?
             .validate_stored(owner, packed)
             .context("effective Role Rights body")
@@ -1137,6 +1147,34 @@ mod role_tests {
             attributes: 0,
             data_size: bytes.len() as u64,
             bytes,
+        }
+    }
+
+    #[test]
+    fn new_role_sql_census_requires_an_exact_active_absence_witness() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = role_fixture::role_free_stage(profile);
+            let after = role_fixture::role_stage(profile);
+            let active = before
+                .packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect::<Vec<_>>();
+            let staged = after
+                .packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect::<Vec<_>>();
+            let old = parse_versions(&before.packed["versions"]).unwrap();
+            let new = parse_versions(&after.packed["versions"]).unwrap();
+            assert!(role_body_names(&active, &[]).unwrap().is_empty());
+            let names = role_body_names(&active, &staged).unwrap();
+            assert_eq!(names, BTreeSet::from([after.row.clone()]));
+            assert_eq!(
+                active_role_body_names(&names, &staged, &old, &new).unwrap(),
+                names
+            );
+            assert!(!Rows::new(&active).contains(&after.row));
         }
     }
 

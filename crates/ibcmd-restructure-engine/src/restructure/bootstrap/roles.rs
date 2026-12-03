@@ -131,12 +131,18 @@ impl ExistingRoleRightsInventory {
         })
     }
 
+    /// Resolve an owner against the captured generation's declared Role set.
+    /// Absence is meaningful only after constructing the complete inventory.
+    pub fn contains_declared_role(&self, owner: &str) -> Result<bool> {
+        let owner = uuid::Uuid::parse_str(owner)?.to_string();
+        Ok(self.role_owners.contains(&owner))
+    }
+
     /// Validate the complete native compressed Rights body of a declared Role.
     /// The body is retained unchanged by the caller, not rebuilt or executed.
     pub fn validate_stored(&self, owner: &str, packed: &[u8]) -> Result<()> {
-        let owner = uuid::Uuid::parse_str(owner)?.to_string();
         ensure!(
-            self.role_owners.contains(&owner),
+            self.contains_declared_role(owner)?,
             "Rights body owner is not a declared Role in this generation"
         );
         let plain = inflate_complete_row(packed)?;

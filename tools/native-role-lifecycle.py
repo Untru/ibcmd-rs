@@ -100,8 +100,8 @@ def source_delta(before, expected):
 def prepare_source(case, target, source):
     shutil.copytree(target / 'source', source)
     if case in ('add-empty', 'remove-rights-body'):
-        # Only the new Role descriptor/member survives; omit its optional
-        # rights sidecar. Delete only the exact file in this new owned copy.
+        # Keep the Role descriptor/member and omit its optional rights
+        # sidecar. Delete only the exact file in this new owned copy.
         (source / f'Roles/{ROLE}/Ext/Rights.xml').unlink()
     elif case in ('rename-rights', 'rename-default'):
         root = source / 'Configuration.xml'

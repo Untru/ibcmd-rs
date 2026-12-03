@@ -97,6 +97,22 @@ new owners from retained ones before validating their body. Structural
 publication must still wait for the measured registry/security transition;
 correcting the copy-body check alone is not permission to apply additions.
 
+The test-only `30531d87b` reproduced precisely this last `BodyRowUnreadable`
+failure in the portable planner with a role-free active generation and a
+new populated Role. The corrected validator checks the complete old graph
+and physical owner absence before validating the complete effective Rights
+body; a declared existing owner still requires its active body. In the
+positive cohort the Role is classified `Added`, and the body is counted
+without a framing error. An invalid target stays refused.
+
+Re-runs: `cargo test --locked -p ibcmd-config-apply --test first_publication role`
+2/2; `cargo test --locked -p ibcmd-config-apply --lib role_tests` 3/3 including
+SQL new-owner absence census, retained SQL guard and ordinary Rights
+publication; Clippy on config-apply/restructure-engine all targets passed.
+Physical-adapter policy passed with no further baseline changes. No SQL
+selected publication rule was broadened. The native structural registry
+and assigned-user transition are not yet established.
+
 For the subsequent acceptance, replay each actual frozen native stage on
 the candidate without platform executables. Compare exact logical registry,
 DBNames, all SI payloads and other unaffected application/security rows;
