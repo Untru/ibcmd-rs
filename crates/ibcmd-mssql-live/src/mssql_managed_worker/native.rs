@@ -1663,65 +1663,24 @@ impl OwnedRuntime for NativeRuntime {
             .context("owned shutdown target inventory")?;
         self.require_private_endpoint()
             .context("owned shutdown endpoint attestation")?;
-        let deadline = Instant::now() + self.options.timeout;
-        let mut first = self
-            .shutdown_census()
-            .context("owned shutdown graph census")?;
-        let second = loop {
-            super::child::require_deadline(deadline).context("owned shutdown graph identity")?;
-            let second = self
-                .shutdown_census()
-                .context("owned shutdown graph census")?;
-            let previous = self.descendants(&first)?;
-            let current = self.descendants(&second)?;
-            match require_shutdown_graph(
-                &previous,
-                &current,
-                &self.options.platform_bin,
-                &self.console_tool.path,
-                &self.binding,
-            ) {
-                Ok(()) => {
-                    super::child::require_deadline(deadline)
-                        .context("owned shutdown graph identity")?;
-                    break second;
+        let mut rows = self.operation_phase(self.options.timeout, |runtime| {
+            loop {
+                runtime.shutdown_handles.clear();
+                match runtime.prepare_shutdown_graph() {
+                    Err(error) if error.is::<ShutdownMembershipChanged>() && !runtime.failed => {
+                        // Retry only before the first stop. No incomplete graph
+                        // supplies authority for a signal.
+                        runtime.startup_remaining()?;
+                    }
+                    result => return result,
                 }
-                Err(error)
-                    if error.is::<ShutdownMembershipChanged>() && Instant::now() < deadline =>
-                {
-                    // A changing graph cannot authorize shutdown. Take a fresh pair.
-                    first = self
-                        .shutdown_census()
-                        .context("owned shutdown graph census")?;
-                }
-                Err(error) => return Err(error).context("owned shutdown graph identity"),
             }
-        };
-        let b = self.descendants(&second)?;
+        })?;
         self.console_tool.check()?;
         journal.append(
             "cold_console_lifecycle_tool",
             (&self.console_tool.path, &self.console_tool.digest),
         )?;
-        for rows in [&first, &second] {
-            if rows.iter().any(|row| {
-                row.command
-                    .to_ascii_lowercase()
-                    .contains(&self.binding.root.to_string_lossy().to_ascii_lowercase())
-                    && !b.iter().any(|owned| owned.pid == row.pid)
-            }) {
-                bail!("foreign process names shutdown root; no signal");
-            }
-        }
-        for row in &b {
-            if row.pid != self.binding.agent.pid && row.pid != self.binding.ras.pid {
-                self.shutdown_handles.insert(
-                    row.pid,
-                    KernelProcess::bind_for_shutdown(row)
-                        .context("owned shutdown descendant handle")?,
-                );
-            }
-        }
         journal.append(
             "cold_descendants_retained",
             self.shutdown_handles
@@ -1736,9 +1695,11 @@ impl OwnedRuntime for NativeRuntime {
             (true, self.binding.agent.clone()),
             (false, self.binding.ras.clone()),
         ] {
-            let rows = self
-                .shutdown_census()
-                .context("owned shutdown before-signal census")?;
+            if !agent {
+                rows = self
+                    .shutdown_census()
+                    .context("owned shutdown before-signal census")?;
+            }
             self.require_shutdown_members(&rows)
                 .context("owned shutdown membership")?;
             self.console_tool.check()?;
@@ -1868,29 +1829,63 @@ impl NativeRuntime {
 
     fn shutdown_census(&mut self) -> Result<Vec<CensusIdentity>> {
         self.operation_phase(self.options.timeout, |runtime| {
-            let ports = runtime.private_ports();
             loop {
                 match runtime.collect_census(None, CensusPurpose::ColdShutdown) {
                     Ok(census) => return Ok(census.owned),
-                    Err(error) => {
-                        if let Some(pid) = missing_shutdown_listener_pid(&error)
-                            && !runtime.failed
-                            && !runtime
-                                .endpoint_listeners(&ports)?
-                                .iter()
-                                .any(|row| row.pid == pid)
-                        {
-                            // Discard the whole sample. The next census must prove
-                            // every listener, including any replacement.
-                            runtime.startup_remaining()?;
-                            continue;
-                        }
-                        runtime.failed = true;
-                        return Err(error);
+                    Err(error)
+                        if missing_shutdown_listener_pid(&error).is_some() && !runtime.failed =>
+                    {
+                        // The TCP snapshot may have seen a birth after CIM. A
+                        // fresh complete census must still prove that listener.
+                        runtime.startup_remaining()?;
                     }
+                    Err(error) => return Err(error),
                 }
             }
         })
+    }
+
+    fn prepare_shutdown_graph(&mut self) -> Result<Vec<CensusIdentity>> {
+        let first = self
+            .shutdown_census()
+            .context("owned shutdown graph census")?;
+        let second = self
+            .shutdown_census()
+            .context("owned shutdown graph census")?;
+        let previous = self.descendants(&first)?;
+        let current = self.descendants(&second)?;
+        require_shutdown_graph(
+            &previous,
+            &current,
+            &self.options.platform_bin,
+            &self.console_tool.path,
+            &self.binding,
+        )
+        .context("owned shutdown graph identity")?;
+        let root = self.binding.root.to_string_lossy().to_ascii_lowercase();
+        for rows in [&first, &second] {
+            if rows.iter().any(|row| {
+                row.command.to_ascii_lowercase().contains(&root)
+                    && !current.iter().any(|owned| owned.pid == row.pid)
+            }) {
+                bail!("foreign process names shutdown root; no signal");
+            }
+        }
+        for row in current {
+            if row.pid != self.binding.agent.pid && row.pid != self.binding.ras.pid {
+                self.shutdown_handles.insert(
+                    row.pid,
+                    KernelProcess::bind_for_shutdown(row)
+                        .context("owned shutdown descendant handle")?,
+                );
+            }
+        }
+        let rows = self
+            .shutdown_census()
+            .context("owned shutdown before-signal census")?;
+        self.require_shutdown_members(&rows)
+            .context("owned shutdown membership")?;
+        Ok(rows)
     }
 
     fn collect_census(
@@ -2099,7 +2094,7 @@ impl NativeRuntime {
                 && row.pid != self.binding.ras.pid
                 && !self.shutdown_handles.contains_key(&row.pid)
             {
-                bail!("new or unknown descendant during shutdown; retain lifetime");
+                return Err(ShutdownMembershipChanged.into());
             }
         }
         Ok(())

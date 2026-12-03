@@ -544,3 +544,14 @@ the TCP sample listed PID 53628 on port 22962 after the CIM process sample
 had omitted it. The CLI retained the original owner. The shutdown census
 now discards that sample only when a fresh TCP read no longer lists its
 PID, then requires a complete new census within the same phase deadline.
+
+A later repeat of `8ce1352d` replaced worker PID 63880 with PID 68712.
+Thin-client PID 65684 and RAC session `643790cb-ac7d-432d-9c03-7606358ab170`
+remained the same, calls advanced from 180 to 991, and the original client
+closed normally after three verified polls. The journal reached
+`cold_descendants_retained` and then refused the first stop. The TCP
+sample contained PID 79308 on port 23162 without a matching CIM process.
+A listener can appear between the two reads. The shutdown controller now
+repeats a complete census after this specific mismatch within the phase
+deadline. Any change to the graph between handle acquisition and the
+first stop also requires a fresh graph and fresh original handles.
