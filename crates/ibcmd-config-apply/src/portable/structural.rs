@@ -247,7 +247,7 @@ pub(super) fn decide(
 }
 
 /// Preserve exact native cache header policy across arbitrary transport parts.
-fn replace(
+pub(super) fn replace(
     rows: &mut Vec<StoredRow>,
     name: &str,
     bytes: &[u8],

@@ -81,9 +81,8 @@ pub fn plan_change(
         "existing application nodes require their shared change-registration transition"
     );
     let verdict = check_change(source, context.profile)?;
-    let needs_structural = verdict.needs_restructuring
-        || !verdict.is_conclusive()
-        || verdict.objects.iter().any(|object| object.changes != 0);
+    let display = super::display::admit(source, &verdict)?;
+    let needs_structural = display.is_none();
     let structural = if needs_structural {
         let facts = context
             .structural_facts
@@ -131,8 +130,8 @@ pub fn plan_change(
             verdict.reasons
         );
         ensure!(
-            verdict.objects.iter().all(|object| object.changes == 0),
-            "metadata property changes require their shared service-cache transition"
+            display.is_some(),
+            "metadata property changes need a complete shared transition"
         );
         ensure!(
             !context.registration_work,
@@ -178,6 +177,9 @@ pub fn plan_change(
     }
     if let Some(structure) = &structural {
         super::structural::publish(&mut output, structure, now)?;
+    }
+    if let Some(changes) = &display {
+        super::display::publish(&mut output, changes, now)?;
     }
     let help =
         super::help_search::plan_master_invalidation(source, &active, &staged, context.profile)?;

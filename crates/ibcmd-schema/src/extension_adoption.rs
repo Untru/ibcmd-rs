@@ -32,6 +32,16 @@ impl HeaderSpelling {
             Self::Short => "{2,",
         }
     }
+
+    /// Number of fields in the measured ordinary metadata header.
+    pub fn ordinary_fields(self) -> usize {
+        ExtensionHeaderLayout::PREFIX_FIELDS
+            + match self {
+                Self::Current => 4,
+                Self::Older => 2,
+                Self::Short => 3,
+            }
+    }
 }
 
 pub struct ExtensionHeaderLayout;

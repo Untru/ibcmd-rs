@@ -7,6 +7,7 @@
 mod check;
 pub use check::check_change;
 mod change;
+mod display;
 mod help_search;
 mod structural;
 pub use change::{ChangeContext, plan_change};

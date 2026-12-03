@@ -1,6 +1,9 @@
 //! Shared native descriptor layouts and extension adoption identities.
 
 pub mod adoption;
+pub use ibcmd_schema::extension_adoption::{
+    ExtensionHeaderLayout as MetadataHeaderLayout, HeaderSpelling,
+};
 mod tabular_section;
 pub use tabular_section::LineNumberLength;
 mod enumeration;

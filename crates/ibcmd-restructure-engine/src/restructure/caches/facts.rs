@@ -164,7 +164,7 @@ pub fn localized_pairs(node: &Brace) -> Result<Vec<(String, String)>> {
         .as_atom()
         .and_then(|count| count.parse().ok())
         .context("a localized string has no count")?;
-    if rest.len() != 2 * count {
+    if count.checked_mul(2) != Some(rest.len()) {
         bail!(
             "a localized string counts {count} languages but has {} items",
             rest.len()
