@@ -214,6 +214,13 @@ fn chart_first_common_field_allocation_matches_native() {
                 .number_of(&Uuid::from_u128(0x820002).to_string(), "Fld"),
             Some(54)
         );
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(55)
+        );
+        assert_eq!(result.names.max, 56);
         assert!(
             result
                 .schema

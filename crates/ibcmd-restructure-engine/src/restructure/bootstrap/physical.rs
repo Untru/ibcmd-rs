@@ -604,8 +604,11 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
         .and_then(|count| count.checked_add(calculation_allocations))
-        .and_then(|count| count.checked_add(characteristic_charts.len()))
-        .and_then(|count| count.checked_add(account_charts.len()))
+        // Every chart also advances the native shared counter without a
+        // DBNames entry; this reservation is independent of member fields.
+        .and_then(|count| count.checked_add(calculation_charts.len()))
+        .and_then(|count| count.checked_add(characteristic_charts.len().checked_mul(2)?))
+        .and_then(|count| count.checked_add(account_charts.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(business_allocations))
         .and_then(|count| {
             accounting_registers
@@ -795,12 +798,24 @@ pub(super) fn build(
             running.reserve();
         }
     }
+    for _ in calculation_charts {
+        running.reserve();
+    }
     for job in scheduled_jobs {
         running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
     allocate_constants_name(&mut running)?;
+    // Native characteristic/account chart reservations are later than the
+    // constants-singleton entry, unlike the calculation chart reservation
+    // before scheduled jobs. The remaining numbers have no DBNames row.
+    for _ in characteristic_charts {
+        running.reserve();
+    }
+    for _ in account_charts {
+        running.reserve();
+    }
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
     for item in &created {
         let number = running
@@ -1712,7 +1727,7 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let deferred = calculation_charts
         .iter()
-        .map(|chart| chart.xdto(&context.common, &refs))
+        .map(|chart| chart.xdto(&context.common, &refs, calculation_charts.len() == 1))
         .collect::<Result<Vec<_>>>()?;
     let mut accounting_blocks = Vec::new();
     for register in accounting_registers {

@@ -319,10 +319,12 @@ impl Chart {
         &'a self,
         common: &CommonAttributes,
         refs: &RefNames,
+        singleton_chart_domain: bool,
     ) -> Result<InitialObject<'a>> {
         calculation_chart_xdto(
             &self.facts.name,
             self.action_period,
+            singleton_chart_domain,
             shared_xdto(&self.facts.uuid, common, refs)?,
         )
     }

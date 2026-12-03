@@ -10,6 +10,8 @@ pub(super) enum Mode {
     RegisterPresentation,
     Collision,
     CalcDisplacement,
+    CalcSingleton,
+    BareCharts,
 }
 const COLLISION_FAMILIES: &[(&str, &str, &str)] = &[
     (
@@ -195,7 +197,7 @@ pub(super) fn extend_source(
                 common(&shared, i, name, target),
             );
         }
-    } else {
+    } else if mode == Mode::CalcDisplacement {
         for name in ["CovActionPeriodUse_true", "CovTemplate"] {
             add(
                 "ChartOfCalculationTypes",
@@ -221,6 +223,46 @@ pub(super) fn extend_source(
                 name,
                 common(&shared, i, name, target),
             );
+        }
+    } else if mode == Mode::CalcSingleton {
+        add(
+            "ChartOfCalculationTypes",
+            "ChartsOfCalculationTypes",
+            "CovTemplate",
+            load("ChartsOfCalculationTypes", "CovTemplate"),
+        );
+        add(
+            "CommonAttribute",
+            "CommonAttributes",
+            "CovAutoUse_Use",
+            load("CommonAttributes", "CovAutoUse_Use"),
+        );
+    } else {
+        for (kind, folder, name) in [
+            (
+                "ChartOfCharacteristicTypes",
+                "ChartsOfCharacteristicTypes",
+                "CovTemplate",
+            ),
+            (
+                "ChartOfCharacteristicTypes",
+                "ChartsOfCharacteristicTypes",
+                "CovDescriptionLength_100",
+            ),
+            ("ChartOfAccounts", "ChartsOfAccounts", "CovAccounts"),
+            ("ChartOfAccounts", "ChartsOfAccounts", "CovTemplate"),
+            (
+                "ChartOfCalculationTypes",
+                "ChartsOfCalculationTypes",
+                "CovTemplate",
+            ),
+            (
+                "ChartOfCalculationTypes",
+                "ChartsOfCalculationTypes",
+                "CovActionPeriodUse_true",
+            ),
+        ] {
+            add(kind, folder, name, load(folder, name));
         }
     }
     *configuration = String::from_utf8(configuration.clone())
@@ -364,6 +406,13 @@ fn colliding_mixed_presentations_and_chart_first_field_phases_match_native() {
                 Some(expected)
             );
         }
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(85)
+        );
+        assert_eq!(result.names.max, 87);
         for (owner, table, field) in [(4, "Acc53", 67), (5, "Chrc57", 83), (3, "CKinds58", 65)] {
             let fields = result.schema.named(table).unwrap().fields().unwrap();
             assert!(
@@ -395,6 +444,13 @@ fn calculation_chart_first_shared_fields_precede_each_own_displacement_relation(
         assert_eq!(result.names.number_of(&shared_id(0), "Fld"), Some(55));
         assert_eq!(result.names.number_of(&ids[0], "CKindsDN"), Some(56));
         assert_eq!(result.names.number_of(&shared_id(1), "Fld"), Some(57));
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(60)
+        );
+        assert_eq!(result.names.max, 60);
         for (table, field) in [("CKinds53", "Fld55"), ("CKinds54", "Fld57")] {
             assert!(
                 result
@@ -415,5 +471,68 @@ fn calculation_chart_first_shared_fields_precede_each_own_displacement_relation(
             result.schema.position("CKindsDN56").unwrap() + 1,
             result.schema.position("CKinds54").unwrap()
         );
+    }
+}
+
+#[test]
+fn chart_coordinate_reservations_depend_on_owner_count_not_shared_fields() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let result = plan(
+            &staged(profile, Mode::BareCharts),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(62)
+        );
+        assert_eq!(result.names.max, 66);
+        assert_eq!(
+            result
+                .names
+                .entries
+                .iter()
+                .filter(|n| n.kind == "Fld")
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn calculation_chart_singleton_leading_types_have_native_reference_domain() {
+    use ibcmd_restructure_engine::restructure::caches::xdto_types::XdtoModel;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let result = plan(
+            &staged(profile, Mode::CalcSingleton),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let xml = XdtoModel::parse(&cache(&result, rows::XDTO)).unwrap().xml;
+        let row = xml
+            .split("<objectType name=\"LeadingCalculationTypesRow.CovTemplate\">")
+            .nth(1)
+            .unwrap()
+            .split("</objectType>")
+            .next()
+            .unwrap();
+        assert!(row.contains(
+            "name=\"CalculationType\" type=\"d4p1:ChartOfCalculationTypesRef.CovTemplate\""
+        ));
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(56)
+        );
+        assert_eq!(result.names.max, 56);
     }
 }
