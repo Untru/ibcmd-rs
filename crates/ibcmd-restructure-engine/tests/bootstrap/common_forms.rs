@@ -1,5 +1,4 @@
 use super::*;
-use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
 use ibcmd_restructure::service_cache::rows;
 use ibcmd_restructure_engine::restructure::caches::{help_props::HelpProps, synonyms::Synonyms};
 
@@ -144,5 +143,52 @@ fn native_bodyless_common_forms_publish_registry_and_presentation_caches() {
                 Synonyms::value(&[("ru".into(), "Cov".into())])
             )));
         }
+    }
+}
+
+#[test]
+fn present_common_form_bodies_and_descriptor_envelopes_are_not_guessed() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let source = input(profile, false, true);
+        let ids = descriptor_names(&source, "CommonForm");
+        let owner = |name: &str| {
+            ids.iter()
+                .find(|id| {
+                    String::from_utf8_lossy(&inflate(&source.staged_rows[*id]).unwrap())
+                        .contains(&format!("\"{name}\""))
+                })
+                .unwrap()
+                .clone()
+        };
+        let ordinary = owner("CovTemplate");
+        let managed = owner("CovFormType_Managed");
+        for (id, expected) in [
+            (&ordinary, "ordinary CommonForm body validation"),
+            (&managed, "invalid form bundle"),
+        ] {
+            let mut invalid = source.clone();
+            invalid
+                .staged_rows
+                .insert(format!("{id}.0"), deflate(b"not a form bundle").unwrap());
+            regenerate_versions(&mut invalid);
+            let error = plan(&invalid, &opts).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        let mut invalid = source.clone();
+        let mut tree =
+            parse_row_strict(&inflate(&invalid.staged_rows[&ordinary]).unwrap()).unwrap();
+        let Brace::List(fields) = &mut tree else {
+            panic!("metadata descriptor is not a list")
+        };
+        fields.push(Brace::num(123));
+        invalid
+            .staged_rows
+            .insert(ordinary, deflate(&serialize_row(&tree)).unwrap());
+        assert!(plan(&invalid, &opts).is_err());
     }
 }

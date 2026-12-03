@@ -26,7 +26,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::service_cache::{
-    SUBSYSTEM_KIND, WebSocketClientLayout,
+    COMMON_FORM_KIND, SUBSYSTEM_KIND, WebSocketClientLayout,
     command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
     filter_service_cache,
 };
@@ -70,6 +70,7 @@ pub(super) struct VerifiedDescriptor {
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
     pub constant: Option<super::constants::Constant>,
     pub functional_option: Option<super::functional_options::FunctionalOption>,
+    pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
     style: bool,
     role: bool,
 }
@@ -88,6 +89,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::constants::KIND
         || kind == super::functional_options::KIND
         || kind == ibcmd_restructure::schema::bot_queue::KIND
+        || kind == COMMON_FORM_KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -359,6 +361,9 @@ pub(super) fn verify(
         let functional_option = (candidate.kind == super::functional_options::KIND)
             .then(|| super::functional_options::decode(&candidate.xml, &header, &compiler))
             .transpose()?;
+        let common_form = (candidate.kind == COMMON_FORM_KIND)
+            .then(|| super::forms::decode(&candidate.xml))
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -373,6 +378,7 @@ pub(super) fn verify(
                         scheduled_job,
                         constant,
                         functional_option,
+                        common_form,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }
@@ -423,7 +429,14 @@ pub(super) fn verify(
                     && SourceAssetRegistry
                         .route_by_suffix(COMMON_COMMAND_KIND, suffix)
                         .is_some_and(|route| route.role() == SourceAssetRole::CommandModule))
-                || (verified.subsystem.is_some() && SourceAssetRegistry.route_by_suffix(SUBSYSTEM_KIND, suffix).is_some_and(|route| route.role() == SourceAssetRole::CommandInterface)),
+                    || (verified.subsystem.is_some()
+                        && SourceAssetRegistry
+                            .route_by_suffix(SUBSYSTEM_KIND, suffix)
+                            .is_some_and(|route| route.role() == SourceAssetRole::CommandInterface))
+                    || (verified.common_form.is_some()
+                        && SourceAssetRegistry
+                            .route_by_suffix(COMMON_FORM_KIND, suffix)
+                            .is_some_and(|route| route.role() == SourceAssetRole::FormModule)),
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }

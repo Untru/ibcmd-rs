@@ -1,40 +1,30 @@
 //! CommonForm service state and unchanged managed-form bundles.
-use crate::restructure::caches::{help_props::HelpProps, order::iteration_order};
+use crate::restructure::caches::{
+    help_props::HelpProps,
+    order::iteration_order,
+    root::{Collection, kind_of_class},
+    synonyms::Synonyms,
+};
 use crate::si::NewRecord;
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
-    brace::parse_row_strict as parse_row,
     common::{CommonFormServiceFacts, common_form_service_facts},
-    export::{ExportContext, decode_object, write_document},
+    export::ExportContext,
     xml::MetadataXml,
 };
-use ibcmd_restructure::{
-    configuration_service::inflate_complete_row,
-    service_cache::{COMMON_FORM_KIND, rows},
-};
+use ibcmd_restructure::{configuration_service::inflate_complete_row, service_cache::rows};
 use std::collections::BTreeMap;
-pub fn decode(blob: &[u8], context: &ExportContext) -> Result<CommonFormServiceFacts> {
-    let tree = parse_row(&inflate_complete_row(blob)?)?;
-    let object = decode_object(COMMON_FORM_KIND, &tree, context)?;
-    let xml = write_document(&object, &context.version);
-    let xml = MetadataXml::parse(xml.as_bytes())?;
+/// The closed registry verifier proves exact stored descriptor reconstruction.
+pub fn decode(xml: &[u8]) -> Result<CommonFormServiceFacts> {
+    let xml = MetadataXml::parse(xml)?;
     let object = xml.object()?;
     let properties = object
         .child("Properties")
         .context("CommonForm has no properties")?;
-    let facts = common_form_service_facts(
+    common_form_service_facts(
         object.attr("uuid").context("CommonForm has no identity")?,
         properties,
-    )?;
-    ensure!(
-        facts.is_managed,
-        "initial ordinary CommonForm body/service generation is not implemented"
-    );
-    ensure!(
-        facts.extended_presentation.is_empty() && facts.explanation.is_empty(),
-        "initial CommonForm extended-presentation/explanation service generation is not implemented"
-    );
-    Ok(facts)
+    )
 }
 pub fn validate_body(blob: &[u8], context: &ExportContext) -> Result<()> {
     let plain = inflate_complete_row(blob)?;
@@ -56,15 +46,32 @@ pub fn validate_body(blob: &[u8], context: &ExportContext) -> Result<()> {
 pub fn add(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     forms: &[CommonFormServiceFacts],
+    collections: &[Collection],
 ) -> Result<()> {
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
+    let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     for form in forms {
         help.entries.push(HelpProps::common_form_entry(
             &form.header.uuid,
             form.form_type,
         ));
+        for (property, values) in [
+            ("ExtendedPresentation", &form.extended_presentation),
+            ("Explanation", &form.explanation),
+        ] {
+            if !values.is_empty() {
+                synonyms.add_initial_object(
+                    property,
+                    &form.header.uuid,
+                    values,
+                    collections,
+                    &kind_of_class,
+                )?;
+            }
+        }
     }
     service.insert(rows::HELP_PROPS, help.render());
+    service.insert(rows::SYNONYMS, synonyms.render());
     Ok(())
 }
 /// Complete supported initial metadata walk, followed by the global entry.
