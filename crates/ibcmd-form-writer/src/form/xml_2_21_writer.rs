@@ -11,7 +11,9 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_form_schema::FormTableHierarchyPanelLocationSchema;
+use ibcmd_form_schema::{
+    FormTableHierarchyPanelLocationSchema, MODERN_FORM_SCALARS, ModernScalarMember,
+};
 
 use ibcmd_form_body::layout_8_5_1::{
     FormFactsV8_5_1, FormItemFactsV8_5_1, Node, group_event_name_8_5_1,
@@ -290,6 +292,7 @@ impl<'a> XmlEdits<'a> {
         };
         let order =
             FormTableHierarchyPanelLocationSchema::complete_xml_child_order(&parent_tag, order);
+        let order = ibcmd_form_schema::complete_modern_scalar_child_order(&parent_tag, &order);
         let rank = |name: &str| order.iter().position(|known| *known == name);
         let mut before = None;
         let mut new_rank = usize::MAX - 1;
@@ -1222,6 +1225,35 @@ fn apply_rules(
     assets: &mut Vec<ibcmd_form_body::FormItemAsset>,
 ) -> Result<()> {
     let tag = edits.elements[element].tag.clone();
+    for rule in MODERN_FORM_SCALARS
+        .iter()
+        .filter(|rule| rule.tags.contains(&tag.as_str()))
+    {
+        let source = match rule.source {
+            ModernScalarMember::ItemTail(revision, slot) => FactSource::Item(revision, slot),
+            ModernScalarMember::BagTail(revision, slot) => FactSource::Bag(revision, slot),
+            ModernScalarMember::Record(revision, slot) => FactSource::ItemMember(revision, slot),
+            ModernScalarMember::Bag(revision, slot) => FactSource::BagMember(revision, slot),
+        };
+        let Some(node) = fact_node(source, facts, item, command)? else {
+            continue;
+        };
+        let code = node
+            .as_leaf()
+            .ok_or_else(|| anyhow!("<{tag}> {}: the 8.5 member is not scalar", rule.element))?;
+        let value = rule
+            .values
+            .iter()
+            .find(|(known, _)| *known == code)
+            .map(|(_, value)| *value)
+            .ok_or_else(|| anyhow!("<{tag}> {}: unknown 8.5 code {code}", rule.element))?;
+        for child in edits.direct_children(element, rule.element) {
+            edits.remove(child);
+        }
+        if let Some(value) = value {
+            add_simple(edits, element, rule.element, value)?;
+        }
+    }
     for rule in FACT_OBJECT_RULES {
         if !rule.tags.contains(&tag.as_str()) {
             continue;

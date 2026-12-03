@@ -49,6 +49,10 @@ pub use root_v85_trailer::{
 
 mod table_hierarchy;
 pub use table_hierarchy::FormTableHierarchyPanelLocationSchema;
+mod modern_scalars;
+pub use modern_scalars::{
+    MODERN_FORM_SCALARS, ModernScalarMember, ModernScalarRule, complete_modern_scalar_child_order,
+};
 
 /// Selection's boolean Use member in a settings-composer binding. Both
 /// public deep-binding native records store this member after Settings/Selection.
