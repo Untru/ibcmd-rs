@@ -32,6 +32,7 @@ pub mod external_named;
 pub mod filter_service_cache;
 pub mod form_source_defaults;
 pub mod information_register;
+pub mod initial_cache_phases;
 pub mod integration_service;
 pub mod interface;
 pub mod metadata_attribute_body;

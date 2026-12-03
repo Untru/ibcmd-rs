@@ -12,7 +12,9 @@ use ibcmd_metadata_model::metadata_model::{
     export::ExportContext,
     xml::MetadataXml,
 };
-use ibcmd_restructure::{configuration_service::inflate_complete_row, service_cache::rows};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row, schema::initial_cache_phases, service_cache::rows,
+};
 use std::collections::BTreeMap;
 /// The closed registry verifier proves exact stored descriptor reconstruction.
 pub fn decode(xml: &[u8]) -> Result<CommonFormServiceFacts> {
@@ -81,11 +83,7 @@ pub fn add(
 /// Complete supported initial metadata walk, followed by the global entry.
 pub(super) struct PropertyTraversal<'a> {
     pub records: &'a [NewRecord],
-    pub physical_owners: &'a std::collections::BTreeSet<&'a str>,
-    pub post_reference_order: &'a [&'a str],
-    pub exchange_owners: &'a std::collections::BTreeSet<&'a str>,
-    pub subsystems: &'a std::collections::BTreeSet<&'a str>,
-    pub command_groups: &'a std::collections::BTreeSet<&'a str>,
+    pub classes: &'a [String],
     pub deferred_owned: &'a std::collections::BTreeSet<&'a str>,
     pub type_dependencies: &'a super::type_dependencies::Dependencies,
 }
@@ -95,11 +93,7 @@ pub(super) fn order_properties(
 ) -> Result<()> {
     let PropertyTraversal {
         records,
-        physical_owners,
-        post_reference_order,
-        exchange_owners,
-        subsystems,
-        command_groups,
+        classes,
         deferred_owned,
         type_dependencies,
     } = traversal;
@@ -111,63 +105,25 @@ pub(super) fn order_properties(
             "duplicate initial service-property key"
         );
     }
-    let mut insertion = Vec::new();
-    // Native first application visits the catalog/document/enum owners,
-    // common forms, then exchange plans, subsystems in tree preorder,
-    // command groups, owned forms, and the global entry. The mixed
-    // colliding-key controls on both profiles independently establish the
-    // command-group phase after common forms, rather than registry order.
-    let post_reference_ids = post_reference_order
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    let traversal = records
-        .iter()
-        .filter(|record| physical_owners.contains(record.uuid.as_str()))
-        .map(|record| record.uuid.as_str())
-        .chain(post_reference_order.iter().copied())
-        .chain(
-            records
-                .iter()
-                .filter(|record| {
-                    !physical_owners.contains(record.uuid.as_str())
-                        && !post_reference_ids.contains(record.uuid.as_str())
-                        && !exchange_owners.contains(record.uuid.as_str())
-                        && !subsystems.contains(record.uuid.as_str())
-                        && !command_groups.contains(record.uuid.as_str())
-                        && !deferred_owned.contains(record.uuid.as_str())
-                })
-                .map(|record| record.uuid.as_str()),
-        )
-        .chain(
-            records
-                .iter()
-                .filter(|record| exchange_owners.contains(record.uuid.as_str()))
-                .map(|record| record.uuid.as_str()),
-        )
-        .chain(
-            records
-                .iter()
-                .filter(|record| subsystems.contains(record.uuid.as_str()))
-                .map(|record| record.uuid.as_str()),
-        )
-        .chain(
-            records
-                .iter()
-                .filter(|record| command_groups.contains(record.uuid.as_str()))
-                .map(|record| record.uuid.as_str()),
-        )
-        .chain(
-            records
-                .iter()
-                .filter(|record| deferred_owned.contains(record.uuid.as_str()))
-                .map(|record| record.uuid.as_str()),
-        );
-    for id in traversal {
-        if let Some(entry) = by_key.remove(id) {
-            insertion.push(entry);
+    let mut phases = BTreeMap::<_, Vec<_>>::new();
+    // The entry is introduced by the first native property, not simply by
+    // the owner's family. Keep registry preorder within each stable phase.
+    for record in records {
+        if let Some(entry) = by_key.remove(record.uuid.as_str()) {
+            let class = classes
+                .get(record.kind)
+                .context("initial property owner has no declared registry class")?;
+            let has_property = |property| entry.props.iter().any(|(key, _)| key == property);
+            let phase = initial_cache_phases::help_phase(
+                kind_of_class(class),
+                has_property(initial_cache_phases::ENUM_QUICK_CHOICE_PROPERTY),
+                has_property(initial_cache_phases::TASK_INVERSE_PROPERTY),
+                deferred_owned.contains(record.uuid.as_str()),
+            );
+            phases.entry(phase).or_default().push(entry);
         }
     }
+    let mut insertion = phases.into_values().flatten().collect::<Vec<_>>();
     ensure!(
         by_key
             .keys()

@@ -87,6 +87,63 @@ const TYPE_CLASS_INSERTION: &[&str] = &[
     "f2de87a8-64e5-45eb-a22d-b3aedab050e7", // CalculationRegister
 ];
 
+/// Serialized native class orders, grouped by identical inventories. Indexes
+/// refer to the independent class-ID legend above. The final row is the four
+/// complete combined Coverage snapshots; prior rows are 190 valid historical
+/// snapshots, including inventories absent from the mixed fixture.
+const NATIVE_TYPE_INDEX_INVENTORIES: &[(usize, &[usize])] = &[
+    (2, &[0, 10, 3, 1, 2, 9, 8, 7]),
+    (2, &[0, 10, 3, 1, 2, 9, 8, 7, 13, 25]),
+    (4, &[0, 21, 12, 3, 1, 2, 13, 22]),
+    (2, &[0, 21, 3, 1, 2]),
+    (6, &[0, 21, 3, 1, 2, 13]),
+    (2, &[0, 21, 3, 12, 1, 2, 5, 13, 22]),
+    (2, &[0, 21, 3, 12, 1, 2, 5, 6, 13, 22]),
+    (30, &[0, 3, 1, 2, 11]),
+    (8, &[0, 3, 1, 2, 13]),
+    (17, &[0, 3, 1, 2, 5]),
+    (51, &[0, 3, 1, 2, 6]),
+    (18, &[0, 3, 1, 2, 9, 7]),
+    (2, &[0, 3, 12, 1, 2, 9, 5, 7, 6, 13, 21, 22]),
+    (2, &[0, 4, 12, 3, 1, 2, 9, 5, 7, 6, 13, 21, 22, 25]),
+    (14, &[0, 4, 3, 1, 2]),
+    (2, &[0, 4, 3, 1, 2, 11, 5]),
+    (8, &[13]),
+    (6, &[13, 25]),
+    (2, &[25, 0, 3, 1, 2, 13]),
+    (2, &[25, 0, 3, 1, 2, 5]),
+    (4, &[25, 0, 4, 3, 1, 2]),
+    (2, &[4]),
+    (2, &[9, 7]),
+    (
+        4,
+        &[
+            0, 4, 1, 2, 23, 11, 9, 5, 7, 6, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27,
+            28,
+        ],
+    ),
+];
+
+#[test]
+fn declared_type_index_phases_match_frozen_native_inventories() {
+    let declared = ibcmd_restructure::schema::initial_cache_phases::TYPE_INDEX_CLASS_ORDER;
+    let mut matched = 0;
+    for &(count, native_order) in NATIVE_TYPE_INDEX_INVENTORIES {
+        let expected = native_order
+            .iter()
+            .map(|&index| TYPE_CLASS_INSERTION[index])
+            .collect::<Vec<_>>();
+        let insertion = declared
+            .iter()
+            .copied()
+            .filter(|class| expected.contains(class))
+            .collect::<Vec<_>>();
+        assert_eq!(iteration_order(insertion).unwrap(), expected);
+        matched += count;
+    }
+    assert_eq!(matched, 194);
+}
+
 #[test]
 fn mixed_type_index_matches_native_class_insertion_phases() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
@@ -180,6 +237,10 @@ fn mixed_help_properties_match_native_first_property_phases() {
             2,
             "both inverse-link ownership shapes"
         );
+        assert!(
+            !groups.contains_key("Other"),
+            "all measured owner phases are explicit"
+        );
         let phases = [
             "Catalog",
             "Document",
@@ -193,7 +254,6 @@ fn mixed_help_properties_match_native_first_property_phases() {
             "InverseTask",
             "Subsystem",
             "ExchangePlan",
-            "Other",
             "CommandGroup",
             "OwnedForm",
             "ChartOfAccounts",
