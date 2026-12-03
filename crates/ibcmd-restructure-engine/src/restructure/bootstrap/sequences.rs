@@ -156,12 +156,12 @@ pub(super) fn decode(
             let props = dimension
                 .child("Properties")
                 .context("Sequence dimension properties")?;
-            let member = Header::from_properties(
+            let member = super::restore_projected_header(Header::from_properties(
                 dimension
                     .attr("uuid")
                     .context("Sequence dimension identity")?,
                 props,
-            );
+            ));
             validate_registry_identity(&member.name, &member.synonym)?;
             ensure!(
                 unique_names.insert(member.name.to_lowercase()),

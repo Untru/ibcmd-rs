@@ -39,8 +39,9 @@ use ibcmd_compiler_families::compiler::bodies::style::Layout as StyleLayout;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::NIL_UUID,
-    common::Header,
+    common::{Header, Localized},
     export::{ExportContext, NameIndex, decode_object, object_names, write_document},
+    native_text,
     objects::parts::Compat,
     root::export::configuration_service_facts,
     xml::MetadataXml,
@@ -1232,10 +1233,27 @@ fn decoded_header(kind: &str, blob: &[u8], context: &ExportContext) -> Result<He
     let properties = object
         .child("Properties")
         .context("decoded object has no properties")?;
-    Ok(Header::from_properties(
+    Ok(restore_projected_header(Header::from_properties(
         object.attr("uuid").context("decoded object has no UUID")?,
         properties,
-    ))
+    )))
+}
+
+/// The descriptor exporter projects stored CRLF into XML LF. The bootstrap
+/// service caches consume stored display text, whereas the descriptor XML
+/// compiler consumes the projected text. Restore that spelling only at
+/// callers which decode the exported XML; raw descriptor facts need no
+/// transformation. The existing native conversion preserves doubled CRLF.
+fn restore_projected_localized(mut pairs: Localized) -> Localized {
+    for (_, text) in &mut pairs {
+        *text = native_text(text);
+    }
+    pairs
+}
+
+fn restore_projected_header(mut header: Header) -> Header {
+    header.synonym = restore_projected_localized(header.synonym);
+    header
 }
 
 fn escaped_synonyms(pairs: Vec<(String, String)>) -> Vec<(String, String)> {

@@ -178,12 +178,12 @@ pub(super) fn decode(
             let p = child
                 .child("Properties")
                 .context("information register member properties")?;
-            let member = Header::from_properties(
+            let member = super::restore_projected_header(Header::from_properties(
                 child
                     .attr("uuid")
                     .context("information register member identity")?,
                 p,
-            );
+            ));
             validate_registry_identity(&member.name, &member.synonym)?;
             ensure!(
                 unique_names.insert(member.name.to_lowercase()),
@@ -196,7 +196,7 @@ pub(super) fn decode(
             );
             if child.name == l::COMMAND_XML {
                 ensure!(p.child_text("Group").is_some_and(|reference| !reference.trim().starts_with(ibcmd_restructure::service_cache::command_service_cache::EXPLICIT_UUID_REFERENCE_PREFIX)), "information register command has unresolved group");
-                let command = CommonCommand::from_xml(
+                let mut command = CommonCommand::from_xml(
                     &ObjectXml {
                         element: child,
                         kind: l::COMMAND_XML,
@@ -206,6 +206,7 @@ pub(super) fn decode(
                     },
                     compiler,
                 )?;
+                command.header = super::restore_projected_header(command.header);
                 super::command_groups::validate_picture_identity(&command.picture)?;
                 commands.push(command);
                 continue;
@@ -250,10 +251,12 @@ pub(super) fn decode(
         .map(|&prop| {
             (
                 prop,
-                props
-                    .child(prop)
-                    .map(|node| node.localized())
-                    .unwrap_or_default(),
+                super::restore_projected_localized(
+                    props
+                        .child(prop)
+                        .map(|node| node.localized())
+                        .unwrap_or_default(),
+                ),
             )
         })
         .collect();

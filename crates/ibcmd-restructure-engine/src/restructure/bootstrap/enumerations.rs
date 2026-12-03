@@ -44,7 +44,7 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<Enumeration
             value.name == "EnumValue",
             "initial enumeration owned children are not implemented"
         );
-        let header = Header::of_child(value)?;
+        let header = super::restore_projected_header(Header::of_child(value)?);
         ensure!(
             names.insert(header.name.to_lowercase()),
             "enumeration value name is ambiguous"

@@ -194,12 +194,12 @@ pub(super) fn verify(
         let xml = Arc::new(write_document(&model, &context.version).into_bytes());
         let document = MetadataXml::parse(&xml)?;
         let element = document.object()?;
-        let header = Header::from_properties(
+        let header = super::restore_projected_header(Header::from_properties(
             element.attr("uuid").context("descriptor has no UUID")?,
             element
                 .child("Properties")
                 .context("descriptor has no properties")?,
-        );
+        ));
         ensure!(
             header.uuid == *object,
             "descriptor identity differs from staged owner"
