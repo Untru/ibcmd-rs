@@ -1,0 +1,218 @@
+//! First-publication direct declared-type use and reverse-use service properties.
+use anyhow::{Context, Result, ensure};
+use ibcmd_restructure::service_cache::{
+    TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY, TYPE_PATTERN_CLASS,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+use crate::metadata_model::brace::{Brace, NIL_UUID};
+use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
+
+use super::{constants::Constant, generated_types::Generated};
+
+/// Maintains the native order of direct uses (descriptor traversal) and of
+/// defined identities (first occurrence in those canonical stored patterns).
+pub(super) struct Dependencies {
+    uses: Vec<(String, Vec<String>)>,
+    dependants: Vec<(String, Vec<String>)>,
+}
+
+fn direct_refs(items: &[Brace], declared: &BTreeMap<Uuid, &str>) -> Result<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let mut refs = Vec::new();
+    for item in items {
+        if let Some([tag, value]) = item.as_list()
+            && tag.as_str() == Some("#")
+            && let Some(id) = value.as_atom()
+        {
+            let identity = Uuid::parse_str(id).context("invalid stored type reference identity")?;
+            let Some(canonical) = declared.get(&identity) else {
+                continue;
+            };
+            ensure!(
+                seen.insert(identity),
+                "duplicate defined type reference in a stored pattern"
+            );
+            refs.push((*canonical).to_owned());
+        }
+    }
+    Ok(refs)
+}
+
+impl Dependencies {
+    pub(super) fn build(constants: &[Constant], generated: &[Generated]) -> Result<Self> {
+        let declared = generated
+            .iter()
+            .filter(|owner| owner.defined_pattern().is_some())
+            .map(|owner| {
+                Ok((
+                    Uuid::parse_str(&owner.slot.type_id)?,
+                    owner.slot.type_id.as_str(),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        // Native import refuses a DefinedType whose definition itself
+        // names a DefinedType; two-profile nested-alias controls confirm.
+        for owner in generated {
+            if let Some(pattern) = owner.defined_pattern() {
+                ensure!(
+                    direct_refs(pattern, &declared)?.is_empty(),
+                    "an initial DefinedType cannot contain another DefinedType"
+                );
+            }
+        }
+        let mut uses = Vec::new();
+        let mut positions = BTreeMap::<String, usize>::new();
+        let mut dependants = Vec::<(String, Vec<String>)>::new();
+        for item in constants {
+            let pattern = item
+                .type_pattern()
+                .as_list()
+                .context("constant has no complete pattern")?;
+            let Some((header, items)) = pattern.split_first() else {
+                anyhow::bail!("constant type pattern is empty");
+            };
+            ensure!(
+                header.as_str() == Some("Pattern"),
+                "constant type pattern header differs"
+            );
+            let referenced = direct_refs(items, &declared)?;
+            if referenced.is_empty() {
+                continue;
+            }
+            for id in &referenced {
+                let index = *positions.entry(id.clone()).or_insert_with(|| {
+                    let at = dependants.len();
+                    dependants.push((id.clone(), Vec::new()));
+                    at
+                });
+                dependants[index].1.push(item.uuid.clone());
+            }
+            uses.push((item.uuid.clone(), referenced));
+        }
+        Ok(Self { uses, dependants })
+    }
+
+    /// Native visits the ordinary property makers, then the referenced
+    /// type-set identities, the nil global summary, and the use owners.
+    /// The caller hashes the combined insertion sequence exactly once.
+    pub(super) fn append(&self, insertion: &mut Vec<Entry>, mut global: Entry) -> Result<()> {
+        ensure!(
+            global.key == NIL_UUID,
+            "missing initial global property owner"
+        );
+        if self.uses.is_empty() {
+            insertion.push(global);
+            return Ok(());
+        }
+        let mut occupied = insertion
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            occupied.insert(global.key.clone()),
+            "duplicate initial global property owner"
+        );
+        for (id, subjects) in &self.dependants {
+            ensure!(
+                occupied.insert(id.clone()),
+                "type property key aliases an owner"
+            );
+            insertion.push(Entry {
+                key: id.clone(),
+                props: vec![(
+                    TYPE_DEPENDANTS_PROPERTY.into(),
+                    property(subjects.iter().map(String::as_str)),
+                )],
+            });
+        }
+        let [(dependants_id, dependants), (uses_id, uses)] = global.props.as_mut_slice() else {
+            anyhow::bail!("unrepresented global type property inventory");
+        };
+        ensure!(
+            dependants_id == TYPE_DEPENDANTS_PROPERTY && uses_id == TYPE_DEPENDENCIES_PROPERTY,
+            "initial global type property order differs"
+        );
+        *dependants = property(self.dependants.iter().map(|(id, _)| id.as_str()));
+        *uses = property(self.uses.iter().map(|(id, _)| id.as_str()));
+        insertion.push(global);
+        for (id, types) in &self.uses {
+            ensure!(
+                occupied.insert(id.clone()),
+                "type dependency property already has an owner entry"
+            );
+            insertion.push(Entry {
+                key: id.clone(),
+                props: vec![(
+                    TYPE_DEPENDENCIES_PROPERTY.into(),
+                    property(types.iter().map(String::as_str)),
+                )],
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Typed native metadata-reference sequence inside a type-pattern value.
+fn property<'a>(identities: impl Iterator<Item = &'a str>) -> Brace {
+    let identities = identities.collect::<Vec<_>>();
+    let mut values = vec![Brace::num(0), Brace::atom(identities.len())];
+    values.extend(identities.into_iter().map(|id| {
+        Brace::List(vec![
+            Brace::str("#"),
+            Brace::atom(METADATA_REF),
+            Brace::List(vec![Brace::num(1), Brace::atom(id)]),
+        ])
+    }));
+    Brace::List(vec![
+        Brace::str("#"),
+        Brace::atom(TYPE_PATTERN_CLASS),
+        Brace::List(values),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_metadata_model::metadata_model::export::{GeneratedTypeName, ObjectNames};
+    fn defined(index: u128, pattern: Brace) -> Generated {
+        let id = |offset| Uuid::from_u128(index + offset).to_string();
+        super::super::generated_types::decode(
+            super::super::generated_types::Family::Defined,
+            ObjectNames {
+                uuid: id(0),
+                full_name: format!("DefinedType.Test{index}"),
+                types: vec![GeneratedTypeName {
+                    name: format!("DefinedType.Test{index}"),
+                    category: "DefinedType".into(),
+                    type_id: id(1),
+                    value_id: id(2),
+                }],
+                type_definition: Some(Brace::List(vec![Brace::str("Pattern"), pattern])),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+    #[test]
+    fn nested_defined_type_is_refused_like_native_import() {
+        let base = defined(0x817a10, Brace::List(vec![Brace::str("B")]));
+        let alias = defined(
+            0x817a20,
+            Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
+        );
+        assert!(Dependencies::build(&[], &[base, alias]).is_err());
+    }
+    #[test]
+    fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {
+        let key = "451f7b5a-dd97-5bf1-acb6-5cf2b7baa7d2";
+        let refs = BTreeMap::from([(Uuid::parse_str(key).unwrap(), key)]);
+        let item = |id: &str| Brace::List(vec![Brace::str("#"), Brace::atom(id)]);
+        assert_eq!(
+            direct_refs(&[item(&key.to_ascii_uppercase())], &refs).unwrap(),
+            [key]
+        );
+        assert!(direct_refs(&[item(key), item(&key.to_ascii_uppercase())], &refs).is_err());
+    }
+}

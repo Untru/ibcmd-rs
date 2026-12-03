@@ -19495,6 +19495,7 @@ pub mod metadata_child_storage_facts {
         }
     }
 }
+pub mod functional_option_cache;
 /// Closed legacy record revisions and normalized configuration coordinates.
 pub mod metadata_kind;
 pub mod metadata_record_upgrades;

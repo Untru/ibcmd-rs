@@ -68,6 +68,8 @@ pub(super) struct VerifiedDescriptor {
     pub filter: Option<super::filter_criteria::Filter>,
     pub subsystem: Option<ibcmd_metadata_model::metadata_model::common::Subsystem>,
     pub scheduled_job: Option<super::scheduled_jobs::Job>,
+    pub constant: Option<super::constants::Constant>,
+    pub functional_option: Option<super::functional_options::FunctionalOption>,
     style: bool,
     role: bool,
 }
@@ -83,6 +85,8 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == filter_service_cache::KIND
         || kind == SUBSYSTEM_KIND
         || kind == super::scheduled_jobs::KIND
+        || kind == super::constants::KIND
+        || kind == super::functional_options::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -257,6 +261,8 @@ pub(super) fn verify(
                     (Some(generated_types::decode(family, identities)?), None)
                 } else if kind == filter_service_cache::KIND {
                     (None, Some(identities))
+                } else if kind == super::constants::KIND {
+                    (None, None)
                 } else {
                     ensure!(
                         identities.children.is_empty()
@@ -339,6 +345,19 @@ pub(super) fn verify(
                 super::scheduled_jobs::decode(&candidate.tree, &candidate.xml, &header, &compiler)
             })
             .transpose()?;
+        let constant = (candidate.kind == super::constants::KIND)
+            .then(|| {
+                super::constants::decode(
+                    &candidate.xml,
+                    &header,
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                )
+            })
+            .transpose()?;
+        let functional_option = (candidate.kind == super::functional_options::KIND)
+            .then(|| super::functional_options::decode(&candidate.xml, &header, &compiler))
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -351,6 +370,8 @@ pub(super) fn verify(
                         filter,
                         subsystem,
                         scheduled_job,
+                        constant,
+                        functional_option,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

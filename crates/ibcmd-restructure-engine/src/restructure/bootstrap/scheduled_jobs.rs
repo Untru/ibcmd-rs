@@ -163,7 +163,7 @@ pub(super) fn append_tables(
             initial_rows.push(records);
         }
         tables.push(definition.clone());
-        schema.insert_rebuilt(entry);
+        schema.append_initial(entry)?;
     }
     Ok(())
 }

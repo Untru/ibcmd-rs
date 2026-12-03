@@ -32,7 +32,11 @@ use crate::restructure::{
 };
 use anyhow::{Context as _, Result, ensure};
 use ibcmd_restructure::{
-    initial::InitialDateTime, service_cache::filter_service_cache::BY_FIELD_KIND,
+    initial::InitialDateTime,
+    service_cache::{
+        CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
+        filter_service_cache::BY_FIELD_KIND,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -50,6 +54,9 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub enumerations: &'a [super::enumerations::Enumeration],
     pub exchange_plans: &'a [ExchangePlan],
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
+    pub constants: &'a [super::constants::Constant],
+    pub functional_options: &'a [super::functional_options::FunctionalOption],
+    pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
     pub publication_identity: uuid::Uuid,
     pub generated_owners: Vec<super::generated_types::Generated>,
@@ -70,6 +77,9 @@ pub(super) fn build(
         enumerations,
         exchange_plans,
         scheduled_jobs,
+        constants,
+        functional_options,
+        configuration_uuid,
         node_clock,
         publication_identity,
         generated_owners,
@@ -110,7 +120,15 @@ pub(super) fn build(
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
-    if created.is_empty() && enumerations.is_empty() && exchange_plans.is_empty() {
+    if created.is_empty()
+        && enumerations.is_empty()
+        && exchange_plans.is_empty()
+        && constants.is_empty()
+    {
+        ensure!(
+            functional_options.is_empty(),
+            "functional option location has no represented physical store"
+        );
         let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
         if !scheduled_jobs.is_empty()
             || !filter_owners.is_empty()
@@ -280,6 +298,7 @@ pub(super) fn build(
         })
         .and_then(|count| count.checked_add(common_allocations))
         .and_then(|count| count.checked_add(scheduled_jobs.len()))
+        .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -386,6 +405,10 @@ pub(super) fn build(
         .any(|item| item.distributed)
         .then(|| running.allocate(NIL_UUID, DISTRIBUTED_REGISTER_KIND))
         .transpose()?;
+    for constant in constants {
+        running.allocate(&constant.uuid, CONSTANT_TABLE_KIND)?;
+        running.allocate(&constant.uuid, CONSTANT_VALUE_KIND)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -468,6 +491,12 @@ pub(super) fn build(
         })
         .collect::<Result<Vec<_>>>()?;
     table_names.add_initial_changes(&change_names)?;
+    super::constants::append_names(
+        constants,
+        &running.names_after,
+        configuration_uuid,
+        &mut table_names,
+    )?;
     service.insert(rows::NAMES_TABLES, table_names.render());
     let inputs = Inputs {
         root_row: root_row.to_vec(),
@@ -476,6 +505,16 @@ pub(super) fn build(
         ..Default::default()
     };
     let context = create::context(&inputs)?;
+    for option in functional_options {
+        let constant = constants
+            .iter()
+            .find(|item| item.uuid == option.location)
+            .context("functional option location has no represented physical store")?;
+        ensure!(
+            super::constants::boolean_store(constant, &context.refs)?,
+            "functional option requires a boolean store"
+        );
+    }
     let mut tables = vec![];
     for item in &created {
         let (object, entry) = create::plan_initial_created(
@@ -509,21 +548,6 @@ pub(super) fn build(
         }
     }
     let mut initial_rows = Vec::new();
-    for enumeration in enumerations {
-        let number = running
-            .names_after
-            .number_of(&enumeration.facts.uuid, &enumeration.facts.kind)
-            .context("initial enum has no table number")?;
-        let ids = enumeration
-            .values
-            .iter()
-            .map(|value| Ok(*uuid::Uuid::parse_str(&value.uuid)?.as_bytes()))
-            .collect::<Result<Vec<_>>>()?;
-        let generated = ibcmd_restructure::initial::enumeration(number, &ids)?;
-        schema.insert_rebuilt(generated.schema_entry);
-        tables.push(generated.records.definition().clone());
-        initial_rows.push(generated.records);
-    }
     for exchange in exchange_plans {
         let number = running
             .names_after
@@ -548,8 +572,33 @@ pub(super) fn build(
         tables.extend(ibcmd_restructure::schema::physical_tables(
             &ibcmd_restructure::schema::TableView::new(&entry)?,
         )?);
-        schema.insert_rebuilt(entry);
+        schema.append_initial(entry)?;
     }
+    // Native serializes the Node/distributed relations before enumerations
+    // even though their main numbers belong to the shared owner walk.
+    for enumeration in enumerations {
+        let number = running
+            .names_after
+            .number_of(&enumeration.facts.uuid, &enumeration.facts.kind)
+            .context("initial enum has no table number")?;
+        let ids = enumeration
+            .values
+            .iter()
+            .map(|value| Ok(*uuid::Uuid::parse_str(&value.uuid)?.as_bytes()))
+            .collect::<Result<Vec<_>>>()?;
+        let generated = ibcmd_restructure::initial::enumeration(number, &ids)?;
+        schema.append_initial(generated.schema_entry)?;
+        tables.push(generated.records.definition().clone());
+        initial_rows.push(generated.records);
+    }
+    super::constants::append_tables(
+        constants,
+        &running.names_after,
+        &context.refs,
+        &mut schema,
+        &mut tables,
+        &mut initial_rows,
+    )?;
     super::scheduled_jobs::append_tables(
         scheduled_jobs,
         &running.names_after,
@@ -835,34 +884,6 @@ pub(super) fn build(
             });
         }
     }
-    sections.extend(exchange_section);
-    let exchange_sections = exchange_plans
-        .iter()
-        .flat_map(|item| item.facts.sections.iter())
-        .collect::<Vec<_>>();
-    if !exchange_sections.is_empty() {
-        let order = iteration_order(
-            exchange_sections
-                .iter()
-                .map(|section| section.uuid.as_str()),
-        )?;
-        sections.push(Section {
-            class: tabular_class(super::exchange_plans::KIND)
-                .context("exchange plan tabular class missing")?
-                .to_owned(),
-            entries: order
-                .into_iter()
-                .map(|uuid| {
-                    section_entry(
-                        exchange_sections
-                            .iter()
-                            .find(|section| section.uuid == uuid)
-                            .expect("input exchange section"),
-                    )
-                })
-                .collect(),
-        });
-    }
     if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
         sections.push(Section {
@@ -888,6 +909,37 @@ pub(super) fn build(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
+        });
+    }
+    // Native TypeIndex insertion puts the Enum class before the Node class,
+    // the Constant class before the exchange's owned tabular section class.
+    sections.extend(exchange_section);
+    super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
+    let exchange_sections = exchange_plans
+        .iter()
+        .flat_map(|item| item.facts.sections.iter())
+        .collect::<Vec<_>>();
+    if !exchange_sections.is_empty() {
+        let order = iteration_order(
+            exchange_sections
+                .iter()
+                .map(|section| section.uuid.as_str()),
+        )?;
+        sections.push(Section {
+            class: tabular_class(super::exchange_plans::KIND)
+                .context("exchange plan tabular class missing")?
+                .to_owned(),
+            entries: order
+                .into_iter()
+                .map(|uuid| {
+                    section_entry(
+                        exchange_sections
+                            .iter()
+                            .find(|section| section.uuid == uuid)
+                            .expect("input exchange section"),
+                    )
+                })
+                .collect(),
         });
     }
     for enumeration in enumerations {
@@ -965,10 +1017,9 @@ pub(super) fn build(
             values,
         })
         .collect::<Vec<_>>();
-    service.insert(
-        rows::XDTO,
-        XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?.render(),
-    );
+    let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    super::constants::append_xdto(constants, &context.refs, &refs, &mut model)?;
+    service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {
         schema,
         names: running.names_after,
@@ -994,6 +1045,6 @@ fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
 }
 
 fn allocate_constants_name(running: &mut Running) -> Result<()> {
-    running.allocate(NIL_UUID, "Consts")?;
+    running.allocate(NIL_UUID, CONSTANTS_GROUP_KIND)?;
     Ok(())
 }

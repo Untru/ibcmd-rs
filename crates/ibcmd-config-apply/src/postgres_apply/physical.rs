@@ -728,6 +728,7 @@ pub(super) fn insert_initial_records(
                 | InitialValue::Binary16(_)
                 | InitialValue::GeneratedBinary16(_)
                 | InitialValue::UndefinedType
+                | InitialValue::ConstantRecordKey
                 | InitialValue::ZeroReferenceType
                 | InitialValue::Blob(_)
                 | InitialValue::UndefinedValueStorage => None,
@@ -748,6 +749,9 @@ pub(super) fn insert_initial_records(
                 | InitialValue::Binary16(bytes)
                 | InitialValue::GeneratedBinary16(bytes) => SqlParam::Binary(bytes),
                 InitialValue::UndefinedType => SqlParam::Binary(&[1]),
+                InitialValue::ConstantRecordKey => {
+                    SqlParam::Binary(ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES)
+                }
                 InitialValue::Blob(value) => SqlParam::Binary(value),
                 InitialValue::ZeroReferenceType => SqlParam::Binary(&[0; 4]),
                 InitialValue::UndefinedValueStorage => {
@@ -866,6 +870,10 @@ pub(super) fn verify_initial_records(
                     )? == ibcmd_restructure::initial::InitialDateTime::new([1, 1, 1, 0, 0, 0])?
                 }
                 InitialValue::UndefinedType => row.take_binary(index)?.as_slice() == [1],
+                InitialValue::ConstantRecordKey => {
+                    row.take_binary(index)?.as_slice()
+                        == ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES
+                }
                 InitialValue::InitialRowVersion => row.take_text(index)?.parse::<u32>()? == 0,
             };
             ensure!(

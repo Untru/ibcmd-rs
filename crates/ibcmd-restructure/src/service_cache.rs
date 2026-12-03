@@ -11,10 +11,12 @@
 
 pub use ibcmd_schema::command_service_cache;
 pub use ibcmd_schema::filter_service_cache;
+pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{
     ATTRIBUTE_KIND, CATALOG_KIND, COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND,
-    COMMON_TEMPLATE_KIND, DOCUMENT_KIND, ENUM_KIND, EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND,
-    LANGUAGE_KIND, SCHEDULED_JOB_KIND, SUBSYSTEM_KIND,
+    COMMON_TEMPLATE_KIND, CONSTANT_CLASS, CONSTANT_KIND, DOCUMENT_KIND, ENUM_KIND,
+    EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND, FUNCTIONAL_OPTION_KIND, LANGUAGE_KIND,
+    SCHEDULED_JOB_KIND, SUBSYSTEM_KIND,
 };
 pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 
@@ -32,6 +34,11 @@ pub const DB_NAMES_EXTENSION_PREFIX: &str = "DBNames-Ext-";
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";
 pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
+/// First-publication constant identity and physical singleton field.
+pub const CONSTANT_TABLE_KIND: &str = "Const";
+pub const CONSTANT_VALUE_KIND: &str = "Fld";
+pub const CONSTANTS_GROUP_KIND: &str = "Consts";
+pub const CONSTANT_RECORD_KEY_FIELD: &str = "RecordKey";
 
 /// The empty configuration's XDTO model, before any family contributes
 /// generated types. Its imports are platform vocabulary, not application data.
@@ -68,7 +75,10 @@ pub const CACHE_FD1B2A86: &str = "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si";
 
 pub const CONFIGURATION_CLASS: &str = "cf4abeab-37b2-11d4-940f-008048da11f9";
 pub const TYPE_PATTERN_CLASS: &str = "9cd510d6-abfc-11d4-9434-004095e12fc7";
-pub const GLOBAL_PROPERTY_IDS: &[&str] = &["23", "24"];
+/// Type-set usage and reverse usage in the metadata service properties.
+pub const TYPE_DEPENDANTS_PROPERTY: &str = "23";
+pub const TYPE_DEPENDENCIES_PROPERTY: &str = "24";
+pub const GLOBAL_PROPERTY_IDS: &[&str] = &[TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY];
 
 /// Native siVersions order, independent of registry or hash-map order.
 pub const CACHE_ORDER: &[&str] = &[

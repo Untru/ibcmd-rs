@@ -270,6 +270,40 @@ agree on the same schedule content. Bind generated seeds to the publication
 identity during recovery and compare the stored bytes and text exactly,
 including trailing whitespace, independent of backend collation.
 
+### Initial Constant singleton and FunctionalOption content
+
+Every measured ordinary Constant allocates adjacent `Const` and value `Fld`
+identities after reference-owner field and distributed registration allocations but before catalog
+reservation and ScheduledJob numbers. The table contains the lowered value
+field and the one-byte native singleton record key `0x31`, with the declared
+clustered ByKey index. Reuse measured attribute lowering and typed empty
+defaults for scalar/reference/composite values. The native names cache lists
+constants and its synthetic `Constants` root entry ahead of reference owners;
+the nil reference-type member is not a real reference type. Generate registry,
+three type-index pairs (Manager/ValueManager/ValueKey), type set membership,
+ExtendedPresentation and Explanation from the verified descriptor.
+The XDTO ValueManager/ValueKey names are validated as the complete emitted
+names; a legal prefixed type can have a leading-digit or dash metadata name.
+Resolve declared DefinedType patterns through the same field-type graph for
+XDTO as for physical storage. The native HelpProps type dependency graph
+retains the direct type IDs and their inverse owner lists, including the
+nil global summary, in their measured traversal order. Native XML import
+refuses DefinedType definitions that contain another DefinedType.
+
+A FunctionalOption binds its location to a published boolean store, and
+each content target to a registered metadata identity. The native inverse
+cache maps eligible metadata registry classes to their option IDs in the
+native hash iteration order after registry preorder insertion, not XML
+Content order. Membership option IDs retain declared option order.
+Ineligible classes remain in the complete
+descriptor but do not appear in that cache. Both combined Coverage profiles
+and mixed owned-member controls establish the class eligibility table;
+unmeasured classes refuse instead of guessing. Empty content adds no map
+entries. Closed descriptor roundtrip must
+validate the whole content list before publication. An unmodeled location
+family or non-boolean storage is not silently dropped. InformationRegister
+resource stores need their independently measured physical contract.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

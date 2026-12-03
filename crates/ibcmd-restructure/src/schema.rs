@@ -130,6 +130,18 @@ impl DbSchema {
         }
     }
 
+    /// First-publication order for a newly allocated relation. Unlike a
+    /// rebuild, a newly created ConfigChngR stays at its allocation position
+    /// before subsequent constant and job relations.
+    pub fn append_initial(&mut self, entry: Brace) -> Result<()> {
+        let name = table_name(&entry).context("initial table name is absent")?;
+        if self.position(name).is_some() {
+            bail!("initial schema already has table {name}");
+        }
+        self.tables.push(entry);
+        Ok(())
+    }
+
     /// Puts a table the platform makes or rebuilds where the platform puts it: at the **end** of the list, in the order it
     /// makes them, ahead of `ConfigChngR` when that is the last table. On the БСП the change register is the last table
     /// because the platform rebuilds it in every apply, after the others; on the ERP УХ, where the register is empty, the
@@ -619,6 +631,53 @@ pub fn enum_main_entry(number: u64) -> Result<Brace> {
         ],
         Brace::num(1),
         Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// A native base-configuration constant's singleton relation. Its value
+/// uses the ordinary measured field lowering; RecordKey is a clustered key.
+pub fn constant_main_entry(number: u64, field_number: u64, types: Vec<TypeEntry>) -> Result<Brace> {
+    use crate::service_cache::{
+        CONSTANT_RECORD_KEY_FIELD, CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND,
+    };
+    if number == 0
+        || field_number
+            != number
+                .checked_add(1)
+                .context("constant allocation overflow")?
+        || field_number > i64::MAX as u64
+        || types.is_empty()
+    {
+        bail!("invalid constant DBNames allocation or value pattern");
+    }
+    let value = FieldEntry::new(
+        &format!("{CONSTANT_VALUE_KIND}{field_number}"),
+        false,
+        types,
+    );
+    let record_key = FieldEntry::new(
+        CONSTANT_RECORD_KEY_FIELD,
+        false,
+        vec![TypeEntry::new("B", 1, 0, "", 0)],
+    );
+    Ok(brace_list![
+        Brace::str(format!("{CONSTANT_TABLE_KIND}{number}")),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), value.to_brace(), record_key.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(1),
+            declared_index_brace("ByKey", true, true, &[CONSTANT_RECORD_KEY_FIELD])
+        ],
+        Brace::num(1),
+        Brace::str("S"),
         brace_list![Brace::num(0)],
         brace_list![Brace::num(0)],
         Brace::str(""),

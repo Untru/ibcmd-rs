@@ -507,6 +507,119 @@ fn scheduled_job_first_apply_repeat_and_exact_recovery() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a prepared disposable Constant first-publication database"]
+fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
+    use anyhow::Context;
+    let database = std::env::var("IBCMD_RS_PG_TEST_DATABASE")?;
+    let suffix = database
+        .strip_prefix("ibcmd817_const_")
+        .context("owned Constant lab required")?;
+    ensure!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    let client = PgClient::new(PgTarget::new(
+        &std::env::var("IBCMD_RS_PG_TEST_SERVER")?,
+        &database,
+        Some(&std::env::var("IBCMD_RS_PG_TEST_USER")?),
+        None,
+    )?);
+    let source = client.with_session(read)?;
+    let before = source.fingerprint()?;
+    let profile = match std::env::var("IBCMD_RS_PG_TEST_PROFILE")?.as_str() {
+        "83" => BootstrapProfile::Platform83,
+        "85" => BootstrapProfile::Platform85,
+        _ => anyhow::bail!("unknown measured profile"),
+    };
+    let mut options = Options {
+        bootstrap: BootstrapOptions {
+            profile,
+            ..Default::default()
+        },
+        recovery_root: std::env::var_os("IBCMD_RS_PG_TEST_RECOVERY")
+            .context("explicit recovery directory")?
+            .into(),
+        rehearse: true,
+    };
+    let staged = portable::plan_first(
+        &source,
+        &options.bootstrap,
+        &StoredTimestamp::PostgreSql("2026-01-01T00:00:00.000000 AD".into()),
+    )?;
+    let groups = staged
+        .initial_rows()
+        .iter()
+        .filter(|g| g.rows()[0].last() == Some(&InitialValue::ConstantRecordKey))
+        .collect::<Vec<_>>();
+    ensure!(!groups.is_empty());
+    let renderer = Renderer::new(63)?;
+    let tables = groups
+        .iter()
+        .map(|g| Ok(format!("public.{}", renderer.identifier(g.table())?)))
+        .collect::<Result<Vec<_>>>()?;
+    let run = |sql: &str| -> Result<()> {
+        client.with_session(|c| {
+            query_on(c, sql, &[], &mut |_| Ok(()))?;
+            Ok(())
+        })
+    };
+    let rows = || -> Result<Vec<String>> {
+        client.with_session(|c| {
+            let mut out = Vec::new();
+            for table in &tables {
+                let mut result = Vec::new();
+                query_on(
+                    c,
+                    &format!(
+                        "SELECT encode(_recordkey::bytea,'hex'),row_to_json(n)::text FROM {table} n"
+                    ),
+                    &[],
+                    &mut |mut row| {
+                        ensure!(row.take_text(0)? == "31");
+                        result.push(row.take_text(1)?);
+                        Ok(())
+                    },
+                )?;
+                ensure!(
+                    result.len() == 1,
+                    "one native singleton record per constant required"
+                );
+                out.push(result.remove(0));
+            }
+            Ok(out)
+        })
+    };
+    let rehearsal = postgres_apply::apply(&client, &options)?;
+    ensure!(!rehearsal.executed && client.with_session(read)?.fingerprint()? == before);
+    options.rehearse = false;
+    let apply = postgres_apply::apply(&client, &options)?;
+    ensure!(apply.executed);
+    let artifact = apply
+        .recovery_dir
+        .context("sealed constant recovery artifact")?;
+    let initial = rows()?;
+    let after = client.with_session(read)?.fingerprint()?;
+    ensure!(postgres_apply::apply(&client, &options)?.nothing_to_apply && rows()? == initial);
+    let table = &tables[0];
+    let cast = renderer.column_type(groups[0].columns().last().unwrap())?;
+    run(&format!(
+        "UPDATE {table} SET _recordkey=decode('32','hex')::{cast}"
+    ))?;
+    ensure!(
+        postgres_apply::recover(&client, &artifact).is_err()
+            && client.with_session(read)?.fingerprint()? == after
+    );
+    run(&format!(
+        "UPDATE {table} SET _recordkey=decode('31','hex')::{cast}"
+    ))?;
+    ensure!(rows()? == initial);
+    postgres_apply::recover(&client, &artifact)?;
+    ensure!(client.with_session(read)?.fingerprint()? == before);
+    eprintln!(
+        "PostgreSQL constants: {} populated singleton relations, repeat and guarded exact recovery",
+        groups.len()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a disposable own-created PostgreSQL database with an unapplied stage"]
 fn first_apply_rehearse_repeat_failure_and_exact_recovery() -> Result<()> {
     let target = PgTarget::new(

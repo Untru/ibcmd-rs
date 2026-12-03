@@ -65,6 +65,9 @@ impl Generated {
     pub(super) fn needs_constants_name(&self) -> bool {
         matches!(self.family, Family::Defined | Family::Settings)
     }
+    pub(super) fn defined_pattern(&self) -> Option<&[Brace]> {
+        self.pattern.as_deref()
+    }
 }
 
 /// Consume the schema-owned name index result instead of re-reading numeric

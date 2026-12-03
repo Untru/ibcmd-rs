@@ -68,15 +68,28 @@ pub fn add(
     Ok(())
 }
 /// Complete supported initial metadata walk, followed by the global entry.
-pub fn order_properties(
+pub(super) struct PropertyTraversal<'a> {
+    pub records: &'a [NewRecord],
+    pub physical_owners: &'a std::collections::BTreeSet<&'a str>,
+    pub exchange_owners: &'a std::collections::BTreeSet<&'a str>,
+    pub subsystems: &'a std::collections::BTreeSet<&'a str>,
+    pub command_groups: &'a std::collections::BTreeSet<&'a str>,
+    pub deferred_owned: &'a std::collections::BTreeSet<&'a str>,
+    pub type_dependencies: &'a super::type_dependencies::Dependencies,
+}
+pub(super) fn order_properties(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
-    records: &[NewRecord],
-    physical_owners: &std::collections::BTreeSet<&str>,
-    exchange_owners: &std::collections::BTreeSet<&str>,
-    subsystems: &std::collections::BTreeSet<&str>,
-    command_groups: &std::collections::BTreeSet<&str>,
-    deferred_owned: &std::collections::BTreeSet<&str>,
+    traversal: PropertyTraversal<'_>,
 ) -> Result<()> {
+    let PropertyTraversal {
+        records,
+        physical_owners,
+        exchange_owners,
+        subsystems,
+        command_groups,
+        deferred_owned,
+        type_dependencies,
+    } = traversal;
     let help = HelpProps::parse(&service[rows::HELP_PROPS])?;
     let mut by_key = BTreeMap::new();
     for entry in help.entries {
@@ -132,7 +145,10 @@ pub fn order_properties(
             .all(|key| key == ibcmd_restructure::brace::NIL_UUID),
         "initial property entry has no declared metadata owner"
     );
-    insertion.extend(by_key.into_values());
+    let global = by_key
+        .remove(ibcmd_restructure::brace::NIL_UUID)
+        .context("initial globals missing")?;
+    type_dependencies.append(&mut insertion, global)?;
     let order = iteration_order(insertion.iter().map(|entry| entry.key.as_str()))?
         .into_iter()
         .map(str::to_owned)

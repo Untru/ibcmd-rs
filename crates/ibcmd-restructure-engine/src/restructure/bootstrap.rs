@@ -6,10 +6,12 @@
 
 mod command_groups;
 mod common_commands;
+mod constants;
 mod enumerations;
 mod exchange_plans;
 mod filter_criteria;
 mod forms;
+mod functional_options;
 mod generated_types;
 mod owned_descriptors;
 mod owned_forms;
@@ -21,6 +23,7 @@ mod root_assets;
 mod scheduled_jobs;
 mod seeds;
 mod subsystems;
+mod type_dependencies;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -320,6 +323,8 @@ pub fn plan_with_clock(
     let mut enumerations = Vec::new();
     let mut exchange_plans = Vec::new();
     let mut scheduled_jobs = Vec::new();
+    let mut constants = Vec::new();
+    let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
     let mut enumeration_names = BTreeSet::new();
@@ -413,6 +418,13 @@ pub fn plan_with_clock(
                         command_group_owners.push(group);
                     }
                     let mut flags = (0, 0);
+                    if let Some(constant) = verified.constant {
+                        flags.1 = u8::from(constant.use_standard_commands);
+                        constants.push(constant);
+                    }
+                    if let Some(option) = verified.functional_option {
+                        functional_options.push(option);
+                    }
                     if let Some(command) = verified.common_command {
                         flags.0 = u8::from(command.include_help_in_contents);
                         common_command_owners.try_reserve(1)?;
@@ -640,6 +652,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for constant in &constants {
+        let owner = Uuid::parse_str(&constant.uuid)?;
+        for id in &constant.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial constant generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -782,6 +807,28 @@ pub fn plan_with_clock(
     parse_row(&registry).context("generated initial registry has invalid brace framing")?;
     crate::si::parse(&registry).context("generated initial registry has invalid record framing")?;
     service.insert(seeds::REGISTRY, registry);
+    if !functional_options.is_empty() {
+        let registered_classes = records
+            .iter()
+            .enumerate()
+            .map(|(position, record)| {
+                Ok((
+                    Uuid::parse_str(&record.uuid)?,
+                    (
+                        classes
+                            .get(record.kind)
+                            .context("initial registry class missing")?
+                            .as_str(),
+                        position,
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        service.insert(
+            protocol::CACHE_CF8B5E0F,
+            functional_options::content_cache(&functional_options, &registered_classes)?,
+        );
+    }
     forms::add(&mut service, &common_forms)?;
     command_groups::add(&mut service, &command_group_owners, &common_command_owners)?;
     owned.add_service(
@@ -789,6 +836,7 @@ pub fn plan_with_clock(
         physical_objects.iter().map(|(_, facts, _)| facts),
     )?;
     let consumed = owned.complete(&staged, &context)?;
+    let type_dependencies = type_dependencies::Dependencies::build(&constants, &generated_owners)?;
     let physical = physical::build(
         physical::PhysicalInput {
             staged: &staged,
@@ -797,6 +845,9 @@ pub fn plan_with_clock(
             enumerations: &enumerations,
             exchange_plans: &exchange_plans,
             scheduled_jobs: &scheduled_jobs,
+            constants: &constants,
+            functional_options: &functional_options,
+            configuration_uuid: &uuid,
             node_clock: clock,
             publication_identity: options.mobile_generation,
             generated_owners,
@@ -810,29 +861,32 @@ pub fn plan_with_clock(
     subsystems::add(&mut service, &subsystem_owners, &root_collections)?;
     forms::order_properties(
         &mut service,
-        &records,
-        &physical_objects
-            .iter()
-            .map(|(_, facts, _)| facts.uuid.as_str())
-            .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
-            .collect(),
-        &exchange_plans
-            .iter()
-            .map(|item| item.facts.uuid.as_str())
-            .collect(),
-        &subsystem_owners
-            .iter()
-            .map(|node| node.header.uuid.as_str())
-            .collect(),
-        &command_group_owners
-            .iter()
-            .map(|group| group.header.uuid.as_str())
-            .collect(),
-        &owned
-            .forms
-            .iter()
-            .map(|form| form.facts.header.uuid.as_str())
-            .collect(),
+        forms::PropertyTraversal {
+            records: &records,
+            physical_owners: &physical_objects
+                .iter()
+                .map(|(_, facts, _)| facts.uuid.as_str())
+                .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+                .collect(),
+            exchange_owners: &exchange_plans
+                .iter()
+                .map(|item| item.facts.uuid.as_str())
+                .collect(),
+            subsystems: &subsystem_owners
+                .iter()
+                .map(|node| node.header.uuid.as_str())
+                .collect(),
+            command_groups: &command_group_owners
+                .iter()
+                .map(|group| group.header.uuid.as_str())
+                .collect(),
+            deferred_owned: &owned
+                .forms
+                .iter()
+                .map(|form| form.facts.header.uuid.as_str())
+                .collect(),
+            type_dependencies: &type_dependencies,
+        },
     )?;
     for (kind, facts, _) in &physical_objects {
         let object_kind = match kind.as_str() {
