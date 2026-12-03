@@ -10250,41 +10250,13 @@ fn build_bulk_stage_apply_body(
     expected_total_rows: usize,
     require_empty_config_save: bool,
 ) -> String {
-    let stage = format!("tempdb.dbo.{}", quote_ident(table));
-    let empty_stage_guard = if require_empty_config_save {
-        "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))\n    THROW 55006, 'import files cannot replace an existing ConfigSave stage', 1;\n"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SET NOCOUNT ON;\n\
-         SET XACT_ABORT ON;\n\
-         USE {db};\n\
-         IF (SELECT COUNT_BIG(*) FROM {stage}) <> {staged_rows}\n\
-             THROW 55002, 'bcp loaded an unexpected number of staged rows', 1;\n\
-         IF EXISTS (SELECT 1 FROM {stage} GROUP BY FileName, DataSize HAVING SUM(DATALENGTH(BinaryData)) <> DataSize)\n\
-             THROW 55003, 'A staged row lost bytes on its way in', 1;\n\
-         IF EXISTS (SELECT 1 FROM {stage} s WHERE s.Kind = 1 AND NOT EXISTS\n\
-                    (SELECT 1 FROM dbo.Config c WHERE c.FileName = s.FileName AND c.PartNo = 0))\n\
-             THROW 55001, 'A staged metadata row has no Config row to take its attributes from', 1;\n\
-         BEGIN TRAN;\n\
-         {empty_stage_guard}DELETE FROM dbo.ConfigSave;\n\
-         INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-         SELECT FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, DataSize, BinaryData, PartNo\n\
-         FROM dbo.Config\n\
-         WHERE FileName IN (N'root', N'version') AND PartNo = 0;\n\
-         IF @@ROWCOUNT <> 2 THROW 55000, 'Unexpected number of stable Config rows copied into ConfigSave', 1;\n\
-         INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-         SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
-         FROM {stage} s\n\
-         LEFT JOIN dbo.Config c ON c.FileName = s.FileName AND c.PartNo = 0;\n\
-         IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {expected_total_rows}\n\
-             THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n\
-         COMMIT;\n\
-         DROP TABLE {stage};\n",
-        db = quote_ident(database),
-    );
-    sql
+    ibcmd_sql::mssql_import::build_bulk_stage_apply_body(
+        database,
+        table,
+        staged_rows,
+        expected_total_rows,
+        require_empty_config_save,
+    )
 }
 
 fn bulk_stage_paths(base: Option<&PathBuf>, database: &str) -> (PathBuf, PathBuf, PathBuf) {
