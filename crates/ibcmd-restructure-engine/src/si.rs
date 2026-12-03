@@ -1216,3 +1216,15 @@ mod tests {
         assert!(remove_property_entries(b"{4,{1,a,0}}", &keys(&["a"])).is_err());
     }
 }
+#[test]
+fn synonym_blocks_preserve_native_descriptor_language_order() {
+    let pairs = vec![
+        ("ru".to_owned(), "Русское название".to_owned()),
+        ("en".to_owned(), "English title".to_owned()),
+        ("de".to_owned(), "Deutscher Titel".to_owned()),
+    ];
+    assert_eq!(
+        synonym_block(&pairs, "\r\n"),
+        "{1,3,\r\n{\"ru\",\"Русское название\"},\r\n{\"en\",\"English title\"},\r\n{\"de\",\"Deutscher Titel\"}\r\n}"
+    );
+}
