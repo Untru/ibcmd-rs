@@ -1,5 +1,29 @@
 ## ADDED Requirements
 
+### Requirement: An identity-preserving source rename retains the original native entry
+
+Ordinary main Configuration source compilation SHALL distinguish a renamed
+top-level descriptor with a verified retained UUID from an object deletion
+and creation. The compiler SHALL bind original and edited descriptor paths
+and the family, preserve unchanged mapped bodies and generations, compile
+changed files against their original physical identities, and verify the
+complete affected tree including obsolete paths before publishing a stage
+or CF. A genuine addition or removal SHALL retain its own semantics.
+
+#### Scenario: An existing role is renamed without changing its permissions
+
+- **GIVEN** a base-bound source for a Role with a populated Rights body
+- **WHEN** its descriptor and root membership name move, keeping its UUID
+- **THEN** the produced stage SHALL retain the descriptor identity and exact unchanged Rights bytes
+- **AND** the old source path SHALL not be exported and no deletion of the retained UUID SHALL be recorded
+- **AND** active configuration and unrelated application state SHALL remain unchanged while staging
+
+#### Scenario: An alleged move cannot be uniquely bound
+
+- **GIVEN** conflicting descriptor identities or a mismatched native family
+- **WHEN** source compilation attempts to bind the moved descriptor
+- **THEN** it SHALL refuse before publishing rather than silently dropping, duplicating, or reassigning a body.
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

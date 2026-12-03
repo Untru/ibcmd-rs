@@ -214,6 +214,9 @@ and `verify-change` / `review-change` to each integrated increment.
   passes both profiles, including unchanged data and malformed reference refusal.
   Native existing membership changes
   remain open in [the Role structural matrix](evidence/role-structural-oracle-plan-20261203.md).
+  Preserve descriptor UUIDs through source-level top-level path renames and
+  retain unchanged physical bodies using base source evidence before the
+  existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md).
   Existing Style body changes have [typed admission and both File CLI proofs](evidence/existing-style-copy-admission-20261203.md),
   including exact retained dependency and selected SQL guard; same-stage
   native and actual SQL execution remain open.

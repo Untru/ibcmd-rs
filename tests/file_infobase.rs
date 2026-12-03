@@ -2128,6 +2128,268 @@ fn own_file_role_rights_change_preserves_native_dependency_and_unrelated_state()
 }
 
 #[test]
+fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage() {
+    use ibcmd_filedb::{ConfigRow, FileDb};
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+    use ibcmd_v8::reader::StreamingReader;
+
+    fn archive_rows(path: &Path) -> BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)> {
+        let mut reader = StreamingReader::open_default(fs::File::open(path).unwrap()).unwrap();
+        (0..reader.index().entries.len())
+            .map(|i| {
+                (
+                    reader.index().entries[i].name.clone(),
+                    (
+                        reader.read_entry_header(i).unwrap(),
+                        reader.read_entry_data_checked(i, &mut || Ok(())).unwrap(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn packed_rows(rows: &[ConfigRow]) -> BTreeMap<String, Vec<u8>> {
+        let mut physical = rows.iter().collect::<Vec<_>>();
+        physical.sort_by_key(|row| (row.file_name.to_ascii_lowercase(), row.part_no));
+        let mut packed = BTreeMap::<String, Vec<u8>>::new();
+        for row in physical {
+            packed
+                .entry(row.file_name.to_ascii_lowercase())
+                .or_default()
+                .extend(&row.binary);
+        }
+        packed
+    }
+
+    fn rename_role(tree: &Path) {
+        let descriptor = tree.join("Roles/CovObjectRights.xml");
+        let body = tree.join("Roles/CovObjectRights");
+        let xml = fs::read_to_string(&descriptor).unwrap();
+        assert_eq!(xml.matches("<Name>CovObjectRights</Name>").count(), 1);
+        fs::write(
+            &descriptor,
+            xml.replace(
+                "<Name>CovObjectRights</Name>",
+                "<Name>CovRoleRenamed</Name>",
+            ),
+        )
+        .unwrap();
+        fs::rename(&descriptor, tree.join("Roles/CovRoleRenamed.xml")).unwrap();
+        fs::rename(&body, tree.join("Roles/CovRoleRenamed")).unwrap();
+        let root = tree.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        assert_eq!(xml.matches("<Role>CovObjectRights</Role>").count(), 1);
+        fs::write(
+            root,
+            xml.replace(
+                "<Role>CovObjectRights</Role>",
+                "<Role>CovRoleRenamed</Role>",
+            ),
+        )
+        .unwrap();
+    }
+
+    for (platform_version, fixture_version) in
+        [("8.3.27.2214", "8.3.27.2214"), ("8.5.1.1529", "8.5.1.1150")]
+    {
+        let dir = scratch("own-role-identity-rename");
+        let db = dir.join("base");
+        let platform = std::ffi::OsString::from(format!("--platform={platform_version}"));
+        let mut data = std::ffi::OsString::from("--data=");
+        data.push(dir.join("data"));
+        let connection = [db_path(&db), platform.clone(), data];
+        let run_config = |command: &str, extra: &[std::ffi::OsString]| {
+            let mut args = vec!["infobase".into(), "config".into(), command.into()];
+            args.extend(connection.iter().cloned());
+            args.extend(extra.iter().cloned());
+            run_without_platform(&args)
+        };
+        let mut create = vec!["infobase".into(), "create".into()];
+        create.extend(connection.iter().cloned());
+        create.extend(["--locale=en_US".into(), "--create-database".into()]);
+        ok(&run_without_platform(&create));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/1c-fixtures/coverage/{fixture_version}/corpus-role-object-rights/native"
+        ));
+        let source = dir.join("source");
+        for (relative, bytes) in files(&fixture) {
+            if relative != "ConfigDumpInfo.xml" {
+                let path = source.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        }
+        let role = ibcmd_metadata_blob::xml::MetadataXml::parse(
+            &fs::read(source.join("Roles/CovObjectRights.xml")).unwrap(),
+        )
+        .unwrap();
+        let key = role
+            .object()
+            .unwrap()
+            .attr("uuid")
+            .unwrap()
+            .to_ascii_lowercase();
+        let rights = format!("{key}.0");
+        ok(&run_config("import", &[source.into_os_string()]));
+        ok(&run_config(
+            "apply",
+            &["--force".into(), "--dynamic=disable".into()],
+        ));
+        let mut active = FileDb::open(&db).unwrap();
+        let active_rows = active.config_rows("CONFIG").unwrap();
+        let before_params = active.config_rows("PARAMS").unwrap();
+        let before_files = active.config_rows("FILES").unwrap();
+        let other_names = active
+            .tables()
+            .map(|table| table.name.clone())
+            .filter(|name| !matches!(name.as_str(), "CONFIG" | "CONFIGSAVE" | "PARAMS" | "FILES"))
+            .collect::<Vec<_>>();
+        let before_data = other_names
+            .iter()
+            .map(|name| (name.clone(), active.rows(name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        let before = packed_rows(&active_rows);
+        assert!(before.contains_key(&rights));
+        assert!(active.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(active);
+        let base = dir.join("active.cf");
+        ok(&run_config(
+            "save",
+            &["--db".into(), base.clone().into_os_string()],
+        ));
+        let base_bytes = fs::read(&base).unwrap();
+        let cf_before = archive_rows(&base);
+        let before_versions = ibcmd_rs::mssql_dump::stored_config_versions(
+            &cf_before
+                .iter()
+                .map(|(name, (_, bytes))| (name.clone(), bytes.clone().unwrap()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        // Exercise the full base export and its separately base-bound index.
+        for indexed in [false, true] {
+            let tree = dir.join(format!("tree-{indexed}"));
+            let mut export = vec![
+                "cf".into(),
+                "export".into(),
+                base.clone().into_os_string(),
+                tree.clone().into_os_string(),
+                platform.clone(),
+            ];
+            if indexed {
+                export.push("--index".into());
+            }
+            ok(&run_without_platform(&export));
+            let old_rights = fs::read(tree.join("Roles/CovObjectRights/Ext/Rights.xml")).unwrap();
+            rename_role(&tree);
+            assert_eq!(
+                fs::read(tree.join("Roles/CovRoleRenamed/Ext/Rights.xml")).unwrap(),
+                old_rights
+            );
+            let output = dir.join(format!("renamed-{indexed}.cf"));
+            ok(&run_without_platform(&[
+                "cf".into(),
+                "load".into(),
+                tree.clone().into_os_string(),
+                output.clone().into_os_string(),
+                "--base".into(),
+                base.clone().into_os_string(),
+                platform.clone(),
+            ]));
+            let renamed = archive_rows(&output);
+            assert_eq!(
+                renamed.keys().collect::<Vec<_>>(),
+                cf_before.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(renamed[&rights], cf_before[&rights]);
+            assert_ne!(renamed[&key], cf_before[&key]);
+            let versions = ibcmd_rs::mssql_dump::stored_config_versions(
+                &renamed
+                    .iter()
+                    .map(|(name, (_, bytes))| (name.clone(), bytes.clone().unwrap()))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            assert_eq!(versions[&rights], before_versions[&rights]);
+            assert_ne!(versions[&key], before_versions[&key]);
+            let actual = dir.join(format!("readback-{indexed}"));
+            ok(&run_without_platform(&[
+                "cf".into(),
+                "export".into(),
+                output.into_os_string(),
+                actual.clone().into_os_string(),
+                platform.clone(),
+            ]));
+            assert_same_tree(&tree, &actual, &["ConfigDumpInfo.xml", ".ibcmd/index.tsv"]);
+            assert_eq!(fs::read(&base).unwrap(), base_bytes);
+        }
+
+        let tree = dir.join("tree-false");
+        ok(&run_config("import", &[tree.clone().into_os_string()]));
+        let mut staged = FileDb::open(&db).unwrap();
+        assert_eq!(staged.config_rows("CONFIG").unwrap(), active_rows);
+        assert_eq!(staged.config_rows("PARAMS").unwrap(), before_params);
+        assert_eq!(staged.config_rows("FILES").unwrap(), before_files);
+        for (name, rows) in before_data {
+            assert_eq!(staged.rows(&name).unwrap(), rows);
+        }
+        let pending = packed_rows(&staged.config_rows("CONFIGSAVE").unwrap());
+        assert!(
+            ibcmd_module_blob::parse_deleted_plain(
+                &inflate_complete_row(&pending["deleted"]).unwrap()
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_ne!(pending[&key], before[&key]);
+        assert_eq!(
+            pending.get(&rights).unwrap_or(&before[&rights]),
+            &before[&rights]
+        );
+        let mut effective = before.clone();
+        effective.extend(pending.into_iter().filter(|(name, _)| name != "deleted"));
+        let versions = ibcmd_rs::mssql_dump::stored_config_versions(
+            &effective.into_iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(versions[&rights], before_versions[&rights]);
+        drop(staged);
+
+        // Another descriptor claiming the retained UUID is ambiguous, not a
+        // second object. A refused import must leave the valid stage exact.
+        let descriptor = fs::read_to_string(tree.join("Roles/CovRoleRenamed.xml")).unwrap();
+        fs::write(
+            tree.join("Roles/CovRoleDuplicate.xml"),
+            descriptor.replace(
+                "<Name>CovRoleRenamed</Name>",
+                "<Name>CovRoleDuplicate</Name>",
+            ),
+        )
+        .unwrap();
+        let root = tree.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        fs::write(
+            root,
+            xml.replace(
+                "<Role>CovRoleRenamed</Role>",
+                "<Role>CovRoleRenamed</Role>\r\n\t\t\t<Role>CovRoleDuplicate</Role>",
+            ),
+        )
+        .unwrap();
+        let image = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        assert!(
+            !run_config("import", &[tree.into_os_string()])
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), image);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+    }
+}
+
+#[test]
 fn existing_file_style_change_roundtrips_on_both_exact_profiles_without_platform_tools() {
     use ibcmd_filedb::{ConfigRow, FileDb, TableDefinition};
     const STYLE: &str = "CovErpParityStyle";
