@@ -43,19 +43,21 @@ recreated by repair.
 
 | State | Expected native repair/repeat | Expected native check | 8.3.27 actual four flags and repeats | 8.5.1 actual four flags and repeats |
 |---|---:|---:|---|---|
-| Settled applied | 0 | 0 | 4/4 exact; check0 | in progress |
-| Missing active descriptor | 0 | -1 | 4/4 exact; check-1 | in progress |
-| Missing staged descriptor | 0 | 0 | 4/4 exact; check0 | in progress |
-| Malformed deleted list | -1 | -1 | 4/4 exact refusal; check-1 | in progress |
-| Malformed dynamic history | -1 | -1 | 4/4 exact refusal; check-1 | in progress |
-| Native first preparation before apply | 0 | 0 | 4/4 exact; check0 | in progress |
-| Genuine interrupted native structure phase, `.new` clones | 0 | 0 | 4/4 exact; check0 | in progress |
+| Settled applied | 0 | 0 | 4/4 exact; check0 | 4/4 exact; check0 |
+| Missing active descriptor | 0 | -1 | 4/4 exact; check-1 | 4/4 exact; check-1 |
+| Missing staged descriptor | 0 | 0 | 4/4 exact; check0 | 4/4 exact; check0 |
+| Malformed deleted list | -1 | -1 | 4/4 exact refusal; check-1 | 4/4 exact refusal; check-1 |
+| Malformed dynamic history | -1 | -1 | 4/4 exact refusal; check-1 | 4/4 exact refusal; check-1 |
+| Native first preparation before apply | 0 | 0 | 4/4 exact; check0 | 4/4 exact; check0 |
+| Genuine interrupted native structure phase, `.new` clones | 0 | 0 | 4/4 exact; check0 | 4/4 exact; check0 |
 
 The 8.3.27 grouped manifest SHA-256 is
-`ab4528c46bc03dfc090ef564a06875e26e7b785b88ab8e8e77dcc45f18231f72`:
-28 actual state×mode results and 28 same-mode repeats, each exact unchanged
-complete physical row/cataloque snapshot, plus seven own checks matching the
-native oracle and leaving the preimage unchanged. All seven owned databases
-were verified and dropped after their final snapshots. The 8.5.1 grouped
-matrix and remaining actual Status 200 candidate flag cases will be sealed
+`ab4528c46bc03dfc090ef564a06875e26e7b785b88ab8e8e77dcc45f18231f72`;
+the 8.5.1 grouped manifest SHA-256 is
+`ce3259dbc177eae1a0d049a222aa57bb0c6485c69d7c5ba0c41609e80c08811c`.
+Together: 56 actual state×mode results and 56 same-mode repeats, each exact
+unchanged complete physical row/catalogue snapshot, plus fourteen own
+checks matching the native oracle and leaving the preimage unchanged.
+All fourteen owned databases were verified and dropped after their final
+snapshots. Remaining actual Status 200 candidate flag cases will be sealed
 from the completed receipts, not inferred from shared dispatch.
