@@ -24,6 +24,156 @@ use uuid::Uuid;
 use super::check::Rows;
 use crate::{mssql_config_apply::versions::VersionsRow, snapshot::ConfigurationSnapshot};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HelpAssetLifecycle {
+    pub(super) removed: BTreeSet<String>,
+}
+
+pub(super) fn prove_asset_lifecycle(
+    active_rows: &Rows<'_>,
+    staged_rows: &Rows<'_>,
+    active: &VersionsRow,
+    effective: &VersionsRow,
+) -> Result<Option<HelpAssetLifecycle>> {
+    let embedded = [
+        configuration_rows::ROOT,
+        configuration_rows::VERSION,
+        configuration_rows::VERSIONS,
+    ];
+    let versioned = |versions: &VersionsRow| {
+        versions
+            .entries
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .filter(|name| !embedded.contains(&name.as_str()))
+            .collect::<BTreeSet<_>>()
+    };
+    let previous = versioned(active);
+    let next = versioned(effective);
+    let removed = previous.difference(&next).cloned().collect::<BTreeSet<_>>();
+    let added = next.difference(&previous).cloned().collect::<BTreeSet<_>>();
+    if removed.is_empty() && added.is_empty() {
+        return Ok(None);
+    }
+    // Other object lifecycles stay in their existing structural route. A
+    // suffix is not authorization: it only selects candidates for the full
+    // owner graph proof below.
+    if removed.iter().chain(&added).any(|name| {
+        name.rsplit_once('.')
+            .is_none_or(|(owner, _)| Uuid::parse_str(owner).is_err())
+    }) {
+        return Ok(None);
+    }
+    let next_rows = active_rows.overlay(staged_rows, &removed);
+    let graph = |rows: &Rows<'_>| -> Result<BTreeMap<String, Option<String>>> {
+        let root = parse_root_plain(&inflate_complete_row(
+            &rows
+                .stored(configuration_rows::ROOT)
+                .context("Help lifecycle root missing")?,
+        )?)?;
+        let facts = configuration_service_facts(&parse_row_strict(&inflate_complete_row(
+            &rows
+                .stored(&root.configuration_uuid)
+                .context("Help lifecycle descriptor missing")?,
+        )?)?)?;
+        ensure!(
+            facts.uuid.eq_ignore_ascii_case(&root.configuration_uuid),
+            "Help lifecycle root identity differs"
+        );
+        resolve_help_assets(rows, &facts)
+    };
+    let old_graph = graph(active_rows)?;
+    if old_graph != graph(&next_rows)? {
+        return Ok(None);
+    }
+    let help_names = old_graph
+        .values()
+        .filter_map(Option::as_ref)
+        .collect::<BTreeSet<_>>();
+    if removed
+        .iter()
+        .chain(&added)
+        .any(|name| !help_names.contains(name))
+    {
+        return Ok(None);
+    }
+    // A Help-only lifecycle never legitimizes an unrelated discrepancy in
+    // the physical inventory. Embedded service rows are the one documented
+    // distinction between native and own version maps.
+    let physical = |rows: &Rows<'_>| {
+        rows.names()
+            .filter(|name| {
+                !embedded.contains(&name.as_str())
+                    && !name.eq_ignore_ascii_case(configuration_rows::DELETED)
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    ensure!(
+        active_rows.stored(configuration_rows::DELETED).is_none()
+            && physical(active_rows) == previous
+            && physical(&next_rows) == next,
+        "Help lifecycle physical inventory and version inventory disagree"
+    );
+    for name in &removed {
+        ensure!(
+            staged_rows.stored(name).is_none(),
+            "removed Help asset is staged: {name}"
+        );
+        let body = active_rows
+            .stored(name)
+            .context("removed Help asset is missing")?;
+        validate_help_plaintext(&inflate_complete_row(&body)?)?;
+    }
+    for name in &added {
+        ensure!(
+            active_rows.stored(name).is_none(),
+            "added Help asset already exists: {name}"
+        );
+        let body = staged_rows
+            .stored(name)
+            .context("added Help asset missing in stage")?;
+        validate_help_plaintext(&inflate_complete_row(&body)?)?;
+    }
+    validate_help_deleted(staged_rows, &removed)?;
+    Ok(Some(HelpAssetLifecycle { removed }))
+}
+
+fn validate_help_deleted(rows: &Rows<'_>, removed: &BTreeSet<String>) -> Result<()> {
+    let Some(stored) = rows.stored(configuration_rows::DELETED) else {
+        ensure!(removed.is_empty(), "Help removal has no deleted row");
+        return Ok(());
+    };
+    let plain = inflate_complete_row(&stored)?;
+    let text = std::str::from_utf8(&plain)?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    // Bound the shared parser's declared count by the proven version delta
+    // before parsing the remaining names and flags.
+    let count = text
+        .split(',')
+        .next()
+        .context("Help deleted list missing count")?
+        .trim();
+    ensure!(
+        count == removed.len().to_string(),
+        "Help deleted count differs from version delta"
+    );
+    let list = crate::restructure::plan::parse_deleted(&stored)?;
+    let mut names = BTreeSet::new();
+    for (name, flag) in list {
+        ensure!(
+            flag == 0 && names.insert(name),
+            "Help deleted list has a non-row flag or duplicate name"
+        );
+    }
+    ensure!(
+        &names == removed,
+        "Help deleted list differs from version delta"
+    );
+    Ok(())
+}
+
 /// Associate every declared metadata identity with its schema-owned Help
 /// storage name, if the family has a registered Help route. A Configuration
 /// document names the root UUID; its body belongs to the contained module
@@ -259,6 +409,159 @@ mod tests {
     use crate::snapshot::{StoredRow, StoredTimestamp};
     use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
     use std::path::PathBuf;
+
+    #[test]
+    fn existing_help_lifecycle_is_exactly_version_and_owner_bound() {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-list-settings-server-state/seed",
+        );
+        let context = DescriptorContext::new(&source, "2.20").unwrap();
+        let compile = |kind: &str, path: &std::path::Path| {
+            compile_descriptor(kind, path, &std::fs::read(path).unwrap(), &context).unwrap()
+        };
+        let facts = configuration_service_facts(
+            &parse_row_strict(&compile("Configuration", &source.join("Configuration.xml")))
+                .unwrap(),
+        )
+        .unwrap();
+        let row = |name: &str, plain: &[u8]| {
+            let bytes = deflate(plain).unwrap();
+            StoredRow {
+                name: name.into(),
+                part: 0,
+                creation: StoredTimestamp::File([0; 7]),
+                modified: StoredTimestamp::File([0; 7]),
+                attributes: 0,
+                data_size: bytes.len() as u64,
+                bytes,
+            }
+        };
+        let mut rows = context
+            .index
+            .objects
+            .values()
+            .map(|entry| row(&entry.uuid, &compile(&entry.kind, &entry.path)))
+            .collect::<Vec<_>>();
+        rows.push(row(
+            configuration_rows::ROOT,
+            format!("{{2,{},}}", facts.uuid).as_bytes(),
+        ));
+        let original = rows.clone();
+        let names = resolve_help_assets(&Rows::new(&rows), &facts).unwrap();
+        let help = names[&facts.uuid].clone().unwrap();
+        let version = |rows: &[StoredRow]| VersionsRow {
+            generation: Uuid::new_v4(),
+            count: rows.len() + 1,
+            entries: rows
+                .iter()
+                .map(|row| (row.name.clone(), Uuid::new_v4()))
+                .collect(),
+        };
+        let no_help = version(&rows);
+        let body = row(&help, b"{5,1,\"en\",{#base64:PHAvPg==},0}");
+        rows.push(body.clone());
+        let with_help = version(&rows);
+        let deleted = |text: String| vec![row(configuration_rows::DELETED, text.as_bytes())];
+        let remove = deleted(format!("1,\"{help}\",0"));
+        assert_eq!(
+            prove_asset_lifecycle(&Rows::new(&rows), &Rows::new(&remove), &with_help, &no_help)
+                .unwrap()
+                .unwrap()
+                .removed,
+            BTreeSet::from([help.clone()])
+        );
+        assert!(
+            prove_asset_lifecycle(
+                &Rows::new(&original),
+                &Rows::new(std::slice::from_ref(&body)),
+                &no_help,
+                &with_help
+            )
+            .unwrap()
+            .unwrap()
+            .removed
+            .is_empty()
+        );
+        for invalid in [
+            format!("1,\"{help}\",1"),
+            format!("2,\"{help}\",0,\"{help}\",0"),
+            format!("1,\"{help}\",0,"),
+            "0".into(),
+        ] {
+            let result = prove_asset_lifecycle(
+                &Rows::new(&rows),
+                &Rows::new(&deleted(invalid)),
+                &with_help,
+                &no_help,
+            );
+            assert!(!matches!(result, Ok(Some(_))));
+        }
+        assert!(!matches!(
+            prove_asset_lifecycle(&Rows::new(&original), &Rows::new(&[]), &no_help, &with_help),
+            Ok(Some(_))
+        ));
+        assert!(!matches!(
+            prove_asset_lifecycle(
+                &Rows::new(&original),
+                &Rows::new(&[row(&help, b"bad")]),
+                &no_help,
+                &with_help
+            ),
+            Ok(Some(_))
+        ));
+        let mut conflicting = remove.clone();
+        conflicting.push(body);
+        assert!(!matches!(
+            prove_asset_lifecycle(
+                &Rows::new(&rows),
+                &Rows::new(&conflicting),
+                &with_help,
+                &no_help
+            ),
+            Ok(Some(_))
+        ));
+        let mut orphan = rows.clone();
+        orphan.push(row("unrelated", b"opaque"));
+        assert!(!matches!(
+            prove_asset_lifecycle(
+                &Rows::new(&orphan),
+                &Rows::new(&remove),
+                &with_help,
+                &no_help
+            ),
+            Ok(Some(_))
+        ));
+        let other_help = names
+            .values()
+            .filter_map(Option::as_ref)
+            .find(|name| *name != &help)
+            .unwrap();
+        let mut two_help = rows.clone();
+        two_help.push(row(other_help, b"{5,1,\"en\",{#base64:PHAvPg==},0}"));
+        let duplicate = deleted(format!("2,\"{help}\",0,\"{help}\",0"));
+        let two_versions = version(&two_help);
+        assert!(!matches!(
+            prove_asset_lifecycle(
+                &Rows::new(&two_help),
+                &Rows::new(&duplicate),
+                &two_versions,
+                &no_help
+            ),
+            Ok(Some(_))
+        ));
+        let mut trailing = remove.clone();
+        trailing[0].bytes.push(0);
+        trailing[0].data_size += 1;
+        assert!(!matches!(
+            prove_asset_lifecycle(
+                &Rows::new(&rows),
+                &Rows::new(&trailing),
+                &with_help,
+                &no_help
+            ),
+            Ok(Some(_))
+        ));
+    }
 
     #[test]
     fn help_routes_follow_declared_nested_owner_graph() {

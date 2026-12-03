@@ -33,6 +33,21 @@ impl<'a> Rows<'a> {
         })
     }
 
+    pub(super) fn overlay(
+        &self,
+        pending: &Self,
+        removed: &std::collections::BTreeSet<String>,
+    ) -> Self {
+        let mut rows = self.rows.clone();
+        rows.extend(pending.rows.clone());
+        rows.retain(|name, _| !removed.contains(name));
+        Self { rows }
+    }
+
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        self.rows.keys()
+    }
+
     pub(super) fn content(&self, name: &str) -> Option<Vec<u8>> {
         self.stored(name).map(|row| row_bytes(&row))
     }
@@ -164,6 +179,13 @@ impl RowProvider for Provider<'_> {
 /// This is admission only. A safe structural verdict does not supply cache,
 /// registration, schema or data mutations; publication planning must add those.
 pub fn check_change(source: &ConfigurationSnapshot, profile: BootstrapProfile) -> Result<Verdict> {
+    check_change_with_lifecycle(source, profile).map(|(verdict, _)| verdict)
+}
+
+pub(super) fn check_change_with_lifecycle(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<(Verdict, Option<super::help_search::HelpAssetLifecycle>)> {
     let state = source.validate()?;
     let ActiveConfiguration::Applied(active) = state.active else {
         anyhow::bail!("existing apply requires an applied source configuration");
@@ -175,6 +197,12 @@ pub fn check_change(source: &ConfigurationSnapshot, profile: BootstrapProfile) -
         old: Rows::new(&source.active),
         staged: Rows::new(&source.staged),
     };
+    let lifecycle = super::help_search::prove_asset_lifecycle(
+        &provider.old,
+        &provider.staged,
+        &active,
+        &staged,
+    )?;
     let mut staged_names = provider
         .staged
         .rows
@@ -222,5 +250,20 @@ pub fn check_change(source: &ConfigurationSnapshot, profile: BootstrapProfile) -
         inputs.old_root.is_some(),
         "active configuration has no root"
     );
-    Ok(ibcmd_apply_check::apply_check::check(&inputs, &provider))
+    let mut verdict = ibcmd_apply_check::apply_check::check(&inputs, &provider);
+    if lifecycle
+        .as_ref()
+        .is_some_and(|proof| !proof.removed.is_empty())
+    {
+        // A physical deletion is safe only after the complete version, row
+        // and retained Help ownership proof. No other checker rule is removed.
+        verdict.reasons.retain(|reason| {
+            reason.rule != ibcmd_apply_check::apply_check::RuleId::DeletedRowNotEmpty
+                || !reason.file_name.eq_ignore_ascii_case(
+                    ibcmd_restructure::service_cache::configuration_rows::DELETED,
+                )
+        });
+        verdict.needs_restructuring = !verdict.reasons.is_empty();
+    }
+    Ok((verdict, lifecycle))
 }

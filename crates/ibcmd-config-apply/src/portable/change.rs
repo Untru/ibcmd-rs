@@ -7,7 +7,11 @@ use ibcmd_restructure::service_cache::configuration_rows;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 use uuid::Uuid;
 
-use super::{CONFIG_ROW_PART_BYTES, PublicationPlan, check::Rows, check_change, same_backend};
+use super::{
+    CONFIG_ROW_PART_BYTES, PublicationPlan,
+    check::{Rows, check_change_with_lifecycle},
+    same_backend,
+};
 use crate::snapshot::{ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp};
 
 /// Only backend readers in this crate construct the facts. A configuration
@@ -80,10 +84,14 @@ pub fn plan_change(
         !context.registration_work,
         "existing application nodes require their shared change-registration transition"
     );
-    let verdict = check_change(source, context.profile)?;
+    let (verdict, lifecycle) = check_change_with_lifecycle(source, context.profile)?;
     let display = super::display::admit(source, &verdict)?;
     let needs_structural = display.is_none();
     let structural = if needs_structural {
+        ensure!(
+            lifecycle.is_none(),
+            "mixed structural and Help lifecycle needs its shared transition"
+        );
         let facts = context
             .structural_facts
             .as_ref()
@@ -98,7 +106,9 @@ pub fn plan_change(
         None
     };
     if structural.is_none() {
-        if let Some(deleted) = pending.content(configuration_rows::DELETED) {
+        if lifecycle.is_none()
+            && let Some(deleted) = pending.content(configuration_rows::DELETED)
+        {
             ensure!(
                 std::str::from_utf8(&deleted)?
                     .trim_start_matches('\u{feff}')
@@ -121,7 +131,7 @@ pub fn plan_change(
                 .collect::<BTreeSet<_>>()
         };
         ensure!(
-            inventory(&active) == inventory(&staged),
+            lifecycle.is_some() || inventory(&active) == inventory(&staged),
             "an existing object/asset lifecycle needs its registration and service transition"
         );
         ensure!(
@@ -156,9 +166,12 @@ pub fn plan_change(
         .iter()
         .map(|row| row.name.to_lowercase())
         .collect::<BTreeSet<_>>();
-    output
-        .active
-        .retain(|row| !replaced.contains(&row.name.to_lowercase()));
+    output.active.retain(|row| {
+        !replaced.contains(&row.name.to_lowercase())
+            && lifecycle
+                .as_ref()
+                .is_none_or(|proof| !proof.removed.contains(&row.name.to_ascii_lowercase()))
+    });
     output.active.append(&mut output.staged);
     output
         .active
