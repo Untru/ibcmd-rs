@@ -57,3 +57,48 @@ filters `cf_load_compiled:: cf_overlay:: cf_update::` on the same product pass
 external-data-processor/report and extension roundtrips. No claim is made that
 all external/research compatibility routes have adopted Source accounting or
 that a live native runtime is part of this test.
+
+## Source sidecar refresh
+
+The initial public Source change exposed a separate optional-index frontier.
+`refresh_tree_index` used the compatibility `file_versions` reader, which
+decoded the entire archive's packed entries and substituted an empty map on
+any error. Also, at `f8ac00633d1631d69a36e07f739596f596b1a1e2` an actual
+indexed high-ratio module edit refused when an existing directory blocked
+`index.tsv.new`, but the new CF remained published. The added assertion was
+RED for that exact reason (the original index and complete generated version
+roster had already passed).
+
+The ordinary Source load now reads the selected `versions` payload with the
+checked Source reader/decoder. It validates the measured CF versions
+structure against the physical name census and reuses the dump-info parser's
+existing counted/unconsumed and nil-version mapping, from decoded bytes. No
+unrelated packed body is read by this refresh. Missing, malformed, duplicate
+or interrupted selected rows are errors, not empty inventories. The
+compatibility fallback path remains unchanged.
+
+If an index belongs to this exact input, its successful refresh binds it to
+the output digest with the complete version map. Replacement remains atomic;
+an error leaves the old sidecar bound to the old input, and the newly created
+own output is removed. The index is optional: a tree exported without an
+index still loads normally and no sidecar is created. These semantics do not
+extend a cross-file atomic transaction against machine power loss; the
+existing digest binding prevents using an old sidecar for another CF.
+
+The extended direct integration test now uses `--index` for the Format16
+8.5.1 case, verifies it follows `base_export=index`, compares every versioned
+physical key and its raw-derived generation, and proves only the changed
+module/template generations move. The deterministic sidecar write failure
+refuses with the original index byte-identical, the blocking directory
+untouched, and no new CF remaining. The three-carrier test returns GREEN
+(1/1); existing `cf_load_compiled:: cf_overlay:: cf_update::` filters repeat
+GREEN (27 passed, 1 pre-existing ignored). The physical-adapter guard passes
+without baseline edits.
+
+`cargo test --locked -p ibcmd-rs --lib load::index::tests --no-default-features`
+returns 2/2. One reader-control rejects I/O into the unrelated body payload:
+the former whole-archive packed reader fails, whereas the selected Source
+reader returns the exact expected version. The other covers missing,
+malformed, case-duplicate and interrupted service rows. On the final
+implementation the classifier, selected reader and public typed diagnostic
+tests together pass 6/6.

@@ -496,6 +496,24 @@ pub fn stored_config_versions(entries: &[(String, Vec<u8>)]) -> Option<BTreeMap<
     )
 }
 
+/// Version inventory of an ordinary main CF from its already checked,
+/// decoded `versions` payload and physical name census. Source callers read
+/// the selected row, not every packed body, and require parse errors to
+/// propagate. This retains the same counted/unconsumed and nil-entry rules
+/// as the compatibility archive reader.
+pub fn stored_main_config_versions_plain(
+    plain: &[u8],
+    file_names: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    Ok(without_unstored_nil_versions(
+        parse_versions_plain(plain, VersionsBlobOrigin::CfStorageImage)?,
+        file_names,
+    )
+    .into_iter()
+    .map(|entry| (entry.id, entry.version))
+    .collect())
+}
+
 /// Row id -> the `configVersion` ConfigDumpInfo.xml gives it, for every entry
 /// of a `Config` table's `versions` row (the ones beyond its stated count
 /// included: they are rows of the configuration all the same, see
@@ -516,7 +534,14 @@ pub(super) fn current_config_versions(
 
 fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<ConfigVersionEntry>> {
     let plain = inflate_raw_deflate(blob).context("failed to inflate Config versions row")?;
-    let text = std::str::from_utf8(&plain).context("Config versions row is not valid UTF-8")?;
+    parse_versions_plain(&plain, origin)
+}
+
+fn parse_versions_plain(
+    plain: &[u8],
+    origin: VersionsBlobOrigin,
+) -> Result<Vec<ConfigVersionEntry>> {
+    let text = std::str::from_utf8(plain).context("Config versions row is not valid UTF-8")?;
     let text = text.trim_start_matches('\u{feff}');
     if origin == VersionsBlobOrigin::ExtensionConfigInfo {
         return parse_extension_config_info(text);

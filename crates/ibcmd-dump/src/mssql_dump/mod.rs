@@ -1199,8 +1199,8 @@ fn activation_storage_rows(
 pub use fetch::fetch_config_part0_rows;
 
 use command_interface::*;
-pub use config_dump_info::stored_config_versions;
 use config_dump_info::*;
+pub use config_dump_info::{stored_config_versions, stored_main_config_versions_plain};
 use config_rows::*;
 pub(crate) use dcs::*;
 use fetch::*;

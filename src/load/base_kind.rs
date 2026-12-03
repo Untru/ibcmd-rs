@@ -30,7 +30,7 @@ pub(super) fn is_main(path: &Path) -> Result<bool> {
         .with_context(|| format!("failed to inspect base `{}`", path.display()))
 }
 
-fn unique_entry(
+pub(super) fn unique_entry(
     index: &ContainerIndex,
     name: &str,
     check: &mut Check<'_>,

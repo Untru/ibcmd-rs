@@ -243,6 +243,38 @@ fn direct_cf_load_retains_large_main_template_and_edits_both_source_routes() {
         reader::StreamingReader,
         writer::{Format16Document, Format16Element, Format16Payload},
     };
+    use sha2::{Digest, Sha256};
+    type PackedRows = BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)>;
+    let check_index = |tree: &Path, cf: &Path, rows: &PackedRows| {
+        let sidecar = fs::read_to_string(tree.join(".ibcmd/index.tsv")).unwrap();
+        let hash = format!("{:x}", Sha256::digest(fs::read(cf).unwrap()));
+        assert_eq!(sidecar.lines().nth(1).unwrap(), format!("base\t{hash}"));
+        let mut versions = BTreeMap::new();
+        for line in sidecar.lines().filter(|line| line.starts_with("version\t")) {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            assert_eq!(fields.len(), 3);
+            assert!(
+                versions
+                    .insert(fields[1].to_owned(), fields[2].to_owned())
+                    .is_none()
+            );
+        }
+        let expected = ibcmd_rs::mssql_dump::stored_config_versions(
+            &rows
+                .iter()
+                .map(|(name, (_, bytes))| (name.clone(), bytes.clone().unwrap_or_default()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(versions, expected);
+        assert_eq!(
+            versions.keys().collect::<BTreeSet<_>>(),
+            rows.keys()
+                .filter(|name| !["root", "version", "versions"].contains(&name.as_str()))
+                .collect()
+        );
+        versions
+    };
     const MODULE_KEY: &str = "6d1c2a0e-1cd0-4f00-9a00-000000000001.0";
     let module_relative = Path::new("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl");
     let body_relative = Path::new("CommonTemplates")
@@ -317,14 +349,19 @@ fn direct_cf_load_retains_large_main_template_and_edits_both_source_routes() {
         let base_bytes = fs::read(&base).unwrap();
         let (base_revision, _, before) = packed(&base);
         assert_eq!(base_revision, revision);
+        let indexed = revision == Revision::Format16;
         let export = |input: &Path, output: &Path| {
-            run_without_platform(&[
+            let mut args = vec![
                 "cf".into(),
                 "export".into(),
                 input.as_os_str().to_owned(),
                 output.as_os_str().to_owned(),
                 platform_arg.clone(),
-            ])
+            ];
+            if indexed {
+                args.push("--index".into());
+            }
+            run_without_platform(&args)
         };
         let load = |input: &Path, tree: &Path, output: &Path| {
             run_without_platform(&[
@@ -339,20 +376,41 @@ fn direct_cf_load_retains_large_main_template_and_edits_both_source_routes() {
         };
         let edited = dir.join("edited");
         ok(&export(&base, &edited));
+        let original_versions = indexed.then(|| check_index(&edited, &base, &before));
         assert_eq!(fs::read(edited.join(&body_relative)).unwrap(), large);
         let module = edited.join(module_relative);
         let mut text = fs::read(&module).unwrap();
         text.extend_from_slice(b"\r\n// changed independently of the large template\r\n");
         fs::write(&module, &text).unwrap();
+        if indexed {
+            let index = edited.join(".ibcmd/index.tsv");
+            let old_index = fs::read(&index).unwrap();
+            let blocker = edited.join(".ibcmd/index.tsv.new");
+            fs::create_dir(&blocker).unwrap();
+            let refused = dir.join("index-refused.cf");
+            assert!(!load(&base, &edited, &refused).status.success());
+            assert!(
+                !refused.exists(),
+                "a failed Source index refresh must not publish the new archive"
+            );
+            assert_eq!(fs::read(&index).unwrap(), old_index);
+            assert!(blocker.is_dir());
+            fs::remove_dir(blocker).unwrap();
+        }
         let patched_module = dir.join("module.cf");
-        ok(&load(&base, &edited, &patched_module));
+        let module_load = load(&base, &edited, &patched_module);
+        ok(&module_load);
+        let module_report: serde_json::Value = serde_json::from_slice(&module_load.stdout).unwrap();
+        assert_eq!(
+            module_report["base_export"],
+            if indexed { "index" } else { "full" }
+        );
         let (module_revision, _, after_module) = packed(&patched_module);
         assert_eq!(module_revision, revision);
         assert_eq!(
             before.keys().collect::<Vec<_>>(),
             after_module.keys().collect::<Vec<_>>()
         );
-        type PackedRows = BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)>;
         let changed_rows = |a: &PackedRows, b: &PackedRows| {
             a.iter()
                 .filter_map(|(key, row)| (b.get(key) != Some(row)).then_some(key.clone()))
@@ -362,9 +420,19 @@ fn direct_cf_load_retains_large_main_template_and_edits_both_source_routes() {
             changed_rows(&before, &after_module),
             BTreeSet::from([MODULE_KEY.to_owned(), "versions".into()])
         );
+        let module_versions = original_versions.map(|old| {
+            let current = check_index(&edited, &patched_module, &after_module);
+            assert_ne!(old[MODULE_KEY], current[MODULE_KEY]);
+            assert_eq!(old[TEXT_TEMPLATE_KEY], current[TEXT_TEMPLATE_KEY]);
+            current
+        });
         let exported_module = dir.join("exported-module");
         ok(&export(&patched_module, &exported_module));
-        assert_same_tree(&edited, &exported_module, &["ConfigDumpInfo.xml"]);
+        assert_same_tree(
+            &edited,
+            &exported_module,
+            &["ConfigDumpInfo.xml", ".ibcmd/index.tsv"],
+        );
         let mut changed = large.clone();
         changed[100_000] = b'Y';
         fs::write(exported_module.join(&body_relative), &changed).unwrap();
@@ -381,12 +449,17 @@ fn direct_cf_load_retains_large_main_template_and_edits_both_source_routes() {
             changed_rows(&after_module, &after_template),
             BTreeSet::from([TEXT_TEMPLATE_KEY.to_owned(), "versions".into()])
         );
+        if let Some(old) = module_versions {
+            let current = check_index(&exported_module, &patched_template, &after_template);
+            assert_eq!(old[MODULE_KEY], current[MODULE_KEY]);
+            assert_ne!(old[TEXT_TEMPLATE_KEY], current[TEXT_TEMPLATE_KEY]);
+        }
         let exported_template = dir.join("exported-template");
         ok(&export(&patched_template, &exported_template));
         assert_same_tree(
             &exported_module,
             &exported_template,
-            &["ConfigDumpInfo.xml"],
+            &["ConfigDumpInfo.xml", ".ibcmd/index.tsv"],
         );
         assert_eq!(
             fs::read(exported_template.join(&body_relative)).unwrap(),

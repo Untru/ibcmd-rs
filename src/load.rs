@@ -786,14 +786,31 @@ fn load_onto_base_inner(
         if compiled_load && compiled_keys.is_none() {
             let _ = fs::remove_file(index::index_path(edited));
         } else {
-            index::refresh_tree_index(
+            if let Err(error) = index::refresh_tree_index(
                 edited,
                 output,
                 found,
                 &report.applied,
                 &diff.removed,
                 compiled_keys.as_ref(),
-            )?;
+                policy,
+            ) {
+                // Index replacement is written aside and atomically renamed;
+                // on failure the original sidecar still binds the old base.
+                // Source must not report a refusal while keeping its new CF.
+                // The newly published, own output is safe to remove here.
+                let error = if policy == SourceOperationPolicy::Source {
+                    match fs::remove_file(output) {
+                        Ok(()) => error,
+                        Err(cleanup) => error.context(format!(
+                            "could not remove the new CF after index refresh failed: {cleanup}"
+                        )),
+                    }
+                } else {
+                    error
+                };
+                return Err(error.into());
+            }
         }
     }
     Ok(report)
@@ -823,7 +840,7 @@ fn export_and_diff(
         // Native CFE file export has no ConfigDumpInfo. The archive still
         // records the same entry versions in its configinfo manifest.
         if base_versions.is_empty() {
-            base_versions = index::file_versions(base);
+            base_versions = index::file_versions_with_policy(base, policy)?;
         }
         Ok::<_, anyhow::Error>((diff, keys_by_output(&report), base_versions))
     })();
