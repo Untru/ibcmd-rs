@@ -22,6 +22,8 @@ mod common_forms;
 mod common_resources;
 #[path = "bootstrap/constants.rs"]
 mod constants;
+#[path = "bootstrap/document_journals.rs"]
+mod document_journals;
 #[path = "bootstrap/enumerations.rs"]
 mod enumerations;
 #[path = "bootstrap/exchange_plans.rs"]
@@ -403,6 +405,10 @@ fn member_source_input(
     }
     if members.common_form_descriptors {
         common_forms::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.document_journals {
+        document_journals::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mode) = members.sequences {
@@ -1834,6 +1840,7 @@ struct MemberSource {
     bots: bool,
     common_form_descriptors: bool,
     sequences: Option<sequences::Mode>,
+    document_journals: Option<document_journals::Mode>,
 }
 
 #[test]

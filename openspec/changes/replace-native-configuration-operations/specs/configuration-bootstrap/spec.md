@@ -77,6 +77,14 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** document mappings SHALL bind to a declared recorder attribute of the matching expanded type, mandatory physical key fields SHALL be indexable, and a declared record-set module SHALL have a complete valid inventory and payload
 - **AND** unknown references, empty document lists and unrepresented mapping/physical effects SHALL fail before publication.
 
+#### Scenario: Initial DocumentJournal registration and physical columns
+
+- **GIVEN** the first stage contains a document journal with a nonempty ordered RegisteredDocuments list and declared columns
+- **WHEN** its complete descriptor graph binds the documents and column references to physical owners
+- **THEN** the plan SHALL allocate an initially empty journal relation with the matching document and numbering type, column fields and native index definitions
+- **AND** registry, generated types, column type patterns, localized presentation and shared document relationship caches SHALL reproduce the measured native outputs
+- **AND** unsupported owned effects, empty document or column references and invalid physical index keys SHALL fail before changes are written.
+
 #### Scenario: Initial catalogs and documents
 
 - **GIVEN** a complete staged configuration containing admitted Catalog and Document objects

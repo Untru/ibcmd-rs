@@ -341,6 +341,16 @@ existing typed complete module and versions-inventory validators. Native
 register-record mappings require the corresponding register contract; they
 are not treated as document maps.
 
+### DocumentJournal first publication
+
+Document journals register a nonempty ordered list of physical Documents.
+Derive the document field and number representation from that list; bind
+each declared column to the referenced document attributes, including the
+native column type cache and ByDoc/ByDocDate/ByField index shapes. Preserve
+declared generated types, registry/presentation flags and the shared
+document relationship cache together with sequences. Initial journal tables
+are empty; validate each owned descriptor and asset before publication.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed
