@@ -202,6 +202,18 @@ impl ConfigurationVersions {
 
 pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
     let tree = parse_row(bytes).context("configuration versions")?;
+    let (count, generation, pairs) = versions_layout(&tree)?;
+    ensure!(
+        count == pairs.len() / 2 + 1,
+        "configuration versions pair count differs from its payload"
+    );
+    Ok(ConfigurationVersions {
+        generation: uuid(generation, "configuration generation")?,
+        entries: versions_entries(pairs)?,
+    })
+}
+
+fn versions_layout(tree: &Brace) -> Result<(usize, &Brace, &[Brace])> {
     let [tag, count, header, generation, pairs @ ..] = tree
         .as_list()
         .context("configuration versions is not a list")?
@@ -220,11 +232,10 @@ pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
         pairs.len().is_multiple_of(2),
         "configuration versions ends inside a pair"
     );
-    ensure!(
-        number::<usize>(count, "versions pair count")? == pairs.len() / 2 + 1,
-        "configuration versions pair count differs from its payload"
-    );
-    let generation = uuid(generation, "configuration generation")?;
+    Ok((number(count, "versions pair count")?, generation, pairs))
+}
+
+fn versions_entries(pairs: &[Brace]) -> Result<BTreeMap<String, String>> {
     let mut entries = BTreeMap::new();
     for pair in pairs.chunks_exact(2) {
         let [name, value] = pair else {
@@ -243,10 +254,102 @@ pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
             "configuration versions contains duplicate name {name}"
         );
     }
-    Ok(ConfigurationVersions {
-        generation,
-        entries,
-    })
+    Ok(entries)
+}
+
+/// Native CF load converts a complete ordinary archive inventory into the
+/// database's version map, preserving counted identities, defaulting absent
+/// root/version identities to zero, and generating a fresh versions identity.
+/// The measured unexpanded archive can declare two fewer pairs than its
+/// serialized list; native load then assigns zero to those two trailing rows.
+///
+/// For a correctly counted but unclassified inventory, retain the archive map
+/// for the existing apply validation (`None`). Other inconsistent counts and
+/// malformed pairs are errors. Ordinary database parsing remains strict.
+pub fn convert_cf_versions_for_database(
+    bytes: &[u8],
+    archive_names: &BTreeSet<String>,
+    new_service_version: &str,
+) -> Result<Option<Vec<u8>>> {
+    use crate::{
+        brace::{NIL_UUID, serialize_row},
+        service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
+    };
+    const EMBEDDED: [&str; 3] = [ROOT, VERSION, VERSIONS];
+    let tree = parse_row(bytes).context("CF versions")?;
+    let (count, generation, pairs) = versions_layout(&tree)?;
+    let generation = uuid(generation, "configuration generation")?;
+    let mut entries = versions_entries(pairs)?;
+    let complete_count = pairs.len() / 2 + 1;
+    let incomplete = count != complete_count;
+    ensure!(
+        !incomplete || (count > 0 && count.checked_add(2) == Some(complete_count)),
+        "CF versions has an unclassified pair count"
+    );
+    let physical = archive_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        physical.len() == archive_names.len(),
+        "CF contains case-colliding row names"
+    );
+    ensure!(
+        !incomplete || EMBEDDED.iter().all(|name| !entries.contains_key(*name)),
+        "incomplete CF versions requires omitted embedded service entries"
+    );
+    let complete_inventory = EMBEDDED.iter().all(|name| physical.contains(*name))
+        && entries.keys().all(|name| physical.contains(name))
+        && entries
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !EMBEDDED.contains(name))
+            .eq(physical
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !EMBEDDED.contains(name)));
+    if !complete_inventory {
+        ensure!(
+            !incomplete,
+            "incomplete CF versions inventory differs from archived rows"
+        );
+        return Ok(None);
+    }
+    // The archive's serialized order, not sorted map iteration, determines
+    // which version identities native load has consumed at its count boundary.
+    for pair in pairs.rchunks_exact(2).take(complete_count - count) {
+        let name = pair[0].as_str().context("validated CF versions name")?;
+        *entries
+            .get_mut(&name.to_ascii_lowercase())
+            .context("validated CF versions entry")? = NIL_UUID.to_owned();
+    }
+    let new_service_version = uuid(
+        &Brace::atom(new_service_version),
+        "CF versions row generation",
+    )?;
+    ensure!(
+        new_service_version != NIL_UUID
+            && new_service_version != generation
+            && entries.get(VERSIONS) != Some(&new_service_version),
+        "CF versions row identity must be fresh"
+    );
+    entries
+        .entry(ROOT.to_owned())
+        .or_insert_with(|| NIL_UUID.to_owned());
+    entries
+        .entry(VERSION.to_owned())
+        .or_insert_with(|| NIL_UUID.to_owned());
+    entries.insert(VERSIONS.to_owned(), new_service_version);
+    let mut fields = vec![
+        Brace::num(1),
+        Brace::atom(entries.len() + 1),
+        Brace::str(""),
+        Brace::atom(generation),
+    ];
+    for (name, value) in entries {
+        fields.extend([Brace::str(name), Brace::atom(value)]);
+    }
+    Ok(Some(serialize_row(&Brace::list(fields))))
 }
 
 /// Inflate exactly one complete raw-DEFLATE stream. Truncated streams and
@@ -384,6 +487,108 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("pair count differs")
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_archive_versions_conversion_requires_complete_exact_inventory() {
+        use crate::brace::NIL_UUID;
+        const FRESH: &str = "22222222-2222-4222-8222-222222222222";
+        let names = ["root", "version", "versions", "a", "b", "c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        // The input order is intentional: native consumes c first even
+        // though the published map sorts a first.
+        let row = |count| format!("{{1,{count},\"\",{ID},\"c\",{ID},\"a\",{ID},\"b\",{ID}}}");
+        assert!(parse_versions_plain(row(2).as_bytes()).is_err());
+        let plain = convert_cf_versions_for_database(row(2).as_bytes(), &names, FRESH)
+            .unwrap()
+            .unwrap();
+        let parsed = parse_versions_plain(&plain).unwrap();
+        parsed.validate_exact_inventory(&names).unwrap();
+        assert_eq!(parsed.generation, ID);
+        assert_eq!(
+            parsed.entries,
+            BTreeMap::from([
+                ("a".into(), NIL_UUID.into()),
+                ("b".into(), NIL_UUID.into()),
+                ("c".into(), ID.into()),
+                ("root".into(), NIL_UUID.into()),
+                ("version".into(), NIL_UUID.into()),
+                ("versions".into(), FRESH.into()),
+            ])
+        );
+        // Both File and PostgreSQL native loads also expand a complete
+        // correctly counted archive when all embedded entries are omitted.
+        let complete = convert_cf_versions_for_database(row(4).as_bytes(), &names, FRESH)
+            .unwrap()
+            .expect("native load must expand the complete archive");
+        let complete = parse_versions_plain(&complete).unwrap();
+        complete.validate_exact_inventory(&names).unwrap();
+        assert_eq!(complete.entries["a"], ID);
+        assert_eq!(complete.entries["b"], ID);
+        assert_eq!(complete.entries["c"], ID);
+        assert_eq!(complete.entries["root"], NIL_UUID);
+        assert_eq!(complete.entries["version"], NIL_UUID);
+        assert_eq!(complete.entries["versions"], FRESH);
+        // Native live load of a base-free compiled CF retains the two
+        // existing embedded versions and regenerates its versions identity.
+        const OLD_VERSIONS: &str = "33333333-3333-4333-8333-333333333333";
+        let expanded = format!(
+            "{{1,7,\"\",{ID},\"c\",{ID},\"a\",{ID},\"b\",{ID},\"root\",{ID},\"version\",{OLD_VERSIONS},\"versions\",{OLD_VERSIONS}}}"
+        );
+        let expanded_plain = convert_cf_versions_for_database(expanded.as_bytes(), &names, FRESH)
+            .unwrap()
+            .unwrap();
+        let expanded_map = parse_versions_plain(&expanded_plain).unwrap();
+        expanded_map.validate_exact_inventory(&names).unwrap();
+        assert_eq!(expanded_map.entries["root"], ID);
+        assert_eq!(expanded_map.entries["version"], OLD_VERSIONS);
+        assert_eq!(expanded_map.entries["versions"], FRESH);
+        assert!(
+            convert_cf_versions_for_database(expanded.as_bytes(), &names, OLD_VERSIONS).is_err()
+        );
+        // The ordinary fixed-shape conversion does not interpret other
+        // correctly counted maps, which keep their previous validation.
+        let unclassified = names.iter().cloned().chain(["extra".into()]).collect();
+        assert!(
+            convert_cf_versions_for_database(row(4).as_bytes(), &unclassified, FRESH)
+                .unwrap()
+                .is_none()
+        );
+        for bad in [
+            row(0),
+            row(1),
+            row(3),
+            row(5),
+            row(usize::MAX),
+            row(2).replace("\"b\"", "\"B\"").replace("\"a\"", "\"b\""),
+            row(2).replace("\"b\"", "\"root\""),
+            row(2).replace(&format!("\"b\",{ID}"), "\"b\",bad"),
+        ] {
+            assert!(
+                convert_cf_versions_for_database(bad.as_bytes(), &names, FRESH).is_err(),
+                "{bad}"
+            );
+        }
+        for altered in [
+            names.iter().filter(|name| *name != "b").cloned().collect(),
+            names
+                .iter()
+                .filter(|name| *name != "root")
+                .cloned()
+                .collect(),
+            names.iter().cloned().chain(["d".into()]).collect(),
+            names.iter().cloned().chain(["B".into()]).collect(),
+        ] {
+            assert!(convert_cf_versions_for_database(row(2).as_bytes(), &altered, FRESH).is_err());
+        }
+        for invalid_version in [NIL_UUID, ID, "invalid"] {
+            assert!(
+                convert_cf_versions_for_database(row(2).as_bytes(), &names, invalid_version)
+                    .is_err()
             );
         }
     }
