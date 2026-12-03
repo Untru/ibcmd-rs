@@ -917,17 +917,21 @@ fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Resul
         let total = i64::try_from(rewrite.new_bytes.len())?;
         for (part, bytes) in parts.iter().enumerate() {
             let prior = rewrite.before.get(part).unwrap_or(first);
+            // The verified native Params/Files storage has datetime2(0)
+            // columns; the shared publication clock has microseconds. Bind
+            // the persisted rounded value, not the wider SQL variable.
+            let modified = "CONVERT(datetime2(0),@now)";
             let creation = if rewrite.set_creation {
-                "@now".to_owned()
+                modified.to_owned()
             } else {
                 let StoredTimestamp::SqlServer(value) = &prior.creation else {
                     bail!("non-SQL Help creation stamp")
                 };
-                format!("CONVERT(datetime2,N'{}',126)", quote_string(value))
+                format!("CONVERT(datetime2(0),N'{}',126)", quote_string(value))
             };
             let attributes = i16::from_le_bytes(u16::try_from(prior.attributes)?.to_le_bytes());
             let part = i32::try_from(part)?;
-            writeln!(sql, "INSERT dbo.{table}(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}',{creation},@now,{attributes},{total},0x{},{part});", hex_upper(bytes)).unwrap();
+            writeln!(sql, "INSERT dbo.{table}(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}',{creation},{modified},{attributes},{total},0x{},{part});", hex_upper(bytes)).unwrap();
             throw(
                 sql,
                 "@@ROWCOUNT <> 1",
@@ -937,7 +941,7 @@ fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Resul
             throw(
                 sql,
                 &format!(
-                    "NOT EXISTS (SELECT 1 FROM dbo.{table} WHERE FileName=N'{name}' AND PartNo={part} AND Creation={creation} AND Modified=@now AND Attributes={attributes} AND CONVERT(bigint,DataSize)={total} AND DATALENGTH(BinaryData)={} AND HASHBYTES('SHA2_256',BinaryData)=0x{})",
+                    "NOT EXISTS (SELECT 1 FROM dbo.{table} WHERE FileName=N'{name}' AND PartNo={part} AND Creation={creation} AND Modified={modified} AND Attributes={attributes} AND CONVERT(bigint,DataSize)={total} AND DATALENGTH(BinaryData)={} AND HASHBYTES('SHA2_256',BinaryData)=0x{})",
                     bytes.len(),
                     hex_upper(&Sha256::digest(bytes))
                 ),
@@ -1405,7 +1409,10 @@ mod tests {
         assert!(guard < delete && sql[delete..].contains("@@ROWCOUNT <> 2"));
         assert_eq!(sql.matches("INSERT dbo.Files(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'userDocs_ru.bin'").count(),2);
         assert_eq!(sql.matches("CONVERT(bigint,DataSize)=10000001").count(), 2);
-        assert!(sql.contains("CONVERT(datetime2,N'4026-12-03T01:02:03',126),@now"));
+        assert!(sql.contains(
+            "CONVERT(datetime2(0),N'4026-12-03T01:02:03',126),CONVERT(datetime2(0),@now)"
+        ));
+        assert!(sql.contains("Modified=CONVERT(datetime2(0),@now)"));
         assert!(sql.contains("the Help service postimage has unexpected parts"));
     }
 
