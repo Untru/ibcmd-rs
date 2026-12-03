@@ -19,6 +19,7 @@ use ibcmd_cf::{
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
     storage::{
         CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageEntry, StorageImage,
         StorageKey, StorageName, StorageOrigin, StoragePayloads, StorageProvenance,
@@ -108,6 +109,22 @@ pub(crate) fn compile_edit(
     base_rows: HashMap<String, Vec<u8>>,
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
+) -> std::result::Result<CompiledEdit, LoadError> {
+    compile_edit_with_policy(
+        edited,
+        base_rows,
+        whole_diff,
+        keys,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+fn compile_edit_with_policy(
+    edited: &Path,
+    base_rows: HashMap<String, Vec<u8>>,
+    whole_diff: &TreeDiff,
+    keys: &BTreeMap<String, String>,
+    policy: SourceOperationPolicy,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --
@@ -224,8 +241,8 @@ pub(crate) fn compile_edit(
             .chain(&diff.removed)
             .cloned()
             .collect::<BTreeSet<_>>();
-        crate::mssql::compile_source_rows_offline_for_edits(
-            edited, base_rows, &prefixes, &fresh, &edits,
+        crate::mssql::compile_source_rows_offline_for_edits_with_policy(
+            edited, base_rows, &prefixes, &fresh, &edits, policy,
         )
         .context("failed to compile the edited objects")?
     };
@@ -333,6 +350,7 @@ pub(crate) fn load_compiled(
     diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
+    policy: SourceOperationPolicy,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base(base)?;
     let base_rows = archive
@@ -346,7 +364,7 @@ pub(crate) fn load_compiled(
             )
         })
         .collect::<HashMap<_, _>>();
-    let edit = compile_edit(edited, base_rows, diff, keys)?;
+    let edit = compile_edit_with_policy(edited, base_rows, diff, keys, policy)?;
     write_edit(&archive, edit.rows, &edit.dropped, output, limits)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();

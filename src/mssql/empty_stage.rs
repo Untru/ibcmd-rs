@@ -235,7 +235,7 @@ pub(super) fn map_heaviest_first<T: Send>(
     map_heaviest_first_with_resources(root, paths, work, StageResources::bounded())
 }
 
-fn map_heaviest_first_with_resources<T: Send>(
+pub(super) fn map_heaviest_first_with_resources<T: Send>(
     root: &Path,
     paths: &[PathBuf],
     work: impl Fn(&Path) -> T + Sync,
@@ -291,7 +291,7 @@ pub(super) fn read_descriptor_xmls(
     read_descriptor_xmls_with_resources(paths, StageResources::bounded())
 }
 
-fn read_descriptor_xmls_with_resources(
+pub(super) fn read_descriptor_xmls_with_resources(
     paths: &[PathBuf],
     resources: StageResources<'_>,
 ) -> Result<Vec<(PathBuf, std::sync::Arc<Vec<u8>>)>> {
@@ -439,7 +439,7 @@ pub(crate) fn prepare_empty_object(
         .expect("bounded stage records every writer refusal on its object")
 }
 
-fn prepare_empty_object_with_resources(
+pub(super) fn prepare_empty_object_with_resources(
     context: &EmptyStageContext,
     path: &Path,
     keep_plain: bool,
@@ -757,19 +757,25 @@ impl EmptyStage {
 /// base-free, against the whole tree's context: objects a container does not
 /// have yet (`offline_compile`, `cf load` of an added object). Each object
 /// carries its own detached SQL context; other calls retain their base rows.
-pub(crate) fn prepare_empty_objects(
+pub(super) fn prepare_empty_objects_with_resources(
     root: &Path,
     selected: &[PathBuf],
+    resources: StageResources<'_>,
 ) -> Result<Vec<EmptyStageObject>> {
+    resources.check()?;
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
-    let files = read_descriptor_xmls(&paths)?;
+    let files = read_descriptor_xmls_with_resources(&paths, resources)?;
     let context = EmptyStageContext::new(root, None, &files, walked.listing)?;
     drop(files);
-    Ok(selected
-        .iter()
-        .map(|path| prepare_empty_object(&context, path, false))
-        .collect())
+    let mut objects = Vec::new();
+    resources.reserve(&mut objects, selected.len(), "offline compiled objects")?;
+    for path in selected {
+        objects.push(prepare_empty_object_with_resources(
+            &context, path, false, resources,
+        )?);
+    }
+    Ok(objects)
 }
 
 pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<EmptyStage> {

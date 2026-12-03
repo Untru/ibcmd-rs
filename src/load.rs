@@ -13,14 +13,18 @@ use std::{
 
 use anyhow::{Context, Result};
 use ibcmd_cf::{
-    archive::{decode_archive_uniform, decode_packed_archive},
+    archive::{decode_archive_uniform, decode_packed_archive_with_policy},
     overlay::{OverlayCodec, publish_overlay_new},
     payload::PayloadEncoding,
 };
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
-    storage::{MultipartIdentity, StorageEntry, StorageKey, StoragePatchTarget, StorageProvenance},
+    source_policy::SourceOperationPolicy,
+    storage::{
+        MultipartIdentity, StorageBuildError, StorageEntry, StorageKey, StoragePatchTarget,
+        StorageProvenance,
+    },
     version::XmlDialect,
 };
 
@@ -377,10 +381,34 @@ pub(crate) fn export_base(
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    export_base_with_policy(
+        base,
+        output_dir,
+        source_version,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+fn source_policy_check() -> std::result::Result<(), StorageBuildError> {
+    crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+}
+
+fn export_base_with_policy(
+    base: &Path,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     let limits = ResourceLimits::for_input_bytes(fs::metadata(base)?.len());
     let profile = StorageProfileId::parse("storage:cf-cli").expect("static profile id is valid");
-    let archive = decode_packed_archive(fs::File::open(base)?, limits, profile)
-        .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))?;
+    let archive = decode_packed_archive_with_policy(
+        fs::File::open(base)?,
+        limits,
+        profile,
+        policy,
+        &mut source_policy_check,
+    )
+    .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))?;
     if let Some(report) =
         export_if_external(&archive, output_dir, true, source_version).context("external base")?
     {
@@ -407,6 +435,7 @@ fn verify_loaded(
     diff: &TreeDiff,
     report: &LoadReport,
     external: bool,
+    policy: SourceOperationPolicy,
 ) -> std::result::Result<BTreeMap<String, String>, LoadError> {
     let scratch = Scratch(std::env::temp_dir().join(format!(
         "ibcmd-load-verify-{}-{}",
@@ -416,7 +445,7 @@ fn verify_loaded(
             .map(|d| d.as_nanos())
             .unwrap_or_default()
     )));
-    let exported = export_base(output, &scratch.0, source_version)
+    let exported = export_base_with_policy(output, &scratch.0, source_version, policy)
         .context("failed to export the loaded file")?;
     let in_scope = |path: &str| {
         path != CONFIG_DUMP_INFO
@@ -538,6 +567,22 @@ pub fn load_onto_base(
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> std::result::Result<LoadReport, LoadError> {
+    load_onto_base_with_policy(
+        edited,
+        base,
+        output,
+        source_version,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+pub(crate) fn load_onto_base_with_policy(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
+) -> std::result::Result<LoadReport, LoadError> {
     if index::update_interrupted(edited) {
         return Err(LoadError::Failed(anyhow::anyhow!(
             "an update of `{}` was interrupted: the tree mixes two files; export it again with \
@@ -572,7 +617,7 @@ pub fn load_onto_base(
             "index",
         )
     } else {
-        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version)?;
+        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version, policy)?;
         (diff, keys, base_versions, "full")
     };
     let plan = classify(&diff, &keys);
@@ -600,16 +645,25 @@ pub fn load_onto_base(
             external::load_external(edited, base, output, source_version, &diff, &mut report)?
                 .is_some();
         if !external {
-            compiled::load_compiled(edited, base, output, &diff, &keys, &mut report)?;
+            compiled::load_compiled(edited, base, output, &diff, &keys, &mut report, policy)?;
         }
         // A compile the file does not export back from is refused, the file
         // removed: the compiler does not write every property of every body
         // yet, and a load must never lose an edit or a neighbour quietly.
         // IBCMD_RS_LOAD_NO_VERIFY=1 keeps an unverified file, for diagnosing
         // what the compiler misses; never for real use.
-        let verify = std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
+        let verify = policy == SourceOperationPolicy::Source
+            || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
         if verify {
-            match verify_loaded(edited, output, source_version, &diff, &report, external) {
+            match verify_loaded(
+                edited,
+                output,
+                source_version,
+                &diff,
+                &report,
+                external,
+                policy,
+            ) {
                 Ok(keys) => compiled_keys = Some(keys),
                 Err(error) => {
                     let _ = fs::remove_file(output);
@@ -645,6 +699,7 @@ fn export_and_diff(
     base: &Path,
     edited: &Path,
     source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
 ) -> std::result::Result<(TreeDiff, BTreeMap<String, String>, BTreeMap<String, String>), LoadError>
 {
     let scratch = Scratch(std::env::temp_dir().join(format!(
@@ -656,7 +711,7 @@ fn export_and_diff(
             .unwrap_or_default()
     )));
     let result = (|| {
-        let report = export_base(base, &scratch, source_version)?;
+        let report = export_base_with_policy(base, &scratch, source_version, policy)?;
         let diff = diff_trees(&scratch, edited)?;
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still

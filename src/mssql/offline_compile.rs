@@ -10,6 +10,7 @@
 //! it has not got is compiled against no base row and fails, naming it.
 
 use super::*;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 
 /// The name the prefetched rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
@@ -39,20 +40,35 @@ pub fn compile_source_rows_offline(
     prefixes: &[String],
     fresh: &[String],
 ) -> Result<CompiledContainerRows> {
-    compile_source_rows_offline_inner(source_root, base, prefixes, fresh, None)
+    compile_source_rows_offline_inner(
+        source_root,
+        base,
+        prefixes,
+        fresh,
+        None,
+        StageResources::bounded(),
+    )
 }
 
 /// For an overlay, the exact edited files additionally delimit the separate
 /// EDS graph descriptors. A selected table need not recompile its unchanged
 /// sibling cubes or dimension tables, which may hold independent layouts.
-pub(crate) fn compile_source_rows_offline_for_edits(
+pub(crate) fn compile_source_rows_offline_for_edits_with_policy(
     source_root: &Path,
     base: std::collections::HashMap<String, Vec<u8>>,
     prefixes: &[String],
     fresh: &[String],
     edits: &std::collections::BTreeSet<String>,
+    policy: SourceOperationPolicy,
 ) -> Result<CompiledContainerRows> {
-    compile_source_rows_offline_inner(source_root, base, prefixes, fresh, Some(edits))
+    compile_source_rows_offline_inner(
+        source_root,
+        base,
+        prefixes,
+        fresh,
+        Some(edits),
+        StageResources::for_operation(policy),
+    )
 }
 
 fn selected_eds_descriptor(
@@ -84,18 +100,45 @@ fn compile_source_rows_offline_inner(
     prefixes: &[String],
     fresh: &[String],
     edits: Option<&std::collections::BTreeSet<String>>,
+    resources: StageResources<'_>,
 ) -> Result<CompiledContainerRows> {
+    resources.check()?;
     let has_versions = base.contains_key("versions");
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
-    let base_rows_for_structure = base
-        .iter()
-        .filter(|(key, _)| !key.contains('.'))
-        .filter_map(|(key, packed)| {
-            let plain = crate::module_blob::inflate_raw(packed).ok()?;
-            Some((key.clone(), String::from_utf8(plain).ok()?))
-        })
-        .collect::<std::collections::HashMap<_, _>>();
+    let mut base_rows_for_structure = std::collections::HashMap::new();
+    if resources.is_source() {
+        base_rows_for_structure
+            .try_reserve(base.len())
+            .map_err(|error| {
+                super::stage_resources::allocation("offline descriptor index", error)
+            })?;
+    }
+    for (key, packed) in base.iter().filter(|(key, _)| !key.contains('.')) {
+        resources.check()?;
+        let plain = if resources.is_source() {
+            use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+            let mut decoder = PayloadDecoder::with_policy(
+                ibcmd_core::limits::ResourceLimits::for_input_bytes(packed.len() as u64),
+                resources.policy,
+            );
+            decoder
+                .decode_with_check(PayloadEncoding::RawDeflate, packed, &mut || {
+                    resources.check()
+                })
+                .map(|decoded| decoded.into_bytes())
+                .map_err(anyhow::Error::new)
+        } else {
+            crate::module_blob::inflate_raw(packed)
+        };
+        // Binary non-descriptors do not participate in the structure index.
+        // In Source operation a resource refusal cannot be hidden as absence.
+        if let Ok(plain) = resources.classify(plain)?
+            && let Ok(text) = String::from_utf8(plain)
+        {
+            base_rows_for_structure.insert(key.clone(), text);
+        }
+    }
     let base = base
         .into_iter()
         .map(|(name, packed)| (name, std::sync::Arc::new(packed)))
@@ -144,8 +187,9 @@ fn compile_source_rows_offline_inner(
         if fresh.contains(&relative(xml)) {
             return Ok(false);
         }
-        let bytes =
-            fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
+        let bytes = resources
+            .read(xml)
+            .with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
         let metadata = crate::metadata_model::xml::MetadataXml::parse(&bytes)?;
         let adopted = metadata
@@ -195,7 +239,7 @@ fn compile_source_rows_offline_inner(
                 let context = child_context
                     .get_or_init(|| {
                         let build = || -> Result<crate::metadata_model::export::ExportContext> {
-                            let root = fs::read(source_root.join("Configuration.xml"))?;
+                            let root = resources.read(&source_root.join("Configuration.xml"))?;
                             let version = source_xml_version_from_bytes(&root)?
                                 .context("Configuration.xml declares no source version")?;
                             crate::metadata_model::export::ExportContext::from_source(
@@ -261,14 +305,30 @@ fn compile_source_rows_offline_inner(
         metadata_xmls
             .par_iter()
             .map(|xml| {
-                prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                prepare_metadata_object_stage_with_resources(
+                    sql,
+                    OFFLINE_DATABASE,
+                    xml.clone(),
+                    Some(&source),
+                    None,
+                    resources,
+                )
             })
             .collect::<Result<Vec<_>>>()
     })??;
     let common_modules = parallel::install(|| {
         common_module_xmls
             .par_iter()
-            .map(|xml| prepare_common_module_object_stage(sql, OFFLINE_DATABASE, xml.clone(), None))
+            .map(|xml| {
+                prepare_common_module_object_stage_with_resources(
+                    sql,
+                    OFFLINE_DATABASE,
+                    xml.clone(),
+                    None,
+                    None,
+                    resources,
+                )
+            })
             .collect::<Result<Vec<_>>>()
     })??;
     ensure_unique_source_stage_ids(&metadata_objects, &common_modules)?;
@@ -276,7 +336,7 @@ fn compile_source_rows_offline_inner(
     let child_xmls = metadata_xmls
         .iter()
         .map(|path| {
-            let xml = crate::metadata_model::xml::MetadataXml::parse(&fs::read(path)?)?;
+            let xml = crate::metadata_model::xml::MetadataXml::parse(&resources.read(path)?)?;
             let id = xml
                 .object()?
                 .attr("uuid")
@@ -286,24 +346,35 @@ fn compile_source_rows_offline_inner(
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let mut rows = Vec::new();
-    for object in &metadata_objects {
+    for object in metadata_objects {
         let descriptor =
             patch_child_headers(child_xmls.get(&object.object_id), &object.metadata_blob)?;
-        rows.push((object.object_id.clone(), descriptor));
-        for body in &object.body_rows {
-            rows.push((body.body_id.clone(), body.blob.clone()));
+        resources.reserve(&mut rows, 1, "offline compiled rows")?;
+        rows.push((object.object_id, descriptor));
+        resources.reserve(&mut rows, object.body_rows.len(), "offline compiled rows")?;
+        for body in object.body_rows {
+            rows.push((body.body_id, body.blob));
         }
     }
-    for module in &common_modules {
-        rows.push((module.module_id.clone(), module.metadata_blob.clone()));
+    for module in common_modules {
+        resources.reserve(
+            &mut rows,
+            1 + usize::from(module.has_module_body),
+            "offline compiled rows",
+        )?;
+        rows.push((module.module_id, module.metadata_blob));
         if module.has_module_body {
-            rows.push((module.module_body_id.clone(), module.module_blob.clone()));
+            rows.push((module.module_body_id, module.module_blob));
         }
     }
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
-        for object in super::empty_stage::prepare_empty_objects(source_root, &new_xmls)? {
+        for object in super::empty_stage::prepare_empty_objects_with_resources(
+            source_root,
+            &new_xmls,
+            resources,
+        )? {
             if let Some(failure) = object.failures.first() {
                 bail!(
                     "the new object {} cannot be compiled ({} {}): {}",
@@ -313,6 +384,7 @@ fn compile_source_rows_offline_inner(
                     failure.error
                 );
             }
+            resources.reserve(&mut rows, object.rows.len(), "offline compiled rows")?;
             rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
         }
     }

@@ -22,11 +22,20 @@ impl<'a> StageResources<'a> {
         }
     }
 
-    #[cfg(not(feature = "platform-oracle"))]
     pub fn source(check: &'a (dyn Fn() -> Result<(), StorageBuildError> + Sync)) -> Self {
         Self {
             policy: SourceOperationPolicy::Source,
             check,
+        }
+    }
+
+    pub fn for_operation(policy: SourceOperationPolicy) -> StageResources<'static> {
+        match policy {
+            SourceOperationPolicy::Bounded => StageResources::bounded(),
+            SourceOperationPolicy::Source => StageResources::source(&|| {
+                crate::cancel::check()
+                    .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+            }),
         }
     }
 

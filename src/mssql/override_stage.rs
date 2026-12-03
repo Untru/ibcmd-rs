@@ -34,8 +34,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::empty_stage::{
-    EmptyStageContext, EmptyStageObject, catch, descriptor_xmls_of, map_heaviest_first,
-    prepare_empty_object, read_descriptor_xmls,
+    EmptyStageContext, EmptyStageObject, catch, descriptor_xmls_of,
+    map_heaviest_first_with_resources, prepare_empty_object_with_resources,
+    read_descriptor_xmls_with_resources,
 };
 use super::patch_refusal::ObjectFailure;
 use super::stage_guard::{in_scope, normalize_prefix};
@@ -185,7 +186,9 @@ pub(super) fn build(
     plan: &Plan,
     rebuild: &[PathBuf],
     patched: &dyn Fn(&str) -> Option<Vec<u8>>,
+    resources: super::stage_resources::StageResources<'_>,
 ) -> Result<Built> {
+    resources.check()?;
     let mut built = Built::default();
     // Objects the target holds whose patch failed in a way a build fixes.
     let rebuilt = rebuild
@@ -199,7 +202,7 @@ pub(super) fn build(
     let root = tree.root;
     let walked = source_listing::walk(root);
     let descriptor_paths = descriptor_xmls_of(root, &walked.files);
-    let files = read_descriptor_xmls(&descriptor_paths)?;
+    let files = read_descriptor_xmls_with_resources(&descriptor_paths, resources)?;
     let version = tree.version;
     let context = EmptyStageContext::for_objects(root, version, &files, walked.listing)?;
     drop(files);
@@ -212,11 +215,16 @@ pub(super) fn build(
         .iter()
         .map(|(_, relative)| at(root, relative))
         .collect::<Vec<_>>();
-    let compiled = map_heaviest_first(root, &paths, |path| compile_descriptor_row(&context, path))?;
+    let compiled = map_heaviest_first_with_resources(
+        root,
+        &paths,
+        |path| compile_descriptor_row(&context, path),
+        resources,
+    )?;
     for ((id, relative), compiled) in plan.changed.iter().zip(compiled) {
         // A descriptor the compiler cannot write stays as it is: the guard
         // compares the state with the tree either way.
-        let Ok((compiled_id, kind, mut plain)) = compiled else {
+        let Ok((compiled_id, kind, mut plain)) = resources.classify(compiled)? else {
             continue;
         };
         if compiled_id != *id {
@@ -240,7 +248,7 @@ pub(super) fn build(
             continue;
         }
         if staged.is_some() {
-            let blob = deflate_raw(&plain)?;
+            let blob = resources.deflate(&plain)?;
             built.descriptors.insert(
                 id.clone(),
                 DescriptorRow {
@@ -265,11 +273,14 @@ pub(super) fn build(
         .iter()
         .map(|(relative, _)| at(root, relative))
         .collect::<Vec<_>>();
-    let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_empty_object(&context, path, true)
-    })?;
+    let objects = map_heaviest_first_with_resources(
+        root,
+        &paths,
+        |path| prepare_empty_object_with_resources(&context, path, true, resources),
+        resources,
+    )?;
     for ((relative, reason), object) in whole.iter().zip(objects) {
-        match into_prepared(root, object) {
+        match into_prepared(root, object?) {
             Ok(prepared) => {
                 if *reason == "new" {
                     built.new_ids.insert(prepared.object_id.clone());
@@ -715,6 +726,7 @@ mod tests {
             plan,
             &[],
             patched,
+            super::super::stage_resources::StageResources::bounded(),
         )
         .unwrap()
     }

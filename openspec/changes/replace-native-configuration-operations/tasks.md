@@ -196,6 +196,9 @@ and `verify-change` / `review-change` to each integrated increment.
   passes eight exact retained-stage controls plus both previously refused
   original XML appended-field cycles. Expanded SQL replay and other existing
   metadata mutations remain open.
+  Typed EDT remains RED on both exact profiles at nested Cube membership;
+  the installed model and writer rules and exact pending vendor adaptation
+  scope are recorded in [nested EDT writer evidence](evidence/nested-eds-edt-writer-scope-20261203.md).
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.

@@ -123,7 +123,7 @@ pub use stage_guard::{StageRefused, StageVerification};
 pub use empty_stage::{
     EmptyStageAuditOptions, EmptyStageAuditReport, audit_empty_stage, empty_stage_summary,
 };
-pub(crate) use offline_compile::compile_source_rows_offline_for_edits;
+pub(crate) use offline_compile::compile_source_rows_offline_for_edits_with_policy;
 pub use offline_compile::{
     CompiledContainerRows, compile_source_rows_offline, pack_module_text, skipped_bodies,
 };
@@ -3950,6 +3950,19 @@ fn stage_source_objects_patch(
         ));
     }
     stage_timing::reset_from_env();
+    // The public full main-configuration import passes a bound target snapshot.
+    // Selected-file/prefix and explicit diagnostic stages keep compatibility.
+    let policy = if !cfg!(feature = "platform-oracle")
+        && snapshot.is_some()
+        && selection.is_none()
+        && args.path_prefix.is_empty()
+    {
+        ibcmd_core::source_policy::SourceOperationPolicy::Source
+    } else {
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded
+    };
+    let resources = StageResources::for_operation(policy);
+    resources.check()?;
 
     // A partial import of files also scans the files themselves: the guard
     // compares them, and nothing else, with the staged state.
@@ -4109,12 +4122,13 @@ fn stage_source_objects_patch(
             metadata_xmls
                 .par_iter()
                 .map(|xml| {
-                    prepare_metadata_object_stage_for_files(
+                    prepare_metadata_object_stage_with_resources(
                         &sql,
                         &args.database,
                         xml.clone(),
                         Some(&source),
                         selection.map(|selection| (args.source_root.as_path(), selection)),
+                        resources,
                     )
                     .map_err(|error| patch_refusal::ObjectFailure {
                         xml: xml.clone(),
@@ -4130,12 +4144,13 @@ fn stage_source_objects_patch(
             common_module_xmls
                 .par_iter()
                 .map(|xml| {
-                    prepare_common_module_object_stage_with_source(
+                    prepare_common_module_object_stage_with_resources(
                         &sql,
                         &args.database,
                         xml.clone(),
                         None,
                         Some(&source),
+                        resources,
                     )
                     .map_err(|error| patch_refusal::ObjectFailure {
                         xml: xml.clone(),
@@ -4156,6 +4171,15 @@ fn stage_source_objects_patch(
         }
         // A failure a build from the tree fixes (predefined items the target's row
         // does not hold) is not a refusal: the object is built whole instead.
+        resources.check()?;
+        if resources.is_source()
+            && failures.iter().any(|failure| {
+                crate::resource_diagnostics::source_resource_failure(failure.error.as_ref())
+                    .is_some()
+            })
+        {
+            return Err(patch_refusal::refusal(&args.source_root, failures));
+        }
         let (fixable, mut failures): (Vec<_>, Vec<_>) = failures
             .into_iter()
             .partition(|failure| can_build && override_stage::is_buildable(&failure.error));
@@ -4187,6 +4211,7 @@ fn stage_source_objects_patch(
                     &plan,
                     &rebuild,
                     &patched,
+                    resources,
                 )
             })?
         } else {
@@ -5292,16 +5317,35 @@ fn prepare_metadata_object_stage_for_files(
     source: Option<&MetadataSourceContext>,
     selection: Option<(&Path, &files_stage::FilesSelection)>,
 ) -> Result<PreparedMetadataObjectStage> {
-    let xml = read_stage_source(source, &xml_path)
+    prepare_metadata_object_stage_with_resources(
+        sql,
+        database,
+        xml_path,
+        source,
+        selection,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_metadata_object_stage_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: PathBuf,
+    source: Option<&MetadataSourceContext>,
+    selection: Option<(&Path, &files_stage::FilesSelection)>,
+    resources: StageResources<'_>,
+) -> Result<PreparedMetadataObjectStage> {
+    let xml = read_stage_source_with_resources(source, &xml_path, resources)
         .with_context(|| format!("failed to read XML {}", xml_path.display()))?;
     let axes = mssql_compile_axes_from_metadata_xml(&xml)?;
     let properties = parse_simple_metadata_xml_properties(&xml)?;
     let object_id = properties.uuid.clone();
-    let dependency = compile_mssql_source(
+    let dependency = compile_mssql_source_with_resources(
         &axes,
         &object_id,
         &xml_path.to_string_lossy(),
         SourcePayload::MetadataXml { xml: &xml },
+        resources,
     )?;
     let required = required_base_key(&dependency, "metadata XML")?;
     let base_metadata_blob = fetch_config_blob(sql, database, required.as_str())?;
@@ -5354,7 +5398,7 @@ fn prepare_metadata_object_stage_for_files(
             )?
         }
     } else {
-        prepare_metadata_body_rows(
+        prepare_metadata_body_rows_with_resources(
             sql,
             database,
             &xml_path,
@@ -5362,6 +5406,7 @@ fn prepare_metadata_object_stage_for_files(
             &packed_metadata.properties,
             source,
             &axes,
+            resources,
         )?
     };
 
@@ -5466,6 +5511,7 @@ impl MetadataBodyFamily {
     }
 }
 
+#[cfg(test)]
 fn prepare_metadata_body_rows(
     sql: &SqlExec,
     database: &str,
@@ -5475,13 +5521,38 @@ fn prepare_metadata_body_rows(
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_metadata_body_rows_with_resources(
+        sql,
+        database,
+        xml_path,
+        xml,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_metadata_body_rows_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     let mut rows = Vec::new();
     for family in MetadataBodyFamily::ALL {
-        let family_rows = prepare_metadata_body_family(
-            family, sql, database, xml_path, xml, properties, source, axes,
-        );
+        let family_rows = resources.classify(prepare_metadata_body_family_with_resources(
+            family, sql, database, xml_path, xml, properties, source, axes, resources,
+        ))?;
         match family_rows {
-            Ok(family_rows) => rows.extend(family_rows),
+            Ok(family_rows) => {
+                resources.reserve(&mut rows, family_rows.len(), "staged metadata body rows")?;
+                rows.extend(family_rows);
+            }
             // An offline compile (`cf load`) takes only the rows of the files
             // the tree edited: a body it could not compile is kept from the
             // base, and one the edit needed is missed by name there.
@@ -5496,29 +5567,6 @@ fn prepare_metadata_body_rows(
         }
     }
     Ok(rows)
-}
-
-fn prepare_metadata_body_family(
-    family: MetadataBodyFamily,
-    sql: &SqlExec,
-    database: &str,
-    xml_path: &Path,
-    xml: &[u8],
-    properties: &SimpleMetadataXmlProperties,
-    source: Option<&MetadataSourceContext>,
-    axes: &CompileAxes,
-) -> Result<Vec<PreparedMetadataBodyStage>> {
-    prepare_metadata_body_family_with_resources(
-        family,
-        sql,
-        database,
-        xml_path,
-        xml,
-        properties,
-        source,
-        axes,
-        StageResources::bounded(),
-    )
 }
 
 fn prepare_metadata_body_family_with_resources(
@@ -8089,7 +8137,25 @@ fn prepare_common_module_object_stage_with_source(
     text_path: Option<PathBuf>,
     source: Option<&MetadataSourceContext>,
 ) -> Result<PreparedCommonModuleObjectStage> {
-    let xml = read_stage_source(source, &xml_path)
+    prepare_common_module_object_stage_with_resources(
+        sql,
+        database,
+        xml_path,
+        text_path,
+        source,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_common_module_object_stage_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: PathBuf,
+    text_path: Option<PathBuf>,
+    source: Option<&MetadataSourceContext>,
+    resources: StageResources<'_>,
+) -> Result<PreparedCommonModuleObjectStage> {
+    let xml = read_stage_source_with_resources(source, &xml_path, resources)
         .with_context(|| format!("failed to read XML {}", xml_path.display()))?;
     let axes = mssql_compile_axes_from_metadata_xml(&xml)?;
     let properties = parse_common_module_xml_properties(&xml)?;
@@ -8102,19 +8168,25 @@ fn prepare_common_module_object_stage_with_source(
         },
     };
 
-    let dependency = compile_mssql_source(
+    let dependency = compile_mssql_source_with_resources(
         &axes,
         &module_id,
         &xml_path.to_string_lossy(),
         SourcePayload::CommonModuleMetadataXml { xml: &xml },
+        resources,
     )?;
     let required = required_base_key(&dependency, "CommonModule metadata XML")?;
     let base_metadata_blob = fetch_config_blob(sql, database, required.as_str())?;
     let packed_metadata = pack_common_module_metadata_blob_from_xml(&base_metadata_blob, &xml)?;
     let module_body_id = format!("{module_id}.0");
     let (text_bytes, module_blob, module_blob_sha256) = if has_module_body {
-        let packed_module =
-            pack_module_body_source_with_source(&text_path, &module_body_id, &axes, source)?;
+        let packed_module = pack_module_body_source_with_resources(
+            &text_path,
+            &module_body_id,
+            &axes,
+            source,
+            resources,
+        )?;
         (
             packed_module.text_bytes,
             packed_module.blob,
