@@ -13,6 +13,8 @@ pub mod configuration_root;
 pub mod configuration_v85_projection;
 pub mod dcs_parameter_names;
 pub mod defined_type;
+pub mod descriptor_values;
+pub mod event_subscription;
 pub mod extension_registry;
 pub mod extension_schema;
 pub mod external_artifact;
