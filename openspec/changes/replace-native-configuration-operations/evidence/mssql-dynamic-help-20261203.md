@@ -115,3 +115,7 @@ exclusive folding of this changed service alias, other dynamic body/metadata
 classes, registration or extension cases, and actual old/new client-session
 behavior on this Help cohort remain separate proofs. This is not a claim
 of unrestricted cumulative dynamic application.
+
+A subsequent independent compact proof of retained Help continuation and
+typed exclusive folding is recorded in
+[mssql-dynamic-help-continuation-20261203.md](mssql-dynamic-help-continuation-20261203.md).
