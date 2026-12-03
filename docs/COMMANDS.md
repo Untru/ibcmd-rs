@@ -75,7 +75,7 @@ Release workflow передаёт эти сведения после прове�
 |---|---|---|---|---|
 | `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF, измеренные `--apply`; `--restore` не поддержан |
 | `infobase config export` | Да | Да | Да | Основная конфигурация; полная выгрузка расширения только в измеренной области File/SQL; `--file`, `--archive`, `all-extensions` отклоняются |
-| `infobase config export info/status/objects` | Да | Да | Нет | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений |
+| `infobase config export info/status/objects` | Да | Да | Частично | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений; PostgreSQL требует окончательной проверки на настоящих базах |
 | `infobase config import` | Да | Да | Да | Основная конфигурация XML/EDT; запись SQL-расширения отдельно по точным профилям |
 | `infobase config import files` | Частично | Частично | Частично | Измеренные файлы и владельцы основной конфигурации; не редакторный API File |
 | `infobase config save` | Да | Да | Да | Основная конфигурация в CF, `--db` выбирает опубликованное состояние; сохранение расширения не поддержано |
@@ -1515,7 +1515,10 @@ Configuration's top-level children are included with `--recursive`.
 ConfigDumpInfo is not included. Output paths containing links/reparse points
 are rejected; unknown objects are resolved before any output files are written.
 Extensions and archives remain explicitly unsupported on these new commands.
-The native-query routes are supported for File and SQL Server only, not PostgreSQL.
+The main-query routes use the same writer for File, SQL Server and PostgreSQL.
+The PostgreSQL path holds access-share locks on Config and ConfigSave for one
+read-only snapshot; implicit version detection transfers that snapshot to the
+query. The complete native PostgreSQL acceptance matrix remains open in #817.
 Windows redirected stdout follows the active console code page (CP866/CP65001
 measured in #782); native `info` stdout may use CRCRLF while file output is
 UTF-8 with BOM. `info --out` accepts an existing directory despite the native

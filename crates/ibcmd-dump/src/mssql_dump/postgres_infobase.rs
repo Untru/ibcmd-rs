@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::offline_rows::OfflineRows;
 use crate::sql::postgres::{PgClient, PgConnection, PgTarget, decode_bytea};
@@ -88,7 +88,7 @@ pub(super) fn load_published(
 /// The configuration the database publishes, as offline rows; with
 /// `stored_only` its `config` table alone (`config save --db`).
 pub(crate) fn load(target: &PgTarget, stored_only: bool) -> Result<OfflineRows> {
-    Ok(load_snapshot(target, stored_only, false)?.0)
+    Ok(load_snapshot(target, stored_only)?.0)
 }
 
 /// Preserve the actual Config inventory for save's unfinished-operation gate,
@@ -97,14 +97,10 @@ pub(super) fn load_with_stored_names(
     target: &PgTarget,
     stored_only: bool,
 ) -> Result<(OfflineRows, BTreeSet<String>)> {
-    load_snapshot(target, stored_only, true)
+    load_snapshot(target, stored_only)
 }
 
-fn load_snapshot(
-    target: &PgTarget,
-    stored_only: bool,
-    lock_inputs: bool,
-) -> Result<(OfflineRows, BTreeSet<String>)> {
+fn load_snapshot(target: &PgTarget, stored_only: bool) -> Result<(OfflineRows, BTreeSet<String>)> {
     PgClient::new(target.clone()).with_session(|connection| {
         connection.query(
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
@@ -113,20 +109,7 @@ fn load_snapshot(
         // CONFIG, the CONFIGSAVE census and its lazy payload must belong to the
         // same database generation even when an import/apply commits meanwhile.
         let read = (|| {
-            // Lock all selected inputs before the first MVCC read. Repeatable
-            // read alone cannot protect a table first accessed after TRUNCATE.
-            if lock_inputs {
-                connection.query("SET LOCAL search_path=pg_catalog,public", &mut |_| Ok(()))?;
-                let tables = if stored_only {
-                    "public.config"
-                } else {
-                    "public.config, public.configsave"
-                };
-                connection.query(
-                    &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
-                    &mut |_| Ok(()),
-                )?;
-            }
+            protect_configuration_reads(connection, stored_only)?;
             read_published(connection, stored_only)
         })();
         match read {
@@ -140,6 +123,53 @@ fn load_snapshot(
             }
         }
     })
+}
+
+/// Shared admission for the main configuration readers. Called inside a
+/// read-only repeatable-read transaction, before its first MVCC read.
+/// Stored-only save neither reads nor locks ConfigSave.
+pub(super) fn protect_configuration_reads(
+    connection: &mut PgConnection,
+    stored_only: bool,
+) -> Result<()> {
+    connection.query("SET LOCAL search_path=pg_catalog,public", &mut |_| Ok(()))?;
+    connection.query("SET LOCAL row_security=off", &mut |_| Ok(()))?;
+    let (tables, count, oids) = if stored_only {
+        ("public.config", 1, "('public.config'::regclass)")
+    } else {
+        (
+            "public.config, public.configsave",
+            2,
+            "('public.config'::regclass,'public.configsave'::regclass)",
+        )
+    };
+    // A repeatable read alone cannot protect a table first accessed after a
+    // concurrent TRUNCATE. Hold the selected relations before inspecting them.
+    connection.query(
+        &format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"),
+        &mut |_| Ok(()),
+    )?;
+    let mut ordinary = None;
+    connection.query(
+        &format!("SELECT count(*)={count} AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN {oids} OR inhrelid IN {oids}) FROM pg_catalog.pg_class WHERE oid IN {oids} AND relkind='r' AND NOT relrowsecurity"),
+        &mut |row| {
+            ensure!(ordinary.is_none(), "configuration table admission returned more than one result");
+            let [Some(value)] = row.as_slice() else {
+                bail!("configuration table admission returned an invalid result");
+            };
+            ordinary = Some(match value.as_slice() {
+                [b't'] => true,
+                [b'f'] => false,
+                _ => bail!("configuration table admission returned an invalid boolean"),
+            });
+            Ok(())
+        },
+    )?;
+    ensure!(
+        ordinary == Some(true),
+        "configuration read requires ordinary, unfiltered main configuration tables"
+    );
+    Ok(())
 }
 
 fn read_published(
@@ -156,7 +186,7 @@ fn read_published(
     }
     let mut saved_names = BTreeSet::new();
     connection.query(
-        "SELECT DISTINCT filename::text FROM configsave",
+        "SELECT DISTINCT filename::text FROM ONLY public.configsave",
         &mut |row| {
             saved_names.insert(text(&row, 0)?);
             Ok(())
@@ -173,7 +203,9 @@ fn read_table(connection: &mut PgConnection, table: &str) -> Result<BTreeMap<Str
     let mut rows = Vec::new();
     connection
         .query(
-            &format!("SELECT filename::text, partno, encode(binarydata, 'hex') FROM {table}"),
+            &format!(
+                "SELECT filename::text, partno, encode(binarydata, 'hex') FROM ONLY public.{table}"
+            ),
             &mut |row| {
                 let name = text(&row, 0)?;
                 let part: u32 = text(&row, 1)?
@@ -326,11 +358,18 @@ mod tests {
     fn postgres_snapshot_transfer_keeps_one_database_transaction_and_same_rows() {
         let (ok, queries) = capture(false, false, true);
         assert!(ok);
-        assert_eq!(queries.len(), 5);
+        assert_eq!(queries.len(), 9);
         assert_eq!(
             queries.first().map(String::as_str),
             Some("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         );
+        assert_eq!(queries[1], "SET LOCAL search_path=pg_catalog,public");
+        assert_eq!(queries[2], "SET LOCAL row_security=off");
+        assert_eq!(
+            queries[3],
+            "LOCK TABLE public.config, public.configsave IN ACCESS SHARE MODE"
+        );
+        assert!(queries[4].starts_with("SELECT count(*)=2 AND NOT EXISTS"));
         assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
     }
 
@@ -372,6 +411,16 @@ mod tests {
         retain_snapshot: bool,
         save: bool,
     ) -> (bool, Vec<String>) {
+        capture_with_admission(stored_only, fail_config, retain_snapshot, save, true)
+    }
+
+    fn capture_with_admission(
+        stored_only: bool,
+        fail_config: bool,
+        retain_snapshot: bool,
+        save: bool,
+        admitted: bool,
+    ) -> (bool, Vec<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -398,14 +447,16 @@ mod tests {
                 assert_eq!(header[0], b'Q');
                 let query = String::from_utf8(body[..body.len() - 1].to_vec()).unwrap();
                 if query.starts_with("SELECT filename")
-                    && query.ends_with("FROM config")
+                    && query.ends_with("FROM ONLY public.config")
                     && fail_config
                 {
                     message(&mut stream, b'E', b"SERROR\0Msynthetic read failure\0\0");
                 } else {
-                    if query.starts_with("SELECT DISTINCT") {
+                    if query.starts_with("SELECT count(*)=") {
+                        data_row(&mut stream, &[if admitted { b"t" } else { b"f" }]);
+                    } else if query.starts_with("SELECT DISTINCT") {
                         data_row(&mut stream, &[b"versions"]);
-                    } else if query.ends_with("FROM configsave") {
+                    } else if query.ends_with("FROM ONLY public.configsave") {
                         // An invalid inventory still exercises the lazy payload read;
                         // publication safely falls back to the stored configuration.
                         data_row(&mut stream, &[b"versions", b"0", b"00"]);
@@ -446,11 +497,22 @@ mod tests {
             queries.first().map(String::as_str),
             Some("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         );
-        assert!(queries[1].ends_with("FROM config"));
-        assert_eq!(queries[2], "SELECT DISTINCT filename::text FROM configsave");
-        assert!(queries[3].ends_with("FROM configsave"));
+        assert_eq!(queries[1], "SET LOCAL search_path=pg_catalog,public");
+        assert_eq!(queries[2], "SET LOCAL row_security=off");
+        assert_eq!(
+            queries[3],
+            "LOCK TABLE public.config, public.configsave IN ACCESS SHARE MODE"
+        );
+        assert!(queries[4].starts_with("SELECT count(*)=2 AND NOT EXISTS"));
+        assert!(queries[4].contains("pg_catalog.pg_inherits"));
+        assert!(queries[5].ends_with("FROM ONLY public.config"));
+        assert_eq!(
+            queries[6],
+            "SELECT DISTINCT filename::text FROM ONLY public.configsave"
+        );
+        assert!(queries[7].ends_with("FROM ONLY public.configsave"));
         assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
-        assert_eq!(queries.len(), 5);
+        assert_eq!(queries.len(), 9);
     }
 
     #[test]
@@ -468,10 +530,19 @@ mod tests {
                 "LOCK TABLE public.config, public.configsave IN ACCESS SHARE MODE"
             };
             assert_eq!(queries[1], "SET LOCAL search_path=pg_catalog,public");
-            assert_eq!(queries[2], expected);
-            assert!(queries[3].ends_with("FROM config"));
+            assert_eq!(queries[2], "SET LOCAL row_security=off");
+            assert_eq!(queries[3], expected);
+            assert!(queries[4].starts_with(if stored_only {
+                "SELECT count(*)=1 AND NOT EXISTS"
+            } else {
+                "SELECT count(*)=2 AND NOT EXISTS"
+            }));
+            if stored_only {
+                assert!(!queries[4].contains("configsave"));
+            }
+            assert!(queries[5].ends_with("FROM ONLY public.config"));
             assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
-            assert_eq!(queries.len(), if stored_only { 5 } else { 7 });
+            assert_eq!(queries.len(), if stored_only { 7 } else { 9 });
         }
     }
 
@@ -491,7 +562,24 @@ mod tests {
             Some("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         );
         assert_eq!(queries.last().map(String::as_str), Some("COMMIT"));
-        assert_eq!(queries.len(), 3);
+        assert_eq!(queries[1], "SET LOCAL search_path=pg_catalog,public");
+        assert_eq!(queries[2], "SET LOCAL row_security=off");
+        assert_eq!(queries[3], "LOCK TABLE public.config IN ACCESS SHARE MODE");
+        assert!(queries[4].starts_with("SELECT count(*)=1 AND NOT EXISTS"));
+        assert!(!queries[4].contains("configsave"));
+        assert!(queries[5].ends_with("FROM ONLY public.config"));
+        assert_eq!(queries.len(), 7);
+    }
+
+    #[test]
+    fn postgres_rejects_nonordinary_selected_tables_before_reading_data() {
+        for stored_only in [false, true] {
+            let (ok, queries) = capture_with_admission(stored_only, false, false, true, false);
+            assert!(!ok);
+            assert_eq!(queries.len(), 6);
+            assert!(queries[4].starts_with("SELECT count(*)="));
+            assert_eq!(queries[5], "ROLLBACK");
+        }
     }
 
     #[test]

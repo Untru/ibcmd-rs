@@ -30,6 +30,11 @@
   and profile-specific positive/negative tests without backend changes.
 - [ ] 7. Inventory and implement remaining native command families and options;
   a recorded unsupported command remains open acceptance work.
+- [ ] 7-export-query-pg. Implement main `config export info/status/objects`
+  on PostgreSQL with one protected read-only generation and the existing
+  native output/selection contract. Prove route and snapshot ownership in
+  offline tests and compare native query bytes and unchanged physical state
+  on both PostgreSQL platform profiles before marking this item done.
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.

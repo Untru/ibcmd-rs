@@ -230,21 +230,7 @@ fn pg(target: &PgTarget) -> Result<(Vec<Part>, Vec<Part>)> {
             &mut |_| Ok(()),
         )?;
         let result = (|| {
-            connection.query("SET LOCAL search_path=pg_catalog,public", &mut |_| Ok(()))?;
-            connection.query("SET LOCAL row_security=off", &mut |_| Ok(()))?;
-            connection.query(
-                "LOCK TABLE public.config,public.configsave IN ACCESS SHARE MODE",
-                &mut |_| Ok(()),
-            )?;
-            let mut ordinary = false;
-            connection.query(
-                "SELECT count(*)=2 AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent IN ('public.config'::regclass,'public.configsave'::regclass) OR inhrelid IN ('public.config'::regclass,'public.configsave'::regclass)) FROM pg_class WHERE oid IN ('public.config'::regclass,'public.configsave'::regclass) AND relkind='r' AND NOT relrowsecurity",
-                &mut |row| {
-                    ordinary = row.first().and_then(Option::as_deref) == Some(b"t");
-                    Ok(())
-                },
-            )?;
-            ensure!(ordinary, "metadata check requires ordinary, unfiltered configuration tables");
+            super::postgres_infobase::protect_configuration_reads(connection, false)?;
             Ok((
                 pg_table(connection, "public.config")?,
                 pg_table(connection, "public.configsave")?,
