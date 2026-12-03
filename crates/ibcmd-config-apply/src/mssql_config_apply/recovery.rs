@@ -702,16 +702,20 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
              (`<name>_dynupdate_{generation}` in Config, `versions_dynupdate_{generation}`), `root` and\n\
              `version` were replaced in place and the DynamicallyUpdated markers rewritten. A pending-generation apply also\n\
              writes deleted_dynupdate_{generation} in Config and <uuid>_dynupdate_{generation}.si in Params.\n\
-             A measured first owner Help generation writes the sixteen Params service aliases without a deleted alias.\n\
              After confirmed COMMIT, to take it back while stopped: delete ONLY this generation's aliases in BOTH\n\
              Config and Params, and restore siVersions from params_replaced.tsv when it was saved,\n\
              put back `root` and `version` from config_replaced.tsv and the markers from special_rows.tsv,\n\
-             then MobileVersions.dat, the message numbers and the added registrations as below.\n\
-             When help_services_before.tsv is present, restore the complete bound service parts\n\
-             (Help master streams and any listed MobileVersions.dat header/payload)\n\
-             using help_services_restore.txt and this same rows.pack; do not substitute later reads.\n"
+             then MobileVersions.dat, the message numbers and the added registrations as below.\n"
         )
     });
+    let dynamic_note = if request.dynamic_generation.is_some()
+        && !request.help_service_rewrites.is_empty()
+    {
+        dynamic_note
+            + "\nA measured first owner Help generation writes the sixteen Params service aliases without a deleted alias.\nWhen help_services_before.tsv is present, restore the complete bound service parts\n(Help master streams and any listed MobileVersions.dat header/payload)\nusing help_services_restore.txt and this same rows.pack; do not substitute later reads.\n"
+    } else {
+        dynamic_note
+    };
     fs::write(
         request.dir.join("README.txt"),
         format!(
