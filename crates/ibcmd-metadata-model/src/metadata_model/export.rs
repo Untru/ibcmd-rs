@@ -58,26 +58,36 @@ enum TypeDefinition {
 }
 
 impl NameIndex {
+    /// Reverse a closed, descriptor-only source index without opening any
+    /// source paths. A closed descriptor inventory has no predefined-data
+    /// sidecars: their names remain unbound instead of being looked up in
+    /// an unrelated live tree.
+    pub fn from_closed_config_index(index: &ConfigIndex) -> Self {
+        let mut result = Self::from_index_bindings(index);
+        for generated in index.generated_types.values() {
+            if generated.category == "DefinedType"
+                && index
+                    .type_definitions
+                    .get(&generated.name)
+                    .is_some_and(|definition| {
+                        definition
+                            .children_named("Type")
+                            .any(|member| member.text.trim() == "xs:string")
+                    })
+            {
+                result.insert_string_type(&generated.type_id);
+            }
+        }
+        result
+    }
+
     /// The reverse of the load direction's index, plus the predefined items
     /// of every `Ext/Predefined.xml` of the tree.
     pub fn from_config_index(index: &ConfigIndex) -> Self {
-        let mut names = HashMap::with_capacity(index.objects.len() + index.children.len());
-        for (full_name, entry) in &index.objects {
-            names.insert(entry.uuid.clone(), full_name.clone());
-        }
-        for (full_name, uuid) in &index.children {
-            names
-                .entry(uuid.clone())
-                .or_insert_with(|| full_name.clone());
-        }
-        let mut types = HashMap::with_capacity(index.generated_types.len());
-        for generated in index.generated_types.values() {
-            types.insert(generated.type_id.clone(), generated.name.clone());
-        }
+        let mut result = Self::from_index_bindings(index);
         // A defined type over a string is answered by its own XML: an
         // attribute typed by it writes an empty string fill value as
         // `xs:string`, and the name index has to know which types those are.
-        let mut string_types = HashSet::new();
         for (full_name, entry) in &index.objects {
             if entry.kind.as_str() != "DefinedType" {
                 continue;
@@ -90,11 +100,10 @@ impl NameIndex {
             }
             for generated in index.generated_types.values() {
                 if generated.name == *full_name {
-                    string_types.insert(generated.type_id.to_ascii_lowercase());
+                    result.insert_string_type(&generated.type_id);
                 }
             }
         }
-        let mut predefined = HashMap::<String, Vec<(String, String)>>::new();
         for entry in index.objects.values() {
             if !matches!(
                 entry.kind.as_str(),
@@ -116,18 +125,36 @@ impl NameIndex {
                 let mut items = Vec::new();
                 collect_predefined(&root, &mut items);
                 for (uuid, name) in items {
-                    predefined
+                    result
+                        .predefined
                         .entry(uuid)
                         .or_default()
                         .push((entry.full_name.clone(), name));
                 }
             }
         }
+        result
+    }
+
+    fn from_index_bindings(index: &ConfigIndex) -> Self {
+        let mut names = HashMap::with_capacity(index.objects.len() + index.children.len());
+        for (full_name, entry) in &index.objects {
+            names.insert(entry.uuid.clone(), full_name.clone());
+        }
+        for (full_name, uuid) in &index.children {
+            names
+                .entry(uuid.clone())
+                .or_insert_with(|| full_name.clone());
+        }
+        let mut types = HashMap::with_capacity(index.generated_types.len());
+        for generated in index.generated_types.values() {
+            types.insert(generated.type_id.clone(), generated.name.clone());
+        }
         Self {
             names,
             types,
-            string_types,
-            predefined,
+            string_types: HashSet::new(),
+            predefined: HashMap::new(),
             type_definitions: index
                 .type_definitions
                 .iter()
@@ -822,6 +849,94 @@ mod tests {
     use super::values::{Owner, data_path_text};
     use super::*;
     use ibcmd_restructure::brace_list;
+
+    #[test]
+    fn closed_name_index_uses_captured_types_and_never_reopens_paths() {
+        use std::{path::PathBuf, sync::Arc};
+
+        struct TestTree(PathBuf);
+        impl Drop for TestTree {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tree = TestTree(
+            std::env::temp_dir().join(format!("ibcmd-closed-name-index-{}", uuid::Uuid::new_v4())),
+        );
+        let string_id = "451f7b5a-dd97-5bf1-acb6-5cf2b7baa7d2";
+        let number_id = "8b386d34-d09b-463a-89f7-d167d01e06be";
+        let defined = |name: &str, id: &str, value_id: &str, object_id: &str, ty: &str| {
+            format!(
+                r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><DefinedType uuid="{object_id}"><InternalInfo><xr:GeneratedType name="DefinedType.{name}" category="DefinedType"><xr:TypeId>{id}</xr:TypeId><xr:ValueId>{value_id}</xr:ValueId></xr:GeneratedType></InternalInfo><Properties><Name>{name}</Name><Type><v8:Type>{ty}</v8:Type></Type></Properties></DefinedType></MetaDataObject>"#
+            )
+        };
+        let string = defined(
+            "Text",
+            string_id,
+            "552ac0e6-68ef-55e0-b28e-b8843672ae6d",
+            "887e8d77-f363-5688-9fa1-d8338d900323",
+            "xs:string",
+        );
+        let number = defined(
+            "Number",
+            number_id,
+            "cb706c74-85c8-4d38-a23c-76dc360022e8",
+            "1bc10a8c-f5b1-487c-92a5-b4c2f6b5601c",
+            "xs:decimal",
+        );
+        let catalog_id = "b21704f3-6453-4e2f-a5ce-961efab26764";
+        let item_id = "7702bc18-0fab-4bc6-a0ea-a88854186f39";
+        let catalog = format!(
+            r#"<MetaDataObject><Catalog uuid="{catalog_id}"><Properties><Name>Items</Name></Properties></Catalog></MetaDataObject>"#
+        );
+        let text_path = tree.0.join("DefinedTypes/Text.xml");
+        let number_path = tree.0.join("DefinedTypes/Number.xml");
+        let catalog_path = tree.0.join("Catalogs/Items.xml");
+        let files = [
+            (text_path.clone(), Arc::new(string.into_bytes())),
+            (number_path, Arc::new(number.into_bytes())),
+            (catalog_path.clone(), Arc::new(catalog.into_bytes())),
+        ];
+        let context = DescriptorContext::with_closed_files(
+            &tree.0,
+            "2.20",
+            &files,
+            super::super::root::ConfigurationShape::V68,
+        )
+        .unwrap();
+
+        // A conflicting live file and an uncaptured predefined sidecar must
+        // not alter what a closed descriptor reconstruction knows.
+        fs::create_dir_all(text_path.parent().unwrap()).unwrap();
+        fs::write(&text_path, b"<not-the-captured-descriptor/>").unwrap();
+        let sidecar = catalog_path.with_extension("").join("Ext/Predefined.xml");
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        fs::write(
+            &sidecar,
+            format!(r#"<PredefinedData><Item id="{item_id}"><Name>FromDisk</Name></Item></PredefinedData>"#),
+        )
+        .unwrap();
+
+        let names = NameIndex::from_closed_config_index(&context.index);
+        assert!(
+            names.type_has_string(string_id),
+            "captured string type lost"
+        );
+        assert!(!names.type_has_string(number_id));
+        assert_eq!(names.type_name(string_id), Some("DefinedType.Text"));
+        assert_eq!(names.name(catalog_id), Some("Catalog.Items"));
+        assert_eq!(
+            names.type_definition("DefinedType.Text").unwrap()[0].text,
+            "xs:string"
+        );
+        assert_eq!(names.predefined(item_id), None, "uncaptured sidecar leaked");
+        assert_eq!(
+            NameIndex::from_config_index(&context.index).predefined(item_id),
+            Some("FromDisk"),
+            "the legacy tree-based constructor still reads its sidecars"
+        );
+    }
 
     #[test]
     fn child_projection_ignores_only_the_separate_header_patch() {
