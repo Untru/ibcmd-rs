@@ -29,6 +29,7 @@ pub(super) enum Mode {
     SharedPartialDoc,
     MixedQualifier,
     TwoAdditional,
+    MixedFixedNumber,
 }
 
 pub(super) fn extend_source(
@@ -45,7 +46,10 @@ pub(super) fn extend_source(
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native/DocumentJournals/CovTemplate.xml"));
     let mut xml = std::fs::read_to_string(fixture).unwrap();
     let reference = |name: &str| format!("<xr:Item xsi:type=\"xr:MDObjectRef\">{name}</xr:Item>");
-    if matches!(mode, Mode::Multiple | Mode::MixedQualifier) {
+    if matches!(
+        mode,
+        Mode::Multiple | Mode::MixedQualifier | Mode::MixedFixedNumber
+    ) {
         xml = xml.replace(
             "</RegisteredDocuments>",
             &format!(
@@ -56,6 +60,27 @@ pub(super) fn extend_source(
     }
     if mode == Mode::Empty {
         xml = xml.replace(&reference("Document.CovRecorder"), "");
+    }
+    if mode == Mode::MixedFixedNumber {
+        for name in ["CovTemplate", "CovRecorder"] {
+            let (_, bytes) = files
+                .iter_mut()
+                .find(|(path, _)| path == &source.join(format!("Documents/{name}.xml")))
+                .unwrap();
+            let original = String::from_utf8(bytes.as_ref().clone()).unwrap();
+            let mut modified = original.replace(
+                "<NumberAllowedLength>Variable</NumberAllowedLength>",
+                "<NumberAllowedLength>Fixed</NumberAllowedLength>",
+            );
+            if name == "CovRecorder" {
+                modified = modified.replace(
+                    "<NumberLength>9</NumberLength>",
+                    "<NumberLength>7</NumberLength>",
+                );
+            }
+            assert_ne!(modified, original);
+            *bytes = Arc::new(modified.into_bytes());
+        }
     }
     if matches!(
         mode,
@@ -251,6 +276,31 @@ fn input(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
             ..Default::default()
         },
     )
+}
+
+#[test]
+fn document_journal_number_domain_keeps_fixed_width_for_different_fixed_lengths() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let result = plan(
+            &input(profile, Mode::MixedFixedNumber),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let journal = result
+            .created_tables
+            .iter()
+            .find(|table| table.name.starts_with("_DocumentJournal"))
+            .unwrap();
+        let field = journal
+            .columns
+            .iter()
+            .find(|field| field.name == "_Number")
+            .unwrap();
+        assert_eq!(field.sql_type, ibcmd_restructure::schema::SqlType::NChar(9));
+    }
 }
 
 #[test]
