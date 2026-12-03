@@ -370,9 +370,10 @@ pub(super) fn build(
                 next,
                 names_after: names,
             };
-            for graph in external_graphs {
-                graph.allocate(&mut running)?;
-            }
+            super::nested_external_sources::allocate_in_native_order(
+                external_graphs,
+                &mut running,
+            )?;
             if has_external_parameters {
                 allocate_external_parameters(&mut running)?;
             }
@@ -650,9 +651,7 @@ pub(super) fn build(
         next,
         names_after: names,
     };
-    for graph in external_graphs {
-        graph.allocate(&mut running)?;
-    }
+    super::nested_external_sources::allocate_in_native_order(external_graphs, &mut running)?;
     // First application allocates all main tables, then completes each
     // owner's attributes and sections before entering the next owner. The
     // incremental creation allocator has a separate, retained contract.

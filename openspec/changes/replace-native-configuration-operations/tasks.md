@@ -35,6 +35,10 @@
   native output/selection contract. Prove route and snapshot ownership in
   offline tests and compare native query bytes and unchanged physical state
   on both PostgreSQL platform profiles before marking this item done.
+  [Final query replay](evidence/postgres-query-eds-ownership-20261203.md):
+  107/108 matching controls, including all explicitly selected runtimes.
+  The truly empty implicit 85 runtime dialect difference remains recorded;
+  synthetic Configuration/Language selections are not yet proven.
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.
@@ -160,6 +164,10 @@ and `verify-change` / `review-change` to each integrated increment.
   design](design-external-data-source-children.md); implement reversible
   native-compatible root, table, cube, dimension-table and inline member
   records, identity/reference validation and native-free backend acceptance.
+  [Multiple native EDS owners](evidence/initial-multiple-nested-eds-owners-20261203.md):
+  complete DBNames, NamesTables, XDTO and 12 owner streams on both profiles
+  match in the permanent initial planner test; the corrected live replay
+  and existing-state mutation evidence remain open.
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.

@@ -340,6 +340,221 @@ fn initial_external_source_inline_function_enters_complete_native_registry() {
 }
 
 #[test]
+fn initial_multiple_nested_eds_owners_match_native_virtual_names_and_xdto_order() {
+    use ibcmd_cf::archive::decode_packed_archive;
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_restructure::schema::external_data_source_layout as eds;
+    use sha2::{Digest, Sha256};
+
+    // Independently read from both native applied compact 12-root generated
+    // fixtures. These are hashes of complete inflated native payloads, not
+    // expectations regenerated from the candidate or one selected owner.
+    let expected = [
+        (
+            "173b7ced-d145-587e-a3a6-766d81d49a1d",
+            "b12e2585c39dcd769123aa1de1b8ebfc88c5d08085f41a255c9ab0fb5b9eaebd",
+        ),
+        (
+            "2043c013-d295-54bd-8785-8f03702d6303",
+            "9b57aca2ad68950ce098e63ce8bb9286c69eb717a60bff06aaea2c98adfc5384",
+        ),
+        (
+            "390f35ed-1c5d-5dc6-bb49-f7740c2e14ca",
+            "d3870d2bbb404e64d44947a2901453eefed08752d7e1802a4db9261060f13384",
+        ),
+        (
+            "4532ee07-c38f-5b9e-b764-4b3a4e91b0b3",
+            "e9e1de84a67b9d2ccaad2ce1b4760d99c2e6a3f2ce353b2b51e711a68edd3be8",
+        ),
+        (
+            "499a2129-4d7a-51d5-81cf-b3f35b2384f6",
+            "a8578f9b32d6d4d4b21867cf4f48edfc0584520a9b8a8804b54998e32df135bb",
+        ),
+        (
+            "4bc2ce05-90ae-575b-9caf-69915ad44919",
+            "74ca2c4b6def78fa88d32c2819d112fd904c7cbde03b0f07b5b6e9be261649b2",
+        ),
+        (
+            "4daf4319-4a25-5af8-b627-05d1bb5490e2",
+            "5e3659de54c08fb7c29d9636552d4d514e647d12f686ea1932163074b668b109",
+        ),
+        (
+            "62940837-c6a6-5c4a-b459-895b20498111",
+            "65167c470bbfede3b8afe5541c38a1f683e9f98a09a9884486399352e4c760eb",
+        ),
+        (
+            "9640d356-13fd-57fe-a570-8eb0a150ab3e",
+            "ffb94b0153ad2c63ebd8c0a05ac6c948211337d13fac7059ab9424a25755fd8a",
+        ),
+        (
+            "9a212fac-66b2-5cc7-adb9-7342021abb9f",
+            "053d9f9df5e0f687ea3b064dc20491b5541aba8204c688d6d70bf75772c326b8",
+        ),
+        (
+            "a50913ca-5295-58c2-ab20-ce21a1123123",
+            "5335e4a2f06e7b6533badac14c11249a3a7b0260ef2cac9fe7905c53f0d38547",
+        ),
+        (
+            "aec490cd-e283-58f4-817b-202c949beef1",
+            "446522e804d33470b01e65cbe1c714917e5d223def3aca740c8bddfb5f7da03d",
+        ),
+    ];
+    // Native empty File infobases on both measured profiles already have
+    // these 52 service names. Preserve their actual prefix so the assertion
+    // covers the complete DBNames payload, not just the appended EDS range.
+    let core = ibcmd_restructure::names::DbNames {
+        max: 52,
+        entries: [
+            "DbSegments",
+            "DbSegmentsItems",
+            "WebSocketClients",
+            "ExtensionsRestruct",
+            "ExtensionsRestructNGS",
+            "ExtensionsInfo",
+            "ExtensionsInfoNGS",
+            "SystemSettings",
+            "CommonSettings",
+            "RepSettings",
+            "RepVarSettings",
+            "FrmDtSettings",
+            "DynListSettings",
+            "ErrorProcessingSettings",
+            "URLExternalData",
+            "InternalSettings",
+            "DefaultSystemSettings",
+            "DefaultInternalSettings",
+            "DbCopiesInfoBaseUse",
+            "DbCopiesUpdateTableStat",
+            "DbCopiesUpdateStat",
+            "DbCopies",
+            "DbCopiesSettings",
+            "DbCopiesTrLogs",
+            "DbCopiesTrTables",
+            "DbCopiesUpdates",
+            "DbCopiesTablesStates",
+            "DbCopiesInitialLast",
+            "DbCopiesTrChanges",
+            "DbCopiesTrChObj",
+            "MobileClientDataExchange",
+            "Bots",
+            "DataHistoryQueue0",
+            "DataHistoryVersions",
+            "DataHistoryLatestVersions",
+            "DataHistoryMetadata",
+            "DataHistorySettings",
+            "DataHistoryAfterWriteQueue",
+            "RefOpt",
+            "ChrcOpt",
+            "AccOpt",
+            "CKindsOpt",
+            "UsersWorkHistory",
+            "ODataSettings",
+            "STTSettings",
+            "STTGrammar",
+            "STTGrammarChecksum",
+            "STTModels",
+            "STTModelsDesc",
+            "Descr",
+            "Acoustic",
+            "LangModel",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| ibcmd_restructure::names::NameEntry {
+            uuid: Uuid::nil().to_string(),
+            kind: kind.to_owned(),
+            number: index as u64 + 1,
+        })
+        .collect(),
+    };
+    let digest = |packed: &[u8]| format!("{:x}", Sha256::digest(inflate(packed).unwrap()));
+    for (profile, build) in [
+        (BootstrapProfile::Platform83, "8.3.27.2214"),
+        (BootstrapProfile::Platform85, "8.5.1.1529"),
+    ] {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage")
+            .join(build)
+            .join("corpus-nested-external-data-source/configuration.cf.b64");
+        let cf =
+            ibcmd_1c_text::decode_base64_mime_lenient(&std::fs::read_to_string(fixture).unwrap())
+                .unwrap();
+        let archive = decode_packed_archive(
+            std::io::Cursor::new(&cf),
+            ResourceLimits::for_input_bytes(cf.len() as u64),
+            StorageProfileId::parse("storage:test").unwrap(),
+        )
+        .unwrap();
+        let mut staged_rows = archive
+            .entries()
+            .iter()
+            .map(|entry| (entry.name().to_owned(), entry.payload().to_vec()))
+            .collect::<BTreeMap<_, _>>();
+        // Use the independently stored descriptor rows; a real first load
+        // allocates a fresh configuration generation over that inventory.
+        staged_rows.remove("versions");
+        let names = staged_rows.keys().cloned().collect::<Vec<_>>();
+        staged_rows.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        );
+        let input = BootstrapInput {
+            active_rows: BTreeMap::new(),
+            staged_rows,
+            params: BTreeMap::from([("DBNames".into(), core.to_row().unwrap())]),
+            files: BTreeMap::new(),
+            schema: b"\xef\xbb\xbf{0,\r\n{0}\r\n}".to_vec(),
+        };
+        let actual = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let mut mismatches = Vec::new();
+        for (name, hash) in [
+            (
+                "DBNames",
+                "db13e13af41d3dccb7ff6c2a0de26c79aed9eac21a481b4d66b3909fca6e1851",
+            ),
+            (
+                rows::NAMES_TABLES,
+                "e94f5691cdfcc00597b762764426921da090ab56840dcc81eb1ac91407e1e892",
+            ),
+            (
+                rows::XDTO,
+                "4d626865d815326c34f28776f8cd4ade31a65775b06d18e342e490960b10fdfc",
+            ),
+        ] {
+            let row = actual
+                .params
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .unwrap();
+            if digest(&row.bytes) != hash {
+                mismatches.push(name.to_owned());
+            }
+        }
+        let owners = actual
+            .files
+            .iter()
+            .filter(|row| row.name.starts_with(eds::FILE_OWNER_PREFIX))
+            .collect::<Vec<_>>();
+        assert_eq!(owners.len(), expected.len());
+        for (owner, hash) in expected {
+            let key = format!("{}{owner}_{}", eds::FILE_OWNER_PREFIX, Uuid::nil());
+            let row = owners.iter().find(|r| r.name == key).unwrap();
+            if digest(&row.bytes) != hash {
+                mismatches.push(key);
+            }
+        }
+        assert!(mismatches.is_empty(), "{profile:?}: {mismatches:?}");
+    }
+}
+
+#[test]
 fn initial_nested_external_source_matches_native_virtual_relations_and_cache_shapes() {
     use ibcmd_restructure::schema::{
         external_data_source_child_layout as eds, external_data_source_layout as e,

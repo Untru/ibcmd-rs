@@ -451,7 +451,7 @@ impl Graph {
     pub(super) fn allocation_count(&self) -> usize {
         self.nodes().len() - 1
     }
-    pub(super) fn allocate(&self, running: &mut Running) -> Result<()> {
+    fn allocate(&self, running: &mut Running) -> Result<()> {
         for n in &self.root.children {
             for d in &n.children {
                 running.allocate(&d.descriptor.header.uuid, root::VIRTUAL_TABLE_KIND)?;
@@ -499,6 +499,33 @@ impl Graph {
             .map(|n| &n.descriptor)
             .find(|d| d.ref_id().ok() == Some(id))
     }
+}
+
+/// Native first publication assigns the EDBT number range by ascending
+/// external-source owner UUID, independently of Configuration.ChildObjects
+/// order. Within each owner preserve the measured table order and the
+/// dimension-table-before-cube allocation in `Graph::allocate`.
+pub(super) fn allocate_in_native_order(graphs: &[Graph], running: &mut Running) -> Result<()> {
+    let mut ordered = Vec::new();
+    ordered.try_reserve_exact(graphs.len())?;
+    for graph in graphs {
+        let owner = uuid::Uuid::parse_str(&graph.root.descriptor.header.uuid)
+            .context("EDS allocation owner identity")?;
+        ensure!(!owner.is_nil(), "nil EDS allocation owner");
+        ordered.push((owner, graph));
+    }
+    ordered.sort_unstable_by_key(|(owner, _)| *owner);
+    ensure!(
+        ordered
+            .iter()
+            .zip(ordered.iter().skip(1))
+            .all(|((left, _), (right, _))| left != right),
+        "duplicate EDS allocation owner"
+    );
+    for (_, graph) in ordered {
+        graph.allocate(running)?;
+    }
+    Ok(())
 }
 
 pub(super) fn append_types(graphs: &[Graph], sections: &mut Vec<Section>) -> Result<()> {
@@ -902,6 +929,9 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
             }
         }
     }
+    // Native XDTO emits every dimension-table Ref/Object group after the
+    // Table groups and before *any* Cube Record groups. Keep the declaration
+    // order inside each of those phases; the DBNames number order is separate.
     for g in graphs {
         for n in g
             .root
@@ -909,7 +939,6 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
             .iter()
             .filter(|n| n.descriptor.kind == eds::CUBE_KIND)
         {
-            let d = &n.descriptor;
             for t in &n.children {
                 let dim = &t.descriptor;
                 content.push_str(&block(
@@ -924,6 +953,16 @@ pub(super) fn append_xdto(graphs: &[Graph], model: &mut XdtoModel) -> Result<()>
                         .collect::<Result<Vec<_>>>()?,
                 ));
             }
+        }
+    }
+    for g in graphs {
+        for n in g
+            .root
+            .children
+            .iter()
+            .filter(|n| n.descriptor.kind == eds::CUBE_KIND)
+        {
+            let d = &n.descriptor;
             content.push_str(&block(
                 &xdto_name(d, "RecordKey")?,
                 d.members
