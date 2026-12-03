@@ -721,16 +721,18 @@ pub fn plan_with_clock(
     }
     for generated in &generated_owners {
         let owner = Uuid::parse_str(&generated.owner)?;
-        for id in [&generated.slot.type_id, &generated.slot.value_id] {
-            let id = Uuid::parse_str(id)?;
-            ensure!(
-                !registry_identities.contains(&id)
-                    && !declared_identities.contains(&id)
-                    && initial_type_owners
-                        .get(&id)
-                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
-                "initial generated identity aliases metadata or another owner"
-            );
+        for slot in generated.slots() {
+            for id in [&slot.type_id, &slot.value_id] {
+                let id = Uuid::parse_str(id)?;
+                ensure!(
+                    !registry_identities.contains(&id)
+                        && !declared_identities.contains(&id)
+                        && initial_type_owners
+                            .get(&id)
+                            .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                    "initial generated identity aliases metadata or another owner"
+                );
+            }
         }
     }
     for constant in &constants {

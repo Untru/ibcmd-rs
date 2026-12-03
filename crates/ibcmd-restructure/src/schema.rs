@@ -619,6 +619,7 @@ fn declared_index_with_record_number(
 
 pub use ibcmd_schema::bot_queue;
 pub use ibcmd_schema::document_journal as document_journal_layout;
+pub use ibcmd_schema::external_data_source as external_data_source_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
 pub use ibcmd_schema::sequence as sequence_layout;
 
@@ -650,6 +651,47 @@ pub fn bot_queue_entry(number: u64) -> Result<Brace> {
                 .chain(indexes)
                 .collect()
         ),
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// The native empty global connection-parameter relation. It stores no
+/// connection details on first publication of metadata-only source roots.
+pub fn external_data_source_parameters_entry(number: u64) -> Result<Brace> {
+    use external_data_source_layout as l;
+    anyhow::ensure!(
+        number > 0 && number <= i64::MAX as u64,
+        "external parameter DBNames number is outside the native range"
+    );
+    let fields = l::PARAMETERS_FIELDS
+        .iter()
+        .map(|(name, tag, a, b, nullable)| {
+            FieldEntry::new(name, *nullable, vec![TypeEntry::new(tag, *a, *b, "", 0)]).to_brace()
+        });
+    let index = declared_index_brace(
+        l::PARAMETERS_INDEX_NAME,
+        true,
+        true,
+        l::PARAMETERS_INDEX_FIELDS,
+    );
+    Ok(brace_list![
+        Brace::str(l::PARAMETERS_TABLE_KIND),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        Brace::List(
+            std::iter::once(Brace::atom(l::PARAMETERS_FIELDS.len()))
+                .chain(fields)
+                .collect()
+        ),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(1), index],
         Brace::num(1),
         Brace::str("S"),
         brace_list![Brace::num(0)],

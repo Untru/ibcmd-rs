@@ -218,6 +218,16 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** the functional-option boolean register-resource location is bound to the actual published field
 - **AND** the resulting relations are initially empty and all unrepresented layouts are refused before mutation
 
+#### Scenario: Initial empty external-data-source roots are metadata only
+
+- **GIVEN** complete admitted ExternalDataSource root descriptors with no Cube, Table, Function or owned external asset
+- **WHEN** the first publication derives registry and generated-type services
+- **THEN** each owner receives the measured registry identity and its three Manager, TablesManager and CubesManager TypeIndex slots in native order
+- **AND** the closed graph validates every type and value identity without aliasing another metadata owner, generated identity or reserved type set
+- **AND** one measured global empty ExtDataSrcPrms relation is allocated in native order, with typed fields and index, independently of the number of source roots
+- **AND** the planner does not fabricate application tables, TypeSets members, XDTO objects or populated connection parameters, and no external connection is attempted
+- **AND** a nonempty or malformed external-data-source descriptor or unrepresented body is refused before mutation
+
 #### Scenario: Initial ExchangePlan generated records and recovery preserve typed defaults
 
 - **GIVEN** a measured Node table with ordinary own or applying common attributes, fixed or variable strings, references and composite types, and an optional tabular section

@@ -1,7 +1,8 @@
 //! Descriptor-only generated types and their initial service-cache entries.
 //!
 //! The matched native 27/85 cohort changes only the registry, TypeIndex and
-//! TypeSets. Manager roots own one slot, and each DefinedType contributes its
+//! TypeSets. Ordinary manager roots own one slot, empty external-source
+//! roots own three, and each DefinedType contributes its
 //! actual declared pattern in native collection order, not a sorted/flattened
 //! approximation. No application table or new HelpProps row is synthesized.
 
@@ -11,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::export::ObjectNames;
 use ibcmd_restructure::{
     brace::Brace,
+    schema::external_data_source_layout,
     service_cache::{ALL_REFERENCE_TYPE_SET, TYPE_SET_ORDER},
 };
 use uuid::Uuid;
@@ -27,15 +29,19 @@ pub(super) enum Family {
     Defined,
     Ws,
     Settings,
+    External,
 }
 
 impl Family {
     // Measured standalone native insertion order after physical reference
     // families. In mixed configurations DefinedType collides with Catalog's
     // hash bucket and appears earlier in the serialized iteration order.
-    const ORDER: [Self; 3] = [Self::Ws, Self::Settings, Self::Defined];
+    const ORDER: [Self; 4] = [Self::Ws, Self::Settings, Self::Defined, Self::External];
 
     pub(super) fn of_kind(kind: &str) -> Option<Self> {
+        if kind == external_data_source_layout::KIND {
+            return Some(Self::External);
+        }
         Some(match kind {
             "DefinedType" => Self::Defined,
             "WSReference" => Self::Ws,
@@ -44,10 +50,20 @@ impl Family {
         })
     }
 
-    fn category(self) -> &'static str {
+    fn category(self, index: usize) -> Option<&'static str> {
         match self {
-            Self::Defined => "DefinedType",
-            Self::Ws | Self::Settings => "Manager",
+            Self::Defined => (index == 0).then_some("DefinedType"),
+            Self::Ws | Self::Settings => (index == 0).then_some("Manager"),
+            Self::External => external_data_source_layout::GENERATED_CATEGORIES
+                .get(index)
+                .map(|category| category.category),
+        }
+    }
+    fn slot_count(self) -> usize {
+        if self == Self::External {
+            external_data_source_layout::GENERATED_CATEGORIES.len()
+        } else {
+            1
         }
     }
 }
@@ -56,17 +72,27 @@ pub(super) struct Generated {
     pub owner: String,
     family: Family,
     pub slot: TypeSlot,
+    additional_slots: Vec<TypeSlot>,
     pattern: Option<Vec<Brace>>,
 }
 
 impl Generated {
     /// Independent native standalone controls reserve this global name for
-    /// DefinedType and SettingsStorage, but not for WSReference alone.
+    /// DefinedType, SettingsStorage and ExternalDataSource, but not for WSReference alone.
     pub(super) fn needs_constants_name(&self) -> bool {
-        matches!(self.family, Family::Defined | Family::Settings)
+        matches!(
+            self.family,
+            Family::Defined | Family::Settings | Family::External
+        )
+    }
+    pub(super) fn needs_external_parameters(&self) -> bool {
+        self.family == Family::External
     }
     pub(super) fn defined_pattern(&self) -> Option<&[Brace]> {
         self.pattern.as_deref()
+    }
+    pub(super) fn slots(&self) -> impl Iterator<Item = &TypeSlot> {
+        std::iter::once(&self.slot).chain(&self.additional_slots)
     }
 }
 
@@ -78,35 +104,42 @@ pub(super) fn decode(family: Family, names: ObjectNames) -> Result<Generated> {
         names.children.is_empty(),
         "generated type owner has unrepresented children"
     );
-    let [generated] = names.types.as_slice() else {
-        anyhow::bail!("descriptor-only generated owner must declare exactly one type");
-    };
     ensure!(
-        generated.category == family.category(),
-        "unrepresented generated type category"
+        names.types.len() == family.slot_count(),
+        "descriptor-only generated owner type count differs"
     );
-    let type_id = &generated.type_id;
-    let value_id = &generated.value_id;
-    ensure!(
-        crate::text::is_uuid_text(type_id) && crate::text::is_uuid_text(value_id),
-        "invalid generated identity spelling"
-    );
-    let type_uuid = Uuid::parse_str(type_id)?;
-    let value_uuid = Uuid::parse_str(value_id)?;
-    ensure!(
-        !type_uuid.is_nil() && !value_uuid.is_nil() && type_uuid != value_uuid,
-        "invalid or aliased generated identity"
-    );
-    // Global native TypeSets keys are themselves reserved type identities.
-    // Both halves of every generated pair must be disjoint from them, not
-    // just the explicit DefinedType pattern keys inserted later.
-    ensure!(
-        TYPE_SET_ORDER
-            .iter()
-            .all(|reserved| !reserved.eq_ignore_ascii_case(type_id)
-                && !reserved.eq_ignore_ascii_case(value_id)),
-        "generated identity aliases a reserved native type set"
-    );
+    let mut all_ids = HashSet::new();
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(names.types.len())?;
+    for (index, generated) in names.types.iter().enumerate() {
+        ensure!(
+            family.category(index) == Some(generated.category.as_str()),
+            "unrepresented generated type category"
+        );
+        for value in [&generated.type_id, &generated.value_id] {
+            ensure!(
+                crate::text::is_uuid_text(value),
+                "invalid generated identity spelling"
+            );
+            let id = Uuid::parse_str(value)?;
+            ensure!(
+                !id.is_nil() && all_ids.insert(id),
+                "invalid or aliased generated identity"
+            );
+            // Every half of every pair is disjoint from reserved native sets.
+            ensure!(
+                TYPE_SET_ORDER
+                    .iter()
+                    .all(|reserved| !reserved.eq_ignore_ascii_case(value)),
+                "generated identity aliases a reserved native type set"
+            );
+        }
+        slots.push(TypeSlot {
+            type_id: generated.type_id.clone(),
+            value_id: generated.value_id.clone(),
+            index: u32::try_from(index)?,
+        });
+    }
     let pattern = match (family, names.type_definition) {
         (Family::Defined, Some(Brace::List(mut items))) => {
             ensure!(
@@ -121,16 +154,17 @@ pub(super) fn decode(family: Family, names: ObjectNames) -> Result<Generated> {
             Some(items)
         }
         (Family::Ws | Family::Settings, None) => None,
+        (Family::External, None) => None,
         _ => anyhow::bail!("unrepresented generated type pattern"),
     };
+    let mut slots = slots.into_iter();
     Ok(Generated {
         owner: names.uuid,
         family,
-        slot: TypeSlot {
-            type_id: type_id.clone(),
-            value_id: value_id.clone(),
-            index: 0,
-        },
+        slot: slots
+            .next()
+            .context("generated owner has no primary type")?,
+        additional_slots: slots.collect(),
         pattern,
     })
 }
@@ -206,9 +240,11 @@ pub(super) fn append(
             if let Some(pattern) = generated.pattern {
                 patterns.push((generated.slot.type_id.clone(), pattern));
             }
+            let mut types = vec![generated.slot];
+            types.extend(generated.additional_slots);
             let entry = Entry {
                 object: generated.owner,
-                types: vec![generated.slot],
+                types,
             };
             ensure!(
                 entries.insert(object.as_str(), entry).is_none(),

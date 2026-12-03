@@ -133,8 +133,10 @@ and `verify-change` / `review-change` to each integrated increment.
   Report/DataProcessor, mixed service-order and 28 further own File proofs,
   all four composed SQL backend/profile first-apply and recovery tests:
   [composed first-publication checkpoint](evidence/initial-nonpersistent-composed-20261203.md).
-  Full source cycle, unrepresented valid InformationRegister layout,
-  and complete-family acceptance remain open.
+  Empty ExternalDataSource subset: [initial external-data-source](evidence/initial-external-data-source-20261203.md),
+  eight exact native planner proofs (no external connection); nonempty source,
+  actual EDS backend execution, full source cycle, unrepresented valid
+  InformationRegister layout and complete-family acceptance remain open.
 - [ ] 6b1. Implement first publication of configuration-generated
   application records, starting with measured empty and ordered nonempty
   enumerations. Bind them to the shared typed table definitions and all
