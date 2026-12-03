@@ -44,6 +44,9 @@
   File, PostgreSQL and MSSQL. Prove empty, prepared, populated, ordering,
   controls, missing name and unsupported registry states; all inputs remain
   unchanged. Extension mutation and remote/authenticated scopes stay open.
+  The measured local matrix passed; remaining SQL prepared/mixed states
+  and the Linux oracle are explicitly unproven.
+  Evidence: [native registry queries](evidence/native-extension-registry-queries-20261203.md).
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.
