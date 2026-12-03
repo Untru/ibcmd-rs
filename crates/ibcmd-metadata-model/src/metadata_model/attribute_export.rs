@@ -20,6 +20,33 @@ use crate::metadata_model::types::export::{
 };
 use crate::metadata_model::xml::Element;
 
+/// Apply just the native export's dormant FillValue projection to a private
+/// comparison copy of a typed attribute body. The dormant value must have
+/// exactly the stored empty-string framing, and the shared export rule must
+/// prove that the declared type excludes strings (including defined types).
+pub(crate) fn project_native_fill_value(body: &mut Brace, names: &NameIndex) -> Result<()> {
+    use crate::metadata_model::types::{empty_string_value, undefined};
+    use ibcmd_schema::metadata_attribute_body as layout;
+
+    let fields = body
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("not an attribute body"))?;
+    if fields.len() != layout::FIELD_COUNT || fields.first() != Some(&Brace::num(layout::VERSION)) {
+        bail!("not a supported attribute body");
+    }
+    let [version, _, pattern] = list(&fields[layout::TYPED_HEADER_SLOT])? else {
+        bail!("not a typed attribute header");
+    };
+    if version != &Brace::num(layout::TYPED_HEADER_VERSION) {
+        bail!("not a supported typed attribute header");
+    }
+    let fill = &fields[layout::FILL_VALUE_SLOT];
+    if *fill == empty_string_value() && fill_value_element(fill, pattern, names)?.is_nil() {
+        fields[layout::FILL_VALUE_SLOT] = undefined();
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Choice parameters, links, link by type.
 

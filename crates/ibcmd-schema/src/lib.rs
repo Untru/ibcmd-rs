@@ -28,6 +28,7 @@ pub mod filter_service_cache;
 pub mod form_source_defaults;
 pub mod information_register;
 pub mod interface;
+pub mod metadata_attribute_body;
 pub mod role_rights;
 pub mod sequence;
 pub mod spreadsheet_value_list;
