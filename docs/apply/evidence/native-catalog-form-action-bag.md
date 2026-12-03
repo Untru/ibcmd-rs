@@ -146,3 +146,12 @@ dropped. Evidence:
 This closes the measured extra-root-entries class. The 59 forms with
 other raw position/field differences and unrelated service/body formats
 are explicitly outside this claim.
+
+The same sealed CLI also executes the exact product commands from
+`coverage_corpus::combined_managed_forms_match_native_both_profiles`
+against the pinned public fixture: export the native CF, independently
+bootstrap the XML tree to a new CF, and export that CF without the native
+platform. Both routes have byte-equal managed forms on both profiles:
+930/930 on 8.3.27.2214 and 1794/1794 on 8.5.1.1529. The manual equivalent
+of this targeted combined gate is bound by receipt SHA-256
+`2cc0ffb8b2f9808c0675aa90b6c079ee664ee7a28dd9b4a1f09d090577b5bf7b`.
