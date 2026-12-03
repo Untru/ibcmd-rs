@@ -72,10 +72,11 @@ struct Part {
     name: String,
     part: u32,
     total: u64,
+    length: Option<u64>,
     versions: Option<Vec<u8>>,
 }
 
-fn census(parts: Vec<Part>) -> Result<(BTreeSet<String>, Option<Vec<u8>>)> {
+fn census(parts: Vec<Part>, staged: bool) -> Result<(BTreeSet<String>, Option<Vec<u8>>)> {
     let mut rows = BTreeMap::<String, BTreeMap<u32, Part>>::new();
     let mut names = BTreeMap::<String, String>::new();
     for part in parts {
@@ -98,12 +99,22 @@ fn census(parts: Vec<Part>) -> Result<(BTreeSet<String>, Option<Vec<u8>>)> {
             .next()
             .context("empty configuration row")?
             .total;
+        let mut physical_length = 0u64;
         for (expected, (number, part)) in parts.iter().enumerate() {
             ensure!(
                 *number as usize == expected && part.total == total,
                 "incomplete configuration row {name}"
             );
+            if staged {
+                physical_length = physical_length
+                    .checked_add(part.length.context("missing staged part length")?)
+                    .context("staged row length overflow")?;
+            }
         }
+        ensure!(
+            !staged || physical_length == total,
+            "incomplete staged row {name}: physical length differs from DataSize"
+        );
         if name.eq_ignore_ascii_case(service::VERSIONS)
             && parts.values().any(|part| part.versions.is_some())
         {
@@ -126,8 +137,8 @@ fn census(parts: Vec<Part>) -> Result<(BTreeSet<String>, Option<Vec<u8>>)> {
 }
 
 fn admit(active: Vec<Part>, staged: Vec<Part>) -> Result<()> {
-    let (active, _) = census(active)?;
-    let (staged, versions) = census(staged)?;
+    let (active, _) = census(active, false)?;
+    let (staged, versions) = census(staged, true)?;
     crate::mssql_dump::config_save::validate_reset_inventory(&active, &staged, versions.as_deref())
 }
 
@@ -137,6 +148,7 @@ fn file(path: &std::path::Path) -> Result<usize> {
     let staged = session.config_rows("CONFIGSAVE")?;
     let count = staged.len();
     let convert = |row: ibcmd_filedb::ConfigRow, saved: bool| Part {
+        length: saved.then_some(row.binary.len() as u64),
         versions: (saved && row.file_name.eq_ignore_ascii_case(service::VERSIONS))
             .then_some(row.binary),
         name: row.file_name,
@@ -176,17 +188,18 @@ fn pg_count(connection: &mut PgConnection, query: &str) -> Result<usize> {
 }
 
 fn pg_parts(connection: &mut PgConnection, saved: bool) -> Result<Vec<Part>> {
-    let (table, body) = if saved {
+    let (table, body, length) = if saved {
         (
             "public.configsave",
             "CASE WHEN lower(filename::text)='versions' THEN encode(binarydata,'hex') END",
+            "octet_length(binarydata)",
         )
     } else {
-        ("public.config", "NULL::text")
+        ("public.config", "NULL::text", "NULL::bigint")
     };
     let mut parts = Vec::new();
     connection.query(
-        &format!("SELECT filename::text,partno,datasize,{body} FROM {table}"),
+        &format!("SELECT filename::text,partno,datasize,{body},{length} FROM {table}"),
         &mut |row| {
             let text = |i: usize| -> Result<&str> {
                 Ok(std::str::from_utf8(
@@ -199,6 +212,13 @@ fn pg_parts(connection: &mut PgConnection, saved: bool) -> Result<Vec<Part>> {
                 name: text(0)?.to_owned(),
                 part: text(1)?.parse()?,
                 total: text(2)?.parse()?,
+                length: row
+                    .get(4)
+                    .and_then(Option::as_deref)
+                    .map(|bytes| {
+                        Ok::<_, anyhow::Error>(std::str::from_utf8(bytes)?.parse::<u64>()?)
+                    })
+                    .transpose()?,
                 versions: row
                     .get(3)
                     .and_then(Option::as_deref)
@@ -289,6 +309,10 @@ fn sql_parts(session: &mut dyn SqlSession, table: &str) -> Result<Vec<Part>> {
             name: row.text(0)?.to_owned(),
             part: u32::try_from(row.i64(1)?)?,
             total: u64::try_from(row.i64(2)?)?,
+            length: match row.value(4)? {
+                SqlValue::Null => None,
+                _ => Some(u64::try_from(row.i64(4)?)?),
+            },
             versions: match row.value(3)? {
                 SqlValue::Null => None,
                 _ => Some(row.binary(3)?.to_vec()),
@@ -297,7 +321,7 @@ fn sql_parts(session: &mut dyn SqlSession, table: &str) -> Result<Vec<Part>> {
         Ok(())
     };
     session.read_rows(
-        &format!("SELECT FileName,PartNo,DataSize,VersionPart FROM {table}"),
+        &format!("SELECT FileName,PartNo,DataSize,VersionPart,PartLength FROM {table}"),
         &[],
         &mut each,
     )?;
@@ -317,8 +341,8 @@ fn mssql_work(database: &str) -> Result<String> {
          SELECT @saved=COUNT_BIG(*) FROM dbo.ConfigSave WITH(TABLOCKX,HOLDLOCK);\n\
          IF OBJECT_ID(N'sys.security_predicates') IS NOT NULL EXEC(N'IF EXISTS(SELECT 1 FROM sys.security_predicates p JOIN sys.security_policies s ON s.object_id=p.object_id WHERE s.is_enabled=1 AND p.target_object_id IN (OBJECT_ID(N''dbo.Config''),OBJECT_ID(N''dbo.ConfigSave''))) THROW 57342,''unclassified configuration row-level security'',1;');\n\
          IF COL_LENGTH(N'sys.tables',N'temporal_type') IS NOT NULL EXEC(N'IF EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N''dbo.ConfigSave'') AND temporal_type<>0) THROW 57343,''unclassified ConfigSave temporal history'',1;');\n\
-         SELECT CONVERT(nvarchar(128),FileName) AS FileName,CONVERT(bigint,PartNo) AS PartNo,CONVERT(bigint,DataSize) AS DataSize,CAST(NULL AS varbinary(max)) AS VersionPart INTO #ibcmd_reset_active FROM dbo.Config;\n\
-         SELECT CONVERT(nvarchar(128),FileName) AS FileName,CONVERT(bigint,PartNo) AS PartNo,CONVERT(bigint,DataSize) AS DataSize,CASE WHEN LOWER(FileName)=N'versions' THEN CONVERT(varbinary(max),BinaryData) END AS VersionPart INTO #ibcmd_reset_saved FROM dbo.ConfigSave;\n\
+         SELECT CONVERT(nvarchar(max),FileName) AS FileName,CONVERT(bigint,PartNo) AS PartNo,CONVERT(bigint,DataSize) AS DataSize,CAST(NULL AS varbinary(max)) AS VersionPart,CAST(NULL AS bigint) AS PartLength INTO #ibcmd_reset_active FROM dbo.Config;\n\
+         SELECT CONVERT(nvarchar(max),FileName) AS FileName,CONVERT(bigint,PartNo) AS PartNo,CONVERT(bigint,DataSize) AS DataSize,CASE WHEN LOWER(FileName)=N'versions' THEN CONVERT(varbinary(max),BinaryData) END AS VersionPart,CONVERT(bigint,DATALENGTH(BinaryData)) AS PartLength INTO #ibcmd_reset_saved FROM dbo.ConfigSave;\n\
          IF @saved<>0 BEGIN\n\
            IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.ConfigSave') AND is_disabled=0) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE referenced_object_id=OBJECT_ID(N'dbo.ConfigSave') AND delete_referential_action<>0) THROW 57341,'unclassified ConfigSave deletion side effects',1;\n\
            DELETE FROM dbo.ConfigSave;\n\

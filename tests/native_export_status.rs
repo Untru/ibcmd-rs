@@ -233,6 +233,40 @@ fn config_reset_refuses_an_unfinished_stage_without_changing_file() {
     assert_eq!(std::fs::read(&db).unwrap(), before);
     assert_eq!(std::fs::read(&backup).unwrap(), before_backup);
 }
+
+#[test]
+fn config_reset_rejects_a_truncated_nonversion_part_with_a_valid_inventory() {
+    use std::io::Read;
+    use std::process::Command;
+    let scratch = common::temp_dir("reset-truncated-stage-part");
+    std::fs::create_dir(&*scratch).unwrap();
+    let db = scratch.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/tiny.1CD.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, bytes).unwrap();
+    let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+    let mut stage = session.config_rows("CONFIG").unwrap();
+    let truncated = stage
+        .iter_mut()
+        .find(|row| row.file_name == "root")
+        .unwrap();
+    truncated.data_size += 1;
+    session.replace("CONFIGSAVE", &stage).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let backup = scratch.join("1Cv8.1CD.ibcmd-rs.bak");
+    let before_backup = std::fs::read(&backup).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "reset"])
+        .arg(format!("--db-path={}", scratch.display()))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "truncated stage was reset");
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert_eq!(std::fs::read(&backup).unwrap(), before_backup);
+}
 #[test]
 fn versions_are_observed_even_when_source_xml_was_not_changed() {
     let baseline = tiny();
