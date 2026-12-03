@@ -1,0 +1,72 @@
+# PostgreSQL first-publication repair — 2026-12-03
+
+Independent disposable PostgreSQL lab. Platform oracles: 8.3.27.2214 and
+8.5.1.1529. Sources: generated compact mixed-physical external-data-source
+fixture (8 XML files, approximately 37 KB) and generated two-enumeration
+fixture (an empty enumeration and an enumeration with three values). Every
+database was independently restored/created and dropped after verification.
+No application database, private configuration, or captured blob is committed.
+
+## Native observations
+
+Every repair mode (default, commit, rollback, fix-metadata) was measured on
+both builds. The native process was interrupted at observed platform progress
+messages, not simulated solely by setting a status flag.
+
+| Native first-publication state | Before | Native repair postimage |
+| --- | --- | --- |
+| Stage or applied, including missing descriptor | Settled | Exact no-op |
+| Malformed deletion list or dynamic history | Settled, malformed marker | Refusal, exact no-op |
+| Mixed EDS, structure processing | 100, all staged physical Config clones, no NG | Exact no-op |
+| Mixed EDS, acceptance of changes | 200, three empty NG relations | Remove only declared NG, status 100, empty created marker |
+| Enumeration, data processing | 200, two empty NG relations | Remove only declared NG, status 100, empty created marker |
+| Enumeration, acceptance of changes | 200, two NG relations, three deterministic rows | Remove only declared NG, status 100, empty created marker |
+
+All successful interrupted repairs were followed by two successful native
+force checks. Every retained service record header, part/payload, current
+schema, existing relation identity and logical row was unchanged. A missing
+descriptor remains missing; semantic checking is a separate operation.
+
+Early data preparation has the original DBNames and no prospective
+DBNames.New or .sinew records. Commit preparation may preallocate a prefix of
+the full name book in current DBNames (mixed EDS: 52 to 55 entries), with the
+complete prospective name book and persisted prospective SI. Both preserve
+the exact Config clones and pending MobileVersions; the mixed EDS owner
+registry/vector also survive repair. The populated enumeration under 8.5
+changes its reference column storage from extended to plain; its empty
+counterpart and both 8.3.27 cases remain extended. Raw catalog measurement
+confirms the same storage transition for its covering index. This is not a
+general allowance for arbitrary changed column policies.
+
+Immutable native main matrix SHA-256:
+`62f98c7acbaf26c4bbdb74823031a9e049f794ae5cb066fed7d167c482f24879`.
+Native enumeration interruption matrix:
+`3afd0c3dd00aee58e1f3621f02c98ffe399b40b8ce31919dd773628e3a69e5f2`.
+Native enumeration physical storage remeasurement:
+`5f568238ecd124d5385fc008071d0438d8ff17e6ae62e6ea485dba8b909a0501`.
+
+## Own backend evidence
+
+The isolated backend implementation is `01bdf2258`. A minimal standalone
+probe linked the actual `ibcmd-config-apply` and `ibcmd-sql` libraries; it
+had no platform lookup or execution path. Probe SHA-256:
+`7bfa6f7486b8ee58347ca2de8c9f457a45c6943eb8b150c24ff2585af8d90740`.
+Its replay of frozen native archives and controlled negative mutations was
+**28/28 green** (14 cases per platform). All successful cases had a second
+own repair with an exact unchanged snapshot; all refused cases had an
+unchanged before/after snapshot. Six actual interrupted status-200 repairs
+matched the corresponding native postimage across full relation and column
+catalog, indexes, service row bytes/headers, schema records and nonservice
+rows. Database name and restored-catalog OIDs were normalized only across
+different disposable databases; within each repair all old relation OIDs
+and filenodes were independently required unchanged. Two status-100
+structure cuts remained unchanged. Negative controls included unclassified
+NG relation, changed physical shape, prospective SI payload, and allocation
+drift, each refused without publish or table removal.
+
+Own replay immutable aggregate SHA-256:
+`0c8646e47823195d916dfd2dbba8f7392a69874bfa02b372eec872bf20c49b4c`.
+This proves the measured first-generation states, including deterministic
+enumeration initial records. It is not a proof of arbitrary interrupted
+existing-generation migration, partial nonempty NG seed lists, or unrelated
+opaque repair markers. Such unclassified states must refuse before mutation.
