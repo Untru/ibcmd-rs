@@ -358,6 +358,99 @@ fn initial_catalog_document_help_bodies_preserve_native_help_reference() {
     }
 }
 
+#[test]
+fn initial_catalog_additional_index_preserves_new_generation_schema() {
+    use ibcmd_restructure::{brace::Brace, schema::TableView};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = object_input(profile, false, Some(1));
+        let baseline = plan(&input, &opts).unwrap();
+        let owner = descriptor_names(&input, "Catalog").remove(0);
+        let asset = format!("{owner}.1d");
+        let identity = Uuid::from_u128(0x1add).to_string();
+        let body = format!(
+            concat!(
+                "\u{feff}{{1,{{1,{{\"#\",4b3b32e1-14f6-4ce8-b4c4-1bc85a74237e,",
+                "{{1,{identity},{{2,{{\"#\",07c5e7a4-56de-47f1-9895-724a499e8a8c,{{1,{{-2}}}}}},",
+                "{{\"#\",07c5e7a4-56de-47f1-9895-724a499e8a8c,{{1,{{-3}}}}}}}},",
+                "{{0}},\"GeneratedIndex\",{{0,{owner}}},1,00000000-0000-0000-0000-000000000000}}}}}}}}"
+            ),
+            identity = identity,
+            owner = owner
+        );
+        input
+            .staged_rows
+            .insert(asset.clone(), deflate(body.as_bytes()).unwrap());
+        regenerate_versions(&mut input);
+        let staged = input.staged_rows.clone();
+        let result = plan(&input, &opts).unwrap();
+        assert_eq!(input.staged_rows, staged);
+        assert!(result.asset_rows.contains(&asset));
+        assert_eq!(result.names, baseline.names);
+        let number = result.names.number_of(&owner, "Reference").unwrap();
+        let table = format!("Reference{number}");
+        let position = baseline.schema.position(&table).unwrap();
+        let mut expected = baseline.schema.tables().to_vec();
+        let old = expected[position].as_list_mut().unwrap();
+        let indexes = old[6].as_list_mut().unwrap();
+        indexes.push(Brace::List(vec![
+            Brace::str("Additional1"),
+            Brace::num(0),
+            Brace::List(vec![
+                Brace::num(2),
+                Brace::str("Code"),
+                Brace::str("Description"),
+            ]),
+            Brace::num(0),
+            Brace::num(0),
+            Brace::num(0),
+            Brace::List(vec![Brace::num(0)]),
+            Brace::num(1),
+            Brace::num(1),
+        ]));
+        indexes[0] = Brace::num((indexes.len() - 1) as i64);
+        old[13] = Brace::num(1);
+        old.extend([
+            Brace::str("NewGen.AdditionalIndexes"),
+            Brace::str("Additional1"),
+        ]);
+        assert_eq!(result.schema.tables(), expected);
+        let view = TableView::new(&expected[position]).unwrap();
+        assert_eq!(view.indexes().unwrap().last().unwrap().name, "Additional1");
+        // Native File keeps this declaration in DBSchema but does not create a
+        // corresponding physical index. The portable initial table plan must
+        // not add a regular immediate index for this new-generation entry.
+        assert_eq!(result.created_tables, baseline.created_tables);
+        for row in result.params.iter().filter(|row| row.name.ends_with(".si")) {
+            let prior = baseline
+                .params
+                .iter()
+                .find(|prior| prior.name == row.name)
+                .unwrap();
+            assert_eq!(
+                inflate(&row.bytes).unwrap(),
+                inflate(&prior.bytes).unwrap(),
+                "{}",
+                row.name
+            );
+        }
+        for wrong in [
+            body.replace(&owner, &Uuid::from_u128(0x1337).to_string()),
+            body.replace("{-2}", "{-999}"),
+            body.replacen("{2,", "{3,", 1),
+        ] {
+            input
+                .staged_rows
+                .insert(asset.clone(), deflate(wrong.as_bytes()).unwrap());
+            regenerate_versions(&mut input);
+            assert!(plan(&input, &opts).is_err());
+        }
+    }
+}
+
 fn mixed_input(profile: BootstrapProfile, resources: Option<Case>) -> BootstrapInput {
     member_source_input(
         profile,
