@@ -12,13 +12,24 @@ pub const STRING_TAG: &str = "S";
 pub const REFERENCE_XDTO: &str = "ChartOfCharacteristicTypesRef";
 pub const OBJECT_XDTO: &str = "ChartOfCharacteristicTypesObject";
 pub const SECTION_ROW_XDTO: &str = "ChartOfCharacteristicTypesTabularSectionRow";
-pub const GENERATED: &[(&str, u32)] = &[
+/// Strict generated pair order in the stored owner descriptor/XML.
+pub const DESCRIPTOR_GENERATED: &[&str] = &[
+    "Object",
+    "Ref",
+    "Selection",
+    "List",
+    "Characteristic",
+    "Manager",
+];
+/// Native TypeIndex independently orders the named Manager and
+/// Characteristic pairs and assigns their service category numbers.
+pub const TYPE_INDEX_GENERATED: &[(&str, u32)] = &[
     ("Object", 0),
     ("Ref", 1),
     ("Selection", 2),
     ("List", 3),
-    ("Characteristic", 5),
-    ("Manager", 4),
+    ("Manager", 5),
+    ("Characteristic", 4),
 ];
 #[derive(Clone, Copy)]
 pub enum XdtoPropertyKind {

@@ -156,12 +156,11 @@ pub(super) fn decode(
         "unmeasured characteristic chart type pattern"
     );
     ensure!(
-        facts.generated.len() == l::GENERATED.len(),
+        facts.generated.len() == l::DESCRIPTOR_GENERATED.len(),
         "characteristic chart generated type count differs"
     );
-    let mut slots = Vec::new();
     let mut generated_identities = BTreeSet::new();
-    for (generated, (category, index)) in facts.generated.iter().zip(l::GENERATED) {
+    for (generated, category) in facts.generated.iter().zip(l::DESCRIPTOR_GENERATED) {
         ensure!(
             generated.category == *category,
             "characteristic chart generated category differs"
@@ -177,12 +176,18 @@ pub(super) fn decode(
                 "characteristic chart generated identity is nil, aliased or reserved"
             );
         }
-        slots.push(TypeSlot {
-            type_id: generated.type_id.clone(),
-            value_id: generated.value_id.clone(),
-            index: *index,
-        });
     }
+    let slots = l::TYPE_INDEX_GENERATED
+        .iter()
+        .map(|(category, index)| {
+            let generated = facts.generated_type(category)?;
+            Ok(TypeSlot {
+                type_id: generated.type_id.clone(),
+                value_id: generated.value_id.clone(),
+                index: *index,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let listed = names
         .types
         .iter()
@@ -249,15 +254,16 @@ impl Chart {
         running.allocate(&self.facts.uuid, l::TABLE_KIND)?;
         Ok(())
     }
-    pub(super) fn allocate_shared(
+    pub(super) fn require_existing_shared_names(
         &self,
-        running: &mut Running,
+        names: &DbNames,
         common: &CommonAttributes,
     ) -> Result<()> {
         for field in common.applying(&self.facts.uuid) {
-            if running.names_after.number_of(&field.uuid, "Fld").is_none() {
-                running.allocate(&field.uuid, "Fld")?;
-            }
+            ensure!(
+                names.number_of(&field.uuid, "Fld").is_some(),
+                "unmeasured characteristic chart first common field allocation"
+            );
         }
         Ok(())
     }

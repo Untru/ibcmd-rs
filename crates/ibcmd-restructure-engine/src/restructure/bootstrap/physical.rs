@@ -416,10 +416,7 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || accumulation_registers
                     .iter()
-                    .any(|owner| attribute.applies_to(&owner.header.uuid))
-                || characteristic_charts
-                    .iter()
-                    .any(|owner| attribute.applies_to(&owner.facts.uuid));
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
                     owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
@@ -665,7 +662,7 @@ pub(super) fn build(
         sequence.allocate(&mut running, &common)?;
     }
     for chart in characteristic_charts {
-        chart.allocate_shared(&mut running, &common)?;
+        chart.require_existing_shared_names(&running.names_after, &common)?;
     }
     for item in &created {
         if item.kind == ObjectKind::Catalog {

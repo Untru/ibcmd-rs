@@ -22,6 +22,7 @@ const TABLE: &str = "Chrc";
 pub(super) enum Mode {
     Plain,
     AllShared,
+    ChartFirstShared,
     UnsupportedType,
     ZeroCode,
     HierarchyFoldersOff,
@@ -95,10 +96,126 @@ fn staged(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
         mixed,
         MemberSource {
             characteristic_charts: Some(mode),
-            common_attributes: mixed.then_some(common_attributes::Mode::Automatic),
+            common_attributes: matches!(mode, Mode::AllShared | Mode::ChartFirstShared)
+                .then_some(common_attributes::Mode::Automatic),
             ..Default::default()
         },
     )
+}
+
+/// The native TypeIndex order differs from XML/descriptor generated-pair
+/// order for Manager and Characteristic. Check the actual pair IDs against
+/// public source categories, not just the vector of numeric indices.
+#[test]
+fn native_characteristic_type_index_pairs_match_named_fixture_categories() {
+    let mut mismatches = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = staged(profile, Mode::AllShared);
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let cache = |key: &str| {
+            inflate(&result.params.iter().find(|r| r.name == key).unwrap().bytes).unwrap()
+        };
+        let index = TypeIndex::parse(&cache(rows::TYPE_INDEX)).unwrap();
+        let sets = TypeSets::parse(&cache(rows::TYPE_SETS)).unwrap();
+        let registry = ibcmd_restructure_engine::si::parse(&cache(rows::REGISTRY)).unwrap();
+        for id in descriptor_names(&input, KIND) {
+            let owner = registry.records.iter().find(|r| r.uuid == id).unwrap();
+            let xml = MetadataXml::parse(
+                &std::fs::read(
+                    public(profile).join(format!("ChartsOfCharacteristicTypes/{}.xml", owner.name)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let info = xml.object().unwrap().child("InternalInfo").unwrap();
+            let expected = [
+                ("Object", 0),
+                ("Ref", 1),
+                ("Selection", 2),
+                ("List", 3),
+                ("Manager", 5),
+                ("Characteristic", 4),
+            ]
+            .into_iter()
+            .map(|(category, index)| {
+                let named = info
+                    .children_named("GeneratedType")
+                    .find(|g| g.attr("category") == Some(category))
+                    .unwrap();
+                (
+                    named.child_text("TypeId").unwrap().to_owned(),
+                    named.child_text("ValueId").unwrap().to_owned(),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+            let actual = index
+                .sections
+                .iter()
+                .find(|s| s.class == CLASS)
+                .unwrap()
+                .entries
+                .iter()
+                .find(|e| e.object == id)
+                .unwrap();
+            let actual = actual
+                .types
+                .iter()
+                .map(|s| (s.type_id.clone(), s.value_id.clone(), s.index))
+                .collect::<Vec<_>>();
+            if actual != expected {
+                mismatches.push(format!(
+                    "{profile:?}/{}: wrong named TypeIndex pair at Manager or Characteristic",
+                    owner.name
+                ));
+            }
+            let characteristic_id = &expected[5].0;
+            let pattern = sets
+                .sets
+                .iter()
+                .find(|(key, _)| key == characteristic_id)
+                .unwrap();
+            assert_eq!(pattern.1, vec![parse_row_strict(b"{\"S\",10,1}").unwrap()]);
+            assert!(sets.sets.iter().all(|(key, _)| key != &expected[4].0));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} named TypeIndex mismatches: {}",
+        mismatches.len(),
+        mismatches.join("; ")
+    );
+}
+
+#[test]
+fn chart_first_common_field_allocation_requires_independent_native_evidence() {
+    let mut failures = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = staged(profile, Mode::ChartFirstShared);
+        match plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        ) {
+            Err(error)
+                if format!("{error:#}")
+                    .contains("unmeasured characteristic chart first common field allocation") => {}
+            Ok(_) => failures.push(format!(
+                "{profile:?}: admitted unmeasured chart-first Fld allocation"
+            )),
+            Err(error) => failures.push(format!("{profile:?}: wrong refusal: {error:#}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
 #[test]
@@ -274,7 +391,7 @@ fn characteristic_charts_generate_measured_full_schema_and_service_caches() {
                 );
                 let object = &generated.types[0].type_id;
                 let reference = &generated.types[1].type_id;
-                let custom = &generated.types[4].type_id;
+                let custom = &generated.types[5].type_id;
                 characteristic_ids.push(custom.clone());
                 for (key, expected) in [
                     ("99892482-ed55-4fb5-a7f7-20888820a758", reference),
