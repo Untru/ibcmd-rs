@@ -26,6 +26,8 @@ mod common_forms;
 mod common_resources;
 #[path = "bootstrap/constants.rs"]
 mod constants;
+#[path = "bootstrap/display_strings.rs"]
+mod display_strings;
 #[path = "bootstrap/document_journals.rs"]
 mod document_journals;
 #[path = "bootstrap/enumerations.rs"]
@@ -450,6 +452,9 @@ fn member_source_input(
     if let Some(mode) = members.calculation_families {
         calculation_families::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(crlf) = members.multiline_display {
+        display_strings::extend_source(&source, &mut files, crlf);
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
@@ -1881,6 +1886,7 @@ struct MemberSource {
     information_registers: Option<information_registers::Mode>,
     accumulation_registers: Option<accumulation_registers::Mode>,
     calculation_families: Option<calculation_families::Mode>,
+    multiline_display: Option<bool>,
 }
 
 #[test]
