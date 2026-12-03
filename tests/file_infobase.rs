@@ -201,6 +201,215 @@ fn high_expansion_text() -> Vec<u8> {
     text
 }
 
+fn add_text_fixture_module(source: &Path, platform: &str) {
+    let module_name = "ФайловаяБазаПроверка";
+    let configuration = source.join("Configuration.xml");
+    let xml = fs::read_to_string(&configuration).unwrap();
+    let xml = xml.replacen(
+        "<Language>Русский</Language>",
+        &format!(
+            "<Language>Русский</Language>\r\n\t\t\t<CommonModule>{module_name}</CommonModule>"
+        ),
+        1,
+    );
+    fs::write(configuration, xml).unwrap();
+    for (relative, mut bytes) in files(&fixtures().join("tiny-source")) {
+        if !relative.starts_with("CommonModules/") {
+            continue;
+        }
+        if platform.starts_with("8.3.") && relative.ends_with(".xml") {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("version=\"2.21\"", "version=\"2.20\"")
+                .replace(
+                    " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                    "",
+                )
+                .into_bytes();
+        }
+        let path = source.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn direct_cf_load_retains_large_main_template_and_edits_both_source_routes() {
+    use ibcmd_cf::preamble::{
+        PreambleMode, SemanticPreamble, SemanticPreambleEntry, write_format16_archive,
+    };
+    use ibcmd_v8::{
+        format::Revision,
+        reader::StreamingReader,
+        writer::{Format16Document, Format16Element, Format16Payload},
+    };
+    const MODULE_KEY: &str = "6d1c2a0e-1cd0-4f00-9a00-000000000001.0";
+    let module_relative = Path::new("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl");
+    let body_relative = Path::new("CommonTemplates")
+        .join(TEXT_TEMPLATE)
+        .join("Ext/Template.txt");
+    let packed = |path: &Path| {
+        let mut reader = StreamingReader::open_default(fs::File::open(path).unwrap()).unwrap();
+        let revision = reader.index().revision;
+        let entries = (0..reader.index().entries.len())
+            .map(|i| {
+                (
+                    reader.index().entries[i].name.clone(),
+                    (
+                        reader.read_entry_header(i).unwrap(),
+                        reader.read_entry_data_checked(i, &mut || Ok(())).unwrap(),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        (revision, reader.index().storage_version, entries)
+    };
+    for (platform, fixture, revision) in [
+        ("8.3.27.2214", "empty-xml-8.3.27", Revision::Format15),
+        ("8.5.1.1529", "empty-xml-8.5.1", Revision::Format15),
+        ("8.5.1.1529", "empty-xml-8.5.1", Revision::Format16),
+    ] {
+        let dir = scratch("direct-cf-load-large-main");
+        let (source, body) = base_free_text_template_source(&dir, platform, fixture);
+        add_text_fixture_module(&source, platform);
+        let large = high_expansion_text();
+        fs::write(body, &large).unwrap();
+        let platform_arg: std::ffi::OsString = format!("--platform={platform}").into();
+        let initial = dir.join("initial.cf");
+        ok(&run_without_platform(&[
+            "cf".into(),
+            "bootstrap".into(),
+            source.as_os_str().to_owned(),
+            initial.as_os_str().to_owned(),
+            "--base-free".into(),
+            platform_arg.clone(),
+        ]));
+        let base = if revision == Revision::Format16 {
+            // Same native-format logical packed rows in a generated paged carrier.
+            let (_, storage_version, rows) = packed(&initial);
+            let elements = rows
+                .values()
+                .map(|(header, data)| {
+                    Format16Element::preserved(
+                        header.clone(),
+                        data.as_deref().map(Format16Payload::from_bytes),
+                    )
+                })
+                .collect();
+            let path = dir.join("paged.cf");
+            let preamble = SemanticPreamble::new(
+                storage_version,
+                ["root", "version", "versions"]
+                    .into_iter()
+                    .map(|name| SemanticPreambleEntry::new(name, None))
+                    .collect(),
+            );
+            write_format16_archive(
+                &mut fs::File::create(&path).unwrap(),
+                &PreambleMode::generate(preamble),
+                &mut Format16Document::new(storage_version, elements),
+            )
+            .unwrap();
+            path
+        } else {
+            initial
+        };
+        let base_bytes = fs::read(&base).unwrap();
+        let (base_revision, _, before) = packed(&base);
+        assert_eq!(base_revision, revision);
+        let export = |input: &Path, output: &Path| {
+            run_without_platform(&[
+                "cf".into(),
+                "export".into(),
+                input.as_os_str().to_owned(),
+                output.as_os_str().to_owned(),
+                platform_arg.clone(),
+            ])
+        };
+        let load = |input: &Path, tree: &Path, output: &Path| {
+            run_without_platform(&[
+                "cf".into(),
+                "load".into(),
+                tree.as_os_str().to_owned(),
+                output.as_os_str().to_owned(),
+                "--base".into(),
+                input.as_os_str().to_owned(),
+                platform_arg.clone(),
+            ])
+        };
+        let edited = dir.join("edited");
+        ok(&export(&base, &edited));
+        assert_eq!(fs::read(edited.join(&body_relative)).unwrap(), large);
+        let module = edited.join(module_relative);
+        let mut text = fs::read(&module).unwrap();
+        text.extend_from_slice(b"\r\n// changed independently of the large template\r\n");
+        fs::write(&module, &text).unwrap();
+        let patched_module = dir.join("module.cf");
+        ok(&load(&base, &edited, &patched_module));
+        let (module_revision, _, after_module) = packed(&patched_module);
+        assert_eq!(module_revision, revision);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after_module.keys().collect::<Vec<_>>()
+        );
+        type PackedRows = BTreeMap<String, (Vec<u8>, Option<Vec<u8>>)>;
+        let changed_rows = |a: &PackedRows, b: &PackedRows| {
+            a.iter()
+                .filter_map(|(key, row)| (b.get(key) != Some(row)).then_some(key.clone()))
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            changed_rows(&before, &after_module),
+            BTreeSet::from([MODULE_KEY.to_owned(), "versions".into()])
+        );
+        let exported_module = dir.join("exported-module");
+        ok(&export(&patched_module, &exported_module));
+        assert_same_tree(&edited, &exported_module, &["ConfigDumpInfo.xml"]);
+        let mut changed = large.clone();
+        changed[100_000] = b'Y';
+        fs::write(exported_module.join(&body_relative), &changed).unwrap();
+        let patched_template = dir.join("template.cf");
+        let module_bytes = fs::read(&patched_module).unwrap();
+        ok(&load(&patched_module, &exported_module, &patched_template));
+        let (template_revision, _, after_template) = packed(&patched_template);
+        assert_eq!(template_revision, revision);
+        assert_eq!(
+            after_module.keys().collect::<Vec<_>>(),
+            after_template.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            changed_rows(&after_module, &after_template),
+            BTreeSet::from([TEXT_TEMPLATE_KEY.to_owned(), "versions".into()])
+        );
+        let exported_template = dir.join("exported-template");
+        ok(&export(&patched_template, &exported_template));
+        assert_same_tree(
+            &exported_module,
+            &exported_template,
+            &["ConfigDumpInfo.xml"],
+        );
+        assert_eq!(
+            fs::read(exported_template.join(&body_relative)).unwrap(),
+            changed
+        );
+        assert_eq!(
+            fs::read(exported_template.join(module_relative)).unwrap(),
+            text
+        );
+
+        let sentinel = dir.join("sentinel.cf");
+        fs::write(&sentinel, b"do not replace").unwrap();
+        assert!(!load(&base, &edited, &sentinel).status.success());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do not replace");
+        let invalid = dir.join("invalid.cf");
+        fs::write(edited.join("Configuration.xml"), b"<broken").unwrap();
+        assert!(!load(&base, &edited, &invalid).status.success());
+        assert!(!invalid.exists());
+        assert_eq!(fs::read(&base).unwrap(), base_bytes);
+        assert_eq!(fs::read(&patched_module).unwrap(), module_bytes);
+    }
+}
+
 fn assert_template_stage(physical: &[ibcmd_filedb::ConfigRow], expected: &[u8]) {
     let mut rows = physical
         .iter()

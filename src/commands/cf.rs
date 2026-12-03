@@ -439,7 +439,7 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report: Box::new(CfCommandReport::Load(report)),
         });
     }
-    match crate::load::load_onto_base(
+    match crate::load::load_public_onto_base(
         &args.source_dir,
         &args.base,
         &args.output,
@@ -457,14 +457,23 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             Ok(CfCommandReport::Load(report))
         }
         Err(error) => {
-            report
-                .errors
-                .push(diagnostic(error.code(), error.to_string()));
+            report.errors = load_failure_diagnostics(&error);
             Err(CfCommandError {
                 report: Box::new(CfCommandReport::Load(report)),
             })
         }
     }
+}
+
+fn load_failure_diagnostics(error: &crate::load::LoadError) -> Vec<CfDiagnostic> {
+    let mut diagnostics = vec![diagnostic(error.code(), error.to_string())];
+    if let crate::load::LoadError::Failed(cause) = error
+        && let Some((kind, precise)) =
+            crate::resource_diagnostics::source_resource_failure(cause.as_ref())
+    {
+        diagnostics.push(diagnostic(kind.diagnostic_code(), precise.to_string()));
+    }
+    diagnostics
 }
 
 fn extract(args: CfExtractArgs) -> Result<CfCommandReport, CfCommandError> {
@@ -2470,6 +2479,31 @@ mod tests {
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 
     use super::*;
+
+    #[test]
+    fn load_retains_stable_error_and_precise_source_resource_diagnostic() {
+        for case in crate::resource_diagnostics::test_cases::cases() {
+            let error = crate::load::LoadError::Failed(case.error);
+            let diagnostics = load_failure_diagnostics(&error);
+            assert_eq!(diagnostics[0].code, "load_failed");
+            assert_eq!(diagnostics[0].message, error.to_string());
+            assert_eq!(
+                diagnostics.get(1).map(|value| value.code),
+                case.expected,
+                "{}",
+                case.label
+            );
+            assert_eq!(diagnostics.len(), 1 + usize::from(case.expected.is_some()));
+        }
+        for error in [
+            crate::load::LoadError::NoChanges,
+            crate::load::LoadError::Unsupported(vec!["test.xml".into()]),
+        ] {
+            let diagnostics = load_failure_diagnostics(&error);
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, error.code());
+        }
+    }
 
     #[test]
     fn source_resource_cases_reach_public_diagnostics_without_changing_legacy_refusals() {

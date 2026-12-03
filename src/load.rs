@@ -30,6 +30,7 @@ use ibcmd_core::{
     version::XmlDialect,
 };
 
+mod base_kind;
 pub(crate) mod compiled;
 mod external;
 pub(crate) mod index;
@@ -643,6 +644,28 @@ pub fn load_onto_base(
         SourceOperationPolicy::Bounded,
         false,
     )
+}
+
+/// The public command accepts heterogeneous archive kinds. Only a positively
+/// identified main Configuration can use unrestricted normal Source accounting;
+/// external/extension and research compatibility retain their existing path.
+pub(crate) fn load_public_onto_base(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> std::result::Result<LoadReport, LoadError> {
+    if base_kind::is_main(base)? {
+        load_main_onto_base(
+            edited,
+            base,
+            output,
+            source_version,
+            SourceOperationPolicy::Source,
+        )
+    } else {
+        load_onto_base(edited, base, output, source_version)
+    }
 }
 
 /// The normal database adapter already bound the main configuration identity
