@@ -195,6 +195,8 @@ API refusal, typed checked cancellation and writer/reopen failures are additiona
 controls. This is not proof of all remaining arbitrary semantic-model, writer
 or backend allocation frontiers.
 
+Measured component receipt: [ordinary bootstrap Source policy](evidence/public-ordinary-bootstrap-source-policy.md).
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index
