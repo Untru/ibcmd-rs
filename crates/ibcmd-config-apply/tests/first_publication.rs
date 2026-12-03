@@ -104,7 +104,7 @@ fn existing_role_stage(
 fn retained_empty_role_body_requires_absent_active_version() {
     use ibcmd_apply_check::apply_check::RuleId;
     use ibcmd_config_apply::{
-        portable::check_change, restructure::bootstrap::BootstrapProfile, snapshot::StoredRow,
+        portable::{check_change, project_root_registry_stage}, restructure::bootstrap::BootstrapProfile, snapshot::StoredRow,
     };
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let empty = role_rights::role_without_body_stage(profile);
@@ -156,6 +156,11 @@ fn retained_empty_role_body_requires_absent_active_version() {
         .blob;
         input.staged.push(row("versions".into(), next.clone()));
         let fingerprint = input.fingerprint().unwrap();
+        let projection = project_root_registry_stage(&input, profile).expect("a retained empty Role acquiring Rights is a source-bound lifecycle");
+        assert!(projection.registry.added.is_empty() && projection.registry.removed.is_empty());
+        assert_eq!(projection.added_rows, [full.row.clone()].into_iter().collect());
+        assert!(projection.removed_rows.is_empty());
+        assert_eq!(projection.source_fingerprint(), fingerprint);
         let verdict = check_change(&input, profile).unwrap();
         assert!(
             verdict.is_conclusive() && !verdict.needs_restructuring,
