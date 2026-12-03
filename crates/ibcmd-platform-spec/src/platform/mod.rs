@@ -369,6 +369,16 @@ pub fn parse(text: &str) -> Result<PlatformSpec> {
     spec(ibcmd_platform::parse(text)?)
 }
 
+/// The exact platform whose bundled declaration owns this native MSSQL profile.
+pub fn for_native_profile(profile: MssqlNativePlatformProfile) -> Result<PlatformSpec> {
+    registry()?
+        .entries
+        .iter()
+        .find(|entry| entry.native_profile == Some(profile))
+        .map(|entry| PlatformSpec { entry })
+        .ok_or_else(|| anyhow!("no platform declares native profile {}", profile.id()))
+}
+
 /// The release that reads and writes an XML format: 2.20 -> 8.3.27, 2.21 ->
 /// 8.5.1. A format no known release writes, or one several releases write,
 /// is refused: only a platform named outright tells them apart.

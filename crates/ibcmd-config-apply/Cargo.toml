@@ -29,6 +29,7 @@ ibcmd-metadata-model = { path = "../ibcmd-metadata-model" }
 ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 # The native platform profile and the main activation plan.
 ibcmd-mssql-live = { path = "../ibcmd-mssql-live" }
+ibcmd-platform-spec = { path = "../ibcmd-platform-spec" }
 # The restructuring engine S1's gate plans and runs.
 ibcmd-restructure-engine = { path = "../ibcmd-restructure-engine" }
 # The database clients.
