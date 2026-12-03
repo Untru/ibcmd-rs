@@ -36,6 +36,8 @@ mod common_forms;
 mod common_resources;
 #[path = "bootstrap/constants.rs"]
 mod constants;
+#[path = "bootstrap/defined_xdto.rs"]
+mod defined_xdto;
 #[path = "bootstrap/display_strings.rs"]
 mod display_strings;
 #[path = "bootstrap/document_journals.rs"]
@@ -489,6 +491,10 @@ fn member_source_input(
     }
     if let Some(crlf) = members.multiline_display {
         display_strings::extend_source(&source, &mut files, crlf);
+    }
+    if members.defined_xdto {
+        defined_xdto::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mode) = members.publication_gaps {
         publication_gaps::extend_source(profile, &source, &mut configuration, &mut files, mode);
@@ -1946,6 +1952,7 @@ struct MemberSource {
     multiline_display: Option<bool>,
     accounting_registers: Option<accounting_registers::Mode>,
     publication_gaps: Option<publication_gaps::Mode>,
+    defined_xdto: bool,
 }
 
 #[test]
