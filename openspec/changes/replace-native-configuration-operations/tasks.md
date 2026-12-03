@@ -61,6 +61,8 @@
   rejected states without altering the CAS graph or licensing data.
   See [design](design-extension-update.md) and
   [measured update evidence](evidence/native-extension-update-20261203.md).
+  Sealed candidate File replay matched all 12 native changes across both
+  profiles; SQL execution contracts are covered by offline backend tests.
   SQL live candidate replay and native repeat/profile-clear parity remain open.
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,

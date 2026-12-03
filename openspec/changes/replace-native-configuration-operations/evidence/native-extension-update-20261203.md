@@ -118,3 +118,39 @@ CAS, short update and complete postimage drift; PostgreSQL speaks the actual
 wire protocol to a loopback fixture, MSSQL tests the dedicated-session
 precommit callback/parameterized mutation. Both also cover own no-op. These
 are backend execution contract tests, not live server parity.
+
+## Sealed candidate replay against the frozen File controls
+
+Source `d85d1d872bc5dc451fe8b2f68ede51ed52b99608`, embedded clean
+build identity, binary SHA-256
+`309f44bb508006a820524ab545376f474719f11fa26f03b4a1dbe90a678239fb`.
+Immutable run index SHA-256
+`ed9fa8ac7f903dee35cebfdd1f648c68df0d788e635d1a261f5484713edfaa9c`.
+Native source aggregate SHA-256
+`f2e02fbf8cd0eb64c76bd20dbdf758affbc736ad3d541d4daa2d44784cc7a1eb`.
+The preserved native images were read only; the candidate worked on
+disposable copies with an empty PATH. No standard tool was invoked.
+
+| Platform | Sequential property changes | Exact native logical postimages |
+| --- | ---: | ---: |
+| 8.3.27.2214 | 6 | 6 |
+| 8.5.1.1529 | 6 | 6 |
+
+Each step matched the actual native update and subsequent info stdout,
+stderr and exit status, all 70 table-row hashes and records-object header
+tuples, including the changed registry row's physical version and generation.
+Each of the 12 saved original-file backups matched the exact actual
+candidate preimage SHA-256. This proves logical and record-generation parity,
+not whole-file byte parity of indexes or blob allocation. Own repeated
+same-value update left the complete File image and backup byte-identical.
+The unsupported `data-separation` scope was refused without mutation;
+native also refused it, but the refusal diagnostic is not claimed byte-equal.
+
+Verification: FileDB and registry crate library tests 41 + 46 passed;
+the targeted root registry/query/activation/parser/help suite 65 passed;
+the root `file_extension_export` and `dropin_cli` integration suites
+32 passed, all without failures. Crate clippy (`-D warnings`), the staged
+physical-adapter policy guard (only an empty new-file baseline entry),
+and OpenSpec strict validation passed. Full integrated CI and actual
+PostgreSQL/MSSQL candidate replay are still required. No native repeat
+epoch or explicit profile-clear ground truth is claimed.
