@@ -75,8 +75,36 @@ and applied snapshot SHA-256 values are:
   All existing records are unchanged.
 - Implementation: `a801a38b8e7e6a05709fde33f5ca593f35862676`.
 
-This is a narrow retained typed-resource gate and selected-input proof.
-Live same-stage existing Style apply/export/repair and broader SQL
-capability still need actual platform/backend observations. No new
-infobase, native cache or on-disk lab artifacts were created for this
-increment; the receipts above predate it.
+## Own CLI File stage/apply/export control
+
+`cargo test --locked -p ibcmd-rs --no-default-features --test integration file_infobase::existing_file_style_change_roundtrips_on_both_exact_profiles_without_platform_tools -- --nocapture`:
+one integration test passed, covering both exact profiles.
+
+The test creates a disposable File infobase from the public empty
+scaffold, two public Style descriptors and one StyleItem descriptor.
+The independently generated 10-color canonical public Style body is
+loaded and exported before editing one RGB value (`#111111` to
+`#121212`). The changed raw body must have exactly the corresponding
+decimal scalar replacement (`1118481` to `1184274`). The complete
+staged row is promoted byte-for-byte with its stored headers, and every
+other Config row remains exact or is promoted from its exact staged
+preimage with unchanged payload. The only allowed other payload
+change is the strictly recognized unsigned Configuration generator
+footer; its entire prefix must remain equal. The deleted list is
+empty. All sixteen SI row payloads, DBNames and unrelated Params,
+all physical table definitions and all non-service table data remain
+exact. The complete canonical export tree differs only by the intended
+Style body and ConfigDumpInfo generation metadata. A direct test-only
+injected trailing byte in the changed compressed stage is refused by
+the Style checker without modifying the damaged source DB or its
+backup. Restoring the valid stage, publishing and repeating apply
+preserve the expected backup and the final image. All commands run
+with platform-discovery environment variables removed and an empty
+PATH. The test uses ordinary temporary scratch removed on drop.
+
+This is a narrow retained typed-resource File executor and selected
+SQL input guard proof. A same-stage native existing-apply oracle,
+live SQL execution and broader mixed structural/dynamic/repair
+capability still need actual platform/backend observations. The frozen
+native receipts above predate this increment; no new native runtime,
+typical infobase or lab caches were created.

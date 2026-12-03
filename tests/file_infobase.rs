@@ -1605,6 +1605,321 @@ fn own_file_role_rights_change_preserves_native_dependency_and_unrelated_state()
 }
 
 #[test]
+fn existing_file_style_change_roundtrips_on_both_exact_profiles_without_platform_tools() {
+    use ibcmd_filedb::{ConfigRow, FileDb, TableDefinition};
+    const STYLE: &str = "CovErpParityStyle";
+    const STYLE_BODY: &str = "c5303380-eb13-5fd9-9c2d-021e4d6c7df9.0";
+    const BODY_PATH: &str = "Styles/CovErpParityStyle/Ext/Style.xml";
+    let style_rows = |rows: &[ConfigRow]| {
+        let mut parts = rows
+            .iter()
+            .filter(|r| r.file_name == STYLE_BODY)
+            .cloned()
+            .collect::<Vec<_>>();
+        parts.sort_by_key(|row| row.part_no);
+        assert!(!parts.is_empty());
+        let packed = parts
+            .iter()
+            .flat_map(|row| row.binary.iter().copied())
+            .collect::<Vec<_>>();
+        for (index, row) in parts.iter().enumerate() {
+            assert_eq!(row.part_no as usize, index);
+            assert_eq!(row.data_size as usize, packed.len());
+        }
+        (parts, ibcmd_module_blob::inflate_raw(&packed).unwrap())
+    };
+    let other_config = |rows: Vec<ConfigRow>| {
+        rows.into_iter()
+            .filter(|row| {
+                row.file_name != STYLE_BODY
+                    && !row.file_name.eq_ignore_ascii_case("versions")
+                    && !row.file_name.eq_ignore_ascii_case("deleted")
+            })
+            .map(|row| ((row.file_name.clone(), row.part_no), row))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let definitions = |db: &FileDb| {
+        db.tables()
+            .map(|table| TableDefinition {
+                name: table.name.clone(),
+                fields: table.fields.clone(),
+                indexes: table.indexes.clone(),
+            })
+            .map(|definition| (definition.name.clone(), definition))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let stable_rows = |db: &mut FileDb, tables: &BTreeMap<String, TableDefinition>| {
+        tables
+            .keys()
+            .filter(|name| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&name.as_str()))
+            .map(|name| {
+                (
+                    name.clone(),
+                    db.rows(name).unwrap_or_else(|e| panic!("{name}: {e}")),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    for (version, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("own-style-change");
+        let source = dir.join("source");
+        let db = dir.join("base");
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let configuration = input.get_mut("Configuration.xml").unwrap();
+        *configuration=String::from_utf8(configuration.clone()).unwrap().replace(
+            "\t\t</ChildObjects>",
+            &format!("\t\t\t<StyleItem>CovStyleColorTomato</StyleItem>\r\n\t\t\t<Style>{STYLE}</Style>\r\n\t\t\t<Style>CovTemplate</Style>\r\n\t\t</ChildObjects>"),
+        ).into_bytes();
+        for path in [
+            "Styles/CovTemplate.xml",
+            "Styles/CovErpParityStyle.xml",
+            "StyleItems/CovStyleColorTomato.xml",
+            BODY_PATH,
+        ] {
+            input.insert(path.to_owned(), fs::read(public.join(path)).unwrap());
+        }
+        let original = input[BODY_PATH].clone();
+        for (path, bytes) in input {
+            let file = source.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let import = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(&db),
+                platform.clone(),
+                source.clone().into_os_string(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(&db),
+                platform.clone(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
+        let export = |out: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(&db),
+                platform.clone(),
+                out.to_owned().into_os_string(),
+            ])
+        };
+        ok(&import());
+        ok(&apply());
+        let first_export = dir.join("baseline");
+        ok(&export(&first_export));
+        assert_eq!(
+            fs::read(first_export.join(BODY_PATH)).unwrap(),
+            original,
+            "{version} initial canonical Style body"
+        );
+        let mut active = FileDb::open(&db).unwrap();
+        let before_config = active.config_rows("CONFIG").unwrap();
+        let (_, before_style) = style_rows(&before_config);
+        let before_params = active.config_rows("PARAMS").unwrap();
+        let before_definitions = definitions(&active);
+        let before_data = stable_rows(&mut active, &before_definitions);
+        drop(active);
+
+        // #111111 -> #121212 is an exact RGB value change in the same
+        // independently generated canonical public body (symmetric RGB/BGR).
+        let changed = String::from_utf8(original)
+            .unwrap()
+            .replace("#111111", "#121212")
+            .into_bytes();
+        let before_plain = String::from_utf8(before_style).unwrap();
+        assert_eq!(before_plain.matches("1118481").count(), 1);
+        let expected = before_plain.replace("1118481", "1184274").into_bytes();
+        fs::write(source.join(BODY_PATH), &changed).unwrap();
+        ok(&import());
+        let mut staged = FileDb::open(&db).unwrap();
+        let valid_stage = staged.config_rows("CONFIGSAVE").unwrap();
+        let (expected_parts, plain) = style_rows(&valid_stage);
+        assert_eq!(plain, expected, "{version} raw staged body");
+        assert_eq!(staged.config_rows("CONFIG").unwrap(), before_config);
+        drop(staged);
+        let root_id = ibcmd_restructure::configuration_service::parse_root_plain(
+            &ibcmd_module_blob::inflate_raw(
+                &before_config
+                    .iter()
+                    .find(|r| r.file_name == "root")
+                    .unwrap()
+                    .binary,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .configuration_uuid;
+        let mut expected_other = other_config(before_config.clone());
+        for row in &valid_stage {
+            if row.file_name.eq_ignore_ascii_case("deleted") {
+                assert!(
+                    ibcmd_module_blob::parse_deleted_plain(
+                        &ibcmd_module_blob::inflate_raw(&row.binary).unwrap()
+                    )
+                    .unwrap()
+                    .is_empty()
+                );
+                continue;
+            }
+            if row.file_name == STYLE_BODY || row.file_name.eq_ignore_ascii_case("versions") {
+                continue;
+            }
+            let key = (row.file_name.clone(), row.part_no);
+            let prior = expected_other.get(&key).unwrap();
+            if prior.binary != row.binary {
+                // A body-only full XML import can restamp the Configuration
+                // generator footer. Independently applied native controls
+                // show this exact unsigned non-semantic field, not an
+                // arbitrary descriptor rewrite.
+                use ibcmd_metadata_model::metadata_model::{
+                    brace::parse_row_strict,
+                    root::export::{
+                        configuration_descriptor_footer, unsigned_configuration_footer,
+                    },
+                };
+                assert_eq!(
+                    row.file_name, root_id,
+                    "{version} unrelated Config body changed"
+                );
+                let old = parse_row_strict(&ibcmd_module_blob::inflate_raw(&prior.binary).unwrap())
+                    .unwrap();
+                let new = parse_row_strict(&ibcmd_module_blob::inflate_raw(&row.binary).unwrap())
+                    .unwrap();
+                let (old_prefix, old_footer) = configuration_descriptor_footer(&old).unwrap();
+                let (new_prefix, new_footer) = configuration_descriptor_footer(&new).unwrap();
+                assert!(
+                    old_prefix == new_prefix,
+                    "{version} Configuration fields changed"
+                );
+                assert!(
+                    unsigned_configuration_footer(old_footer).is_some()
+                        && unsigned_configuration_footer(new_footer).is_some()
+                );
+            }
+            assert_eq!(row.attributes, prior.attributes);
+            expected_other.insert(key, row.clone());
+        }
+
+        // A known changed row with a corrupted frame must not be published,
+        // even if a caller bypasses the source compiler and stages it directly.
+        let mut corrupt_stage = valid_stage.clone();
+        let body_parts = corrupt_stage
+            .iter_mut()
+            .filter(|r| r.file_name == STYLE_BODY)
+            .collect::<Vec<_>>();
+        assert_eq!(body_parts.len(), 1);
+        let body = body_parts.into_iter().next().unwrap();
+        body.binary.push(0);
+        body.data_size += 1;
+        ibcmd_filedb::replace_config_table(&db, "CONFIGSAVE", &corrupt_stage).unwrap();
+        let backup = ibcmd_filedb::backup_file(&db);
+        let broken_db = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let broken_backup = fs::read(&backup).unwrap();
+        let refused = apply();
+        assert!(
+            !refused.status.success(),
+            "{version} admitted trailing Style frame"
+        );
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("Style"),
+            "{version} unexpected refusal: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), broken_db);
+        assert_eq!(fs::read(&backup).unwrap(), broken_backup);
+        ibcmd_filedb::replace_config_table(&db, "CONFIGSAVE", &valid_stage).unwrap();
+
+        let previous_clock = before_params
+            .iter()
+            .find(|row| {
+                row.file_name
+                    .eq_ignore_ascii_case(ibcmd_restructure::service_cache::SI_VERSIONS)
+            })
+            .unwrap()
+            .modified;
+        if ibcmd_filedb::Timestamp::now_utc() <= previous_clock {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let before_apply = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(&backup).unwrap(), before_apply);
+        let mut applied = FileDb::open(&db).unwrap();
+        let applied_config = applied.config_rows("CONFIG").unwrap();
+        let (promoted, plain) = style_rows(&applied_config);
+        assert_eq!(plain, expected);
+        assert_eq!(
+            promoted, expected_parts,
+            "{version} exact complete row promotion"
+        );
+        assert!(
+            applied_config
+                .iter()
+                .all(|r| !r.file_name.eq_ignore_ascii_case("deleted"))
+        );
+        assert!(
+            other_config(applied_config) == expected_other,
+            "{version} existing Config rows were not preserved/promoted exactly"
+        );
+        assert!(applied.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert_module_only_service_epoch(&before_params, &applied.config_rows("PARAMS").unwrap());
+        assert_eq!(definitions(&applied), before_definitions);
+        assert_eq!(stable_rows(&mut applied, &before_definitions), before_data);
+        drop(applied);
+
+        let out = dir.join("after");
+        ok(&export(&out));
+        assert_eq!(
+            fs::read(out.join(BODY_PATH)).unwrap(),
+            changed,
+            "{version} canonical edited body"
+        );
+        let mut expected_tree = files(&first_export);
+        expected_tree.insert(BODY_PATH.to_owned(), changed);
+        expected_tree.remove("ConfigDumpInfo.xml");
+        let mut actual_tree = files(&out);
+        actual_tree.remove("ConfigDumpInfo.xml");
+        assert_eq!(
+            actual_tree, expected_tree,
+            "{version} entire canonical export"
+        );
+        let settled = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let settled_backup = fs::read(&backup).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), settled);
+        assert_eq!(fs::read(&backup).unwrap(), settled_backup);
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");
