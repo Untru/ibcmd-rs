@@ -506,3 +506,90 @@ fn business_task_flowchart_trailer_and_unknown_items_fail_closed() {
         }
     }
 }
+
+/// The two reserved Task UUID atoms are retained in native CF promotion; they
+/// do not enter XML or any effective first-publication service state.
+#[test]
+fn business_task_reserved_atoms_preserve_every_effective_service_row() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+
+    fn edit(input: &mut BootstrapInput, id: &str, slot: usize, value: Brace) {
+        let mut tree = parse_row_strict(&inflate(&input.staged_rows[id]).unwrap()).unwrap();
+        let owner = tree.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        owner[slot] = value;
+        input
+            .staged_rows
+            .insert(id.into(), deflate(&serialize_row(&tree)).unwrap());
+        regenerate_versions(input);
+    }
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = input(profile, Mode::Routes);
+        let expected = plan(&original, &opts).unwrap();
+        let first = owner(profile, "Tasks", "CovTask");
+        let second = owner(profile, "Tasks", "CovTemplate");
+        let process = owner(profile, "BusinessProcesses", "CovAddressedProcess");
+        let a = Uuid::from_u128(0xb817_a001).to_string();
+        let b = Uuid::from_u128(0xb817_a002).to_string();
+        let mut staged = original.clone();
+        for (id, slot, value) in [(&first, 13, &a), (&first, 14, &b), (&second, 13, &a)] {
+            let row = parse_row_strict(&inflate(&staged.staged_rows[id]).unwrap()).unwrap();
+            assert_eq!(row.at(&[1, slot]), Some(&Brace::nil_uuid()));
+            edit(&mut staged, id, slot, Brace::atom(value));
+        }
+        let unchanged = staged.staged_rows.clone();
+        let actual = plan(&staged, &opts).unwrap_or_else(|error| panic!("{profile:?}: {error:#}"));
+        assert_eq!(unchanged, staged.staged_rows);
+        assert_eq!(expected.names, actual.names);
+        assert_eq!(expected.schema, actual.schema);
+        assert_eq!(expected.created_tables, actual.created_tables);
+        assert_eq!(expected.initial_rows, actual.initial_rows);
+        assert_eq!(expected.asset_rows, actual.asset_rows);
+        for key in ibcmd_restructure::service_cache::CACHE_ORDER {
+            assert_eq!(
+                inflate(cache(&expected, key)).unwrap(),
+                inflate(cache(&actual, key)).unwrap(),
+                "{profile:?}/{key}"
+            );
+        }
+        let types =
+            TypeIndex::parse(&inflate(cache(&expected, rows::TYPE_INDEX)).unwrap()).unwrap();
+        let process_types = types
+            .sections
+            .iter()
+            .flat_map(|section| &section.entries)
+            .find(|entry| entry.object == process)
+            .unwrap();
+        let slot = &process_types.types[0];
+        for (field, bad) in [
+            (13, Brace::str(&a)),
+            (13, Brace::atom("not-a-uuid")),
+            (14, Brace::list(vec![Brace::atom(&a)])),
+            (14, Brace::atom(b.to_uppercase())),
+            (13, Brace::atom(&process)),
+            (14, Brace::atom(&first)),
+            (13, Brace::atom(&slot.type_id)),
+            (14, Brace::atom(&slot.value_id)),
+            (
+                13,
+                Brace::atom(ibcmd_restructure::service_cache::TYPE_SET_ORDER[0]),
+            ),
+            (
+                14,
+                Brace::atom(ibcmd_restructure::service_cache::CONFIGURATION_CLASS),
+            ),
+            (0, Brace::num(999)),
+        ] {
+            let mut corrupt = staged.clone();
+            edit(&mut corrupt, &first, field, bad.clone());
+            assert!(
+                plan(&corrupt, &opts).is_err(),
+                "{profile:?}: admitted invalid Task field {field}: {bad:?}"
+            );
+        }
+    }
+}
