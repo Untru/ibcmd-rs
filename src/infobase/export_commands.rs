@@ -12,6 +12,9 @@ use std::{
 
 /// Reads only the inventory, retaining the exact shared writer's bytes.
 pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
+    if args.extension.is_some() {
+        anyhow::bail!("export info/status of extensions is not supported yet");
+    }
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
         sqlcmd: args.sqlcmd.as_deref(),
@@ -22,12 +25,10 @@ pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
     };
     let config =
         super::resolve_export_query_connection(request, "infobase config export info/status")?;
-    if args.extension.is_some() {
-        anyhow::bail!("export info/status of extensions is not supported yet");
-    }
+    let postgres_snapshot = config.take_postgres_snapshot()?;
     let dump = super::dump_args(
         &config,
-        None,
+        postgres_snapshot,
         args.sqlcmd.as_deref(),
         args.trust_server_certificate,
         &args.db_pwd_env,
@@ -196,6 +197,12 @@ impl FileSink for ObjectSink {
 }
 
 pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: bool) -> Result<()> {
+    if args.extension.is_some() {
+        anyhow::bail!("export objects of extensions is not supported yet");
+    }
+    if names.is_empty() {
+        anyhow::bail!("no metadata objects selected");
+    }
     anyhow::ensure!(
         !args.output_dir.as_os_str().is_empty(),
         "object output directory must not be empty"
@@ -217,15 +224,10 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         incremental: true,
     };
     let config = super::resolve_export_query_connection(request, "infobase config export objects")?;
-    if args.extension.is_some() {
-        anyhow::bail!("export objects of extensions is not supported yet");
-    }
-    if names.is_empty() {
-        anyhow::bail!("no metadata objects selected");
-    }
+    let postgres_snapshot = config.take_postgres_snapshot()?;
     let mut dump = super::dump_args(
         &config,
-        None,
+        postgres_snapshot,
         args.sqlcmd.as_deref(),
         args.trust_server_certificate,
         &args.db_pwd_env,

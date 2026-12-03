@@ -155,14 +155,6 @@ fn is_postgres(common: &parse::Common) -> bool {
         .is_some_and(crate::infobase::is_postgres)
 }
 
-/// A command ibcmd-rs does not run on PostgreSQL yet, from the `--dbms`
-/// flag here or from the settings in the library (`infobase::import_config`).
-pub(crate) fn postgres_refusal(command: &str) -> String {
-    format!(
-        "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load; доступны также config save и первоначальный config apply"
-    )
-}
-
 /// `ibcmd server ...` and the platform's other modes: refused.
 pub fn run_other_mode(mode: &str) -> i32 {
     eprintln!("{}", unsupported_mode_message(mode));

@@ -195,6 +195,17 @@ impl ConnectionConfig {
         .map(Some)
     }
 
+    /// Transfer the exact generation captured by this connection's implicit
+    /// platform probe. All clones lose access to the single-use carrier.
+    fn take_postgres_snapshot(&self) -> Result<Option<crate::mssql_dump::PostgresExportSnapshot>> {
+        Ok(self
+            .postgres_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.transfer())
+            .transpose()?
+            .flatten())
+    }
+
     pub(crate) fn legacy_source_version(&self) -> Result<InfobaseConfigSourceVersion> {
         self.legacy_adapter.legacy_selector().ok_or_else(|| {
             anyhow!(
@@ -454,12 +465,7 @@ fn export_config_report_policy(
     native_versions: bool,
     chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName,
 ) -> Result<InfobaseConfigExportReport> {
-    let postgres_snapshot = config
-        .postgres_snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.transfer())
-        .transpose()?
-        .flatten();
+    let postgres_snapshot = config.take_postgres_snapshot()?;
     let source_version = config.legacy_source_version()?;
     let output_dir = absolute_path(output_dir_arg)?;
     if base.is_some() || sync {
@@ -1065,8 +1071,12 @@ pub(crate) fn resolve_export_query_connection(
     command: &str,
 ) -> Result<ConnectionConfig> {
     resolve_connection_with_guard(request, &Settings::load, |config| {
-        if is_postgres(&config.dbms) {
-            return Err(UnsupportedExportQuery(crate::dropin::postgres_refusal(command)).into());
+        if !is_postgres(&config.dbms) && ensure_mssql(&config.dbms).is_err() {
+            return Err(UnsupportedExportQuery(format!(
+                "Команда `{command}` для {} не поддерживается в этой версии ibcmd-rs",
+                config.dbms
+            ))
+            .into());
         }
         Ok(())
     })
