@@ -387,6 +387,36 @@ Index/sidecar publication must also preserve the old bound index and output
 state on any Source resource or publication failure. Live SQL save acceptance
 and other distinct source frontiers remain required.
 
+## B2.7: Configuration source scalar validation and text rendering
+
+The typed Configuration model is passed to the Source root writer, but its
+legacy validator still unconditionally applies `MAX_CANONICAL_TEXT_BYTES`
+(1 MiB), and its property tuple is assembled from intermediate growing owned
+strings before the checked text sink. This is an inherited compatibility
+quota, not a measured native brace-string or CF representation field.
+
+Propagate the selected policy to the scalar and localized-content checks:
+the bounded entrypoint retains the identical limit and diagnostic; Source
+retains actual native/reference/value and language-identifier admission,
+nonempty/duplicate language checks, same exact escaping and field ordering.
+Do not relax the separate unmeasured language identifier length rule as a
+side effect. Emit the same tuple directly to the checked text sink in the
+same 61-field order, including localized strings, role references and mobile
+permission descriptions, without creating whole extra copies of the large
+quoted/localized content. The sink still propagates allocation/cancel errors
+before artifact publication. The input/reference graph and native encoding
+stay unchanged. Further intake and collection allocation frontiers remain
+separate from this specific scalar-writer change.
+
+Observe the previous Source refusal at 1,048,593 UTF-8 bytes on an authored
+comment and localized content model. Prove exact complete escaped bytes,
+full tuple shape and bounded rejection; compare ordinary Source and bounded
+output byte-for-byte, including mobile permission descriptions and role
+references. Component encoding of a large model does not by itself prove
+native application acceptance of every platform property length: an actual
+public cycle and platform evidence for specific authored values remain
+separate when required.
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index

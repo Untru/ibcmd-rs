@@ -1843,6 +1843,40 @@ mod tests {
     }
 
     #[test]
+    fn source_configuration_body_preserves_large_authored_text() {
+        let (identities, graph) = fixture(&["Language"]);
+        let mut properties = ConfigurationBodyProperties::minimal("SourcePropertyFixture", 80_327);
+        let mut content = "x".repeat(MAX_CANONICAL_TEXT_BYTES);
+        content.push_str("\"текст\"\r\n終");
+        properties.detailed_information = vec![ConfigurationLocalizedString::new("en", &content)];
+        properties.comment = content.clone();
+
+        assert!(matches!(
+            compile_configuration_body(&identities, &graph, &profile(), &properties),
+            Err(SpecialEntryBuildError::InvalidConfigurationModel { reason })
+                if reason.contains("Properties/Comment") && reason.contains("exceeding")
+        ));
+        let entry = compile_configuration_body_with_policy(
+            &identities,
+            &graph,
+            &profile(),
+            &properties,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let packed = entry.outcome().compiled_payload().unwrap();
+        let plain = inflate_for_test(packed.bytes());
+        let text = std::str::from_utf8(&plain).unwrap();
+        let expected = format!("\"{}\"", content.replace('"', "\"\""));
+        assert_eq!(text.matches(&expected).count(), 2);
+        assert!(text.contains(&format!("{{1,\"en\",{expected}}}")));
+        let root = braced_fields(text.trim_start_matches('\u{feff}'));
+        assert_eq!(root.len(), 11);
+        assert_eq!(properties_tuple_fields(text).len(), 61);
+    }
+
+    #[test]
     fn configuration_body_fails_closed_for_unknown_families_and_wrong_refs() {
         let (identities, graph) = fixture(&["FutureFamily"]);
         let properties = ConfigurationBodyProperties::minimal("Demo", 80_327);

@@ -331,6 +331,12 @@ and `verify-change` / `review-change` to each integrated increment.
   and native archive kind witnesses. [Config-save evidence](evidence/public-config-save-source-policy-20261203.md)
   covers the two exact File runtime profiles; live SQL, remaining resource
   frontiers and the full integration gate stay open.
+- [ ] 6d-B2.7. Remove the inherited scalar text compatibility quota from
+  the explicit Source Configuration property writer, including localized
+  text and permission descriptions, and render the existing native tuple
+  through the checked sink instead of unchecked large intermediate strings.
+  Preserve exact bounded API, value/reference/identifier semantics and
+  cancellation; prove component and public cycle boundaries.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and
