@@ -314,7 +314,7 @@ mod tests {
             0x817a20,
             Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
         );
-        assert!(Dependencies::build(&[], &[], &[], &[], &[base, alias]).is_err());
+        assert!(Dependencies::build(&[], &[], &[], &[], &[], &[base, alias]).is_err());
     }
     #[test]
     fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {

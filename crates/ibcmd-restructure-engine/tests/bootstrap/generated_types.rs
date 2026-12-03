@@ -460,9 +460,10 @@ fn integration_service_multi_owner_order_requires_independent_native_measurement
                 ..Default::default()
             },
         );
-        let error = plan(&stage, &options)
-            .err()
-            .expect("unmeasured owner ordering must not be published");
+        let error = match plan(&stage, &options) {
+            Ok(_) => panic!("unmeasured owner ordering must not be published"),
+            Err(error) => error,
+        };
         assert!(
             format!("{error:#}").contains("multiple IntegrationService owners"),
             "{profile:?}: {error:#}"
