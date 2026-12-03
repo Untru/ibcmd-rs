@@ -43,3 +43,8 @@ regression observed the prior command incorrectly returning a generation;
 the corrected read validates the full effective physical inventory before
 reporting the identity. Incomplete non-effective stages follow the ordinary
 export fallback; an inconsistent selected inventory is not accepted.
+
+The corrected effective-inventory and remote-selector guards are also
+included in sealed integrated candidate `6d4d7fec4b20448bf06827f5ac5c33b13cee7075`;
+the twelve compact routes and all 48 exact generation wire checks pass again.
+Run index SHA-256 `c510501af96a77563cc44150a431d1c4f7e1ce7273ecb00f1cc72710bc572bde`.
