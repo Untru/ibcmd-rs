@@ -273,6 +273,7 @@ pub struct NodeLiteral {
 #[derive(Debug, Clone, Default)]
 pub struct ScriptInputs {
     pub(crate) source_preimages: Option<super::dynamic::SourceOwnerPreimages>,
+    pub(crate) identical_generation: Option<super::same_generation::Proof>,
     pub database: String,
     /// The client process: its own sessions do not count as "other".
     pub client_pid: u32,
@@ -438,6 +439,9 @@ fn assert_fingerprint(
 /// The whole apply as one T-SQL batch: one transaction that either leaves the
 /// database exactly as it was or moves every staged row into `Config`.
 pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
+    if let Some(proof) = &input.identical_generation {
+        proof.require_script(input)?;
+    }
     if !input.help_fold_aliases.is_empty() {
         use crate::apply_check::roles::DYNAMIC_UPDATE_INFIX;
         use ibcmd_restructure::service_cache::{CACHE_ORDER, SI_SUFFIX};
@@ -608,6 +612,9 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     // publication, marker cleanup, or ConfigSave consumption (including no-op).
     sql.push_str(&input.params_marker_guard_sql);
     sql.push_str(&input.help_services_guard_sql);
+    if let Some(proof) = &input.identical_generation {
+        sql.push_str(&proof.guard_sql()?);
+    }
     render_timestamps(&mut sql);
 
     // A restructuring the gate let through: the tables are rebuilt and the schema published inside
@@ -843,6 +850,9 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
         code::CLEANUP,
         "ConfigSave is not empty after the cleanup",
     );
+    if let Some(proof) = &input.identical_generation {
+        sql.push_str(&proof.postcondition_sql());
+    }
 
     if input.rehearse {
         writeln!(sql, "ROLLBACK TRANSACTION;").unwrap();
@@ -1377,6 +1387,7 @@ mod tests {
     fn inputs() -> ScriptInputs {
         ScriptInputs {
             source_preimages: None,
+            identical_generation: None,
             database: "db]x".to_owned(),
             client_pid: 4242,
             rehearse: false,

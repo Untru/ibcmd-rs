@@ -133,7 +133,7 @@ pub struct DynamicHistory {
     pub generations: Vec<Uuid>,
 }
 
-fn marker_fields(blob: &[u8]) -> Result<Vec<String>> {
+pub(super) fn marker_fields(blob: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(strip_bom(blob))
         .map_err(|_| anyhow!("a dynamic marker is not UTF-8"))?;
     let inner = text

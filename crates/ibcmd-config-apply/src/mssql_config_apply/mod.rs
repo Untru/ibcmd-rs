@@ -39,6 +39,7 @@ pub mod recovery;
 pub mod registrations;
 pub mod removals;
 pub mod repair;
+mod same_generation;
 pub mod si;
 pub mod sqlgen;
 pub mod synonyms;
@@ -74,6 +75,7 @@ enum LimitedExistingScope {
     Eds(Box<crate::apply_check::Verdict>),
     Help(Box<crate::apply_check::Verdict>),
     HelpFold,
+    Identical,
 }
 
 /// How the apply learns that nobody else is connected.
@@ -1078,6 +1080,11 @@ pub fn plan_with_gate(
                 options
                     .platform_profile
                     .require_existing_eds_apply_supported()
+            })
+            .or_else(|_| {
+                options
+                    .platform_profile
+                    .require_identical_stage_apply_supported()
             })?;
     }
     let replaced = read_row_metas(
@@ -1269,11 +1276,21 @@ pub fn plan_with_gate(
         .filter(|row| !staged_keys.contains(&row.key()))
         .count();
 
-    // versions: the staged row replaces the ordinary one and names a new
-    // generation.
-    let staged_versions = read_blob(client, database, "ConfigSave", "versions")?
-        .ok_or_else(|| anyhow!("ConfigSave holds no versions row: not a complete stage"))?;
-    let staged_versions = versions::parse_versions(&staged_versions)?;
+    // versions: bind the complete staged/active rows to their physical
+    // censuses. Ordinary publication usually names a new generation; the
+    // exact identical-stage case is separately proved below.
+    use crate::snapshot::mssql::SelectedTable;
+    use ibcmd_restructure::service_cache::configuration_rows;
+    let staged_versions = same_generation::read_bound_service(
+        client,
+        database,
+        SelectedTable::ConfigSave,
+        configuration_rows::VERSIONS,
+        &staged,
+    )?;
+    let staged_versions = versions::parse_versions_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&staged_versions)?,
+    )?;
     // A delta stage (the rows of a few objects and `versions`) is a stage too:
     // the native apply takes it and keeps the active `root` and `version`.
     for service in ["root", "version"] {
@@ -1283,9 +1300,16 @@ pub fn plan_with_gate(
             ));
         }
     }
-    let active_versions = read_blob(client, database, "Config", "versions")?
-        .ok_or_else(|| anyhow!("Config holds no versions row"))?;
-    let active_versions = versions::parse_versions(&active_versions)?;
+    let active_versions = same_generation::read_bound_service(
+        client,
+        database,
+        SelectedTable::Config,
+        configuration_rows::VERSIONS,
+        &replaced,
+    )?;
+    let active_versions = versions::parse_versions_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&active_versions)?,
+    )?;
     let config_marker = read_blob(client, database, "Config", "DynamicallyUpdated")?;
     let params_marker = read_blob(client, database, "Params", "DynamicallyUpdated")?;
     let history =
@@ -1325,14 +1349,56 @@ pub fn plan_with_gate(
             "typed Help folding requires no extension, registration or removal state"
         );
     }
-    let mut known = vec![active_versions.generation];
-    known.extend(history.generations.iter().copied());
-    if known.contains(&staged_versions.generation) {
+    let identical_generation = if active_versions.generation == staged_versions.generation {
+        let all_active = read_row_metas(
+            client,
+            &format!("SELECT {ROW_COLUMNS} FROM {db}.dbo.Config ORDER BY FileName, PartNo"),
+        )?;
+        anyhow::ensure!(
+            all_active == replaced,
+            "same-generation stage does not replace the complete active inventory"
+        );
+        anyhow::ensure!(
+            !has_change_registrations
+                && special.is_empty()
+                && removals.is_empty()
+                && !judged_deleted
+                && dropped_rows.is_empty()
+                && consumed.len() == 1
+                && consumed.contains(configuration_rows::DELETED)
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfo) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfoNGS) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestruct) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestructNGS) THEN 0 ELSE 1 END"
+                    )
+                )? == 1,
+            "same-generation stage has unmeasured registration, extension, removal or alias state"
+        );
+        let deleted = same_generation::read_bound_service(
+            client,
+            database,
+            SelectedTable::ConfigSave,
+            configuration_rows::DELETED,
+            &staged,
+        )?;
+        Some(same_generation::prove(same_generation::StageFacts {
+            active: &all_active,
+            staged: &staged,
+            active_versions: &active_versions,
+            staged_versions: &staged_versions,
+            deleted_packed: &deleted,
+            no_history: config_marker.is_none()
+                && params_marker.is_none()
+                && history.generations.is_empty(),
+        })?)
+    } else if history.generations.contains(&staged_versions.generation) {
         bail!(
             "the staged versions row reuses generation {}: the stage was made against another state",
             staged_versions.generation
         );
-    }
+    } else {
+        None
+    };
     let listed: std::collections::HashSet<String> = staged_versions
         .entries
         .iter()
@@ -1457,7 +1523,12 @@ pub fn plan_with_gate(
         }
     }
 
-    let limited_scope = if limited_existing && help_fold_body.is_some() {
+    let limited_scope = if limited_existing && identical_generation.is_some() {
+        options
+            .platform_profile
+            .require_identical_stage_apply_supported()?;
+        Some(LimitedExistingScope::Identical)
+    } else if limited_existing && help_fold_body.is_some() {
         options
             .platform_profile
             .require_existing_help_apply_supported()?;
@@ -1582,6 +1653,7 @@ pub fn plan_with_gate(
             match scope {
                 LimitedExistingScope::Catalog(existing_catalog::ExistingCatalog::Comment)
                 | LimitedExistingScope::Eds(_)
+                | LimitedExistingScope::Identical
                 | LimitedExistingScope::Help(_)
                 | LimitedExistingScope::HelpFold => structure.is_none(),
                 LimitedExistingScope::Catalog(
@@ -1651,11 +1723,12 @@ pub fn plan_with_gate(
     }
 
     // Files.MobileVersions.dat: a fresh GUID at the head.
-    let (files_rewrites, mut mobile_before) = if help_fold_body.is_some() {
-        (Vec::new(), None)
-    } else {
-        plan_mobile_versions(client, database, &mut report)?
-    };
+    let (files_rewrites, mut mobile_before) =
+        if help_fold_body.is_some() || identical_generation.is_some() {
+            (Vec::new(), None)
+        } else {
+            plan_mobile_versions(client, database, &mut report)?
+        };
 
     // The `Params` rows to rewrite: the search information of new objects.
     // The `.ui` rows (the platform's configuration-licensing records) are never
@@ -1696,7 +1769,7 @@ pub fn plan_with_gate(
         .collect();
     let mut synonym_records = 0usize;
     let synonyms_started = Instant::now();
-    if !staged_descriptors.is_empty() {
+    if identical_generation.is_none() && !staged_descriptors.is_empty() {
         let synonym_error = |error: anyhow::Error| {
             anyhow::Error::from(NeedsNativeApply::apply(format!(
                 "the object registry cannot be edited for the changed synonyms: {error:#}; run the native `ibcmd infobase config apply`"
@@ -1807,6 +1880,11 @@ pub fn plan_with_gate(
         help.eds_service_reconciled == eds_service_required,
         "existing EDS raw service plan differs from the structural gate"
     );
+    if identical_generation.is_some() {
+        let (guard, rewrite) = same_generation::plan_mobile_epoch(client, database)?;
+        help.guard.push_str(&guard);
+        help.rewrites.push(rewrite);
+    }
     if eds_service_required {
         // Revalidate the no-extension/no-registration preimage after acquiring
         // the actual publication locks, just as for measured Help folding.
@@ -2013,7 +2091,12 @@ pub fn plan_with_gate(
         .count() as i64;
     let mut consumed_names = consumed.iter().cloned().collect::<Vec<_>>();
     consumed_names.sort();
-    let marker_decision = if help_fold_body.is_some() {
+    let marker_decision = if identical_generation.is_some() {
+        params_marker::Decision {
+            clear: false,
+            guard_sql: String::new(),
+        }
+    } else if help_fold_body.is_some() {
         params_marker::Decision {
             clear: true,
             guard_sql: String::new(),
@@ -2037,6 +2120,7 @@ pub fn plan_with_gate(
     };
     let inputs = ScriptInputs {
         source_preimages: options.source_preimages.clone(),
+        identical_generation,
         database: options.database.clone(),
         client_pid: std::process::id(),
         rehearse: options.rehearse,

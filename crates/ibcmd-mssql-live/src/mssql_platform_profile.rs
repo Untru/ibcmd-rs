@@ -34,6 +34,7 @@ pub const CAPABILITY_CONFIG_APPLY_EXISTING_HELP: &str = "mssql.config.apply.exis
 /// Retained EDS root Comment and hidden DimensionTable identity regeneration.
 /// Declare only after the independent native MSSQL same-stage proof.
 pub const CAPABILITY_CONFIG_APPLY_EXISTING_EDS: &str = "mssql.config.apply.existing-eds";
+pub const CAPABILITY_CONFIG_APPLY_IDENTICAL_STAGE: &str = "mssql.config.apply.identical-stage";
 /// The dynamic (online) `config apply` of the drop-in (`--dynamic=force`): a small delta stage
 /// published as a generation while sessions are connected, with the writes the platform's own
 /// `force` makes besides (`docs/apply/dropin-dynamic.md`).
@@ -132,6 +133,12 @@ impl MssqlNativePlatformProfile {
 
     pub fn require_existing_eds_apply_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_EDS)
+    }
+
+    /// Separate full-stage header promotion is not an unrestricted existing
+    /// apply capability. Declare it only after native SQL measurements.
+    pub fn require_identical_stage_apply_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_IDENTICAL_STAGE)
     }
 
     /// The dynamic apply requires that its generation, its change registrations and
@@ -1855,6 +1862,10 @@ esac
         initial.require_existing_catalog_apply_supported().unwrap();
         initial.require_existing_help_apply_supported().unwrap();
         initial.require_dynamic_help_apply_supported().unwrap();
+        assert!(
+            initial.require_identical_stage_apply_supported().is_err(),
+            "the native File identical-stage oracle must not declare a SQL capability"
+        );
         assert!(
             MssqlNativePlatformProfile::Platform8_5_1_1150
                 .require_dynamic_help_apply_supported()
