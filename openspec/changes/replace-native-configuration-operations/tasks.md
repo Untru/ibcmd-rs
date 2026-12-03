@@ -150,6 +150,11 @@ and `verify-change` / `review-change` to each integrated increment.
   [Integrated initial-family replay](evidence/integrated-initial-families-fe2baae4.md):
   198 exact saved native stages, and all four full Coverage stages now advance
   through both register families to the next chart-family boundary.
+  Later [full combined Coverage first-publication evidence](../../../docs/apply/evidence/native-free-coverage-first-publication-20261203.md)
+  remeasures all 12 XML/CF × two exact platform × three backend cycles with
+  every input source file byte-identical and all 17 service/schema facts
+  matching. Remaining direct SQL and derived-state differences are recorded;
+  arbitrary existing-state changes and full family acceptance remain open.
 - [ ] 6b1. Implement first publication of configuration-generated
   application records, starting with measured empty and ordered nonempty
   enumerations. Bind them to the shared typed table definitions and all
@@ -169,7 +174,9 @@ and `verify-change` / `review-change` to each integrated increment.
   saved stages match CONFIG/schema/DBNames/32 SI on both profiles. The
   three empty-form export differences and fresh-create path are recorded
   in [integrated resource/locale proof](evidence/resource-cycle-and-file-locale.md);
-  complete resource-cycle acceptance is still open.
+  the full combined first-publication measurement now matches every source
+  file, including managed-form and common-resource files. Complete resource
+  lifecycle acceptance is still open.
 - [ ] 6b3. Preserve the native default empty root AutoCommandBar on the
   measured managed-form shape; reproduce in generated Coverage on both
   XML profiles before changing the decoder. Re-run the mixed resource
@@ -179,7 +186,8 @@ and `verify-change` / `review-change` to each integrated increment.
   unmeasured child/body/dependency variants. See [registry-only design](design-registry-only-families.md).
   Independent review approved the layout-bound implementation. Four original
   and two legacy/modern native controls match schema/name/registry/cache facts;
-  integrated live publication and unmeasured variants remain open.
+  combined live first-publication now succeeds on all six backend/profile
+  pairs from both XML and CF, as recorded above; unmeasured variants remain open.
 - [ ] 6c. Remove implementation size/count ceilings from normal CAS export and
   extension staging, including image materialization, manifest/identity,
   selected SQL capture, registry lookup and generated staging SQL. Reuse the

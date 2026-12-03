@@ -36,6 +36,40 @@ fn versions_are_observed_even_when_source_xml_was_not_changed() {
     );
 }
 #[test]
+fn unversioned_native_rows_are_never_declared_unchanged() {
+    let absent = r#"<ConfigDumpInfo><ConfigVersions>
+        <Metadata name="CommonTemplate.T" id="a"/>
+        <Metadata name="CommonTemplate.T.Template" id="b"/>
+        <Metadata name="Language.English" id="c" configVersion="v1"/>
+        </ConfigVersions></ConfigDumpInfo>"#;
+    let previous = ConfigDumpInfoSnapshot::parse(absent.as_bytes()).unwrap();
+    for xml in [
+        absent.to_owned(),
+        absent.replace(
+            "id=\"a\"/>",
+            &format!("id=\"a\" configVersion=\"{}\"/>", "0".repeat(40)),
+        ),
+    ] {
+        let current = ConfigDumpInfoSnapshot::parse(xml.as_bytes()).unwrap();
+        let comparison = current.compare(&previous);
+        assert!(!comparison.full_required);
+        assert_eq!(comparison.changes.len(), 2);
+        assert!(
+            comparison
+                .changes
+                .iter()
+                .all(|entry| entry.kind == ChangeKind::Modified)
+        );
+        assert!(
+            comparison
+                .changes
+                .iter()
+                .all(|entry| entry.name.starts_with("CommonTemplate."))
+        );
+    }
+}
+
+#[test]
 fn native_header_only_difference_is_not_a_version_change() {
     let bytes = tiny();
     let current = ConfigDumpInfoSnapshot::parse(&bytes).unwrap();

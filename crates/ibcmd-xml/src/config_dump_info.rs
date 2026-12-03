@@ -48,7 +48,7 @@ pub struct Entry {
 /// A missing native version (or an older export's spelling of the nil UUID)
 /// cannot prove that an object or body was unchanged.
 pub fn has_stored_version(value: &str) -> bool {
-    !value.is_empty() && !(value.len() == 40 && value.bytes().all(|byte| byte == b'0'))
+    !(value.is_empty() || value.len() == 40 && value.bytes().all(|byte| byte == b'0'))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
