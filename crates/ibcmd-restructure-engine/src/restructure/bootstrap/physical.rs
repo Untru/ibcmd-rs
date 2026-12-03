@@ -35,7 +35,7 @@ use ibcmd_restructure::{
     initial::InitialDateTime,
     schema::{external_data_source_layout, initial_cache_phases, integration_service_layout},
     service_cache::{
-        CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
+        CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND, WebSocketClientLayout,
         filter_service_cache::BY_FIELD_KIND,
     },
 };
@@ -223,6 +223,10 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let websocket_reservation = all.iter().any(|collection| {
+        collection.class == WebSocketClientLayout::FAMILY_UUID
+            && WebSocketClientLayout::reserves_initial_constants_group(collection.objects.len())
+    });
     let integration_services = all
         .iter()
         .find(|collection| {
@@ -332,6 +336,7 @@ pub(super) fn build(
             || !bots.is_empty()
             || !integration_services.is_empty()
             || !filter_owners.is_empty()
+            || websocket_reservation
             || generated_owners
                 .iter()
                 .any(super::generated_types::Generated::needs_constants_name)

@@ -26,6 +26,14 @@ impl WebSocketClientLayout {
         (Self::KIND, Self::FOLDER)
     }
 
+    /// Native 8.3.27.2214 and 8.5.1.1529 first publication reserves the global
+    /// Consts DBNames name for a nonempty WebSocketClient collection, even
+    /// when every owner is nonpredefined and no new physical row is created.
+    /// A root with no such owners does not acquire this reservation here.
+    pub const fn reserves_initial_constants_group(owner_count: usize) -> bool {
+        owner_count != 0
+    }
+
     /// A discriminator, not validation: malformed flags/counts must still be
     /// diagnosed as this family rather than an IntegrationService or Form.
     /// IntegrationService carries UUIDs in these positions, not three strings.
