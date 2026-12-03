@@ -288,3 +288,35 @@ After the integration, 320 config-apply, 130 apply-check and 108
 metadata-model library tests passed with zero failures (the existing 13/6
 ignored counts are unchanged). The affected crate Clippy `-D warnings`
 and physical-adapter policy guard both pass with no policy baseline change.
+
+## Actual appended-field source roundtrip and existing-stage regression
+
+Final sealed integrated candidate `91fd16f26ee1ae3080594686a7d80678d20982df`,
+embedded `dirty=false`, SHA-256
+`c867a8b8d9d976c5cb7b86e634f2fc5774cd535f0589a6b801564275e99e213b`.
+Both previously refused own XML import cases now succeed from the exact
+independently frozen native File preimage, with ordinary strict verification,
+exclusive own apply and export on 8.3.27.2214 and 8.5.1.1529. No platform
+executable is available in the candidate environment.
+
+All 17 logical DBNames/SI streams, all 12 complete inflated EDB owner
+streams, DBSchema, all 71 table definitions and nonservice data match the
+independent native result. All corresponding staged physical configuration
+parts are promoted exactly and ConfigSave is empty. Native full XML import
+had regenerated three hidden pairs; the own overlay retains those original
+identities. Thus its actual change-set vector is correctly one owner (not
+three), binds the actual staged generation and retains vector Creation;
+only that owner's EDB record changes. Every other existing EDB record is
+byte-exact to its preimage. Fresh SI/mobile epochs are valid and licensing
+records remain untouched. The 30 exported files match except the independent
+version IDs in `ConfigDumpInfo.xml`, which compare exactly after replacing
+only those 40-hex values. Repeat apply retains the full 1CD hash; all source
+and frozen oracle inputs are unchanged. Receipt SHA-256:
+`51beaa26903d91b4fe1b0d2ca4a3eb4edda9d8a74c6782fbf700579a7925034e`.
+
+The same sealed executable also passes all eight previous File full-comment,
+unrelated-comment, and identical-stage controls (complete raw contract and
+repeat). New immutable regression receipt SHA-256:
+`0dae03fbbad523137a688d5fbe9b39d2b8ef3c33fd3e28f508ecaeb11f2cf373`.
+This proves the measured File source/apply lifecycle, not universal nested
+metadata evolution or the corresponding SQL physical execution.
