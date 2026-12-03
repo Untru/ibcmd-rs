@@ -1116,20 +1116,40 @@ impl StorageEntry {
 
     /// Computes a platform-independent digest of every entry field.
     pub fn sha256(&self) -> Sha256Digest {
+        self.sha256_checked(&mut || Ok(()))
+            .expect("infallible hash callback")
+    }
+
+    /// Computes the same exact digest with cooperative checks on each byte
+    /// stream, including large retained packed and unpacked bodies.
+    pub fn sha256_checked(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Sha256Digest, StorageBuildError> {
+        check()?;
         let mut hasher = Sha256::new();
         hasher.update(b"ibcmd-storage-entry-v1\0");
-        hash_length_prefixed(&mut hasher, self.logical_name.as_str().as_bytes());
-        hash_length_prefixed(&mut hasher, self.logical_key.as_str().as_bytes());
+        hash_length_prefixed_checked(&mut hasher, self.logical_name.as_str().as_bytes(), check)?;
+        hash_length_prefixed_checked(&mut hasher, self.logical_key.as_str().as_bytes(), check)?;
         hasher.update(self.multipart.part_index.to_le_bytes());
         hasher.update(self.multipart.part_count.to_le_bytes());
-        hash_length_prefixed(&mut hasher, self.opaque_metadata.attributes());
-        hash_length_prefixed(&mut hasher, self.opaque_metadata.raw_header());
-        hash_length_prefixed(&mut hasher, self.payloads.packed.bytes());
-        hash_length_prefixed(&mut hasher, self.payloads.unpacked.bytes());
-        hash_length_prefixed(&mut hasher, self.compression.as_str().as_bytes());
-        hash_length_prefixed(&mut hasher, self.origin.source_profile.as_str().as_bytes());
-        hash_length_prefixed(&mut hasher, self.origin.provenance.as_str().as_bytes());
-        digest_from_hasher(hasher)
+        hash_length_prefixed_checked(&mut hasher, self.opaque_metadata.attributes(), check)?;
+        hash_length_prefixed_checked(&mut hasher, self.opaque_metadata.raw_header(), check)?;
+        hash_length_prefixed_checked(&mut hasher, self.payloads.packed.bytes(), check)?;
+        hash_length_prefixed_checked(&mut hasher, self.payloads.unpacked.bytes(), check)?;
+        hash_length_prefixed_checked(&mut hasher, self.compression.as_str().as_bytes(), check)?;
+        hash_length_prefixed_checked(
+            &mut hasher,
+            self.origin.source_profile.as_str().as_bytes(),
+            check,
+        )?;
+        hash_length_prefixed_checked(
+            &mut hasher,
+            self.origin.provenance.as_str().as_bytes(),
+            check,
+        )?;
+        check()?;
+        Ok(digest_from_hasher(hasher))
     }
 }
 
@@ -1162,10 +1182,6 @@ impl<'de> Deserialize<'de> for StorageEntry {
         )
         .map_err(de::Error::custom)
     }
-}
-
-fn hash_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
-    hash_length_prefixed_checked(hasher, bytes, &mut || Ok(())).expect("infallible hash callback");
 }
 
 fn hash_length_prefixed_checked(
@@ -1345,14 +1361,26 @@ impl StorageImage {
 
     /// Computes an order-sensitive platform-independent image digest.
     pub fn sha256(&self) -> Sha256Digest {
+        self.sha256_checked(&mut || Ok(()))
+            .expect("infallible hash callback")
+    }
+
+    /// Computes the same ordered image digest, checking cancellation while
+    /// visiting every retained entry rather than only between entries.
+    pub fn sha256_checked(
+        &self,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Sha256Digest, StorageBuildError> {
+        check()?;
         let mut hasher = Sha256::new();
         hasher.update(b"ibcmd-storage-image-v1\0");
         let count = u64::try_from(self.entries.len()).expect("entry count fits into u64");
         hasher.update(count.to_le_bytes());
         for entry in &self.entries {
-            hasher.update(entry.sha256().as_bytes());
+            hasher.update(entry.sha256_checked(check)?.as_bytes());
         }
-        digest_from_hasher(hasher)
+        check()?;
+        Ok(digest_from_hasher(hasher))
     }
 }
 
@@ -2533,11 +2561,48 @@ mod tests {
             StorageImage::new(vec![entry("b", 0, 1, b"two"), entry("a", 0, 1, b"one")]).unwrap();
         assert_eq!(image.entries()[0].logical_key().as_str(), "b");
         assert_eq!(image.entries()[1].logical_key().as_str(), "a");
+        // Observed from the unchanged digest implementation before adding
+        // cooperative checks; the serialized digest domain must not change.
+        assert_eq!(
+            image.sha256().to_string(),
+            "f8b24c69c0895b7a29c3c1fe653e1b00628729eff989a42b0a8cb4afc736bd68"
+        );
+        assert_eq!(
+            image.sha256_checked(&mut || Ok(())).unwrap(),
+            image.sha256()
+        );
 
         let reversed =
             StorageImage::new(vec![entry("a", 0, 1, b"one"), entry("b", 0, 1, b"two")]).unwrap();
         assert_ne!(image.sha256(), reversed.sha256());
         assert_eq!(image.sha256(), image.clone().sha256());
+    }
+
+    #[test]
+    fn checked_image_digest_can_stop_within_one_retained_payload() {
+        let bytes = vec![7; 64 * 1024];
+        let image = StorageImage::new(vec![entry("large", 0, 1, &bytes)]).unwrap();
+        let mut calls = 0;
+        let error = image
+            .sha256_checked(&mut || {
+                calls += 1;
+                if calls == 16 {
+                    Err(StorageBuildError::Interrupted(
+                        "stop inside retained body".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, StorageBuildError::Interrupted(ref reason) if reason == "stop inside retained body")
+        );
+        assert_eq!(calls, 16);
+        assert_eq!(
+            image.sha256_checked(&mut || Ok(())).unwrap(),
+            image.sha256()
+        );
     }
 
     #[test]

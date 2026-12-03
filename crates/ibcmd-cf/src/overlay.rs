@@ -7,7 +7,8 @@
 //! their order, headers, attributes, payload bytes, compression and origin.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     error::Error,
     fmt::{self, Display, Formatter},
     path::Path,
@@ -17,16 +18,17 @@ use ibcmd_core::{
     limits::ResourceLimits,
     source_policy::SourceOperationPolicy,
     storage::{
-        CompressionKind, Sha256Digest, StorageBuildError, StorageEntry, StorageImage, StorageKey,
-        StoragePatch, StoragePatchOutcome, StoragePatchTarget, StoragePayloads,
+        CompressionKind, OpaqueStorageMetadata, Sha256Digest, StorageBuildError, StorageEntry,
+        StorageImage, StorageKey, StorageOrigin, StoragePatch, StoragePatchBuildError,
+        StoragePatchOutcome, StoragePatchTarget, StoragePayloads,
     },
 };
 use serde::Serialize;
 
 use crate::{
     archive::CfArchive,
-    payload::{PayloadDecodeError, PayloadEncoding, decode_payload},
-    writer::{AtomicRepackError, AtomicRepackReport, publish_storage_image_new},
+    payload::{PayloadDecodeError, PayloadDecoder, PayloadEncoding},
+    writer::{AtomicRepackError, AtomicRepackReport, publish_storage_image_new_with_policy},
 };
 
 const VERSIONS_KEY: &str = "versions";
@@ -52,25 +54,41 @@ pub trait OverlayCodec {
         changed_keys: &[String],
     ) -> Result<Vec<u8>, String>;
 
+    /// Explicit opt-in to source-accounted base resolution. A legacy codec
+    /// must not silently cross from Source back to a bounded decoder.
     fn resolve_needs_base_with_policy(
         &mut self,
         target: &StoragePatchTarget,
         required: &StorageKey,
         base: &StorageEntry,
-        _policy: SourceOperationPolicy,
-        _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Vec<u8>, OverlayCodecError> {
+        check()?;
+        if policy == SourceOperationPolicy::Source {
+            return Err(OverlayCodecError::Message(
+                "base-resolution codec does not implement the Source operation policy".into(),
+            ));
+        }
         self.resolve_needs_base(target, required, base)
             .map_err(Into::into)
     }
 
+    /// Explicit opt-in to source-accounted versions updates; the callback
+    /// remains available to the caller-owned codec throughout its work.
     fn update_versions_with_policy(
         &mut self,
         base: &StorageEntry,
         changed_keys: &[String],
-        _policy: SourceOperationPolicy,
-        _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
     ) -> Result<Vec<u8>, OverlayCodecError> {
+        check()?;
+        if policy == SourceOperationPolicy::Source {
+            return Err(OverlayCodecError::Message(
+                "versions codec does not implement the Source operation policy".into(),
+            ));
+        }
         self.update_versions(base, changed_keys).map_err(Into::into)
     }
 
@@ -82,10 +100,30 @@ pub trait OverlayCodec {
     }
 }
 
+/// A source-family callback may report the original typed resource or
+/// interruption error instead of laundering it through a diagnostic string.
 #[derive(Debug)]
 pub enum OverlayCodecError {
     Message(String),
     Storage(StorageBuildError),
+}
+
+impl Display for OverlayCodecError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(message) => formatter.write_str(message),
+            Self::Storage(source) => source.fmt(formatter),
+        }
+    }
+}
+
+impl Error for OverlayCodecError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Message(_) => None,
+            Self::Storage(source) => Some(source),
+        }
+    }
 }
 
 impl From<String> for OverlayCodecError {
@@ -323,6 +361,7 @@ pub enum OverlayError {
         logical_key: String,
         source: PayloadDecodeError,
     },
+    PatchBuild(StoragePatchBuildError),
     Storage(StorageBuildError),
 }
 
@@ -369,6 +408,7 @@ impl Display for OverlayError {
                 formatter,
                 "replacement payload for `{logical_key}` cannot be decoded: {source}"
             ),
+            Self::PatchBuild(source) => write!(formatter, "invalid overlay patch: {source}"),
             Self::Storage(source) => write!(formatter, "invalid overlay storage image: {source}"),
         }
     }
@@ -379,6 +419,7 @@ impl Error for OverlayError {
         match self {
             Self::Preflight(source) => Some(source),
             Self::PayloadDecode { source, .. } => Some(source),
+            Self::PatchBuild(source) => Some(source),
             Self::Storage(source) => Some(source),
             Self::NeedsBaseCodec { .. }
             | Self::VersionsCodec { .. }
@@ -390,6 +431,15 @@ impl Error for OverlayError {
 impl From<StorageBuildError> for OverlayError {
     fn from(source: StorageBuildError) -> Self {
         Self::Storage(source)
+    }
+}
+
+impl From<StoragePatchBuildError> for OverlayError {
+    fn from(error: StoragePatchBuildError) -> Self {
+        match error {
+            StoragePatchBuildError::Storage(source) => Self::Storage(source),
+            other => Self::PatchBuild(other),
+        }
     }
 }
 
@@ -445,26 +495,83 @@ pub fn apply_overlay<C: OverlayCodec>(
     codec: &mut C,
     limits: ResourceLimits,
 ) -> Result<(StorageImage, OverlayReport), OverlayError> {
-    let plan =
-        preflight(base, patch, codec.requires_versions()).map_err(OverlayError::Preflight)?;
-    let mut entries = base.entries().to_vec();
-    let mut changes = Vec::with_capacity(patch.len().saturating_add(1));
+    apply_overlay_with_policy(
+        base,
+        patch,
+        codec,
+        limits,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Applies an exact overlay with explicitly selected resource accounting and
+/// a shared cancellation callback. A Source operation requires codecs that
+/// explicitly support Source; it never silently invokes bounded codecs.
+pub fn apply_overlay_with_policy<C: OverlayCodec>(
+    base: &StorageImage,
+    patch: &StoragePatch,
+    codec: &mut C,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(StorageImage, OverlayReport), OverlayError> {
+    check()?;
+    let plan = preflight(base, patch, codec.requires_versions(), check)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(base.len())
+        .map_err(|error| allocation("overlay image entries", error))?;
+    for entry in base.entries() {
+        check()?;
+        entries.push(if policy == SourceOperationPolicy::Source {
+            entry.try_clone_owned(check)?
+        } else {
+            entry.clone()
+        });
+    }
+    let mut changes = Vec::new();
+    let change_capacity = patch
+        .len()
+        .checked_add(1)
+        .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+    changes
+        .try_reserve_exact(change_capacity)
+        .map_err(|error| allocation("overlay changes", error))?;
 
     for planned in &plan.entries {
+        check()?;
         let patch_entry = &patch.entries()[planned.patch_index];
         let packed = match patch_entry.outcome() {
-            StoragePatchOutcome::Compiled(payload) => payload.bytes().to_vec(),
-            StoragePatchOutcome::NeedsBase { required, .. } => codec
-                .resolve_needs_base(
-                    patch_entry.target(),
-                    required,
-                    &entries[planned.required_base_index.expect("preflighted base")],
-                )
-                .map_err(|message| OverlayError::NeedsBaseCodec {
-                    logical_key: patch_entry.target().key().as_str().to_owned(),
-                    required: required.as_str().to_owned(),
-                    message,
-                })?,
+            StoragePatchOutcome::Compiled(payload) => copy_bytes(payload.bytes(), check)?,
+            StoragePatchOutcome::NeedsBase { required, .. } => {
+                let required_base =
+                    &entries[planned.required_base_index.expect("preflighted base")];
+                let result = if policy == SourceOperationPolicy::Source {
+                    codec.resolve_needs_base_with_policy(
+                        patch_entry.target(),
+                        required,
+                        required_base,
+                        policy,
+                        check,
+                    )
+                } else {
+                    codec
+                        .resolve_needs_base(patch_entry.target(), required, required_base)
+                        .map_err(Into::into)
+                };
+                match result {
+                    Ok(packed) => packed,
+                    Err(OverlayCodecError::Storage(source)) => return Err(source.into()),
+                    Err(OverlayCodecError::Message(message)) => {
+                        return Err(OverlayError::NeedsBaseCodec {
+                            logical_key: owned_key(patch_entry.target().key(), check)?,
+                            required: owned_key(required, check)?,
+                            message,
+                        });
+                    }
+                }
+            }
             StoragePatchOutcome::Unsupported { .. } => {
                 unreachable!("unsupported outcomes are rejected by preflight")
             }
@@ -474,61 +581,83 @@ pub fn apply_overlay<C: OverlayCodec>(
             StoragePatchOutcome::NeedsBase { .. } => OverlayChangeSource::NeedsBase,
             StoragePatchOutcome::Unsupported { .. } => unreachable!(),
         };
-        replace_payload(
+        check()?;
+        changes.push(replace_payload(
             &mut entries,
             planned.target_index,
             packed,
             source,
             limits,
-            &mut changes,
-        )?;
+            policy,
+            check,
+        )?);
     }
 
     if let Some(versions_index) = plan.versions_index {
-        let packed = codec
-            .update_versions(&entries[versions_index], &plan.changed_keys)
-            .map_err(|message| OverlayError::VersionsCodec { message })?;
-        replace_payload(
+        check()?;
+        let result = if policy == SourceOperationPolicy::Source {
+            codec.update_versions_with_policy(
+                &entries[versions_index],
+                &plan.changed_keys,
+                policy,
+                check,
+            )
+        } else {
+            codec
+                .update_versions(&entries[versions_index], &plan.changed_keys)
+                .map_err(Into::into)
+        };
+        let packed = match result {
+            Ok(packed) => packed,
+            Err(OverlayCodecError::Storage(source)) => return Err(source.into()),
+            Err(OverlayCodecError::Message(message)) => {
+                return Err(OverlayError::VersionsCodec { message });
+            }
+        };
+        check()?;
+        changes.push(replace_payload(
             &mut entries,
             versions_index,
             packed,
             OverlayChangeSource::Versions,
             limits,
-            &mut changes,
-        )?;
+            policy,
+            check,
+        )?);
     }
 
-    // The retained budget the caller derived from its input, not the 512 MiB
-    // floor: a 187 MB configuration retains more (2.1.34.1.cf: 537 MB).
-    let image = StorageImage::with_retained_byte_limit(entries, limits.max_retained_bytes_usize())?;
+    check()?;
+    let image = if policy == SourceOperationPolicy::Source {
+        StorageImage::from_owned_entries(entries, check)?
+    } else {
+        // The retained budget derived from the bounded caller's input, not
+        // just the 512 MiB floor (2.1.34.1.cf: 537 MB retained).
+        StorageImage::with_retained_byte_limit(entries, limits.max_retained_bytes_usize())?
+    };
+    // Every validated patch target is unique. Only an explicit versions edit
+    // also touched by the automatic versions update can occur twice.
     let changed_physical = changes
-        .iter()
-        .map(|change| (change.logical_key.as_str(), change.part_index))
-        .collect::<BTreeSet<_>>()
-        .len();
+        .len()
+        .checked_sub(usize::from(
+            plan.versions_index.is_some() && plan.versions_targeted,
+        ))
+        .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
     let report = OverlayReport {
         schema_version: 1,
         base_entries: base.len(),
         output_entries: image.len(),
-        preserved_entries: image.len().saturating_sub(changed_physical),
+        preserved_entries: image
+            .len()
+            .checked_sub(changed_physical)
+            .ok_or(StorageBuildError::RetainedByteCountOverflow)?,
         requested_entries: patch.len(),
         versions_updated: plan.versions_index.is_some(),
-        patch_sha256: patch.sha256().to_string(),
-        output_image_sha256: image.sha256().to_string(),
+        patch_sha256: patch.sha256_checked(check)?.to_string(),
+        output_image_sha256: image.sha256_checked(check)?.to_string(),
         changes,
     };
+    check()?;
     Ok((image, report))
-}
-
-pub fn apply_overlay_with_policy<C: OverlayCodec>(
-    base: &StorageImage,
-    patch: &StoragePatch,
-    codec: &mut C,
-    limits: ResourceLimits,
-    _policy: SourceOperationPolicy,
-    _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<(StorageImage, OverlayReport), OverlayError> {
-    apply_overlay(base, patch, codec, limits)
 }
 
 /// Applies, writes, synchronizes, reopens, validates and atomically publishes
@@ -540,26 +669,44 @@ pub fn publish_overlay_new<C: OverlayCodec>(
     destination: impl AsRef<Path>,
     limits: ResourceLimits,
 ) -> Result<PublishedOverlay, PublishOverlayError> {
-    let (image, overlay) =
-        apply_overlay(base.image(), patch, codec, limits).map_err(PublishOverlayError::Overlay)?;
-    let publication = publish_storage_image_new(base.metadata(), &image, destination, limits)
-        .map_err(PublishOverlayError::Publication)?;
-    Ok(PublishedOverlay {
-        overlay,
-        publication,
-    })
+    publish_overlay_new_with_policy(
+        base,
+        patch,
+        codec,
+        destination,
+        limits,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
 }
 
+/// Applies and atomically republishes the exact archive with the selected
+/// accounting and cancellation contract until the no-clobber commit point.
 pub fn publish_overlay_new_with_policy<C: OverlayCodec>(
     base: &CfArchive,
     patch: &StoragePatch,
     codec: &mut C,
     destination: impl AsRef<Path>,
     limits: ResourceLimits,
-    _policy: SourceOperationPolicy,
-    _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<PublishedOverlay, PublishOverlayError> {
-    publish_overlay_new(base, patch, codec, destination, limits)
+    let (image, overlay) =
+        apply_overlay_with_policy(base.image(), patch, codec, limits, policy, check)
+            .map_err(PublishOverlayError::Overlay)?;
+    let publication = publish_storage_image_new_with_policy(
+        base.metadata(),
+        &image,
+        destination,
+        limits,
+        policy,
+        check,
+    )
+    .map_err(PublishOverlayError::Publication)?;
+    Ok(PublishedOverlay {
+        overlay,
+        publication,
+    })
 }
 
 #[derive(Debug)]
@@ -574,59 +721,93 @@ struct OverlayPlan {
     entries: Vec<OverlayPlanEntry>,
     changed_keys: Vec<String>,
     versions_index: Option<usize>,
+    versions_targeted: bool,
 }
 
 fn preflight(
     base: &StorageImage,
     patch: &StoragePatch,
     requires_versions: bool,
-) -> Result<OverlayPlan, OverlayPreflightError> {
-    let mut exact = BTreeMap::<(&str, u32), usize>::new();
-    let mut by_key = BTreeMap::<&str, Vec<usize>>::new();
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<OverlayPlan, OverlayError> {
+    check()?;
+    let mut exact = HashMap::<(&str, u32), usize>::new();
+    // Only cardinality and the first candidate matter for required entries.
+    let mut by_key = HashMap::<&str, (usize, usize)>::new();
+    exact
+        .try_reserve(base.len())
+        .map_err(|error| allocation("overlay exact target index", error))?;
+    by_key
+        .try_reserve(base.len())
+        .map_err(|error| allocation("overlay required base index", error))?;
     for (index, entry) in base.entries().iter().enumerate() {
+        check()?;
         exact.insert(
             (entry.logical_key().as_str(), entry.multipart().part_index()),
             index,
         );
-        by_key
+        let (_, count) = by_key
             .entry(entry.logical_key().as_str())
-            .or_default()
-            .push(index);
+            .or_insert((index, 0));
+        *count = count
+            .checked_add(1)
+            .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
     }
 
     let mut blockers = Vec::new();
-    let mut entries = Vec::with_capacity(patch.len());
-    let mut changed_keys = BTreeSet::<String>::new();
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(patch.len())
+        .map_err(|error| allocation("overlay plan entries", error))?;
+    // A reserved heap supports sorted unique output while checking between
+    // each insertion/removal, unlike a whole-source uninterruptible sort.
+    let mut changed_keys = BinaryHeap::<Reverse<&StorageKey>>::new();
+    changed_keys
+        .try_reserve_exact(patch.len())
+        .map_err(|error| allocation("overlay changed keys", error))?;
+    let mut versions_targeted = false;
     for (patch_index, entry) in patch.entries().iter().enumerate() {
+        check()?;
         let target = entry.target();
         let key = target.key().as_str();
         let part = target.multipart().part_index();
         if key != VERSIONS_KEY {
-            changed_keys.insert(key.to_owned());
+            changed_keys.push(Reverse(target.key()));
+        } else {
+            versions_targeted = true;
         }
         if let StoragePatchOutcome::Unsupported { reason } = entry.outcome() {
-            blockers.push(OverlayBlocker::Unsupported {
-                logical_key: key.to_owned(),
-                part_index: part,
-                reason: reason.as_str().to_owned(),
-            });
+            push_blocker(
+                &mut blockers,
+                OverlayBlocker::Unsupported {
+                    logical_key: owned_key(target.key(), check)?,
+                    part_index: part,
+                    reason: reason.try_clone_owned(check)?.into_string(),
+                },
+            )?;
         }
 
         let Some(target_index) = exact.get(&(key, part)).copied() else {
-            blockers.push(OverlayBlocker::MissingTarget {
-                logical_key: key.to_owned(),
-                part_index: part,
-            });
+            push_blocker(
+                &mut blockers,
+                OverlayBlocker::MissingTarget {
+                    logical_key: owned_key(target.key(), check)?,
+                    part_index: part,
+                },
+            )?;
             continue;
         };
         let base_target = &base.entries()[target_index];
         if base_target.multipart().part_count() != target.multipart().part_count() {
-            blockers.push(OverlayBlocker::MultipartMismatch {
-                logical_key: key.to_owned(),
-                part_index: part,
-                expected_part_count: base_target.multipart().part_count(),
-                actual_part_count: target.multipart().part_count(),
-            });
+            push_blocker(
+                &mut blockers,
+                OverlayBlocker::MultipartMismatch {
+                    logical_key: owned_key(target.key(), check)?,
+                    part_index: part,
+                    expected_part_count: base_target.multipart().part_count(),
+                    actual_part_count: target.multipart().part_count(),
+                },
+            )?;
             continue;
         }
 
@@ -634,21 +815,27 @@ fn preflight(
             StoragePatchOutcome::NeedsBase { required, .. } => {
                 match by_key.get(required.as_str()) {
                     None => {
-                        blockers.push(OverlayBlocker::MissingRequiredBase {
-                            logical_key: key.to_owned(),
-                            required: required.as_str().to_owned(),
-                        });
+                        push_blocker(
+                            &mut blockers,
+                            OverlayBlocker::MissingRequiredBase {
+                                logical_key: owned_key(target.key(), check)?,
+                                required: owned_key(required, check)?,
+                            },
+                        )?;
                         continue;
                     }
-                    Some(candidates) if candidates.len() != 1 => {
-                        blockers.push(OverlayBlocker::AmbiguousRequiredBase {
-                            logical_key: key.to_owned(),
-                            required: required.as_str().to_owned(),
-                            candidates: candidates.len(),
-                        });
+                    Some((_, count)) if *count != 1 => {
+                        push_blocker(
+                            &mut blockers,
+                            OverlayBlocker::AmbiguousRequiredBase {
+                                logical_key: owned_key(target.key(), check)?,
+                                required: owned_key(required, check)?,
+                                candidates: *count,
+                            },
+                        )?;
                         continue;
                     }
-                    Some(candidates) => Some(candidates[0]),
+                    Some((index, _)) => Some(*index),
                 }
             }
             StoragePatchOutcome::Compiled(_) | StoragePatchOutcome::Unsupported { .. } => None,
@@ -666,29 +853,85 @@ fn preflight(
         match by_key.get(VERSIONS_KEY) {
             None => {
                 if requires_versions {
-                    blockers.push(OverlayBlocker::MissingVersions);
+                    push_blocker(&mut blockers, OverlayBlocker::MissingVersions)?;
                 }
                 None
             }
-            Some(candidates) if candidates.len() != 1 => {
-                blockers.push(OverlayBlocker::MultipartVersions {
-                    parts: candidates.len(),
-                });
+            Some((_, count)) if *count != 1 => {
+                push_blocker(
+                    &mut blockers,
+                    OverlayBlocker::MultipartVersions { parts: *count },
+                )?;
                 None
             }
-            Some(candidates) => Some(candidates[0]),
+            Some((index, _)) => Some(*index),
         }
     };
 
-    if blockers.is_empty() {
-        Ok(OverlayPlan {
-            entries,
-            changed_keys: changed_keys.into_iter().collect(),
-            versions_index,
-        })
-    } else {
-        Err(OverlayPreflightError { blockers })
+    check()?;
+    if !blockers.is_empty() {
+        return Err(OverlayError::Preflight(OverlayPreflightError { blockers }));
     }
+    // Preserve native codec input order independent of the hash indexes.
+    let mut owned_keys = Vec::new();
+    owned_keys
+        .try_reserve_exact(changed_keys.len())
+        .map_err(|error| allocation("overlay owned changed keys", error))?;
+    let mut previous = None;
+    while let Some(Reverse(key)) = changed_keys.pop() {
+        check()?;
+        if previous != Some(key) {
+            owned_keys.push(owned_key(key, check)?);
+            previous = Some(key);
+        }
+    }
+    Ok(OverlayPlan {
+        entries,
+        changed_keys: owned_keys,
+        versions_index,
+        versions_targeted,
+    })
+}
+
+fn allocation(resource: &'static str, error: impl Display) -> StorageBuildError {
+    StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    }
+}
+
+fn owned_key(
+    key: &StorageKey,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, StorageBuildError> {
+    Ok(key.try_clone_owned(check)?.into_string())
+}
+
+fn push_blocker(
+    blockers: &mut Vec<OverlayBlocker>,
+    blocker: OverlayBlocker,
+) -> Result<(), StorageBuildError> {
+    blockers
+        .try_reserve(1)
+        .map_err(|error| allocation("overlay preflight blockers", error))?;
+    blockers.push(blocker);
+    Ok(())
+}
+
+fn copy_bytes(
+    bytes: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, StorageBuildError> {
+    check()?;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|error| allocation("overlay owned bytes", error))?;
+    for chunk in bytes.chunks(8192) {
+        check()?;
+        copy.extend_from_slice(chunk);
+    }
+    check()?;
+    Ok(copy)
 }
 
 fn replace_payload(
@@ -697,47 +940,77 @@ fn replace_payload(
     packed: Vec<u8>,
     source: OverlayChangeSource,
     limits: ResourceLimits,
-    changes: &mut Vec<OverlayChangeReport>,
-) -> Result<(), OverlayError> {
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<OverlayChangeReport, OverlayError> {
+    check()?;
     let base = &entries[index];
-    let encoding = compression_encoding(base.logical_key().as_str(), base.compression())?;
-    let unpacked = decode_payload(encoding, &packed, limits)
-        .map_err(|source| OverlayError::PayloadDecode {
-            logical_key: base.logical_key().as_str().to_owned(),
-            source,
-        })?
-        .into_bytes();
-    let before_sha256 = Sha256Digest::for_bytes(base.packed_payload());
-    let after_sha256 = Sha256Digest::for_bytes(&packed);
-    let replacement = StorageEntry::new(
-        base.logical_name().clone(),
-        base.logical_key().clone(),
-        base.multipart(),
-        base.opaque_metadata().clone(),
-        StoragePayloads::new(packed, unpacked)?,
-        base.compression().clone(),
-        base.origin().clone(),
-    )?;
-    changes.push(OverlayChangeReport {
-        logical_key: base.logical_key().as_str().to_owned(),
+    let encoding = compression_encoding(base.logical_key(), base.compression(), check)?;
+    let unpacked = match PayloadDecoder::with_policy(limits, policy)
+        .decode_with_check(encoding, &packed, check)
+    {
+        Ok(payload) => payload.into_bytes(),
+        Err(PayloadDecodeError::Storage(source)) => return Err(source.into()),
+        Err(source) => {
+            return Err(OverlayError::PayloadDecode {
+                logical_key: owned_key(base.logical_key(), check)?,
+                source,
+            });
+        }
+    };
+    let before_sha256 = Sha256Digest::for_bytes_checked(base.packed_payload(), check)?;
+    let after_sha256 = Sha256Digest::for_bytes_checked(&packed, check)?;
+    let replacement = if policy == SourceOperationPolicy::Source {
+        StorageEntry::new(
+            base.logical_name().try_clone_owned(check)?,
+            base.logical_key().try_clone_owned(check)?,
+            base.multipart(),
+            OpaqueStorageMetadata::from_owned_with_policy(
+                copy_bytes(base.attributes(), check)?,
+                copy_bytes(base.raw_header(), check)?,
+                policy,
+                check,
+            )?,
+            StoragePayloads::from_owned_bytes(packed, unpacked, check)?,
+            base.compression().clone(),
+            StorageOrigin::new(
+                base.origin().source_profile().clone(),
+                base.origin().provenance().try_clone_owned(check)?,
+            ),
+        )?
+    } else {
+        StorageEntry::new(
+            base.logical_name().clone(),
+            base.logical_key().clone(),
+            base.multipart(),
+            base.opaque_metadata().clone(),
+            StoragePayloads::new(packed, unpacked)?,
+            base.compression().clone(),
+            base.origin().clone(),
+        )?
+    };
+    let report = OverlayChangeReport {
+        logical_key: owned_key(base.logical_key(), check)?,
         part_index: base.multipart().part_index(),
         source,
         before_sha256: before_sha256.to_string(),
         after_sha256: after_sha256.to_string(),
-    });
+    };
+    check()?;
     entries[index] = replacement;
-    Ok(())
+    Ok(report)
 }
 
 fn compression_encoding(
-    logical_key: &str,
+    logical_key: &StorageKey,
     compression: &CompressionKind,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<PayloadEncoding, OverlayError> {
     match compression.as_str() {
         "stored" => Ok(PayloadEncoding::Stored),
         "raw-deflate" => Ok(PayloadEncoding::RawDeflate),
         other => Err(OverlayError::UnsupportedCompression {
-            logical_key: logical_key.to_owned(),
+            logical_key: owned_key(logical_key, check)?,
             compression: other.to_owned(),
         }),
     }
@@ -822,11 +1095,11 @@ mod tests {
         .unwrap()
     }
 
-    fn generated_base(revision: Revision) -> CfArchive {
-        let retained =
-            b"// ordinary documentation in this generated module is quite long.\r\n".repeat(39_800);
+    fn generated_base(revision: Revision, long_body: bool) -> CfArchive {
+        let retained = b"// ordinary documentation in this generated module is quite long.\r\n"
+            .repeat(if long_body { 39_800 } else { 2 });
         let retained_packed = raw_deflate(&retained);
-        assert!(retained.len() > 200 * retained_packed.len());
+        assert_eq!(retained.len() > 200 * retained_packed.len(), long_body);
         let patch = StoragePatch::new(vec![
             StoragePatchEntry::new(
                 target("root"),
@@ -871,7 +1144,7 @@ mod tests {
             &mut || Ok(()),
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             decode_archive_uniform(
                 Cursor::new(&bytes),
                 ResourceLimits::default(),
@@ -879,7 +1152,8 @@ mod tests {
                 archive_provenance(),
                 PayloadEncoding::RawDeflate
             )
-            .is_err()
+            .is_err(),
+            long_body
         );
         decode_archive_uniform_with_policy(
             Cursor::new(bytes),
@@ -970,7 +1244,7 @@ mod tests {
     #[test]
     fn source_module_overlay_preserves_large_unrelated_actual_archive_in_both_formats() {
         for revision in [Revision::Format15, Revision::Format16] {
-            let base = generated_base(revision);
+            let base = generated_base(revision, true);
             let base_digest = base.image().sha256();
             let patch = module_patch();
             let scratch = Scratch::new();
@@ -1040,7 +1314,343 @@ mod tests {
                     }
                 }
             }
+
+            let published = fs::read(&output).unwrap();
+            let error = publish_overlay_new_with_policy(
+                &base,
+                &patch,
+                &mut TextCodec::default(),
+                &output,
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                PublishOverlayError::Publication(AtomicRepackError::ExistingDestination)
+            ));
+            assert_eq!(fs::read(&output).unwrap(), published);
+            assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+
+            let cancelled = scratch.0.join("cancelled.cf");
+            let error = publish_overlay_new_with_policy(
+                &base,
+                &patch,
+                &mut TextCodec::default(),
+                &cancelled,
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || {
+                    if fs::read_dir(&scratch.0).unwrap().any(|entry| {
+                        let entry = entry.unwrap();
+                        entry.path() != output && entry.metadata().unwrap().len() > 0
+                    }) {
+                        Err(StorageBuildError::Interrupted(
+                            "stop after temporary bytes".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("stop after temporary bytes"),
+                "{error}"
+            );
+            assert!(!cancelled.exists());
+            assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn source_overlay_refuses_legacy_codec_and_checks_retained_copy_and_payload() {
+        let base = generated_base(Revision::Format15, true);
+        let patch = module_patch();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut legacy = TestCodec {
+            calls: Arc::clone(&calls),
+        };
+        let error = apply_overlay_with_policy(
+            base.image(),
+            &patch,
+            &mut legacy,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, OverlayError::NeedsBaseCodec { message, .. } if message.contains("does not implement the Source operation policy"))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let compiled = StoragePatch::new(vec![StoragePatchEntry::new(
+            target(MODULE_KEY),
+            StoragePatchOutcome::compiled(raw_deflate(EDITED_MODULE)).unwrap(),
+        )])
+        .unwrap();
+        let error = apply_overlay_with_policy(
+            base.image(),
+            &compiled,
+            &mut legacy,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, OverlayError::VersionsCodec { message } if message.contains("does not implement the Source operation policy"))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let mut codec = TextCodec::default();
+        let mut checks = 0;
+        let digest = base.image().sha256();
+        let error = apply_overlay_with_policy(
+            base.image(),
+            &patch,
+            &mut codec,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || {
+                checks += 1;
+                if checks == 100 {
+                    Err(StorageBuildError::Interrupted(
+                        "stop copying retained image".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, OverlayError::Storage(StorageBuildError::Interrupted(ref reason)) if reason == "stop copying retained image")
+        );
+        assert_eq!(codec.source_calls, 0);
+        assert_eq!(base.image().sha256(), digest);
+
+        let invalid = StoragePatch::new(vec![StoragePatchEntry::new(
+            target(MODULE_KEY),
+            StoragePatchOutcome::compiled(b"invalid deflate stream".to_vec()).unwrap(),
+        )])
+        .unwrap();
+        let error = apply_overlay_with_policy(
+            base.image(),
+            &invalid,
+            &mut codec,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(error, OverlayError::PayloadDecode { .. }));
+        assert_eq!(codec.source_calls, 0);
+        assert_eq!(base.image().sha256(), digest);
+    }
+
+    #[test]
+    fn source_overlay_never_loses_typed_codec_interruptions() {
+        struct InterruptCodec;
+        impl OverlayCodec for InterruptCodec {
+            fn resolve_needs_base(
+                &mut self,
+                _: &StoragePatchTarget,
+                _: &StorageKey,
+                _: &StorageEntry,
+            ) -> Result<Vec<u8>, String> {
+                unreachable!("legacy codec may not run")
+            }
+            fn update_versions(
+                &mut self,
+                _: &StorageEntry,
+                _: &[String],
+            ) -> Result<Vec<u8>, String> {
+                unreachable!("legacy codec may not run")
+            }
+            fn resolve_needs_base_with_policy(
+                &mut self,
+                _: &StoragePatchTarget,
+                _: &StorageKey,
+                _: &StorageEntry,
+                _: SourceOperationPolicy,
+                _: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+            ) -> Result<Vec<u8>, OverlayCodecError> {
+                Err(StorageBuildError::Interrupted("stop inside Source codec".into()).into())
+            }
+        }
+        let base = StorageImage::new(vec![
+            storage_entry(MODULE_KEY, BASE_MODULE),
+            storage_entry("versions", BASE_VERSIONS),
+        ])
+        .unwrap();
+        let error = apply_overlay_with_policy(
+            &base,
+            &module_patch(),
+            &mut InterruptCodec,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, OverlayError::Storage(StorageBuildError::Interrupted(ref reason)) if reason == "stop inside Source codec")
+        );
+    }
+
+    #[test]
+    fn source_and_bounded_small_overlay_have_identical_reports_and_wire_bytes() {
+        for revision in [Revision::Format15, Revision::Format16] {
+            let base = generated_base(revision, false);
+            let patch = module_patch();
+            let scratch = Scratch::new();
+            let bounded = scratch.0.join("bounded.cf");
+            let source = scratch.0.join("source.cf");
+            let old = publish_overlay_new(
+                &base,
+                &patch,
+                &mut TextCodec::default(),
+                &bounded,
+                ResourceLimits::default(),
+            )
+            .unwrap();
+            let new = publish_overlay_new_with_policy(
+                &base,
+                &patch,
+                &mut TextCodec::default(),
+                &source,
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(old.overlay, new.overlay);
+            assert_eq!(fs::read(bounded).unwrap(), fs::read(source).unwrap());
+        }
+    }
+
+    #[test]
+    fn source_compiled_extension_overlay_preserves_absent_versions_without_codec() {
+        struct ExtensionCodec;
+        impl OverlayCodec for ExtensionCodec {
+            fn resolve_needs_base(
+                &mut self,
+                _: &StoragePatchTarget,
+                _: &StorageKey,
+                _: &StorageEntry,
+            ) -> Result<Vec<u8>, String> {
+                unreachable!("compiled patch does not require a codec")
+            }
+            fn update_versions(
+                &mut self,
+                _: &StorageEntry,
+                _: &[String],
+            ) -> Result<Vec<u8>, String> {
+                unreachable!("extension does not have versions")
+            }
+            fn requires_versions(&self) -> bool {
+                false
+            }
+        }
+        let base = StorageImage::new(vec![
+            storage_entry("configinfo", b"extension manifest"),
+            storage_entry("module", b"old text"),
+        ])
+        .unwrap();
+        let patch = StoragePatch::new(vec![StoragePatchEntry::new(
+            target("module"),
+            StoragePatchOutcome::compiled(b"new text".to_vec()).unwrap(),
+        )])
+        .unwrap();
+        let (old, old_report) = apply_overlay(
+            &base,
+            &patch,
+            &mut ExtensionCodec,
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        let (new, new_report) = apply_overlay_with_policy(
+            &base,
+            &patch,
+            &mut ExtensionCodec,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(old, new);
+        assert_eq!(old_report, new_report);
+        assert!(!new_report.versions_updated);
+        assert_eq!(new.entries()[0], base.entries()[0]);
+    }
+
+    #[test]
+    fn explicit_versions_target_and_automatic_update_count_one_physical_entry() {
+        struct VersionCodec;
+        impl OverlayCodec for VersionCodec {
+            fn resolve_needs_base(
+                &mut self,
+                _: &StoragePatchTarget,
+                _: &StorageKey,
+                _: &StorageEntry,
+            ) -> Result<Vec<u8>, String> {
+                unreachable!("compiled patch")
+            }
+            fn update_versions(
+                &mut self,
+                base: &StorageEntry,
+                keys: &[String],
+            ) -> Result<Vec<u8>, String> {
+                assert_eq!(base.packed_payload(), b"explicit version edit");
+                assert_eq!(keys, ["module"]);
+                Ok(b"automatic version edit".to_vec())
+            }
+            fn update_versions_with_policy(
+                &mut self,
+                base: &StorageEntry,
+                keys: &[String],
+                _: SourceOperationPolicy,
+                check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+            ) -> Result<Vec<u8>, OverlayCodecError> {
+                check()?;
+                self.update_versions(base, keys).map_err(Into::into)
+            }
+        }
+        let base = StorageImage::new(vec![
+            storage_entry("module", b"old module"),
+            storage_entry("versions", b"old versions"),
+            storage_entry("untouched", b"retained"),
+        ])
+        .unwrap();
+        let patch = StoragePatch::new(vec![
+            StoragePatchEntry::new(
+                target("module"),
+                StoragePatchOutcome::compiled(b"new module".to_vec()).unwrap(),
+            ),
+            StoragePatchEntry::new(
+                target("versions"),
+                StoragePatchOutcome::compiled(b"explicit version edit".to_vec()).unwrap(),
+            ),
+        ])
+        .unwrap();
+        let (old, old_report) =
+            apply_overlay(&base, &patch, &mut VersionCodec, ResourceLimits::default()).unwrap();
+        let (new, new_report) = apply_overlay_with_policy(
+            &base,
+            &patch,
+            &mut VersionCodec,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(old, new);
+        assert_eq!(old_report, new_report);
+        assert_eq!(new_report.changes.len(), 3);
+        assert_eq!(new_report.preserved_entries, 1);
+        assert_eq!(new.entries()[1].packed_payload(), b"automatic version edit");
     }
 
     fn storage_entry(key: &str, bytes: &[u8]) -> StorageEntry {
@@ -1173,6 +1783,19 @@ mod tests {
             apply_overlay(&base, &patch, &mut codec, ResourceLimits::default()).unwrap_err();
 
         assert!(matches!(error, OverlayError::Preflight(_)));
+        let source_error = apply_overlay_with_policy(
+            &base,
+            &patch,
+            &mut codec,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            source_error.preflight().unwrap().blockers(),
+            error.preflight().unwrap().blockers()
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(base.entries()[0].packed_payload(), b"old");
     }
