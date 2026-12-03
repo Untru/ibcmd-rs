@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "bootstrap/accumulation_registers.rs"]
 mod accumulation_registers;
+#[path = "bootstrap/business_task.rs"]
+mod business_task;
 #[path = "bootstrap/command_groups.rs"]
 mod command_groups;
 #[path = "bootstrap/common_attributes.rs"]
@@ -445,6 +447,10 @@ fn member_source_input(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(mode) = members.business_task {
+        business_task::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -458,6 +464,20 @@ fn member_source_input(
             .clone();
         let plain = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
         staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
+        if entry.kind == "BusinessProcess" {
+            if let Some(body) =
+                ibcmd_metadata_model::metadata_model::bodies_flowchart::flowchart_row(
+                    &entry.path,
+                    &context,
+                )
+                .unwrap()
+            {
+                staged_rows.insert(
+                    format!("{}.7", entry.uuid),
+                    deflate(&ibcmd_restructure::brace::serialize_row(&body)).unwrap(),
+                );
+            }
+        }
         if entry.kind == "CommonModule" {
             let text = if entry.name == "CovHandlers" {
                 "\u{feff}Процедура CovSubscription(Источник, Отказ) Экспорт\r\nКонецПроцедуры\r\nПроцедура CovJob() Экспорт\r\nКонецПроцедуры\r\n"
@@ -1874,6 +1894,7 @@ struct MemberSource {
     nonpersistent: Option<nonpersistent::Mode>,
     information_registers: Option<information_registers::Mode>,
     accumulation_registers: Option<accumulation_registers::Mode>,
+    business_task: Option<business_task::Mode>,
 }
 
 #[test]
