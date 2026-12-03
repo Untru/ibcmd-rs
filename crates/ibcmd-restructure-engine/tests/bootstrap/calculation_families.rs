@@ -466,3 +466,87 @@ fn calculation_register_localized_cache_retains_native_line_breaks() {
         }
     }
 }
+
+#[test]
+fn calculation_and_characteristic_charts_follow_native_family_phases() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                calculation_families: Some(Mode::AllShared),
+                characteristic_charts: Some(characteristic_charts::Mode::AllShared),
+                common_attributes: Some(common_attributes::Mode::Automatic),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let numbers = |kind: &str, table: &str| {
+            descriptor_names(&input, kind)
+                .into_iter()
+                .map(|id| result.names.number_of(&id, table).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let chrcs = numbers("ChartOfCharacteristicTypes", "Chrc");
+        let kinds = numbers(CHART, "CKinds");
+        let regs = numbers(REGISTER, "CRg");
+        assert_eq!(chrcs.len(), 16);
+        assert_eq!(kinds.len(), 12);
+        assert_eq!(regs.len(), 4);
+        assert!(chrcs.iter().max() < kinds.iter().min());
+        assert!(kinds.iter().max() < regs.iter().min());
+        let names = NamesTables::parse(
+            &inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|r| r.name == rows::NAMES_TABLES)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let first = |kind: &str| {
+            names
+                .entries
+                .iter()
+                .position(|entry| entry.name.starts_with(&format!("{kind}.")))
+                .unwrap()
+        };
+        assert!(first("ChartOfCharacteristicTypes") < first(CHART));
+        assert!(first(CHART) < first(REGISTER));
+        let xml = XdtoModel::parse(
+            &inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|r| r.name == rows::XDTO)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .xml;
+        assert!(
+            xml.find("ChartOfCharacteristicTypesRef.") < xml.find("ChartOfCalculationTypesRef.")
+        );
+        assert!(
+            xml.find("ChartOfCharacteristicTypesObject.")
+                < xml.find("ChartOfCalculationTypesObject.")
+        );
+        assert!(
+            xml.find("ChartOfCalculationTypesObject.") < xml.find("CalculationRegisterRecord.")
+        );
+    }
+}

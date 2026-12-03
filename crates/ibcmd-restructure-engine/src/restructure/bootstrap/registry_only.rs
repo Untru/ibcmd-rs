@@ -78,6 +78,7 @@ pub(super) struct VerifiedDescriptor {
     pub accumulation_register: Option<super::accumulation_registers::AccumulationRegister>,
     pub calculation_chart: Option<super::calculation_families::Chart>,
     pub calculation_register: Option<super::calculation_families::Register>,
+    pub characteristic_chart: Option<super::characteristic_charts::Chart>,
     style: bool,
     role: bool,
 }
@@ -103,6 +104,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::information_registers::KIND
         || kind == super::accumulation_registers::KIND
         || super::calculation_families::admitted(kind)
+        || kind == super::characteristic_charts::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -284,6 +286,7 @@ pub(super) fn verify(
                     || kind == super::information_registers::KIND
                     || kind == super::accumulation_registers::KIND
                     || super::calculation_families::admitted(kind)
+                    || kind == super::characteristic_charts::KIND
                 {
                     (None, None)
                 } else {
@@ -451,6 +454,16 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let characteristic_chart = (candidate.kind == super::characteristic_charts::KIND)
+            .then(|| {
+                super::characteristic_charts::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    &candidate.tree,
+                    object_names(&candidate.kind, &candidate.tree)?,
+                )
+            })
+            .transpose()?;
         let calculation_chart = (candidate.kind == super::calculation_families::CHART)
             .then(|| {
                 super::calculation_families::decode_chart(
@@ -493,6 +506,7 @@ pub(super) fn verify(
                         accumulation_register,
                         calculation_chart,
                         calculation_register,
+                        characteristic_chart,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

@@ -6,6 +6,7 @@
 
 mod accumulation_registers;
 mod calculation_families;
+mod characteristic_charts;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -345,6 +346,7 @@ pub fn plan_with_clock(
     let mut accumulation_registers = Vec::new();
     let mut calculation_charts = Vec::new();
     let mut calculation_registers = Vec::new();
+    let mut characteristic_charts = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -501,6 +503,15 @@ pub fn plan_with_clock(
                         );
                         records.extend(register.records(&mut classes, &uuid)?);
                         accumulation_registers.push(register);
+                        continue;
+                    }
+                    if let Some(chart) = verified.characteristic_chart {
+                        ensure!(
+                            chart.facts.uuid == object,
+                            "characteristic chart identity differs from staged owner"
+                        );
+                        records.push(chart.record(&mut classes, &uuid)?);
+                        characteristic_charts.push(chart);
                         continue;
                     }
                     if let Some(chart) = verified.calculation_chart {
@@ -845,9 +856,14 @@ pub fn plan_with_clock(
             );
         }
     }
-    for (id, identities) in calculation_charts
+    for (id, identities) in characteristic_charts
         .iter()
         .map(|c| (&c.facts.uuid, &c.generated_identities))
+        .chain(
+            calculation_charts
+                .iter()
+                .map(|c| (&c.facts.uuid, &c.generated_identities)),
+        )
         .chain(
             calculation_registers
                 .iter()
@@ -862,7 +878,7 @@ pub fn plan_with_clock(
                     && initial_type_owners
                         .get(identity)
                         .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
-                "initial calculation generated identity aliases metadata or another owner"
+                "initial characteristic chart or calculation generated identity aliases metadata or another owner"
             );
         }
     }
@@ -1068,6 +1084,7 @@ pub fn plan_with_clock(
             accumulation_registers: &accumulation_registers,
             calculation_charts: &calculation_charts,
             calculation_registers: &calculation_registers,
+            characteristic_charts: &characteristic_charts,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,

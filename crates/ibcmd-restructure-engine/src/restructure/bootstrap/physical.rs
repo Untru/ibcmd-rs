@@ -64,6 +64,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub accumulation_registers: &'a [super::accumulation_registers::AccumulationRegister],
     pub calculation_charts: &'a [super::calculation_families::Chart],
     pub calculation_registers: &'a [super::calculation_families::Register],
+    pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -177,6 +178,7 @@ pub(super) fn build(
         accumulation_registers,
         calculation_charts,
         calculation_registers,
+        characteristic_charts,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -246,6 +248,9 @@ pub(super) fn build(
                         || accumulation_registers
                             .iter()
                             .any(|owner| owner.header.uuid == *id)
+                        || characteristic_charts
+                            .iter()
+                            .any(|owner| owner.facts.uuid == *id)
                         || calculation_charts
                             .iter()
                             .any(|owner| owner.facts.uuid == *id)
@@ -267,6 +272,9 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.bind(&created, &common)?;
     }
+    for chart in characteristic_charts {
+        chart.bind(&common)?;
+    }
     for chart in calculation_charts {
         chart.bind(&common)?;
     }
@@ -281,6 +289,7 @@ pub(super) fn build(
         && accumulation_registers.is_empty()
         && calculation_charts.is_empty()
         && calculation_registers.is_empty()
+        && characteristic_charts.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -549,6 +558,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
         .and_then(|count| count.checked_add(calculation_allocations))
+        .and_then(|count| count.checked_add(characteristic_charts.len()))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -575,6 +585,9 @@ pub(super) fn build(
             &enumeration.facts.uuid,
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
+    }
+    for chart in characteristic_charts {
+        chart.allocate_main(&mut running)?;
     }
     for chart in calculation_charts {
         chart.allocate_main(&mut running)?;
@@ -696,6 +709,9 @@ pub(super) fn build(
     for sequence in sequences {
         sequence.allocate(&mut running, &common)?;
     }
+    for chart in characteristic_charts {
+        chart.require_existing_shared_names(&running.names_after, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -743,6 +759,9 @@ pub(super) fn build(
             }
             .entry()?,
         );
+    }
+    for chart in characteristic_charts {
+        chart.append_names(&running.names_after, &mut table_names)?;
     }
     for journal in journals {
         journal.append_names(&running.names_after, &mut table_names)?;
@@ -996,6 +1015,15 @@ pub(super) fn build(
     }
     for sequence in sequences {
         sequence.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for chart in characteristic_charts {
+        chart.append_tables(
             &running.names_after,
             &context.refs,
             &context.common,
@@ -1288,6 +1316,17 @@ pub(super) fn build(
             });
         }
     }
+    for chart in characteristic_charts {
+        xdto.push(chart.xdto(&common, &refs)?);
+    }
+    super::characteristic_charts::append_caches(
+        characteristic_charts,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help,
+    )?;
     let enum_section = if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
         Some(Section {

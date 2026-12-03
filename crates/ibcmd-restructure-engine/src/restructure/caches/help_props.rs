@@ -228,6 +228,24 @@ impl HelpProps {
         })
     }
 
+    /// Initial characteristic chart properties: edit mode, hierarchy, the
+    /// optional quick-choice bit, and the generated reference type.
+    pub fn characteristic_chart_entry(facts: &ObjectFacts) -> Result<Entry> {
+        let tagged = |tag: &str, value: i64| Brace::List(vec![Brace::str(tag), Brace::num(value)]);
+        let mut props = vec![
+            ("2".to_owned(), tagged("N", facts.number("EditType")?)),
+            ("5".to_owned(), tagged("B", facts.number("Hierarchical")?)),
+        ];
+        if facts.number("QuickChoice")? == 1 {
+            props.push(("10".to_owned(), tagged("B", 1)));
+        }
+        props.push(ref_type_property(facts)?);
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
     /// The entry of a document as the platform writes it, without property 24: `19` the `Posting`
     /// code, `20` the `RealTimePosting` code, `0` the help reference, `3` the `Ref` type
     /// (measured on all 25 documents of the БСП corpus).

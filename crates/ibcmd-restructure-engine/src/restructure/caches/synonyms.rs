@@ -73,6 +73,7 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     "Report",
     "DataProcessor",
     ibcmd_restructure::schema::information_register_layout::KIND,
+    ibcmd_restructure::schema::characteristic_chart_layout::KIND,
     ibcmd_restructure::schema::calculation_layout::CHART_KIND,
     ibcmd_restructure::schema::calculation_layout::REGISTER_KIND,
 ];

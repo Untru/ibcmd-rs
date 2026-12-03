@@ -28,6 +28,7 @@ use crate::restructure::names::{deflate, inflate};
 use ibcmd_1c_text::{escape_xml_text, platform_base64_token};
 use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
 use ibcmd_restructure::descriptor::LineNumberLength;
+use ibcmd_restructure::schema::characteristic_chart_layout as chart_layout;
 
 const PREFIX: &str = "{2,1,\r\n{\r\n";
 const SUFFIX: &str = "\r\n}\r\n}";
@@ -874,6 +875,7 @@ pub enum Family {
     Document,
     ExchangePlan,
     CalculationChart,
+    CharacteristicChart,
 }
 
 impl Family {
@@ -883,6 +885,7 @@ impl Family {
             Family::Document => "DocumentRef",
             Family::ExchangePlan => "ExchangePlanRef",
             Family::CalculationChart => "ChartOfCalculationTypesRef",
+            Family::CharacteristicChart => chart_layout::REFERENCE_XDTO,
         }
     }
 
@@ -892,6 +895,7 @@ impl Family {
             Family::Document => "DocumentObject",
             Family::ExchangePlan => "ExchangePlanObject",
             Family::CalculationChart => "ChartOfCalculationTypesObject",
+            Family::CharacteristicChart => chart_layout::OBJECT_XDTO,
         }
     }
 
@@ -901,6 +905,7 @@ impl Family {
             Family::Document => "DocumentTabularSectionRow",
             Family::ExchangePlan => "ExchangePlanTabularSectionRow",
             Family::CalculationChart => "ChartOfCalculationTypesTabularSectionRow",
+            Family::CharacteristicChart => chart_layout::SECTION_ROW_XDTO,
         }
     }
 }
@@ -1024,6 +1029,31 @@ pub(crate) fn calculation_register_xdto(
     Ok(())
 }
 
+/// Native characteristic chart object properties. ValueType uses the core
+/// TypeDescription XDTO type, not the chart-generated Characteristic set.
+pub fn characteristic_chart_standard_properties(name: &str, hierarchical: bool) -> Vec<String> {
+    use chart_layout::XdtoPropertyKind;
+    let reference_type = format!("{}.{name}", chart_layout::REFERENCE_XDTO);
+    chart_layout::STANDARD_XDTO_PROPERTIES
+        .iter()
+        .filter(|property| hierarchical || !property.hierarchy_only)
+        .map(|property| match property.kind {
+            XdtoPropertyKind::Boolean => {
+                primitive_property(property.name, "xs:boolean", property.optional)
+            }
+            XdtoPropertyKind::String => {
+                primitive_property(property.name, "xs:string", property.optional)
+            }
+            XdtoPropertyKind::OwnReference => {
+                reference_property(property.name, &reference_type, property.optional)
+            }
+            XdtoPropertyKind::TypeDescription => {
+                core_property(property.name, "TypeDescription", property.optional)
+            }
+        })
+        .collect()
+}
+
 /// The property line of a tabular section in its owner's object type.
 pub fn section_property_line(
     family: Family,
@@ -1087,6 +1117,19 @@ pub fn reference_property(name: &str, type_name: &str, lower_bound_zero: bool) -
     };
     format!(
         "\t\t\t<property xmlns:d4p1=\"{CURRENT_CONFIG}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
+    )
+}
+
+/// A property of the enterprise core type library.
+fn core_property(name: &str, type_name: &str, lower_bound_zero: bool) -> String {
+    let lower = if lower_bound_zero {
+        " lowerBound=\"0\""
+    } else {
+        ""
+    };
+    let name = escape_xml_text(name);
+    format!(
+        "\t\t\t<property xmlns:d4p1=\"{CORE}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
     )
 }
 
@@ -1178,7 +1221,6 @@ pub fn attribute_property(
     if items.first().and_then(Brace::as_str) != Some("Pattern") {
         bail!("not a type pattern");
     }
-    let lower = if nullable { " lowerBound=\"0\"" } else { "" };
     let [_, item] = items else {
         if items.len() < 3 {
             bail!("the pattern of {name} has no type");
@@ -1201,16 +1243,10 @@ pub fn attribute_property(
                 .and_then(Brace::as_atom)
                 .context("a type item has no id")?
                 .to_ascii_lowercase();
-            let core = |type_name: &str| {
-                let name = escape_xml_text(name);
-                format!(
-                    "\t\t\t<property xmlns:d4p1=\"{CORE}\" name=\"{name}\" type=\"d4p1:{type_name}\"{lower}/>\r\n"
-                )
-            };
             if id == VALUE_STORAGE_TYPE {
-                core("ValueStorage")
+                core_property(name, "ValueStorage", nullable)
             } else if id == UUID_TYPE {
-                core("UUID")
+                core_property(name, "UUID", nullable)
             } else if let Some(reference) = refs.get(&id) {
                 ensure!(
                     is_ncname(reference),
