@@ -129,6 +129,75 @@ fn namespace(e: &XmlElement) -> Option<&str> {
     })
 }
 
+/// The two XML spellings accepted by the measured sparse-empty managed-form
+/// writer. No other properties, attributes or child nodes are inferred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SparseFormEdition {
+    V2_20,
+    V2_21,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SparseEmptyForm {
+    pub edition: SparseFormEdition,
+    /// Native export spells the otherwise empty form with `<Attributes/>`.
+    pub canonical_attributes: bool,
+}
+
+/// A fully shape-checked native sparse form. The entire document must be
+/// free of any form data; unused namespace declarations do not describe a
+/// property. Explicit root properties, children, or unknown attributes stay
+/// in the normal writer and strict verification paths.
+pub fn sparse_empty_form(source: &[u8]) -> Option<SparseEmptyForm> {
+    let document = XmlReader::from_slice(source).ok()?;
+    let root = document.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
+        || root
+            .attributes()
+            .iter()
+            .any(|a| matches!(a.kind(), AttributeKind::Ordinary(n) if n.raw() != "version"))
+    {
+        return None;
+    }
+    let edition = match attr(root, "version")? {
+        "2.20" => SparseFormEdition::V2_20,
+        "2.21" => SparseFormEdition::V2_21,
+        _ => return None,
+    };
+    let whitespace =
+        |node: &XmlNode| matches!(node, XmlNode::Text(t) if t.value().trim().is_empty());
+    let mut attributes = false;
+    for node in root.children() {
+        if whitespace(node) {
+            continue;
+        }
+        if let XmlNode::Element(e) = node
+            && !attributes
+            && e.name().raw() == "Attributes"
+            && e.attributes().is_empty()
+            && e.children().iter().all(whitespace)
+        {
+            attributes = true;
+        } else {
+            return None;
+        }
+    }
+    Some(SparseEmptyForm {
+        edition,
+        canonical_attributes: attributes,
+    })
+}
+
+/// Require the native canonical sparse export, not arbitrary omitted fields.
+pub fn sparse_empty_form_input_equal(expected: &[u8], actual: &[u8]) -> bool {
+    let (Some(expected), Some(actual)) = (sparse_empty_form(expected), sparse_empty_form(actual))
+    else {
+        return false;
+    };
+    actual.canonical_attributes && expected.edition == actual.edition
+}
+
 /// Complete the two independently measured compact root descriptors. An
 /// explicit property, even an invalid or empty value, is never rewritten.
 /// This only accepts the observed complete compact inventories; it does not
@@ -298,6 +367,30 @@ pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_form_comparison_requires_complete_empty_shape_and_canonical_attributes() {
+        let compact = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"/>"#;
+        let canonical = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><Attributes/></Form>";
+        assert!(sparse_empty_form_input_equal(compact, canonical.as_bytes()));
+        assert!(!sparse_empty_form_input_equal(compact, compact));
+        for changed in [
+            canonical.replace("2.20", "2.21"),
+            canonical.replace(
+                "<Attributes/>",
+                "<Attributes><Attribute name='Value' id='1'/></Attributes>",
+            ),
+            canonical.replace("<Attributes/>", "<Attributes/><Enabled>false</Enabled>"),
+            canonical.replace("<Attributes/>", "<Attributes/><Attributes/>"),
+            canonical.replace("<Attributes/>", "<Attributes xmlns='urn:foreign'/>"),
+            canonical.replace("version='2.20'", "version='2.20' unknown='true'"),
+        ] {
+            assert!(
+                !sparse_empty_form_input_equal(compact, changed.as_bytes()),
+                "{changed}"
+            );
+        }
+    }
 
     #[test]
     fn compact_metadata_adds_only_known_omissions_and_keeps_original_lexemes() {

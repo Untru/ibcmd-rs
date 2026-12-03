@@ -1717,6 +1717,27 @@ pub fn up_convert_form_body_8_5_1(body: &str, facts: &FormLoadFactsV8_5_1) -> Re
     Ok(out)
 }
 
+/// Native sparse empty-form bodies use the identical tuple layout machinery
+/// and the measured default 8.5 root group facts. Only their 8.3 empty payload
+/// has already been formatted with the measured Base64 wrapping.
+pub(crate) fn render_sparse_empty_form_body(body: &str, layout: FormLayout) -> Result<String> {
+    match layout {
+        FormLayout::V8_3 => {
+            let parsed = parse_raw(body)?;
+            let mut out = String::with_capacity(body.len() + 128);
+            emit_1c(&parsed, &mut out);
+            Ok(out)
+        }
+        FormLayout::V8_5_1 => up_convert_form_body_8_5_1(
+            body,
+            &FormLoadFactsV8_5_1 {
+                root_group_horizontal: true,
+                ..Default::default()
+            },
+        ),
+    }
+}
+
 /// Spells the leaves of a form body the way 8.5 stores them (all 1 120 BSP
 /// 8.5.1.1150 bodies; the 8.3.27 writer spells them the 8.3.27 way):
 ///

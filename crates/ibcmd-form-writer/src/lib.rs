@@ -24052,6 +24052,43 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    // The native platform has a legitimate body with no root command bar at
+    // all; only the two complete measured empty XML shapes use this path.
+    // A source module or item assets are not part of that measured cohort.
+    if module_text.is_none()
+        && items_root.is_none_or(|root| !root.exists())
+        && let Some(sparse) = ibcmd_xml::source_defaults::sparse_empty_form(form_xml)
+    {
+        validate_form_xml_document(form_xml)?;
+        let layout = match sparse.edition {
+            ibcmd_xml::source_defaults::SparseFormEdition::V2_20 => {
+                ibcmd_form_body::FormLayout::V8_3
+            }
+            ibcmd_xml::source_defaults::SparseFormEdition::V2_21
+                if XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                ibcmd_form_body::FormLayout::V8_3
+            }
+            ibcmd_xml::source_defaults::SparseFormEdition::V2_21 => {
+                ibcmd_form_body::FormLayout::V8_5_1
+            }
+        };
+        let payload = NATIVE_EMPTY_SETTINGS
+            .strip_prefix("{#base64:")
+            .and_then(|value| value.strip_suffix('}'))
+            .context("invalid built-in empty settings")?;
+        let mut settings = String::from("{#base64:");
+        for chunk in payload.as_bytes().chunks(64) {
+            settings.push_str(std::str::from_utf8(chunk).context("empty settings are not ASCII")?);
+            if chunk.len() == 64 {
+                settings.push_str("\r\r\n");
+            }
+        }
+        settings.push('}');
+        let body = ibcmd_form_native::format_sparse_empty_form_body(&settings)
+            .context("native sparse form defaults are not representable")?;
+        return crate::form::load_8_5_1::render_sparse_empty_form_body(&body, layout);
+    }
     // BaseForm is a separate inherited document, never ordinary root items.
     // Keep the usual no-BaseForm path unchanged and decide with the XML parser
     // after this cheap token prefilter (comments cannot activate the adapter).
@@ -24163,6 +24200,52 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparse_native_empty_form_rebuild_matches_oracle() -> anyhow::Result<()> {
+        // Three independent owners had the same complete inflated native
+        // body on each exact build. Both the authored compact root and the
+        // native exporter spelling must reconstruct those bytes.
+        for (edition, digest) in [
+            (
+                "2.20",
+                "16c2cf8e36723eb661dbf402a170f4d7f1c569b1595a53667b542350e2e1e1fd",
+            ),
+            (
+                "2.21",
+                "e91a966a2ef7e0cf026a089373b1a23b51493bda98b1efb5231ef0da3e3b199f",
+            ),
+        ] {
+            for body in ["/>", "><Attributes/></Form>"] {
+                let xml = format!(
+                    "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"{edition}\"{body}"
+                );
+                let stored =
+                    super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+                let plain = format!("\u{feff}{stored}");
+                assert_eq!(
+                    super::hex_sha256(plain.as_bytes()).to_ascii_lowercase(),
+                    digest,
+                    "{edition} {body}"
+                );
+                let packed =
+                    super::pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+                assert_eq!(packed.plain_bytes, plain.len());
+            }
+        }
+        let empty = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"/>"#;
+        // A real module cannot be discarded by the sparse writer.
+        assert!(
+            super::compile_native_form_body_through(
+                empty,
+                Some(b"Procedure Test()\r\nEndProcedure"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn review_empty_command_actions_are_counted_in_both_xml_spellings() -> anyhow::Result<()> {
         for actions in [

@@ -543,10 +543,11 @@ pub fn compile_descriptor(
     // Only the schema-owned compact main-descriptor shapes are completed.
     let completed = matches!(
         kind,
-        ibcmd_schema::metadata_kind::COMMON_MODULE_KIND | ibcmd_schema::metadata_kind::DOCUMENT_KIND
+        ibcmd_schema::metadata_kind::COMMON_MODULE_KIND
+            | ibcmd_schema::metadata_kind::DOCUMENT_KIND
     )
-        .then(|| ibcmd_xml::source_defaults::normalize_compact_metadata(xml))
-        .flatten();
+    .then(|| ibcmd_xml::source_defaults::normalize_compact_metadata(xml))
+    .flatten();
     let xml = completed.as_deref().unwrap_or(xml);
     validate_orphan_characteristics_source(kind, xml, context)?;
     let configuration_document = if kind == "Configuration" {

@@ -88,6 +88,13 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** the absence of a body SHALL not cause an invented bundle or rejection of a valid descriptor
 - **AND** the form body validation for a present managed body SHALL remain strict; an unrepresented present ordinary body SHALL fail before publication until its physical contract is implemented.
 
+#### Scenario: Present native sparse empty managed form
+
+- **GIVEN** an admitted managed form with an empty root or the native empty Attributes container, no module and no item assets
+- **WHEN** its source is compiled for either measured stored layout
+- **THEN** the compiler SHALL reproduce the complete native sparse body with no artificial root command bar
+- **AND** strict staged verification SHALL require the canonical empty Attributes container and the same XML edition rather than accepting arbitrary missing form properties.
+
 #### Scenario: Initial Sequence recorder and boundary relations
 
 - **GIVEN** the first stage contains Sequence declarations bound to a nonempty list of declared documents and represented dimensions

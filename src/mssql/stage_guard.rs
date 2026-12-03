@@ -727,6 +727,17 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     }
     match content_kind(relative) {
         ContentKind::Xml => {
+            // Native import/export turns the exact sparse empty Form root
+            // into its canonical empty Attributes container. No other Form
+            // property or value is exempted from strict comparison.
+            if relative
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+                .ends_with("/ext/form.xml")
+                && ibcmd_xml::source_defaults::sparse_empty_form_input_equal(tree, state)
+            {
+                return None;
+            }
             let normalized = normalize_native_import_tree_xml(relative, tree);
             if state == normalized.as_ref() {
                 return None;
