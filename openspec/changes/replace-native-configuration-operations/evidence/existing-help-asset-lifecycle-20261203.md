@@ -1,0 +1,16 @@
+# Existing Help body lifecycle, 2026-12-03 (#817)
+
+An existing generated Document lost its complete Help asset in each native File control (8.3.27.2214 and 8.5.1.1529). The fixed candidate is `4f8f78328decc71d1b40afa7a4cf6e0a1f1c3c62`. Prior shared admission refused both genuine stages because `deleted` was nonempty (`DeletedRowNotEmpty`). The new unit gate also ran red at the absent lifecycle proof before implementing it.
+
+The native stage contains exactly one version-inventory removal, the registered Help row for the retained Document; the `deleted` list names that row with flag 0 and the staged store does not carry it. Admit the lifecycle only after resolving both complete owner graphs and matching active/effective physical and version inventories. Both graphs must retain the same Help routes; the complete affected bodies and exact bounded deletion list are validated. Only the specific deletion reason is removed; all other checker rules remain in force, and mixed structural transitions remain separate. The body leaves CONFIG before HelpProps reconciliation and master-search invalidation.
+
+| Platform | Frozen stage SHA-256 | Frozen native completed SHA-256 |
+|---|---|---|
+| 8.3.27.2214 | `63fd695c4ff4da30b6357b7aad05ff5e90fdb81424cedaaafbda187e8c828ec9` | `507ee8fe2eb4a677f48b31a1e018ef1906cf76b9468170217f5ad810f927664a` |
+| 8.5.1.1529 | `34e4b5f54d5883351c0971341255d5ac758aa56ba6ea67047b9c64479f2739a0` | `c22cdffee287732dbe8a4b549560bca39c464b6664a681f98282aaf9fa03bf5c` |
+
+Each File stage is a generated compact 3,809,280-byte disposable copy. The independent readback helper linked to the exact candidate has SHA-256 `ae88ff7857f98776a6a38a6a9cd62177c158b5e0c2288ebe55881539536598fb`. It calls the platform-free `file_apply::apply` on a new copy, compares CONFIG stored row bytes; compares all six complete native master HelpSearch streams and 17 substantive SI/DBNames rows after complete inflation; compares DBSchema; verifies that the backup equals the stage byte-for-byte; and repeats own apply. Both receipts have SHA-256 `1eb4f007082ab3be06acbcf1bd414c10d6ef5c9503a1ebf9f0486d9449b660cb`, reporting zero differing CONFIG, Help master and substantive SI rows, exact DBSchema, exact initial backup and repeat no-op.
+
+The focused unit gate checks registered existing-owner removal and addition; wrong flags, duplicate names even with a correct declared count, trailing tokens and compressed trailing bytes, incompatible physical rows, malformed added body, absent added body and a staged removed body all refuse. The complete `ibcmd-config-apply` unit suite on pinned public fixtures (`5c77f42be7cf67ea5dace3d57ed7fff27e42cf00`) passed 283 tests (13 existing ignored). Library clippy `-D warnings` passed; the all-target invocation also surfaced the unrelated `portable/display.rs` test-module ordering in the base. The physical adapter guard passed with the unchanged baseline.
+
+The live native witnesses here establish Document Help removal in File; the portable proof is also used by the shared planner and the addition is covered by the typed unit gate. The native add-back and other backend/owner combinations remain separately measured claims. No unrelated or user configuration is committed.
