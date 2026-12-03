@@ -10,8 +10,8 @@ use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
 
 use super::{
-    constants::Constant, generated_types::Generated, information_registers::InformationRegister,
-    sequences::Sequence,
+    accumulation_registers::AccumulationRegister, constants::Constant, generated_types::Generated,
+    information_registers::InformationRegister, sequences::Sequence,
 };
 
 /// Maintains the native order of direct uses (descriptor traversal) and of
@@ -48,6 +48,7 @@ impl Dependencies {
         constants: &[Constant],
         sequences: &[Sequence],
         information_registers: &[InformationRegister],
+        accumulation_registers: &[AccumulationRegister],
         generated: &[Generated],
     ) -> Result<Self> {
         let declared = generated
@@ -130,6 +131,14 @@ impl Dependencies {
                 add_use(&member.header.uuid, refs);
             }
             add_use(&register.header.uuid, owner_refs);
+        }
+        for register in accumulation_registers {
+            for member in &register.members {
+                ensure!(
+                    pattern_refs(&member.pattern)?.is_empty(),
+                    "accumulation register defined-type dependency has no measured service contract"
+                );
+            }
         }
         Ok(Self { uses, dependants })
     }
@@ -256,7 +265,7 @@ mod tests {
             0x817a20,
             Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
         );
-        assert!(Dependencies::build(&[], &[], &[], &[base, alias]).is_err());
+        assert!(Dependencies::build(&[], &[], &[], &[], &[base, alias]).is_err());
     }
     #[test]
     fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {

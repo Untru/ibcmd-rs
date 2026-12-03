@@ -182,6 +182,11 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
         InitialValue::DateTime(value) => {
             write!(sql, "CONVERT(datetime2(0),N'{}',126)", value.sql_text())?
         }
+        InitialValue::LogicalDateTime(value) => write!(
+            sql,
+            "CONVERT(datetime2(0),N'{}',126)",
+            value.with_year_offset(year_offset)?.sql_text()
+        )?,
         InitialValue::EmptyDateTime => {
             let year = year_offset
                 .checked_add(1)
@@ -654,6 +659,21 @@ mod tests {
         test_scratch::TestScratch,
     };
     use std::{collections::BTreeSet, io::Read, path::PathBuf};
+
+    #[test]
+    fn logical_seed_date_uses_exact_database_year_offset_once() {
+        let date =
+            ibcmd_restructure::initial::InitialDateTime::new([3999, 11, 1, 0, 0, 0]).unwrap();
+        let mut sql = String::new();
+        initial_value(&mut sql, &InitialValue::LogicalDateTime(date), 2000).unwrap();
+        assert_eq!(sql, "CONVERT(datetime2(0),N'5999-11-01T00:00:00',126)");
+        sql.clear();
+        initial_value(&mut sql, &InitialValue::DateTime(date), 2000).unwrap();
+        assert_eq!(sql, "CONVERT(datetime2(0),N'3999-11-01T00:00:00',126)");
+        sql.clear();
+        assert!(initial_value(&mut sql, &InitialValue::LogicalDateTime(date), 6001).is_err());
+        assert!(sql.is_empty());
+    }
 
     #[derive(Debug)]
     struct UnusedActivation;

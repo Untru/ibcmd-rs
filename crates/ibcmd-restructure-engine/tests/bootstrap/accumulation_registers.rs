@@ -611,6 +611,15 @@ fn accumulation_register_first_publication_builds_movement_totals_and_options() 
                     assert_eq!(rows[0][3], InitialValue::UnsignedDecimal(9));
                     assert_eq!(rows[0][4], InitialValue::UnsignedDecimal(1));
                     assert_eq!(rows[0][5], InitialValue::UnsignedDecimal(0));
+                    assert_eq!(
+                        rows[0][6],
+                        InitialValue::LogicalDateTime(
+                            ibcmd_restructure::initial::InitialDateTime::new([
+                                3999, 11, 1, 0, 0, 0
+                            ])
+                            .unwrap()
+                        )
+                    );
                     assert_eq!(rows[0][7], InitialValue::Boolean(true));
                     assert_eq!(rows[0][8], InitialValue::EmptyDateTime);
                 } else {

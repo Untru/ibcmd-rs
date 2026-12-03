@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accumulation_register;
 pub mod bot_queue;
 pub mod characteristics;
 pub mod command_service_cache;

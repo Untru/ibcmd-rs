@@ -101,7 +101,7 @@ pub(super) fn initial_records(
                 InitialValue::UndefinedValueStorage => {
                     Cell::Binary(UNDEFINED_VALUE_STORAGE_BYTES.to_vec())
                 }
-                InitialValue::DateTime(value) => {
+                InitialValue::DateTime(value) | InitialValue::LogicalDateTime(value) => {
                     Cell::DateTime(ibcmd_filedb::Timestamp(value.bcd()))
                 }
                 InitialValue::EmptyDateTime => Cell::DateTime(ibcmd_filedb::Timestamp([0; 7])),
