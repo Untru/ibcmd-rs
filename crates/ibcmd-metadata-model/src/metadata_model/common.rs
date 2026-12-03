@@ -792,9 +792,16 @@ pub fn common_resource_service_facts(
     let properties = object
         .child("Properties")
         .context("resource has no properties")?;
-    let header = Header::from_properties(
-        object.attr("uuid").context("resource has no UUID")?,
-        properties,
+    // The schema-checked native header holds the exact registry display
+    // strings. The inverse XML is still used to validate the descriptor and
+    // recover its template kind, but is not the stored-text source.
+    let header = Header::from_stored(&fields[D::HEADER_SLOT])?;
+    ensure!(
+        object
+            .attr("uuid")
+            .context("resource has no UUID")?
+            .eq_ignore_ascii_case(&header.uuid),
+        "resource header differs from decoded identity"
     );
     let template_type = if kind == COMMON_TEMPLATE_KIND {
         let name = properties

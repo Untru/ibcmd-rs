@@ -148,12 +148,12 @@ pub(super) fn decode(
             let p = child
                 .child("Properties")
                 .context("accumulation register member properties")?;
-            let member = Header::from_properties(
+            let member = super::restore_projected_header(Header::from_properties(
                 child
                     .attr("uuid")
                     .context("accumulation register member identity")?,
                 p,
-            );
+            ));
             validate_registry_identity(&member.name, &member.synonym)?;
             ensure!(
                 unique_names.insert(member.name.to_lowercase()),
@@ -221,10 +221,12 @@ pub(super) fn decode(
         .map(|&prop| {
             (
                 prop,
-                props
-                    .child(prop)
-                    .map(|node| node.localized())
-                    .unwrap_or_default(),
+                super::restore_projected_localized(
+                    props
+                        .child(prop)
+                        .map(|node| node.localized())
+                        .unwrap_or_default(),
+                ),
             )
         })
         .collect();

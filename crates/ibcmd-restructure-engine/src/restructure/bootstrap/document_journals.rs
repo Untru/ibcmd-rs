@@ -147,11 +147,11 @@ pub(super) fn decode(
             let properties = node
                 .child("Properties")
                 .context("DocumentJournal column properties")?;
-            let member = Header::from_properties(
+            let member = super::restore_projected_header(Header::from_properties(
                 node.attr("uuid")
                     .context("DocumentJournal column identity")?,
                 properties,
-            );
+            ));
             validate_registry_identity(&member.name, &member.synonym)?;
             ensure!(
                 column_names.insert(member.name.to_lowercase()),

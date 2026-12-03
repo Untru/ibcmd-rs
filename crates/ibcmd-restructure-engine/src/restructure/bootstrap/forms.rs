@@ -21,10 +21,14 @@ pub fn decode(xml: &[u8]) -> Result<CommonFormServiceFacts> {
     let properties = object
         .child("Properties")
         .context("CommonForm has no properties")?;
-    common_form_service_facts(
+    let mut facts = common_form_service_facts(
         object.attr("uuid").context("CommonForm has no identity")?,
         properties,
-    )
+    )?;
+    facts.header = super::restore_projected_header(facts.header);
+    facts.extended_presentation = super::restore_projected_localized(facts.extended_presentation);
+    facts.explanation = super::restore_projected_localized(facts.explanation);
+    Ok(facts)
 }
 pub fn validate_body(blob: &[u8], context: &ExportContext) -> Result<()> {
     let plain = inflate_complete_row(blob)?;
