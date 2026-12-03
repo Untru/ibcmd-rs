@@ -894,7 +894,7 @@ fn render_files_rewrites(sql: &mut String, input: &ScriptInputs) {
     }
 }
 
-fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Result<()> {
+pub(super) fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Result<()> {
     for rewrite in &input.help_service_rewrites {
         let first = rewrite
             .before

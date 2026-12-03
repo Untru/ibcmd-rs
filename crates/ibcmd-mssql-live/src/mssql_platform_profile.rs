@@ -35,6 +35,8 @@ pub const CAPABILITY_CONFIG_APPLY_EXISTING_HELP: &str = "mssql.config.apply.exis
 /// published as a generation while sessions are connected, with the writes the platform's own
 /// `force` makes besides (`docs/apply/dropin-dynamic.md`).
 pub const CAPABILITY_CONFIG_APPLY_DYNAMIC: &str = "mssql.config.apply.dynamic";
+/// Independently measured initial dynamic retained-owner Help generation.
+pub const CAPABILITY_CONFIG_APPLY_DYNAMIC_HELP: &str = "mssql.config.apply.dynamic-help";
 /// Capability that admits extension writes for a platform profile.
 pub const CAPABILITY_EXTENSION_WRITE: &str = "mssql.extension.write";
 /// Profile fingerprint key for `IBVersion`/`PlatformVersionReq`.
@@ -131,6 +133,10 @@ impl MssqlNativePlatformProfile {
     /// its measured initial five-row CommonModule or module-only CommonForm cohort.
     pub fn require_config_apply_dynamic_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY_DYNAMIC)
+    }
+
+    pub fn require_dynamic_help_apply_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_DYNAMIC_HELP)
     }
 
     /// Native 8.5.1.1150 re-stamps only the final block of its signed `root`
@@ -1830,6 +1836,17 @@ esac
         assert!(initial.require_config_apply_supported().is_err());
         initial.require_existing_catalog_apply_supported().unwrap();
         initial.require_existing_help_apply_supported().unwrap();
+        initial.require_dynamic_help_apply_supported().unwrap();
+        assert!(
+            MssqlNativePlatformProfile::Platform8_5_1_1150
+                .require_dynamic_help_apply_supported()
+                .is_err()
+        );
+        assert!(
+            MssqlNativePlatformProfile::Platform8_3_27_2214
+                .require_dynamic_help_apply_supported()
+                .is_err()
+        );
         assert!(
             MssqlNativePlatformProfile::Platform8_5_1_1150
                 .require_existing_help_apply_supported()

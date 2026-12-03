@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use anyhow::{Result, anyhow, ensure};
+use ibcmd_restructure::service_cache::rows;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -261,6 +262,7 @@ pub(super) struct Collection {
     pub rewrites: Vec<ParamsRewrite>,
     pub preimages: Vec<super::recovery::BoundParamsPreimage>,
     ordinary: Vec<RowMeta>,
+    help_payload: Option<Vec<u8>>,
 }
 
 fn service_names() -> BTreeSet<String> {
@@ -302,8 +304,37 @@ fn version_names(plain: &[u8]) -> Result<BTreeSet<String>> {
 }
 
 pub(super) fn collect(client: &dyn SqlClient, db: &str, history: &[String]) -> Result<Collection> {
+    collect_mode(client, db, history, false, None)
+}
+
+pub(super) fn collect_first_help(
+    client: &dyn SqlClient,
+    db: &str,
+    history: &[String],
+    help_payload: Option<Vec<u8>>,
+) -> Result<Collection> {
+    ensure!(
+        help_payload
+            .as_ref()
+            .is_none_or(|bytes| bytes.len() <= MAX_ROW_BYTES),
+        "effective HelpProps exceeds measured single-row dynamic collection"
+    );
+    collect_mode(client, db, history, true, help_payload)
+}
+
+fn collect_mode(
+    client: &dyn SqlClient,
+    db: &str,
+    history: &[String],
+    first_help: bool,
+    help_payload: Option<Vec<u8>>,
+) -> Result<Collection> {
     let rows = read_inventory(client, db, "Params", PARAMS_FILTER)?;
-    let ordinary = validate_service_rows(&rows, history)?;
+    let ordinary = if first_help {
+        validate_service_rows_for(&rows, history, true)?
+    } else {
+        validate_service_rows(&rows, history)?
+    };
     let by_name: HashMap<_, _> = rows
         .iter()
         .map(|r| (r.name.to_ascii_lowercase(), r))
@@ -315,10 +346,15 @@ pub(super) fn collect(client: &dyn SqlClient, db: &str, history: &[String]) -> R
     let preimage = super::recovery::BoundParamsPreimage::new((*version).clone(), bytes.clone())?;
     // siVersions is RAW BOM brace text, unlike ordinary `.si` payloads. Preserve that storage
     // encoding; wrapped/deflated variants are unmeasured and fail the flat-map validator.
-    let mut plain = bytes;
-    for name in version_names(&plain)? {
-        plain = si::set_si_version(&plain, &name, Uuid::new_v4())?;
-    }
+    let plain = if first_help {
+        si::renew_cache_versions(&bytes)?
+    } else {
+        let mut plain = bytes;
+        for name in version_names(&plain)? {
+            plain = si::set_si_version(&plain, &name, Uuid::new_v4())?;
+        }
+        plain
+    };
     Ok(Collection {
         guard_sql: guard("Params", PARAMS_FILTER, &rows),
         rewrites: vec![ParamsRewrite {
@@ -330,10 +366,19 @@ pub(super) fn collect(client: &dyn SqlClient, db: &str, history: &[String]) -> R
         }],
         ordinary,
         preimages: vec![preimage],
+        help_payload,
     })
 }
 
 fn validate_service_rows(rows: &[RowMeta], history: &[String]) -> Result<Vec<RowMeta>> {
+    validate_service_rows_for(rows, history, false)
+}
+
+fn validate_service_rows_for(
+    rows: &[RowMeta],
+    history: &[String],
+    first_help: bool,
+) -> Result<Vec<RowMeta>> {
     bounded(rows)?;
     let expected = service_names();
     let mut ordinary = Vec::new();
@@ -383,17 +428,24 @@ fn validate_service_rows(rows: &[RowMeta], history: &[String]) -> Result<Vec<Row
     // Every subsequent force measured here adds all sixteen: absence of an entire later set is
     // corruption, not an empty collection. A complete first set has not been measured here and is
     // also refused. `history` is the ordered, equal Config/Params marker sequence, never a set.
-    ensure!(
-        !history.is_empty() && !generations.contains_key(&history[0]),
-        "unmeasured collected initial generation"
-    );
-    ensure!(
-        history
-            .iter()
-            .skip(1)
-            .all(|generation| generations.contains_key(generation)),
-        "a later history generation lacks its complete service collection"
-    );
+    if first_help {
+        ensure!(
+            history.is_empty() && generations.is_empty(),
+            "first owner Help collection requires no pending generation"
+        );
+    } else {
+        ensure!(
+            !history.is_empty() && !generations.contains_key(&history[0]),
+            "unmeasured collected initial generation"
+        );
+        ensure!(
+            history
+                .iter()
+                .skip(1)
+                .all(|generation| generations.contains_key(generation)),
+            "a later history generation lacks its complete service collection"
+        );
+    }
     ensure!(
         by_name.contains_key("siversions"),
         "Params lacks siVersions"
@@ -404,16 +456,34 @@ fn validate_service_rows(rows: &[RowMeta], history: &[String]) -> Result<Vec<Row
 impl Collection {
     /// Generation names are chosen by the online engine; every source row was CAS-locked earlier.
     pub fn render(&self, generation: Uuid) -> String {
-        let mut sql =
-            String::from("-- native measured service collection: raw unchanged SI copies\n");
+        let mut sql = String::from(
+            "-- native measured service collection: ordinary raw SI copies or typed HelpProps alias\n",
+        );
         for row in &self.ordinary {
             let lower = row.name.to_ascii_lowercase();
             let stem = lower.strip_suffix(".si").expect("validated SI name");
             let name = format!("{stem}_dynupdate_{generation}.si");
-            writeln!(sql, "IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName = N'{name}') THROW 57209, 'SI alias already exists', 1;\nINSERT dbo.Params (FileName, PartNo, Creation, Modified, Attributes, DataSize, BinaryData) SELECT N'{name}', PartNo, @now, @now, Attributes, DataSize, BinaryData FROM dbo.Params WHERE FileName = N'{}' AND PartNo = 0;\nIF @@ROWCOUNT <> 1 THROW 57209, 'SI alias copy failed', 1;", quote_string(&row.name)).unwrap();
+            writeln!(sql,"IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName = N'{name}') THROW 57209, 'SI alias already exists', 1;").unwrap();
+            let replacement = row
+                .name
+                .eq_ignore_ascii_case(rows::HELP_PROPS)
+                .then_some(self.help_payload.as_ref())
+                .flatten();
+            let (size, len, hash) = if let Some(bytes) = replacement {
+                writeln!(sql,"INSERT dbo.Params (FileName, PartNo, Creation, Modified, Attributes, DataSize, BinaryData) SELECT N'{name}', PartNo, @now, @now, Attributes, {}, 0x{} FROM dbo.Params WHERE FileName = N'{}' AND PartNo = 0;",bytes.len(),hex_upper(bytes),quote_string(&row.name)).unwrap();
+                (
+                    bytes.len() as i64,
+                    bytes.len() as i64,
+                    hex_upper(&Sha256::digest(bytes)),
+                )
+            } else {
+                writeln!(sql,"INSERT dbo.Params (FileName, PartNo, Creation, Modified, Attributes, DataSize, BinaryData) SELECT N'{name}', PartNo, @now, @now, Attributes, DataSize, BinaryData FROM dbo.Params WHERE FileName = N'{}' AND PartNo = 0;",quote_string(&row.name)).unwrap();
+                (row.data_size, row.byte_len, row.sha256.clone())
+            };
+            writeln!(sql,"IF @@ROWCOUNT <> 1 THROW 57209, 'SI alias copy failed', 1;\nIF NOT EXISTS (SELECT 1 FROM dbo.Params WHERE FileName=N'{name}' AND PartNo=0 AND Creation=CONVERT(datetime2(0),@now) AND Modified=CONVERT(datetime2(0),@now) AND Attributes={} AND CONVERT(bigint,DataSize)={size} AND DATALENGTH(BinaryData)={len} AND HASHBYTES('SHA2_256',BinaryData)=0x{hash}) THROW 57209, 'SI alias postimage differs', 1;",row.attributes).unwrap();
         }
         for rewrite in &self.rewrites {
-            writeln!(sql, "UPDATE dbo.Params SET Modified = @now, DataSize = {}, BinaryData = 0x{} WHERE FileName = N'siVersions' AND PartNo = 0;\nIF @@ROWCOUNT <> 1 THROW 57209, 'SI versions update failed', 1;", rewrite.new_bytes.len(), hex_upper(&rewrite.new_bytes)).unwrap();
+            writeln!(sql, "UPDATE dbo.Params SET Modified = @now, DataSize = {}, BinaryData = 0x{} WHERE FileName = N'siVersions' AND PartNo = 0;\nIF @@ROWCOUNT <> 1 THROW 57209, 'SI versions update failed', 1;\nIF NOT EXISTS (SELECT 1 FROM dbo.Params WHERE FileName=N'siVersions' AND PartNo=0 AND Modified=CONVERT(datetime2(0),@now) AND CONVERT(bigint,DataSize)={} AND DATALENGTH(BinaryData)={} AND HASHBYTES('SHA2_256',BinaryData)=0x{}) THROW 57209, 'SI versions postimage differs', 1;", rewrite.new_bytes.len(), hex_upper(&rewrite.new_bytes),rewrite.new_bytes.len(),rewrite.new_bytes.len(),hex_upper(&Sha256::digest(&rewrite.new_bytes))).unwrap();
         }
         sql
     }
@@ -1040,11 +1110,47 @@ mod tests {
             guard_sql: String::new(),
             rewrites: Vec::new(),
             preimages: Vec::new(),
+            help_payload: None,
         };
         let sql = collection.render(Uuid::new_v4());
         assert_eq!(sql.matches("INSERT dbo.Params").count(), 16);
         assert!(sql.contains(".SI' AND PartNo = 0"));
         assert!(sql.contains(".si'"));
+    }
+
+    #[test]
+    fn first_owner_help_collection_is_separate_from_legacy_history_and_can_override_only_help_props()
+     {
+        let mut input: Vec<_> = service_names()
+            .into_iter()
+            .map(|name| meta(&name))
+            .collect();
+        input.push(meta("siVersions"));
+        assert!(validate_service_rows(&input, &[]).is_err());
+        let ordinary = validate_service_rows_for(&input, &[], true).unwrap();
+        assert_eq!(ordinary.len(), 16);
+        assert!(validate_service_rows_for(&input, &[Uuid::new_v4().to_string()], true).is_err());
+        let generation = Uuid::new_v4();
+        let collection = Collection {
+            ordinary,
+            guard_sql: String::new(),
+            rewrites: Vec::new(),
+            preimages: Vec::new(),
+            help_payload: Some(vec![42, 43]),
+        };
+        let sql = collection.render(generation);
+        let stem = rows::HELP_PROPS.strip_suffix(".si").unwrap();
+        assert!(sql.contains(&format!(
+            "N'{stem}_dynupdate_{generation}.si', PartNo, @now, @now, Attributes, 2, 0x2A2B"
+        )));
+        assert_eq!(
+            sql.matches("Attributes, DataSize, BinaryData FROM dbo.Params")
+                .count(),
+            15
+        );
+        assert_eq!(sql.matches("SI alias postimage differs").count(), 16);
+        input.pop();
+        assert!(validate_service_rows_for(&input, &[], true).is_err());
     }
 
     #[test]

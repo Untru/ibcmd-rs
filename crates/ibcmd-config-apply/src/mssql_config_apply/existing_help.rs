@@ -9,7 +9,8 @@ use ibcmd_compiler_families::compiler::families::assets::validate_help_plaintext
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        CACHE_ORDER, HELP_SEARCH_FILE_PREFIXES, SI_VERSIONS, configuration_rows, rows,
+        CACHE_ORDER, HELP_SEARCH_FILE_PREFIXES, MOBILE_VERSIONS, SI_VERSIONS, configuration_rows,
+        rows,
     },
 };
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
@@ -352,15 +353,21 @@ pub(super) fn plan_structural_epoch(
     })
 }
 
-pub(super) fn plan(
+struct HelpInputs {
+    snapshot: ConfigurationSnapshot,
+    guard: String,
+    typed_assets: BTreeSet<String>,
+}
+
+fn read_inputs(
     client: &dyn SqlClient,
     database: &str,
     active_versions: &VersionsRow,
     staged_versions: &VersionsRow,
     profile: BootstrapProfile,
-    params_rewrites: &mut Vec<ParamsRewrite>,
-    scope: Option<ScopedAdmission<'_>>,
-) -> Result<HelpPublication> {
+    selected_params: BTreeSet<String>,
+    include_mobile: bool,
+) -> Result<HelpInputs> {
     let mut selected = descriptor_names(active_versions, staged_versions)?;
     let mut active = read_named_rows(client, database, SelectedTable::Config, &selected)?;
     let mut staged = read_named_rows(client, database, SelectedTable::ConfigSave, &selected)?;
@@ -375,7 +382,10 @@ pub(super) fn plan(
             "{table} versions changed during Help planning"
         );
     }
-    let selected_files = help_search::master_file_names(&active, profile)?;
+    let mut selected_files = help_search::master_file_names(&active, profile)?;
+    if include_mobile {
+        selected_files.insert(MOBILE_VERSIONS.to_owned());
+    }
     let files = read_named_rows(client, database, SelectedTable::Files, &selected_files)?;
     let typed_assets = help_props::asset_names(&effective(&active, &staged))?
         .into_iter()
@@ -403,18 +413,15 @@ pub(super) fn plan(
         &assets,
     )?);
     selected.extend(assets);
-    let selected_params = epoch_names();
     let params = read_named_rows(client, database, SelectedTable::Params, &selected_params)?;
-    let mut publication = HelpPublication::default();
+    let mut guard = String::new();
     for (table, names, rows) in [
         (SelectedTable::Config, &selected, &active),
         (SelectedTable::ConfigSave, &selected, &staged),
         (SelectedTable::Files, &selected_files, &files),
         (SelectedTable::Params, &selected_params, &params),
     ] {
-        publication
-            .guard
-            .push_str(&guard_named_rows(table, names, rows)?);
+        guard.push_str(&guard_named_rows(table, names, rows)?);
     }
     // This is the selected service input, not a complete configuration snapshot.
     let snapshot = ConfigurationSnapshot {
@@ -424,6 +431,39 @@ pub(super) fn plan(
         params,
         published_schema: vec![],
         schema_storage: vec![],
+    };
+    Ok(HelpInputs {
+        snapshot,
+        guard,
+        typed_assets,
+    })
+}
+
+pub(super) fn plan(
+    client: &dyn SqlClient,
+    database: &str,
+    active_versions: &VersionsRow,
+    staged_versions: &VersionsRow,
+    profile: BootstrapProfile,
+    params_rewrites: &mut Vec<ParamsRewrite>,
+    scope: Option<ScopedAdmission<'_>>,
+) -> Result<HelpPublication> {
+    let HelpInputs {
+        snapshot,
+        guard,
+        typed_assets,
+    } = read_inputs(
+        client,
+        database,
+        active_versions,
+        staged_versions,
+        profile,
+        epoch_names(),
+        false,
+    )?;
+    let mut publication = HelpPublication {
+        guard,
+        ..HelpPublication::default()
     };
     if let Some(scope) = scope {
         admit_scope(
@@ -469,6 +509,99 @@ pub(super) fn plan(
     }
     publication.master_reconciled = true;
     Ok(publication)
+}
+
+/// Dynamic publication preserves the ordinary HelpProps and publishes an
+/// effective service alias; master files, in contrast, receive new physical
+/// headers in place. The same owner/codec/index semantics are shared with
+/// exclusive publication, and all selected physical inputs are bound.
+pub(super) struct DynamicHelpPublication {
+    pub(super) guard: String,
+    pub(super) service_rewrites: Vec<LogicalServiceRewrite>,
+    pub(super) help_payload: Option<Vec<u8>>,
+    pub(super) mobile_before: Vec<u8>,
+}
+
+pub(super) fn plan_first_dynamic(
+    client: &dyn SqlClient,
+    database: &str,
+    active_versions: &VersionsRow,
+    staged_versions: &VersionsRow,
+    profile: BootstrapProfile,
+    body_name: &str,
+) -> Result<DynamicHelpPublication> {
+    let HelpInputs {
+        snapshot,
+        guard,
+        typed_assets,
+    } = read_inputs(
+        client,
+        database,
+        active_versions,
+        staged_versions,
+        profile,
+        BTreeSet::from([rows::HELP_PROPS.to_owned()]),
+        true,
+    )?;
+    ensure!(
+        typed_assets.contains(&body_name.to_ascii_lowercase()),
+        "dynamic Help body does not belong to the exact root owner graph"
+    );
+    let before = logical_stored_row("Params", &snapshot.params, rows::HELP_PROPS)?
+        .context("dynamic ordinary HelpProps missing")?;
+    let help_payload = help_props::reconcile(
+        &effective(&snapshot.active, &snapshot.staged),
+        staged_versions,
+        profile,
+        Some(before),
+    )?;
+    let mut service_rewrites = Vec::new();
+    let master = help_search::plan_master_invalidation(
+        &snapshot,
+        active_versions,
+        staged_versions,
+        profile,
+    )?;
+    let names = master
+        .iter()
+        .map(|s| s.name.clone())
+        .collect::<BTreeSet<_>>();
+    let measured_master = help_search::master_file_names(&snapshot.active, profile)?;
+    ensure!(
+        !names.is_empty() && names == measured_master,
+        "first dynamic owner Help requires the complete measured master-stream invalidation"
+    );
+    for service in master {
+        service_rewrites.push(LogicalServiceRewrite::new(
+            LogicalServiceTable::Files,
+            source_parts("Files", &snapshot.files, &service.name)?,
+            service.bytes,
+            true,
+        )?);
+    }
+    // Bind the mobile ring's complete physical header too, not only its
+    // legacy recovery payload, so stopped recovery can restore it exactly.
+    let mobile_parts = source_parts("Files", &snapshot.files, MOBILE_VERSIONS)?;
+    ensure!(
+        mobile_parts.len() == 1,
+        "first dynamic Help requires the native single-part mobile ring"
+    );
+    let mobile_before = logical_stored_row("Files", &mobile_parts, MOBILE_VERSIONS)?
+        .context("dynamic mobile ring missing")?;
+    let mobile_next =
+        super::versions::mobile_versions_prepend(&mobile_before, uuid::Uuid::new_v4())?;
+    service_rewrites.push(LogicalServiceRewrite::new(
+        LogicalServiceTable::Files,
+        mobile_parts,
+        mobile_next,
+        true,
+    )?);
+    Ok(DynamicHelpPublication {
+        guard,
+        service_rewrites,
+        help_payload,
+        mobile_before,
+    })
 }
 
 #[cfg(test)]
