@@ -17,7 +17,8 @@ use std::{
 
 use ibcmd_core::{
     limits::ResourceLimits,
-    storage::{MultipartIdentity, StorageEntry, StorageImage},
+    source_policy::SourceOperationPolicy,
+    storage::{MultipartIdentity, StorageBuildError, StorageEntry, StorageImage},
 };
 use ibcmd_v8::{
     format::Revision,
@@ -47,6 +48,7 @@ pub struct CfWriteReport {
 
 #[derive(Debug)]
 pub enum CfWriteError {
+    Resource(StorageBuildError),
     Attributes {
         index: usize,
         name: String,
@@ -87,6 +89,7 @@ pub enum CfWriteError {
 impl fmt::Display for CfWriteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resource(source) => source.fmt(formatter),
             Self::Attributes {
                 index,
                 name,
@@ -144,6 +147,7 @@ impl fmt::Display for CfWriteError {
 impl Error for CfWriteError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Resource(source) => Some(source),
             Self::Attributes { source, .. } => Some(source),
             Self::PayloadDecode { source, .. } => Some(source),
             Self::Format15(source) => Some(source),
@@ -197,6 +201,23 @@ pub fn write_archive<W: Write>(
     write_storage_image(target, archive.metadata(), archive.image(), limits)
 }
 
+pub fn write_archive_with_policy<W: Write>(
+    target: &mut W,
+    archive: &CfArchive,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfWriteReport, CfWriteError> {
+    write_storage_image_with_policy(
+        target,
+        archive.metadata(),
+        archive.image(),
+        limits,
+        policy,
+        check,
+    )
+}
+
 /// Write a validated storage image using layout metadata retained from a base
 /// archive. This entry point is also suitable for a future overlay image.
 pub fn write_storage_image<W: Write>(
@@ -210,6 +231,123 @@ pub fn write_storage_image<W: Write>(
         Revision::Format15 => write_format15_image(target, metadata, &entries),
         Revision::Format16 => write_format16_image(target, metadata, &entries),
     }
+}
+
+/// Source repack retains the exact owned image and checks every full decoded
+/// payload before writing, without the legacy decoded-size/ratio quotas. A
+/// caller-owned stream is not atomic; use the publish API for a new path.
+pub fn write_storage_image_with_policy<W: Write>(
+    target: &mut W,
+    metadata: &CfArchiveMetadata,
+    image: &StorageImage,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfWriteReport, CfWriteError> {
+    check().map_err(CfWriteError::Resource)?;
+    if policy == SourceOperationPolicy::Bounded {
+        let report = write_storage_image(target, metadata, image, limits)?;
+        check().map_err(CfWriteError::Resource)?;
+        return Ok(report);
+    }
+    let entries = project_entries_with_policy(image, limits, policy, check)?;
+    let checkpoints = crate::checked_io::IoCheck::new(check);
+    let mut target = checkpoints.wrap(target);
+    let mut callback = || checkpoints.check();
+    let result = match metadata.revision() {
+        Revision::Format15 => write_format15_source(&mut target, metadata, &entries, &mut callback),
+        Revision::Format16 => write_format16_source(&mut target, metadata, &entries, &mut callback),
+    };
+    if let Some(error) = checkpoints.take_failure() {
+        return Err(CfWriteError::Resource(error));
+    }
+    let report = result?;
+    checkpoints.check().map_err(CfWriteError::Resource)?;
+    Ok(report)
+}
+
+fn write_allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> CfWriteError {
+    CfWriteError::Resource(StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    })
+}
+
+fn copy_checked(
+    bytes: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, CfWriteError> {
+    check().map_err(CfWriteError::Resource)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(bytes.len())
+        .map_err(|error| write_allocation("CF repack buffer", error))?;
+    for chunk in bytes.chunks(8192) {
+        check().map_err(CfWriteError::Resource)?;
+        output.extend_from_slice(chunk);
+    }
+    Ok(output)
+}
+
+fn write_format15_source<W: Write>(
+    target: &mut W,
+    metadata: &CfArchiveMetadata,
+    entries: &[ProjectedEntry<'_>],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfWriteReport, CfWriteError> {
+    let mut elements = Vec::new();
+    elements
+        .try_reserve_exact(entries.len())
+        .map_err(|error| write_allocation("CF Format15 entries", error))?;
+    for projected in entries {
+        let header = copy_checked(projected.entry.raw_header(), check)?;
+        let data = (projected.state == CfDataState::Present)
+            .then(|| copy_checked(projected.entry.packed_payload(), check))
+            .transpose()?;
+        elements.push(Format15Element::preserved(header, data));
+    }
+    let mut document = Format15Document::new(metadata.storage_version(), elements);
+    document.page_size = metadata.page_size();
+    document.reserved = metadata.reserved();
+    check().map_err(CfWriteError::Resource)?;
+    let report = write_format15(target, &document)?;
+    Ok(CfWriteReport {
+        revision: Revision::Format15,
+        bytes_written: report.bytes_written,
+        entries_written: report.entries_written,
+    })
+}
+
+fn write_format16_source<W: Write>(
+    target: &mut W,
+    metadata: &CfArchiveMetadata,
+    entries: &[ProjectedEntry<'_>],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfWriteReport, CfWriteError> {
+    let preamble = PreambleMode::preserve(copy_checked(metadata.raw_preamble(), check)?)?;
+    let mut elements = Vec::new();
+    elements
+        .try_reserve_exact(entries.len())
+        .map_err(|error| write_allocation("CF Format16 entries", error))?;
+    for projected in entries {
+        let header = copy_checked(projected.entry.raw_header(), check)?;
+        let data = (projected.state == CfDataState::Present)
+            .then(|| Format16Payload::from_bytes(projected.entry.packed_payload()));
+        elements.push(Format16Element::preserved(header, data));
+    }
+    let mut document = Format16Document::new(metadata.storage_version(), elements);
+    document.page_size = metadata.page_size();
+    document.reserved = metadata.reserved();
+    check().map_err(CfWriteError::Resource)?;
+    let report = write_format16_archive(target, &preamble, &mut document)?;
+    Ok(CfWriteReport {
+        revision: Revision::Format16,
+        bytes_written: report.bytes_written(),
+        entries_written: report.primary.entries_written,
+    })
 }
 
 fn write_format15_image<W: Write>(
@@ -273,9 +411,31 @@ fn project_entries(
     image: &StorageImage,
     limits: ResourceLimits,
 ) -> Result<Vec<ProjectedEntry<'_>>, CfWriteError> {
-    let mut decoder = PayloadDecoder::new(limits);
-    let mut projected = Vec::with_capacity(image.len());
+    project_entries_with_policy(
+        image,
+        limits,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+fn project_entries_with_policy<'a>(
+    image: &'a StorageImage,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<ProjectedEntry<'a>>, CfWriteError> {
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    let mut projected = Vec::new();
+    if policy == SourceOperationPolicy::Source {
+        projected
+            .try_reserve_exact(image.len())
+            .map_err(|error| write_allocation("CF projected entries", error))?;
+    } else {
+        projected.reserve_exact(image.len());
+    }
     for (index, entry) in image.entries().iter().enumerate() {
+        check().map_err(CfWriteError::Resource)?;
         let name = entry.logical_name().as_str();
         if entry.logical_key().as_str() != name {
             return Err(CfWriteError::PhysicalIdentity {
@@ -291,13 +451,17 @@ fn project_entries(
                 reason: "one CF TOC record must be a single physical part",
             });
         }
-        let header_name = decode_header_name(entry.raw_header()).map_err(|reason| {
-            CfWriteError::PhysicalIdentity {
-                index,
-                name: name.to_owned(),
-                reason,
-            }
-        })?;
+        let header_name = if policy == SourceOperationPolicy::Source {
+            decode_header_name_source(entry.raw_header(), index, name, check)?
+        } else {
+            decode_header_name(entry.raw_header()).map_err(|reason| {
+                CfWriteError::PhysicalIdentity {
+                    index,
+                    name: name.to_owned(),
+                    reason,
+                }
+            })?
+        };
         if header_name != name {
             return Err(CfWriteError::HeaderNameMismatch {
                 index,
@@ -328,6 +492,25 @@ fn project_entries(
                     name: name.to_owned(),
                 });
             }
+        } else if policy == SourceOperationPolicy::Source {
+            decoder
+                .verify_exact_with_check(
+                    encoding,
+                    entry.packed_payload(),
+                    entry.unpacked_payload(),
+                    check,
+                )
+                .map_err(|source| match source {
+                    PayloadDecodeError::PlaintextMismatch => CfWriteError::PayloadMismatch {
+                        index,
+                        name: name.to_owned(),
+                    },
+                    source => CfWriteError::PayloadDecode {
+                        index,
+                        name: name.to_owned(),
+                        source,
+                    },
+                })?;
         } else {
             let decoded = decoder
                 .decode(encoding, entry.packed_payload())
@@ -349,6 +532,7 @@ fn project_entries(
             encoding,
         });
     }
+    check().map_err(CfWriteError::Resource)?;
     Ok(projected)
 }
 
@@ -379,6 +563,45 @@ fn decode_header_name(header: &[u8]) -> Result<String, &'static str> {
     String::from_utf16(&units).map_err(|_| "raw logical header name is invalid UTF-16LE")
 }
 
+fn decode_header_name_source(
+    header: &[u8],
+    index: usize,
+    name: &str,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, CfWriteError> {
+    let identity = |reason| CfWriteError::PhysicalIdentity {
+        index,
+        name: name.to_owned(),
+        reason,
+    };
+    let raw = header
+        .get(20..)
+        .ok_or_else(|| identity("raw logical header is shorter than its 20-byte prefix"))?;
+    if !raw.len().is_multiple_of(2) {
+        return Err(identity(
+            "raw logical header has an odd UTF-16LE name region",
+        ));
+    }
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|unit| *unit != 0);
+    let mut text = String::new();
+    for (offset, ch) in char::decode_utf16(units).enumerate() {
+        if offset.is_multiple_of(2048) {
+            check().map_err(CfWriteError::Resource)?;
+        }
+        let ch = ch.map_err(|_| identity("raw logical header name is invalid UTF-16LE"))?;
+        text.try_reserve(ch.len_utf8())
+            .map_err(|error| write_allocation("CF header name", error))?;
+        text.push(ch);
+    }
+    check().map_err(CfWriteError::Resource)?;
+    Ok(text)
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct RepackValidationReport {
     pub revision: Revision,
@@ -387,6 +610,7 @@ pub struct RepackValidationReport {
 
 #[derive(Debug)]
 pub enum RepackValidationError {
+    Resource(StorageBuildError),
     Source(CfWriteError),
     Reader(ReaderError),
     PreambleRead {
@@ -414,6 +638,7 @@ pub enum RepackValidationError {
 impl fmt::Display for RepackValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resource(source) => source.fmt(formatter),
             Self::Source(source) => write!(formatter, "invalid expected CF image: {source}"),
             Self::Reader(source) => write!(formatter, "repacked CF cannot be indexed: {source}"),
             Self::PreambleRead { kind } => {
@@ -445,6 +670,7 @@ impl fmt::Display for RepackValidationError {
 impl Error for RepackValidationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Resource(source) => Some(source),
             Self::Source(source) => Some(source),
             Self::Reader(source) => Some(source),
             Self::PayloadDecode { source, .. } => Some(source),
@@ -514,6 +740,132 @@ pub fn validate_repacked_archive<R: Read + Seek>(
         revision: metadata.revision(),
         entries_validated: expected.len(),
     })
+}
+
+/// Re-index the actual emitted bytes under the same explicit policy. Exact
+/// header, packed payload, decoded payload and absent-state checks are not
+/// weakened by opting into complete Source accounting.
+pub fn validate_repacked_archive_with_policy<R: Read + Seek>(
+    source: R,
+    metadata: &CfArchiveMetadata,
+    image: &StorageImage,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<RepackValidationReport, RepackValidationError> {
+    check().map_err(RepackValidationError::Resource)?;
+    if policy == SourceOperationPolicy::Bounded {
+        let report = validate_repacked_archive(source, metadata, image, limits)?;
+        check().map_err(RepackValidationError::Resource)?;
+        return Ok(report);
+    }
+    let expected = project_entries_with_policy(image, limits, policy, check)
+        .map_err(RepackValidationError::Source)?;
+    let checkpoints = crate::checked_io::IoCheck::new(check);
+    let result = validate_owned_repack(
+        checkpoints.wrap(source),
+        metadata,
+        &expected,
+        limits,
+        &mut || checkpoints.check(),
+    );
+    if let Some(error) = checkpoints.take_failure() {
+        return Err(RepackValidationError::Resource(error));
+    }
+    let report = result?;
+    checkpoints
+        .check()
+        .map_err(RepackValidationError::Resource)?;
+    Ok(report)
+}
+
+fn validate_owned_repack<R: Read + Seek>(
+    source: R,
+    metadata: &CfArchiveMetadata,
+    expected: &[ProjectedEntry<'_>],
+    limits: ResourceLimits,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<RepackValidationReport, RepackValidationError> {
+    let policy = SourceOperationPolicy::Source;
+    let mut reader = StreamingReader::open_with_policy(source, limits, policy, check)
+        .map_err(RepackValidationError::Reader)?;
+    validate_layout(&mut reader, metadata)?;
+    if reader.index().entries.len() != expected.len() {
+        return Err(RepackValidationError::EntryCountMismatch {
+            expected: expected.len(),
+            actual: reader.index().entries.len(),
+        });
+    }
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    for (index, projected) in expected.iter().enumerate() {
+        check().map_err(RepackValidationError::Resource)?;
+        let name = projected.entry.logical_name().as_str();
+        if reader.index().entries[index].name != name {
+            return Err(entry_mismatch(index, name, "logical_name"));
+        }
+        let header = reader
+            .read_entry_header(index)
+            .map_err(RepackValidationError::Reader)?;
+        if !same_bytes_checked(&header, projected.entry.raw_header(), check)
+            .map_err(RepackValidationError::Resource)?
+        {
+            return Err(entry_mismatch(index, name, "raw_header"));
+        }
+        let packed = reader
+            .read_entry_data_checked(index, check)
+            .map_err(RepackValidationError::Reader)?;
+        match (projected.state, packed) {
+            (CfDataState::Absent, None) => {}
+            (CfDataState::Present, Some(packed)) => {
+                if !same_bytes_checked(&packed, projected.entry.packed_payload(), check)
+                    .map_err(RepackValidationError::Resource)?
+                {
+                    return Err(entry_mismatch(index, name, "packed_payload"));
+                }
+                decoder
+                    .verify_exact_with_check(
+                        projected.encoding,
+                        &packed,
+                        projected.entry.unpacked_payload(),
+                        check,
+                    )
+                    .map_err(|source| match source {
+                        PayloadDecodeError::PlaintextMismatch => {
+                            entry_mismatch(index, name, "unpacked_payload")
+                        }
+                        source => RepackValidationError::PayloadDecode {
+                            index,
+                            name: name.to_owned(),
+                            source,
+                        },
+                    })?;
+            }
+            _ => return Err(entry_mismatch(index, name, "data_state")),
+        }
+    }
+    check().map_err(RepackValidationError::Resource)?;
+    Ok(RepackValidationReport {
+        revision: metadata.revision(),
+        entries_validated: expected.len(),
+    })
+}
+
+fn same_bytes_checked(
+    left: &[u8],
+    right: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<bool, StorageBuildError> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    for (left, right) in left.chunks(8192).zip(right.chunks(8192)) {
+        check()?;
+        if left != right {
+            return Ok(false);
+        }
+    }
+    check()?;
+    Ok(true)
 }
 
 fn validate_layout<R: Read + Seek>(
@@ -589,6 +941,7 @@ pub struct AtomicRepackReport {
 
 #[derive(Debug)]
 pub enum AtomicRepackError {
+    Resource(StorageBuildError),
     ExistingDestination,
     InvalidDestination,
     TemporaryNameExhausted,
@@ -603,6 +956,7 @@ pub enum AtomicRepackError {
 impl fmt::Display for AtomicRepackError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resource(source) => source.fmt(formatter),
             Self::ExistingDestination => formatter.write_str("CF destination already exists"),
             Self::InvalidDestination => {
                 formatter.write_str("CF destination has no usable filename")
@@ -624,6 +978,7 @@ impl fmt::Display for AtomicRepackError {
 impl Error for AtomicRepackError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Resource(source) => Some(source),
             Self::Write(source) => Some(source),
             Self::Validation(source) => Some(source),
             Self::ExistingDestination
@@ -644,6 +999,23 @@ pub fn publish_repacked_new(
     publish_storage_image_new(archive.metadata(), archive.image(), destination, limits)
 }
 
+pub fn publish_repacked_new_with_policy(
+    archive: &CfArchive,
+    destination: impl AsRef<Path>,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<AtomicRepackReport, AtomicRepackError> {
+    publish_storage_image_new_with_policy(
+        archive.metadata(),
+        archive.image(),
+        destination,
+        limits,
+        policy,
+        check,
+    )
+}
+
 /// Atomic counterpart of [`write_storage_image`] for a new destination.
 pub fn publish_storage_image_new(
     metadata: &CfArchiveMetadata,
@@ -651,6 +1023,28 @@ pub fn publish_storage_image_new(
     destination: impl AsRef<Path>,
     limits: ResourceLimits,
 ) -> Result<AtomicRepackReport, AtomicRepackError> {
+    publish_storage_image_new_with_policy(
+        metadata,
+        image,
+        destination,
+        limits,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Validate the complete temporary artifact with the selected policy before
+/// the no-clobber hard link. A cancellation until that publication boundary
+/// leaves no destination or temporary file; after it, report the publication.
+pub fn publish_storage_image_new_with_policy(
+    metadata: &CfArchiveMetadata,
+    image: &StorageImage,
+    destination: impl AsRef<Path>,
+    limits: ResourceLimits,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<AtomicRepackReport, AtomicRepackError> {
+    check().map_err(AtomicRepackError::Resource)?;
     let destination = destination.as_ref();
     destination_absent(destination)?;
     let filename = destination
@@ -664,14 +1058,17 @@ pub fn publish_storage_image_new(
     let (temporary_path, mut temporary) = create_temporary(parent, filename)?;
     let mut guard = TemporaryGuard::new(temporary_path.clone());
 
-    let write = write_storage_image(&mut temporary, metadata, image, limits)
-        .map_err(AtomicRepackError::Write)?;
+    let write =
+        write_storage_image_with_policy(&mut temporary, metadata, image, limits, policy, check)
+            .map_err(AtomicRepackError::Write)?;
+    check().map_err(AtomicRepackError::Resource)?;
     temporary
         .flush()
         .map_err(|error| atomic_io("flush temporary output", error))?;
     temporary
         .sync_all()
         .map_err(|error| atomic_io("synchronize temporary output", error))?;
+    check().map_err(AtomicRepackError::Resource)?;
     let published_bytes = temporary
         .metadata()
         .map_err(|error| atomic_io("inspect temporary output", error))?
@@ -680,8 +1077,9 @@ pub fn publish_storage_image_new(
 
     let reopened =
         File::open(&temporary_path).map_err(|error| atomic_io("reopen temporary output", error))?;
-    let validation = validate_repacked_archive(reopened, metadata, image, limits)
-        .map_err(AtomicRepackError::Validation)?;
+    let validation =
+        validate_repacked_archive_with_policy(reopened, metadata, image, limits, policy, check)
+            .map_err(AtomicRepackError::Validation)?;
     if write.bytes_written != published_bytes {
         return Err(AtomicRepackError::Validation(
             RepackValidationError::LayoutMismatch {
@@ -689,6 +1087,8 @@ pub fn publish_storage_image_new(
             },
         ));
     }
+
+    check().map_err(AtomicRepackError::Resource)?;
 
     match fs::hard_link(&temporary_path, destination) {
         Ok(()) => {}

@@ -399,6 +399,52 @@ where
     Ok(CfArchive { metadata, image })
 }
 
+fn bind_read_header(
+    index: usize,
+    name: &str,
+    header: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), ArchiveDecodeError> {
+    let raw = header.get(20..).ok_or(ArchiveDecodeError::Reader(
+        ReaderError::ElementHeaderTooShort {
+            index,
+            actual: header.len(),
+        },
+    ))?;
+    if !raw.len().is_multiple_of(2) {
+        return Err(ArchiveDecodeError::Reader(
+            ReaderError::OddElementNameLength {
+                index,
+                actual: raw.len(),
+            },
+        ));
+    }
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|unit| *unit != 0);
+    let mut expected = name.encode_utf16();
+    for (offset, unit) in units.enumerate() {
+        if offset.is_multiple_of(4096) {
+            check().map_err(ArchiveDecodeError::Resource)?;
+        }
+        if expected.next() != Some(unit) {
+            return Err(ArchiveDecodeError::Reader(
+                ReaderError::InvalidElementName { index },
+            ));
+        }
+    }
+    if expected.next().is_some() {
+        return Err(ArchiveDecodeError::Reader(
+            ReaderError::InvalidElementName { index },
+        ));
+    }
+    check().map_err(ArchiveDecodeError::Resource)?;
+    Ok(())
+}
+
 /// Convenience decoder for profiles where all present top-level entries use
 /// one explicitly selected representation.
 pub fn decode_archive_uniform<R: Read + Seek>(
@@ -409,6 +455,163 @@ pub fn decode_archive_uniform<R: Read + Seek>(
     encoding: PayloadEncoding,
 ) -> Result<CfArchive, ArchiveDecodeError> {
     decode_archive(source, limits, source_profile, provenance, |_| encoding)
+}
+
+pub fn decode_archive_with_policy<R, C>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    provenance: StorageProvenance,
+    classify: C,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfArchive, ArchiveDecodeError>
+where
+    R: Read + Seek,
+    C: FnMut(&EntryIndex) -> PayloadEncoding,
+{
+    check().map_err(ArchiveDecodeError::Resource)?;
+    if policy == SourceOperationPolicy::Bounded {
+        let archive = decode_archive(source, limits, source_profile, provenance, classify)?;
+        check().map_err(ArchiveDecodeError::Resource)?;
+        return Ok(archive);
+    }
+    let checkpoints = crate::checked_io::IoCheck::new(check);
+    let result = decode_owned_archive(
+        checkpoints.wrap(source),
+        limits,
+        source_profile,
+        provenance,
+        classify,
+        &mut || checkpoints.check(),
+    );
+    if let Some(error) = checkpoints.take_failure() {
+        return Err(ArchiveDecodeError::Resource(error));
+    }
+    result
+}
+
+/// The complete owned image is not a packed-only projection. Preserve native
+/// attributes, exact header bytes, absent-vs-present state and both payloads.
+/// No declared count or compressed expansion ratio becomes an allocation quota.
+fn decode_owned_archive<R: Read + Seek, C: FnMut(&EntryIndex) -> PayloadEncoding>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    provenance: StorageProvenance,
+    mut classify: C,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfArchive, ArchiveDecodeError> {
+    let policy = SourceOperationPolicy::Source;
+    let mut reader = StreamingReader::open_with_policy(source, limits, policy, check)
+        .map_err(ArchiveDecodeError::Reader)?;
+    reject_duplicate_names_source(reader.index(), check)?;
+    let metadata = read_metadata(&mut reader)?;
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(reader.index().entries.len())
+        .map_err(|error| archive_allocation("CF owned records", error))?;
+    for index in 0..reader.index().entries.len() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        // Do not clone the indexed chain/page graph. Only the actual name
+        // and bounded physical address record are needed after source IO.
+        let native = &reader.index().entries[index];
+        let name = archive_text(&native.name)?;
+        let raw_address = native.raw_address.clone();
+        let encoding = native.data.as_ref().map(|_| classify(native));
+        let raw_header = reader
+            .read_entry_header(index)
+            .map_err(ArchiveDecodeError::Reader)?;
+        // The retained physical header is read again after indexing. A
+        // changed/malformed name must not silently acquire the earlier key.
+        bind_read_header(index, &name, &raw_header, check)?;
+        let packed = reader
+            .read_entry_data_checked(index, check)
+            .map_err(ArchiveDecodeError::Reader)?;
+        let state = if packed.is_some() {
+            CfDataState::Present
+        } else {
+            CfDataState::Absent
+        };
+        let attributes = CfEntryAttributes::new(state, raw_address)
+            .map_err(|source| ArchiveDecodeError::Attributes {
+                index,
+                name: name.clone(),
+                source,
+            })?
+            .encode();
+        let (packed, unpacked, compression) = match (packed, encoding) {
+            (None, None) => (Vec::new(), Vec::new(), CompressionKind::stored()),
+            (Some(packed), Some(encoding)) => {
+                let decoded = decoder
+                    .decode_with_check(encoding, &packed, check)
+                    .map_err(|source| ArchiveDecodeError::Payload {
+                        index,
+                        name: name.clone(),
+                        source,
+                    })?;
+                let compression = match encoding {
+                    PayloadEncoding::Stored => CompressionKind::stored(),
+                    PayloadEncoding::RawDeflate => CompressionKind::raw_deflate(),
+                };
+                (packed, decoded.into_bytes(), compression)
+            }
+            _ => unreachable!("the indexed data presence controls read_entry_data_checked"),
+        };
+        let contextual = |source| ArchiveDecodeError::StorageEntry {
+            index,
+            name: name.clone(),
+            source,
+        };
+        let logical_name =
+            StorageName::new_with_policy(&name, policy, check).map_err(contextual)?;
+        let logical_key = StorageKey::new_with_policy(&name, policy, check).map_err(contextual)?;
+        let opaque =
+            OpaqueStorageMetadata::from_owned_with_policy(attributes, raw_header, policy, check)
+                .map_err(contextual)?;
+        let payloads =
+            StoragePayloads::from_owned_bytes(packed, unpacked, check).map_err(contextual)?;
+        let origin = StorageOrigin::new(
+            source_profile.clone(),
+            provenance.try_clone_owned(check).map_err(contextual)?,
+        );
+        let entry = StorageEntry::new(
+            logical_name,
+            logical_key,
+            MultipartIdentity::single(),
+            opaque,
+            payloads,
+            compression,
+            origin,
+        )
+        .map_err(contextual)?;
+        entries.push(entry);
+    }
+    let image = StorageImage::from_owned_entries(entries, check)
+        .map_err(ArchiveDecodeError::StorageImage)?;
+    check().map_err(ArchiveDecodeError::Resource)?;
+    Ok(CfArchive { metadata, image })
+}
+
+pub fn decode_archive_uniform_with_policy<R: Read + Seek>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    provenance: StorageProvenance,
+    encoding: PayloadEncoding,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfArchive, ArchiveDecodeError> {
+    decode_archive_with_policy(
+        source,
+        limits,
+        source_profile,
+        provenance,
+        |_| encoding,
+        policy,
+        check,
+    )
 }
 
 /// Reads the exact packed top-level records without eagerly decoding payloads.
@@ -515,6 +718,27 @@ fn reject_duplicate_names(index: &ContainerIndex) -> Result<(), ArchiveDecodeErr
         if let Some(first_index) = first.insert(&entry.name, entry_index) {
             return Err(ArchiveDecodeError::DuplicateName {
                 name: entry.name.clone(),
+                first_index,
+                duplicate_index: entry_index,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn reject_duplicate_names_source(
+    index: &ContainerIndex,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), ArchiveDecodeError> {
+    let mut first = HashMap::new();
+    first
+        .try_reserve(index.entries.len())
+        .map_err(|error| archive_allocation("CF name inventory", error))?;
+    for (entry_index, entry) in index.entries.iter().enumerate() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        if let Some(first_index) = first.insert(entry.name.as_str(), entry_index) {
+            return Err(ArchiveDecodeError::DuplicateName {
+                name: archive_text(&entry.name)?,
                 first_index,
                 duplicate_index: entry_index,
             });
