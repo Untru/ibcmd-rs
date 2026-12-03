@@ -244,7 +244,7 @@ fn verify_filter_key(entry: &FieldEntry, name: &str) -> Result<()> {
     verify_index_key(entry, name, "filter content")
 }
 
-fn verify_index_key(entry: &FieldEntry, name: &str, role: &str) -> Result<()> {
+pub(super) fn verify_index_key(entry: &FieldEntry, name: &str, role: &str) -> Result<()> {
     let indexable = field_columns(entry)?.iter().all(|column| {
         !matches!(
             column.sql_type,

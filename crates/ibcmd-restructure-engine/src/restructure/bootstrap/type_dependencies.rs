@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
 
-use super::{constants::Constant, generated_types::Generated};
+use super::{constants::Constant, generated_types::Generated, sequences::Sequence};
 
 /// Maintains the native order of direct uses (descriptor traversal) and of
 /// defined identities (first occurrence in those canonical stored patterns).
@@ -41,7 +41,11 @@ fn direct_refs(items: &[Brace], declared: &BTreeMap<Uuid, &str>) -> Result<Vec<S
 }
 
 impl Dependencies {
-    pub(super) fn build(constants: &[Constant], generated: &[Generated]) -> Result<Self> {
+    pub(super) fn build(
+        constants: &[Constant],
+        sequences: &[Sequence],
+        generated: &[Generated],
+    ) -> Result<Self> {
         let declared = generated
             .iter()
             .filter(|owner| owner.defined_pattern().is_some())
@@ -65,21 +69,22 @@ impl Dependencies {
         let mut uses = Vec::new();
         let mut positions = BTreeMap::<String, usize>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
-        for item in constants {
-            let pattern = item
-                .type_pattern()
+        let pattern_refs = |pattern: &Brace| -> Result<Vec<String>> {
+            let pattern = pattern
                 .as_list()
-                .context("constant has no complete pattern")?;
+                .context("type-use owner has no complete pattern")?;
             let Some((header, items)) = pattern.split_first() else {
-                anyhow::bail!("constant type pattern is empty");
+                anyhow::bail!("type-use owner pattern is empty");
             };
             ensure!(
                 header.as_str() == Some("Pattern"),
-                "constant type pattern header differs"
+                "type-use owner pattern header differs"
             );
-            let referenced = direct_refs(items, &declared)?;
+            direct_refs(items, &declared)
+        };
+        let mut add_use = |owner: &str, referenced: Vec<String>| {
             if referenced.is_empty() {
-                continue;
+                return;
             }
             for id in &referenced {
                 let index = *positions.entry(id.clone()).or_insert_with(|| {
@@ -87,9 +92,26 @@ impl Dependencies {
                     dependants.push((id.clone(), Vec::new()));
                     at
                 });
-                dependants[index].1.push(item.uuid.clone());
+                dependants[index].1.push(owner.to_owned());
             }
-            uses.push((item.uuid.clone(), referenced));
+            uses.push((owner.to_owned(), referenced));
+        };
+        for constant in constants {
+            add_use(&constant.uuid, pattern_refs(constant.type_pattern())?);
+        }
+        for sequence in sequences {
+            let mut owner_refs = Vec::new();
+            let mut seen = BTreeSet::new();
+            for dimension in &sequence.dimensions {
+                let refs = pattern_refs(&dimension.pattern)?;
+                for id in &refs {
+                    if seen.insert(id.clone()) {
+                        owner_refs.push(id.clone());
+                    }
+                }
+                add_use(&dimension.header.uuid, refs);
+            }
+            add_use(&sequence.header.uuid, owner_refs);
         }
         Ok(Self { uses, dependants })
     }
@@ -202,7 +224,7 @@ mod tests {
             0x817a20,
             Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
         );
-        assert!(Dependencies::build(&[], &[base, alias]).is_err());
+        assert!(Dependencies::build(&[], &[], &[base, alias]).is_err());
     }
     #[test]
     fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {

@@ -334,7 +334,12 @@ recorder key. The boundary relation uses the same dimension fields and
 its own optional recorder composite type; it has a unique dimension index
 only when dimensions exist. Both relations start empty. Service caches
 retain the native generated type ordering, document relationship and
-record/record-set XDTO shapes.
+record/record-set XDTO shapes. The mapped attribute must belong to a declared
+recorder and its expanded type must match the dimension. Reject unindexable
+physical key fields before publishing. A declared RecordSetModule uses the
+existing typed complete module and versions-inventory validators. Native
+register-record mappings require the corresponding register contract; they
+are not treated as document maps.
 
 ## Alternatives
 

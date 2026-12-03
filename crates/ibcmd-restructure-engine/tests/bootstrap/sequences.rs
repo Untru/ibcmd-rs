@@ -13,6 +13,12 @@ pub(super) enum Mode {
     TwoDimensions,
     Pair,
     Shared,
+    Defined,
+    Mismatch,
+    Unlimited,
+    SharedUnlimited,
+    ForeignMapping,
+    DuplicateMapping,
     Empty,
 }
 
@@ -30,7 +36,7 @@ pub(super) fn extend_source(
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native/Sequences/CovTemplate.xml"
     ));
-    let original = std::fs::read_to_string(fixture).unwrap();
+    let original = std::fs::read_to_string(&fixture).unwrap();
     let count = if mode == Mode::Pair { 2 } else { 1 };
     let reference = |name: &str| format!("<xr:Item xsi:type=\"xr:MDObjectRef\">{name}</xr:Item>");
     for i in 0..count {
@@ -65,8 +71,19 @@ pub(super) fn extend_source(
         } else if mode == Mode::Empty {
             xml = xml.replace(&reference("Document.CovRecorder"), "");
         }
-        if matches!(mode, Mode::Dimension | Mode::TwoDimensions) {
-            xml = xml.replace("Document.CovRecorder", "Document.CovTemplate");
+        if matches!(
+            mode,
+            Mode::Dimension
+                | Mode::TwoDimensions
+                | Mode::Defined
+                | Mode::Mismatch
+                | Mode::Unlimited
+                | Mode::ForeignMapping
+                | Mode::DuplicateMapping
+        ) {
+            if mode != Mode::ForeignMapping {
+                xml = xml.replace("Document.CovRecorder", "Document.CovTemplate");
+            }
             let dimension = |index: u128, name: &str| {
                 format!(
                     "<Dimension uuid=\"{}\"><Properties><Name>{name}</Name><Synonym/><Comment/><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>12</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type><DocumentMap>{}</DocumentMap><RegisterRecordsMap/></Properties></Dimension>",
@@ -75,6 +92,48 @@ pub(super) fn extend_source(
                 )
             };
             let mut children = dimension(0, "CovSequenceDimension");
+            if mode == Mode::DuplicateMapping {
+                children = children.replace(
+                    "</DocumentMap>",
+                    &format!(
+                        "{}</DocumentMap>",
+                        reference("Document.CovTemplate.Attribute.OwnText")
+                    ),
+                );
+            }
+            if mode == Mode::Mismatch {
+                children =
+                    children.replace("<v8:Length>12</v8:Length>", "<v8:Length>10</v8:Length>");
+            }
+            if mode == Mode::Unlimited {
+                children = children
+                    .replace("<v8:Length>12</v8:Length>", "<v8:Length>0</v8:Length>")
+                    .replace(&reference("Document.CovTemplate.Attribute.OwnText"), "");
+            }
+            if mode == Mode::Defined {
+                children = children.replace("<Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>12</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>", "<Type><v8:TypeSet>cfg:DefinedType.CovResourceType</v8:TypeSet></Type>");
+                let alias = std::fs::read_to_string(
+                    fixture
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join("DefinedTypes/CovResourceType.xml"),
+                )
+                .unwrap()
+                .replace("<v8:Length>10</v8:Length>", "<v8:Length>12</v8:Length>");
+                files.push((
+                    source.join("DefinedTypes/CovResourceType.xml"),
+                    Arc::new(alias.into_bytes()),
+                ));
+                *configuration = String::from_utf8(configuration.clone())
+                    .unwrap()
+                    .replace(
+                        "</ChildObjects>",
+                        "<DefinedType>CovResourceType</DefinedType></ChildObjects>",
+                    )
+                    .into_bytes();
+            }
             if mode == Mode::TwoDimensions {
                 children.push_str(&dimension(1, "CovSequenceSecondDimension"));
             }
@@ -106,7 +165,11 @@ fn input(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
         MemberSource {
             own_attributes: true,
             registry_cohort: Some(false),
-            common_attributes: (mode == Mode::Shared).then_some(common_attributes::Mode::Indexed),
+            common_attributes: match mode {
+                Mode::Shared => Some(common_attributes::Mode::Indexed),
+                Mode::SharedUnlimited => Some(common_attributes::Mode::SequenceUnlimitedIndex),
+                _ => None,
+            },
             sequences: Some(mode),
             ..Default::default()
         },
@@ -125,6 +188,7 @@ fn sequence_first_publication_matches_recorder_and_boundary_relations() {
             Mode::TwoDimensions,
             Mode::Pair,
             Mode::Shared,
+            Mode::Defined,
         ] {
             let input = input(profile, mode);
             let opts = BootstrapOptions {
@@ -180,7 +244,7 @@ fn sequence_first_publication_matches_recorder_and_boundary_relations() {
                 assert_eq!(
                     dims,
                     match mode {
-                        Mode::Dimension => 1,
+                        Mode::Dimension | Mode::Defined => 1,
                         Mode::TwoDimensions => 2,
                         _ => 0,
                     }
@@ -240,9 +304,87 @@ fn sequence_first_publication_matches_recorder_and_boundary_relations() {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("Sequence"));
+        let err = plan(
+            &input(profile, Mode::Mismatch),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Sequence mapped attribute type"));
+        let err = plan(
+            &input(profile, Mode::Unlimited),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Sequence dimension physical key"));
+        let err = plan(
+            &input(profile, Mode::SharedUnlimited),
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("indexed Sequence common attribute physical key"));
+        for (mode, expected) in [
+            (
+                Mode::ForeignMapping,
+                "Sequence dimension map is not an attribute of a declared recorder",
+            ),
+            (
+                Mode::DuplicateMapping,
+                "duplicate Sequence dimension mapped member",
+            ),
+        ] {
+            let err = plan(
+                &input(profile, mode),
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{mode:?}: {err:#}");
+        }
     }
     assert!(
         refused.is_empty(),
         "Sequence positive controls refused: {refused:?}"
     );
+}
+
+#[test]
+fn sequence_record_set_module_requires_a_complete_inventory_and_valid_module() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut staged = input(profile, Mode::Plain);
+        let owner = descriptor_names(&staged, "Sequence").pop().unwrap();
+        let name = format!("{owner}.0");
+        let blob = ibcmd_module_blob::pack_module_blob_bytes_base_free(
+            b"Procedure Probe() Export\r\nEndProcedure\r\n",
+            None,
+        )
+        .unwrap()
+        .blob;
+        staged.staged_rows.insert(name.clone(), blob.clone());
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        assert!(plan(&staged, &options).is_err());
+        regenerate_versions(&mut staged);
+        let result = plan(&staged, &options).unwrap();
+        assert!(result.asset_rows.contains(&name));
+        assert_eq!(staged.staged_rows[&name], blob);
+        staged.staged_rows.insert(name, vec![0xff, 0x00]);
+        assert!(plan(&staged, &options).is_err());
+        staged.staged_rows.remove(&format!("{owner}.0"));
+        staged.staged_rows.insert(format!("{owner}.7"), blob);
+        regenerate_versions(&mut staged);
+        assert!(plan(&staged, &options).is_err());
+    }
 }

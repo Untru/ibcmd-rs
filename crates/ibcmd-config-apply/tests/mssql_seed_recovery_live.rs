@@ -404,6 +404,54 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
         }
         Ok(())
     };
+    let sequence_tables = plan
+        .created_tables()
+        .iter()
+        .filter(|table| {
+            table
+                .name
+                .strip_prefix("_SeqB")
+                .or_else(|| table.name.strip_prefix("_Seq"))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+        .collect::<Vec<_>>();
+    if let Ok(expected) = std::env::var("IBCMD_TEST_SQL_SEED_SEQUENCE_COUNT") {
+        ensure!(
+            sequence_tables.len()
+                == expected
+                    .parse::<usize>()?
+                    .checked_mul(2)
+                    .context("Sequence relation count overflow")?
+        );
+    }
+    let check_sequence_tables = || -> Result<()> {
+        for table in &sequence_tables {
+            ensure!(plan.initial_rows_for(&table.name).is_none());
+            let counts = client.query_rows(
+                &format!(
+                    "{prefix}SELECT CONVERT(varchar(20),COUNT(*)) FROM dbo.[{}]",
+                    table.name
+                ),
+                &[],
+            )?;
+            ensure!(counts.len() == 1 && counts[0].text(0)? == "0");
+            let indexes = client.query_rows(&format!("{prefix}SELECT CONVERT(varchar(20),COUNT(*)),CONVERT(varchar(20),COALESCE(SUM(CONVERT(int,is_unique)),0)) FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{}') AND index_id>0", table.name), &[])?;
+            ensure!(
+                indexes.len() == 1
+                    && indexes[0].text(0)? == table.indexes.len().to_string()
+                    && indexes[0].text(1)?
+                        == table
+                            .indexes
+                            .iter()
+                            .filter(|index| index.unique)
+                            .count()
+                            .to_string()
+            );
+        }
+        Ok(())
+    };
     let tables = groups
         .iter()
         .map(|g| {
@@ -442,12 +490,14 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
     let restore = fs::read_to_string(artifact.join("restore.sql"))?;
     let initial = rows()?;
     check_bot_queues()?;
+    check_sequence_tables()?;
     let after = snapshot::mssql::read(client, &database)?.fingerprint()?;
     ensure!(
         mssql_config_apply::apply_staged_configuration(&sql, &options)?.nothing_to_apply
             && rows()? == initial
     );
     check_bot_queues()?;
+    check_sequence_tables()?;
     let table = &tables[0];
     client.execute(&format!("{prefix}UPDATE {table} SET _RecordKey=0x32"), &[])?;
     ensure!(

@@ -580,6 +580,43 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
             Ok(())
         })
     };
+    let sequence_tables = staged
+        .created_tables()
+        .iter()
+        .filter(|table| {
+            table
+                .name
+                .strip_prefix("_SeqB")
+                .or_else(|| table.name.strip_prefix("_Seq"))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+        .collect::<Vec<_>>();
+    if let Ok(expected) = std::env::var("IBCMD_RS_PG_TEST_SEQUENCE_COUNT") {
+        ensure!(
+            sequence_tables.len()
+                == expected
+                    .parse::<usize>()?
+                    .checked_mul(2)
+                    .context("Sequence relation count overflow")?
+        );
+    }
+    let check_sequence_tables = || -> Result<()> {
+        client.with_session(|c| {
+            for table in &sequence_tables {
+                let name = table.name.to_ascii_lowercase();
+                ensure!(staged.initial_rows_for(&table.name).is_none());
+                let mut counts = Vec::new();
+                query_on(c, &format!("SELECT count(*)::text FROM public.{}", renderer.identifier(&table.name)?), &[], &mut |mut row| { counts.push(row.take_text(0)?); Ok(()) })?;
+                ensure!(counts == ["0"]);
+                let mut indexes = Vec::new();
+                query_on(c, "SELECT count(*)::text,count(*) FILTER (WHERE indexdef LIKE 'CREATE UNIQUE INDEX %')::text FROM pg_indexes WHERE schemaname='public' AND tablename=$1", &[SqlParam::Text(&name)], &mut |mut row| { indexes.push((row.take_text(0)?, row.take_text(1)?)); Ok(()) })?;
+                ensure!(indexes==[(table.indexes.len().to_string(),table.indexes.iter().filter(|index| index.unique).count().to_string())]);
+            }
+            Ok(())
+        })
+    };
     let tables = groups
         .iter()
         .map(|g| Ok(format!("public.{}", renderer.identifier(g.table())?)))
@@ -626,9 +663,11 @@ fn constant_first_apply_repeat_and_exact_recovery() -> Result<()> {
         .context("sealed constant recovery artifact")?;
     let initial = rows()?;
     check_bot_queues()?;
+    check_sequence_tables()?;
     let after = client.with_session(read)?.fingerprint()?;
     ensure!(postgres_apply::apply(&client, &options)?.nothing_to_apply && rows()? == initial);
     check_bot_queues()?;
+    check_sequence_tables()?;
     let table = &tables[0];
     let cast = renderer.column_type(groups[0].columns().last().unwrap())?;
     run(&format!(

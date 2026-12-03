@@ -22,6 +22,7 @@ mod roles;
 mod root_assets;
 mod scheduled_jobs;
 mod seeds;
+mod sequences;
 mod subsystems;
 mod type_dependencies;
 
@@ -325,6 +326,7 @@ pub fn plan_with_clock(
     let mut scheduled_jobs = Vec::new();
     let mut bots = Vec::new();
     let mut constants = Vec::new();
+    let mut sequences = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -407,6 +409,15 @@ pub fn plan_with_clock(
                     let verified = registry_only_headers
                         .remove(&object)
                         .context("registry-only owner lacks its verified descriptor")?;
+                    if let Some(sequence) = verified.sequence {
+                        ensure!(
+                            sequence.header.uuid == object,
+                            "Sequence descriptor identity differs from staged owner"
+                        );
+                        records.extend(sequence.records(&mut classes, &uuid)?);
+                        sequences.push(sequence);
+                        continue;
+                    }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
                         bots.push(object.clone());
                     }
@@ -664,6 +675,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for sequence in &sequences {
+        let owner = Uuid::parse_str(&sequence.header.uuid)?;
+        for id in &sequence.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial Sequence generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -789,7 +813,8 @@ pub fn plan_with_clock(
                     | SourceAssetRole::ManagedApplicationModule
                     | SourceAssetRole::SessionModule
             ) || (route.role() == SourceAssetRole::CommandModule
-                && kind == protocol::command_service_cache::COMMON_COMMAND_KIND);
+                && kind == protocol::command_service_cache::COMMON_COMMAND_KIND)
+                || (route.role() == SourceAssetRole::RecordSetModule && kind == sequences::KIND);
             ensure!(
                 admitted,
                 "first-application service generation for asset {name} ({:?}) is not implemented",
@@ -834,7 +859,8 @@ pub fn plan_with_clock(
         physical_objects.iter().map(|(_, facts, _)| facts),
     )?;
     let consumed = owned.complete(&staged, &context)?;
-    let type_dependencies = type_dependencies::Dependencies::build(&constants, &generated_owners)?;
+    let type_dependencies =
+        type_dependencies::Dependencies::build(&constants, &sequences, &generated_owners)?;
     let physical = physical::build(
         physical::PhysicalInput {
             staged: &staged,
@@ -845,6 +871,7 @@ pub fn plan_with_clock(
             scheduled_jobs: &scheduled_jobs,
             bots: &bots,
             constants: &constants,
+            sequences: &sequences,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,

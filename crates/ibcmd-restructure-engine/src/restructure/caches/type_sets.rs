@@ -73,6 +73,20 @@ pub const FAMILIES: &[(&str, &[(&str, u32)])] = &[
     ),
 ];
 
+const SEQUENCE_FAMILIES: &[(&str, &[(&str, u32)])] = &[(
+    ibcmd_restructure::schema::sequence_layout::RECORD_SET_TYPE_SET,
+    &[(
+        ibcmd_restructure::schema::sequence_layout::KIND,
+        ibcmd_restructure::schema::sequence_layout::RECORD_SET_SLOT,
+    )],
+)];
+
+type Family = (&'static str, &'static [(&'static str, u32)]);
+
+pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
+    FAMILIES.iter().chain(SEQUENCE_FAMILIES)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeSets {
     /// `(set uuid, members)` in row order. A member is `{"#",<type id>}`, or a primitive type
@@ -139,7 +153,7 @@ impl TypeSets {
     /// Adds the generated types of a new object of `kind`. `types` are `(index, TypeId)`.
     /// A set that is not sorted is refused (only sorted sets are understood).
     pub fn add_object(&mut self, kind: &str, types: &[(u32, String)]) -> Result<()> {
-        for (set, families) in FAMILIES {
+        for (set, families) in families() {
             for (family_kind, index) in *families {
                 if *family_kind != kind {
                     continue;

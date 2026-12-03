@@ -27,6 +27,7 @@ pub mod filter_service_cache;
 pub mod form_source_defaults;
 pub mod interface;
 pub mod role_rights;
+pub mod sequence;
 pub mod spreadsheet_value_list;
 
 use std::borrow::Cow;

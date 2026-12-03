@@ -56,6 +56,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub scheduled_jobs: &'a [super::scheduled_jobs::Job],
     pub bots: &'a [String],
     pub constants: &'a [super::constants::Constant],
+    pub sequences: &'a [super::sequences::Sequence],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -106,6 +107,7 @@ pub(super) fn build(
         scheduled_jobs,
         bots,
         constants,
+        sequences,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -144,9 +146,13 @@ pub(super) fn build(
                     .content
                     .keys()
                     .all(|id| created.iter().any(|owner| owner.uuid == *id)
-                        || exchange_plans.iter().any(|owner| owner.facts.uuid == *id)),
+                        || exchange_plans.iter().any(|owner| owner.facts.uuid == *id)
+                        || sequences.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
+    }
+    for sequence in sequences {
+        sequence.bind(&created)?;
     }
     if created.is_empty()
         && enumerations.is_empty()
@@ -278,16 +284,24 @@ pub(super) fn build(
                 .any(|owner| attribute.applies_to(&owner.uuid))
                 || exchange_plans
                     .iter()
-                    .any(|owner| attribute.applies_to(&owner.facts.uuid));
+                    .any(|owner| attribute.applies_to(&owner.facts.uuid))
+                || sequences
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
                     owner.kind == ObjectKind::Document && attribute.applies_to(&owner.uuid)
                 }) || exchange_plans
                     .iter()
                     .any(|owner| attribute.applies_to(&owner.facts.uuid)));
+            let sequence_index = attribute.indexing != 0
+                && sequences
+                    .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid));
             count
                 .checked_add(usize::from(field))?
-                .checked_add(usize::from(index))
+                .checked_add(usize::from(index))?
+                .checked_add(usize::from(sequence_index))
         })
         .context("initial common attribute allocation overflow")?;
     let exchange_member_allocations = exchange_plans
@@ -302,6 +316,12 @@ pub(super) fn build(
                 })
         })
         .context("initial exchange plan member allocation overflow")?;
+    let sequence_allocations = sequences
+        .iter()
+        .try_fold(0usize, |count, owner| {
+            count.checked_add(2)?.checked_add(owner.dimensions.len())
+        })
+        .context("initial Sequence allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -333,6 +353,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(scheduled_jobs.len()))
         .and_then(|count| count.checked_add(bots.len()))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
+        .and_then(|count| count.checked_add(sequence_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -444,6 +465,9 @@ pub(super) fn build(
         running.allocate(&constant.uuid, CONSTANT_TABLE_KIND)?;
         running.allocate(&constant.uuid, CONSTANT_VALUE_KIND)?;
     }
+    for sequence in sequences {
+        sequence.allocate(&mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -491,6 +515,9 @@ pub(super) fn build(
             }
             .entry()?,
         );
+    }
+    for sequence in sequences {
+        sequence.append_names(&running.names_after, &mut table_names)?;
     }
     for exchange in exchange_plans {
         let facts = &exchange.facts;
@@ -540,6 +567,9 @@ pub(super) fn build(
         ..Default::default()
     };
     let context = create::context(&inputs)?;
+    for sequence in sequences {
+        sequence.validate_mapped_types(&created, &context.refs)?;
+    }
     for option in functional_options {
         let constant = constants
             .iter()
@@ -635,6 +665,15 @@ pub(super) fn build(
         &mut tables,
         &mut initial_rows,
     )?;
+    for sequence in sequences {
+        sequence.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     super::scheduled_jobs::append_tables(
         scheduled_jobs,
         &running.names_after,
@@ -950,6 +989,7 @@ pub(super) fn build(
     // Native TypeIndex insertion puts the Enum class before the Node class,
     // the Constant class before the exchange's owned tabular section class.
     sections.extend(exchange_section);
+    super::sequences::append_caches(sequences, &mut sections, &mut sets, service)?;
     super::constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     let exchange_sections = exchange_plans
         .iter()
@@ -1054,6 +1094,9 @@ pub(super) fn build(
         })
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    for sequence in sequences {
+        sequence.append_xdto(&context.refs, &refs, &context.common, &mut model)?;
+    }
     super::constants::append_xdto(constants, &context.refs, &refs, &mut model)?;
     service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {

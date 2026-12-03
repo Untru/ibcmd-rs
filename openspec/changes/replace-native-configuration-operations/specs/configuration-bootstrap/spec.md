@@ -74,6 +74,7 @@ changes as one verified operation without invoking native ibcmd.
 - **THEN** the plan SHALL allocate each sequence's main and boundary relations, dimensions and represented shared-field indexes in native order
 - **AND** its registry, generated-type index, record-set type group, table names, document relationship cache and XDTO types SHALL reproduce the measured native outputs
 - **AND** no runtime sequence or boundary records SHALL be invented
+- **AND** document mappings SHALL bind to a declared recorder attribute of the matching expanded type, mandatory physical key fields SHALL be indexable, and a declared record-set module SHALL have a complete valid inventory and payload
 - **AND** unknown references, empty document lists and unrepresented mapping/physical effects SHALL fail before publication.
 
 #### Scenario: Initial catalogs and documents

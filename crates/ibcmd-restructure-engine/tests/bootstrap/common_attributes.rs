@@ -12,6 +12,7 @@ pub(super) enum Mode {
     Composite,
     Separation,
     UnlimitedIndex,
+    SequenceUnlimitedIndex,
     StorageIndex,
     EscapedName,
     ValidName,
@@ -40,6 +41,7 @@ pub(super) fn extend_source(
         | Mode::Composite
         | Mode::Separation
         | Mode::UnlimitedIndex
+        | Mode::SequenceUnlimitedIndex
         | Mode::StorageIndex
         | Mode::EscapedName
         | Mode::ValidName => &[("CovTemplate", 0x820001)],
@@ -124,6 +126,11 @@ pub(super) fn extend_source(
                     "<FillValue xsi:nil=\"true\"/>",
                 );
             }
+        }
+        if matches!(mode, Mode::SequenceUnlimitedIndex) {
+            xml = xml.replace("<Content/>", "<Content><xr:Item><xr:Metadata>Sequence.CovTemplate</xr:Metadata><xr:Use>Use</xr:Use><xr:ConditionalSeparation/></xr:Item></Content>")
+                .replace("<Indexing>DontIndex</Indexing>", "<Indexing>Index</Indexing>")
+                .replace("<v8:Length>10</v8:Length>", "<v8:Length>0</v8:Length>");
         }
         let (stored_name, xml_name) = if matches!(mode, Mode::EscapedName) {
             xml = xml

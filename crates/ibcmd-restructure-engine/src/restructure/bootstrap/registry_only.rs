@@ -71,6 +71,7 @@ pub(super) struct VerifiedDescriptor {
     pub constant: Option<super::constants::Constant>,
     pub functional_option: Option<super::functional_options::FunctionalOption>,
     pub common_form: Option<ibcmd_metadata_model::metadata_model::common::CommonFormServiceFacts>,
+    pub sequence: Option<super::sequences::Sequence>,
     style: bool,
     role: bool,
 }
@@ -90,6 +91,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::functional_options::KIND
         || kind == ibcmd_restructure::schema::bot_queue::KIND
         || kind == COMMON_FORM_KIND
+        || kind == super::sequences::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -264,7 +266,7 @@ pub(super) fn verify(
                     (Some(generated_types::decode(family, identities)?), None)
                 } else if kind == filter_service_cache::KIND {
                     (None, Some(identities))
-                } else if kind == super::constants::KIND {
+                } else if kind == super::constants::KIND || kind == super::sequences::KIND {
                     (None, None)
                 } else {
                     ensure!(
@@ -277,6 +279,7 @@ pub(super) fn verify(
                 };
             ensure!(
                 kind == SUBSYSTEM_KIND
+                    || kind == super::sequences::KIND
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -364,6 +367,16 @@ pub(super) fn verify(
         let common_form = (candidate.kind == COMMON_FORM_KIND)
             .then(|| super::forms::decode(&candidate.xml))
             .transpose()?;
+        let sequence = (candidate.kind == super::sequences::KIND)
+            .then(|| {
+                super::sequences::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -379,6 +392,7 @@ pub(super) fn verify(
                         constant,
                         functional_option,
                         common_form,
+                        sequence,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }
@@ -436,7 +450,11 @@ pub(super) fn verify(
                     || (verified.common_form.is_some()
                         && SourceAssetRegistry
                             .route_by_suffix(COMMON_FORM_KIND, suffix)
-                            .is_some_and(|route| route.role() == SourceAssetRole::FormModule)),
+                            .is_some_and(|route| route.role() == SourceAssetRole::FormModule))
+                    || (verified.sequence.is_some()
+                        && SourceAssetRegistry
+                            .route_by_suffix(super::sequences::KIND, suffix)
+                            .is_some_and(|route| route.role() == SourceAssetRole::RecordSetModule)),
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }
