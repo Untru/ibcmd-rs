@@ -576,3 +576,11 @@ and command line missing. PID 50720 was subsequently absent. A promptly
 completed collector with this exact typed refusal now permits a new
 census under the same shutdown deadline. Only a complete successful
 census can authorize a stop.
+
+On `14ca7228`, the original client closed normally after the replacement.
+The cold graph hit its deadline before the first stop. The protected
+shutdown now checks the stable graph across two censuses and binds each
+current helper by full identity and membership in the original Job.
+It checks the current kernel Job membership again immediately before
+stopping the spawning anchor. A helper that has already exited is
+confirmed through its retained original handle.

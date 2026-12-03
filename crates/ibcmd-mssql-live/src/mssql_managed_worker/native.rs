@@ -1686,7 +1686,7 @@ impl OwnedRuntime for NativeRuntime {
             .context("owned shutdown target inventory")?;
         self.require_private_endpoint()
             .context("owned shutdown endpoint attestation")?;
-        let mut rows = self.operation_phase(self.options.timeout, |runtime| {
+        let mut rows = self.operation_phase(self.handoff_observation_budget(), |runtime| {
             loop {
                 runtime.shutdown_handles.clear();
                 match runtime.prepare_shutdown_graph() {
@@ -1722,9 +1722,9 @@ impl OwnedRuntime for NativeRuntime {
                 rows = self
                     .shutdown_census()
                     .context("owned shutdown before-signal census")?;
+                self.require_shutdown_members(&rows)
+                    .context("owned shutdown membership")?;
             }
-            self.require_shutdown_members(&rows)
-                .context("owned shutdown membership")?;
             self.console_tool.check()?;
             let row = rows
                 .iter()
@@ -1757,6 +1757,10 @@ impl OwnedRuntime for NativeRuntime {
                 .get(&pid)
                 .context("retained shutdown handle absent")?;
             if let Some(row) = rows.iter().find(|row| row.pid == pid) {
+                if handle.has_exited()? {
+                    journal.append("cold_natural_exit_confirmed", &handle.identity)?;
+                    continue;
+                }
                 journal.append("cold_direct_stop_intent", &handle.identity)?;
                 handle
                     .stop_exact(row, stop_wait)
@@ -1885,19 +1889,42 @@ impl NativeRuntime {
             .context("owned shutdown graph census")?;
         let previous = self.descendants(&first)?;
         let current = self.descendants(&second)?;
+        #[cfg(windows)]
+        let protected = self.protected.is_some();
+        #[cfg(not(windows))]
+        let protected = false;
+        let stable = |row: &&CensusIdentity| {
+            !protected || !is_shutdown_helper(row, &self.binding, &self.options.platform_bin)
+        };
+        let stable_previous = previous.into_iter().filter(stable).collect::<Vec<_>>();
+        let stable_current = current.iter().copied().filter(stable).collect::<Vec<_>>();
         require_shutdown_graph(
-            &previous,
-            &current,
+            &stable_previous,
+            &stable_current,
             &self.options.platform_bin,
             &self.console_tool.path,
             &self.binding,
         )
         .context("owned shutdown graph identity")?;
+        if protected {
+            // Validate every member of the current graph, including helpers
+            // that were launched between the two censuses.
+            require_shutdown_graph(
+                &current,
+                &current,
+                &self.options.platform_bin,
+                &self.console_tool.path,
+                &self.binding,
+            )
+            .context("owned shutdown graph identity")?;
+        }
         let root = self.binding.root.to_string_lossy().to_ascii_lowercase();
         for rows in [&first, &second] {
             if rows.iter().any(|row| {
                 row.command.to_ascii_lowercase().contains(&root)
                     && !current.iter().any(|owned| owned.pid == row.pid)
+                    && !(protected
+                        && is_shutdown_helper(row, &self.binding, &self.options.platform_bin))
             }) {
                 bail!("foreign process names shutdown root; no signal");
             }
@@ -1919,8 +1946,31 @@ impl NativeRuntime {
                         return Err(error).context(ShutdownHandleBinding { pid: row.pid, code });
                     }
                 };
+                #[cfg(windows)]
+                if let Some(protected) = &self.protected
+                    && is_shutdown_helper(row, &self.binding, &self.options.platform_bin)
+                {
+                    handle.require_job(&protected.job)?;
+                }
                 self.shutdown_handles.insert(row.pid, handle);
             }
+        }
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            // The original Job is checked directly after the current graph's
+            // handles are bound, before stopping the spawning anchor.
+            let active = protected.job.process_ids()?;
+            if !active.contains(&self.binding.agent.pid)
+                || !active.contains(&self.binding.ras.pid)
+                || active.iter().any(|pid| {
+                    *pid != self.binding.agent.pid
+                        && *pid != self.binding.ras.pid
+                        && !self.shutdown_handles.contains_key(pid)
+                })
+            {
+                return Err(ShutdownMembershipChanged.into());
+            }
+            return Ok(second);
         }
         let rows = self
             .shutdown_census()
@@ -2139,7 +2189,7 @@ impl NativeRuntime {
         }
         for handle in self.shutdown_handles.values() {
             match rows.iter().find(|row| row.pid == handle.identity.pid) {
-                Some(row) => handle.require_current(row)?,
+                Some(row) => handle.require_census_identity(row)?,
                 None => handle.require_exited()?,
             }
         }
@@ -3475,6 +3525,14 @@ impl std::fmt::Display for ShutdownHandleBinding {
 }
 
 impl std::error::Error for ShutdownHandleBinding {}
+
+fn is_shutdown_helper(row: &CensusIdentity, binding: &LifetimeBinding, platform: &Path) -> bool {
+    row.parent == binding.agent.pid
+        && row
+            .executable
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&platform.join("dbda.exe").to_string_lossy())
+}
 
 fn require_shutdown_graph(
     first: &[&CensusIdentity],
