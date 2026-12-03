@@ -6678,14 +6678,27 @@ fn patch_configuration_source_metadata(
 ) -> Result<String> {
     use crate::xml::MetadataXml;
     use ibcmd_restructure::brace::{self, Brace};
+    use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as Layout;
     let patched = patch_configuration_metadata_text(text, properties)?;
     let document = MetadataXml::parse(xml)?;
-    let Some(version) = document.object()?.path(&["Properties", "Version"]) else {
+    let Some(source) = document.object()?.child(Layout::SOURCE_PROPERTIES) else {
         return Ok(patched);
     };
+    let version = source.child(Layout::SOURCE_VERSION);
+    if version.is_none()
+        && !Layout::LOCALIZED
+            .iter()
+            .any(|(name, _)| source.child(name).is_some())
+    {
+        return Ok(patched);
+    }
     let mut row = brace::parse_row(patched.as_bytes())?;
+    let class_matches = row
+        .at(&Layout::PROPERTIES_CLASS_PATH)
+        .and_then(Brace::as_atom)
+        .is_some_and(|class| class.eq_ignore_ascii_case(Layout::PROPERTIES_CLASS_ID));
     let mut tuple = &mut row;
-    for index in [3, 1, 1] {
+    for index in Layout::PROPERTIES_PATH {
         tuple = tuple
             .as_list_mut()
             .and_then(|fields| fields.get_mut(index))
@@ -6695,20 +6708,84 @@ fn patch_configuration_source_metadata(
         .as_list_mut()
         .context("configuration properties is not a tuple")?;
     let marker = fields.first().and_then(Brace::as_atom);
-    if !matches!(marker, Some("63" | "67" | "68" | "76")) {
-        anyhow::bail!(
-            "configuration properties tuple {:?} has no evidenced Version slot",
-            marker
-        );
+    let text_layout = class_matches && marker.is_some_and(|tag| Layout::accepts(tag, fields.len()));
+    if let Some(version) = version {
+        if !marker.is_some_and(Layout::accepts_version_tag) {
+            anyhow::bail!(
+                "configuration properties tuple {:?} has no evidenced Version slot",
+                marker
+            );
+        }
+        let stored = fields
+            .get_mut(Layout::VERSION)
+            .context("configuration Version slot is missing")?;
+        if stored.as_str().is_none() {
+            anyhow::bail!("configuration Version slot is not a string");
+        }
+        *stored = Brace::str(&version.text);
     }
-    let stored = fields
-        .get_mut(15)
-        .context("configuration Version slot is missing")?;
-    if stored.as_str().is_none() {
-        anyhow::bail!("configuration Version slot is not a string");
+    // Older/unmeasured tuple shapes keep their previous header/Version-only
+    // behavior; strict public readback refuses any unsupported property edit.
+    if text_layout {
+        for (name, slot) in Layout::LOCALIZED {
+            if let Some(source) = source.child(name) {
+                let stored = fields
+                    .get_mut(slot)
+                    .with_context(|| format!("configuration {name} slot is missing"))?;
+                brace::validate_counted_localized_strings(stored)
+                    .with_context(|| format!("configuration {name} stored localized list"))?;
+                let replacement = configuration_localized_source(source, name)?;
+                if *stored != replacement {
+                    *stored = replacement;
+                }
+            }
+        }
     }
-    *stored = Brace::str(&version.text);
     String::from_utf8(brace::serialize_row(&row)).context("configuration row is not UTF-8")
+}
+
+fn configuration_localized_source(
+    element: &crate::xml::Element,
+    name: &str,
+) -> Result<ibcmd_restructure::brace::Brace> {
+    use ibcmd_restructure::brace::Brace;
+    use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as Layout;
+    let count = i64::try_from(element.children.len())
+        .context("configuration localized source count cannot be represented")?;
+    anyhow::ensure!(
+        element.text.trim().is_empty(),
+        "configuration {name} has unexpected direct text"
+    );
+    let mut fields = vec![Brace::num(count)];
+    let mut languages = std::collections::BTreeSet::new();
+    for item in &element.children {
+        anyhow::ensure!(
+            item.name == Layout::LOCALIZED_ITEM
+                && item.children.len() == 2
+                && item.text.trim().is_empty(),
+            "configuration {name} has a malformed localized item"
+        );
+        let language = item
+            .child(Layout::LOCALIZED_LANGUAGE)
+            .with_context(|| format!("configuration {name} localized item has no lang"))?;
+        let content = item
+            .child(Layout::LOCALIZED_CONTENT)
+            .with_context(|| format!("configuration {name} localized item has no content"))?;
+        anyhow::ensure!(
+            language.children.is_empty()
+                && content.children.is_empty()
+                && !language.text.is_empty(),
+            "configuration {name} localized item has invalid lang/content"
+        );
+        anyhow::ensure!(
+            languages.insert(language.text.as_str()),
+            "configuration {name} duplicates localized language {}",
+            language.text
+        );
+        fields.push(Brace::str(&language.text));
+        fields.push(Brace::str(ibcmd_1c_text::crlf_line_breaks(&content.text)));
+    }
+    Ok(Brace::List(fields))
 }
 
 fn patch_configuration_metadata_text(

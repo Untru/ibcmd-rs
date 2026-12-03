@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
+pub use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout;
 
 use super::{
     ConfigurationShape, DESIGN_TIME_REFERENCE_CLASS_ID, FUNCTIONALITIES, SECTIONS,
@@ -1022,14 +1023,27 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
             context,
         )?,
     ));
-    // Field 4 is the detailed text, 5 the brief one.
-    push(localized_element("BriefInformation", item(t, 5)?)?);
-    push(localized_element("DetailedInformation", item(t, 4)?)?);
-    push(localized_element("Copyright", item(t, 6)?)?);
-    push(localized_element("VendorInformationAddress", item(t, 7)?)?);
+    // The physical detailed/brief order differs from Designer XML.
+    use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as TextLayout;
+    push(localized_element(
+        "BriefInformation",
+        item(t, TextLayout::BRIEF_INFORMATION)?,
+    )?);
+    push(localized_element(
+        "DetailedInformation",
+        item(t, TextLayout::DETAILED_INFORMATION)?,
+    )?);
+    push(localized_element(
+        "Copyright",
+        item(t, TextLayout::COPYRIGHT)?,
+    )?);
+    push(localized_element(
+        "VendorInformationAddress",
+        item(t, TextLayout::VENDOR_INFORMATION_ADDRESS)?,
+    )?);
     push(localized_element(
         "ConfigurationInformationAddress",
-        item(t, 8)?,
+        item(t, TextLayout::CONFIGURATION_INFORMATION_ADDRESS)?,
     )?);
     push(leaf("DataLockControlMode", "Managed"));
     push(leaf("ObjectAutonumerationMode", "NotAutoFree"));

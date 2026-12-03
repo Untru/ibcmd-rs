@@ -6,6 +6,49 @@
 /// The measured DefaultLanguage reference within the Configuration properties tuple.
 pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
 
+/// Text properties common to the measured native Configuration tuples. The
+/// detailed/brief order is the physical order, not their Designer XML order.
+/// The native reader/writer independently witness these coordinates on
+/// layouts 67, 68 and 76; do not assign them to an unknown arity.
+pub struct ConfigurationTextPropertiesLayout;
+
+impl ConfigurationTextPropertiesLayout {
+    pub const SOURCE_PROPERTIES: &'static str = "Properties";
+    pub const SOURCE_VERSION: &'static str = "Version";
+    pub const LOCALIZED_ITEM: &'static str = "item";
+    pub const LOCALIZED_LANGUAGE: &'static str = "lang";
+    pub const LOCALIZED_CONTENT: &'static str = "content";
+    pub const PROPERTIES_PATH: [usize; 3] = [3, 1, 1];
+    pub const PROPERTIES_CLASS_PATH: [usize; 2] = [3, 0];
+    pub const PROPERTIES_CLASS_ID: &'static str =
+        crate::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID;
+    pub const VERSION: usize = 15;
+    pub const DETAILED_INFORMATION: usize = 4;
+    pub const BRIEF_INFORMATION: usize = 5;
+    pub const COPYRIGHT: usize = 6;
+    pub const VENDOR_INFORMATION_ADDRESS: usize = 7;
+    pub const CONFIGURATION_INFORMATION_ADDRESS: usize = 8;
+    pub const LOCALIZED: [(&'static str, usize); 5] = [
+        ("DetailedInformation", Self::DETAILED_INFORMATION),
+        ("BriefInformation", Self::BRIEF_INFORMATION),
+        ("Copyright", Self::COPYRIGHT),
+        ("VendorInformationAddress", Self::VENDOR_INFORMATION_ADDRESS),
+        (
+            "ConfigurationInformationAddress",
+            Self::CONFIGURATION_INFORMATION_ADDRESS,
+        ),
+    ];
+
+    pub fn accepts(tag: &str, fields: usize) -> bool {
+        matches!((tag, fields), ("67", 60) | ("68", 61) | ("76", 77))
+    }
+
+    /// The earlier header/Version patch also admitted the legacy V63 tag.
+    pub fn accepts_version_tag(tag: &str) -> bool {
+        matches!(tag, "63" | "67" | "68" | "76")
+    }
+}
+
 const CHILD_XML_ORDER: &[&str] = &[
     "Language",
     "Subsystem",
@@ -199,6 +242,17 @@ impl ExtensionRootVersionLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_text_coordinates_require_a_measured_tuple() {
+        use ConfigurationTextPropertiesLayout as Layout;
+        assert!(Layout::accepts("67", 60));
+        assert!(Layout::accepts("68", 61));
+        assert!(Layout::accepts("76", 77));
+        assert!(!Layout::accepts("68", 60));
+        assert!(!Layout::accepts("63", 61));
+        assert_eq!(Layout::LOCALIZED.map(|(_, slot)| slot), [4, 5, 6, 7, 8]);
+    }
 
     #[test]
     fn v76_interface_pairs_have_exact_independent_inverses() {

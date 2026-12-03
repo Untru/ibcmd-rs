@@ -417,6 +417,33 @@ native application acceptance of every platform property length: an actual
 public cycle and platform evidence for specific authored values remain
 separate when required.
 
+The File lifecycle exposes an independent existing-state boundary after the
+first large source publication: the root header/Version patch does not carry
+even a supported `DetailedInformation` edit, and the strict export comparison
+correctly refuses the second import. Extend the existing root patch only at
+the measured localized text coordinates shared by the native reader/writer,
+with exact root class and tuple revision/arity, complete counted list and
+typed source validation. Missing fields retain the base; explicit empty ones
+replace their list with the native empty list. Other root fields, children,
+and footer retain the existing patch semantics. The typed bootstrap writer's
+old brief/detailed order also differs from the proved native physical order;
+correct it using the schema-owned coordinates (4 detailed, 5 brief). Do not
+relax strict readback. Both selected File profiles must import/apply/export
+the large localized text and repeat for a second edit of their canonical
+export; separate live SQL and native property-length acceptance remain open.
+
+After corrected staging the existing shared apply admission still refused
+the changed descriptor, since its display comparator permitted only header
+synonyms/comments while the restructuring checker correctly classified these
+properties as harmless (native per-property probes, restructuring-check S1
+matrix p6). Admit the same five **exact** tuple slots through the shared
+descriptor-only comparison, only after full root shape and footer validation;
+both old/new localized lists must validate, every other slot and child graph
+remains bound to the existing comparator. Do not turn an arbitrary harmless
+check verdict into a copy authorization. Do not write registry information
+for these descriptive fields; preserve the ordinary service epoch and
+active/stage/data/schema checks. No native platform-dependent apply.
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index

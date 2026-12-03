@@ -86,6 +86,28 @@ impl Brace {
     }
 }
 
+/// Check a native counted localized-string list without copying its text.
+/// Counts must describe all pairs, and each language and content is quoted.
+pub fn validate_counted_localized_strings(node: &Brace) -> Result<()> {
+    let fields = node
+        .as_list()
+        .ok_or_else(|| anyhow!("localized string is not a list"))?;
+    let Some((count, pairs)) = fields.split_first() else {
+        bail!("localized string has no count");
+    };
+    let count = count
+        .as_atom()
+        .and_then(|n| n.parse::<usize>().ok())
+        .ok_or_else(|| anyhow!("localized string count is invalid"))?;
+    if count.checked_mul(2) != Some(pairs.len()) {
+        bail!("localized string count does not match its members");
+    }
+    if pairs.iter().any(|value| value.as_str().is_none()) {
+        bail!("localized string member is not quoted text");
+    }
+    Ok(())
+}
+
 /// The stored row: BOM + text.
 pub fn serialize_row(root: &Brace) -> Vec<u8> {
     let mut out = String::with_capacity(4096);

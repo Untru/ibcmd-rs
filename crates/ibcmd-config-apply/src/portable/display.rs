@@ -6,10 +6,12 @@ use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     common::validate_registry_identity,
     root::export::{
-        configuration_descriptor_footer, configuration_service_facts, unsigned_configuration_footer,
+        ConfigurationTextPropertiesLayout as TextLayout, configuration_descriptor_footer,
+        configuration_service_facts, unsigned_configuration_footer,
     },
 };
 use ibcmd_restructure::{
+    brace::validate_counted_localized_strings,
     configuration_service::inflate_complete_row,
     descriptor::{HeaderSpelling, MetadataHeaderLayout as Layout},
     names::deflate,
@@ -120,6 +122,62 @@ pub(super) fn compare(
     Ok(true)
 }
 
+/// The Configuration root additionally owns five measured localized
+/// descriptive properties. The decoder has already bound the complete
+/// root envelope and its unsigned/retained footer. Follow only the exact
+/// schema path to those fields, compare every other field by the previous
+/// header-only rule, and validate both changed counted strings without
+/// materializing another copy of the large content.
+fn compare_configuration_text(
+    before: &[Brace],
+    after: &[Brace],
+    property_path: &[usize],
+    changed: &mut BTreeMap<String, Pairs>,
+) -> Result<bool> {
+    if before.len() != after.len() {
+        return Ok(false);
+    }
+    if let Some((&slot, rest)) = property_path.split_first() {
+        if slot >= before.len() {
+            return Ok(false);
+        }
+        for (index, (left, right)) in before.iter().zip(after).enumerate() {
+            let equal = if index == slot {
+                match (left.as_list(), right.as_list()) {
+                    (Some(left), Some(right)) => {
+                        compare_configuration_text(left, right, rest, changed)?
+                    }
+                    _ => false,
+                }
+            } else {
+                compare(left, right, changed)?
+            };
+            if !equal {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let tag = before.first().and_then(Brace::as_atom);
+    if tag != after.first().and_then(Brace::as_atom)
+        || !tag.is_some_and(|tag| TextLayout::accepts(tag, before.len()))
+    {
+        return Ok(false);
+    }
+    for (index, (left, right)) in before.iter().zip(after).enumerate() {
+        if left == right {
+            continue;
+        }
+        if TextLayout::LOCALIZED.iter().any(|(_, slot)| *slot == index) {
+            validate_counted_localized_strings(left)?;
+            validate_counted_localized_strings(right)?;
+        } else if !compare(left, right, changed)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// No fixed note/report limit is used for admission. Every changed owner
 /// is individually proved against its raw descriptor.
 pub(crate) fn admit(
@@ -156,9 +214,10 @@ pub(crate) fn admit(
                     || (unsigned_configuration_footer(old_footer).is_some()
                         && unsigned_configuration_footer(new_footer).is_some())
                 {
-                    compare(
-                        &Brace::list(previous.to_vec()),
-                        &Brace::list(next.to_vec()),
+                    compare_configuration_text(
+                        previous,
+                        next,
+                        &TextLayout::PROPERTIES_PATH,
                         &mut local,
                     )?
                 } else {
@@ -274,5 +333,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn configuration_text_admission_is_slot_and_tuple_bound() {
+        let mut previous = vec![Brace::atom(0); 61];
+        previous[0] = Brace::atom(68);
+        for (_, slot) in TextLayout::LOCALIZED {
+            previous[slot] = Brace::list(vec![Brace::atom(0)]);
+        }
+        let mut next = previous.clone();
+        for (_, slot) in TextLayout::LOCALIZED {
+            next[slot] = Brace::list(vec![Brace::atom(1), Brace::str("ru"), Brace::str("text")]);
+        }
+        let mut changed = BTreeMap::new();
+        assert!(compare_configuration_text(&previous, &next, &[], &mut changed).unwrap());
+        assert!(changed.is_empty());
+        next[TextLayout::VERSION] = Brace::str("new");
+        assert!(!compare_configuration_text(&previous, &next, &[], &mut BTreeMap::new()).unwrap());
+        next[TextLayout::VERSION] = previous[TextLayout::VERSION].clone();
+        next[TextLayout::DETAILED_INFORMATION] =
+            Brace::list(vec![Brace::atom(2), Brace::str("ru"), Brace::str("text")]);
+        assert!(compare_configuration_text(&previous, &next, &[], &mut BTreeMap::new()).is_err());
+        next[TextLayout::DETAILED_INFORMATION] = previous[TextLayout::DETAILED_INFORMATION].clone();
+        next[0] = Brace::atom(76);
+        assert!(!compare_configuration_text(&previous, &next, &[], &mut BTreeMap::new()).unwrap());
     }
 }

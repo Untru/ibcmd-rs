@@ -337,6 +337,10 @@ and `verify-change` / `review-change` to each integrated increment.
   through the checked sink instead of unchecked large intermediate strings.
   Preserve exact bounded API, value/reference/identifier semantics and
   cancellation; prove component and public cycle boundaries.
+  [Configuration text lifecycle evidence](evidence/configuration-source-text-lifecycle-20261203.md):
+  component and both File runtime cycles now pass including the exact raw
+  existing-state property and publication proofs. Other source allocation
+  frontiers, native length acceptance and live SQL remain open.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and

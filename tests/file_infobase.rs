@@ -597,6 +597,247 @@ fn base_free_file_import_accepts_complete_high_expansion_text() {
 }
 
 #[test]
+fn own_file_configuration_localized_text_crosses_legacy_scalar_quota() {
+    const TEXT_PROPERTIES: [(&str, &str); 4] = [
+        ("BriefInformation", "brief control"),
+        ("Copyright", "copyright control"),
+        ("VendorInformationAddress", "vendor address control"),
+        (
+            "ConfigurationInformationAddress",
+            "configuration address control",
+        ),
+    ];
+    for (platform, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("configuration-large-text");
+        let source = dir.join("source");
+        for (relative, bytes) in files(&fixtures().join(fixture)) {
+            if relative == "ConfigDumpInfo.xml" {
+                continue;
+            }
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let descriptor = source.join("Configuration.xml");
+        let template = fs::read_to_string(&descriptor).unwrap();
+        assert_eq!(template.matches("<DetailedInformation/>").count(), 1);
+        let write_value = |index: usize, suffix: &str| {
+            let value = format!("{}\"{suffix}\" & текст", "q".repeat(1_048_576));
+            let escaped = value.replace('&', "&amp;");
+            let mut xml = if index == 0 {
+                template.replacen("<DetailedInformation/>", &format!("<DetailedInformation>\r\n\t\t\t\t<v8:item>\r\n\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t<v8:content>{escaped}</v8:content>\r\n\t\t\t\t</v8:item>\r\n\t\t\t</DetailedInformation>"), 1)
+            } else {
+                // An existing-source edit starts from the canonical export,
+                // not an unrelated formatting rewrite of the root XML.
+                let prior = fs::read_to_string(&descriptor).unwrap();
+                assert_eq!(prior.matches("source-root-first-revision").count(), 1);
+                prior.replacen("source-root-first-revision", suffix, 1)
+            };
+            if index == 1 {
+                for (name, text) in TEXT_PROPERTIES {
+                    let marker = format!("<{name}/>");
+                    assert_eq!(xml.matches(&marker).count(), 1);
+                    xml = xml.replacen(&marker, &format!("<{name}>\r\n\t\t\t\t<v8:item>\r\n\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t<v8:content>{text}</v8:content>\r\n\t\t\t\t</v8:item>\r\n\t\t\t</{name}>"), 1);
+                }
+            }
+            fs::write(&descriptor, xml).unwrap();
+            value
+        };
+        let base = dir.join("base");
+        let platform_arg: std::ffi::OsString = format!("--platform={platform}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            "--create-database".into(),
+        ]));
+        let import = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                source.clone().into_os_string(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
+        let snapshot = || {
+            let mut db = ibcmd_filedb::FileDb::open(&base).unwrap();
+            let names = db
+                .tables()
+                .map(|table| table.name.clone())
+                .filter(|name| {
+                    !matches!(name.as_str(), "CONFIG" | "CONFIGSAVE" | "PARAMS" | "FILES")
+                })
+                .collect::<Vec<_>>();
+            let data = names
+                .into_iter()
+                .map(|name| {
+                    let rows = db.rows(&name).unwrap();
+                    (name, rows)
+                })
+                .collect::<BTreeMap<_, _>>();
+            let catalog =
+                ibcmd_filedb::catalog_from_image(fs::read(base.join("1Cv8.1CD")).unwrap()).unwrap();
+            (
+                db.config_rows("CONFIG").unwrap(),
+                db.config_rows("PARAMS").unwrap(),
+                data,
+                catalog,
+            )
+        };
+        // Re-edit the same large root after publication rather than proving
+        // only bootstrap intake. No native executables are discoverable.
+        for (index, suffix) in ["source-root-first-revision", "source-root-second-revision"]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = write_value(index, suffix);
+            let original = fs::read(&descriptor).unwrap();
+            let before = (index == 1).then(snapshot);
+            ok(&import());
+            let stage = if let Some((active, params, data, catalog)) = &before {
+                let staged = snapshot();
+                assert_eq!(&staged.0, active);
+                assert_eq!(&staged.1, params);
+                assert_eq!(&staged.2, data);
+                // The stage may grow the ConfigSave physical image but must
+                // not change any application records or definitions.
+                assert_eq!(&staged.3, catalog);
+                Some(
+                    ibcmd_filedb::FileDb::open(&base)
+                        .unwrap()
+                        .config_rows("CONFIGSAVE")
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            ok(&apply());
+            let output = dir.join(format!("export-{index}"));
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                output.clone().into_os_string(),
+            ]));
+            let xml = ibcmd_metadata_blob::xml::MetadataXml::parse(
+                &fs::read(output.join("Configuration.xml")).unwrap(),
+            )
+            .unwrap();
+            let item = xml
+                .object()
+                .unwrap()
+                .path(&["Properties", "DetailedInformation", "item"])
+                .unwrap();
+            assert_eq!(item.child_text("lang"), Some("ru"));
+            assert_eq!(item.child_text("content"), Some(expected.as_str()));
+            if index == 1 {
+                for (name, text) in TEXT_PROPERTIES {
+                    assert_eq!(
+                        xml.object()
+                            .unwrap()
+                            .path(&["Properties", name, "item"])
+                            .unwrap()
+                            .child_text("content"),
+                        Some(text)
+                    );
+                }
+                assert_same_tree(&source, &output, &["ConfigDumpInfo.xml"]);
+            }
+            if let Some((active, params, data, catalog)) = before {
+                let after = snapshot();
+                assert_module_only_service_epoch(&params, &after.1);
+                assert_eq!(after.2, data);
+                assert_eq!(after.3, catalog);
+                let uuid = xml.object().unwrap().attr("uuid").unwrap();
+                for previous in active.iter().filter(|row| {
+                    !row.file_name.eq_ignore_ascii_case(uuid)
+                        && !row.file_name.eq_ignore_ascii_case("versions")
+                }) {
+                    let current = after
+                        .0
+                        .iter()
+                        .find(|row| {
+                            row.file_name == previous.file_name && row.part_no == previous.part_no
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        current.binary, previous.binary,
+                        "unrelated active part {}",
+                        previous.file_name
+                    );
+                }
+                let stage = stage.unwrap();
+                let staged_root = stage
+                    .iter()
+                    .filter(|row| row.file_name.eq_ignore_ascii_case(uuid))
+                    .collect::<Vec<_>>();
+                assert!(!staged_root.is_empty());
+                for row in staged_root {
+                    assert_eq!(
+                        after
+                            .0
+                            .iter()
+                            .find(|current| current.file_name == row.file_name
+                                && current.part_no == row.part_no),
+                        Some(row)
+                    );
+                }
+                assert!(
+                    ibcmd_filedb::FileDb::open(&base)
+                        .unwrap()
+                        .config_rows("CONFIGSAVE")
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert_eq!(fs::read(&descriptor).unwrap(), original);
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&apply());
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+            if index == 0 {
+                for (relative, bytes) in files(&output) {
+                    if relative == "ConfigDumpInfo.xml" {
+                        continue;
+                    }
+                    let path = source.join(relative);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, bytes).unwrap();
+                }
+            }
+        }
+        let valid = fs::read_to_string(&descriptor).unwrap();
+        let malformed = valid.replacen("</DetailedInformation>", "<v8:item><v8:lang>ru</v8:lang><v8:content>duplicate</v8:content></v8:item></DetailedInformation>", 1);
+        assert_ne!(valid, malformed);
+        fs::write(&descriptor, malformed).unwrap();
+        let image = fs::read(base.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&base);
+        let previous_backup = fs::read(&backup).unwrap();
+        assert!(!import().status.success());
+        assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), image);
+        assert_eq!(fs::read(&backup).unwrap(), previous_backup);
+    }
+}
+
+#[test]
 fn existing_file_import_accepts_complete_high_expansion_text() {
     for (platform, fixture) in [
         ("8.3.27.2214", "empty-xml-8.3.27"),
