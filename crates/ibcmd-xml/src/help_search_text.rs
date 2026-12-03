@@ -237,4 +237,36 @@ mod tests {
             assert_eq!(result.literals, ["title", "ёлка"]);
         }
     }
+
+    #[test]
+    fn valid_html_head_end_can_be_implicit_and_script_or_style_can_contain_angle_signs() {
+        for page in [
+            "<html><head><title>Title</title><body>visible text</body></html>",
+            "<html><head><title>Title</title><p>visible text</p></html>",
+            "<html><head><title>Title</title></head><body><script>if(a < b) { x = 2; }</script>visible text</body></html>",
+            "<html><head><title>Title</title><style>a:before { content: '<'; }</STYLE></head><body>visible text</body></html>",
+            "<html><head><title>Title</title></head><body><script><!--<script></script>still hidden--></script>visible text</body></html>",
+        ] {
+            let result = extract(page.as_bytes()).unwrap_or_else(|error| panic!("{page}: {error}"));
+            assert_eq!(result.title.as_deref(), Some("Title"), "{page}");
+            assert_eq!(result.literals, ["title", "visible", "text"], "{page}");
+        }
+    }
+
+    #[test]
+    fn html_data_and_title_use_html_character_reference_boundaries() {
+        let page = "<html><head><title>A < B & C</title></head><body><p title=\"ignored > attribute\">l&#101ft &copycat &notit; &unknown; &amp; tail </p></body></html>";
+        let result = extract(page.as_bytes()).unwrap();
+        assert_eq!(result.title.as_deref(), Some("A < B & C"));
+        assert_eq!(
+            result.literals,
+            ["a", "b", "c", "left", "cat", "it", "unknown", "tail"]
+        );
+        let result =
+            extract(b"<title>&#x80; &#0; &#xD800; &#x110000; &nbsp; &copy</title>").unwrap();
+        assert_eq!(
+            result.title.as_deref(),
+            Some("\u{20ac} \u{fffd} \u{fffd} \u{fffd} \u{a0} \u{a9}")
+        );
+    }
 }

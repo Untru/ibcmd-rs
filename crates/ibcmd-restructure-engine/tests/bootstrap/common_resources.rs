@@ -528,6 +528,64 @@ fn initial_populated_help_search_binds_owner_versions_and_literal_positions() {
 }
 
 #[test]
+fn initial_html_help_index_preserves_visible_text_after_implicit_head_and_raw_script() {
+    use ibcmd_restructure::help_search::{self, HelpSearchIndex};
+    for (profile, language) in [
+        (BootstrapProfile::Platform83, "ru"),
+        (BootstrapProfile::Platform85, "en"),
+    ] {
+        let mut input = object_input(profile, false, Some(1));
+        let owner = descriptor_names(&input, "Catalog").remove(0);
+        let html = "<html><head><title>A & B</title><style>a:before { content: '<'; }</style><body><script>if(a < b) { x = 2; }</script>visible text</body></html>";
+        let body = format!(
+            "\u{feff}{{5,1,\"{language}\",\r\n{},0}}",
+            ibcmd_1c_text::platform_base64_token(html.as_bytes())
+        );
+        input
+            .staged_rows
+            .insert(format!("{owner}.1"), deflate(body.as_bytes()).unwrap());
+        regenerate_versions(&mut input);
+        let plan = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let file = |prefix: &str| {
+            let name = format!("{prefix}_{language}.bin");
+            inflate(
+                &plan
+                    .files
+                    .iter()
+                    .find(|row| row.name == name)
+                    .expect("valid HTML HelpSearch row absent")
+                    .bytes,
+            )
+            .unwrap()
+        };
+        let documents = help_search::decode(&HelpSearchIndex {
+            documents: file("userDocs"),
+            vocabulary: file("userVocabulary"),
+            postings: file("userPostings"),
+        })
+        .unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].title, "A & B");
+        assert_eq!(
+            documents[0].positions,
+            BTreeMap::from([
+                ("a".into(), vec![0]),
+                ("b".into(), vec![1]),
+                ("visible".into(), vec![2]),
+                ("text".into(), vec![3]),
+            ])
+        );
+    }
+}
+
+#[test]
 fn initial_catalog_additional_index_preserves_new_generation_schema() {
     use ibcmd_restructure::{brace::Brace, schema::TableView};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
