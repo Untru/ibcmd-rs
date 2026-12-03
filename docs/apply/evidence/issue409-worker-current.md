@@ -615,6 +615,12 @@ identity checks and per-handle stops. The Windows regression starts an original
 process in the Job, seals it and then asks that process to spawn a child.
 The child never runs, while the original still runs and exits.
 
+The first review rerun reached the administration mutation challenge, where
+Windows returned mismatched Job process counts. The CLI retained the owned
+runtime before publication. An independent snapshot confirmed all 15 SQL
+rows were unchanged. Job inventory now resamples mismatched counts for up to
+140 ms, and still refuses if no complete bounded list is available.
+
 Install the [built-in observer module](../../../scripts/apply-lab/worker-observer/ManagedApplicationModule.bsl)
 in both fixture generations. The observer retains the original poll when an
 exclusive append-open is blocked, then retries it on the next timer tick.

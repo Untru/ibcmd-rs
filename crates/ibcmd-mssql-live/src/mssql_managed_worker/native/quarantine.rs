@@ -256,27 +256,43 @@ impl BootstrapJob {
             count: 0,
             pids: [0; 128],
         };
-        os_result(
-            unsafe {
-                QueryInformationJobObject(
-                    self.raw(),
-                    JobObjectBasicProcessIdList,
-                    (&raw mut list).cast(),
-                    size_of_val(&list) as u32,
-                    null_mut(),
-                )
-            },
-            "read original Job process list",
-        )?;
-        let count = usize::try_from(list.count)?;
-        anyhow::ensure!(
-            list.assigned == list.count && count <= list.pids.len(),
-            "complete bounded Job PID list required"
-        );
-        list.pids[..count]
-            .iter()
-            .map(|&pid| Ok(u32::try_from(pid)?))
-            .collect()
+        for attempt in 0..8 {
+            if attempt != 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            os_result(
+                unsafe {
+                    QueryInformationJobObject(
+                        self.raw(),
+                        JobObjectBasicProcessIdList,
+                        (&raw mut list).cast(),
+                        size_of_val(&list) as u32,
+                        null_mut(),
+                    )
+                },
+                "read original Job process list",
+            )?;
+            let count = usize::try_from(list.count)?;
+            anyhow::ensure!(
+                usize::try_from(list.assigned)? <= list.pids.len() && count <= list.pids.len(),
+                "original Job PID list exceeds capacity (assigned {}, returned {})",
+                list.assigned,
+                list.count
+            );
+            if list.assigned == list.count {
+                return list.pids[..count]
+                    .iter()
+                    .map(|&pid| Ok(u32::try_from(pid)?))
+                    .collect();
+            }
+            // A helper can exit while the kernel fills the list. Only a
+            // complete subsequent sample can authorize further progress.
+        }
+        bail!(
+            "complete bounded Job PID list required (assigned {}, returned {})",
+            list.assigned,
+            list.count
+        )
     }
 
     pub fn require_empty(&self) -> Result<()> {
