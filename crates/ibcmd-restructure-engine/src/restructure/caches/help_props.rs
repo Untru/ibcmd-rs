@@ -31,7 +31,7 @@ use ibcmd_restructure::descriptor::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
+use crate::metadata_model::brace::{Brace, parse_row_strict, serialize_row};
 use crate::restructure::caches::facts::ObjectFacts;
 use crate::restructure::caches::order::{bucket_count, uuid_hash};
 
@@ -79,7 +79,7 @@ pub struct HelpProps {
 
 impl HelpProps {
     pub fn parse(text: &[u8]) -> Result<Self> {
-        let tree = parse_row(text).context("c4629235 is not brace text")?;
+        let tree = parse_row_strict(text).context("c4629235 is not complete brace text")?;
         let outer = tree.as_list().context("c4629235 is not a list")?;
         let [zero, body] = outer else {
             bail!("c4629235 has {} elements, expected 2", outer.len());
@@ -189,11 +189,19 @@ impl HelpProps {
                     changed = true;
                 }
             } else if *has_page {
-                let at = entry
+                let mut indexes = entry
                     .props
                     .iter()
-                    .position(|(id, _)| id == HELP_REF_TYPE_PROPERTY)
+                    .enumerate()
+                    .filter(|(_, (id, _))| id == HELP_REF_TYPE_PROPERTY)
+                    .map(|(at, _)| at);
+                let at = indexes
+                    .next()
                     .context("Catalog/Document HelpProps entry has no Ref-type property")?;
+                ensure!(
+                    indexes.next().is_none(),
+                    "duplicate Catalog/Document HelpProps Ref-type property"
+                );
                 entry.props.insert(
                     at,
                     (

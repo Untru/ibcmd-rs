@@ -13,7 +13,7 @@ use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     descriptor::{HeaderSpelling, MetadataHeaderLayout as Layout},
     names::deflate,
-    service_cache::SI_VERSIONS,
+    service_cache::{CONFIGURATION_KIND, SI_VERSIONS},
 };
 use uuid::Uuid;
 
@@ -143,7 +143,7 @@ pub(super) fn admit(
                 .context("changed staged descriptor absent")?,
         )?)?;
         let mut local = BTreeMap::new();
-        let same_display_only = if object.kind == "Configuration" {
+        let same_display_only = if object.kind == CONFIGURATION_KIND {
             if let (Some((previous, old_footer)), Some((next, new_footer))) = (
                 configuration_descriptor_footer(&before),
                 configuration_descriptor_footer(&after),
@@ -169,7 +169,7 @@ pub(super) fn admit(
         if !same_display_only {
             return Ok(None);
         }
-        if object.kind == "Configuration" && !local.is_empty() {
+        if object.kind == CONFIGURATION_KIND && !local.is_empty() {
             let facts = configuration_service_facts(&after)?;
             // The Configuration header owns its module-group identity;
             // the registry record instead belongs to the root descriptor.
