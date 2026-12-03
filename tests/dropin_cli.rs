@@ -239,6 +239,10 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                     "[INFO] Обновление конфигурации базы данных...\n"
                 );
             }
+            NodeKind::Check | NodeKind::Repair => {
+                args.push("--db-user=sa");
+                assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
+            }
             NodeKind::Reset => {
                 args.push("--db-user=sa");
                 let output =

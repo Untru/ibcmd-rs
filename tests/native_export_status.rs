@@ -7,6 +7,84 @@ fn tiny() -> Vec<u8> {
 }
 
 #[test]
+fn config_repair_is_not_check_and_preserves_settled_preparations() {
+    use std::io::Read;
+    use std::process::Command;
+    let scratch = common::temp_dir("repair-file-settled");
+    std::fs::create_dir(&*scratch).unwrap();
+    let db = scratch.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/tiny.1CD.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, &bytes).unwrap();
+    let rows = ibcmd_filedb::FileDb::open(&db)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap();
+    let descriptor = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    let missing = rows
+        .iter()
+        .filter(|row| row.file_name != descriptor)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_ne!(missing.len(), rows.len());
+    let repair = |options: &[&str], success: bool| {
+        let before = std::fs::read(&db).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "repair"])
+            .arg(format!("--db-path={}", scratch.display()))
+            .args(options)
+            .current_dir(&*scratch)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    };
+    for options in [
+        &[][..],
+        &["--commit"][..],
+        &["--rollback"][..],
+        &["--fix-metadata"][..],
+    ] {
+        repair(options, true);
+    }
+    // Native repair does not substitute the metadata graph check. Missing
+    // descriptors alone do not authorize a write or discard a preparation.
+    ibcmd_filedb::open_for_write(&db)
+        .unwrap()
+        .replace("CONFIG", &missing)
+        .unwrap();
+    repair(&["--fix-metadata"], true);
+    ibcmd_filedb::open_for_write(&db)
+        .unwrap()
+        .replace("CONFIGSAVE", &rows)
+        .unwrap();
+    repair(&[], true);
+    let mut invalid = rows.clone();
+    let mut deleted = rows
+        .iter()
+        .find(|row| row.file_name == "versions")
+        .unwrap()
+        .clone();
+    deleted.file_name = "deleted".to_owned();
+    deleted.binary = ibcmd_module_blob::deflate_raw(b"2,\"absent\",0").unwrap();
+    deleted.data_size = deleted.binary.len() as u64;
+    invalid.push(deleted);
+    ibcmd_filedb::open_for_write(&db)
+        .unwrap()
+        .replace("CONFIGSAVE", &invalid)
+        .unwrap();
+    repair(&[], false);
+}
+
+#[test]
 fn config_check_is_read_only_and_rejects_missing_effective_descriptor() {
     use std::io::Read;
     use std::process::Command;

@@ -3,6 +3,8 @@
 mod context;
 mod initial;
 mod migration;
+mod repair;
+mod resume;
 mod structural;
 mod tables;
 
@@ -22,6 +24,8 @@ use crate::snapshot::{
     ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp,
     file::{self, FileSnapshot},
 };
+
+pub use repair::{FileRepairReport, repair, repair_with_profile};
 
 #[derive(Debug, Serialize)]
 pub struct FileApplyReport {
@@ -81,7 +85,11 @@ pub fn apply_with_mode(
     mode: PublicationMode,
 ) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
-    let source = file::read(&mut session)?;
+    let raw = file::read_raw(&mut session)?;
+    let (source, pending) = resume::project(raw)?;
+    if pending.is_some() {
+        repair::require_settled_core_catalog(&session)?;
+    }
     let state = source.configuration.validate()?;
     if state.staged.is_none() {
         let mut result = report(&source.configuration);
@@ -117,6 +125,9 @@ pub fn apply_with_mode(
             }
         }
     };
+    if let Some(pending) = pending {
+        pending.require_plan(&plan)?;
+    }
     apply_plan(session, &source, &plan)
 }
 

@@ -86,6 +86,10 @@ pub enum Opt {
     Dynamic,
     SessionTerminate,
     SessionTerminateMessage,
+    // `config repair`
+    Commit,
+    Rollback,
+    FixMetadata,
     // ibcmd-rs's own (no native spelling)
     Report,
     Platform,
@@ -270,6 +274,13 @@ const CHECK_OPTIONS: &[OptSpec] = &[
     flag(Opt::Force, &["force"], Some('F')),
 ];
 
+const REPAIR_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Commit, &["commit"], None),
+    flag(Opt::Rollback, &["rollback"], None),
+    flag(Opt::FixMetadata, &["fix-metadata"], None),
+];
+
 const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
     flag(Opt::Force, &["force"], Some('F')),
@@ -313,6 +324,8 @@ pub enum NodeKind {
     Check,
     /// `infobase config reset`.
     Reset,
+    /// `infobase config repair`.
+    Repair,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -397,10 +410,13 @@ pub static INFOBASE: Node = Node {
                     options: LOAD_OPTIONS,
                     children: &[],
                 },
-                unsupported(
-                    "repair",
-                    "Восстановление конфигурации после незавершенной операции",
-                ),
+                Node {
+                    name: "repair",
+                    summary: "Восстановление конфигурации после незавершенной операции",
+                    kind: NodeKind::Repair,
+                    options: REPAIR_OPTIONS,
+                    children: &[],
+                },
                 Node {
                     name: "export",
                     summary: "Экспорт конфигурации в XML",
@@ -775,6 +791,14 @@ pub struct CreateRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairRequest {
+    pub common: Common,
+    pub commit: bool,
+    pub rollback: bool,
+    pub fix_metadata: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Help,
     Version,
@@ -789,6 +813,7 @@ pub enum Invocation {
     GenerationId(Common),
     Check(Common),
     Reset(Common),
+    Repair(RepairRequest),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1073,6 +1098,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Load
         | NodeKind::GenerationId
         | NodeKind::Check
+        | NodeKind::Repair
         | NodeKind::Reset => {}
     }
     if node.kind == NodeKind::Create {
@@ -1101,6 +1127,21 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Check {
         return local_main_read(&scan).map(Invocation::Check);
+    }
+    if node.kind == NodeKind::Repair {
+        let common = local_main_read(&scan)?;
+        if scan.has(Opt::Commit) && scan.has(Opt::Rollback) {
+            return Err(Refusal::Conflict {
+                first: "commit".into(),
+                second: "rollback".into(),
+            });
+        }
+        return Ok(Invocation::Repair(RepairRequest {
+            common,
+            commit: scan.has(Opt::Commit),
+            rollback: scan.has(Opt::Rollback),
+            fix_metadata: scan.has(Opt::FixMetadata),
+        }));
     }
     if node.kind == NodeKind::Reset {
         return parse_reset(&scan);
@@ -2501,6 +2542,7 @@ mod tests {
                     assert!(matches!(result, Ok(Invocation::GenerationId(_))))
                 }
                 NodeKind::Check => assert!(matches!(result, Ok(Invocation::Check(_)))),
+                NodeKind::Repair => assert!(matches!(result, Ok(Invocation::Repair(_)))),
                 NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
                 NodeKind::Export
                 | NodeKind::Import
@@ -2614,21 +2656,51 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_commands_are_refused_whatever_their_options() {
-        assert_eq!(
+    fn repair_preserves_native_mode_selection_and_refuses_unimplemented_targets() {
+        assert!(matches!(
             parse(&[
                 "config",
                 "repair",
                 "--dbms=MSSQLServer",
                 "--db-server=localhost",
                 "--db-name=b",
-                "--force",
                 "--extension=E",
             ]),
-            Err(Refusal::UnsupportedCommand(
-                "infobase config repair".to_string()
-            ))
-        );
+            Err(Refusal::UnsupportedOption { .. })
+        ));
+        assert!(matches!(
+            parse(&[
+                "config",
+                "repair",
+                "--db-path=local",
+                "--commit",
+                "--fix-metadata"
+            ]),
+            Ok(Invocation::Repair(RepairRequest {
+                commit: true,
+                rollback: false,
+                fix_metadata: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&[
+                "config",
+                "repair",
+                "--db-path=local",
+                "--commit",
+                "--rollback"
+            ]),
+            Err(Refusal::Conflict { .. })
+        ));
+        assert!(matches!(
+            parse(&["config", "repair", "--db-path=local", "--force"]),
+            Err(Refusal::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_commands_are_refused_whatever_their_options() {
         assert!(matches!(
             parse(&[
                 "create",

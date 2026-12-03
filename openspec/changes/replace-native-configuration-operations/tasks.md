@@ -4,6 +4,12 @@
   backends, with native empty/prepared/applied and corrupt-descriptor controls,
   immutable metadata integrity validation and exact nonmutation proofs.
   Distinguish it from BSL compilation and from repair of interrupted operations.
+- [ ] 1-repair. Implement native-free main `config repair` and safe continuation
+  of an interrupted publication, with exact native stage/marker semantics,
+  physical generation recovery on File/PostgreSQL/MSSQL and both builds.
+  Real native interrupted images and mode controls prove the recovery paths;
+  the settled no-op alone is not completion.
+  Oracle controls: [native recovery matrix](evidence/native-config-repair-20261203.md).
 
 - [x] 1. Audit all declared command/backend routes and process call sites;
   link existing open work without taking over another assignee.

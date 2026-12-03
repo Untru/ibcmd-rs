@@ -33,6 +33,18 @@ impl FileSnapshot {
         );
         Ok(())
     }
+
+    /// A caller can plan from a separately justified logical projection, but
+    /// the writer's identity must remain bound to the actual interrupted file.
+    pub(crate) fn project(&self, configuration: ConfigurationSnapshot) -> Result<Self> {
+        configuration.validate()?;
+        let configuration_fingerprint = configuration.fingerprint()?;
+        Ok(Self {
+            configuration,
+            source_identity: self.source_identity.clone(),
+            configuration_fingerprint,
+        })
+    }
 }
 
 fn stored(row: ConfigRow) -> StoredRow {
@@ -149,6 +161,15 @@ fn schema_states(columns: &Columns, rows: &[Row]) -> Result<Vec<SchemaState>> {
 /// Read and validate all configuration inputs while retaining the same writer
 /// lock. No second descriptor or path-based reader is opened.
 pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_raw(session)?;
+    result.configuration.validate()?;
+    Ok(result)
+}
+
+/// Recovery needs the actual interrupted preimage; the normal apply reader
+/// remains strict. The raw reader still validates the physical row census and
+/// binds the complete file identity to the locked descriptor.
+pub(crate) fn read_raw(session: &mut WriteSession) -> Result<FileSnapshot> {
     let source_identity = session.snapshot()?;
     let active = session
         .config_rows("CONFIG")?
@@ -195,7 +216,6 @@ pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
         published_schema,
         schema_storage,
     };
-    configuration.validate()?;
     let configuration_fingerprint = configuration.fingerprint()?;
     let result = FileSnapshot {
         configuration,

@@ -140,6 +140,16 @@ pub fn infobase_help(program: &str) -> String {
                 --force | -F
                     Не ослабляет проверку и не применяет подготовленные изменения
 
+            repair
+                Восстановление измеренных состояний основной конфигурации
+                File без платформы; незавершенное первое создание поколения
+                откатывается с сохранением подготовленной конфигурации.
+                Не заменяет check и не применяет подготовленные изменения.
+
+                --commit | --rollback | --fix-metadata
+                    В измеренных состояниях результат одинаковый;
+                    неизвестные состояния отклоняются без записи.
+
             export
                 Экспорт конфигурации в XML
 
@@ -476,13 +486,14 @@ mod tests {
         let help = infobase_help("ibcmd");
         for command in [
             "ibcmd infobase dump",
-            "ibcmd infobase config repair",
             "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension",
         ] {
             assert!(help.contains(command), "{command}");
         }
+        assert!(help.contains("--commit | --rollback | --fix-metadata"));
+        assert!(!help.contains("ibcmd infobase config repair"));
         // create is served: described with its options, not listed as refused
         assert!(!help.contains("ibcmd infobase create"));
         for word in [

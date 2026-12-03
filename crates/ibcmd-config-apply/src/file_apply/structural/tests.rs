@@ -58,7 +58,7 @@ const ATTRIBUTE: &str = r#"<Attribute uuid="9ce70b7a-323a-4aee-b905-14c77f7acba5
 				</Properties>
 			</Attribute>"#;
 
-struct Scratch(PathBuf);
+pub(in crate::file_apply) struct Scratch(pub(in crate::file_apply) PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -248,6 +248,13 @@ fn stage(scratch: &Scratch, rows: BTreeMap<String, Vec<u8>>) {
         .unwrap()
         .replace("CONFIGSAVE", &rows)
         .unwrap();
+}
+
+pub(in crate::file_apply) fn first_catalog_stage(profile: BootstrapProfile) -> Scratch {
+    let scratch = fixture();
+    let rows = rows_with_extra(&scratch, profile, 12, "");
+    stage(&scratch, rows);
+    scratch
 }
 
 fn staged(profile: BootstrapProfile) -> (Scratch, String, Vec<Cell>) {

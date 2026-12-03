@@ -49,6 +49,17 @@ impl Backing for &File {
     }
 }
 
+// In-memory backing for catalog inspection of an embedded clean-room seed.
+// It has no filesystem identity and is never used for publication.
+impl Backing for io::Cursor<Vec<u8>> {
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.get_ref().len() as u64)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) struct Pager<'a> {
     file: Box<dyn Backing + 'a>,
     page_size: usize,

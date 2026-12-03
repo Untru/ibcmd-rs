@@ -87,6 +87,22 @@ pub fn data_file(db_path: &Path) -> PathBuf {
     }
 }
 
+/// Read only the physical table definitions from a complete in-memory File
+/// image, for comparison with an independently retained clean-room seed.
+/// Page addresses, records and the image itself cannot be mutated by callers.
+pub fn catalog_from_image(image: Vec<u8>) -> Result<Vec<TableDefinition>> {
+    let mut pager = Pager::new(std::io::Cursor::new(image))?;
+    let (_, tables) = descr::read_tables(&mut pager)?;
+    Ok(tables
+        .into_values()
+        .map(|table| TableDefinition {
+            name: table.name,
+            fields: table.fields,
+            indexes: table.indexes,
+        })
+        .collect())
+}
+
 /// `<data file><suffix>` beside the data file.
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().map(OsString::from).unwrap_or_default();
