@@ -71,3 +71,12 @@ executable, live SQL or new laboratory caches were invoked. The native
 coordinates are already evidenced; no claim is made that these unusually
 long generated root property values were accepted by a native runtime, or
 that all other Configuration properties or live SQL lifecycle are complete.
+
+The first broad `cargo xtask check` at `cdf813747` passed format, workspace
+clippy, root compilation and the first four library suites, then failed
+`compiler::tests::public_compiler_boundary_has_no_io_or_adapter_types`:
+the new internal tuple formatter used an `impl FnOnce` parameter. Replace
+that callback with direct access to the next separated field's same text
+sink, without changing the compiler-boundary guard. The exact formerly
+failing test subsequently passed (1/1), and all 12 root compiler tests
+passed again. A full post-correction gate is required.

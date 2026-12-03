@@ -1061,7 +1061,7 @@ fn push_configuration_properties(
 ) {
     let mut fields = ConfigurationTuple::new(output);
     fields.raw("68");
-    fields.field(|output| push_configuration_header(output, object_id, properties));
+    push_configuration_header(fields.next_field(), object_id, properties);
     fields.quoted(&properties.name_prefix);
     fields.raw(properties.default_run_mode.native_code());
     fields.localized(&properties.detailed_information);
@@ -1140,7 +1140,7 @@ fn push_configuration_properties(
             .interface_compatibility_mode,
         "2",
     ));
-    fields.field(|out| push_configuration_default_roles(out, &properties.default_roles));
+    push_configuration_default_roles(fields.next_field(), &properties.default_roles);
     fields.raw(&configuration_compatibility_options());
     // Tuple field 41: `SynchronousPlatformExtensionAndAddInCallUseMode`. The
     // legacy constant `0` is NOT the platform default (`2`).
@@ -1159,17 +1159,16 @@ fn push_configuration_properties(
     fields.raw(NIL_UUID);
     fields.raw("1");
     fields.raw(NIL_UUID);
-    fields.field(|out| {
-        push_configuration_client_capabilities(out, &properties.mobile_permission_messages)
-    });
+    push_configuration_client_capabilities(
+        fields.next_field(),
+        &properties.mobile_permission_messages,
+    );
     fields.raw("{0,0}");
-    fields.field(|out| {
-        push_configuration_mobile_capabilities(
-            out,
-            &properties.enabled_mobile_functionalities,
-            &properties.mobile_permission_messages,
-        )
-    });
+    push_configuration_mobile_capabilities(
+        fields.next_field(),
+        &properties.enabled_mobile_functionalities,
+        &properties.mobile_permission_messages,
+    );
     fields.raw("{0}");
     fields.raw(NIL_UUID);
     fields.quoted("");
@@ -1193,31 +1192,29 @@ impl<'a, T: TextSink> ConfigurationTuple<'a, T> {
         Self { output, count: 0 }
     }
 
-    fn field(&mut self, write_field: impl FnOnce(&mut T)) {
+    fn next_field(&mut self) -> &mut T {
         if self.count != 0 {
             self.output.push_str(",\r\n");
         }
         self.count += 1;
-        write_field(self.output);
+        self.output
     }
 
     fn raw(&mut self, value: &str) {
-        self.field(|out| out.push_str(value));
+        self.next_field().push_str(value);
     }
 
     fn quoted(&mut self, value: &str) {
-        self.field(|out| push_quoted_1c(out, value));
+        push_quoted_1c(self.next_field(), value);
     }
 
     fn localized(&mut self, values: &[ConfigurationLocalizedString]) {
-        self.field(|out| {
-            push_localized_1c(
-                out,
-                values
-                    .iter()
-                    .map(|value| (value.language.as_str(), value.content.as_str())),
-            )
-        });
+        push_localized_1c(
+            self.next_field(),
+            values
+                .iter()
+                .map(|value| (value.language.as_str(), value.content.as_str())),
+        );
     }
 
     fn finish(self) {
