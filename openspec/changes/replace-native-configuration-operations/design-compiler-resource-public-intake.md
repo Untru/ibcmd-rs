@@ -266,6 +266,8 @@ new >32 MiB laboratory fixtures during the disk-reserve condition. The previous
 A actual >512 MiB compiler proof remains a dependency; do not claim public
 >512 MiB/base-free large-file proof from this smaller route control.
 
+Measured component receipt: [ordinary base-free bootstrap Source policy](evidence/public-base-free-bootstrap-source-policy.md).
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index
