@@ -147,8 +147,9 @@ fn validate_shared(uuid: &str, common: &CommonAttributes, standard: &[&str]) -> 
     }
     Ok(())
 }
-// The frozen shared field is first allocated on an earlier ordinary owner.
-// A calculation-only new Fld allocation phase has not yet been measured.
+// Chart member phases allocate the first shared field before their own
+// displacement relation; other covered owners may already have allocated it.
+// Register-only first use is not admitted by this lowering without allocation.
 fn shared_fields(
     uuid: &str,
     names: &DbNames,

@@ -195,27 +195,36 @@ fn native_characteristic_type_index_pairs_match_named_fixture_categories() {
 }
 
 #[test]
-fn chart_first_common_field_allocation_requires_independent_native_evidence() {
-    let mut failures = Vec::new();
+fn chart_first_common_field_allocation_matches_native() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let input = staged(profile, Mode::ChartFirstShared);
-        match plan(
+        let result = plan(
             &input,
             &BootstrapOptions {
                 profile,
                 ..options()
             },
-        ) {
-            Err(error)
-                if format!("{error:#}")
-                    .contains("unmeasured characteristic chart first common field allocation") => {}
-            Ok(_) => failures.push(format!(
-                "{profile:?}: admitted unmeasured chart-first Fld allocation"
-            )),
-            Err(error) => failures.push(format!("{profile:?}: wrong refusal: {error:#}")),
-        }
+        )
+        .unwrap();
+        let owner = &descriptor_names(&input, KIND)[0];
+        assert_eq!(result.names.number_of(owner, TABLE), Some(53));
+        assert_eq!(
+            result
+                .names
+                .number_of(&Uuid::from_u128(0x820002).to_string(), "Fld"),
+            Some(54)
+        );
+        assert!(
+            result
+                .schema
+                .named("Chrc53")
+                .unwrap()
+                .fields()
+                .unwrap()
+                .iter()
+                .any(|f| f.name == "Fld54" && !f.nullable)
+        );
     }
-    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
 #[test]

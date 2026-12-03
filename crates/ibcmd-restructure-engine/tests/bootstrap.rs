@@ -50,6 +50,8 @@ mod generated_types;
 mod information_registers;
 #[path = "bootstrap/nonpersistent.rs"]
 mod nonpersistent;
+#[path = "bootstrap/publication_gaps.rs"]
+mod publication_gaps;
 #[path = "bootstrap/registry_identity.rs"]
 mod registry_identity;
 #[path = "bootstrap/registry_only.rs"]
@@ -485,6 +487,10 @@ fn member_source_input(
     }
     if let Some(crlf) = members.multiline_display {
         display_strings::extend_source(&source, &mut files, crlf);
+    }
+    if let Some(mode) = members.publication_gaps {
+        publication_gaps::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
@@ -1937,6 +1943,7 @@ struct MemberSource {
     business_task: Option<business_task::Mode>,
     multiline_display: Option<bool>,
     accounting_registers: Option<accounting_registers::Mode>,
+    publication_gaps: Option<publication_gaps::Mode>,
 }
 
 #[test]

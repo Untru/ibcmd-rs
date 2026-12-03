@@ -137,30 +137,34 @@ pub(super) fn extend_standalone(
             let original = std::fs::read_to_string(public.join(relative)).unwrap();
             let model = MetadataXml::parse(original.as_bytes()).unwrap();
             let object = model.object().unwrap();
-            let mut duplicate = original
-                .replace("CovTemplate", "CovIntegrationPeer")
-                .replace(
-                    object.attr("uuid").unwrap(),
-                    &Uuid::from_u128(0x817ee00).to_string(),
-                );
-            for (index, node) in object
-                .child("InternalInfo")
-                .unwrap()
-                .children
-                .iter()
-                .flat_map(|entry| &entry.children)
+            for (offset, name) in ["CovIntegrationPeer", "CovIntegrationThird"]
+                .into_iter()
                 .enumerate()
             {
-                duplicate = duplicate.replace(
-                    &node.text,
-                    &Uuid::from_u128(0x817ee01 + index as u128).to_string(),
+                let base = 0x817ee00 + (offset as u128) * 16;
+                let mut duplicate = original.replace("CovTemplate", name).replace(
+                    object.attr("uuid").unwrap(),
+                    &Uuid::from_u128(base).to_string(),
                 );
+                for (index, node) in object
+                    .child("InternalInfo")
+                    .unwrap()
+                    .children
+                    .iter()
+                    .flat_map(|entry| &entry.children)
+                    .enumerate()
+                {
+                    duplicate = duplicate.replace(
+                        &node.text,
+                        &Uuid::from_u128(base + 1 + index as u128).to_string(),
+                    );
+                }
+                append(configuration, "IntegrationService", name);
+                files.push((
+                    source.join(format!("IntegrationServices/{name}.xml")),
+                    Arc::new(duplicate.into_bytes()),
+                ));
             }
-            append(configuration, "IntegrationService", "CovIntegrationPeer");
-            files.push((
-                source.join("IntegrationServices/CovIntegrationPeer.xml"),
-                Arc::new(duplicate.into_bytes()),
-            ));
         }
         return;
     }
@@ -444,7 +448,7 @@ fn integration_service_rejects_aliased_manager_and_undeclared_asset() {
 }
 
 #[test]
-fn integration_service_multi_owner_order_requires_independent_native_measurement() {
+fn integration_service_multi_owner_triplets_match_native_allocation_and_manager_index() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let options = BootstrapOptions {
             profile,
@@ -460,14 +464,74 @@ fn integration_service_multi_owner_order_requires_independent_native_measurement
                 ..Default::default()
             },
         );
-        let error = match plan(&stage, &options) {
-            Ok(_) => panic!("unmeasured owner ordering must not be published"),
-            Err(error) => error,
-        };
-        assert!(
-            format!("{error:#}").contains("multiple IntegrationService owners"),
-            "{profile:?}: {error:#}"
+        let result = plan(&stage, &options).unwrap();
+        let ids = descriptor_names(&stage, "IntegrationService");
+        assert_eq!(ids.len(), 3);
+        let types = TypeIndex::parse(
+            &inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|r| r.name == rows::TYPE_INDEX)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let section = types
+            .sections
+            .iter()
+            .find(|s| kind_of_class(&s.class) == Some("IntegrationService"))
+            .unwrap();
+        let order = ibcmd_restructure_engine::restructure::caches::order::iteration_order(
+            ids.iter().map(String::as_str),
+        )
+        .unwrap();
+        assert_eq!(
+            section
+                .entries
+                .iter()
+                .map(|e| e.object.as_str())
+                .collect::<Vec<_>>(),
+            order
         );
+        let mut positions = Vec::new();
+        let mut numbers = Vec::new();
+        for id in &ids {
+            let descriptor = parse_row_strict(&inflate(&stage.staged_rows[id]).unwrap()).unwrap();
+            let names = object_names("IntegrationService", &descriptor).unwrap();
+            let slots = &section
+                .entries
+                .iter()
+                .find(|e| e.object == *id)
+                .unwrap()
+                .types;
+            let [slot] = slots.as_slice() else {
+                panic!("one measured manager type")
+            };
+            assert_eq!(
+                (slot.index, &slot.type_id, &slot.value_id),
+                (0, &names.types[0].type_id, &names.types[0].value_id)
+            );
+            for kind in [
+                "IntegServiceSettings",
+                "IntegServiceMsgBody",
+                "IntegServiceExtMsgBody",
+            ] {
+                let number = result.names.number_of(id, kind).unwrap();
+                numbers.push(number);
+                positions.push(result.schema.position(&format!("{kind}{number}")).unwrap());
+                assert!(
+                    result
+                        .initial_rows
+                        .iter()
+                        .all(|r| r.table() != format!("_{kind}{number}"))
+                );
+            }
+        }
+        assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1));
+        assert!(positions.windows(2).all(|w| w[1] == w[0] + 1));
     }
 }
 
