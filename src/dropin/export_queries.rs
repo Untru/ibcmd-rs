@@ -123,6 +123,13 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
                     "Операция невозможна, при выполнении экспорта объектов конфигурации в XML обнаружены ошибки: Объект метаданных {} не существует в конфигурации.",
                     unknown.0
                 )
+            } else if let Some(nonempty) =
+                error.downcast_ref::<crate::infobase::OutputDirectoryNotEmpty>()
+            {
+                format!(
+                    "Операция невозможна, при выполнении экспорта объектов конфигурации в XML обнаружены ошибки: Каталог {} не пуст.",
+                    nonempty.0.display()
+                )
             } else {
                 format!("{error:#}")
             };

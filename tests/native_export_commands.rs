@@ -399,6 +399,69 @@ fn objects_select_only_native_files_and_fail_before_writing_unknown_objects() {
         "[ERROR] Операция невозможна, при выполнении экспорта объектов конфигурации в XML обнаружены ошибки: Объект метаданных CommonModule.NoSuchLabObject не существует в конфигурации.\n"
     );
 }
+
+#[test]
+fn objects_occupied_output_precedes_name_resolution_and_preserves_files() {
+    // Native 2214 and 1529 both refuse an occupied directory irrespective of
+    // whether its requested object exists. Empty and absent destinations keep
+    // their ordinary selection semantics.
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let (root, db) = lab("objects-output-preflight");
+        let before_db = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let existing = root.join("occupied");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("sentinel.txt"), b"unchanged").unwrap();
+        let before = tree(&existing);
+        let expected_error = format!(
+            "[ERROR] Операция невозможна, при выполнении экспорта объектов конфигурации в XML обнаружены ошибки: Каталог {} не пуст.\n",
+            existing.display()
+        );
+        for name in [
+            "CommonModule.NoSuchLabObject",
+            "CommonModule.ФайловаяБазаПроверка",
+        ] {
+            let output = run_profile(
+                &db,
+                profile,
+                &["objects"],
+                &[opt("out", &existing), name.into()],
+            );
+            assert_eq!(output.status.code(), Some(FAILED), "{profile}: {name}");
+            assert_eq!(String::from_utf8(output.stderr).unwrap(), expected_error);
+            assert_eq!(tree(&existing), before);
+        }
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let unknown = run_profile(
+            &db,
+            profile,
+            &["objects"],
+            &[opt("out", &empty), "CommonModule.NoSuchLabObject".into()],
+        );
+        assert_eq!(unknown.status.code(), Some(FAILED));
+        assert!(
+            String::from_utf8(unknown.stderr)
+                .unwrap()
+                .contains("Объект метаданных CommonModule.NoSuchLabObject не существует")
+        );
+        assert!(tree(&empty).is_empty());
+        let absent = root.join("absent");
+        for dest in [&empty, &absent] {
+            ok(&run_profile(
+                &db,
+                profile,
+                &["objects"],
+                &[opt("out", dest), "CommonModule.ФайловаяБазаПроверка".into()],
+            ));
+            assert!(
+                dest.join("CommonModules/ФайловаяБазаПроверка.xml")
+                    .is_file()
+            );
+        }
+        assert_eq!(tree(&empty), tree(&absent));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before_db);
+    }
+}
 #[test]
 fn native_base_noop_creates_no_directory_and_conflict_precedes_database_read() {
     let (root, db) = lab("base");
@@ -2019,6 +2082,20 @@ fn selected_nested_descriptor_refusal_does_not_hide_behind_the_root_inventory() 
             failures.push(format!(
                 "{tag}: code={:?}, preserved={preserved}, stderr={}",
                 output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        // An occupied directory is now refused before conversion. Exercise
+        // the actual nested descriptor failure separately with an absent
+        // destination so the earlier conversion regression remains covered.
+        let absent = root.join(format!("{tag}-absent"));
+        options[0] = opt("out", &absent);
+        let output = run(&db, &["objects"], &options);
+        if output.status.code() != Some(FAILED) || absent.exists() {
+            failures.push(format!(
+                "{tag} absent: code={:?}, exists={}, stderr={}",
+                output.status.code(),
+                absent.exists(),
                 String::from_utf8_lossy(&output.stderr)
             ));
         }

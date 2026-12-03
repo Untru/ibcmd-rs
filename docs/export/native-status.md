@@ -55,6 +55,12 @@ object publication guard. Failed queries with `--report` write `ok: false` and
 the original diagnostic, including when the report replaces an older success.
 A report publication failure is a secondary diagnostic.
 
+Selected object export accepts an absent or empty destination. Native 8.3.27.2214
+and 8.5.1.1529 both refuse a directory containing any entry before resolving
+the requested object's name, whether that object exists or not. The selected
+query checks before conversion and again before staged publication. The custom
+editor/export command retains its separate output contract.
+
 Native incremental export validates removed/renamed rows and nested parts against
 the inventory used by the actual export, before preparing its output directory
 or starting writers. Body-row roles use current typed source-asset routing,

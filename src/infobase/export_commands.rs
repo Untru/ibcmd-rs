@@ -109,6 +109,17 @@ fn validate_unlinked_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Native selected export permits absent and empty destinations, but refuses
+/// a directory already containing any entry before resolving the selection.
+/// Unlike full-export preparation this check must not create the destination.
+fn require_empty_object_output(path: &Path) -> Result<()> {
+    validate_unlinked_path(path)?;
+    if path.is_dir() && std::fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Err(super::OutputDirectoryNotEmpty(path.to_path_buf()).into());
+    }
+    Ok(())
+}
+
 // Conversion may withhold an unsupported descriptor or resource, or fail
 // after writing another file. Keep the whole selection private until its
 // completeness reports have been checked; retain the writer's disk budget.
@@ -224,6 +235,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         incremental: true,
     };
     let config = super::resolve_export_query_connection(request, "infobase config export objects")?;
+    require_empty_object_output(&root)?;
     let postgres_snapshot = config.take_postgres_snapshot()?;
     let mut dump = super::dump_args(
         &config,
@@ -236,7 +248,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         config.legacy_source_version()?,
     );
     dump.objects = names.to_vec();
-    let sink = Arc::new(ObjectSink::new(root)?);
+    let sink = Arc::new(ObjectSink::new(root.clone())?);
     let report = dump_config_with(
         &dump,
         DumpHooks {
@@ -249,6 +261,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         },
     )?;
     report.ensure_selected_complete()?;
+    require_empty_object_output(&root)?;
     sink.publish()
 }
 
