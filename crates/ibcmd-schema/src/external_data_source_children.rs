@@ -15,6 +15,8 @@ pub const DIMENSION_TABLE_COLLECTION: &str = "DimensionTables";
 
 /// Designer tags and qualified names used by the reversible child codec.
 pub const FIELD_KIND: &str = "Field";
+pub const DIMENSION_KIND: &str = "Dimension";
+pub const RESOURCE_KIND: &str = "Resource";
 pub const FORM_KIND: &str = "Form";
 pub const TEMPLATE_KIND: &str = "Template";
 pub const XML_PROPERTIES: &str = "Properties";
@@ -23,6 +25,11 @@ pub const XML_TYPE_NAME: &str = "Type";
 pub const XML_TYPE_ATTRIBUTE: &str = "type";
 pub const XML_SCHEMA_INSTANCE_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 pub const XML_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
+
+/// Inline EDS member wrappers around the shared attribute body.
+pub const INLINE_FIELD_RECORD_CODE: i64 = 1;
+pub const INLINE_DIMENSION_RECORD_CODE: i64 = 27;
+pub const INLINE_RESOURCE_RECORD_CODE: i64 = 0;
 
 pub const CUBE_BODY_ARITY: usize = 27;
 pub const TABLE_BODY_ARITY: usize = 52;

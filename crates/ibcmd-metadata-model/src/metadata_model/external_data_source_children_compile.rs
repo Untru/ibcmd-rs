@@ -149,7 +149,7 @@ fn inline_field(context: &DescriptorContext, field: &Element) -> Result<Brace> {
         .ok_or_else(|| anyhow!("EDS Field has no Properties"))?;
     Ok(brace_list![
         brace_list![
-            Brace::num(1),
+            Brace::num(schema::INLINE_FIELD_RECORD_CODE),
             attribute_body(&id, props, context)?,
             string_prop(props, "NameInDataSource"),
             bool_prop(props, "ReadOnly")?,
@@ -329,7 +329,147 @@ pub(super) fn compile_table(
         refs.push(metadata_ref(&entry.text, context)?);
     }
     body[schema::TABLE_BASED_ON_SLOT] = Brace::List(refs);
-    let collections = owner_collections(&obj, full)?;
+    finish_descriptor(
+        &obj,
+        schema::TABLE_KIND,
+        body,
+        owner_collections(&obj, full)?,
+        original,
+    )
+}
+
+fn inline_identity(obj: &Obj<'_>, full: &str, child: &Element) -> Result<String> {
+    let id = identity(
+        child
+            .attr("uuid")
+            .ok_or_else(|| anyhow!("EDS member has no identity"))?,
+    )?;
+    let name = child
+        .path(&[schema::XML_PROPERTIES, "Name"])
+        .ok_or_else(|| anyhow!("EDS member has no name"))?;
+    let nested = format!("{full}.{}.{}", child.name, name.text);
+    ensure!(
+        obj.cx.index.children.get(&nested).map(String::as_str) == Some(id.as_str()),
+        "EDS inline member identity differs from source graph: {nested}"
+    );
+    Ok(id)
+}
+
+fn cube_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
+    let mut forms = Vec::new();
+    let mut templates = Vec::new();
+    let mut tables = Vec::new();
+    let mut dimensions = Vec::new();
+    let mut resources = Vec::new();
+    let mut seen = BTreeSet::new();
+    for child in &obj
+        .xml
+        .child_objects()
+        .ok_or_else(|| anyhow!("EDS Cube has no ChildObjects"))?
+        .children
+    {
+        match child.name.as_str() {
+            schema::FORM_KIND | schema::TEMPLATE_KIND | schema::DIMENSION_TABLE_KIND => {
+                let id = named_member(obj.cx, full, &child.name, &child.text)?;
+                ensure!(
+                    seen.insert(id.as_atom().expect("named member UUID").to_owned()),
+                    "duplicate EDS named child identity"
+                );
+                match child.name.as_str() {
+                    schema::FORM_KIND => forms.push(id),
+                    schema::TEMPLATE_KIND => templates.push(id),
+                    _ => tables.push(id),
+                }
+            }
+            schema::DIMENSION_KIND | schema::RESOURCE_KIND => {
+                let id = inline_identity(obj, full, child)?;
+                ensure!(seen.insert(id.clone()), "duplicate EDS inline identity");
+                let props = child
+                    .child(schema::XML_PROPERTIES)
+                    .ok_or_else(|| anyhow!("EDS inline member has no Properties"))?;
+                let body = attribute_body(&id, props, obj.cx)?;
+                if child.name == schema::DIMENSION_KIND {
+                    dimensions.push(brace_list![
+                        brace_list![Brace::num(schema::INLINE_DIMENSION_RECORD_CODE), body],
+                        Brace::num(0)
+                    ]);
+                } else {
+                    resources.push(brace_list![
+                        brace_list![
+                            Brace::num(schema::INLINE_RESOURCE_RECORD_CODE),
+                            body,
+                            string_prop(props, "NameInDataSource")
+                        ],
+                        Brace::num(0)
+                    ]);
+                }
+            }
+            other => bail!("unrepresented EDS Cube child {other}"),
+        }
+    }
+    Ok(vec![
+        collection(schema::CUBE_FORMS_COLLECTION, forms),
+        collection(schema::TEMPLATES_COLLECTION, templates),
+        collection(schema::CUBE_COMMANDS_COLLECTION, vec![]),
+        collection(schema::CUBE_DIMENSION_TABLES_COLLECTION, tables),
+        collection(schema::CUBE_INLINE_DIMENSIONS_COLLECTION, dimensions),
+        collection(schema::CUBE_INLINE_RESOURCES_COLLECTION, resources),
+    ])
+}
+
+pub(super) fn compile_cube(
+    object: &ObjectXml<'_>,
+    original: &[u8],
+    context: &DescriptorContext,
+) -> Result<Brace> {
+    let full = logical_name(object, context)?;
+    ensure!(
+        full.starts_with(ibcmd_schema::external_data_source::FULL_NAME_PREFIX)
+            && full.split('.').count() == 4,
+        "invalid external-source Cube owner"
+    );
+    let obj = Obj::new(object, context)?;
+    let mut body = complete_body(&obj, schema::CUBE_KIND)?;
+    body[schema::CUBE_NAME_IN_DATA_SOURCE_SLOT] = string_prop(obj.props, "NameInDataSource");
+    body[schema::CUBE_USE_STANDARD_COMMANDS_SLOT] = obj.flag("UseStandardCommands")?;
+    body[schema::CUBE_INCLUDE_HELP_IN_CONTENTS_SLOT] = obj.flag("IncludeHelpInContents")?;
+    body[schema::CUBE_DEFAULT_RECORD_FORM_SLOT] =
+        Brace::uuid(&form_uuid(obj.text("DefaultRecordForm"), context)?);
+    body[schema::CUBE_DEFAULT_LIST_FORM_SLOT] =
+        Brace::uuid(&form_uuid(obj.text("DefaultListForm"), context)?);
+    for (slot, name) in [
+        (schema::CUBE_RECORD_PRESENTATION_SLOT, "RecordPresentation"),
+        (
+            schema::CUBE_EXTENDED_RECORD_PRESENTATION_SLOT,
+            "ExtendedRecordPresentation",
+        ),
+        (schema::CUBE_LIST_PRESENTATION_SLOT, "ListPresentation"),
+        (
+            schema::CUBE_EXTENDED_LIST_PRESENTATION_SLOT,
+            "ExtendedListPresentation",
+        ),
+        (schema::CUBE_EXPLANATION_SLOT, "Explanation"),
+    ] {
+        body[slot] = obj.loc(name);
+    }
+    body[schema::CUBE_CHARACTERISTICS_SLOT] = obj.characteristics()?;
+    finish_descriptor(
+        &obj,
+        schema::CUBE_KIND,
+        body,
+        cube_collections(&obj, full)?,
+        original,
+    )
+}
+
+fn finish_descriptor(
+    obj: &Obj<'_>,
+    kind: &str,
+    body: Vec<Brace>,
+    collections: Vec<Brace>,
+    original: &[u8],
+) -> Result<Brace> {
+    let context = obj.cx;
     let mut row = vec![
         Brace::num(1),
         Brace::List(body),
@@ -343,10 +483,7 @@ pub(super) fn compile_table(
         version: context.version.clone(),
         compat: compatibility(context),
     };
-    let rendered = write_document(
-        &decode_row(schema::TABLE_KIND, &row, &export)?,
-        &context.version,
-    );
+    let rendered = write_document(&decode_row(kind, &row, &export)?, &context.version);
     verify_roundtrip(original, rendered.as_bytes())?;
     Ok(row)
 }
@@ -453,7 +590,7 @@ fn verify_roundtrip(original: &[u8], rendered: &[u8]) -> Result<()> {
     let result = signature(result.root(), &Namespaces::new())?;
     ensure!(
         source == result,
-        "EDS Table source contains a property, identity, or child not represented by the native descriptor"
+        "EDS child source contains a property, identity, or child not represented by the native descriptor"
     );
     Ok(())
 }
