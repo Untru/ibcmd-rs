@@ -5,6 +5,10 @@
 pub struct DefinedTypeLayout;
 
 impl DefinedTypeLayout {
+    /// The generated-type category in a DefinedType's descriptor.
+    pub const GENERATED_CATEGORY: &'static str = "DefinedType";
+    /// XML type member denoting a string primitive.
+    pub const STRING_MEMBER_TYPE: &'static str = "xs:string";
     pub const REVISION: &'static str = "0";
     pub const TYPE_ID: usize = 1;
     pub const VALUE_ID: usize = 2;

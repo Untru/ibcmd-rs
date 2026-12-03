@@ -63,16 +63,18 @@ impl NameIndex {
     /// sidecars: their names remain unbound instead of being looked up in
     /// an unrelated live tree.
     pub fn from_closed_config_index(index: &ConfigIndex) -> Self {
+        use ibcmd_schema::defined_type::DefinedTypeLayout;
+
         let mut result = Self::from_index_bindings(index);
         for generated in index.generated_types.values() {
-            if generated.category == "DefinedType"
+            if generated.category == DefinedTypeLayout::GENERATED_CATEGORY
                 && index
                     .type_definitions
                     .get(&generated.name)
                     .is_some_and(|definition| {
-                        definition
-                            .children_named("Type")
-                            .any(|member| member.text.trim() == "xs:string")
+                        definition.children_named("Type").any(|member| {
+                            member.text.trim() == DefinedTypeLayout::STRING_MEMBER_TYPE
+                        })
                     })
             {
                 result.insert_string_type(&generated.type_id);
