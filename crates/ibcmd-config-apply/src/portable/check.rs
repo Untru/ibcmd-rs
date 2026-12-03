@@ -139,6 +139,7 @@ struct RoleInventories {
     profile: BootstrapProfile,
     old_roles: OnceCell<ExistingRoleRightsInventory>,
     effective_roles: OnceCell<ExistingRoleRightsInventory>,
+    active_version_names: Option<BTreeSet<String>>,
 }
 
 impl RoleInventories {
@@ -147,7 +148,15 @@ impl RoleInventories {
             profile,
             old_roles: OnceCell::new(),
             effective_roles: OnceCell::new(),
+            active_version_names: None,
         }
+    }
+
+    fn with_active_versions(profile: BootstrapProfile, active: &VersionsRow) -> Result<Self> {
+        Ok(Self {
+            active_version_names: Some(version_entries(active)?.into_keys().collect()),
+            ..Self::new(profile)
+        })
     }
 
     fn role_inventory<'a>(
@@ -184,14 +193,25 @@ impl RoleInventories {
                 .validate_stored(owner, &before)
                 .context("active Role Rights preimage")?;
         } else {
-            // A newly declared Role has no active body by definition. Bind
-            // that absence to the complete old graph and the physical owner
-            // row, rather than treating a missing retained body as creation.
-            // This classifies the body only; the structural publication
-            // planner still owns admission of a new Role and its registry.
+            // A new or genuinely empty retained Role has no active optional
+            // body. Bind that absence to the complete old descriptor graph,
+            // physical owner row and the validated active version census.
+            // A versioned but physically missing body is an invalid preimage,
+            // not a valid empty role. Publication still requires the native
+            // membership/body lifecycle and associated security transition.
+            let active_names = self
+                .active_version_names
+                .as_ref()
+                .context("absent Role Rights body has no bound active version census")?;
+            let declared = old_inventory.contains_declared_role(owner)?;
             ensure!(
-                !old.contains(owner) && !old_inventory.contains_declared_role(owner)?,
-                "changed existing Role has no active Rights body"
+                old.contains(owner) == declared
+                    && active_names.contains(&owner.to_ascii_lowercase()) == declared,
+                "Role owner membership, physical row and active version census disagree"
+            );
+            ensure!(
+                !active_names.contains(&name.to_ascii_lowercase()),
+                "active Role Rights version has no physical body"
             );
         }
         self.role_inventory(effective, &self.effective_roles)?
@@ -285,7 +305,7 @@ pub(crate) fn validate_selected_role_bodies(
         .cloned()
         .collect();
     let effective = old.overlay(&pending, &removed);
-    let inventories = RoleInventories::new(profile);
+    let inventories = RoleInventories::with_active_versions(profile, active_versions)?;
     for name in names {
         let next = pending.stored(name);
         if next.is_none() {
@@ -445,7 +465,7 @@ pub(super) fn check_change_with_lifecycle(
         old,
         staged: pending,
         effective,
-        roles: RoleInventories::new(profile),
+        roles: RoleInventories::with_active_versions(profile, &active)?,
         templates: super::templates::TemplateAdmission::new(profile, &active, &staged)?,
     };
     let lifecycle = super::help_search::prove_asset_lifecycle(
