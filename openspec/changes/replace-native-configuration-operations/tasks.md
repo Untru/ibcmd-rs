@@ -241,6 +241,9 @@ and `verify-change` / `review-change` to each integrated increment.
   MSSQL (#817): discard the complete prepared stage only, prove retained
   rows and no-op repeat on both profiles, reject unfinished state and
   unsupported scopes. [Design](design-portable-config-reset.md).
+  [Native and candidate evidence](evidence/native-config-reset-20261203.md):
+  18 native and 18 own cases, plus eight SQL refusal/rollback readbacks;
+  reviewed physical-part-length admission is being reverified independently.
 - [ ] 7a. Complete native File locale creation/roundtrip. The explicit
   `en_US_POSIX` initializer now passes the two-profile own creation tests.
   Actual physical `en_US` initialization and the full associated index
