@@ -31,7 +31,7 @@ use crate::{
             admit_pair, bound_history_markers, effective, help_props_alias, history_steps,
             project_history, require_changed_help_version,
         },
-        help_props, help_search,
+        eds_files, help_props, help_search,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, logical_stored_row,
@@ -366,6 +366,7 @@ struct HelpInputs {
 struct InputSelection<'a> {
     params: BTreeSet<String>,
     include_mobile: bool,
+    include_eds: bool,
     history_names: &'a BTreeSet<String>,
 }
 
@@ -380,6 +381,7 @@ fn read_inputs(
     let InputSelection {
         params: selected_params,
         include_mobile,
+        include_eds,
         history_names,
     } = selection;
     let mut selected = descriptor_names(active_versions, staged_versions)?;
@@ -397,6 +399,12 @@ fn read_inputs(
         );
     }
     let mut selected_files = help_search::master_file_names(&active, profile)?;
+    if include_eds {
+        selected_files.extend(eds_files::owner_file_names(
+            &active,
+            &effective(&active, &staged),
+        )?);
+    }
     if include_mobile {
         selected_files.insert(MOBILE_VERSIONS.to_owned());
     }
@@ -495,6 +503,7 @@ pub(super) fn plan(
         InputSelection {
             params: epoch_names(),
             include_mobile: false,
+            include_eds: true,
             history_names: &BTreeSet::new(),
         },
     )?;
@@ -542,6 +551,20 @@ pub(super) fn plan(
             source_parts("Files", &snapshot.files, &service.name)?,
             service.bytes,
             false,
+        )?);
+    }
+    for service in eds_files::plan(
+        &snapshot.active,
+        &effective(&snapshot.active, &snapshot.staged),
+        &snapshot.files,
+        active_versions,
+        staged_versions,
+    )? {
+        publication.rewrites.push(LogicalServiceRewrite::new(
+            LogicalServiceTable::Files,
+            service.before,
+            service.bytes,
+            service.set_creation,
         )?);
     }
     publication.master_reconciled = true;
@@ -615,6 +638,7 @@ fn read_projected_history(
         InputSelection {
             params: selected_params,
             include_mobile: true,
+            include_eds: false,
             history_names: &history_names,
         },
     )?;
@@ -947,6 +971,7 @@ pub(super) fn plan_first_dynamic(
         InputSelection {
             params: BTreeSet::from([rows::HELP_PROPS.to_owned()]),
             include_mobile: true,
+            include_eds: false,
             history_names: &BTreeSet::new(),
         },
     )?;

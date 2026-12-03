@@ -66,7 +66,7 @@ impl<'a> Rows<'a> {
             })
     }
 
-    fn complete_content(&self, name: &str) -> Result<Option<Vec<u8>>> {
+    pub(super) fn complete_content(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.stored(name)
             .map(|bytes| {
                 ibcmd_restructure::configuration_service::inflate_complete_row(&bytes)

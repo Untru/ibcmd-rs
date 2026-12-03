@@ -1,0 +1,482 @@
+//! Existing ExternalDataSource Files publication. Native import regenerates
+//! hidden DimensionTable field identities; exclusive apply then refreshes
+//! only the affected root's EDB header and its generation-local owner vector.
+//! A root Comment by itself does neither. Stored Config descriptors retain
+//! the actual new identities, not a normalized projection.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_metadata_model::metadata_model::{
+    brace::parse_row_strict,
+    external_data_source_children::{
+        BoundChild, bound_children, dimension_builtin_regeneration,
+        dimension_table_builtin_field_ids,
+    },
+    root::export::configuration_service_facts,
+};
+use ibcmd_restructure::{
+    configuration_service::{inflate_complete_row, parse_root_plain},
+    schema::{external_data_source_child_layout as child, external_data_source_layout as layout},
+    service_cache::configuration_rows,
+};
+use ibcmd_restructure_engine::restructure::external_source_vector::{
+    decode_owner_vector, encode_owner_vector,
+};
+use uuid::Uuid;
+
+use super::check::Rows;
+use crate::{
+    mssql_config_apply::versions::VersionsRow,
+    snapshot::{StoredRow, StoredTimestamp, logical_stored_row},
+};
+
+fn read_descriptor(rows: &Rows<'_>, id: &str) -> Result<Vec<u8>> {
+    rows.complete_content(id)?
+        .with_context(|| format!("missing stored EDS descriptor {id}"))
+}
+
+fn root_ids(rows: &Rows<'_>) -> Result<Vec<String>> {
+    let root = parse_root_plain(&read_descriptor(rows, configuration_rows::ROOT)?)?;
+    let descriptor = parse_row_strict(&read_descriptor(rows, &root.configuration_uuid)?)?;
+    let facts = configuration_service_facts(&descriptor)?;
+    ensure!(
+        facts.uuid == root.configuration_uuid,
+        "EDS configuration root identity differs"
+    );
+    let mut roots = Vec::new();
+    for (kind, ids) in facts.children {
+        if kind == layout::KIND {
+            roots.extend(ids);
+        }
+    }
+    roots.sort();
+    Ok(roots)
+}
+
+fn owner_file(owner: Uuid) -> String {
+    format!("{}{owner}_{}", layout::FILE_OWNER_PREFIX, Uuid::nil())
+}
+
+/// Selected service names for SQL readers. Even absent expected rows are
+/// bound under the executor's publication lock.
+pub(crate) fn owner_file_names(
+    active: &[StoredRow],
+    effective: &[StoredRow],
+) -> Result<BTreeSet<String>> {
+    let mut roots = root_ids(&Rows::new(active))?;
+    roots.extend(root_ids(&Rows::new(effective))?);
+    let mut result = BTreeSet::new();
+    if !roots.is_empty() {
+        result.insert(layout::FILE_OWNER_VECTOR.to_owned());
+    }
+    for root in roots {
+        result.insert(owner_file(Uuid::parse_str(&root)?));
+    }
+    Ok(result)
+}
+
+fn graph(rows: &Rows<'_>, roots: &[String]) -> Result<BTreeMap<String, BoundChild>> {
+    Ok(bound_children(roots, |id| read_descriptor(rows, id))?
+        .into_iter()
+        .map(|node| (node.id.clone(), node))
+        .collect())
+}
+
+fn hidden_identities(
+    rows: &Rows<'_>,
+    graph: &BTreeMap<String, BoundChild>,
+) -> Result<BTreeSet<Uuid>> {
+    let descriptor_ids: BTreeSet<_> = rows
+        .names()
+        .filter_map(|name| Uuid::parse_str(name).ok())
+        .collect();
+    let mut all = BTreeSet::new();
+    for node in graph
+        .values()
+        .filter(|node| node.kind == child::DIMENSION_TABLE_KIND)
+    {
+        let bytes = read_descriptor(rows, &node.id)?;
+        for id in dimension_table_builtin_field_ids(std::str::from_utf8(&bytes)?)? {
+            let id = Uuid::parse_str(&id)?;
+            ensure!(
+                id.get_version_num() == 4 && !descriptor_ids.contains(&id) && all.insert(id),
+                "EDS hidden field identity is duplicated or collides with a descriptor"
+            );
+        }
+    }
+    Ok(all)
+}
+
+fn require_changed_version(active: &VersionsRow, staged: &VersionsRow, id: &str) -> Result<()> {
+    let version = |versions: &VersionsRow| -> Result<Uuid> {
+        let found = versions
+            .entries
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(id))
+            .map(|(_, version)| *version)
+            .collect::<Vec<_>>();
+        ensure!(
+            found.len() == 1 && !found[0].is_nil(),
+            "EDS changed descriptor has no unique nonnil version"
+        );
+        Ok(found[0])
+    };
+    ensure!(
+        version(active)? != version(staged)?,
+        "EDS changed descriptor reuses its old version"
+    );
+    Ok(())
+}
+
+fn changes(
+    active: &Rows<'_>,
+    effective: &Rows<'_>,
+    old: &VersionsRow,
+    new: &VersionsRow,
+) -> Result<(BTreeSet<Uuid>, BTreeSet<Uuid>)> {
+    let roots = root_ids(active)?;
+    let next_roots = root_ids(effective)?;
+    ensure!(
+        roots == next_roots,
+        "EDS root lifecycle requires its typed service transition"
+    );
+    if roots.is_empty() {
+        return Ok((BTreeSet::new(), BTreeSet::new()));
+    }
+    let before_graph = graph(active, &roots)?;
+    let after_graph = graph(effective, &next_roots)?;
+    ensure!(
+        before_graph == after_graph,
+        "EDS nested descriptor lifecycle requires its typed service transition"
+    );
+    let old_hidden = hidden_identities(active, &before_graph)?;
+    hidden_identities(effective, &after_graph)?;
+    let owners = roots
+        .iter()
+        .map(|id| Uuid::parse_str(id))
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+    let mut changed = BTreeSet::new();
+    for (id, kind, root) in roots.iter().map(|id| (id, layout::KIND, id)).chain(
+        before_graph
+            .values()
+            .map(|node| (&node.id, node.kind, &node.root)),
+    ) {
+        let before = read_descriptor(active, id)?;
+        let after = read_descriptor(effective, id)?;
+        if before == after {
+            continue;
+        }
+        let before = parse_row_strict(&before)?;
+        let after = parse_row_strict(&after)?;
+        if before == after {
+            continue;
+        }
+        if kind == child::DIMENSION_TABLE_KIND
+            && dimension_builtin_regeneration(&before, &after, id)?
+        {
+            require_changed_version(old, new, id)?;
+            let raw = read_descriptor(effective, id)?;
+            for hidden in dimension_table_builtin_field_ids(std::str::from_utf8(&raw)?)? {
+                ensure!(
+                    !old_hidden.contains(&Uuid::parse_str(&hidden)?),
+                    "regenerated EDS hidden field reuses a different old identity"
+                );
+            }
+            changed.insert(Uuid::parse_str(root)?);
+        } else {
+            // A retained descriptor's exact display-only changes are already
+            // covered by the generic registry transition. Do not rewrite EDB
+            // for comment-only stages, and refuse unclassified EDS fields.
+            let mut display = BTreeMap::new();
+            ensure!(
+                super::display::compare(&before, &after, &mut display)?,
+                "EDS descriptor {id} needs its typed owner/registry/XDTO transition"
+            );
+        }
+    }
+    Ok((owners, changed))
+}
+
+pub(crate) struct Rewrite {
+    pub(crate) before: Vec<StoredRow>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) set_creation: bool,
+}
+
+fn complete_preimage(files: &[StoredRow], name: &str) -> Result<(Vec<StoredRow>, Vec<u8>)> {
+    let mut parts: Vec<_> = files
+        .iter()
+        .filter(|row| row.name.eq_ignore_ascii_case(name))
+        .cloned()
+        .collect();
+    parts.sort_by_key(|row| row.part);
+    let bytes = logical_stored_row("Files", &parts, name)?
+        .with_context(|| format!("missing EDS Files record {name}"))?;
+    let first = parts.first().context("empty EDS Files parts")?;
+    ensure!(
+        parts.iter().all(|part| part.name == first.name
+            && part.creation == first.creation
+            && part.modified == first.modified
+            && part.attributes == 0),
+        "unmeasured EDS Files part headers"
+    );
+    Ok((parts, bytes))
+}
+
+pub(crate) fn plan(
+    active: &[StoredRow],
+    effective: &[StoredRow],
+    files: &[StoredRow],
+    old: &VersionsRow,
+    new: &VersionsRow,
+) -> Result<Vec<Rewrite>> {
+    let (owners, changed) = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let generation = new.generation;
+    ensure!(
+        generation != old.generation,
+        "EDS changed owners reuse the active generation"
+    );
+    let (vector, old_bytes) = complete_preimage(files, layout::FILE_OWNER_VECTOR)?;
+    let previous = decode_owner_vector(&old_bytes)?;
+    ensure!(
+        previous.owners.is_subset(&owners),
+        "EDS previous vector contains an unbound owner"
+    );
+    let mut result = Vec::new();
+    for root in changed.iter().copied() {
+        let (before, bytes) = complete_preimage(files, &owner_file(root))?;
+        // Preserve the exact existing EDB payload and part boundaries: the
+        // native hidden-identity-only update changes neither its virtual
+        // table mapping nor serialized field values.
+        parse_row_strict(&inflate_complete_row(&bytes)?)?;
+        result.push(Rewrite {
+            before,
+            bytes,
+            set_creation: true,
+        });
+    }
+    result.push(Rewrite {
+        before: vector,
+        bytes: encode_owner_vector(&changed, generation)?,
+        set_creation: false,
+    });
+    Ok(result)
+}
+
+pub(super) fn publish(
+    files: &mut Vec<StoredRow>,
+    rewrites: Vec<Rewrite>,
+    now: &StoredTimestamp,
+) -> Result<()> {
+    for rewrite in rewrites {
+        let first = rewrite
+            .before
+            .first()
+            .context("EDS service preimage missing")?;
+        let name = &first.name;
+        let unchanged = rewrite
+            .before
+            .iter()
+            .flat_map(|row| &row.bytes)
+            .eq(rewrite.bytes.iter());
+        files.retain(|row| !row.name.eq_ignore_ascii_case(name));
+        if unchanged {
+            for mut row in rewrite.before {
+                if rewrite.set_creation {
+                    row.creation = now.clone();
+                }
+                row.modified = now.clone();
+                files.push(row);
+            }
+        } else {
+            let total = u64::try_from(rewrite.bytes.len())?;
+            for (part, bytes) in rewrite
+                .bytes
+                .chunks(super::CONFIG_ROW_PART_BYTES)
+                .enumerate()
+            {
+                let prior = rewrite.before.get(part).unwrap_or(first);
+                files.push(StoredRow {
+                    name: name.clone(),
+                    part: u32::try_from(part)?,
+                    creation: if rewrite.set_creation {
+                        now.clone()
+                    } else {
+                        prior.creation.clone()
+                    },
+                    modified: now.clone(),
+                    attributes: prior.attributes,
+                    data_size: total,
+                    bytes: bytes.to_vec(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor,
+        external_data_source_children::dimension_table_builtin_field_ids, xml::MetadataXml,
+    };
+    use ibcmd_restructure::names::deflate;
+    use std::{path::PathBuf, sync::Arc};
+
+    fn row(name: &str, bytes: Vec<u8>) -> StoredRow {
+        StoredRow {
+            name: name.into(),
+            part: 0,
+            creation: StoredTimestamp::File([1; 7]),
+            modified: StoredTimestamp::File([1; 7]),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn only_regenerated_dimension_owners_refresh_the_vector() {
+        let matrix =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/eds-matrix");
+        let anchor = PathBuf::from("eds-existing-clean-room");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-list-settings-server-state/seed");
+        let root_xml = std::fs::read_to_string(fixture.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "<Catalog>CorpusList</Catalog>",
+                "<ExternalDataSource>ВнешнийИсточникДанных1</ExternalDataSource>",
+            )
+            .replace("<Catalog>FilterProbe</Catalog>", "")
+            .replace("<Report>FilterProbeReport</Report>", "");
+        let configuration = anchor.join("Configuration.xml");
+        let names = [
+            ("root", "ExternalDataSources/ВнешнийИсточникДанных1.xml"),
+            (
+                "table",
+                "ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml",
+            ),
+            (
+                "cube",
+                "ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1.xml",
+            ),
+            (
+                "dimension",
+                "ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1/DimensionTables/ТаблицаИзмерения1.xml",
+            ),
+        ];
+        let mut source = vec![(configuration.clone(), Arc::new(root_xml.into_bytes()))];
+        for (stem, path) in names {
+            source.push((
+                anchor.join(path),
+                Arc::new(std::fs::read(matrix.join(format!("{stem}.xml"))).unwrap()),
+            ));
+        }
+        source.push((
+            anchor.join("Languages/Русский.xml"),
+            Arc::new(std::fs::read(fixture.join("Languages/Русский.xml")).unwrap()),
+        ));
+        let context = DescriptorContext::with_files(&anchor, "2.20", &source).unwrap();
+        let config =
+            compile_descriptor("Configuration", &configuration, &source[0].1, &context).unwrap();
+        let facts = configuration_service_facts(&parse_row_strict(&config).unwrap()).unwrap();
+        let mut active = vec![
+            row(&facts.uuid, deflate(&config).unwrap()),
+            row(
+                configuration_rows::ROOT,
+                deflate(format!("{{2,{},}}", facts.uuid).as_bytes()).unwrap(),
+            ),
+        ];
+        let mut root = String::new();
+        let mut dimension_id = String::new();
+        for (i, (stem, _)) in names.iter().enumerate() {
+            let xml = MetadataXml::parse(&source[i + 1].1).unwrap();
+            let id = xml.object().unwrap().attr("uuid").unwrap().to_owned();
+            if *stem == "root" {
+                root = id.clone();
+            }
+            if *stem == "dimension" {
+                dimension_id = id.clone();
+            }
+            let bytes = std::fs::read(matrix.join(format!("{stem}.txt"))).unwrap();
+            active.push(row(&id, deflate(&bytes).unwrap()));
+        }
+        let owner = Uuid::parse_str(&root).unwrap();
+        let generation = Uuid::new_v4();
+        let old = VersionsRow {
+            generation,
+            count: active.len() + 1,
+            entries: active
+                .iter()
+                .map(|r| (r.name.clone(), Uuid::new_v4()))
+                .collect(),
+        };
+        let mut next = old.clone();
+        next.generation = Uuid::new_v4();
+        let old_vector = encode_owner_vector(&BTreeSet::from([owner]), generation).unwrap();
+        let owner_bytes = deflate(layout::INITIAL_OWNER_STATE.as_bytes()).unwrap();
+        let files = vec![
+            row(layout::FILE_OWNER_VECTOR, old_vector),
+            row(&owner_file(owner), owner_bytes.clone()),
+            row("unrelated-service", vec![9, 8, 7]),
+        ];
+        assert!(
+            plan(&active, &active, &files, &old, &next)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut effective = active.clone();
+        let dimension = effective
+            .iter_mut()
+            .find(|r| r.name == dimension_id)
+            .unwrap();
+        let plain = inflate_complete_row(&dimension.bytes).unwrap();
+        let mut text = String::from_utf8(plain).unwrap();
+        for id in dimension_table_builtin_field_ids(&text).unwrap() {
+            text = text.replace(&id, &Uuid::new_v4().to_string());
+        }
+        dimension.bytes = deflate(text.as_bytes()).unwrap();
+        dimension.data_size = dimension.bytes.len() as u64;
+        assert!(
+            plan(&active, &effective, &files, &old, &next).is_err(),
+            "changed stored descriptor needs a fresh bound version"
+        );
+        next.entries
+            .iter_mut()
+            .find(|(name, _)| name == &dimension_id)
+            .unwrap()
+            .1 = Uuid::new_v4();
+        let updates = plan(&active, &effective, &files, &old, &next).unwrap();
+        assert_eq!(updates.len(), 2);
+        let mut after = files.clone();
+        let now = StoredTimestamp::File([2; 7]);
+        publish(&mut after, updates, &now).unwrap();
+        let state = after.iter().find(|r| r.name == owner_file(owner)).unwrap();
+        assert_eq!(state.bytes, owner_bytes);
+        assert_eq!(state.creation, now);
+        assert_eq!(state.modified, now);
+        let vector = after
+            .iter()
+            .find(|r| r.name == layout::FILE_OWNER_VECTOR)
+            .unwrap();
+        assert_eq!(
+            decode_owner_vector(&vector.bytes).unwrap().generation,
+            next.generation
+        );
+        assert_eq!(vector.creation, StoredTimestamp::File([1; 7]));
+        assert_eq!(vector.modified, now);
+        assert!(after.contains(&files[2]));
+        let mut corrupted = files.clone();
+        corrupted[0].bytes.pop();
+        corrupted[0].data_size -= 1;
+        assert!(plan(&active, &effective, &corrupted, &old, &next).is_err());
+        assert!(plan(&active, &effective, &files[0..1], &old, &next).is_err());
+    }
+}

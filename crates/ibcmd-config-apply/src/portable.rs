@@ -9,6 +9,7 @@ pub use check::check_change;
 mod change;
 pub(crate) mod display;
 pub(crate) mod dynamic_help;
+pub(crate) mod eds_files;
 pub(crate) mod help_props;
 pub(crate) mod help_search;
 mod structural;

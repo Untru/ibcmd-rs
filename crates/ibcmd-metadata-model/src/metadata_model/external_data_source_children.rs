@@ -8,7 +8,9 @@
 //! an unknown shape is refused instead of silently rewritten.
 
 use anyhow::{Result, anyhow, bail};
+pub use ibcmd_schema::external_data_source::KIND as ROOT_KIND;
 use ibcmd_schema::external_data_source_children as schema;
+pub use ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND;
 
 use super::attribute::{CHOICE_HISTORY_ON_INPUT, CREATE_ON_INPUT, FILL_CHECKING, QUICK_CHOICE};
 use super::brace::{Brace, parse_row};
@@ -1222,6 +1224,88 @@ fn dimension_table_builtin_field_ids_from_row(tree: &Brace) -> Result<[String; 2
     ])
 }
 
+/// Native XML import reissues the two hidden DimensionTable field identities.
+/// Admit only the exact, coherent replacement of both referenced identities;
+/// all other stored tokens (including the field bodies) must remain equal.
+/// This does not normalize the data published to Config.
+pub fn dimension_builtin_regeneration(before: &Brace, after: &Brace, owner: &str) -> Result<bool> {
+    use ibcmd_schema::extension_adoption::ExtensionHeaderLayout as HeaderLayout;
+
+    fn normalize(tree: &Brace, owner: &str) -> Result<(Brace, [uuid::Uuid; 2])> {
+        let row = Row::parse(tree, schema::DIMENSION_TABLE_KIND)?;
+        anyhow::ensure!(
+            row.header(schema::DIMENSION_TABLE_KIND)?.uuid == owner,
+            "DimensionTable identity differs from its bound row"
+        );
+        // Also validate the complete declared collection envelope.
+        row.items(schema::FIELDS_COLLECTION)?;
+        let identities = dimension_table_builtin_field_ids_from_row(tree)?;
+        let [member, parent] = identities.each_ref().map(|id| uuid::Uuid::parse_str(id));
+        let (member, parent) = (member?, parent?);
+        anyhow::ensure!(
+            member.get_version_num() == 4 && parent.get_version_num() == 4 && member != parent,
+            "invalid DimensionTable generated field identities"
+        );
+        let fields = &row.payload;
+        let member_ref = crate::brace_list![
+            Brace::num(0),
+            Brace::num(1),
+            super::types::metadata_ref_uuid(&identities[0])
+        ];
+        anyhow::ensure!(
+            fields.get(schema::DIMENSION_MEMBER_TYPED_REF_SLOT) == Some(&member_ref)
+                && fields.get(schema::DIMENSION_PARENT_FIELD_REF_SLOT)
+                    == Some(&Brace::uuid(&identities[1])),
+            "DimensionTable hidden field reference does not bind its field"
+        );
+        let mut normalized = tree.clone();
+        let payload = normalized.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        // Normalize only these four measured positions, not every matching UUID
+        // in the descriptor: an unexpected extra reference is a difference.
+        payload[schema::DIMENSION_MEMBER_TYPED_REF_SLOT] = crate::brace_list![
+            Brace::num(0),
+            Brace::num(1),
+            super::types::metadata_ref_uuid(&uuid::Uuid::nil().to_string())
+        ];
+        payload[schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::nil_uuid();
+        for (slot, name) in [
+            (
+                schema::DIMENSION_MEMBER_FIELD_SLOT,
+                schema::DIMENSION_MEMBER_BUILTIN_NAME,
+            ),
+            (
+                schema::DIMENSION_PARENT_FIELD_SLOT,
+                schema::DIMENSION_PARENT_BUILTIN_NAME,
+            ),
+        ] {
+            // This is the same typed field wrapper traversed by
+            // dimension_table_builtin_field_ids_from_row above.
+            let wrapper = payload[slot].as_list_mut().unwrap();
+            let field = wrapper[0].as_list_mut().unwrap();
+            let record = field[1].as_list_mut().unwrap();
+            let typed = record[1].as_list_mut().unwrap();
+            let header = typed[1].as_list_mut().unwrap();
+            anyhow::ensure!(
+                header[HeaderLayout::NAME].as_str() == Some(name),
+                "DimensionTable built-in field has wrong identity role"
+            );
+            let identity = header[HeaderLayout::IDENTITY].as_list_mut().unwrap();
+            anyhow::ensure!(
+                identity.len() == HeaderLayout::IDENTITY_FIELDS
+                    && identity[HeaderLayout::IDENTITY_VERSION].as_atom() == Some("1")
+                    && identity[HeaderLayout::IDENTITY_RESERVED].as_atom() == Some("0"),
+                "DimensionTable built-in identity envelope differs"
+            );
+            identity[HeaderLayout::IDENTITY_UUID] = Brace::nil_uuid();
+        }
+        Ok((normalized, [member, parent]))
+    }
+
+    let (first, old_ids) = normalize(before, owner)?;
+    let (second, new_ids) = normalize(after, owner)?;
+    Ok(first == second && old_ids.iter().all(|old| !new_ids.contains(old)))
+}
+
 /// Verify a stored DimensionTable against its exact projected Designer XML.
 /// Native XML import generates a new pair of hidden field UUIDs on each
 /// compilation. Reconstruct using only the two identities actually found in
@@ -1326,6 +1410,84 @@ pub fn dimension_table_refs(text: &str) -> Result<Vec<String>> {
         .iter()
         .map(|member| Ok(atom(member)?.to_string()))
         .collect()
+}
+
+/// One descriptor edge of the declared EDS graph. Inline fields are not
+/// independent rows. The root identity is carried through cube ownership so
+/// service publication cannot confuse a dimension table with another source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundChild {
+    pub root: String,
+    pub parent: String,
+    pub id: String,
+    pub kind: &'static str,
+}
+
+/// Bind the graph from declared roots rather than probing arbitrary UUID rows
+/// for coincidental body shapes. Every declared child must have its exact
+/// identity and kind, and nobody may share a descriptor between roots.
+pub fn bound_children(
+    roots: &[String],
+    read: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<BoundChild>> {
+    use std::collections::BTreeSet;
+
+    let mut seen = BTreeSet::new();
+    for root in roots {
+        let id = uuid::Uuid::parse_str(root)?;
+        anyhow::ensure!(
+            !id.is_nil() && seen.insert(id),
+            "duplicate or nil EDS root identity"
+        );
+    }
+    let mut result = Vec::new();
+    for root in roots {
+        let bytes = read(root)?;
+        let tree = super::brace::parse_row_strict(&bytes)?;
+        let names = super::external_data_source::names(&tree)?;
+        anyhow::ensure!(
+            names.uuid == *root,
+            "EDS root UUID differs from declared owner"
+        );
+        // Strict ownership census also checks the collection count before
+        // the dedicated root reader selects the table and cube collections.
+        super::export::names::owned_objects_strict(&tree)?;
+        let (cubes, tables) = root_children(std::str::from_utf8(&bytes)?)?;
+        let mut bind = |id: &str, kind: &'static str, parent: &str| -> Result<Vec<u8>> {
+            let uuid = uuid::Uuid::parse_str(id)?;
+            anyhow::ensure!(
+                !uuid.is_nil() && seen.insert(uuid),
+                "duplicate or nil EDS child identity"
+            );
+            let bytes = read(id)?;
+            let tree = super::brace::parse_row_strict(&bytes)?;
+            let row = Row::parse(&tree, kind)?;
+            anyhow::ensure!(
+                row.header(kind)?.uuid == id,
+                "EDS child UUID differs from declared owner"
+            );
+            // Force the complete strict collection parser even when an
+            // object has no dimensions or inline fields.
+            row.optional_items(schema::forms_collection(kind))?;
+            result.push(BoundChild {
+                root: root.clone(),
+                parent: parent.to_owned(),
+                id: id.to_owned(),
+                kind,
+            });
+            Ok(bytes)
+        };
+        for table in tables {
+            bind(&table, schema::TABLE_KIND, root)?;
+        }
+        for cube in cubes {
+            let bytes = bind(&cube, schema::CUBE_KIND, root)?;
+            for dimension in dimension_table_refs(std::str::from_utf8(&bytes)?)? {
+                bind(&dimension, schema::DIMENSION_TABLE_KIND, &cube)?;
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Recognise a child descriptor by its measured body layout. `None` is not an
@@ -1483,6 +1645,23 @@ mod tests {
                 "../../../../tests/fixtures/eds-matrix/dimension.txt"
             ))
             .unwrap();
+            let owner = Row::parse(&stored, schema::DIMENSION_TABLE_KIND)
+                .unwrap()
+                .header(schema::DIMENSION_TABLE_KIND)
+                .unwrap()
+                .uuid;
+            let first_tree = parse_row(&first).unwrap();
+            let second_tree = parse_row(&second).unwrap();
+            assert!(dimension_builtin_regeneration(&first_tree, &second_tree, &owner).unwrap());
+            assert!(!dimension_builtin_regeneration(&first_tree, &first_tree, &owner).unwrap());
+            let mut changed_property = second_tree.clone();
+            changed_property.as_list_mut().unwrap()[1]
+                .as_list_mut()
+                .unwrap()[schema::DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT] =
+                Brace::str("different source");
+            assert!(
+                !dimension_builtin_regeneration(&first_tree, &changed_property, &owner).unwrap()
+            );
             verify_dimension_table_native_projection(&dimension, &files[2].1, &context, &stored)
                 .unwrap();
             verify_dimension_table_native_projection(
@@ -1495,6 +1674,7 @@ mod tests {
             let mut corrupt = stored.clone();
             corrupt.as_list_mut().unwrap()[1].as_list_mut().unwrap()
                 [schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::nil_uuid();
+            assert!(dimension_builtin_regeneration(&first_tree, &corrupt, &owner).is_err());
             assert!(
                 verify_dimension_table_native_projection(
                     &dimension,

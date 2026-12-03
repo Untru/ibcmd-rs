@@ -72,7 +72,11 @@ fn header(items: &[Brace]) -> Result<Option<(&str, Pairs)>> {
     Ok(Some((owner, peers)))
 }
 
-fn compare(before: &Brace, after: &Brace, changed: &mut BTreeMap<String, Pairs>) -> Result<bool> {
+pub(super) fn compare(
+    before: &Brace,
+    after: &Brace,
+    changed: &mut BTreeMap<String, Pairs>,
+) -> Result<bool> {
     if before == after {
         return Ok(true);
     }

@@ -191,6 +191,14 @@ pub fn plan_change(
     output
         .active
         .retain(|row| !row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
+    let eds = super::eds_files::plan(
+        &source.active,
+        &output.active,
+        &source.files,
+        &active,
+        &staged,
+    )?;
+    super::eds_files::publish(&mut output.files, eds, now)?;
     let mut warnings = Vec::new();
     let files = Rows::new(&source.files);
     if let Some(mobile) = files.stored("MobileVersions.dat") {

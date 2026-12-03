@@ -826,6 +826,52 @@ pub(super) fn compare_descriptor(
         unlisted_as(&label, name, ObjectOp::Changed, verdict);
         return;
     };
+    if kind == crate::metadata_model::external_data_source_children::DIMENSION_TABLE_KIND {
+        use crate::metadata_model::{
+            brace::parse_row_strict, external_data_source_children::dimension_builtin_regeneration,
+        };
+        let regenerated = parse_row_strict(old).and_then(|before| {
+            let after = parse_row_strict(staged)?;
+            dimension_builtin_regeneration(&before, &after, name)
+        });
+        match regenerated {
+            Ok(true) => {
+                verdict.push_note(Note {
+                    object: label,
+                    file_name: name.to_owned(),
+                    property: String::new(),
+                    change:
+                        "only the native-generated DimensionTable hidden field identities changed"
+                            .into(),
+                    evidence: super::model::NoteEvidence::Other,
+                });
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                verdict.stats.unreadable += 1;
+                verdict.push_reason(reason(
+                    ReasonClass::Unknown,
+                    RuleId::RowUndecodable,
+                    &label,
+                    name,
+                    "",
+                    &format!("invalid DimensionTable hidden identity binding: {error:#}"),
+                ));
+                descriptor::unresolved(
+                    &ObjectRef {
+                        kind,
+                        name: &label,
+                        file_name: name,
+                        id: name,
+                    },
+                    ObjectOp::Changed,
+                    verdict,
+                );
+                return;
+            }
+        }
+    }
     let old_element = describe.describe_stored(kind, old);
     let new_element = describe.describe_staged(kind, staged);
     match (old_element, new_element) {

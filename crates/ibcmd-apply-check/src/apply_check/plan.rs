@@ -195,6 +195,42 @@ pub fn build(
         }
     }
 
+    // A cube's declared dimension tables are descriptor rows of their own.
+    // The generic top-level owned-object walk does not follow these edges.
+    // Bind the typed root/cube graph first, and never infer a kind from an
+    // unowned row whose bytes merely resemble a dimension table.
+    let eds_roots = owners
+        .iter()
+        .filter(|(_, kind)| {
+            *kind == crate::metadata_model::external_data_source_children::ROOT_KIND
+        })
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    match crate::metadata_model::external_data_source_children::bound_children(&eds_roots, |id| {
+        descriptors
+            .get(id)
+            .cloned()
+            .with_context(|| format!("missing EDS descriptor {id}"))
+    }) {
+        Ok(children) => {
+            for child in children {
+                if let Some(kind) = plan.kinds.get(&child.id) {
+                    if *kind != child.kind
+                        || !owned.iter().any(|(parent, kind, id)| {
+                            parent == &child.parent && *kind == child.kind && id == &child.id
+                        })
+                    {
+                        errors.push(format!("EDS child {} has another declared owner", child.id));
+                    }
+                } else {
+                    plan.kinds.insert(child.id.clone(), child.kind);
+                    owned.push((child.parent, child.kind, child.id));
+                }
+            }
+        }
+        Err(error) => errors.push(format!("the EDS owner graph: {error:#}")),
+    }
+
     // The names: every top-level row through its kind, then the owned rows
     // under their owners' names.
     let named = plan

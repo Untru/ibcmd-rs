@@ -33,6 +33,7 @@ pub mod create;
 pub mod entry;
 pub mod exec;
 pub mod extensions;
+pub mod external_source_vector;
 pub mod names;
 pub mod object;
 pub mod plan;

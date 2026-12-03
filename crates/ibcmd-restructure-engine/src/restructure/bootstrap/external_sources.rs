@@ -3,6 +3,9 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+use crate::restructure::external_source_vector::count_prefix;
+use crate::restructure::external_source_vector::encode_owner_vector;
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::schema::external_data_source_layout as layout;
 use uuid::Uuid;
@@ -15,35 +18,6 @@ pub(super) fn is_registry_file(name: &str) -> bool {
         || name
             .to_ascii_lowercase()
             .starts_with(&layout::FILE_OWNER_PREFIX.to_ascii_lowercase())
-}
-
-fn count_prefix(count: usize) -> Result<Vec<u8>> {
-    use layout::owner_vector as wire;
-    ensure!(
-        count != 0,
-        "empty external source vector has no registry file"
-    );
-    if count <= wire::SMALL_COUNT_MAX {
-        return Ok(vec![wire::SMALL_COUNT_BASE + u8::try_from(count)?]);
-    }
-    if let Ok(count) = u8::try_from(count) {
-        return Ok(vec![wire::BYTE_COUNT_TAG, count]);
-    }
-    if let Ok(count) = u16::try_from(count) {
-        let mut result = vec![wire::WORD_COUNT_TAG];
-        result.extend(count.to_le_bytes());
-        return Ok(result);
-    }
-    let count = u32::try_from(count)
-        .context("external source owner count exceeds the measured native dword representation")?;
-    let mut result = vec![wire::DWORD_COUNT_TAG];
-    result.extend(count.to_le_bytes());
-    Ok(result)
-}
-
-fn append_uuid(bytes: &mut Vec<u8>, value: Uuid) {
-    bytes.push(layout::owner_vector::UUID_TAG);
-    bytes.extend(value.to_bytes_le());
 }
 
 pub(super) fn plan(
@@ -71,13 +45,7 @@ pub(super) fn plan(
         !generation.is_nil(),
         "nil external source configuration generation"
     );
-    let mut vector = count_prefix(owners.len())?;
-    let tail_bytes = owners
-        .len()
-        .checked_mul(layout::owner_vector::UUID_TOKEN_LEN)
-        .and_then(|len| len.checked_add(layout::owner_vector::TRAILER_LEN))
-        .context("external source owner vector size overflow")?;
-    vector.try_reserve_exact(tail_bytes)?;
+    let vector = encode_owner_vector(&owners, generation)?;
     let owner_state = deflate(layout::INITIAL_OWNER_STATE.as_bytes())?;
     let mut files = Vec::new();
     files.try_reserve_exact(
@@ -87,17 +55,11 @@ pub(super) fn plan(
             .context("external source row count overflow")?,
     )?;
     for owner in owners {
-        // Uuid's ordering follows the canonical UUID string, not the native
-        // byte-swapped storage representation.
-        append_uuid(&mut vector, owner);
         files.push(ServiceRow {
             name: format!("{}{owner}_{}", layout::FILE_OWNER_PREFIX, Uuid::nil()),
             bytes: owner_state.clone(),
         });
     }
-    vector.push(layout::owner_vector::GENERATION_TAG);
-    append_uuid(&mut vector, generation);
-    vector.push(layout::owner_vector::END_TAG);
     files.push(ServiceRow {
         name: layout::FILE_OWNER_VECTOR.into(),
         bytes: vector,

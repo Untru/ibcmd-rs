@@ -17,8 +17,8 @@ export successfully on both builds. All native repeats are logical no-ops.
 
 | Case | Native import/apply | Own import/apply | Remaining defect |
 | --- | --- | --- | --- |
-| 27 root Comment | 0/0 | 0/0 | independently imported EDS owner vectors differ |
-| 85 root Comment | 0/0 | 0/0 | independently imported EDS owner vectors differ |
+| 27 root Comment | 0/0 | 0/0 | Different effective stages; see same-stage controls below |
+| 85 root Comment | 0/0 | 0/0 | Different effective stages; see same-stage controls below |
 | 27 extra Table Field | 0/0 | refusal/no apply | edited nested descriptor not compiled |
 | 85 extra Table Field | 0/0 | refusal/no apply | edited nested descriptor not compiled |
 
@@ -59,3 +59,96 @@ native applied files were rehashed unchanged. New acceptance must cover the
 same effective stage, unchanged/related-owner controls, owner-vector and EDB
 payloads, repeat/no-write refusal and all three backends; XML parity alone
 does not close this case.
+
+## Same-stage causal controls (both profiles)
+
+Restore each independently measured native applied File image. Import once,
+then freeze the staged `.1CD` and give exactly that preimage to the native
+executor and to the previously sealed candidate. All native applies and
+repeats succeed; complete native raw services and catalogue are unchanged on
+each repeat. The original stage and source hashes remain unchanged.
+
+| Frozen source stage | Native EDS Files effect on both profiles | Old candidate |
+| --- | --- | --- |
+| Full native XML import, root Comment | Three EDB owners: payload unchanged, Creation and Modified renewed; vector 225→71 bytes, Creation retained, Modified renewed | Refusal (three nested dimension descriptors had unknown kind) |
+| Own XML import, same root Comment | All EDB owner rows and vector exactly unchanged; root Comment and staged generation actually promoted | Success, correct EDS service effect |
+| Own unrelated Configuration Comment | All EDB owner rows and vector exactly unchanged | Success |
+| Own identical XML input, stage reuses active generation | All EDB owner rows and vector exactly unchanged | Refusal (same generation; separate defect) |
+
+The full-native stage regenerates the two hidden field identities in each of
+three declared DimensionTable rows, including their exact self-references.
+Their root owners are distinct. The effect on all other stored EDB payloads
+is zero. A subsequent additional native-only control on 8.3.27.2214 confirms:
+
+- own simultaneous Configuration and EDS root comments leave all EDB rows
+  byte-identical;
+- full native import of the *unchanged* public XML generates those same
+  three new hidden-field pairs and the same changed-owner vector;
+- a native standalone empty EDS root Comment (no dimensions) leaves all
+  EDB rows exactly unchanged.
+
+This isolates the hidden-field regeneration trigger from the visible root
+Comment and Configuration footer. The native extra-field controls also
+change the Registry and XDTO SI streams as well as that EDB owner payload;
+they require a different, typed structural cache transition. The standalone
+own XML-import probe refused before apply (unrepresented Configuration XML);
+it is not counted as a successful fourth causal control.
+
+Immutable same-stage manifest SHA256:
+
+- 8.3.27.2214 `a278d65d9bf8b6f1487f070dcee203cf642a3437bed8aadcf75bf4abfbe99f4b`
+- 8.5.1.1529 `331e9850878d53205cfcd423a557a7958dbb8da74a707be1b567c8627f72ef96`
+- 8.3.27.2214 additional three-control completed prefix
+  `08732d0437b02b3df9ab011b180570fecab0ff4aa697b7ada0297d3feb266029`
+
+The second profile's extra causal controls were not run under the lab disk
+reserve. These are measured native and failing-first results, not acceptance
+of a new candidate binary.
+
+## First corrected planner checkpoint
+
+The existing-publication planner now follows the declared root/table/cube/
+DimensionTable ownership graph and admits only coherent replacement of both
+hidden field identities at their four measured wire positions. It requires
+fresh unique descriptor versions and rejects duplicates, old-identity reuse,
+other raw differences, and a malformed owner-vector preimage. Root Comment
+does not renew EDB headers. The `Files` update retains exact existing EDB
+payloads and physical parts for this hidden-identity-only class, renews both
+owner timestamps, and rewrites only the affected roots in the canonical
+owner vector using the already staged generation. Vector Creation is
+retained. Other descriptor changes needing owner/Registry/XDTO projection
+are refused by this increment.
+
+An isolated read-only planner replay consumed the eight exact frozen stage
+and native postimage receipts above. It set the planner clock to the
+recorded native vector Modified only for comparison (not for execution).
+Both native-full stages planned four physical EDS rewrites; all six other
+stages planned zero. All eight resulting complete EDB rows and vector
+matched the corresponding native physical records, including names, part
+numbers, attributes, size, payload, Creation and Modified. The shared
+apply checker also returned a conclusive in-place verdict for all six
+nonidentical stages, including the previously refused native-full stages.
+The temporary replay read immutable saved snapshots, not a live infobase;
+it made no database changes. This is planner proof, not a new live CLI run.
+
+Permanent clean-room tests cover exact hidden-pair regeneration and changed
+hierarchy/broken-reference rejection, version binding, owner-vector framing,
+missing/malformed service preimages, and preserved unrelated Files. The
+shared planner is used by exclusive File/PostgreSQL and the ordinary MSSQL
+service rewrite path; the latter binds selected complete physical preimages
+under the existing transaction and recovery machinery. A live SQL replay,
+exact 8.5 MSSQL limited-scope admission and structural EDS field changes
+remain to be measured/implemented. No claim of general EDS lifecycle or
+external connection execution is made.
+
+Focused verification at the checkpoint (exact pinned public fixture checkout):
+
+- `cargo test --locked -p ibcmd-config-apply --lib`: 318 passed, 13
+  pre-existing ignored, no failures.
+- `cargo test --locked -p ibcmd-apply-check --lib`: 130 passed, 6
+  pre-existing ignored, no failures.
+- `cargo test --locked -p ibcmd-metadata-model --lib`: 107 passed.
+- `cargo test --locked -p ibcmd-restructure-engine --lib external_source`:
+  3 passed (including native owner-vector count boundaries and decoder).
+- Physical-adapter policy guard: passed. Only two new empty file records
+  were added to the baseline (both measured zero policy occurrences).
