@@ -131,6 +131,9 @@ and `verify-change` / `review-change` to each integrated increment.
   Information-register subset: [initial information registers](evidence/initial-information-registers-20261203.md),
   eighteen exact native planner and own File execution proofs; SQL backend,
   full source cycle and complete-family acceptance remain open.
+  Empty ExternalDataSource subset: [initial external-data-source](evidence/initial-external-data-source-20261203.md),
+  eight exact native planner proofs (no external connection); nonempty source,
+  actual backend execution and whole lifecycle remain open.
 - [ ] 6b1. Implement first publication of configuration-generated
   application records, starting with measured empty and ordered nonempty
   enumerations. Bind them to the shared typed table definitions and all
