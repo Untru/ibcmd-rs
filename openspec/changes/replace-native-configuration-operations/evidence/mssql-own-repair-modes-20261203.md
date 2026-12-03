@@ -104,3 +104,23 @@ Receipts:
 All disposable test databases, including the failed setup copy, were
 verified and dropped after their final snapshots. The raw witnesses are
 retained outside the repository.
+
+## Genuine persisted Status 500 refusal
+
+The same sealed candidate was run on one independently restored genuine
+native Status 500 preimage per supported profile. Every mode was measured
+against the exact frozen native refusal oracle. Default, `--commit`,
+`--rollback`, and `--fix-metadata` each returned -1; each same-mode repeat
+returned -1, and own `config check --force` returned -1. Full physical
+service rows and the complete normalized catalogue were exactly unchanged
+after every invocation. The 341 / 358 pending NG relations and native
+commit marker remain; no unmeasured recovery transition is inferred. Both
+disposable databases were verified and dropped.
+
+Receipts: 8.3.27.2214
+`3befec4e1062dff51de3f1a8c14de8df3fe4c0eef0376a7dc72ce644fa7f31ba`,
+8.5.1.1529
+`c92f6d13153a3798b78c5b4c87877e642232be00a3f64104ebcf6df1cbc51650`.
+Together 8/8 refusal cases, 8/8 repeat refusals and 2/2 check refusals,
+with exact raw preimages preserved. This covers the measured Status 500
+class only, not an independently persisted Status 400 or other save state.
