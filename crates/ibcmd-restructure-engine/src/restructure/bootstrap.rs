@@ -355,6 +355,7 @@ pub fn plan_with_clock(
     let mut filter_owners = Vec::new();
     let mut command_group_owners = Vec::new();
     let mut common_command_owners = Vec::new();
+    let mut owned_command_owners = Vec::new();
     let mut physical_objects = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
@@ -447,7 +448,7 @@ pub fn plan_with_clock(
                             "information register identity differs from staged owner"
                         );
                         records.extend(register.records(&mut classes, &uuid)?);
-                        common_command_owners.extend(register.commands.iter().cloned());
+                        owned_command_owners.extend(register.commands.iter().cloned());
                         information_registers.push(register);
                         continue;
                     }
@@ -912,7 +913,12 @@ pub fn plan_with_clock(
         );
     }
     forms::add(&mut service, &common_forms, &root_collections)?;
-    command_groups::add(&mut service, &command_group_owners, &common_command_owners)?;
+    command_groups::add(
+        &mut service,
+        &command_group_owners,
+        &common_command_owners,
+        &owned_command_owners,
+    )?;
     owned.add_service(
         &mut service,
         physical_objects.iter().map(|(_, facts, _)| facts),
@@ -958,6 +964,11 @@ pub fn plan_with_clock(
                 .iter()
                 .map(|(_, facts, _)| facts.uuid.as_str())
                 .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+                .chain(
+                    information_registers
+                        .iter()
+                        .map(|item| item.header.uuid.as_str()),
+                )
                 .collect(),
             exchange_owners: &exchange_plans
                 .iter()

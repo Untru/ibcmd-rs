@@ -25,6 +25,7 @@ use crate::{
             help_props::Entry as HelpEntry,
             names_tables::{Entry as NameEntry, NamesTables, TableRef},
             order::iteration_order,
+            owner_map::Entry as OwnerEntry,
             registry::initial_class,
             root::{Collection, kind_of_class},
             synonyms::Synonyms,
@@ -323,6 +324,12 @@ impl InformationRegister {
             "indexed information register common-attribute layout is not independently measured"
         );
         Ok(())
+    }
+    pub(super) fn recorder_owner(&self, created: &[Created]) -> Result<Option<OwnerEntry>> {
+        Ok(self.recorder(created)?.map(|doc| OwnerEntry {
+            object: self.header.uuid.clone(),
+            owners: vec![doc.uuid.clone()],
+        }))
     }
     pub(super) fn allocation_count(&self) -> Option<usize> {
         1usize

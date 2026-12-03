@@ -29,22 +29,31 @@ impl OwnerMap {
     /// Initial catalog-owner map. The register/composite-type sections are empty;
     /// native first-apply probes on both supported profiles establish this order.
     pub fn initial_catalogs(entries: Vec<Entry>) -> Result<Self> {
-        let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
-        let ordered = order
-            .into_iter()
-            .map(|key| {
-                entries
-                    .iter()
-                    .find(|entry| entry.object == key)
-                    .expect("input key")
-                    .clone()
-            })
-            .collect::<Vec<_>>();
+        Self::initial_relations(Vec::new(), entries)
+    }
+
+    /// Register recorder ownership precedes catalog ownership. Independent
+    /// registers do not contribute an entry.
+    pub fn initial_relations(registers: Vec<Entry>, catalogs: Vec<Entry>) -> Result<Self> {
+        fn ordered(entries: &[Entry]) -> Result<Vec<Brace>> {
+            let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
+            let values = order
+                .into_iter()
+                .map(|key| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.object == key)
+                        .expect("input key")
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            Ok(OwnerMap::render_flat(&values))
+        }
         Ok(Self {
             sections: vec![
+                ordered(&registers)?,
                 vec![Brace::num(0)],
-                vec![Brace::num(0)],
-                Self::render_flat(&ordered),
+                ordered(&catalogs)?,
             ],
         })
     }

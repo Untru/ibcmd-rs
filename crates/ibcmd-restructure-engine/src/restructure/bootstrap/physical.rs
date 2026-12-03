@@ -1182,9 +1182,16 @@ pub(super) fn build(
             .collect(),
     };
     service.insert(rows::TYPE_INDEX, index.render());
+    let register_owners = information_registers
+        .iter()
+        .map(|register| register.recorder_owner(&created))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     service.insert(
         rows::OWNER_MAP,
-        OwnerMap::initial_catalogs(owner_entries)?.render(),
+        OwnerMap::initial_relations(register_owners, owner_entries)?.render(),
     );
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
