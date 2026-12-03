@@ -56,6 +56,13 @@ impl StructuralGate for ApplyCheckGate<'_> {
             });
             verdict.needs_restructuring = !verdict.reasons.is_empty();
         }
+        if let Some(root) = input.accepted_default_role_root {
+            verdict.reasons.retain(|reason| {
+                !reason.file_name.eq_ignore_ascii_case(root)
+                    || !crate::portable::default_role_reason(reason)
+            });
+            verdict.needs_restructuring = !verdict.reasons.is_empty();
+        }
         Ok(gate_verdict(verdict, input.consumed_rows))
     }
 }

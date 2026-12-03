@@ -18,6 +18,54 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
+/// Native user/security relation identities and their ordered core columns
+/// from the two exact File controls. Names are lowered at SQL boundaries.
+pub(crate) const ROLE_SECURITY_RELATIONS: [(&str, &[&str]); 4] = [
+    (
+        "v8users",
+        &[
+            "id", "name", "descr", "osname", "changed", "rolesid", "show", "data", "eauth",
+            "admrole", "ussprh", "email",
+        ],
+    ),
+    ("v8userpwdplcs", &["name", "data"]),
+    ("v8usersmatkeys", &["id", "providersh", "matkeysh", "data"]),
+    (
+        "_usersworkhistory",
+        &[
+            "_id",
+            "_userid",
+            "_url",
+            "_date",
+            "_urlhash",
+            "_ecsactivity",
+        ],
+    ),
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct RoleSecurityCensus {
+    counts: [u64; ROLE_SECURITY_RELATIONS.len()],
+}
+impl RoleSecurityCensus {
+    /// The readers must verify actual relation identities and definitions
+    /// under their backend lock; a missing table never reads as zero.
+    pub(crate) fn read(mut read: impl FnMut(&str, &[&str]) -> Result<u64>) -> Result<Self> {
+        let mut counts = [0; ROLE_SECURITY_RELATIONS.len()];
+        for (index, (table, columns)) in ROLE_SECURITY_RELATIONS.iter().enumerate() {
+            counts[index] = read(table, columns)?;
+        }
+        Ok(Self { counts })
+    }
+    pub(crate) fn require_empty(&self) -> Result<()> {
+        ensure!(
+            self.counts.iter().all(|count| *count == 0),
+            "Role lifecycle requires the separate assigned-user security transition"
+        );
+        Ok(())
+    }
+}
+
 /// Backend readers construct these facts under the physical publication lock.
 /// They cannot be supplied or altered by external callers.
 #[derive(Clone, Debug)]
@@ -26,6 +74,7 @@ pub(crate) struct StructuralFacts {
     binding: String,
     predefined_tables: BTreeSet<String>,
     extensions: ExtensionInputs,
+    role_security: Option<RoleSecurityCensus>,
     names_version: Uuid,
 }
 impl StructuralFacts {
@@ -41,8 +90,24 @@ impl StructuralFacts {
             binding,
             predefined_tables,
             extensions,
+            role_security: None,
             names_version: Uuid::new_v4(),
         })
+    }
+    pub(crate) fn with_role_security(mut self, role_security: RoleSecurityCensus) -> Self {
+        self.role_security = Some(role_security);
+        self
+    }
+    pub(super) fn require_role_lifecycle_scope(
+        &self,
+        source: &ConfigurationSnapshot,
+        binding: &str,
+    ) -> Result<()> {
+        self.require_empty_extension_scope(source, binding, "existing Role lifecycle")?;
+        self.role_security
+            .as_ref()
+            .context("Role lifecycle lacks a locked complete user-security census")?
+            .require_empty()
     }
     pub(super) fn require_source(
         &self,
@@ -260,6 +325,7 @@ fn conservative(
         accepted_new_rows: &empty,
         accepted_owner_descriptors: &empty,
         accepted_palette_version: false,
+        accepted_role_rights: &empty,
         new_object_kinds: &kinds,
         consumed_rows: &empty,
         removed_rows: &empty,

@@ -712,7 +712,10 @@ pub(super) fn plan(
             params: epoch_names(),
             include_mobile: false,
             include_eds: true,
-            include_role_rights: true,
+            // The complete source-bound role projection also binds every
+            // optional Rights body, including additions/removals. The
+            // narrower selected retained-role reader cannot represent them.
+            include_role_rights: !matches!(&scope, Some(OrdinaryScope::RegistryLeaf(proof)) if proof.role_lifecycle),
             include_templates: template_stage_possible(
                 active_versions,
                 staged_versions,

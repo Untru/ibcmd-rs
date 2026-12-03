@@ -125,6 +125,36 @@ def control(root, manifest, profile, mode):
     return folder, entry
 
 
+def role_cohort_plans(lab, controls):
+    controls = controls.resolve(strict=True)
+    assert controls.is_relative_to(lab)
+    manifest_path = controls / 'manifest.json'
+    assert sha(manifest_path) == CONTROL_MANIFEST
+    manifest = json.loads(manifest_path.read_bytes())
+    for profile in PROFILES:
+        for case, before_mode, target_mode in CASES:
+            old, old_entry = control(controls, manifest, profile, before_mode)
+            new, new_entry = control(controls, manifest, profile, target_mode)
+            changed = source_delta(old_entry['source'], planned_source(case, new, new_entry))
+            print(profile, case, len(changed), 'controlled source paths')
+            yield profile, case, old, new, old_entry, new_entry, None
+        first_folder, first_manifest_sha = FIRST_ROLE_CONTROLS[profile]
+        first_root = (lab / first_folder).resolve(strict=True)
+        assert first_root.is_relative_to(lab)
+        first_manifest = first_root / 'manifest.json'
+        assert sha(first_manifest) == first_manifest_sha
+        old, old_entry = control(first_root, json.loads(first_manifest.read_bytes()), profile, 'roles-all')
+        donor = control(controls, manifest, profile, 'rights-role')
+        for case in FIRST_CASES:
+            changed = source_delta(old_entry['source'], planned_source(case, old, old_entry, donor))
+            print(profile, case, len(changed), 'controlled source paths')
+            yield profile, case, old, old, old_entry, old_entry, donor
+        old, old_entry = control(controls, manifest, profile, 'empty-role')
+        changed = source_delta(old_entry['source'], planned_source(RETAINED_BODY_CASE, old, old_entry, donor))
+        print(profile, RETAINED_BODY_CASE, len(changed), 'controlled source paths')
+        yield profile, RETAINED_BODY_CASE, old, old, old_entry, old_entry, donor
+
+
 def registry_cohort_plans(lab):
     root = (lab / REGISTRY_COHORT[0]).resolve(strict=True)
     assert root.is_relative_to(lab)
@@ -557,28 +587,8 @@ def main():
     assert sha(reader) == args.reader_sha256
     executables = {PROFILES[0]: args.native27.resolve(strict=True), PROFILES[1]: args.native85.resolve(strict=True)}
     plans = []
-    for profile in PROFILES if args.matrix != 'registry' else ():
-        for case, before_mode, target_mode in CASES:
-            old, old_entry = control(controls, manifest, profile, before_mode)
-            new, new_entry = control(controls, manifest, profile, target_mode)
-            changed = source_delta(old_entry['source'], planned_source(case, new, new_entry))
-            print(profile, case, len(changed), 'controlled source paths')
-            plans.append((profile, case, old, new, old_entry, new_entry, None))
-        first_folder, first_manifest_sha = FIRST_ROLE_CONTROLS[profile]
-        first_root = (lab / first_folder).resolve(strict=True)
-        assert first_root.is_relative_to(lab)
-        first_manifest = first_root / 'manifest.json'
-        assert sha(first_manifest) == first_manifest_sha
-        old, old_entry = control(first_root, json.loads(first_manifest.read_bytes()), profile, 'roles-all')
-        donor = control(controls, manifest, profile, 'rights-role')
-        for case in FIRST_CASES:
-            changed = source_delta(old_entry['source'], planned_source(case, old, old_entry, donor))
-            print(profile, case, len(changed), 'controlled source paths')
-            plans.append((profile, case, old, old, old_entry, old_entry, donor))
-        old, old_entry = control(controls, manifest, profile, 'empty-role')
-        changed = source_delta(old_entry['source'], planned_source(RETAINED_BODY_CASE, old, old_entry, donor))
-        print(profile, RETAINED_BODY_CASE, len(changed), 'controlled source paths')
-        plans.append((profile, RETAINED_BODY_CASE, old, old, old_entry, old_entry, donor))
+    if args.matrix != 'registry':
+        plans.extend(role_cohort_plans(lab, controls))
     if args.matrix != 'roles':
         plans.extend(registry_cohort_plans(lab))
     if args.profile:

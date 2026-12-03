@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Row, TableDefinition, WriteSession};
 
 use crate::{
-    portable::StructuralFacts,
+    portable::{RoleSecurityCensus, StructuralFacts, role_lifecycle_hint},
     restructure::{
         extensions::{ExtensionInputs, schema_tables},
         schema::{DbSchema, TableView, physical_tables},
@@ -192,12 +192,33 @@ pub(super) fn read(session: &mut WriteSession, source: &FileSnapshot) -> Result<
     let predefined = predefined(session, &source.configuration)?;
     let extensions = extensions(session, &source.configuration)?;
     source.require_current(session)?;
-    StructuralFacts::verified(
+    let mut facts = StructuralFacts::verified(
         &source.configuration,
         source.source_identity().to_owned(),
         predefined,
         extensions,
-    )
+    )?;
+    if role_lifecycle_hint(&source.configuration)? {
+        let census = RoleSecurityCensus::read(|role, columns| {
+            let table = actual_name(session, role)?;
+            let actual = session
+                .table(&table)
+                .context("File Role security table disappeared")?;
+            ensure!(
+                actual
+                    .fields
+                    .iter()
+                    .map(|field| field.name.to_ascii_lowercase())
+                    .eq(columns.iter().map(|name| (*name).to_owned())),
+                "File Role security relation {role} has an unrecognized column inventory"
+            );
+            session.verify_table_indexes(&table)?;
+            u64::try_from(session.rows(&table)?.len()).map_err(Into::into)
+        })?;
+        source.require_current(session)?;
+        facts = facts.with_role_security(census);
+    }
+    Ok(facts)
 }
 
 #[cfg(test)]

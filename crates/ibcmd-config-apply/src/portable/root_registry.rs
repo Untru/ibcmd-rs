@@ -174,6 +174,247 @@ fn palette_version_reason(reason: &ibcmd_apply_check::apply_check::Reason) -> bo
     reason.rule == RuleId::VersionRowChanged && reason.file_name.eq_ignore_ascii_case(rows::VERSION)
 }
 
+pub(crate) fn default_role_reason(reason: &ibcmd_apply_check::apply_check::Reason) -> bool {
+    use ibcmd_metadata_model::metadata_model::root::DEFAULT_ROLES_PROPERTY_PATH;
+    reason.rule == RuleId::PropertyNotCovered
+        && reason.kind == CONFIGURATION_KIND
+        && reason.path_names().starts_with(DEFAULT_ROLES_PROPERTY_PATH)
+}
+
+/// A small source-bound hint for selecting the full Role graph and the
+/// locked user-security census. Descriptor identity changes, optional body
+/// membership and default references are distinguished from unrelated edits.
+pub(crate) fn role_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
+    let state = source.validate()?;
+    let ActiveConfiguration::Applied(active) = state.active else {
+        return Ok(false);
+    };
+    let Some(staged) = state.staged else {
+        return Ok(false);
+    };
+    let names = super::check::role_body_names(&source.active, &source.staged)?;
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let before = super::check::version_entries(&active)?;
+    let after = super::check::version_entries(&staged)?;
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    for body in &names {
+        let owner = body
+            .split_once('.')
+            .map(|(owner, _)| owner)
+            .context("Role body name has no owner")?;
+        if before.contains_key(owner) != after.contains_key(owner)
+            || before.contains_key(body) != after.contains_key(body)
+            || (pending.contains(owner)
+                && old.complete_content(owner)? != pending.complete_content(owner)?)
+        {
+            return Ok(true);
+        }
+    }
+    let root = ibcmd_restructure::configuration_service::parse_root_plain(
+        &old.complete_content(rows::ROOT)?
+            .context("Role hint root pointer missing")?,
+    )?
+    .configuration_uuid;
+    if !pending.contains(&root) {
+        return Ok(false);
+    };
+    use ibcmd_metadata_model::metadata_model::root::export::configuration_default_role_ids;
+    use ibcmd_restructure::brace::parse_row_strict;
+    let prior = parse_row_strict(
+        &old.complete_content(&root)?
+            .context("Role hint root descriptor missing")?,
+    )?;
+    let next = parse_row_strict(
+        &pending
+            .complete_content(&root)?
+            .context("Role hint staged root descriptor missing")?,
+    )?;
+    Ok(configuration_default_role_ids(&prior)? != configuration_default_role_ids(&next)?)
+}
+
+/// Bind Role lifecycle and any accompanying registry-only leaf edit to the
+/// exact checked objects and full physical delta. This does not authorize
+/// a user/security write: the caller must separately bind backend facts.
+pub(crate) fn admit_role_lifecycle(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    verdict: &mut Verdict,
+) -> Result<Option<RootRegistryStageProjection>> {
+    if !role_lifecycle_hint(source)?
+        || verdict.incomplete
+        || verdict.stats.unreadable != 0
+        || verdict.stats.format_upgrades != 0
+        || verdict.stats.eds_service_changes != 0
+        || verdict.needs_restructuring == verdict.reasons.is_empty()
+        || !verdict.reasons.iter().all(|reason| {
+            deletion_marker_reason(reason)
+                || palette_version_reason(reason)
+                || default_role_reason(reason)
+        })
+    {
+        return Ok(None);
+    }
+    let proof = project_root_registry_stage(source, profile)?;
+    ensure!(
+        !proof.registry.other_root_nonmembership_changed,
+        "Role lifecycle also changes unrelated Configuration properties"
+    );
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    let root = ibcmd_restructure::configuration_service::parse_root_plain(
+        &old.complete_content(rows::ROOT)?
+            .context("Role lifecycle root missing")?,
+    )?
+    .configuration_uuid
+    .to_ascii_lowercase();
+    let mut expected_added = BTreeSet::new();
+    let mut expected_removed = BTreeSet::new();
+    let mut projected = BTreeMap::new();
+    let mut role_change = proof.registry.default_roles.is_some();
+    for (changes, op, rows) in [
+        (&proof.registry.added, ObjectOp::Added, &mut expected_added),
+        (
+            &proof.registry.removed,
+            ObjectOp::Removed,
+            &mut expected_removed,
+        ),
+    ] {
+        for change in changes {
+            ensure!(
+                rows.insert(change.uuid.clone()),
+                "duplicate root lifecycle owner"
+            );
+            match &change.service {
+                RootLeafService::RegistryOnly => {}
+                RootLeafService::RoleSecurity { has_body } => {
+                    role_change = true;
+                    if *has_body {
+                        ensure!(
+                            rows.insert(format!("{}.{}", change.uuid, Role::BODY_SUFFIX)),
+                            "duplicate Role body"
+                        );
+                    }
+                }
+                _ => anyhow::bail!("Role lifecycle mixes a distinct runtime transition"),
+            }
+            ensure!(
+                projected
+                    .insert(change.uuid.clone(), (change.kind.as_str(), op))
+                    .is_none(),
+                "duplicate projected descriptor"
+            );
+        }
+    }
+    let mut renamed = false;
+    for change in &proof.registry.modified {
+        match (&change.before.service, &change.after.service) {
+            (RootLeafService::RegistryOnly, RootLeafService::RegistryOnly) => ensure!(
+                change.before == change.after && change.descriptor_changed && !change.body_changed,
+                "Role lifecycle mixes a distinct leaf transition"
+            ),
+            (
+                RootLeafService::RoleSecurity { has_body: before },
+                RootLeafService::RoleSecurity { has_body: after },
+            ) => {
+                ensure!(
+                    change.before.uuid == change.after.uuid
+                        && change.before.kind == change.after.kind,
+                    "retained Role identity changed"
+                );
+                role_change = true;
+                renamed |= change.before_name != change.after_name;
+                if before != after {
+                    let body = format!("{}.{}", change.before.uuid, Role::BODY_SUFFIX);
+                    if *after {
+                        ensure!(
+                            expected_added.insert(body),
+                            "duplicate retained Role body addition"
+                        )
+                    } else {
+                        ensure!(
+                            expected_removed.insert(body),
+                            "duplicate retained Role body removal"
+                        )
+                    }
+                }
+            }
+            _ => anyhow::bail!("Role lifecycle mixes a distinct security or runtime transition"),
+        }
+        if change.descriptor_changed {
+            ensure!(
+                projected
+                    .insert(
+                        change.before.uuid.clone(),
+                        (change.before.kind.as_str(), ObjectOp::Changed)
+                    )
+                    .is_none(),
+                "duplicate retained descriptor"
+            );
+        }
+    }
+    ensure!(
+        role_change && proof.added_rows == expected_added && proof.removed_rows == expected_removed,
+        "Role lifecycle does not bind its complete physical delta"
+    );
+    let root_required = proof.registry.default_roles.is_some()
+        || !proof.registry.added.is_empty()
+        || !proof.registry.removed.is_empty();
+    let mut root_checked = false;
+    for object in verdict.objects.iter().filter(|object| object.changes != 0) {
+        let id = object.file_name.to_ascii_lowercase();
+        if id == root {
+            ensure!(
+                !root_checked
+                    && (root_required || renamed)
+                    && object.kind == CONFIGURATION_KIND
+                    && object.op == ObjectOp::Changed
+                    && (object.class.is_none() || proof.registry.default_roles.is_some()),
+                "Role lifecycle checker names an unrelated Configuration change"
+            );
+            root_checked = true;
+        } else {
+            ensure!(
+                object.class.is_none()
+                    && projected.remove(&id) == Some((object.kind.as_str(), object.op)),
+                "Role lifecycle checker names an unproved descriptor {}",
+                object.file_name
+            );
+        }
+    }
+    ensure!(
+        (!root_required || root_checked) && projected.is_empty(),
+        "Role lifecycle checker misses its projected descriptors"
+    );
+    ensure!(
+        verdict.reasons.iter().all(|reason| {
+            (deletion_marker_reason(reason) && !proof.removed_rows.is_empty())
+                || (default_role_reason(reason)
+                    && proof.registry.default_roles.is_some()
+                    && reason.file_name.eq_ignore_ascii_case(&root))
+                || (palette_version_reason(reason) && proof.palette_version_changed)
+        }),
+        "Role lifecycle checker reasons differ from the proven transition"
+    );
+    ensure!(
+        verdict.reasons.iter().any(palette_version_reason) == proof.palette_version_changed,
+        "Role lifecycle has a mismatched palette feature reason"
+    );
+    for name in [rows::ROOT, rows::VERSION] {
+        ensure!(
+            !pending.contains(name)
+                || old.same_payload(&pending, name)
+                || (name == rows::VERSION && proof.palette_version_changed),
+            "Role lifecycle changes configuration service {name}"
+        );
+    }
+    verdict.reasons.clear();
+    verdict.needs_restructuring = false;
+    Ok(Some(proof))
+}
+
 pub(crate) fn admit_registry_membership(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,

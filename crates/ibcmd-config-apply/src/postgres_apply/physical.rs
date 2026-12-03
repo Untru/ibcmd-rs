@@ -424,6 +424,21 @@ pub(super) struct TableState {
     digest: [u8; 32],
 }
 
+impl TableState {
+    pub(super) fn role_security_count(&self, columns: &[&str]) -> Result<u64> {
+        ensure!(
+            self.definition
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .eq(columns.iter().copied()),
+            "PostgreSQL Role security relation {} has an unrecognized column inventory",
+            self.name
+        );
+        Ok(self.rows)
+    }
+}
+
 /// Existing core seed targets must be empty, retained physical relations.
 /// This checks the saved preimage and retains its complete definition for
 /// the postimage check under the same lock set.

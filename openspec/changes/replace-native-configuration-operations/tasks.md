@@ -233,6 +233,12 @@ and `verify-change` / `review-change` to each integrated increment.
   keeps identity and registry neighbours for rename and distinguishes
   optional Rights body addition/removal from root membership. The separate
   Role security and WebSocket runtime obligations remain explicit.
+  [Existing Role lifecycle publication](evidence/existing-role-lifecycle-publication-20261204.md)
+  binds no-assigned-user Role membership, optional Rights and default-role
+  stages through the actual locked File path and both SQL planners; 16
+  backend-plan transitions across the two profiles and the real File
+  removal/restoration regression pass. Live same-stage SQL and a measured
+  assigned-user security transition remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

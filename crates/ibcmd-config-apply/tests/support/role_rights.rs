@@ -15,21 +15,22 @@ pub(crate) struct RoleStage {
 }
 
 pub(crate) fn role_stage(profile: BootstrapProfile) -> RoleStage {
-    role_stage_for_membership(profile, true, true)
+    role_stage_for_membership(profile, true, true, false)
 }
 
 pub(crate) fn role_free_stage(profile: BootstrapProfile) -> RoleStage {
-    role_stage_for_membership(profile, false, false)
+    role_stage_for_membership(profile, false, false, false)
 }
 
 pub(crate) fn role_without_body_stage(profile: BootstrapProfile) -> RoleStage {
-    role_stage_for_membership(profile, true, false)
+    role_stage_for_membership(profile, true, false, false)
 }
 
-fn role_stage_for_membership(
+pub(crate) fn role_stage_for_membership(
     profile: BootstrapProfile,
     include_role: bool,
     include_rights: bool,
+    default_role: bool,
 ) -> RoleStage {
     assert!(!include_rights || include_role);
     let (runtime, dialect, empty) = match profile {
@@ -48,6 +49,16 @@ fn role_stage_for_membership(
     let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
         .unwrap()
         .replace("</ChildObjects>", members);
+    let configuration = if default_role {
+        assert!(include_role);
+        assert_eq!(configuration.matches("<DefaultRoles/>").count(), 1);
+        configuration.replace(
+            "<DefaultRoles/>",
+            "<DefaultRoles><xr:Item xsi:type=\"xr:MDObjectRef\">Role.CovObjectRights</xr:Item></DefaultRoles>",
+        )
+    } else {
+        configuration
+    };
     let role_xml = Arc::new(fs::read(public.join("Roles/CovObjectRights.xml")).unwrap());
     let role = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&role_xml)
         .unwrap()

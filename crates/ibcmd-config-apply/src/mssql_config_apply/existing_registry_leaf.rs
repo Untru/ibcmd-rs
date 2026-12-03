@@ -6,18 +6,22 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
     service_cache::{configuration_rows, rows::REGISTRY},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, ServiceRow, is_registry_only_root_leaf_kind,
+    BootstrapProfile, RootLeafService, ServiceRow, is_registry_only_root_leaf_kind,
 };
 use sha2::{Digest, Sha256};
 
 use super::model::{RowMeta, RowName, classify_name, hex_lower, quote_ident};
 use crate::{
-    portable::{admit_registry_membership, admit_retained_leaves, check_change},
+    portable::{
+        ROLE_SECURITY_RELATIONS, RoleSecurityCensus, admit_registry_membership,
+        admit_retained_leaves, admit_role_lifecycle, check_change, role_lifecycle_hint,
+    },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
         mssql::{self, SelectedTable},
@@ -29,7 +33,12 @@ pub(super) struct BoundRegistryEdit {
     pub(super) descriptors: BTreeSet<String>,
     pub(super) added_rows: BTreeSet<String>,
     pub(super) removed_rows: Vec<String>,
+    pub(super) removed_parts: usize,
     pub(super) palette_version_changed: bool,
+    pub(super) role_lifecycle: bool,
+    pub(super) role_default_root: Option<String>,
+    pub(super) role_rights: BTreeSet<String>,
+    pub(super) new_role_kinds: HashMap<String, &'static str>,
     pub(super) registry: ServiceRow,
     pub(super) old_registry: Vec<u8>,
     pub(super) header_changes: usize,
@@ -67,7 +76,13 @@ pub(super) fn candidate(
         })
         .map(|row| row.name.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
-    if changed.is_empty() {
+    let has_deleted = staged
+        .iter()
+        .any(|row| row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
+    let has_new_body = staged.iter().any(|row| {
+        matches!(classify_name(&row.name), RowName::Body { .. }) && !active.contains_key(&row.key())
+    });
+    if changed.is_empty() && !has_deleted && !has_new_body {
         return Ok(false);
     }
     let packed = |name: &str| -> Result<Vec<u8>> {
@@ -87,9 +102,31 @@ pub(super) fn candidate(
     if changed.iter().any(|id| {
         kinds
             .get(id)
-            .is_some_and(|kind| is_registry_only_root_leaf_kind(kind))
+            .is_some_and(|kind| is_registry_only_root_leaf_kind(kind) || *kind == Role::KIND)
     }) {
         return Ok(true);
+    }
+    if has_new_body && staged.iter().any(|row|matches!(classify_name(&row.name),RowName::Body{owner,suffix} if suffix==Role::BODY_SUFFIX && kinds.get(&owner.to_ascii_lowercase())==Some(&Role::KIND) && !active.contains_key(&row.key()))) {return Ok(true);}
+    if has_deleted && kinds.values().any(|kind| *kind == Role::KIND) {
+        let deleted = mssql::read_named_rows(
+            client,
+            database,
+            SelectedTable::ConfigSave,
+            &BTreeSet::from([configuration_rows::DELETED.to_owned()]),
+        )?;
+        if let Some(bytes) =
+            logical_stored_row("ConfigSave", &deleted, configuration_rows::DELETED)?
+            && let Ok(entries) =
+                ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(&bytes)?)
+            && entries.iter().any(|(name, _)| {
+                let owner = name
+                    .split_once('.')
+                    .map_or(name.as_str(), |(owner, _)| owner);
+                kinds.get(&owner.to_ascii_lowercase()) == Some(&Role::KIND)
+            })
+        {
+            return Ok(true);
+        }
     }
     if !changed.contains(&root.configuration_uuid.to_ascii_lowercase()) {
         return Ok(false);
@@ -103,15 +140,17 @@ pub(super) fn candidate(
     let Some(next) = logical_stored_row("ConfigSave", &stage, &root.configuration_uuid)? else {
         return Ok(false);
     };
-    let next = crate::metadata_model::export::names::root_kinds(
-        &ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&next)?)?,
-    );
-    Ok(kinds
-        .iter()
-        .any(|(id, kind)| !next.contains_key(id) && is_registry_only_root_leaf_kind(kind))
-        || next
-            .iter()
-            .any(|(id, kind)| !kinds.contains_key(id) && is_registry_only_root_leaf_kind(kind)))
+    let next_tree = ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&next)?)?;
+    use ibcmd_metadata_model::metadata_model::root::export::configuration_default_role_ids;
+    if configuration_default_role_ids(&tree)? != configuration_default_role_ids(&next_tree)? {
+        return Ok(true);
+    }
+    let next = crate::metadata_model::export::names::root_kinds(&next_tree);
+    Ok(kinds.iter().any(|(id, kind)| {
+        !next.contains_key(id) && (is_registry_only_root_leaf_kind(kind) || *kind == Role::KIND)
+    }) || next.iter().any(|(id, kind)| {
+        !kinds.contains_key(id) && (is_registry_only_root_leaf_kind(kind) || *kind == Role::KIND)
+    }))
 }
 
 const EXTENSION_STATE_TABLES: &[&str] = &[
@@ -127,6 +166,27 @@ fn append_empty_scope_guard(guard: &mut String) {
     guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THROW 57316, 'retained root leaf registration preimage drifted', 1;\nDECLARE @ibcmd817_leaf_scope_touch int;\n");
     for table in EXTENSION_STATE_TABLES {
         writeln!(guard, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57316, 'retained root leaf extension-state table missing', 1; SELECT TOP(1) @ibcmd817_leaf_scope_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57316, 'retained root leaf extension preimage drifted', 1;").unwrap();
+    }
+}
+
+fn role_definition_mismatch(scope: &str, name: &str, columns: &[&str]) -> String {
+    let object = format!("OBJECT_ID(N'{scope}dbo.{name}',N'U')");
+    let column_table = format!("{scope}sys.columns");
+    let mut check = format!(
+        "{object} IS NULL OR (SELECT COUNT(*) FROM {column_table} WHERE object_id={object})<>{}",
+        columns.len()
+    );
+    for (index, column) in columns.iter().enumerate() {
+        write!(check," OR NOT EXISTS(SELECT 1 FROM {column_table} WHERE object_id={object} AND column_id={} AND LOWER(name)=N'{column}')",index+1).unwrap();
+    }
+    check
+}
+
+fn append_role_security_guard(guard: &mut String) {
+    guard.push_str("DECLARE @ibcmd817_role_scope_touch int;\n");
+    for (name, columns) in ROLE_SECURITY_RELATIONS {
+        let mismatch = role_definition_mismatch("", name, columns);
+        writeln!(guard,"IF {mismatch} THROW 57316, 'Role security relation definition drifted', 1; SELECT TOP(1) @ibcmd817_role_scope_touch=NULL FROM dbo.{name} WITH(TABLOCKX,HOLDLOCK); IF {mismatch} OR EXISTS(SELECT 1 FROM dbo.{name}) THROW 57316, 'Role security preimage changed', 1;").unwrap();
     }
 }
 
@@ -149,7 +209,28 @@ pub(super) fn plan(
         return Ok(None);
     }
     let source = mssql::read(client, database)?;
-    bind(&source, profile, staged, active)
+    let mut bound = bind(&source, profile, staged, active)?;
+    if let Some(proof) = bound.as_mut().filter(|proof| proof.role_lifecycle) {
+        let scope = format!("{db}.");
+        RoleSecurityCensus::read(|name, columns| {
+            let mismatch = role_definition_mismatch(&scope, name, columns);
+            ensure!(
+                super::scalar_i64(
+                    client,
+                    &format!("SELECT CASE WHEN {mismatch} THEN 0 ELSE 1 END")
+                )? == 1,
+                "SQL Server Role security relation {name} has an unrecognized definition"
+            );
+            u64::try_from(super::scalar_i64(
+                client,
+                &format!("SELECT COUNT_BIG(*) FROM {scope}dbo.{name}"),
+            )?)
+            .map_err(Into::into)
+        })?
+        .require_empty()?;
+        append_role_security_guard(&mut proof.guard);
+    }
+    Ok(bound)
 }
 
 fn same_clock(clock: &StoredTimestamp, meta: &str) -> bool {
@@ -196,9 +277,23 @@ fn bind(
     active: &HashMap<(String, i32), RowMeta>,
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
-    let proof = match admit_retained_leaves(source, profile, &check)? {
-        Some(proof) => Some(proof),
-        None => admit_registry_membership(source, profile, &mut check)?,
+    let role = if role_lifecycle_hint(source)?
+        && (check.stats.added_files != 0
+            || check.stats.removed_files != 0
+            || crate::portable::display::admit(source, &check)?.is_none())
+    {
+        admit_role_lifecycle(source, profile, &mut check)?
+    } else {
+        None
+    };
+    let role_lifecycle = role.is_some();
+    let proof = if role_lifecycle {
+        role
+    } else {
+        match admit_retained_leaves(source, profile, &check)? {
+            Some(proof) => Some(proof),
+            None => admit_registry_membership(source, profile, &mut check)?,
+        }
     };
     let Some(proof) = proof else {
         return Ok(None);
@@ -274,25 +369,56 @@ fn bind(
         .iter()
         .map(|change| change.before.uuid.clone())
         .collect::<BTreeSet<_>>();
-    if !proof.added_rows.is_empty() || !proof.removed_rows.is_empty() {
+    let mut role_default_root = None;
+    if !proof.added_rows.is_empty() || !proof.removed_rows.is_empty() || role_lifecycle {
         let root = logical_stored_row("Config", &source.active, configuration_rows::ROOT)?
             .context("registry membership root missing")?;
-        descriptors.insert(
-            parse_root_plain(&inflate_complete_row(&root)?)?
-                .configuration_uuid
-                .to_ascii_lowercase(),
-        );
+        let root = parse_root_plain(&inflate_complete_row(&root)?)?
+            .configuration_uuid
+            .to_ascii_lowercase();
+        if proof.registry.default_roles.is_some() {
+            role_default_root = Some(root.clone());
+        }
+        descriptors.insert(root);
     }
-    let removed_rows = source
+    let physical_removed = source
         .active
         .iter()
         .filter(|row| proof.removed_rows.contains(&row.name.to_ascii_lowercase()))
         .map(|row| row.name.clone())
         .collect::<Vec<_>>();
+    let removed_parts = physical_removed.len();
+    let removed_rows = physical_removed
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     ensure!(
         removed_rows.len() == proof.removed_rows.len(),
-        "SQL root membership removal requires one physical descriptor part per identity"
+        "SQL removed root row census differs from logical identities"
     );
+    let mut role_rights = BTreeSet::new();
+    let mut new_role_kinds = HashMap::new();
+    if role_lifecycle {
+        for change in &proof.registry.added {
+            if let RootLeafService::RoleSecurity { has_body } = &change.service {
+                new_role_kinds.insert(change.uuid.clone(), Role::KIND);
+                if *has_body {
+                    role_rights.insert(format!("{}.{}", change.uuid, Role::BODY_SUFFIX));
+                }
+            }
+        }
+        for change in &proof.registry.modified {
+            if change.body_changed
+                && matches!(
+                    change.after.service,
+                    RootLeafService::RoleSecurity { has_body: true }
+                )
+            {
+                role_rights.insert(format!("{}.{}", change.after.uuid, Role::BODY_SUFFIX));
+            }
+        }
+    }
     let header_changes = proof
         .registry
         .modified
@@ -305,7 +431,12 @@ fn bind(
         descriptors,
         added_rows: proof.added_rows,
         removed_rows,
+        removed_parts,
         palette_version_changed: proof.palette_version_changed,
+        role_lifecycle,
+        role_default_root,
+        role_rights,
+        new_role_kinds,
         registry: proof.registry.registry,
         old_registry,
         header_changes,
@@ -316,6 +447,7 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::role_fixture;
     use crate::style_fixture;
     use crate::{
         portable::plan_first,
@@ -678,6 +810,212 @@ mod tests {
             creation: "4026-12-04 01:02:03.000".into(),
             modified: "4026-12-04 01:02:03.000".into(),
             sha256: super::super::model::hex_lower(&Sha256::digest(&row.bytes)),
+        }
+    }
+
+    fn role_transition(
+        profile: BootstrapProfile,
+        before: role_fixture::RoleStage,
+        after: role_fixture::RoleStage,
+    ) -> (ConfigurationSnapshot, BTreeSet<String>, BTreeSet<String>) {
+        assert_eq!(before.row, after.row);
+        assert_eq!(before.catalog, after.catalog);
+        assert_eq!(before.changed, after.changed);
+        let old = before.packed.clone();
+        let next = after.packed;
+        let mut source = first_packed(profile, before.packed);
+        let added = next
+            .keys()
+            .filter(|name| !old.contains_key(*name))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let removed = old
+            .keys()
+            .filter(|name| !next.contains_key(*name))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let mut changes = next
+            .into_iter()
+            .filter(|(name, bytes)| name != "versions" && old.get(name) != Some(bytes))
+            .collect::<BTreeMap<_, _>>();
+        let old_versions = logical_stored_row("Config", &source.active, "versions")
+            .unwrap()
+            .unwrap();
+        let mut versions = ibcmd_restructure::configuration_service::parse_versions_plain(
+            &inflate_complete_row(&old_versions).unwrap(),
+        )
+        .unwrap();
+        for name in &removed {
+            assert!(versions.entries.remove(name).is_some());
+        }
+        for name in changes.keys() {
+            versions
+                .entries
+                .insert(name.clone(), uuid::Uuid::new_v4().to_string());
+        }
+        let names = versions.entries.keys().cloned().collect::<Vec<_>>();
+        let mut ids = std::iter::once(uuid::Uuid::new_v4().to_string())
+            .chain(versions.entries.values().cloned());
+        changes.insert(
+            "versions".into(),
+            deflate(&ibcmd_metadata_model::metadata_model::root::versions_row(
+                &names,
+                || ids.next().unwrap(),
+            ))
+            .unwrap(),
+        );
+        let deleted = removed.iter().cloned().collect::<Vec<_>>();
+        changes.insert(
+            "deleted".into(),
+            ibcmd_module_blob::deleted_row(&deleted).unwrap(),
+        );
+        let clock = StoredTimestamp::SqlServer("4026-12-04T01:02:03".into());
+        source.staged = changes
+            .into_iter()
+            .map(|(name, bytes)| StoredRow {
+                name,
+                part: 0,
+                creation: clock.clone(),
+                modified: clock.clone(),
+                attributes: 0,
+                data_size: bytes.len() as u64,
+                bytes,
+            })
+            .collect();
+        for row in source
+            .active
+            .iter_mut()
+            .chain(&mut source.params)
+            .chain(&mut source.files)
+        {
+            row.creation = clock.clone();
+            row.modified = clock.clone();
+        }
+        (source, added, removed)
+    }
+
+    #[test]
+    fn role_lifecycle_binds_sql_and_shared_plan_without_security_data_writes() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let stage = |i: usize| match i {
+                0 => role_fixture::role_free_stage(profile),
+                1 => role_fixture::role_without_body_stage(profile),
+                2 => role_fixture::role_stage(profile),
+                3 => role_fixture::role_stage_for_membership(profile, true, true, true),
+                _ => unreachable!(),
+            };
+            for (from, to) in [
+                (0, 2),
+                (2, 0),
+                (1, 2),
+                (2, 1),
+                (2, 3),
+                (3, 2),
+                (3, 0),
+                (0, 3),
+            ] {
+                let body = stage(to).row;
+                let (mut source, added, removed) = role_transition(profile, stage(from), stage(to));
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| panic!("{profile:?} {from}->{to}: {err:#}"))
+                    .expect("role projection");
+                assert!(proof.role_lifecycle);
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                assert_eq!(proof.removed_parts, removed.len());
+                assert_eq!(proof.role_default_root.is_some(), (from == 3) != (to == 3));
+                assert_eq!(proof.role_rights.contains(&body), added.contains(&body));
+                let mut drifted = staged.clone();
+                drifted[0].sha256.clear();
+                assert!(bind(&source, profile, &drifted, &active).is_err());
+                let mut guard = proof.guard.clone();
+                append_role_security_guard(&mut guard);
+                for (relation, columns) in ROLE_SECURITY_RELATIONS {
+                    assert!(
+                        guard.contains(&format!("FROM dbo.{relation} WITH(TABLOCKX,HOLDLOCK)"))
+                    );
+                    assert!(guard.contains(&format!("OR EXISTS(SELECT 1 FROM dbo.{relation})")));
+                    for column in columns {
+                        assert!(guard.contains(&format!("LOWER(name)=N'{column}'")));
+                    }
+                }
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic locked Role security facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let missing = context
+                    .clone()
+                    .with_structural_facts(&source, facts.clone())
+                    .unwrap();
+                assert!(plan_change(&source, &missing, &stamp).is_err());
+                let occupied = RoleSecurityCensus::read(|_, _| Ok(1)).unwrap();
+                let occupied = context
+                    .clone()
+                    .with_structural_facts(&source, facts.clone().with_role_security(occupied))
+                    .unwrap();
+                assert!(plan_change(&source, &occupied, &stamp).is_err());
+                let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
+                let context = context
+                    .with_structural_facts(&source, facts.with_role_security(empty))
+                    .unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(
+                    logical_stored_row("Params", &plan.output().params, REGISTRY)
+                        .unwrap()
+                        .unwrap(),
+                    proof.registry.bytes
+                );
+                for name in &added {
+                    assert!(plan.output().active.iter().any(|row| &row.name == name));
+                }
+                for name in &removed {
+                    assert!(!plan.output().active.iter().any(|row| &row.name == name));
+                }
+            }
         }
     }
 

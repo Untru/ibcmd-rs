@@ -36,3 +36,7 @@ mod test_scratch;
 #[cfg(test)]
 #[path = "../tests/support/styles.rs"]
 mod style_fixture;
+
+#[cfg(test)]
+#[path = "../tests/support/role_rights.rs"]
+mod role_fixture;

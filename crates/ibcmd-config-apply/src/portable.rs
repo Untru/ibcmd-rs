@@ -19,10 +19,10 @@ mod structural;
 pub use change::{ChangeContext, plan_change, plan_dynamic_help};
 pub use root_registry::{RootRegistryStageProjection, project_root_registry_stage};
 pub(crate) use root_registry::{
-    admit_registry_membership, admit_retained_leaves, registry_membership_candidate,
-    retained_leaf_candidate,
+    admit_registry_membership, admit_retained_leaves, admit_role_lifecycle, default_role_reason,
+    registry_membership_candidate, retained_leaf_candidate, role_lifecycle_hint,
 };
-pub(crate) use structural::StructuralFacts;
+pub(crate) use structural::{ROLE_SECURITY_RELATIONS, RoleSecurityCensus, StructuralFacts};
 
 use std::collections::BTreeMap;
 

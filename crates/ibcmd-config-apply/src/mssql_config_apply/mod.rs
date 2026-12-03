@@ -1721,6 +1721,19 @@ pub fn plan_with_gate(
         )
         .cloned()
         .collect();
+    let accepted_role_rights = registry_leaf
+        .iter()
+        .flat_map(|proof| proof.role_rights.iter().cloned())
+        .collect();
+    let mut new_object_kinds = new.kinds.clone();
+    if let Some(proof) = &registry_leaf {
+        new_object_kinds.extend(
+            proof
+                .new_role_kinds
+                .iter()
+                .map(|(id, kind)| (id.clone(), *kind)),
+        );
+    }
     let mut verdict = structural_gate.check(&GateInput {
         client,
         database,
@@ -1731,7 +1744,11 @@ pub fn plan_with_gate(
         accepted_palette_version: registry_leaf
             .as_ref()
             .is_some_and(|proof| proof.palette_version_changed),
-        new_object_kinds: &new.kinds,
+        accepted_role_rights: &accepted_role_rights,
+        accepted_default_role_root: registry_leaf
+            .as_ref()
+            .and_then(|proof| proof.role_default_root.as_deref()),
+        new_object_kinds: &new_object_kinds,
         consumed_rows: &consumed,
         removed_rows: &removed_names,
     })?;
@@ -2197,16 +2214,19 @@ pub fn plan_with_gate(
         "scratch rows of the extension restructure (_ExtensionsRestructNGS)".to_owned(),
     ]);
 
+    let removed_parts = registry_leaf
+        .as_ref()
+        .map_or(removals.rows.len(), |proof| proof.removed_parts);
     let removed_fp = if removals.rows.is_empty() {
         Fingerprint::default()
     } else {
         let fingerprint =
             read_fingerprint(client, &sqlgen::removed_source(database, &removals.rows)?)?;
-        if fingerprint.rows != removals.rows.len() as i64 {
+        if fingerprint.rows != removed_parts as i64 {
             bail!(
                 "Config changed while the plan was being made: {} of the {} rows of the removed objects are there",
                 fingerprint.rows,
-                removals.rows.len()
+                removed_parts
             );
         }
         fingerprint
@@ -2214,7 +2234,7 @@ pub fn plan_with_gate(
     report.synonym_records = synonym_records;
     report.removals = (!removals.is_empty()).then(|| RemovalsSummary {
         objects: removals.objects.clone(),
-        rows_deleted: removals.rows.len(),
+        rows_deleted: removed_parts,
         search_info_records: search_info_removal.records_removed,
         property_entries: search_info_removal.property_entries_removed,
     });

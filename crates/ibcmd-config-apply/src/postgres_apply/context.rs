@@ -274,12 +274,19 @@ impl PhysicalContext {
             schema_busy,
             ..Default::default()
         };
-        let facts = crate::portable::StructuralFacts::verified(
+        let mut facts = crate::portable::StructuralFacts::verified(
             source,
             binding.clone(),
             predefined,
             extensions,
         )?;
+        if crate::portable::role_lifecycle_hint(source)? {
+            let census = crate::portable::RoleSecurityCensus::read(|name, columns| {
+                let table=self.preserved.iter().find(|state|state.name==name).context("PostgreSQL Role security relation is absent from locked preservation census")?;
+                table.role_security_count(columns)
+            })?;
+            facts = facts.with_role_security(census);
+        }
         ChangeContext::verified(source, binding, self.profile.into(), work)?
             .with_structural_facts(source, facts)
     }

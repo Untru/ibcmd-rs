@@ -21,6 +21,10 @@
 #[path = "root_export.rs"]
 pub mod export;
 pub use ibcmd_schema::configuration_root::PALETTE_COLOR_KIND;
+pub const DEFAULT_ROLES_PROPERTY_PATH: &[&str] = &[
+    ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout::SOURCE_PROPERTIES,
+    ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout::SOURCE_PROPERTY,
+];
 
 use std::collections::{BTreeMap, BTreeSet};
 

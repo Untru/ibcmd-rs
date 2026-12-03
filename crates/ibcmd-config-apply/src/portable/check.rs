@@ -540,8 +540,7 @@ pub(super) fn check_change_with_lifecycle(
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/role_rights.rs"]
-mod role_fixture;
+use crate::role_fixture;
 
 #[cfg(test)]
 #[path = "../../tests/support/templates.rs"]

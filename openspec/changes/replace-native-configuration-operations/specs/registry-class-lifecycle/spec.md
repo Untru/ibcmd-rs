@@ -80,6 +80,19 @@ than treating Role metadata as harmless opaque copy rows.
 - **WHEN** an edited Rights body is classified
 - **THEN** the planner SHALL refuse this inconsistent preimage before publication
 
+#### Scenario: A Role lifecycle has no assigned-user state
+
+- **GIVEN** an exclusive publication with a complete valid Role, Rights and default-role graph, no distinct runtime or schema transition, and all four native user-security relations present and read empty under the backend lock
+- **WHEN** the verified stage adds, removes, renames or changes an optional body or the default-role references
+- **THEN** the planner SHALL publish the exact registry, descriptors, body and default membership, consuming only the proven deletion census and default-reference reason
+- **AND** unrelated user-security, application and extension state SHALL remain unchanged; a missing or unread user relation is not an empty relation
+
+#### Scenario: A Role lifecycle affects an unclassified user-security state
+
+- **GIVEN** the stage otherwise satisfies the complete Role projection but its actual assigned-user or security relations require a transition not yet classified by that route
+- **WHEN** the backend binds publication facts
+- **THEN** it SHALL NOT treat this as a registry-only update or discard permissions or user records
+
 ### Requirement: Shared root membership editing preserves unrelated registry records
 
 The registry writer SHALL bind additions and removals of root leaf records to

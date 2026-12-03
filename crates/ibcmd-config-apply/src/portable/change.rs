@@ -100,8 +100,22 @@ pub fn plan_change(
     );
     let (mut verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
-    let display = super::display::admit(source, &verdict)?;
-    let registry_leaf = if display.is_none() && lifecycle.is_none() && !changed_templates {
+    let mut display = super::display::admit(source, &verdict)?;
+    let role = if lifecycle.is_none()
+        && !changed_templates
+        && (display.is_none() || verdict.stats.added_files != 0 || verdict.stats.removed_files != 0)
+    {
+        super::root_registry::admit_role_lifecycle(source, context.profile, &mut verdict)?
+    } else {
+        None
+    };
+    let role_lifecycle = role.is_some();
+    if role_lifecycle {
+        display = None;
+    }
+    let registry_leaf = if role_lifecycle {
+        role
+    } else if display.is_none() && lifecycle.is_none() && !changed_templates {
         match super::root_registry::admit_retained_leaves(source, context.profile, &verdict)? {
             Some(proof) => Some(proof),
             None => super::root_registry::admit_registry_membership(
@@ -114,11 +128,15 @@ pub fn plan_change(
         None
     };
     if registry_leaf.is_some() {
-        context
+        let facts = context
             .structural_facts
             .as_ref()
-            .context("registry-only root leaf needs genuine locked backend facts")?
-            .require_retained_root_leaf_scope(source, &context.publication_binding)?;
+            .context("root leaf needs genuine locked backend facts")?;
+        if role_lifecycle {
+            facts.require_role_lifecycle_scope(source, &context.publication_binding)?;
+        } else {
+            facts.require_retained_root_leaf_scope(source, &context.publication_binding)?;
+        }
     }
     let needs_structural = display.is_none() && registry_leaf.is_none();
     ensure!(

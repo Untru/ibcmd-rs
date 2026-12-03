@@ -2834,8 +2834,8 @@ fn default_role_source_stage_clears_the_pair_and_removes_the_bound_role() {
         assert_eq!(stage.config_rows("CONFIG").unwrap(), before);
         assert_eq!(stage.config_rows("PARAMS").unwrap(), params);
         assert_eq!(stage.config_rows("FILES").unwrap(), files_before);
-        for (name, rows) in unrelated {
-            assert_eq!(stage.rows(&name).unwrap(), rows);
+        for (name, rows) in &unrelated {
+            assert_eq!(&stage.rows(name).unwrap(), rows);
         }
         drop(stage);
         // Read the real own-prepared stage through the same locked snapshot
@@ -2883,6 +2883,65 @@ fn default_role_source_stage_clears_the_pair_and_removes_the_bound_role() {
         );
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), image);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+
+        // Publication must address the exact stored Role, its optional
+        // Rights and the default reference as one transition. The malformed
+        // source did not replace the previously bound valid stage.
+        ok(&run_config(
+            "apply",
+            &["--force".into(), "--dynamic=disable".into()],
+        ));
+        let mut applied = FileDb::open(&db).unwrap();
+        assert!(applied.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let active_after = applied.config_rows("CONFIG").unwrap();
+        assert!(
+            !active_after
+                .iter()
+                .any(|row| row.file_name.eq_ignore_ascii_case(&role)
+                    || row.file_name.eq_ignore_ascii_case(&rights))
+        );
+        assert_eq!(
+            packed(
+                &applied.config_rows("PARAMS").unwrap(),
+                ibcmd_restructure::service_cache::rows::REGISTRY
+            ),
+            proof.registry.registry.bytes
+        );
+        for (name, rows) in &unrelated {
+            assert_eq!(&applied.rows(name).unwrap(), rows);
+        }
+        drop(applied);
+        let after_dir = dir.join("role-removed-export");
+        ok(&run_config("export", &[after_dir.clone().into_os_string()]));
+        assert!(!after_dir.join("Roles/CovObjectRights.xml").exists());
+        assert!(
+            fs::read_to_string(after_dir.join("Configuration.xml"))
+                .unwrap()
+                .contains("<DefaultRoles/>")
+        );
+        ok(&run_config(
+            "import",
+            &[dir.join("source").into_os_string()],
+        ));
+        ok(&run_config(
+            "apply",
+            &["--force".into(), "--dynamic=disable".into()],
+        ));
+        let mut restored = FileDb::open(&db).unwrap();
+        assert!(restored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let restored_rows = restored.config_rows("CONFIG").unwrap();
+        assert_eq!(packed(&restored_rows, &rights), packed(&before, &rights));
+        assert_eq!(
+            packed(
+                &restored.config_rows("PARAMS").unwrap(),
+                ibcmd_restructure::service_cache::rows::REGISTRY
+            ),
+            packed(&params, ibcmd_restructure::service_cache::rows::REGISTRY)
+        );
+        for (name, rows) in &unrelated {
+            assert_eq!(&restored.rows(name).unwrap(), rows);
+        }
+        drop(restored);
     }
 }
 
