@@ -408,7 +408,7 @@ fn export_base_with_policy(
         policy,
         &mut source_policy_check,
     )
-    .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))?;
+    .with_context(|| format!("failed to read base `{}`", base.display()))?;
     if let Some(report) =
         export_if_external(&archive, output_dir, true, source_version).context("external base")?
     {
@@ -466,13 +466,23 @@ fn verify_loaded(
     let (tree, back) = (relative_files(edited)?, relative_files(&scratch.0)?);
     let role_source =
         ibcmd_metadata_blob::role_rights_writer::SourceTreeRoleRightsSource::new(edited);
+    let read = |path: &Path| -> Result<Vec<u8>> {
+        if policy == SourceOperationPolicy::Source {
+            Ok(ibcmd_xml::source_tree::read_regular_source_bytes_checked(
+                path,
+                &mut source_policy_check,
+            )?)
+        } else {
+            Ok(fs::read(path)?)
+        }
+    };
     let mut differ = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let same = match (tree.contains(path), back.contains(path)) {
             (true, true) => {
                 let (mine, theirs) = (
-                    fs::read(edited.join(path)).context("tree file")?,
-                    fs::read(scratch.0.join(path)).context("exported file")?,
+                    read(&edited.join(path)).context("tree file")?,
+                    read(&scratch.0.join(path)).context("exported file")?,
                 );
                 edited_source_matches_export(path, &mine, &theirs)
                     || matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["Roles", owner, "Ext", "Rights.xml"] if !owner.is_empty())
@@ -575,21 +585,35 @@ pub fn load_onto_base(
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> std::result::Result<LoadReport, LoadError> {
-    load_onto_base_with_policy(
+    load_onto_base_inner(
         edited,
         base,
         output,
         source_version,
         SourceOperationPolicy::Bounded,
+        false,
     )
 }
 
-pub(crate) fn load_onto_base_with_policy(
+/// The normal database adapter already bound the main configuration identity
+/// to its CONFIG rows. Do not reclassify those rows as an external EPF/ERF.
+pub(crate) fn load_main_onto_base(
     edited: &Path,
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
     policy: SourceOperationPolicy,
+) -> std::result::Result<LoadReport, LoadError> {
+    load_onto_base_inner(edited, base, output, source_version, policy, true)
+}
+
+fn load_onto_base_inner(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
+    main_only: bool,
 ) -> std::result::Result<LoadReport, LoadError> {
     if index::update_interrupted(edited) {
         return Err(LoadError::Failed(anyhow::anyhow!(
@@ -649,8 +673,8 @@ pub(crate) fn load_onto_base_with_policy(
             &mut report,
         )?;
     } else {
-        let external =
-            external::load_external(edited, base, output, source_version, &diff, &mut report)?
+        let external = !main_only
+            && external::load_external(edited, base, output, source_version, &diff, &mut report)?
                 .is_some();
         if !external {
             compiled::load_compiled(edited, base, output, &diff, &keys, &mut report, policy)?;

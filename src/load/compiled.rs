@@ -12,17 +12,17 @@ use std::{
 
 use anyhow::{Context, Result};
 use ibcmd_cf::{
-    archive::{CfArchive, decode_archive_uniform},
+    archive::{CfArchive, decode_archive_uniform, decode_archive_uniform_with_policy},
     payload::PayloadEncoding,
-    writer::publish_storage_image_new,
+    writer::{publish_storage_image_new, publish_storage_image_new_with_policy},
 };
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
     source_policy::SourceOperationPolicy,
     storage::{
-        CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageEntry, StorageImage,
-        StorageKey, StorageName, StorageOrigin, StoragePayloads, StorageProvenance,
+        CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageBuildError, StorageEntry,
+        StorageImage, StorageKey, StorageName, StorageOrigin, StoragePayloads, StorageProvenance,
     },
 };
 
@@ -352,20 +352,24 @@ pub(crate) fn load_compiled(
     report: &mut LoadReport,
     policy: SourceOperationPolicy,
 ) -> std::result::Result<(), LoadError> {
-    let (archive, limits) = decode_base(base)?;
-    let base_rows = archive
-        .image()
-        .entries()
-        .iter()
-        .map(|entry| {
-            (
-                entry.logical_key().as_str().to_owned(),
-                entry.packed_payload().to_vec(),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    let (archive, limits) = decode_base_with_policy(base, policy)?;
+    let mut base_rows = HashMap::new();
+    if policy == SourceOperationPolicy::Source {
+        base_rows
+            .try_reserve(archive.image().entries().len())
+            .map_err(|error| allocation("compiled base row index", error))?;
+    }
+    for entry in archive.image().entries() {
+        let key = entry.logical_key().as_str().to_owned();
+        let payload = if policy == SourceOperationPolicy::Source {
+            copy_source_bytes(entry.packed_payload())?
+        } else {
+            entry.packed_payload().to_vec()
+        };
+        base_rows.insert(key, payload);
+    }
     let edit = compile_edit_with_policy(edited, base_rows, diff, keys, policy)?;
-    write_edit(&archive, edit.rows, &edit.dropped, output, limits)?;
+    write_edit_with_policy(&archive, edit.rows, &edit.dropped, output, limits, policy)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();
     report.applied = applied_paths(diff);
@@ -386,15 +390,38 @@ pub(crate) fn applied_paths(diff: &TreeDiff) -> Vec<String> {
 }
 
 pub(crate) fn decode_base(base: &Path) -> Result<(CfArchive, ResourceLimits)> {
+    decode_base_with_policy(base, SourceOperationPolicy::Bounded)
+}
+
+fn decode_base_with_policy(
+    base: &Path,
+    policy: SourceOperationPolicy,
+) -> Result<(CfArchive, ResourceLimits)> {
     let limits = ResourceLimits::for_input_bytes(fs::metadata(base).context("base")?.len());
-    let archive = decode_archive_uniform(
-        fs::File::open(base).context("base")?,
-        limits,
-        StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
-        StorageProvenance::new("cf load base").expect("static provenance is valid"),
-        PayloadEncoding::RawDeflate,
-    )
-    .map_err(|error| anyhow::anyhow!("failed to decode base `{}`: {error}", base.display()))?;
+    let file = fs::File::open(base).context("base")?;
+    let profile = StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid");
+    let provenance = StorageProvenance::new("cf load base").expect("static provenance is valid");
+    let archive = if policy == SourceOperationPolicy::Source {
+        decode_archive_uniform_with_policy(
+            file,
+            limits,
+            profile,
+            provenance,
+            PayloadEncoding::RawDeflate,
+            policy,
+            &mut super::source_policy_check,
+        )
+        .with_context(|| format!("failed to decode base `{}`", base.display()))?
+    } else {
+        decode_archive_uniform(
+            file,
+            limits,
+            profile,
+            provenance,
+            PayloadEncoding::RawDeflate,
+        )
+        .map_err(|error| anyhow::anyhow!("failed to decode base `{}`: {error}", base.display()))?
+    };
     Ok((archive, limits))
 }
 
@@ -402,10 +429,28 @@ pub(crate) fn decode_base(base: &Path) -> Result<(CfArchive, ResourceLimits)> {
 /// left out, its `versions` (or an extension's `configinfo`) following.
 pub(crate) fn write_edit(
     archive: &CfArchive,
+    rows: BTreeMap<String, Vec<u8>>,
+    dropped: &BTreeSet<String>,
+    output: &Path,
+    limits: ResourceLimits,
+) -> Result<()> {
+    write_edit_with_policy(
+        archive,
+        rows,
+        dropped,
+        output,
+        limits,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+fn write_edit_with_policy(
+    archive: &CfArchive,
     mut rows: BTreeMap<String, Vec<u8>>,
     dropped: &BTreeSet<String>,
     output: &Path,
     limits: ResourceLimits,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     let base_payload = |key: &str| {
         archive
@@ -454,9 +499,21 @@ pub(crate) fn write_edit(
             crate::module_blob::deflate_raw(rewritten.as_bytes())?,
         );
     }
-    let image = rebuilt_image(archive, &rows, dropped, limits)?;
-    publish_storage_image_new(archive.metadata(), &image, output, limits)
-        .map_err(|error| anyhow::anyhow!("failed to write `{}`: {error}", output.display()))?;
+    let image = rebuilt_image(archive, &rows, dropped, limits, policy)?;
+    if policy == SourceOperationPolicy::Source {
+        publish_storage_image_new_with_policy(
+            archive.metadata(),
+            &image,
+            output,
+            limits,
+            policy,
+            &mut super::source_policy_check,
+        )
+        .with_context(|| format!("failed to write `{}`", output.display()))?;
+    } else {
+        publish_storage_image_new(archive.metadata(), &image, output, limits)
+            .map_err(|error| anyhow::anyhow!("failed to write `{}`: {error}", output.display()))?;
+    }
     Ok(())
 }
 
@@ -468,10 +525,23 @@ fn rebuilt_image(
     rows: &BTreeMap<String, Vec<u8>>,
     dropped: &BTreeSet<String>,
     limits: ResourceLimits,
+    policy: SourceOperationPolicy,
 ) -> Result<StorageImage> {
     let gone = |key: &str| is_dropped(dropped, key);
     let base_entries = archive.image().entries();
-    let mut entries = Vec::with_capacity(base_entries.len() + rows.len());
+    let owned = policy == SourceOperationPolicy::Source;
+    let count = base_entries
+        .len()
+        .checked_add(rows.len())
+        .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+    let mut entries = Vec::new();
+    if owned {
+        entries
+            .try_reserve_exact(count)
+            .map_err(|error| allocation("compiled image entries", error))?;
+    } else {
+        entries.reserve_exact(count);
+    }
     let mut placed = BTreeSet::new();
     for entry in base_entries {
         let key = entry.logical_key().as_str();
@@ -480,9 +550,10 @@ fn rebuilt_image(
         }
         match rows.get(key) {
             Some(packed) => {
-                entries.push(with_payload(entry, packed)?);
-                placed.insert(key.to_owned());
+                entries.push(entry_with_payload(entry, packed, owned)?);
+                placed.insert(key);
             }
+            None if owned => entries.push(entry.try_clone_owned(&mut super::source_policy_check)?),
             None => entries.push(entry.clone()),
         }
     }
@@ -490,12 +561,16 @@ fn rebuilt_image(
         .first()
         .context("the base has no entries to take an element header from")?;
     for (key, packed) in rows {
-        if !placed.contains(key) && !gone(key) {
-            entries.push(new_entry(template, key, packed)?);
+        if !placed.contains(key.as_str()) && !gone(key) {
+            entries.push(entry_new(template, key, packed, owned)?);
         }
     }
-    StorageImage::with_retained_byte_limit(entries, limits.max_retained_bytes_usize())
-        .context("the rebuilt image is not valid")
+    if owned {
+        StorageImage::from_owned_entries(entries, &mut super::source_policy_check)
+    } else {
+        StorageImage::with_retained_byte_limit(entries, limits.max_retained_bytes_usize())
+    }
+    .context("the rebuilt image is not valid")
 }
 
 /// The root's child objects in the tree: family kind -> the objects' uuids
@@ -687,24 +762,43 @@ fn payloads(packed: &[u8], owned: bool) -> Result<StoragePayloads> {
         let unpacked = inflate_raw(packed).context("a compiled row is not raw deflate")?;
         return StoragePayloads::new(packed.to_vec(), unpacked).context("compiled row payloads");
     }
-    let unpacked = ibcmd_mssql_extensions::cas::inflate_complete_bytes(packed, &mut || {
-        crate::cancel::check().map_err(|error| {
-            ibcmd_mssql_extensions::cas::CasGraphError::Interrupted(error.to_string())
-        })
-    })?;
+    let limits = ResourceLimits::for_input_bytes(packed.len() as u64);
+    let mut decoder =
+        ibcmd_cf::payload::PayloadDecoder::with_policy(limits, SourceOperationPolicy::Source);
+    let unpacked = decoder
+        .decode_with_check(
+            PayloadEncoding::RawDeflate,
+            packed,
+            &mut super::source_policy_check,
+        )?
+        .into_bytes();
+    StoragePayloads::from_owned_bytes(
+        copy_source_bytes(packed)?,
+        unpacked,
+        &mut super::source_policy_check,
+    )
+    .context("compiled owned row payloads")
+}
+
+fn allocation(resource: &'static str, error: impl std::fmt::Display) -> anyhow::Error {
+    StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    }
+    .into()
+}
+
+fn copy_source_bytes(source: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes
-        .try_reserve_exact(packed.len())
-        .context("cannot allocate compiled packed payload")?;
-    for chunk in packed.chunks(8192) {
-        crate::cancel::check()?;
+        .try_reserve_exact(source.len())
+        .map_err(|error| allocation("compiled row bytes", error))?;
+    for chunk in source.chunks(8192) {
+        super::source_policy_check()?;
         bytes.extend_from_slice(chunk);
     }
-    StoragePayloads::from_owned_bytes(bytes, unpacked, &mut || {
-        crate::cancel::check()
-            .map_err(|error| ibcmd_core::storage::StorageBuildError::Interrupted(error.to_string()))
-    })
-    .context("compiled owned row payloads")
+    super::source_policy_check()?;
+    Ok(bytes)
 }
 
 pub(crate) fn with_payload(entry: &StorageEntry, packed: &[u8]) -> Result<StorageEntry> {
@@ -716,6 +810,27 @@ pub(crate) fn with_owned_payload(entry: &StorageEntry, packed: &[u8]) -> Result<
 }
 
 fn entry_with_payload(entry: &StorageEntry, packed: &[u8], owned: bool) -> Result<StorageEntry> {
+    if owned {
+        let check = &mut super::source_policy_check;
+        return StorageEntry::new(
+            entry.logical_name().try_clone_owned(check)?,
+            entry.logical_key().try_clone_owned(check)?,
+            entry.multipart(),
+            OpaqueStorageMetadata::from_owned_with_policy(
+                copy_source_bytes(entry.attributes())?,
+                copy_source_bytes(entry.raw_header())?,
+                SourceOperationPolicy::Source,
+                check,
+            )?,
+            payloads(packed, true)?,
+            CompressionKind::raw_deflate(),
+            StorageOrigin::new(
+                entry.source_profile().clone(),
+                entry.provenance().try_clone_owned(check)?,
+            ),
+        )
+        .context("replaced source entry");
+    }
     StorageEntry::new(
         entry.logical_name().clone(),
         entry.logical_key().clone(),
@@ -750,6 +865,54 @@ fn entry_new(
 ) -> Result<StorageEntry> {
     let header = template.raw_header();
     let prefix = ibcmd_v8::format15::ELEMENT_HEADER_PREFIX_SIZE.min(header.len());
+    if owned {
+        let content = key
+            .encode_utf16()
+            .count()
+            .checked_mul(2)
+            .and_then(|size| size.checked_add(prefix))
+            .and_then(|size| size.checked_add(4))
+            .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+        let mut raw_header = Vec::new();
+        raw_header
+            .try_reserve_exact(content)
+            .map_err(|error| allocation("new compiled entry header", error))?;
+        raw_header.extend_from_slice(&header[..prefix]);
+        for unit in key.encode_utf16() {
+            raw_header.extend_from_slice(&unit.to_le_bytes());
+        }
+        raw_header.extend_from_slice(&[0; 4]);
+        let mut provenance = String::new();
+        let origin_size = "cf-load:"
+            .len()
+            .checked_add(key.len())
+            .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+        provenance
+            .try_reserve_exact(origin_size)
+            .map_err(|error| allocation("new compiled entry provenance", error))?;
+        provenance.push_str("cf-load:");
+        provenance.push_str(key);
+        let policy = SourceOperationPolicy::Source;
+        let check = &mut super::source_policy_check;
+        return StorageEntry::new(
+            StorageName::new_with_policy(key, policy, check)?,
+            StorageKey::new_with_policy(key, policy, check)?,
+            MultipartIdentity::single(),
+            OpaqueStorageMetadata::from_owned_with_policy(
+                copy_source_bytes(template.attributes())?,
+                raw_header,
+                policy,
+                check,
+            )?,
+            payloads(packed, true)?,
+            CompressionKind::raw_deflate(),
+            StorageOrigin::new(
+                template.source_profile().clone(),
+                StorageProvenance::from_owned_with_policy(provenance, policy, check)?,
+            ),
+        )
+        .context("new source entry");
+    }
     let mut raw_header = header[..prefix].to_vec();
     raw_header.extend(key.encode_utf16().flat_map(u16::to_le_bytes));
     raw_header.extend_from_slice(&[0; 4]);

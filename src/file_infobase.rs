@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::StorageBuildError;
 use ibcmd_filedb::{ConfigRow, Timestamp};
 
@@ -407,18 +408,76 @@ fn load_onto_target(
     let result = (|| {
         let base = scratch.join("target.cf");
         let output = scratch.join("staged.cf");
-        crate::mssql_dump::config_save::write_rows_cf(published, &base, false)
-            .context("не удалось собрать .cf из CONFIG файловой базы")?;
-        match crate::load::load_onto_base(source_root, &base, &output, source_version) {
-            Ok(_) => read_cf_entries(&output),
+        let policy = if cfg!(feature = "platform-oracle") {
+            SourceOperationPolicy::Bounded
+        } else {
+            SourceOperationPolicy::Source
+        };
+        crate::mssql_dump::config_save::write_rows_cf_with_policy(
+            published,
+            &base,
+            false,
+            policy,
+            &mut source_policy_check,
+        )
+        .context("не удалось собрать .cf из CONFIG файловой базы")?;
+        match crate::load::load_main_onto_base(source_root, &base, &output, source_version, policy)
+        {
+            Ok(_) => read_cf_entries_with_policy(&output, policy),
             // The tree is the target's configuration: the stage is its rows.
-            Err(crate::load::LoadError::NoChanges) => read_cf_entries(&base),
+            Err(crate::load::LoadError::NoChanges) => read_cf_entries_with_policy(&base, policy),
+            Err(crate::load::LoadError::Failed(error)) => {
+                Err(error).context("не удалось загрузить дерево поверх конфигурации файловой базы")
+            }
             Err(error) => Err(anyhow!("{error}"))
                 .context("не удалось загрузить дерево поверх конфигурации файловой базы"),
         }
     })();
     let _ = fs::remove_dir_all(&scratch);
     result
+}
+
+fn source_policy_check() -> Result<(), StorageBuildError> {
+    crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+}
+
+fn read_cf_entries_with_policy(
+    path: &Path,
+    policy: SourceOperationPolicy,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    if policy == SourceOperationPolicy::Bounded {
+        return read_cf_entries(path);
+    }
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let limits = ResourceLimits::for_input_bytes(file.metadata()?.len());
+    let archive = ibcmd_cf::archive::decode_packed_archive_with_policy(
+        file,
+        limits,
+        StorageProfileId::parse("storage:cf-cli")?,
+        policy,
+        &mut source_policy_check,
+    )
+    .with_context(|| format!("failed to decode {}", path.display()))?;
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    let (_, _, packed) = archive.into_parts();
+    let mut entries = BTreeMap::new();
+    for entry in packed {
+        let (name, payload) = entry.into_parts();
+        decoder
+            .verify_with_check(
+                PayloadEncoding::RawDeflate,
+                &payload,
+                &mut source_policy_check,
+            )
+            .with_context(|| format!("invalid complete stored row {name}"))?;
+        if entries.insert(name, payload).is_some() {
+            bail!("{}: duplicate entry", path.display());
+        }
+    }
+    Ok(entries)
 }
 
 fn scratch_dir(args: &InfobaseConfigImportArgs) -> Result<PathBuf> {
