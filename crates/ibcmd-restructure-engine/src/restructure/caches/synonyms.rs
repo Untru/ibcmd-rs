@@ -63,6 +63,7 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     ibcmd_restructure::service_cache::filter_service_cache::KIND,
     "ExchangePlan",
     ibcmd_restructure::service_cache::CONSTANT_KIND,
+    ibcmd_restructure::service_cache::COMMON_FORM_KIND,
     "Catalog",
     "Document",
     "Enum",

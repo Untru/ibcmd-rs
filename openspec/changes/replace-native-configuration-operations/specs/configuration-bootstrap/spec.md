@@ -59,6 +59,14 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** the registry and all schema/service rows SHALL match the native reference, including composed reference owners, enumeration, exchange plan and constant allocations
 - **AND** an unrepresented auxiliary asset SHALL be refused before publication.
 
+#### Scenario: Initial bodyless common forms and presentations
+
+- **GIVEN** a first stage contains a CommonForm whose declared type is Ordinary or Managed and no form body row exists
+- **WHEN** the complete descriptor is validated in the closed metadata graph
+- **THEN** it SHALL be retained exactly and its registry, declared form-type property and localized extended presentation and explanation SHALL be generated as in native first publication
+- **AND** the absence of a body SHALL not cause an invented bundle or rejection of a valid descriptor
+- **AND** the form body validation for a present managed body SHALL remain strict; an unrepresented present ordinary body SHALL fail before publication until its physical contract is implemented.
+
 #### Scenario: Initial catalogs and documents
 
 - **GIVEN** a complete staged configuration containing admitted Catalog and Document objects

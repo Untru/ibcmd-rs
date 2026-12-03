@@ -422,6 +422,13 @@ pub fn plan_with_clock(
                         command_group_owners.push(group);
                     }
                     let mut flags = (0, 0);
+                    if let Some(form) = verified.common_form {
+                        flags = (
+                            u8::from(form.include_help_in_contents),
+                            u8::from(form.use_standard_commands),
+                        );
+                        common_forms.push(form);
+                    }
                     if let Some(constant) = verified.constant {
                         flags.1 = u8::from(constant.use_standard_commands);
                         constants.push(constant);
@@ -440,18 +447,6 @@ pub fn plan_with_clock(
                         filter_owners.push(filter);
                     }
                     (verified.header, flags)
-                }
-                COMMON_FORM_KIND => {
-                    let form = forms::decode(blob, &context)?;
-                    let result = (
-                        form.header.clone(),
-                        (
-                            u8::from(form.include_help_in_contents),
-                            u8::from(form.use_standard_commands),
-                        ),
-                    );
-                    common_forms.push(form);
-                    result
                 }
                 COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
                     let resource = resources::decode(&kind, blob, &context)?;
@@ -769,6 +764,16 @@ pub fn plan_with_clock(
                 continue;
             }
             if route.role() == SourceAssetRole::FormModule {
+                if kind == COMMON_FORM_KIND {
+                    let form = common_forms
+                        .iter()
+                        .find(|form| form.header.uuid == owner)
+                        .context("CommonForm body has no verified declaration")?;
+                    ensure!(
+                        form.is_managed,
+                        "initial ordinary CommonForm body validation is not implemented"
+                    );
+                }
                 forms::validate_body(staged[name], &context)
                     .with_context(|| format!("invalid form bundle {name}"))?;
                 asset_rows.push(name.clone());
@@ -794,17 +799,6 @@ pub fn plan_with_clock(
             validate_module_payload(blob).with_context(|| format!("module {name}"))?;
             asset_rows.push(name.clone());
         }
-    }
-    let form_route = SourceAssetRegistry
-        .route(COMMON_FORM_KIND, SourceAssetRole::FormModule)
-        .context("CommonForm bundle route is absent")?;
-    for form in &common_forms {
-        let name = format!("{}{}", form.header.uuid, form_route.suffix()).to_ascii_lowercase();
-        ensure!(
-            staged.contains_key(&name),
-            "CommonForm {} has no declared form bundle",
-            form.header.uuid
-        );
     }
     let mut service = seeds::cache_rows();
     let registry = registry_text(&classes, &records);
@@ -833,7 +827,7 @@ pub fn plan_with_clock(
             functional_options::content_cache(&functional_options, &registered_classes)?,
         );
     }
-    forms::add(&mut service, &common_forms)?;
+    forms::add(&mut service, &common_forms, &root_collections)?;
     command_groups::add(&mut service, &command_group_owners, &common_command_owners)?;
     owned.add_service(
         &mut service,

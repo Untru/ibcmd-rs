@@ -314,6 +314,16 @@ shared schema lowering. No runtime Bot instance or message is seeded.
 The descriptor uses the closed reconstruction gate; its registry entry
 has no generated type or child records.
 
+### Bodyless CommonForm descriptors
+
+Native 8.3.27 and 8.5.1 publish ordinary and managed form declarations even
+when no form body exists. Each contributes its declared form-kind cache entry.
+Extended presentations and explanations belong to the presentation cache, not
+the descriptor registry synonym or the form body. Preserve actual localized
+values, and use the measured root-family/hash traversal when merging them with
+other presentations. Present bodies continue to require their declared type's
+complete body validator.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

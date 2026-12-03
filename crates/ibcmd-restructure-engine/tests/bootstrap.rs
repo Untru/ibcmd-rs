@@ -16,6 +16,8 @@ mod command_groups;
 mod common_attributes;
 #[path = "bootstrap/common_commands.rs"]
 mod common_commands;
+#[path = "bootstrap/common_forms.rs"]
+mod common_forms;
 #[path = "bootstrap/common_resources.rs"]
 mod common_resources;
 #[path = "bootstrap/constants.rs"]
@@ -397,6 +399,10 @@ fn member_source_input(
         registry_only::extend_bots(profile, &source, &mut configuration, &mut files);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if members.common_form_descriptors {
+        common_forms::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -432,7 +438,9 @@ fn member_source_input(
                 None,
             ).unwrap();
             staged_rows.insert(format!("{}.2", entry.uuid), module.blob);
-        } else if entry.kind == "CommonForm" || entry.kind == "Form" {
+        } else if (entry.kind == "CommonForm" && !members.common_form_descriptors)
+            || entry.kind == "Form"
+        {
             let body =
                 format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#);
             let packed = ibcmd_form_writer::pack_form_body_blob_from_form_xml_base_free_through(
@@ -1818,6 +1826,7 @@ struct MemberSource {
     scheduled_jobs: Option<scheduled_jobs::Mode>,
     constant_options: Option<constants::Mode>,
     bots: bool,
+    common_form_descriptors: bool,
 }
 
 #[test]
