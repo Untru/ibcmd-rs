@@ -265,6 +265,13 @@ and `verify-change` / `review-change` to each integrated increment.
   [B2.3 evidence](evidence/main-base-free-source-policy-b23-20261203.md):
   both runtime File import/apply/export/repeat and MSSQL bulk script-only
   tests pass; live SQL acceptance remains open.
+- [ ] 6d-B2.4. Carry the same explicit Source resource policy through the
+  ordinary existing main-configuration XML stage, including its offline
+  compiler, native CF reconstruction/repack/readback and exact verification.
+  Prove the changed high-expansion TextDocument and a subsequent edit over
+  that high-expansion published base on both platforms, with malformed-input
+  refusal unchanged. Keep explicit compatibility callers bounded.
+  [Existing source RED](evidence/existing-template-source-policy-red-20261203.md).
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and

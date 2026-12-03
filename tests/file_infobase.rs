@@ -314,6 +314,95 @@ fn base_free_file_import_accepts_complete_high_expansion_text() {
     }
 }
 
+#[test]
+fn existing_file_import_accepts_complete_high_expansion_text() {
+    for (platform, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("existing-high-expansion");
+        let (source, body) = base_free_text_template_source(&dir, platform, fixture);
+        let base = dir.join("base");
+        let platform_arg: std::ffi::OsString = format!("--platform={platform}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            "--create-database".into(),
+        ]));
+        let import = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                source.clone().into_os_string(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
+        fs::write(&body, b"\xef\xbb\xbfValid text template\r\n").unwrap();
+        ok(&import());
+        ok(&apply());
+        let mut large = high_expansion_text();
+        for (generation, byte) in [b'Z', b'Y'].into_iter().enumerate() {
+            large[3..].fill(byte);
+            fs::write(&body, &large).unwrap();
+            ok(&import());
+            assert_template_stage(
+                &ibcmd_filedb::FileDb::open(&base)
+                    .unwrap()
+                    .config_rows("CONFIGSAVE")
+                    .unwrap(),
+                &large,
+            );
+            let before = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let backup = ibcmd_filedb::backup_file(&base);
+            let backup_before = fs::read(&backup).unwrap();
+            let broken = source.join("CommonTemplates/Broken.xml");
+            fs::write(&broken, b"<invalid").unwrap();
+            assert!(!import().status.success());
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), backup_before);
+            assert_eq!(fs::read(&body).unwrap(), large);
+            fs::remove_file(broken).unwrap();
+            ok(&apply());
+            let mut applied = ibcmd_filedb::FileDb::open(&base).unwrap();
+            assert_template_stage(&applied.config_rows("CONFIG").unwrap(), &large);
+            assert!(applied.config_rows("CONFIGSAVE").unwrap().is_empty());
+            drop(applied);
+            let output = dir.join(format!("exported-{generation}"));
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                output.clone().into_os_string(),
+            ]));
+            assert_eq!(
+                fs::read(output.join(format!("CommonTemplates/{TEXT_TEMPLATE}/Ext/Template.txt")))
+                    .unwrap(),
+                large,
+            );
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&apply());
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
 fn assert_bulk_template_stage(report: &Output, expected: &[u8]) -> PathBuf {
     ok(report);
     let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();

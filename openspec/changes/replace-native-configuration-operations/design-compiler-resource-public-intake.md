@@ -312,6 +312,33 @@ all existing BTreeMap/listing allocations fallible, change partial/selected
 import or enable existing-base CF overlay, CFE/EPF/ERF or export frontiers.
 Do not claim the entire compiler resource policy complete based on B2.3.
 
+## B2.4: ordinary existing main configuration database staging
+
+The existing File/PostgreSQL full XML planner rebuilds a CF from the target
+rows, compares the edited source, compiles changed objects with the offline
+staging adapter, repacks the image and verifies the edited tree before reading
+back rows. Its companion MSSQL existing stage has separate live adapters.
+These paths have independent compatibility resource selections. The sealed
+existing-base RED is recorded in [the receipt](evidence/existing-template-source-policy-red-20261203.md).
+
+Carry explicit Source resources at the ordinary main configuration adapter,
+through checked reads, the existing family dispatcher, CF image decode,
+exact re-encoding and reopen, without changing retained physical headers,
+absent-data attributes, ordering, version identities or representation limits.
+Do not infer a resource policy from compression ratio, file extensions or
+payload size. Keep bounded compatibility entrypoints for other callers;
+do not silently enable extension, selected-file or research routes. Neither
+compiler failure nor readback mismatch may publish a stage. A distinct
+module overlay frontier must be measured before claiming that route complete.
+
+Lasting actual File CLI controls first create/import/apply the tiny template,
+then edit only the TextDocument body to the independent 2,430,003-byte
+control. Require exact staged and published bytes, export and repeat; change
+it again over the high-expansion base to prove both incoming and retained
+payload paths. Late invalid source leaves both target and backup unchanged.
+Cover the underlying Format15/16 native archive metadata and full checked
+repack behavior independently. Live SQL remains a separate acceptance proof.
+
 ## Follow-up task 6e: fallible ordered V8 claims
 
 Replace the infallibly growing ordered map in `ClaimIndex` with an AVL index
