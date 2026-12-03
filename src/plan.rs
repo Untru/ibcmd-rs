@@ -1942,6 +1942,29 @@ mod tests {
     }
 
     #[test]
+    fn xml_source_comparison_preserves_general_character_references() -> anyhow::Result<()> {
+        // Native WebSocket header text can contain quotes, ampersands and
+        // escaped arbitrary Unicode. CDATA and entity text carry the same
+        // character values, not a different descriptor. Entity text must
+        // be resolved exactly once, and unsupported entities must refuse.
+        let escaped = br#"<root><Header>quote &quot; test &amp; &lt; &gt; &apos; &#1040; &#x0411; &amp;quot;</Header></root>"#;
+        let cdata = "<root><Header><![CDATA[quote \" test & < > ' А Б &quot;]]></Header></root>".as_bytes();
+        let expected = "quote \" test & < > ' А Б &quot;";
+        let indexed = parse_indexed_xml_values(escaped)?;
+        assert_eq!(indexed.get("root[1]/Header[1]").map(String::as_str), Some(expected));
+        assert_eq!(indexed, parse_indexed_xml_values(cdata)?);
+        let shape = parse_xml_path_shape(escaped)?;
+        assert_eq!(shape.paths["root/Header"].fingerprints, parse_xml_path_shape(cdata)?.paths["root/Header"].fingerprints);
+        let different = br#"<root><Header>quote &apos; test &amp; &lt; &gt; &apos; &#1040; &#x0411; &amp;quot;</Header></root>"#;
+        assert_ne!(indexed, parse_indexed_xml_values(different)?);
+        for invalid in [br#"<root>&unknown;</root>"#.as_slice(), br#"<root>&#0;</root>"#.as_slice()] {
+            assert!(parse_indexed_xml_values(invalid).is_err());
+            assert!(parse_xml_path_shape(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn explains_exact_indexed_xml_file_differences() -> anyhow::Result<()> {
         let root = temp_root("ibcmd-rs-source-diff-explain");
         let left = root.join("left");
