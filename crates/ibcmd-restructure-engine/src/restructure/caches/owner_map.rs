@@ -32,9 +32,11 @@ impl OwnerMap {
         Self::initial_relations(Vec::new(), entries)
     }
 
-    /// Register recorder ownership precedes catalog ownership. Independent
-    /// registers do not contribute an entry.
-    pub fn initial_relations(registers: Vec<Entry>, catalogs: Vec<Entry>) -> Result<Self> {
+    /// Register recorder ownership precedes catalog ownership. Unlike the
+    /// catalog hash map, register keys are UUID-ordered: independently
+    /// measured with three out-of-order recorder registers on both profiles.
+    /// Independent registers do not contribute an entry.
+    pub fn initial_relations(mut registers: Vec<Entry>, catalogs: Vec<Entry>) -> Result<Self> {
         fn ordered(entries: &[Entry]) -> Result<Vec<Brace>> {
             let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
             let values = order
@@ -49,9 +51,10 @@ impl OwnerMap {
                 .collect::<Vec<_>>();
             Ok(OwnerMap::render_flat(&values))
         }
+        registers.sort_by(|a, b| a.object.cmp(&b.object));
         Ok(Self {
             sections: vec![
-                ordered(&registers)?,
+                Self::render_flat(&registers),
                 vec![Brace::num(0)],
                 ordered(&catalogs)?,
             ],
@@ -172,5 +175,27 @@ impl OwnerMap {
             .collect::<Result<_>>()?;
         self.sections[index] = Self::render_flat(&ordered);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn initial_register_owners_follow_uuid_order_not_collection_or_hash_order() {
+        let entry = |id| Entry {
+            object: uuid::Uuid::from_u128(id).to_string(),
+            owners: vec![uuid::Uuid::from_u128(999).to_string()],
+        };
+        let owners = vec![
+            entry(0xd2951a8a000000000000000000000000),
+            entry(0x8e0aa7f7000000000000000000000000),
+            entry(0x755959c1000000000000000000000000),
+        ];
+        let map = OwnerMap::initial_relations(owners.clone(), Vec::new()).unwrap();
+        assert_eq!(
+            OwnerMap::flat_entries(&map.sections[0]).unwrap(),
+            vec![owners[2].clone(), owners[1].clone(), owners[0].clone()]
+        );
     }
 }
