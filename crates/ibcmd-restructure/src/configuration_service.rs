@@ -11,6 +11,36 @@ use anyhow::{Context, Result, bail, ensure};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The measured native prepublication aliases are exact copies of the
+/// corresponding prepared rows, with the temporary suffix appended. The
+/// caller still validates the completed stage and any other operation marker.
+/// A read may omit these aliases from its effective metadata view; a writer
+/// must separately prove the physical state and actual row preimages.
+pub fn prepublication_clone_names(
+    active: &BTreeMap<String, Vec<u8>>,
+    staged: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeSet<String>> {
+    use crate::service_cache::configuration_rows as rows;
+    let mut clones = BTreeSet::new();
+    for (name, bytes) in active {
+        let Some(prepared_name) = name.strip_suffix(rows::PREPUBLICATION_SUFFIX) else {
+            continue;
+        };
+        ensure!(
+            !prepared_name.is_empty() && staged.get(prepared_name) == Some(bytes),
+            "unclassified prepublication row {name}"
+        );
+        clones.insert(name.clone());
+    }
+    if !clones.is_empty() {
+        ensure!(
+            staged.contains_key(rows::VERSIONS),
+            "prepublication copies have no prepared versions"
+        );
+    }
+    Ok(clones)
+}
+
 /// Native configuration root-v2 envelope. Its supplier signature is opaque
 /// data in a known field; readers retain it rather than interpreting or forging it.
 pub const CONFIGURATION_ROOT_FORMAT: u32 = 2;
@@ -387,6 +417,38 @@ mod tests {
     use super::*;
     use crate::names::deflate;
     const ID: &str = "11111111-1111-4111-8111-111111111111";
+    #[test]
+    fn only_exact_prepublication_copies_with_a_prepared_generation_are_projected() {
+        let staged = BTreeMap::from([
+            ("root".to_owned(), b"root".to_vec()),
+            ("versions".to_owned(), b"versions".to_vec()),
+        ]);
+        let mut active = BTreeMap::from([
+            ("active".to_owned(), b"old".to_vec()),
+            ("root.new".to_owned(), b"root".to_vec()),
+            ("versions.new".to_owned(), b"versions".to_vec()),
+        ]);
+        assert_eq!(
+            prepublication_clone_names(&active, &staged).unwrap(),
+            BTreeSet::from(["root.new".to_owned(), "versions.new".to_owned()])
+        );
+        active.insert("root.new".to_owned(), b"wrong".to_vec());
+        assert!(prepublication_clone_names(&active, &staged).is_err());
+        active.insert("root.new".to_owned(), b"root".to_vec());
+        let mut incomplete = staged.clone();
+        incomplete.remove("root");
+        assert!(prepublication_clone_names(&active, &incomplete).is_err());
+        active.remove("versions.new");
+        incomplete = staged;
+        incomplete.remove("versions");
+        assert!(prepublication_clone_names(&active, &incomplete).is_err());
+        active.remove("root.new");
+        assert!(
+            prepublication_clone_names(&active, &incomplete)
+                .unwrap()
+                .is_empty()
+        );
+    }
     #[test]
     fn root_envelope_is_complete_and_keeps_its_signature_field() {
         let row = format!("{{2,{ID},}}");

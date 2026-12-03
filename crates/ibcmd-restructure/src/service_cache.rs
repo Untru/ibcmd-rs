@@ -26,6 +26,8 @@ pub mod configuration_rows {
     pub const ROOT: &str = "root";
     pub const VERSION: &str = "version";
     pub const VERSIONS: &str = "versions";
+    /// Temporary Config row copied from a prepared ConfigSave generation.
+    pub const PREPUBLICATION_SUFFIX: &str = ".new";
 }
 
 pub const DB_NAMES: &str = "DBNames";

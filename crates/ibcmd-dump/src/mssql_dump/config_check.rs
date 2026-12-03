@@ -12,6 +12,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::configuration_service::{
     inflate_complete_row, parse_root_plain, parse_version_plain, parse_versions_plain,
+    prepublication_clone_names,
 };
 use ibcmd_restructure::service_cache::configuration_rows as service;
 
@@ -94,6 +95,13 @@ fn memory(rows: BTreeMap<String, Vec<u8>>) -> OfflineRows {
 fn effective(active: Vec<Part>, staged: Vec<Part>) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut active = assemble(active)?;
     let mut staged = assemble(staged)?;
+    // A genuine native apply interruption can leave Config copies named
+    // `<row>.new`, while the complete main preparation is still in ConfigSave.
+    // Native check sees that preparation even during schema construction. Only
+    // the exact verified copies are omitted here; other markers still refuse.
+    for name in prepublication_clone_names(&active, &staged)? {
+        active.remove(&name);
+    }
     config_save::validate_reset_inventory(
         &active.keys().cloned().collect(),
         &BTreeSet::new(),
@@ -509,5 +517,58 @@ mod tests {
         assert!(effective(Vec::new(), Vec::new()).unwrap().is_empty());
         assert!(effective(Vec::new(), vec![part("root", 0, 2, b"ab")]).is_err());
         assert!(effective(vec![part("root", 0, 2, b"ab")], Vec::new()).is_err());
+    }
+
+    #[test]
+    fn check_reads_exact_prepublication_clones_but_rejects_a_different_preimage() {
+        use ibcmd_restructure::names::deflate;
+        let generation = "11111111-1111-4111-8111-111111111111";
+        let encoded = [
+            ("root", format!("{{2,{generation},}}")),
+            ("version", "{{216,0,{80327,0}}}".to_owned()),
+            ("versions", format!("{{1,1,\"\",{generation}}}")),
+        ];
+        let staged = encoded
+            .iter()
+            .map(|(name, plain)| {
+                let bytes = deflate(plain.as_bytes()).unwrap();
+                part(name, 0, bytes.len() as u64, &bytes)
+            })
+            .collect::<Vec<_>>();
+        let copies = staged
+            .iter()
+            .map(|row| {
+                part(
+                    &format!("{}.new", &row.name),
+                    row.number,
+                    row.total,
+                    &row.bytes,
+                )
+            })
+            .collect::<Vec<_>>();
+        let expected = effective(
+            Vec::new(),
+            staged
+                .iter()
+                .map(|row| part(&row.name, row.number, row.total, &row.bytes))
+                .collect(),
+        )
+        .unwrap();
+        let mut different = copies
+            .iter()
+            .map(|row| part(&row.name, row.number, row.total, &row.bytes))
+            .collect::<Vec<_>>();
+        different[0].bytes[0] ^= 1;
+        assert!(
+            effective(
+                different,
+                staged
+                    .iter()
+                    .map(|row| part(&row.name, row.number, row.total, &row.bytes))
+                    .collect()
+            )
+            .is_err()
+        );
+        assert_eq!(effective(copies, staged).unwrap(), expected);
     }
 }
