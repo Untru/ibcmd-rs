@@ -24,6 +24,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::metadata_model::brace::Brace;
 use crate::module_blob::decode_base64_mime;
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
+use crate::restructure::entry::RefTables;
 use crate::restructure::names::{deflate, inflate};
 use ibcmd_1c_text::{escape_xml_text, platform_base64_token};
 use ibcmd_metadata_model::metadata_model::xml_names::is_ncname;
@@ -166,8 +167,110 @@ mod initial_enumeration_tests {
         .unwrap();
         let refs = RefNames {
             by_type: BTreeMap::from([(id.into(), "CatalogRef.Sales & Service".into())]),
+            ..RefNames::default()
         };
         assert!(attribute_property("Customer", &reference, false, &refs).is_err());
+    }
+
+    #[test]
+    fn defined_xdto_uses_the_shared_graph_without_depth_or_cycle_guessing() {
+        fn reference(id: &str) -> Brace {
+            Brace::List(vec![Brace::str("#"), Brace::uuid(id)])
+        }
+        fn pattern(items: impl IntoIterator<Item = Brace>) -> Brace {
+            let mut value = vec![Brace::str("Pattern")];
+            value.extend(items);
+            Brace::List(value)
+        }
+        fn add(tables: &mut RefTables, id: &str, body: Brace) {
+            tables
+                .add_defined(&Brace::List(vec![
+                    Brace::num(1),
+                    Brace::List(vec![
+                        Brace::num(0),
+                        Brace::uuid(id),
+                        Brace::uuid(&uuid::Uuid::nil().to_string()),
+                        Brace::List(vec![]),
+                        body,
+                    ]),
+                    Brace::num(0),
+                ]))
+                .unwrap();
+        }
+
+        // The lowerer itself also handles an already-represented graph,
+        // independently of the stricter native initial-import policy.
+        let mut tables = RefTables::default();
+        let ids = (1..=64)
+            .map(|n| uuid::Uuid::from_u128(n).to_string())
+            .collect::<Vec<_>>();
+        let target = uuid::Uuid::from_u128(100).to_string();
+        let typed_alias = uuid::Uuid::from_u128(101).to_string();
+        let mixed_alias = uuid::Uuid::from_u128(102).to_string();
+        let cyclic_alias = uuid::Uuid::from_u128(103).to_string();
+        let unknown_alias = uuid::Uuid::from_u128(104).to_string();
+        for pair in ids.windows(2) {
+            add(&mut tables, &pair[0], pattern([reference(&pair[1])]));
+        }
+        add(
+            &mut tables,
+            ids.last().unwrap(),
+            pattern([Brace::List(vec![
+                Brace::str("S"),
+                Brace::num(10),
+                Brace::num(1),
+            ])]),
+        );
+        add(&mut tables, &typed_alias, pattern([reference(&target)]));
+        add(
+            &mut tables,
+            &mixed_alias,
+            pattern([reference(&typed_alias), reference(&ids[0])]),
+        );
+        add(
+            &mut tables,
+            &cyclic_alias,
+            pattern([reference(&cyclic_alias)]),
+        );
+        add(
+            &mut tables,
+            &unknown_alias,
+            pattern([reference(&uuid::Uuid::from_u128(105).to_string())]),
+        );
+        let refs = RefNames {
+            by_type: BTreeMap::from([(target, "CatalogRef.Example".into())]),
+            ..Default::default()
+        }
+        .with_defined_types(&tables);
+        assert_eq!(
+            attribute_property("Text", &pattern([reference(&ids[0])]), false, &refs).unwrap(),
+            primitive_property("Text", "xs:string", false)
+        );
+        assert_eq!(
+            attribute_property("Ref", &pattern([reference(&typed_alias)]), true, &refs).unwrap(),
+            reference_property("Ref", "CatalogRef.Example", true)
+        );
+        assert_eq!(
+            attribute_property("Mixed", &pattern([reference(&mixed_alias)]), false, &refs).unwrap(),
+            nillable_property("Mixed", false)
+        );
+        assert!(
+            format!(
+                "{:#}",
+                attribute_property("Cycle", &pattern([reference(&cyclic_alias)]), false, &refs)
+                    .unwrap_err()
+            )
+            .contains("cyclic defined type")
+        );
+        assert!(
+            attribute_property(
+                "Missing",
+                &pattern([reference(&unknown_alias)]),
+                false,
+                &refs
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1314,11 +1417,14 @@ pub fn standard_properties(name: &str, shape: CatalogShape) -> Vec<String> {
 /// `EnumRef.X`, ... (the kind's name and `Ref`). The types are the ones `a07b62f0` gives the objects that
 /// have a table.
 #[derive(Clone, Debug, Default)]
-pub struct RefNames {
+pub struct RefNames<'a> {
     by_type: BTreeMap<String, String>,
+    /// Borrow the already validated physical type graph for an initial
+    /// configuration. Never duplicate its descriptor parsing or type rules.
+    definitions: Option<&'a RefTables>,
 }
 
-impl RefNames {
+impl<'a> RefNames<'a> {
     /// From the names and tables row.
     pub fn build(names: &NamesTables) -> Self {
         let mut by_type = BTreeMap::new();
@@ -1350,7 +1456,15 @@ impl RefNames {
             };
             by_type.insert(table.type_id.to_ascii_lowercase(), reference);
         }
-        Self { by_type }
+        Self {
+            by_type,
+            definitions: None,
+        }
+    }
+
+    pub(crate) fn with_defined_types(mut self, definitions: &'a RefTables) -> Self {
+        self.definitions = definitions.has_defined_types().then_some(definitions);
+        self
     }
 
     pub fn get(&self, type_id: &str) -> Option<&str> {
@@ -1380,11 +1494,23 @@ pub fn attribute_property(
     if items.first().and_then(Brace::as_str) != Some("Pattern") {
         bail!("not a type pattern");
     }
-    let [_, item] = items else {
-        if items.len() < 3 {
-            bail!("the pattern of {name} has no type");
+    // A defined-type identity is not a reference-table type. Native XDTO
+    // describes the expanded domain: a single primitive/reference remains
+    // typed, whereas a mixed domain is nillable. Use the same cycle-checked
+    // iterative expansion as physical fields; no alias-depth cutoff.
+    let item = if let Some(definitions) = refs.definitions {
+        let expanded = definitions.expand(&items[1..])?;
+        match expanded.as_slice() {
+            [item] => *item,
+            [] => bail!("the expanded pattern of {name} has no type"),
+            _ => return Ok(nillable_property(name, nullable)),
         }
-        return Ok(nillable_property(name, nullable));
+    } else {
+        match &items[1..] {
+            [item] => item,
+            [] => bail!("the pattern of {name} has no type"),
+            _ => return Ok(nillable_property(name, nullable)),
+        }
     };
     let fields = item.as_list().context("a pattern item is not a list")?;
     let tag = fields
