@@ -389,6 +389,21 @@ CommonCommand values, with the distinct information-register registry class.
 Unrepresented register effects, members or indexes
 fail before publication until their independent controls are admitted.
 
+### Initial empty ExternalDataSource roots
+
+The retained public two-profile native controls contain one ExternalDataSource
+root with no Cube, Table, Function or owned external storage definition. It
+adds an ordinary registry record (both flags zero) and the three TypeIndex
+slots for Manager, TablesManager and CubesManager in declaration order.
+This is a generated metadata owner, not a local data table. Reuse the strict
+empty-source descriptor compiler, round-trip the complete stored descriptor,
+validate each of the three generated identity pairs against the entire closed
+metadata/type graph and reserved native type sets, and preserve the shared
+generated-type section/owner order. No external connection or query happens;
+no TypeSets member, XDTO object, local table or external connection parameter
+is fabricated. Nonempty source/owned graph and auxiliary bodies remain
+unadmitted until their own descriptor and service contract is measured.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

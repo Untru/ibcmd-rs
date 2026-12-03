@@ -126,6 +126,51 @@ pub(super) fn extend_standalone(
     let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));
+    if matches!(family, "ExternalDataSource" | "ExternalDataSourceMultiple") {
+        let original =
+            std::fs::read_to_string(public.join("ExternalDataSources/CovTemplate.xml")).unwrap();
+        if family == "ExternalDataSource" {
+            append(configuration, "ExternalDataSource", "CovTemplate");
+            files.push((
+                source.join("ExternalDataSources/CovTemplate.xml"),
+                Arc::new(original.into_bytes()),
+            ));
+        } else {
+            let model = MetadataXml::parse(original.as_bytes()).unwrap();
+            let object = model.object().unwrap();
+            let mut identities = vec![object.attr("uuid").unwrap()];
+            for member in object
+                .child("InternalInfo")
+                .unwrap()
+                .children_named("GeneratedType")
+            {
+                identities.extend([
+                    member.child_text("TypeId").unwrap(),
+                    member.child_text("ValueId").unwrap(),
+                ]);
+            }
+            for index in 0..12u128 {
+                let name = format!("CovExternalProbe{index:02}");
+                let base = ((0x9010_0000 + index * 17) << 96) | 0x817e000;
+                let mut xml = original.replace("CovTemplate", &name).replace(
+                    "<DataLockControlMode>Automatic</DataLockControlMode>",
+                    &format!(
+                        "<DataLockControlMode>{}</DataLockControlMode>",
+                        ["Automatic", "Managed", "AutomaticAndManaged"][index as usize % 3]
+                    ),
+                );
+                for (offset, id) in identities.iter().enumerate() {
+                    xml = xml.replace(id, &Uuid::from_u128(base + offset as u128).to_string());
+                }
+                append(configuration, "ExternalDataSource", &name);
+                files.push((
+                    source.join(format!("ExternalDataSources/{name}.xml")),
+                    Arc::new(xml.into_bytes()),
+                ));
+            }
+        }
+        return;
+    }
     for (folder, kind) in FAMILIES {
         if family != "all" && *kind != family {
             continue;
@@ -152,6 +197,119 @@ pub(super) fn extend_standalone(
             ));
         }
     }
+}
+
+#[test]
+fn external_data_source_roots_generate_three_registry_slots_without_external_relations() {
+    use ibcmd_restructure_engine::restructure::caches::{
+        order::iteration_order, root::class_of_kind,
+    };
+    let mut errors = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (family, count) in [
+            ("ExternalDataSource", 1),
+            ("ExternalDataSourceMultiple", 12),
+        ] {
+            for mixed in [false, true] {
+                let options = BootstrapOptions {
+                    profile,
+                    ..options()
+                };
+                let control = member_source_input(
+                    profile,
+                    false,
+                    mixed.then_some(1),
+                    mixed,
+                    MemberSource::default(),
+                );
+                let control = plan(&control, &options).unwrap();
+                let input = member_source_input(
+                    profile,
+                    false,
+                    mixed.then_some(1),
+                    mixed,
+                    MemberSource {
+                        generated_type_standalone: Some(family),
+                        ..Default::default()
+                    },
+                );
+                let result = match plan(&input, &options) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        errors.push(format!("{profile:?}/{family}/{mixed}: {error:#}"));
+                        continue;
+                    }
+                };
+                assert_eq!(result.schema.to_text(), control.schema.to_text());
+                assert_eq!(result.created_tables, control.created_tables);
+                assert_eq!(result.initial_rows, control.initial_rows);
+                if mixed {
+                    assert_eq!(result.names, control.names);
+                }
+                let params=|plan:&ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan|->BTreeMap<String,Vec<u8>>{plan.params.iter().filter(|row|row.name.ends_with(".si")).map(|row|(row.name.clone(),inflate(&row.bytes).unwrap())).collect()};
+                let control_rows = params(&control);
+                let result_rows = params(&result);
+                let changed = control_rows
+                    .keys()
+                    .filter(|name| control_rows[*name] != result_rows[*name])
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                assert_eq!(changed, [rows::REGISTRY, rows::TYPE_INDEX]);
+                let ids = descriptor_names(&input, "ExternalDataSource");
+                assert_eq!(ids.len(), count);
+                let index = TypeIndex::parse(&result_rows[rows::TYPE_INDEX]).unwrap();
+                let registry =
+                    ibcmd_restructure_engine::si::parse(&result_rows[rows::REGISTRY]).unwrap();
+                let class = class_of_kind("ExternalDataSource").unwrap();
+                let section = index.section(class).unwrap();
+                assert_eq!(section.entries.len(), count);
+                let root_id = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+                    &input.staged_rows["root"],
+                )
+                .unwrap();
+                let root =
+                    parse_row_strict(&inflate(&input.staged_rows[&root_id]).unwrap()).unwrap();
+                let root_ids = collections(&root)
+                    .into_iter()
+                    .find(|c| c.class == class)
+                    .unwrap()
+                    .objects;
+                assert_eq!(
+                    section
+                        .entries
+                        .iter()
+                        .map(|entry| entry.object.as_str())
+                        .collect::<Vec<_>>(),
+                    iteration_order(root_ids.iter().map(String::as_str)).unwrap()
+                );
+                for id in ids {
+                    let tree =
+                        parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
+                    let names = object_names("ExternalDataSource", &tree).unwrap();
+                    let entry = section
+                        .entries
+                        .iter()
+                        .find(|entry| entry.object == id)
+                        .unwrap();
+                    assert_eq!(entry.types.len(), 3);
+                    for (ordinal, (actual, expected)) in
+                        entry.types.iter().zip(&names.types).enumerate()
+                    {
+                        assert_eq!(actual.index, ordinal as u32);
+                        assert_eq!(actual.type_id, expected.type_id);
+                        assert_eq!(actual.value_id, expected.value_id);
+                    }
+                    let record = registry
+                        .records
+                        .iter()
+                        .find(|record| record.uuid == id)
+                        .unwrap();
+                    assert_eq!(registry.classes[record.kind], class);
+                }
+            }
+        }
+    }
+    assert!(errors.is_empty(), "ExternalDataSource refusal: {errors:?}");
 }
 
 #[test]
