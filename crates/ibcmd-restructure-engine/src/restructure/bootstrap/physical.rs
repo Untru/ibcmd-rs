@@ -201,6 +201,14 @@ pub(super) fn build(
         })
         .map(|collection| collection.objects.as_slice())
         .unwrap_or_default();
+    // The frozen combined Coverage postimages establish a single-owner
+    // triplet, not how native allocation interleaves multiple services.
+    // Keep this semantic frontier closed until the multi-owner native
+    // control is measured; it is not a storage or resource capacity limit.
+    ensure!(
+        integration_services.len() <= 1,
+        "native allocation order for multiple IntegrationService owners is not yet independently measured"
+    );
     let integration_allocations = integration_services
         .len()
         .checked_mul(integration_service_layout::RELATIONS.len())

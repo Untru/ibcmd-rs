@@ -38,4 +38,10 @@ run at this checkpoint: the four native records are from the frozen full
 generated Coverage configurations, and the portable test projects those
 measured table definitions. Live File, PostgreSQL and MSSQL, new native
 channel layouts and complete cross-family cache precedence remain open.
+Independent review identified unmeasured multi-owner allocation as a
+semantic admission frontier. A generated two-owner regression demonstrates
+the former inferred publication and keeps that case explicitly refused
+until a native multi-owner control establishes the actual ordering. This
+is an outstanding valid-input implementation task, not a supported-product
+size or owner-count limit.
 The normal lifecycle and #817 are not closed by this evidence.
