@@ -4,6 +4,7 @@ use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     common::{Header, Localized},
     export::ObjectNames,
+    native_text,
     xml::{Element, MetadataXml},
     xml_names::is_ncname,
 };
@@ -338,7 +339,7 @@ pub(super) struct Register {
 }
 pub(super) fn decode_register(
     xml: &[u8],
-    header: Header,
+    mut header: Header,
     names: ObjectNames,
     compiler: &DescriptorContext,
 ) -> Result<Register> {
@@ -380,7 +381,7 @@ pub(super) fn decode_register(
         "calculation register chart is not a calculation chart"
     );
     let identity = identity(&names, l::REGISTER_GENERATED)?;
-    let presentations = l::REGISTER_PRESENTATIONS
+    let mut presentations: Vec<(&'static str, Localized)> = l::REGISTER_PRESENTATIONS
         .iter()
         .map(|&property| {
             (
@@ -392,6 +393,16 @@ pub(super) fn decode_register(
             )
         })
         .collect();
+    // The closed XML roundtrip proved the descriptor's complete stored AST.
+    // Its exporter removes the storage CRLF representation; restore the
+    // canonical stored display strings before generating service caches.
+    for (_, text) in header.synonym.iter_mut().chain(
+        presentations
+            .iter_mut()
+            .flat_map(|(_, pairs)| pairs.iter_mut()),
+    ) {
+        *text = native_text(text);
+    }
     Ok(Register {
         header,
         generated_identities: identity.generated_identities,
