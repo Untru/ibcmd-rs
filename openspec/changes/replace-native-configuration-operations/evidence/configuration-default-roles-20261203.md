@@ -30,7 +30,7 @@ transition when an existing role assignment or membership changes.
 
 ## Failing-first compiler and source patch
 
-At the test-only commit `c5ef8038a`, run:
+At the test-only commit `84ddb8136`, run:
 
 ```text
 cargo test --locked -p ibcmd-compiler --lib default_role
@@ -68,5 +68,27 @@ PATH was empty and tool/platform environment selectors absent, and the
 small test directories were removed automatically. This is a candidate
 failing-first witness, not a new independent native measurement.
 
-Full candidate CLI, broad checks and native existing membership/security
-acceptance remain separate verification steps.
+## Integrated candidate File source stage
+
+At `394cfbd62` the following actual CLI regression passed (1/1; 3.56s):
+
+```text
+cargo test --locked -p ibcmd-rs --test integration --no-default-features file_infobase::default_role_source_stage_clears_the_pair_and_removes_the_bound_role
+```
+
+On both exact runtime profiles, first publication of the disposable compact
+fixture with its bound default Role succeeds without native tools. The
+active root has the exact ordered reference and redundant UUID. Clearing
+the list through actual File source intake writes a nil/empty pair and
+retains every other property. Removing the now-unreferenced Role descriptor
+and Rights body produces a complete CF → XML readback with no missing or
+extra source files and the original CF unchanged. Actual File staging
+includes the Role descriptor and body in `deleted`, while active CONFIG,
+PARAMS, FILES and every other table's rows remain unchanged. A dangling
+default reference after removal is refused without changing the valid stage
+or backup. The permanent regression covers exactly these two profiles.
+
+Existing application of a structural/default-role change, populated-user
+security lifecycle, live SQL and the full combined check remain separate
+verification steps; this result is source preparation, not native
+structural apply equivalence.

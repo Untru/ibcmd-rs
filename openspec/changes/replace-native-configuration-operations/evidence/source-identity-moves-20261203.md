@@ -62,6 +62,9 @@ npx --yes @fission-ai/openspec@1.6.0 validate replace-native-configuration-opera
   prepared stage and backup byte-identical.
 - Physical adapter policy passed without a baseline update; format,
   `git diff --check` and strict OpenSpec passed.
+- Full `cargo xtask check --keep-going` at `b27a5cf53`: 36/36 checks
+  passed, including 592/592 integrated tests with 3 established ignored
+  cases. The commit is published in the existing draft PR.
 
 This proves source → CF → source and File pending publication for these
 scenarios; it does not prove native-equivalent active role membership or
