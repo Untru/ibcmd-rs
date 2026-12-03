@@ -13,7 +13,10 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     extension::assert_structure,
     initial::{InitialTableRows, InitialValue},
-    schema::{PhysicalTable, SqlType, create_index_sql, create_table_sql},
+    schema::{
+        PhysicalTable, SqlType, create_first_publication_table_sql, create_index_sql,
+        mssql_publication::first_core_lock_transition_required,
+    },
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use sha2::{Digest, Sha256};
@@ -72,7 +75,12 @@ pub(super) fn plan(
         &now,
     )?;
     publication.require_no_structural_operations()?;
-    let layout = layout::Layout::read(client, &options.database, storage)?;
+    let layout = layout::Layout::read(
+        client,
+        &options.database,
+        storage,
+        first_core_lock_transition_required(publication.created_tables().len()),
+    )?;
     let script = render(&source, &publication, options, offset, &layout)?;
     let sha = hex_lower(&Sha256::digest(script.as_bytes()));
     report.script_sha256 = Some(sha.clone());
@@ -127,6 +135,15 @@ pub(super) fn plan(
             .iter()
             .map(|group| group.table().to_owned()),
     );
+    for table in layout.changed_core_tables() {
+        if !report
+            .tables_touched
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(table))
+        {
+            report.tables_touched.push(table.to_owned());
+        }
+    }
     report.not_written.extend(
         publication
             .preserved_platform_state()
@@ -291,6 +308,13 @@ fn assert_initial_records(
         table.name
     )?;
     assert_structure(sql, table, "");
+    if table.inline_pk.is_some() {
+        writeln!(
+            sql,
+            "IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{}',N'U') AND is_primary_key=1 AND type=1 AND is_unique=1 AND allow_page_locks=0 AND allow_row_locks=1) THROW 57304,'generated clustered primary index lock options differ from native first publication',1;",
+            table.name
+        )?;
+    }
     if let Some(group) = group {
         let mut ordered = Vec::new();
         ordered.try_reserve_exact(group.rows().len())?;
@@ -532,7 +556,7 @@ fn render(
 }
 
 fn initial_table_sql(table: &PhysicalTable) -> String {
-    create_table_sql(table, "")
+    create_first_publication_table_sql(table, "")
 }
 
 fn render_mode(
@@ -545,6 +569,11 @@ fn render_mode(
 ) -> Result<String> {
     plan.require_no_structural_operations()?;
     plan.require_source(source)?;
+    ensure!(
+        layout.has_core_transition()
+            == first_core_lock_transition_required(plan.created_tables().len()),
+        "core lock transition does not match the first physical relation inventory"
+    );
     ensure!(
         source.active.is_empty(),
         "first publication has an active configuration"
@@ -569,6 +598,7 @@ fn render_mode(
             offset.unwrap_or(0),
         )?;
     }
+    layout.apply_core_options(&mut sql)?;
     for table in plan.created_tables() {
         identifier(&table.name)?;
         for column in &table.columns {
@@ -673,7 +703,16 @@ impl FirstPublication {
                 .collect();
             let proof = catalog::GeneratedProof::capture(session, names)?;
             let versions = capture_initial_versions(session, &self.publication)?;
-            recovery::seal(self, options, dir, token, &proof, &versions)?;
+            let core_postimage = self.layout.capture_postimage(session)?;
+            recovery::seal(
+                self,
+                options,
+                dir,
+                token,
+                &proof,
+                &versions,
+                &core_postimage,
+            )?;
             crate::cancel::check()?;
             Ok(())
         };
@@ -788,6 +827,27 @@ mod tests {
             &first.layout,
         )
         .unwrap();
+        assert!(first.publication.created_tables().is_empty());
+        assert!(!first_core_lock_transition_required(0));
+        assert!(first_core_lock_transition_required(1));
+        assert!(!rendered.contains("SET (LOCK_ESCALATION = DISABLE)"));
+        assert!(!rendered.contains("SET (ALLOW_PAGE_LOCKS = OFF)"));
+        let transition = layout::Layout::test_layout_with_core_transition();
+        // A descriptor-only publication cannot be given a physical lock
+        // transition even by the caller; it must follow the actual relation
+        // inventory of the complete portable plan.
+        assert!(
+            render(
+                &first.source,
+                &first.publication,
+                &options,
+                first.offset,
+                &transition
+            )
+            .is_err()
+        );
+        let mut rendered = String::new();
+        transition.apply_core_options(&mut rendered).unwrap();
         // Native first application changes ten existing core tables, with
         // seven named clustered FileName/PartNo primary keys. Empty create
         // and staging retain the original options.
@@ -826,12 +886,32 @@ mod tests {
                 "missing native core primary index option for {table}"
             );
         }
+        assert_eq!(
+            rendered.matches("SET (LOCK_ESCALATION = DISABLE)").count(),
+            10
+        );
+        assert_eq!(rendered.matches("SET (ALLOW_PAGE_LOCKS = OFF)").count(), 14);
+        assert!(rendered.contains("ALTER INDEX [PK_test_SchemaStorage] ON dbo.[SchemaStorage] SET (ALLOW_PAGE_LOCKS = OFF)"));
+        assert!(!rendered.contains("ALTER TABLE dbo.[SchemaStorage] SET (LOCK_ESCALATION"));
         let relation = ibcmd_restructure::initial::enumeration(53, &[[1; 16]]).unwrap();
         assert!(
             initial_table_sql(relation.records.definition())
                 .contains("primary key WITH (ALLOW_PAGE_LOCKS = OFF, ALLOW_ROW_LOCKS = ON)"),
             "new inline PK must use measured native final options"
         );
+        let mut restored = String::new();
+        transition.restore_core_options(&mut restored).unwrap();
+        assert_eq!(
+            restored.matches("SET (LOCK_ESCALATION = TABLE)").count(),
+            10
+        );
+        assert_eq!(restored.matches("SET (ALLOW_PAGE_LOCKS = ON)").count(), 14);
+        let post = transition.test_postimage();
+        let guard = transition.recovery_guard_sql(&post);
+        assert!(guard.contains(post.digest()));
+        // The source digest is not the recovery postcondition, even when
+        // the physical structure rather than row data alone changed.
+        assert!(guard.contains(&format!("Digest=''{}''", post.digest())));
     }
 
     #[test]
@@ -884,6 +964,7 @@ mod tests {
                 "row-state-contract",
                 &proof,
                 &BTreeMap::new(),
+                &first.layout.test_postimage(),
             )
             .unwrap();
             let restore = fs::read_to_string(dir.join("restore.sql")).unwrap();
@@ -1014,6 +1095,7 @@ mod tests {
             "first-test",
             &proof,
             &BTreeMap::new(),
+            &first.layout.test_postimage(),
         )
         .unwrap();
         let restore = fs::read(directory.join("restore.sql")).unwrap();
@@ -1045,6 +1127,7 @@ mod tests {
             "no-bytes",
             &proof,
             &BTreeMap::new(),
+            &first.layout.test_postimage(),
         )
         .unwrap();
         assert!(manifest_only.join("manifest.json").is_file());

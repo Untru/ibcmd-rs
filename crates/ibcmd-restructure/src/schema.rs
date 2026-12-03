@@ -825,6 +825,7 @@ pub use ibcmd_schema::information_register as information_register_layout;
 pub use ibcmd_schema::initial_cache_phases;
 pub use ibcmd_schema::integration_service as integration_service_layout;
 pub use ibcmd_schema::metadata_child_storage_facts;
+pub use ibcmd_schema::mssql_publication;
 pub use ibcmd_schema::sequence as sequence_layout;
 mod accumulation;
 pub use accumulation::*;
@@ -2454,12 +2455,28 @@ pub fn physical_tables(object: &TableView<'_>) -> Result<Vec<PhysicalTable>> {
 
 /// `create table dbo._X<suffix> (...)` as the platform writes it.
 pub fn create_table_sql(table: &PhysicalTable, suffix: &str) -> String {
+    render_create_table(table, suffix, false)
+}
+
+/// First-publication final catalog rule. The native CREATE TABLE trace has
+/// a plain inline primary key, but its published clustered primary index
+/// always disables page locks. Specify those measured options atomically
+/// when creating the new relation. The raw trace renderer remains exact.
+pub fn create_first_publication_table_sql(table: &PhysicalTable, suffix: &str) -> String {
+    render_create_table(table, suffix, true)
+}
+
+fn render_create_table(table: &PhysicalTable, suffix: &str, first_publication: bool) -> String {
     let body = table
         .columns
         .iter()
         .map(|column| {
             let inline = if table.inline_pk.as_deref() == Some(column.name.as_str()) {
-                " primary key"
+                if first_publication {
+                    " primary key WITH (ALLOW_PAGE_LOCKS = OFF, ALLOW_ROW_LOCKS = ON)"
+                } else {
+                    " primary key"
+                }
             } else {
                 ""
             };
