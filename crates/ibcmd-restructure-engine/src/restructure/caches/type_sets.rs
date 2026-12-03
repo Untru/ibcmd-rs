@@ -118,6 +118,13 @@ const PROCESS_TASK_FAMILIES: &[Family] = &[
     (bt::TASK_REF_SET, &[(bt::TASK, bt::REF_SLOT)]),
     (bt::TASK_OBJECT_SET, &[(bt::TASK, bt::OBJECT_SLOT)]),
 ];
+const ACCOUNTING_REGISTER_FAMILIES: &[Family] = &[(
+    ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_TYPE_SET,
+    &[(
+        ibcmd_restructure::schema::accounting_register_layout::KIND,
+        ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_SLOT,
+    )],
+)];
 
 pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
     FAMILIES
@@ -127,6 +134,7 @@ pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
         .chain(ACCUMULATION_REGISTER_FAMILIES)
         .chain(CALCULATION_REGISTER_FAMILIES)
         .chain(PROCESS_TASK_FAMILIES)
+        .chain(ACCOUNTING_REGISTER_FAMILIES)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -43,7 +43,12 @@ fn dictionary_key(name: &str) -> FieldEntry {
     f
 }
 
-fn relation(name: String, number: u64, fields: &[FieldEntry], indexes: Vec<Brace>) -> Brace {
+pub(super) fn relation(
+    name: String,
+    number: u64,
+    fields: &[FieldEntry],
+    indexes: Vec<Brace>,
+) -> Brace {
     brace_list![
         Brace::str(name),
         Brace::str("N"),
@@ -317,9 +322,13 @@ pub fn accumulation_register_entries(
 }
 
 pub fn accumulation_option_entry(number: u64) -> Result<Brace> {
+    register_option_entry(number, l::OPTION_KIND)
+}
+
+pub(super) fn register_option_entry(number: u64, kind: &str) -> Result<Brace> {
     ensure!(number > 0, "invalid accumulation option relation number");
     Ok(relation(
-        format!("{}{number}", l::OPTION_KIND),
+        format!("{kind}{number}"),
         number,
         &[
             binary("RegID", 16),

@@ -81,6 +81,7 @@ pub(super) struct VerifiedDescriptor {
     pub characteristic_chart: Option<super::characteristic_charts::Chart>,
     pub account_chart: Option<super::account_charts::AccountChart>,
     pub business_task: Option<super::business_task::Owner>,
+    pub accounting_register: Option<super::accounting_registers::AccountingRegister>,
     style: bool,
     role: bool,
 }
@@ -109,6 +110,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::characteristic_charts::KIND
         || kind == super::account_charts::KIND
         || super::business_task::admitted(kind)
+        || kind == super::accounting_registers::KIND
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -293,6 +295,7 @@ pub(super) fn verify(
                     || kind == super::characteristic_charts::KIND
                     || kind == super::account_charts::KIND
                     || super::business_task::admitted(kind)
+                    || kind == super::accounting_registers::KIND
                 {
                     (None, None)
                 } else {
@@ -312,6 +315,7 @@ pub(super) fn verify(
                     || kind == super::information_registers::KIND
                     || kind == super::accumulation_registers::KIND
                     || super::business_task::admitted(kind)
+                    || kind == super::accounting_registers::KIND
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -506,6 +510,16 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let accounting_register = (candidate.kind == super::accounting_registers::KIND)
+            .then(|| {
+                super::accounting_registers::decode(
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                )
+            })
+            .transpose()?;
         let business_task = super::business_task::admitted(&candidate.kind)
             .then(|| {
                 super::business_task::decode(
@@ -543,6 +557,7 @@ pub(super) fn verify(
                         characteristic_chart,
                         account_chart,
                         business_task,
+                        accounting_register,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }

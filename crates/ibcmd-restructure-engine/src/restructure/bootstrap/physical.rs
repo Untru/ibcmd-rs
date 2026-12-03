@@ -67,6 +67,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub characteristic_charts: &'a [super::characteristic_charts::Chart],
     pub account_charts: &'a [super::account_charts::AccountChart],
     pub business_task: &'a [super::business_task::Owner],
+    pub accounting_registers: &'a [super::accounting_registers::AccountingRegister],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -183,6 +184,7 @@ pub(super) fn build(
         characteristic_charts,
         account_charts,
         business_task,
+        accounting_registers,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -262,7 +264,10 @@ pub(super) fn build(
                         || calculation_registers
                             .iter()
                             .any(|owner| owner.header.uuid == *id)
-                        || business_task.iter().any(|owner| owner.header.uuid == *id)),
+                        || business_task.iter().any(|owner| owner.header.uuid == *id)
+                        || accounting_registers
+                            .iter()
+                            .any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
@@ -291,6 +296,9 @@ pub(super) fn build(
         register.bind(calculation_charts, &created, &common)?;
     }
     super::business_task::bind(business_task, &common)?;
+    for register in accounting_registers {
+        register.bind(account_charts, &created, &common)?;
+    }
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
@@ -302,6 +310,7 @@ pub(super) fn build(
         && characteristic_charts.is_empty()
         && account_charts.is_empty()
         && business_task.is_empty()
+        && accounting_registers.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -582,6 +591,13 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(characteristic_charts.len()))
         .and_then(|count| count.checked_add(account_charts.len()))
         .and_then(|count| count.checked_add(business_allocations))
+        .and_then(|count| {
+            accounting_registers
+                .iter()
+                .try_fold(count, |count, register| {
+                    count.checked_add(register.allocation_count())
+                })
+        })
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -688,6 +704,12 @@ pub(super) fn build(
     }
     for register in calculation_registers {
         register.allocate(&mut running)?;
+    }
+    for register in accounting_registers {
+        register.allocate(&mut running, &common)?;
+    }
+    for register in accounting_registers {
+        register.allocate_option(&mut running)?;
     }
     for exchange in exchange_plans {
         for attribute in &exchange.members.attributes {
@@ -815,6 +837,9 @@ pub(super) fn build(
     }
     for chart in account_charts {
         chart.append_names(&running.names_after, &mut table_names)?;
+    }
+    for register in accounting_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
     }
     for exchange in exchange_plans {
         let facts = &exchange.facts;
@@ -980,6 +1005,24 @@ pub(super) fn build(
             &mut tables,
         )?;
     }
+    for register in accounting_registers {
+        register.append_tables(
+            &running.names_after,
+            &context.refs,
+            &context.common,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
+    for register in accounting_registers {
+        register.append_option(
+            &running.names_after,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
+        )?;
+    }
     for exchange in exchange_plans {
         let number = running
             .names_after
@@ -1122,6 +1165,13 @@ pub(super) fn build(
         &mut sets,
         &mut synonyms,
         &mut help,
+    )?;
+    super::accounting_registers::append_caches(
+        accounting_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
     )?;
     let exchange_section = if !exchange_plans.is_empty() {
         service.insert(
@@ -1607,6 +1657,9 @@ pub(super) fn build(
     for register in calculation_registers {
         register_owners.push(register.recorder_owner(&created)?);
     }
+    for register in accounting_registers {
+        register_owners.push(register.recorder_owner(&created)?);
+    }
     let recorder_order = created
         .iter()
         .filter(|doc| doc.kind == ObjectKind::Document)
@@ -1640,8 +1693,16 @@ pub(super) fn build(
         .iter()
         .map(|chart| chart.xdto(&context.common, &refs))
         .collect::<Result<Vec<_>>>()?;
-    let mut model =
-        XdtoModel::initial_objects_with_deferred_references(&xdto, &enum_types, &deferred)?;
+    let mut accounting_blocks = Vec::new();
+    for register in accounting_registers {
+        accounting_blocks.extend(register.xdto(account_charts, &created, &refs, &common)?);
+    }
+    let mut model = XdtoModel::initial_objects_with_family_phases(
+        &xdto,
+        &enum_types,
+        &deferred,
+        &accounting_blocks,
+    )?;
     for register in information_registers {
         register.append_xdto(&created, &context.refs, &refs, &context.common, &mut model)?;
     }

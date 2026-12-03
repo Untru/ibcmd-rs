@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account_chart;
+pub mod accounting_register;
 pub mod accumulation_register;
 pub mod bot_queue;
 pub mod business_task;

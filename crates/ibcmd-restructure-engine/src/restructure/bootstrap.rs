@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod account_charts;
+mod accounting_registers;
 mod accumulation_registers;
 mod business_task;
 mod calculation_families;
@@ -353,6 +354,7 @@ pub fn plan_with_clock(
     let mut characteristic_charts = Vec::new();
     let mut account_charts = Vec::new();
     let mut business_task_owners = Vec::new();
+    let mut accounting_registers = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -561,6 +563,15 @@ pub fn plan_with_clock(
                             )?);
                         }
                         business_task_owners.push(owner);
+                        continue;
+                    }
+                    if let Some(register) = verified.accounting_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "accounting register identity differs from staged owner"
+                        );
+                        records.extend(register.records(&mut classes, &uuid)?);
+                        accounting_registers.push(register);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -964,6 +975,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for register in &accounting_registers {
+        let owner = Uuid::parse_str(&register.header.uuid)?;
+        for id in &register.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial accounting register generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -1181,6 +1205,7 @@ pub fn plan_with_clock(
             characteristic_charts: &characteristic_charts,
             account_charts: &account_charts,
             business_task: &business_task_owners,
+            accounting_registers: &accounting_registers,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,
