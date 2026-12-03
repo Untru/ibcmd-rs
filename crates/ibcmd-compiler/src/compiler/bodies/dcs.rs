@@ -278,7 +278,12 @@ fn verify_schema_round_trip(
             DcsCodecError::RoundTrip(format!("the compiled body does not export: {error}"))
         })
     };
-    let expected = document_without_shell(source);
+    // Fresh import canonicalizes recognized standard keys to their native
+    // storage spelling. The configuration's ScriptVariant is applied by
+    // the outer exporter, not the context-free schema reader used here.
+    let storage_source = ibcmd_xml::dcs_parameters::with_storage_parameter_names(source)
+        .map_err(|error| DcsCodecError::RoundTrip(error.to_string()))?;
+    let expected = document_without_shell(&storage_source);
     let exported = export("xml-2.20")?;
     let actual = document_without_shell(&exported);
     if expected == actual {
@@ -2607,6 +2612,28 @@ mod tests {
             reexported_text
                 .contains("<dcscor:value xsi:type=\"xs:string\">Probe Title</dcscor:value>")
         );
+    }
+
+    #[test]
+    fn english_standard_parameter_source_matches_native_fresh_storage() {
+        // Both current native platforms store this existing public Coverage
+        // variant's standard key in Russian, even when its ScriptVariant and
+        // the submitted template are English. The 8.5 input was authored on
+        // 8.5.1.1150 and re-imported on 8.5.1.1529 for the native control.
+        for (source, expected) in [
+            (
+                include_bytes!("../../../../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-english-composition/native/CommonTemplates/CovEnglishComposition/Ext/Template.xml").as_slice(),
+                "d512753465830699abe6979a1840fcac6d618423735d039a76d04594447074d2",
+            ),
+            (
+                include_bytes!("../../../../../tests/fixtures/1c-fixtures/coverage/8.5.1.1150/corpus-english-composition/native/CommonTemplates/CovEnglishComposition/Ext/Template.xml").as_slice(),
+                "a5a24e6088a0cabc737e26230a20f60b13dcf9c704067c16a72cd1b145635ace",
+            ),
+        ] {
+            let blob = compile_dcs(&DcsCodecProfile::fixture(), DcsTemplateKind::Schema, source)
+                .expect("English source is a platform-proven template");
+            assert_eq!(format!("{:x}", Sha256::digest(inflate(&blob).unwrap())), expected);
+        }
     }
 
     #[test]

@@ -12,6 +12,20 @@ const AREA: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/area-template"
 /// parameter keys. User data parameters and all surrounding bytes are retained.
 /// The caller determines the script variant from the configuration root record.
 pub fn with_english_parameter_names(source: &[u8]) -> Result<Vec<u8>, DcsInnerSchemaError> {
+    with_parameter_names(source, ibcmd_schema::dcs_parameter_names::english_name)
+}
+
+/// The storage spelling of standard keys in a freshly imported DCS schema.
+/// Native 8.3.27.2214 and 8.5.1.1529 both store the Russian spelling,
+/// independently of the configuration's ScriptVariant and locale.
+pub fn with_storage_parameter_names(source: &[u8]) -> Result<Vec<u8>, DcsInnerSchemaError> {
+    with_parameter_names(source, ibcmd_schema::dcs_parameter_names::storage_name)
+}
+
+fn with_parameter_names(
+    source: &[u8],
+    spelling: fn(&str) -> Option<&'static str>,
+) -> Result<Vec<u8>, DcsInnerSchemaError> {
     // quick-xml positions are relative to its input after BOM detection.
     // Strip it explicitly so replacement spans use the original byte offsets.
     let body = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
@@ -65,8 +79,8 @@ pub fn with_english_parameter_names(source: &[u8]) -> Result<Vec<u8>, DcsInnerSc
                         .map_err(|_| malformed("DCS parameter name is not UTF-8"))?;
                     let name = quick_xml::escape::unescape(raw)
                         .map_err(|error| DcsInnerSchemaError::Malformed(error.to_string()))?;
-                    if let Some(english) = ibcmd_schema::dcs_parameter_names::english_name(&name) {
-                        replacements.push((start, before, english));
+                    if let Some(localized) = spelling(&name) {
+                        replacements.push((start, before, localized));
                     }
                 }
                 stack
@@ -169,6 +183,39 @@ mod tests {
         assert_eq!(
             with_english_parameter_names(source.as_bytes()).unwrap(),
             expected.as_bytes()
+        );
+    }
+
+    #[test]
+    fn storage_names_are_qualified_and_values_remain_unchanged() {
+        let source = format!(
+            "\u{feff}<schema xmlns=\"{}\" xmlns:c=\"{}\" xmlns:s=\"{}\" xmlns:o=\"urn:other\"><appearance><c:item><c:parameter>BackColor</c:parameter><c:value>BackColor</c:value></c:item></appearance><inputParameters><c:item><c:parameter>ChoiceForm</c:parameter></c:item></inputParameters><s:outputParameters><c:item><c:parameter>Title</c:parameter></c:item></s:outputParameters><s:dataParameters><c:item><c:parameter>Title</c:parameter></c:item></s:dataParameters><appearance><c:item><c:parameter>CustomName</c:parameter></c:item></appearance><o:appearance><c:item><c:parameter>BackColor</c:parameter></c:item></o:appearance></schema>",
+            String::from_utf8_lossy(SCHEMA),
+            String::from_utf8_lossy(CORE),
+            String::from_utf8_lossy(SETTINGS)
+        );
+        let expected = source
+            .replacen(
+                "<c:parameter>BackColor</c:parameter>",
+                "<c:parameter>ЦветФона</c:parameter>",
+                1,
+            )
+            .replacen(
+                "<c:parameter>ChoiceForm</c:parameter>",
+                "<c:parameter>ФормаВыбора</c:parameter>",
+                1,
+            )
+            .replacen(
+                "<c:parameter>Title</c:parameter>",
+                "<c:parameter>Заголовок</c:parameter>",
+                1,
+            );
+        let storage = with_storage_parameter_names(source.as_bytes()).unwrap();
+        assert_eq!(storage, expected.as_bytes());
+        assert_eq!(with_storage_parameter_names(&storage).unwrap(), storage);
+        assert_eq!(
+            with_english_parameter_names(&storage).unwrap(),
+            source.as_bytes()
         );
     }
 
