@@ -67,6 +67,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** the absence of a body SHALL not cause an invented bundle or rejection of a valid descriptor
 - **AND** the form body validation for a present managed body SHALL remain strict; an unrepresented present ordinary body SHALL fail before publication until its physical contract is implemented.
 
+#### Scenario: Initial Sequence recorder and boundary relations
+
+- **GIVEN** the first stage contains Sequence declarations bound to a nonempty list of declared documents and represented dimensions
+- **WHEN** the complete descriptor graph and references have been validated
+- **THEN** the plan SHALL allocate each sequence's main and boundary relations, dimensions and represented shared-field indexes in native order
+- **AND** its registry, generated-type index, record-set type group, table names, document relationship cache and XDTO types SHALL reproduce the measured native outputs
+- **AND** no runtime sequence or boundary records SHALL be invented
+- **AND** unknown references, empty document lists and unrepresented mapping/physical effects SHALL fail before publication.
+
 #### Scenario: Initial catalogs and documents
 
 - **GIVEN** a complete staged configuration containing admitted Catalog and Document objects

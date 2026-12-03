@@ -324,6 +324,18 @@ values, and use the measured root-family/hash traversal when merging them with
 other presentations. Present bodies continue to require their declared type's
 complete body validator.
 
+### Sequence first publication
+
+Sequence roots allocate the main relation, its ordered dimensions and
+represented shared attributes/index names, then the boundary relation.
+The main relation has Period and the actual document recorder type,
+nonunique recorder index if dimensions exist, and unique dimensions/period/
+recorder key. The boundary relation uses the same dimension fields and
+its own optional recorder composite type; it has a unique dimension index
+only when dimensions exist. Both relations start empty. Service caches
+retain the native generated type ordering, document relationship and
+record/record-set XDTO shapes.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

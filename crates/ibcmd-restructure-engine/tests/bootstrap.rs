@@ -36,6 +36,8 @@ mod registry_identity;
 mod registry_only;
 #[path = "bootstrap/scheduled_jobs.rs"]
 mod scheduled_jobs;
+#[path = "bootstrap/sequences.rs"]
+mod sequences;
 #[path = "bootstrap/subsystems.rs"]
 mod subsystems;
 
@@ -401,6 +403,10 @@ fn member_source_input(
     }
     if members.common_form_descriptors {
         common_forms::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.sequences {
+        sequences::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1827,6 +1833,7 @@ struct MemberSource {
     constant_options: Option<constants::Mode>,
     bots: bool,
     common_form_descriptors: bool,
+    sequences: Option<sequences::Mode>,
 }
 
 #[test]
