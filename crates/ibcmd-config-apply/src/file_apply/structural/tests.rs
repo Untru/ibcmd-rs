@@ -254,6 +254,132 @@ fn staged(profile: BootstrapProfile) -> (Scratch, String, Vec<Cell>) {
     staged_with_target(profile, false)
 }
 
+#[test]
+fn exact_1529_file_apply_publishes_the_reserved_name_and_repeat() {
+    use crate::restructure::plan::NameAllocation;
+
+    let profile = BootstrapProfile::Platform85;
+    for (policy, expected, maximum) in [
+        (NameAllocation::Platform85_1529, 55, 57),
+        (NameAllocation::AppendOnly, 58, 58),
+    ] {
+        let scratch = fixture();
+        stage(&scratch, rows_with_target(&scratch, profile, 0, "", true));
+        file_apply::apply(&scratch.0, Some(profile)).unwrap();
+        let db = FileDb::open(&scratch.0).unwrap();
+        let records = db
+            .tables()
+            .filter(|table| table.name.starts_with("_Reference"))
+            .map(|table| {
+                let row = table
+                    .fields
+                    .iter()
+                    .map(|field| match field.kind {
+                        FieldKind::Binary => {
+                            Cell::Binary(vec![
+                                if field.name == "_IDRREF" { 4 } else { 0 };
+                                field.length as usize
+                            ])
+                        }
+                        FieldKind::RowVersion => {
+                            Cell::RowVersion([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0])
+                        }
+                        FieldKind::Bool => Cell::Bool(false),
+                        FieldKind::VarString => {
+                            Cell::String(if field.name == "_CODE" { "R001" } else { "row" }.into())
+                        }
+                        ref kind => panic!("unexpected Catalog column type {kind:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                (table.name.clone(), row)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        drop(db);
+        let changes = records
+            .iter()
+            .map(|(name, record)| Mutation::Rows {
+                table: name,
+                rows: std::slice::from_ref(record),
+            })
+            .collect::<Vec<_>>();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&changes)
+            .unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let prior = records
+            .iter()
+            .map(|(name, _)| {
+                let fields = db.table(name).unwrap().fields.clone();
+                let row = db.rows(name).unwrap().remove(0);
+                (
+                    name.clone(),
+                    fields.into_iter().zip(row).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        drop(db);
+        stage(&scratch, rows_with_target(&scratch, profile, 12, "", true));
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let report =
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        assert_eq!(report.restructured_tables, 1);
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let params = db.config_rows("PARAMS").unwrap();
+        let names = DbNames::parse_row(
+            &params
+                .iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        assert_eq!(names.max, maximum);
+        assert_eq!(
+            names.number_of("9ce70b7a-323a-4aee-b905-14c77f7acba5", "Fld"),
+            Some(expected)
+        );
+        let field = format!("_FLD{expected}");
+        assert_eq!(
+            db.tables()
+                .filter(|table| table.name.starts_with("_Reference")
+                    && table.fields.iter().any(|column| column.name == field))
+                .count(),
+            1
+        );
+        for (name, old) in prior {
+            let fields = db.table(&name).unwrap().fields.clone();
+            let row = db.rows(&name).unwrap().remove(0);
+            let fields = fields.iter().zip(row).collect::<Vec<_>>();
+            for (original, value) in old {
+                if original.kind != FieldKind::RowVersion {
+                    let actual = fields
+                        .iter()
+                        .find(|(new, _)| new.name == original.name)
+                        .unwrap();
+                    assert_eq!(actual.1, value);
+                }
+            }
+            if let Some((_, value)) = fields.iter().find(|(new, _)| new.name == field) {
+                assert_eq!(*value, Cell::String(String::new()));
+            }
+        }
+        drop(db);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            before
+        );
+        let applied = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        assert!(
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), applied);
+    }
+}
+
 fn staged_with_target(
     profile: BootstrapProfile,
     include_target: bool,

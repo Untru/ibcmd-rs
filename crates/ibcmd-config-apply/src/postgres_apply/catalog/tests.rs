@@ -246,18 +246,20 @@ fn read_only_preview_refuses_changed_source_before_artifacts() -> Result<()> {
         ),
     ];
     for (name, change, restore) in cases {
-        let preview = client.with_session(|c| match attempt(c, &options, None)? {
-            Attempt::Preview(preview) => Ok(preview),
-            Attempt::Complete(_) => {
-                anyhow::bail!("fixture did not produce a catalog-mutating plan")
-            }
-        })?;
+        let preview =
+            client.with_session(|c| match attempt(c, &options, None, Default::default())? {
+                Attempt::Preview(preview) => Ok(preview),
+                Attempt::Complete(_) => {
+                    anyhow::bail!("fixture did not produce a catalog-mutating plan")
+                }
+            })?;
         ensure!(!options.recovery_root.exists() && client.with_session(source)? == before);
         client.with_session(|c| execute(c, change))?;
         let changed = client.with_session(source)?;
         let changed_facts = client.with_session(facts)?;
         ensure!(changed != before || changed_facts != original_facts);
-        let refused = client.with_session(|c| attempt(c, &options, Some(preview)));
+        let refused =
+            client.with_session(|c| attempt(c, &options, Some(preview), Default::default()));
         ensure!(
             refused.is_err(),
             "fresh protected snapshot admitted stale {name}"

@@ -30,10 +30,11 @@ platform executable. An empty stage SHALL return success without mutation.
 ### Requirement: Exact MSSQL first-publication profile
 
 The SQL-only apply SHALL admit the evidenced exact 8.5.1.1529 storage profile
-for first publication and a subsequent empty-stage no-op, after verifying the
-live layout and identity fingerprints. It SHALL NOT treat that build as
-8.5.1.1150 or enable unmeasured activation, dynamic apply, extension writes or
-nonempty incremental publication.
+for first publication, a subsequent empty-stage no-op and the evidenced
+existing plain Catalog transition, after verifying the live layout and identity
+fingerprints. It SHALL NOT treat that build as 8.5.1.1150 or enable unmeasured
+activation, dynamic apply, extension writes or other unmeasured nonempty
+incremental publication.
 
 #### Scenario: First publication and repeat on the exact build
 
@@ -45,8 +46,16 @@ nonempty incremental publication.
 #### Scenario: An unmeasured subsequent update
 
 - **GIVEN** a nonempty active configuration and nonempty stage on 8.5.1.1529
-- **WHEN** exclusive apply is requested
+- **WHEN** exclusive apply is requested for a transition outside the evidenced existing Catalog scope
 - **THEN** it refuses before writing an incremental plan
+
+#### Scenario: Existing plain Catalog on the exact build
+
+- **GIVEN** a nonempty active configuration on 8.5.1.1529 with a measured existing plain Catalog ledger and a stage changing Catalog Comment or adding unindexed own variable-string attributes
+- **WHEN** the complete raw staged inventory, typed metadata comparison and required physical allocation facts verify
+- **THEN** the independent SQL Server apply publishes the measured changes without invoking native ibcmd
+- **AND** the new field reuses the lowest verified available name within the existing ledger before extending it
+- **AND** actual application rows, generated service state and schema match the typed plan, with a native-empty default for new fields and no mutation on an empty-stage repeat
 
 ### Requirement: Generate first-configuration service state
 

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::service_cache::configuration_rows;
-use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
+use ibcmd_restructure_engine::restructure::{bootstrap::BootstrapProfile, plan::NameAllocation};
 use uuid::Uuid;
 
 use super::{CONFIG_ROW_PART_BYTES, PublicationPlan, check::Rows, check_change, same_backend};
@@ -17,6 +17,7 @@ pub struct ChangeContext {
     source: [u8; 32],
     publication_binding: String,
     profile: BootstrapProfile,
+    name_allocation: NameAllocation,
     registration_work: bool,
     mobile_generation: Uuid,
     structural_facts: Option<super::StructuralFacts>,
@@ -33,10 +34,15 @@ impl ChangeContext {
             source: source.fingerprint()?,
             publication_binding,
             profile,
+            name_allocation: NameAllocation::default(),
             registration_work,
             mobile_generation: Uuid::new_v4(),
             structural_facts: None,
         })
+    }
+    pub(crate) fn with_name_allocation(mut self, name_allocation: NameAllocation) -> Self {
+        self.name_allocation = name_allocation;
+        self
     }
     pub(crate) fn with_structural_facts(
         mut self,
@@ -94,6 +100,7 @@ pub fn plan_change(
             &context.publication_binding,
             facts,
             &verdict,
+            context.name_allocation,
         )?)
     } else {
         None

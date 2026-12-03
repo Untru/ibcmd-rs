@@ -352,6 +352,24 @@ pub fn profile_of(spec: PlatformSpec) -> Result<MssqlNativePlatformProfile> {
     }
 }
 
+/// The XML-family selector cannot identify 1529's distinct DBNames policy.
+/// Retain the explicit build from the command line or its legacy settings.
+pub(super) fn portable_name_allocation(
+    platform: Option<PlatformSpec>,
+    settings_build: Option<&ibcmd_core::version::PlatformBuild>,
+) -> ibcmd_config_apply::restructure::plan::NameAllocation {
+    use ibcmd_config_apply::restructure::plan::NameAllocation;
+    let exact = match platform {
+        Some(spec) => spec.native_profile() == Some(MssqlNativePlatformProfile::Platform8_5_1_1529),
+        None => settings_build.is_some_and(|build| build.to_string() == "8.5.1.1529"),
+    };
+    if exact {
+        NameAllocation::Platform85_1529
+    } else {
+        NameAllocation::AppendOnly
+    }
+}
+
 /// Sorts an error of the own apply into what the platform would have said,
 /// by the type the apply gives it (`mssql_config_apply::errors`; every one is
 /// reached through any context the error was wrapped in). Nothing is read
@@ -1070,6 +1088,32 @@ mod tests {
         assert!(unmeasured.native_profile().is_none());
         assert!(profile_of(unmeasured).is_err());
         assert!(crate::platform::parse("8.5.1.1151").is_err());
+    }
+
+    #[test]
+    fn portable_existing_name_policy_uses_exact_build_and_explicit_override() {
+        use ibcmd_config_apply::restructure::plan::NameAllocation;
+        use ibcmd_core::version::PlatformBuild;
+        let exact = PlatformBuild::parse("8.5.1.1529").unwrap();
+        let spec = |name| Some(crate::platform::parse(name).unwrap());
+        assert_eq!(
+            portable_name_allocation(None, Some(&exact)),
+            NameAllocation::Platform85_1529
+        );
+        assert_eq!(
+            portable_name_allocation(spec("8.5.1.1529"), None),
+            NameAllocation::Platform85_1529
+        );
+        for platform in [None, spec("8.3.27.2214"), spec("8.5.1.1150"), spec("8.5.1")] {
+            assert_eq!(
+                portable_name_allocation(platform, None),
+                NameAllocation::AppendOnly
+            );
+        }
+        assert_eq!(
+            portable_name_allocation(spec("8.5.1"), Some(&exact)),
+            NameAllocation::AppendOnly
+        );
     }
 
     #[test]

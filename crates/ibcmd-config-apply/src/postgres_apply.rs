@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::postgres::Renderer;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
+use ibcmd_restructure_engine::restructure::plan::NameAllocation;
 use serde::Serialize;
 
 use crate::portable;
@@ -56,9 +57,27 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
 }
 
 pub(crate) fn apply_on(connection: &mut PgConnection, options: &Options) -> Result<Report> {
+    apply_on_with_name_allocation(connection, options, NameAllocation::default())
+}
+
+pub fn apply_with_name_allocation(
+    client: &PgClient,
+    options: &Options,
+    name_allocation: NameAllocation,
+) -> Result<Report> {
+    client.with_session(|connection| {
+        apply_on_with_name_allocation(connection, options, name_allocation)
+    })
+}
+
+fn apply_on_with_name_allocation(
+    connection: &mut PgConnection,
+    options: &Options,
+    name_allocation: NameAllocation,
+) -> Result<Report> {
     let mut preview = None;
     loop {
-        match attempt(connection, options, preview.take())? {
+        match attempt(connection, options, preview.take(), name_allocation)? {
             Attempt::Preview(next) => preview = Some(next),
             Attempt::Complete(report) => return Ok(report),
         }
@@ -81,6 +100,7 @@ fn attempt(
     connection: &mut PgConnection,
     options: &Options,
     preview: Option<Box<Preview>>,
+    name_allocation: NameAllocation,
 ) -> Result<Attempt> {
     let strict = preview.is_some();
     // Discovery precedes BEGIN. The transaction locks every existing
@@ -148,7 +168,9 @@ fn attempt(
             portable::plan_first(transaction.snapshot(), &options.bootstrap, &clock)?
         } else {
             let (source, connection) = transaction.snapshot_connection();
-            let facts = context.change(connection, source)?;
+            let facts = context
+                .change(connection, source)?
+                .with_name_allocation(name_allocation);
             portable::plan_change(source, &facts, &clock)?
         }
     };

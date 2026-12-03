@@ -86,5 +86,9 @@ pub(super) fn execute(
     } else {
         None
     };
-    ibcmd_config_apply::file_apply::apply(path, profile)
+    let name_allocation = super::apply::portable_name_allocation(
+        common.platform,
+        config.legacy_adapter.version_axes().platform_build(),
+    );
+    ibcmd_config_apply::file_apply::apply_with_name_allocation(path, profile, name_allocation)
 }
