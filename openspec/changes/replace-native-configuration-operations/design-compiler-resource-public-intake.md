@@ -247,14 +247,19 @@ bounded payloads/images, complete inflate ratio/count and bounded reopen.
   this is not an all-allocation-safe compiler claim.
 
 Permanent actual CLI control: complete clean-room Configuration (all native
-root section identities) plus one valid CommonModule; first successful tiny
-source control on 8.3.27 and 8.5.1. Replace its BSL with 2,430,003 bytes of
-BOM-prefixed comments-only UTF-8 generated at runtime. The old command must
-refuse a genuine fixed compression quota while the tree itself is valid.
-Candidate keeps the six-record inventory and exactly matches complete inner
-V8 `text` bytes and digest from Source outer DEFLATE readback, without a native
-tool, input override or a second compiler. Explicit bounded decoder must
-still refuse the measured ratio. A late invalid descriptor, duplicate
+root section identities) plus one valid CommonModule and a CommonTemplate
+of type TextDocument; first successful tiny source control on 8.3.27 and
+8.5.1. Replace its BSL with 2,430,003 bytes of BOM-prefixed comments-only
+UTF-8 generated at runtime. The pre-change command accepts this module:
+its V8 page framing reduces the outer compression ratio below the quota.
+Retain that control and replace the template's actual native raw
+`Ext/Template.txt` with equally long repeated UTF-8 text. The old command
+must refuse a genuine fixed compression quota while the tree itself is valid.
+Candidate keeps the eight-record inventory and exactly matches complete inner
+V8 `text` bytes and digest, and raw template bytes, from Source outer DEFLATE
+readback, without a native tool, input override or a second compiler.
+Explicit bounded decoder must still refuse the measured template ratio.
+A late invalid descriptor, duplicate
 conflict, writer refusal and cancellation leave previous artifact and source
 unchanged, no new output or temporary residue. This small high-ratio RED avoids
 new >32 MiB laboratory fixtures during the disk-reserve condition. The previous
