@@ -548,11 +548,10 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
         };
         row.push(brace_list![Brace::atom(section.class_id), body]);
     }
-    // Every Config-stored 8.3 row ends with the bare footer; a CF-built one
-    // and БСП 8.5's carry `{1,"",""},{<n>}` instead, a counter no source
-    // holds.
+    // XML has no native import stamp. Compile the shared bare unsigned
+    // descriptor footer; the native importer may attach a volatile stamp.
     row.push(brace_list![brace_list![
-        Brace::num(0),
+        Brace::atom(ibcmd_schema::configuration_root::UnsignedConfigurationFooter::BARE_TAG),
         Brace::str(""),
         Brace::str(""),
     ]]);

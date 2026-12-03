@@ -69,6 +69,34 @@ pub fn child_xml_kind(kind: &str) -> Option<(usize, &'static str)> {
         .map(|(rank, kind)| (rank, *kind))
 }
 
+/// Unsigned footer of an ordinary Configuration descriptor. The compiled
+/// bare form carries an empty pair of strings. Both native import profiles
+/// can attach the same empty pair and a volatile signed 32-bit stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsignedConfigurationFooter {
+    Bare,
+    Stamped,
+}
+
+impl UnsignedConfigurationFooter {
+    pub const BARE_TAG: &str = "0";
+    pub const STAMPED_TAG: &str = "1";
+
+    /// After the structural reader has verified the exact list shapes and
+    /// two empty quoted strings, classify their header and optional stamp.
+    pub fn from_parts(tag: &str, stamp: Option<&str>) -> Option<Self> {
+        match (tag, stamp) {
+            (Self::BARE_TAG, None) => Some(Self::Bare),
+            (Self::STAMPED_TAG, Some(stamp)) => stamp
+                .parse::<i32>()
+                .ok()
+                .filter(|value| value.to_string() == stamp)
+                .map(|_| Self::Stamped),
+            _ => None,
+        }
+    }
+}
+
 /// Interface mode stored by the V76 Configuration tuple in members 38/62.
 /// Both coordinates matter: native 8.5.1.1529 stores Taxi as 3/3, whereas
 /// BSP's Version8_5EnableTaxi stores 3/6. This is not a general enum ordinal.
