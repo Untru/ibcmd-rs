@@ -70,3 +70,51 @@ This proves the measured first-generation states, including deterministic
 enumeration initial records. It is not a proof of arbitrary interrupted
 existing-generation migration, partial nonempty NG seed lists, or unrelated
 opaque repair markers. Such unclassified states must refuse before mutation.
+
+## Locked visibility and continuation
+
+`33dab728a` makes a PostgreSQL locked snapshot fail if a relation has
+unclassified row-level protection. The transaction selects `row_security =
+off` before reading; this setting does not grant privileges or bypass RLS,
+and PostgreSQL refuses a query that would otherwise silently filter rows.
+Both public and retained private lock sets require plain, unfiltered tables.
+
+`6fd205f72` independently binds all 72 physical core relations to the
+measured portable catalog definition before destructive first repair or
+continuation. The shape query covers column types, defaults, constraints,
+storage, index definitions and readiness, RLS, triggers, dependencies and
+other persistent shape facts without using database-specific OIDs as
+portable identifiers. The exact same 72 digests were observed in six
+independent archive restores (ordinary staged, structure cut and commit
+cut, both platform profiles, PostgreSQL 18.1-2.1C). Measurement index
+SHA-256 `d30f7e5fac95841248202dfc24f2d8c47fa6d554dc10c13c7d2b466ec66e65f2`;
+the committed digest map is the data-free reference. Other unmeasured
+database catalog layouts remain fail-closed for this repair strategy.
+
+The continuation planner projects only exact physical Config copies and
+the classified pending parameter/Files records; the raw source remains
+bound under the original transaction and inside the recovery artifact.
+An ordinary non-pending source is not copied for planning. Both native
+mixed EDS commit captures were replayed through own repair, rehearsal
+(unchanged raw state), apply, applied validation and repeat no-op. Owning
+the same database then recovering from the exact generated artifact
+restored the complete raw status-100 source with surviving relation
+identities unchanged. Both applied images matched native Config bytes,
+logical DBNames and SI, owner registry, schema, typed column/index census
+and newly created application rows. Existing host data was preserved
+exactly; the unrelated native direct-apply `_DbCopiesInfoBaseUse` row and
+native-generated opaque `.ui`/clock records differ across independent
+platform operations and are not claimed byte-identical. The exact raw
+post-repair recovery comparison does not normalize these values.
+
+Standalone linked continuation probe SHA-256:
+`0ff64a3d14f163ea49f398a51b18e8151f17e991c01dade7eea49a20cc6d7a03`;
+both-profile successful smoke aggregate SHA-256:
+`9b0201c1977471bafc7f77b7dbf4727753de777c9cd8d818971d0684111e2d6b`.
+Three additional 8.3.27 negative controls (RLS on Config, RLS on a core
+extensions relation, added column on that non-service core relation)
+refused with unchanged physical snapshot and no recovery artifact. The
+run stopped at its free-space guard before the remaining controls; the
+one interrupted owned disposable database was explicitly verified absent
+after cleanup. These partial controls do not assert the complete matrix
+of resumed structure/data cuts or generated non-enumeration seeds.
