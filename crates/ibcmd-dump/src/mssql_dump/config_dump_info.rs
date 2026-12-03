@@ -1140,7 +1140,7 @@ fn build_config_dump_children(
     Ok(Some(children_by_owner))
 }
 
-fn config_version(version: Uuid) -> String {
+pub(super) fn config_version(version: Uuid) -> String {
     let mut value = String::with_capacity(40);
     for byte in version.to_bytes_le() {
         value.push_str(&format!("{byte:02x}"));

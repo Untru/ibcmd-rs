@@ -198,32 +198,12 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
     }
     // The view this save resolves ends with it (#409 F-2), as an export's.
     let _views = dynamic_generation::StorageViewScope::begin(request.database);
-    let (_offline, stored_names) = if let Some(target) = request.postgres {
-        let (rows, names) = super::postgres_infobase::load_with_stored_names(
-            target,
-            request.configuration == SavedConfiguration::Database,
-        )?;
-        (Some(offline_rows::activate_rows(rows)?), Some(names))
-    } else {
-        match (request.rows_dir, request.file_infobase) {
-            (Some(dir), _) => (Some(offline_rows::activate(dir)?), None),
-            // Keep stored CONFIG names distinct from the main configuration's
-            // completed CONFIGSAVE stage when checking unfinished operations.
-            (None, Some(path)) => {
-                let (rows, names) = match request.configuration {
-                    SavedConfiguration::Main => {
-                        let (rows, names) = super::file_infobase::load_with_stored_names(path)?;
-                        (rows, Some(names))
-                    }
-                    SavedConfiguration::Database => {
-                        (super::file_infobase::load_stored(path)?, None)
-                    }
-                };
-                (Some(offline_rows::activate_rows(rows)?), names)
-            }
-            (None, None) => (None, None),
-        }
-    };
+    let (_offline, stored_names) = activate_config_source(
+        request.rows_dir,
+        request.file_infobase,
+        request.postgres,
+        request.configuration,
+    )?;
     let published = published_rows(
         request.sql,
         request.database,
@@ -265,6 +245,78 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
     })
 }
 
+fn activate_config_source(
+    rows_dir: Option<&Path>,
+    file_infobase: Option<&Path>,
+    postgres: Option<&crate::sql::postgres::PgTarget>,
+    configuration: SavedConfiguration,
+) -> Result<(
+    Option<offline_rows::OfflineRowsGuard>,
+    Option<BTreeSet<String>>,
+)> {
+    if let Some(target) = postgres {
+        let (rows, names) = super::postgres_infobase::load_with_stored_names(
+            target,
+            configuration == SavedConfiguration::Database,
+        )?;
+        return Ok((Some(offline_rows::activate_rows(rows)?), Some(names)));
+    }
+    Ok(match (rows_dir, file_infobase) {
+        (Some(dir), _) => (Some(offline_rows::activate(dir)?), None),
+        // Keep stored CONFIG names distinct from the main configuration's
+        // completed CONFIGSAVE stage when checking unfinished operations.
+        (None, Some(path)) => {
+            let (rows, names) = match configuration {
+                SavedConfiguration::Main => {
+                    let (rows, names) = super::file_infobase::load_with_stored_names(path)?;
+                    (rows, Some(names))
+                }
+                SavedConfiguration::Database => (super::file_infobase::load_stored(path)?, None),
+            };
+            (Some(offline_rows::activate_rows(rows)?), names)
+        }
+        (None, None) => (None, None),
+    })
+}
+
+/// Reads the native generation-id of the same effective configuration that
+/// save/export publish; no CF or XML output is created. SQL Server fetches
+/// only the versions payload after resolving the effective inventory.
+pub fn read_generation_id(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    file_infobase: Option<&Path>,
+    postgres: Option<&crate::sql::postgres::PgTarget>,
+) -> Result<String> {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+    let _views = dynamic_generation::StorageViewScope::begin(database);
+    let (_offline, stored_names) =
+        activate_config_source(None, file_infobase, postgres, SavedConfiguration::Main)?;
+    let table = MssqlConfigurationTableRole::Current.sql_name();
+    let headers = effective_headers(sql, database, table, true, stored_names.as_ref())?;
+    if headers.is_empty() {
+        return Ok(super::config_dump_info::config_version(uuid::Uuid::nil()));
+    }
+    let names = headers
+        .iter()
+        .filter(|row| row.file_name.eq_ignore_ascii_case(service::VERSIONS))
+        .map(|row| row.file_name.clone())
+        .collect::<BTreeSet<_>>();
+    anyhow::ensure!(
+        names.len() == 1,
+        "effective configuration has no unique versions row"
+    );
+    let rows = read_rows(sql, database, table, &headers, &names)?;
+    let payload = rows
+        .values()
+        .next()
+        .context("effective versions payload is absent")?;
+    let version = parse_versions_plain(&inflate_complete_row(payload)?)?;
+    let generation = uuid::Uuid::parse_str(&version.generation)?;
+    Ok(super::config_dump_info::config_version(generation))
+}
+
 /// Never replace the source database with the saved CF, including through
 /// alternate paths, hard links or symlinks to the same physical file.
 fn refuse_source_output(source: &Path, output: &Path) -> Result<()> {
@@ -301,19 +353,7 @@ fn published_rows(
     stored_names: Option<&BTreeSet<String>>,
 ) -> Result<PublishedRows> {
     let table = MssqlConfigurationTableRole::Current.sql_name();
-    let stored = fetch_row_headers(sql, database, table, &BTreeSet::new())?;
-    match stored_names {
-        Some(names) => refuse_unfinished_operation(names.iter().map(String::as_str))?,
-        None => refuse_unfinished_operation(stored.iter().map(|row| row.file_name.as_str()))?,
-    }
-    let headers = install_storage_overlay(
-        sql,
-        database,
-        table,
-        &BTreeSet::new(),
-        stored,
-        main_configuration,
-    )?;
+    let headers = effective_headers(sql, database, table, main_configuration, stored_names)?;
     let overlay = dynamic_generation::storage_generation_overlay_for(database, table);
     let staged = overlay
         .as_ref()
@@ -344,6 +384,28 @@ fn published_rows(
         multi_part: multi_part.len(),
         left_out: left_out.into_iter().collect(),
     })
+}
+
+fn effective_headers(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    main_configuration: bool,
+    stored_names: Option<&BTreeSet<String>>,
+) -> Result<Vec<super::ConfigRowHeader>> {
+    let stored = fetch_row_headers(sql, database, table, &BTreeSet::new())?;
+    match stored_names {
+        Some(names) => refuse_unfinished_operation(names.iter().map(String::as_str))?,
+        None => refuse_unfinished_operation(stored.iter().map(|row| row.file_name.as_str()))?,
+    }
+    install_storage_overlay(
+        sql,
+        database,
+        table,
+        &BTreeSet::new(),
+        stored,
+        main_configuration,
+    )
 }
 
 /// A table that holds the rows of an operation the platform did not finish

@@ -315,6 +315,16 @@ SQL Server. Проверено на SQL Server 2025: `.cf` БСП, загруж�
 маленькой конфигурации и применённый штатным `config apply` 8.5.1, штатный
 `config export` выгружает тождественно исходникам БСП.
 
+### Получение идентификатора поколения
+
+`ibcmd-rs infobase config generation-id --db-path=<каталог>` возвращает
+40-символьный идентификатор основной конфигурации. Для PostgreSQL и MSSQL
+используются обычные параметры подключения. Если полная подготовленная
+конфигурация ещё не применена, возвращается её идентификатор; после
+применения он сохраняется. Пустая база возвращает 40 нулей. Команда не
+создаёт выгрузку и не изменяет базу, платформа не требуется. Варианты
+расширения и удалённого сеанса пока не реализованы.
+
 ### Подключение к базе
 
 | Параметр | Что задаёт |
@@ -586,7 +596,10 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 - команды `infobase dump`, `restore`, `clear`, `replicate` и параметры
   `infobase create --restore`;
 - `infobase config check`, `reset`, `repair`,
-  `support`, `data-separation`, `extension`, `generation-id`, `sign`;
+  `support`, `data-separation`, `extension`, `sign`;
+- `config generation-id` для расширений, удалённого соединения или
+  аутентификации внутреннего пользователя 1С; для локальной основной
+  конфигурации команда читает поколение на File/PostgreSQL/MSSQL без платформы;
 - `infobase config export all-extensions` и
   `infobase config import all-extensions`;
 - параметры выгрузки `--file`, `--archive`, а также `--base` и `--sync`

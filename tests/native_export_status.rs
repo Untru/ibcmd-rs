@@ -5,6 +5,49 @@ use ibcmd_rs::native_export_status::{ChangeKind, ConfigDumpInfoSnapshot};
 fn tiny() -> Vec<u8> {
     include_bytes!("fixtures/file-infobase/tiny-xml/ConfigDumpInfo.xml").to_vec()
 }
+
+#[test]
+fn generation_id_reads_native_main_configuration_without_mutating_file() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use std::io::Read;
+    use std::process::Command;
+    let scratch = common::temp_dir("generation-id");
+    std::fs::create_dir(&*scratch).unwrap();
+    let db = scratch.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/tiny.1CD.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, &bytes).unwrap();
+    let mut reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = reader.config_rows("CONFIG").unwrap();
+    let row = rows.iter().find(|row| row.file_name == "versions").unwrap();
+    let generation = parse_versions_plain(&inflate_complete_row(&row.binary).unwrap())
+        .unwrap()
+        .generation;
+    let id = uuid::Uuid::parse_str(&generation).unwrap();
+    let expected = format!(
+        "{}00000000",
+        id.to_bytes_le()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "generation-id"])
+        .arg(format!("--db-path={}", scratch.display()))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
+    assert_eq!(std::fs::read(db).unwrap(), bytes);
+}
 #[test]
 fn versions_are_observed_even_when_source_xml_was_not_changed() {
     let baseline = tiny();
