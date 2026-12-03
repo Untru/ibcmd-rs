@@ -848,8 +848,8 @@ pub fn plan_with_clock(
             let tree = parse_row(&row_bytes(staged[&item.header.uuid]))?;
             for id in ibcmd_metadata_model::metadata_model::objects::task_reserved_uuids(&tree)? {
                 let raw = id.hyphenated().to_string();
-                let builtin = ibcmd_metadata_model::metadata_model::types::builtin_type_qname(&raw)
-                    .is_some();
+                let builtin =
+                    ibcmd_metadata_model::metadata_model::types::builtin_type_qname(&raw).is_some();
                 ensure!(
                     !registry_identities.contains(&id)
                         && !declared_identities.contains(&id)

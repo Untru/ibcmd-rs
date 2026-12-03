@@ -29,6 +29,7 @@ use ibcmd_metadata_model::metadata_model::{
     bodies_flowchart::{ProcessFlowchart, process_flowchart_route},
     common::{Header, Localized, validate_registry_identity},
     export::ObjectNames,
+    native_text,
     types::{METADATA_OBJECT_REF_TYPE, type_pattern},
     xml::MetadataXml,
 };
@@ -106,10 +107,20 @@ pub(super) struct Owner {
     presentations: Vec<(&'static str, Localized)>,
 }
 
+/// The first-publication services carry stored display text. XML decoding
+/// normalizes line endings, so restore the native format with the same
+/// idempotent conversion used by the descriptor compiler.
+fn native_localized(mut pairs: Localized) -> Localized {
+    for (_, value) in &mut pairs {
+        *value = native_text(value);
+    }
+    pairs
+}
+
 pub(super) fn decode(
     kind: &str,
     xml: &[u8],
-    header: Header,
+    mut header: Header,
     names: ObjectNames,
     compiler: &DescriptorContext,
     staged: &BTreeMap<String, &Vec<u8>>,
@@ -119,6 +130,7 @@ pub(super) fn decode(
         names.uuid == header.uuid && names.type_definition.is_none(),
         "invalid process/task descriptor identity"
     );
+    header.synonym = native_localized(header.synonym);
     let doc = MetadataXml::parse(xml)?;
     let object = doc.object()?;
     let props = object
@@ -257,8 +269,9 @@ pub(super) fn decode(
             let p = child
                 .child("Properties")
                 .context("task addressing properties")?;
-            let member =
+            let mut member =
                 Header::from_properties(child.attr("uuid").context("task addressing UUID")?, p);
+            member.synonym = native_localized(member.synonym);
             validate_registry_identity(&member.name, &member.synonym)?;
             ensure!(
                 member_names.insert(member.name.to_lowercase()),
@@ -314,10 +327,12 @@ pub(super) fn decode(
         .map(|&prop| {
             (
                 prop,
-                props
-                    .child(prop)
-                    .map(|node| node.localized())
-                    .unwrap_or_default(),
+                native_localized(
+                    props
+                        .child(prop)
+                        .map(|node| node.localized())
+                        .unwrap_or_default(),
+                ),
             )
         })
         .collect();

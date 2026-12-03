@@ -90,6 +90,16 @@ The malformed flowchart count, duplicate typed point UUID and
 unknown item kind are refused. The measured n+1 trailer preserves
 the exact generated seeds.
 
+Red `882724daad4bf7798cca994c5db8bb9fe9fc324e` reproduced loss of native
+CRLF in the two owner synonyms and four addressing member synonyms.
+The multiline regression requires all six header strings in native form,
+and both family presentation values with ordinary line breaks and explicit
+carriage returns. Restoring only these display strings through the shared
+idempotent `native_text` conversion preserves their stored wire semantics;
+the strict descriptor comparison is unchanged. Full bootstrap gate on
+both profiles: 152/152, including the two reserved-slot and localized
+regressions (`business-task-bootstrap-v2.log`).
+
 The physical-adapter policy delta is limited to two new zero-occurrence
 sources and a central XDTO XML serialization fingerprint
 `c0a1d051c0d3958da8939495a5d4e3d0bd9c9293e3caafadcafd0097198c6d38`;
