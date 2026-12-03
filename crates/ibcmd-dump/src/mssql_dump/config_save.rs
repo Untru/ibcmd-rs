@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use ibcmd_cf::bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new};
+use ibcmd_cf::bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new_with_policy};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::source_policy::SourceOperationPolicy;
@@ -540,33 +540,89 @@ pub fn write_rows_cf(
     output: &Path,
     overwrite: bool,
 ) -> Result<RowsCf> {
+    write_rows_cf_with_policy(
+        rows,
+        output,
+        overwrite,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Normal database-row save can explicitly select Source accounting. The
+/// caller owns the already resolved configuration rows; neither their size
+/// nor compression ratio changes their meaning. The bounded compatibility
+/// entry point stays bounded, and both routes keep exact format validation.
+#[doc(hidden)]
+pub fn write_rows_cf_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    overwrite: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<RowsCf> {
+    check()?;
     let elements = rows.len();
-    let packed_bytes = rows.values().map(|bytes| bytes.len() as u64).sum::<u64>();
     let storage_word =
         u32::try_from(elements).map_err(|_| anyhow!("{elements} rows do not fit one container"))?;
-    let mut entries = Vec::with_capacity(elements);
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(elements)
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "CF save patch entries",
+            reason: error.to_string(),
+        })?;
+    let mut packed_bytes = 0_u64;
     for (name, bytes) in rows {
+        check()?;
+        packed_bytes = packed_bytes
+            .checked_add(u64::try_from(bytes.len()).context("CF row length does not fit u64")?)
+            .context("CF packed row lengths do not fit u64")?;
+        let key = StorageKey::new_with_policy(&name, policy, check)
+            .with_context(|| format!("row name {name}"))?;
+        let mut provenance = String::new();
+        let prefix = "config-save:";
+        let provenance_len = prefix
+            .len()
+            .checked_add(name.len())
+            .context("CF row provenance length overflow")?;
+        provenance
+            .try_reserve_exact(provenance_len)
+            .map_err(|error| StorageBuildError::AllocationFailed {
+                resource: "CF save row provenance",
+                reason: error.to_string(),
+            })?;
+        provenance.push_str(prefix);
+        provenance.push_str(&name);
         entries.push(StoragePatchEntry::new(
             StoragePatchTarget::new(
-                StorageKey::new(&name).with_context(|| format!("row name {name}"))?,
+                key,
                 MultipartIdentity::single(),
-                StorageProvenance::new(&format!("config-save:{name}"))?,
+                StorageProvenance::from_owned_with_policy(provenance, policy, check)?,
             ),
-            StoragePatchOutcome::compiled(bytes).with_context(|| format!("row {name}"))?,
+            StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)
+                .with_context(|| format!("row {name}"))?,
         ));
     }
-    // The patch keeps every row's bytes once, plus keys and digests.
-    let budget = usize::try_from(packed_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(2);
-    let patch = StoragePatch::with_retained_byte_limit(entries, budget)?;
+    check()?;
+    let patch = if policy == SourceOperationPolicy::Bounded {
+        // Preserve the compatibility route's input-proportional heap limit.
+        let budget = usize::try_from(packed_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2);
+        StoragePatch::with_retained_byte_limit(entries, budget)?
+    } else {
+        // The patch retains the owned payloads without another copy or a
+        // synthetic quota, but still validates and accounts for every entry.
+        StoragePatch::from_owned_entries(entries, policy, check)?
+    };
     let profile = BootstrapCfProfile::new(
         Revision::Format15,
         storage_word,
         StorageProfileId::parse(STORAGE_PROFILE)?,
     );
     let limits = ResourceLimits::for_input_bytes(packed_bytes);
-    let report = publish(patch, profile, output, limits, overwrite)?;
+    let report = publish(patch, profile, output, limits, overwrite, policy, check)?;
     Ok(RowsCf {
         elements,
         packed_bytes,
@@ -575,35 +631,38 @@ pub fn write_rows_cf(
     })
 }
 
-#[doc(hidden)]
-pub fn write_rows_cf_with_policy(
-    rows: BTreeMap<String, Vec<u8>>,
-    output: &Path,
-    overwrite: bool,
-    _policy: SourceOperationPolicy,
-    _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
-) -> Result<RowsCf> {
-    write_rows_cf(rows, output, overwrite)
-}
-
 fn publish(
     patch: StoragePatch,
     profile: BootstrapCfProfile,
     output: &Path,
     limits: ResourceLimits,
     overwrite: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<ibcmd_cf::bootstrap::AtomicBootstrapReport> {
     let failed = |error: ibcmd_cf::bootstrap::BootstrapError| {
-        anyhow!(
-            "не удалось записать файл конфигурации {}: {error}",
-            output.display()
-        )
+        if policy == SourceOperationPolicy::Bounded {
+            // Keep the compatibility entry point's established diagnostic.
+            anyhow!(
+                "не удалось записать файл конфигурации {}: {error}",
+                output.display()
+            )
+        } else {
+            anyhow::Error::new(error).context(format!(
+                "не удалось записать файл конфигурации {}",
+                output.display()
+            ))
+        }
     };
+    check()?;
     if output.is_dir() {
         bail!("{} является каталогом, а не файлом", output.display());
     }
     if !overwrite || !output.exists() {
-        return publish_bootstrap_patch_new(patch, profile, output, limits).map_err(failed);
+        return publish_bootstrap_patch_new_with_policy(
+            patch, profile, output, limits, policy, check,
+        )
+        .map_err(failed);
     }
     // The new file is published under a name of its own beside the old one
     // and then renamed over it: the old file stays whole until the new one
@@ -613,15 +672,33 @@ fn publish(
         .ok_or_else(|| anyhow!("{} names no file", output.display()))?;
     let mut aside = std::ffi::OsString::from(".");
     aside.push(file_name);
-    aside.push(format!(".ibcmd-rs-save-{}", std::process::id()));
+    // Concurrent saves never delete or overwrite each other's staging names.
+    aside.push(format!(".ibcmd-rs-save-{}", uuid::Uuid::new_v4()));
     let aside = output.with_file_name(aside);
-    let _ = std::fs::remove_file(&aside);
-    let report = publish_bootstrap_patch_new(patch, profile, &aside, limits).map_err(failed)?;
-    if let Err(error) = std::fs::rename(&aside, output) {
-        let _ = std::fs::remove_file(&aside);
+    let report =
+        publish_bootstrap_patch_new_with_policy(patch, profile, &aside, limits, policy, check)
+            .map_err(failed)?;
+    let mut cleanup = PublishedAside(Some(aside));
+    // The bootstrap sibling is complete, reopened and checked, but replacing
+    // the requested destination is this operation's only commit point.
+    check()?;
+    if let Err(error) = std::fs::rename(cleanup.0.as_ref().expect("owned sibling"), output) {
         return Err(error).with_context(|| format!("не удалось заменить {}", output.display()));
     }
+    cleanup.0 = None;
     Ok(report)
+}
+
+struct PublishedAside(Option<PathBuf>);
+
+impl Drop for PublishedAside {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            // This guard only exists after successful exclusive publication
+            // of our own sibling by the bootstrap writer.
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -647,7 +724,7 @@ mod tests {
         }
     }
 
-    fn long_text_rows() -> BTreeMap<String, Vec<u8>> {
+    fn native_rows() -> BTreeMap<String, Vec<u8>> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/external/config_compat/c10_e27/input.cf");
         let archive = decode_packed_archive(
@@ -657,10 +734,14 @@ mod tests {
         )
         .unwrap();
         let (_, _, entries) = archive.into_parts();
-        let mut rows: BTreeMap<_, _> = entries
+        entries
             .into_iter()
             .map(|entry| entry.into_parts())
-            .collect();
+            .collect()
+    }
+
+    fn long_text_rows() -> BTreeMap<String, Vec<u8>> {
+        let mut rows = native_rows();
         // Native required records remain unchanged. A deliberately repetitive
         // authored comment is ordinary text, not a malformed DEFLATE stream.
         let line = b"// Documentation of this generated module is deliberately long.\r\n";
@@ -788,6 +869,70 @@ mod tests {
 
         save(rows, true).unwrap();
         assert_ne!(fs::read(&output).unwrap(), b"previous complete output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn source_rows_match_bounded_wire_and_cancel_before_new_publication() {
+        let scratch = Scratch::new();
+        let bounded = scratch.0.join("bounded.cf");
+        let source = scratch.0.join("source.cf");
+        let rows = native_rows();
+        write_rows_cf(rows.clone(), &bounded, false).unwrap();
+        write_rows_cf_with_policy(
+            rows,
+            &source,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&bounded).unwrap(), fs::read(&source).unwrap());
+        fs::remove_file(bounded).unwrap();
+        fs::remove_file(source).unwrap();
+
+        let output = scratch.0.join("cancelled.cf");
+        let error = write_rows_cf_with_policy(
+            long_text_rows(),
+            &output,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || {
+                if fs::read_dir(&scratch.0)
+                    .unwrap()
+                    .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+                {
+                    Err(StorageBuildError::Interrupted(
+                        "cancel during temporary write".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.chain().any(|cause| matches!(cause.downcast_ref::<StorageBuildError>(), Some(StorageBuildError::Interrupted(reason)) if reason == "cancel during temporary write")), "{error:#}");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+
+        let racing = scratch.0.join("racing.cf");
+        let result = write_rows_cf_with_policy(
+            long_text_rows(),
+            &racing,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || {
+                if !racing.exists()
+                    && fs::read_dir(&scratch.0)
+                        .unwrap()
+                        .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+                {
+                    fs::write(&racing, b"independently published output").unwrap();
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(racing).unwrap(), b"independently published output");
         assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
     }
 
