@@ -1054,17 +1054,21 @@ mod tests {
             profile("8.5.1.1150"),
             MssqlNativePlatformProfile::Platform8_5_1_1150
         );
-        // Known XML builds are not evidence for another build's native write
-        // protocol. Only a declared release alias may choose its measured build.
-        let unmeasured = crate::platform::parse("8.5.1.1529").unwrap();
+        assert_eq!(
+            profile("8.5.1.1529"),
+            MssqlNativePlatformProfile::Platform8_5_1_1529
+        );
+        // Its independently measured first-publication capability does not
+        // admit general exclusive apply or imply another build's capabilities.
+        assert!(
+            profile("8.5.1.1529")
+                .require_config_apply_supported()
+                .is_err()
+        );
+        let unmeasured = crate::platform::parse("8.3.27.2342").unwrap();
         assert!(unmeasured.is_exact_build());
         assert!(unmeasured.native_profile().is_none());
-        assert!(
-            profile_of(unmeasured)
-                .unwrap_err()
-                .to_string()
-                .contains("8.5.1.1529")
-        );
+        assert!(profile_of(unmeasured).is_err());
         assert!(crate::platform::parse("8.5.1.1151").is_err());
     }
 

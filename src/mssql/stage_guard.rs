@@ -765,6 +765,17 @@ fn normalize_native_import_tree_xml<'a>(
         .map(std::borrow::Cow::Owned)
         .unwrap_or(std::borrow::Cow::Borrowed(tree));
     let lower = relative.replace('\\', "/").to_ascii_lowercase();
+    // Complete the same measured compact root properties as the descriptor
+    // compiler. Actual state is still compared in full; unknown omissions
+    // and explicit malformed values never become inferred defaults.
+    if let [dir, file] = lower.split('/').collect::<Vec<_>>().as_slice()
+        && matches!(*dir, "commonmodules" | "documents")
+        && file.ends_with(".xml")
+        && let Some(completed) =
+            ibcmd_xml::source_defaults::normalize_compact_metadata(out.as_ref())
+    {
+        out = std::borrow::Cow::Owned(completed);
+    }
     let kind = if lower.ends_with("commandinterface.xml") {
         Some(ImportDocument::CommandInterface)
     } else if lower.ends_with("/ext/form.xml") {
@@ -2135,5 +2146,17 @@ mod tests {
         assert!(!normalized_form.contains("~List.DeletionMark~List.Mark"));
         assert!(normalized_form.contains("<Field>List.DeletionMark</Field>"));
         assert!(normalized_form.contains("<Field>~List.Owner~List.OwnerRu</Field>"));
+    }
+
+    #[test]
+    fn compact_module_verification_requires_measured_default_values() {
+        let compact = b"<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><CommonModule uuid='33333333-3333-3333-3333-333333333333'><Properties><Name>M</Name><Synonym/><Comment/><Server>true</Server></Properties></CommonModule></MetaDataObject>";
+        let canonical = ibcmd_xml::source_defaults::normalize_compact_metadata(compact).unwrap();
+        assert!(compare_content("CommonModules/M.xml", &canonical, compact).is_none());
+        let wrong = String::from_utf8(canonical).unwrap().replace(
+            "<ReturnValuesReuse>DontUse</ReturnValuesReuse>",
+            "<ReturnValuesReuse>DuringRequest</ReturnValuesReuse>",
+        );
+        assert!(compare_content("CommonModules/M.xml", wrong.as_bytes(), compact).is_some());
     }
 }

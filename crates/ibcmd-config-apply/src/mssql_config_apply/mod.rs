@@ -195,7 +195,8 @@ fn xml_version_of(profile: MssqlNativePlatformProfile) -> Option<&'static str> {
     match profile {
         MssqlNativePlatformProfile::Platform8_3_27_1989
         | MssqlNativePlatformProfile::Platform8_3_27_2214 => Some("2.20"),
-        MssqlNativePlatformProfile::Platform8_5_1_1150 => Some("2.21"),
+        MssqlNativePlatformProfile::Platform8_5_1_1150
+        | MssqlNativePlatformProfile::Platform8_5_1_1529 => Some("2.21"),
     }
 }
 
@@ -986,7 +987,7 @@ pub fn plan_with_gate(
     let mut timings = ApplyTimings::default();
 
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
+    let storage = crate::mssql_platform_profile::verify_initial_mssql_storage_profile(
         options.platform_profile,
         client,
         database,
@@ -1024,6 +1025,9 @@ pub fn plan_with_gate(
         plan.report.timings = timings;
         return Ok(plan);
     }
+    // An initial-only profile can inspect storage and return an empty-stage
+    // no-op, but it cannot publish a change to an existing configuration.
+    options.platform_profile.require_config_apply_supported()?;
     let replaced = read_row_metas(
         client,
         &format!(

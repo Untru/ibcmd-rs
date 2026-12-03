@@ -132,6 +132,90 @@ mod tests {
     const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#;
 
+    #[test]
+    fn native_compact_document_and_common_module_defaults() {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-compact-defaults-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir_all(root.join("Documents")).unwrap();
+        fs::create_dir_all(root.join("CommonModules")).unwrap();
+        let types = ["Object", "Ref", "Selection", "List", "Manager"]
+            .iter()
+            .enumerate()
+            .map(|(n, category)| format!("<xr:GeneratedType name=\"Document{category}.D\" category=\"{category}\"><xr:TypeId>00000000-0000-0000-0001-{:012}</xr:TypeId><xr:ValueId>00000000-0000-0000-0002-{:012}</xr:ValueId></xr:GeneratedType>", n + 1, n + 1))
+            .collect::<String>();
+        let full_document = concat!(
+            "<UseStandardCommands>true</UseStandardCommands><Numerator/>",
+            "<NumberType>String</NumberType><NumberLength>9</NumberLength>",
+            "<NumberAllowedLength>Variable</NumberAllowedLength><NumberPeriodicity>Nonperiodical</NumberPeriodicity>",
+            "<CheckUnique>true</CheckUnique><Autonumbering>true</Autonumbering><Characteristics/><BasedOn/>",
+            "<InputByString><xr:Field>Document.D.StandardAttribute.Number</xr:Field></InputByString>",
+            "<CreateOnInput>Use</CreateOnInput><SearchStringModeOnInputByString>Begin</SearchStringModeOnInputByString>",
+            "<FullTextSearchOnInputByString>DontUse</FullTextSearchOnInputByString><ChoiceDataGetModeOnInputByString>Directly</ChoiceDataGetModeOnInputByString>",
+            "<DefaultObjectForm/><DefaultListForm/><DefaultChoiceForm/><AuxiliaryObjectForm/><AuxiliaryListForm/><AuxiliaryChoiceForm/>",
+            "<Posting>Allow</Posting><RealTimePosting>Allow</RealTimePosting><RegisterRecordsDeletion>AutoDeleteOnUnpost</RegisterRecordsDeletion>",
+            "<RegisterRecordsWritingOnPost>WriteSelected</RegisterRecordsWritingOnPost><SequenceFilling>AutoFill</SequenceFilling><RegisterRecords/>",
+            "<PostInPrivilegedMode>true</PostInPrivilegedMode><UnpostInPrivilegedMode>true</UnpostInPrivilegedMode><IncludeHelpInContents>false</IncludeHelpInContents>",
+            "<DataLockFields/><DataLockControlMode>Managed</DataLockControlMode><FullTextSearch>Use</FullTextSearch>",
+            "<ObjectPresentation/><ExtendedObjectPresentation/><ListPresentation/><ExtendedListPresentation/><Explanation/>",
+            "<ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput><DataHistory>DontUse</DataHistory>",
+            "<UpdateDataHistoryImmediatelyAfterWrite>false</UpdateDataHistoryImmediatelyAfterWrite><ExecuteAfterWriteDataHistoryVersionProcessing>false</ExecuteAfterWriteDataHistoryVersionProcessing>"
+        );
+        let full_module = concat!(
+            "<Global>false</Global><ClientManagedApplication>false</ClientManagedApplication>",
+            "<ExternalConnection>false</ExternalConnection><ClientOrdinaryApplication>true</ClientOrdinaryApplication>",
+            "<ServerCall>false</ServerCall><Privileged>false</Privileged><ReturnValuesReuse>DontUse</ReturnValuesReuse>"
+        );
+        for version in ["2.20", "2.21"] {
+            let head = HEAD.replace("2.20", version);
+            fs::write(root.join("Configuration.xml"), format!("{head}<Configuration uuid=\"11111111-1111-1111-1111-111111111111\"><Properties><Name>C</Name><CompatibilityMode>DontUse</CompatibilityMode></Properties></Configuration></MetaDataObject>")).unwrap();
+            let document = |properties: &str| {
+                format!(
+                    "{head}<Document uuid=\"22222222-2222-2222-2222-222222222222\"><InternalInfo>{types}</InternalInfo><Properties><Name>D</Name><Synonym/><Comment/>{properties}</Properties><ChildObjects/></Document></MetaDataObject>"
+                )
+            };
+            let module = |properties: &str| {
+                format!(
+                    "{head}<CommonModule uuid=\"33333333-3333-3333-3333-333333333333\"><Properties><Name>M</Name><Synonym/><Comment/><Server>true</Server>{properties}</Properties></CommonModule></MetaDataObject>"
+                )
+            };
+            let document_path = root.join("Documents/D.xml");
+            let module_path = root.join("CommonModules/M.xml");
+            fs::write(&document_path, document("")).unwrap();
+            fs::write(&module_path, module("")).unwrap();
+            let context = DescriptorContext::new(&root, version).unwrap();
+            let compile = |kind, path: &std::path::Path, xml: String| {
+                compile_descriptor(kind, path, xml.as_bytes(), &context)
+            };
+            assert_eq!(
+                compile("CommonModule", &module_path, module("")).unwrap(),
+                compile("CommonModule", &module_path, module(full_module)).unwrap()
+            );
+            assert_eq!(
+                compile("Document", &document_path, document("")).unwrap(),
+                compile("Document", &document_path, document(full_document)).unwrap()
+            );
+            assert!(
+                compile(
+                    "CommonModule",
+                    &module_path,
+                    module("<ReturnValuesReuse>invalid</ReturnValuesReuse>")
+                )
+                .is_err()
+            );
+            assert!(
+                compile(
+                    "Document",
+                    &document_path,
+                    document(
+                        &full_document.replace("<NumberType>String</NumberType>", "<NumberType/>")
+                    )
+                )
+                .is_err()
+            );
+        }
+    }
+
     /// An enum compiles to its stored row with no base: owner record,
     /// generated types, the four collections, the value records; the
     /// 8.5.1 compatibility adds the value colour.

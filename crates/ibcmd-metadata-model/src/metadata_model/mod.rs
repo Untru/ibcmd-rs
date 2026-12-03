@@ -540,6 +540,14 @@ pub fn compile_descriptor(
     xml: &[u8],
     context: &DescriptorContext,
 ) -> Result<Vec<u8>> {
+    // Only the schema-owned compact main-descriptor shapes are completed.
+    let completed = matches!(
+        kind,
+        ibcmd_schema::metadata_kind::COMMON_MODULE_KIND | ibcmd_schema::metadata_kind::DOCUMENT_KIND
+    )
+        .then(|| ibcmd_xml::source_defaults::normalize_compact_metadata(xml))
+        .flatten();
+    let xml = completed.as_deref().unwrap_or(xml);
     validate_orphan_characteristics_source(kind, xml, context)?;
     let configuration_document = if kind == "Configuration" {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;

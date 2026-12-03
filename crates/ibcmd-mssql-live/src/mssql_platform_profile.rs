@@ -24,6 +24,8 @@ pub const CAPABILITY_MAIN_WRITE: &str = "mssql.main.write";
 /// The own exclusive `config apply` (`mssql-config-apply`): a stage that needs no
 /// restructuring moved from `ConfigSave` into `Config` in one transaction.
 pub const CAPABILITY_CONFIG_APPLY: &str = "mssql.config.apply";
+/// First publication of a complete stage into an uninitialized database.
+pub const CAPABILITY_CONFIG_APPLY_INITIAL: &str = "mssql.config.apply.initial";
 /// The dynamic (online) `config apply` of the drop-in (`--dynamic=force`): a small delta stage
 /// published as a generation while sessions are connected, with the writes the platform's own
 /// `force` makes besides (`docs/apply/dropin-dynamic.md`).
@@ -47,6 +49,8 @@ pub enum MssqlNativePlatformProfile {
     Platform8_3_27_2214,
     #[value(name = "platform-8.5.1.1150")]
     Platform8_5_1_1150,
+    #[value(name = "platform-8.5.1.1529")]
+    Platform8_5_1_1529,
 }
 
 impl MssqlNativePlatformProfile {
@@ -55,6 +59,7 @@ impl MssqlNativePlatformProfile {
             Self::Platform8_3_27_1989 => "platform-8.3.27.1989",
             Self::Platform8_3_27_2214 => "platform-8.3.27.2214",
             Self::Platform8_5_1_1150 => "platform-8.5.1.1150",
+            Self::Platform8_5_1_1529 => "platform-8.5.1.1529",
         }
     }
 
@@ -98,6 +103,13 @@ impl MssqlNativePlatformProfile {
     /// the native apply on this build.
     pub fn require_config_apply_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY)
+    }
+
+    /// An initial-only declaration must never admit an existing configuration
+    /// update. A build with the full exclusive capability can also initialize.
+    pub fn require_initial_config_apply_supported(self) -> Result<()> {
+        self.require_config_apply_supported()
+            .or_else(|_| self.require_capability(CAPABILITY_CONFIG_APPLY_INITIAL))
     }
 
     /// The dynamic apply requires that its generation, its change registrations and
@@ -165,6 +177,7 @@ impl MssqlNativePlatformProfile {
     pub fn require_extension_storage_format(self, format: u32) -> Result<()> {
         let admitted = match self {
             Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
+            Self::Platform8_5_1_1529 => false,
             _ => [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format),
         };
         if admitted {
@@ -1206,6 +1219,25 @@ pub fn verify_mssql_storage_profile(
     database: &str,
 ) -> Result<MssqlStorageVerification> {
     claimed.require_config_apply_supported()?;
+    verify_mssql_storage_fingerprints(claimed, client, database)
+}
+
+/// First-publication-only capability admission. The planner using this must
+/// additionally require an empty active configuration for a nonempty stage.
+pub fn verify_initial_mssql_storage_profile(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
+    claimed.require_initial_config_apply_supported()?;
+    verify_mssql_storage_fingerprints(claimed, client, database)
+}
+
+fn verify_mssql_storage_fingerprints(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
     let db = format!("[{}]", database.replace(']', "]]"));
     let sql_text = format!(
         "SET NOCOUNT ON;
@@ -1777,7 +1809,17 @@ esac
                 .require_config_apply_dynamic_supported()
                 .is_err()
         );
-        for unknown in ["platform-8.5.1.1529", "platform-8.5.1.1151", "platform-8.5"] {
+        let initial =
+            <MssqlNativePlatformProfile as ValueEnum>::from_str("platform-8.5.1.1529", false)
+                .expect("the exact build has independent SQL initial-publication evidence");
+        assert_ne!(initial, exact);
+        initial.require_initial_config_apply_supported().unwrap();
+        assert!(initial.require_config_apply_supported().is_err());
+        assert!(initial.require_config_apply_dynamic_supported().is_err());
+        assert!(initial.require_main_write_supported().is_err());
+        assert!(initial.require_extension_write_supported().is_err());
+        assert!(initial.require_extension_storage_format(80_501).is_err());
+        for unknown in ["platform-8.5.1.1151", "platform-8.5"] {
             assert!(<MssqlNativePlatformProfile as ValueEnum>::from_str(unknown, false).is_err());
         }
         // The same schema never proves a different server executable build.

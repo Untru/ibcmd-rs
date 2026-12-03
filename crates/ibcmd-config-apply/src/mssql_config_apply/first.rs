@@ -57,7 +57,8 @@ pub(super) fn plan(
     ensure!(clock.len() == 1, "publication clock did not return one row");
     let now = StoredTimestamp::SqlServer(clock[0].text(0)?.to_owned());
     let profile = match options.platform_profile {
-        crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150 => {
+        crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150
+        | crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1529 => {
             BootstrapProfile::Platform85
         }
         _ => BootstrapProfile::Platform83,
