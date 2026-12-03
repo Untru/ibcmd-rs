@@ -11,7 +11,7 @@
 //! | 5 | `{"B",<Hierarchical>}` | slot `Hierarchical` |
 //! | 6 | `{"N",<HierarchyType>}` | slot `HierarchyType` |
 //! | 21 | `{"N",<SubordinationUse>}` | slot `SubordinationUse` |
-//! | 10 | `{"B",1}` | only when `QuickChoice` is 1 |
+//! | 10 | `{"B",1}` | `ChoiceMode=QuickChoice`, or `ChoiceMode=BothWays` and `QuickChoice` is 1 |
 //! | 0 | `{"S","v8config://v8cfgHelp/mdobject/id<uuid>/038b5c85-fb1c-4082-9c4c-e69f8928bf3a"}` | only when the object has a help page (a `Config` row `<uuid>.1`) |
 //! | 3 | `{"#",fc01b5df-97fe-449b-83d4-218a090e681e,<Ref TypeId>}` | the `Ref` generated type |
 //! | 24 | `{"#",9cd510d6-...,{0,N,{"#",157fa490-...,{1,<set>}}...}}` | the type sets that mention the object; an object nothing refers to has none |
@@ -26,6 +26,7 @@
 //! 12.5); it rewrites it at the next native apply.
 
 use anyhow::{Context, Result, bail};
+use ibcmd_restructure::descriptor::CHOICE_MODE;
 
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 use crate::restructure::caches::facts::ObjectFacts;
@@ -220,7 +221,23 @@ impl HelpProps {
                 tagged("N", facts.number("SubordinationUse")?),
             ),
         ];
-        if facts.number("QuickChoice")? == 1 {
+        let mode = facts.number("ChoiceMode")?;
+        let mode = CHOICE_MODE
+            .iter()
+            .find_map(|(name, code)| (*code == mode).then_some(*name))
+            .context("invalid catalog ChoiceMode code")?;
+        let quick = match facts.number("QuickChoice")? {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid catalog QuickChoice flag"),
+        };
+        let effective_quick = match mode {
+            "FromForm" => false,
+            "QuickChoice" => true,
+            "BothWays" => quick,
+            _ => bail!("unrepresented catalog ChoiceMode contract"),
+        };
+        if effective_quick {
             props.push(("10".to_owned(), tagged("B", 1)));
         }
         if has_help {

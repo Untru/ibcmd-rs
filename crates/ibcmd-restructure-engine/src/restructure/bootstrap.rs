@@ -1215,6 +1215,7 @@ pub fn plan_with_clock(
     let consumed = owned.complete(&staged, &context)?;
     let type_dependencies = type_dependencies::Dependencies::build(
         &constants,
+        &physical_objects,
         &sequences,
         &nonpersistent,
         &information_registers,

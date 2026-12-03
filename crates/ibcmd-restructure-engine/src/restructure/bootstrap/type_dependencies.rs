@@ -7,7 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::metadata_model::brace::{Brace, NIL_UUID};
-use crate::restructure::caches::{facts::METADATA_REF, help_props::Entry};
+use crate::restructure::caches::{
+    facts::{METADATA_REF, ObjectFacts},
+    help_props::Entry,
+    members::Members,
+};
 
 use super::{
     accumulation_registers::AccumulationRegister, constants::Constant, generated_types::Generated,
@@ -43,9 +47,35 @@ fn direct_refs(items: &[Brace], declared: &BTreeMap<Uuid, &str>) -> Result<Vec<S
     Ok(refs)
 }
 
+/// Direct member occurrences populate both the member and each enclosing
+/// owner. Repeated alias uses by distinct members are significant on both
+/// the enclosing dependency and the reverse-dependency list.
+fn add_member_uses(
+    facts: &ObjectFacts,
+    members: &Members,
+    pattern_refs: &impl Fn(&Brace) -> Result<Vec<String>>,
+    add_use: &mut impl FnMut(&str, Vec<String>),
+) -> Result<()> {
+    for attribute in &members.attributes {
+        let refs = pattern_refs(&attribute.pattern)?;
+        add_use(&attribute.uuid, refs.clone());
+        add_use(&facts.uuid, refs);
+    }
+    for section in &members.sections {
+        for attribute in &section.attributes {
+            let refs = pattern_refs(&attribute.pattern)?;
+            add_use(&attribute.uuid, refs.clone());
+            add_use(&section.uuid, refs.clone());
+            add_use(&facts.uuid, refs);
+        }
+    }
+    Ok(())
+}
+
 impl Dependencies {
     pub(super) fn build(
         constants: &[Constant],
+        physical_objects: &[(String, ObjectFacts, Members)],
         sequences: &[Sequence],
         nonpersistent: &[Nonpersistent],
         information_registers: &[InformationRegister],
@@ -111,6 +141,12 @@ impl Dependencies {
         for constant in constants {
             add_use(&constant.uuid, pattern_refs(constant.type_pattern())?);
         }
+        // Native dual-profile mixed controls place Catalog and Document
+        // members after constants, before sequence, Report/DataProcessor
+        // and information-register uses, regardless of the hash buckets.
+        for (_, facts, members) in physical_objects {
+            add_member_uses(facts, members, &pattern_refs, &mut add_use)?;
+        }
         for sequence in sequences {
             let mut owner_refs = Vec::new();
             let mut seen = BTreeSet::new();
@@ -125,24 +161,8 @@ impl Dependencies {
             }
             add_use(&sequence.header.uuid, owner_refs);
         }
-        // Each direct nonpersistent member occurrence contributes its own
-        // reverse dependency and the enclosing section/owner. Repeated
-        // alias references from distinct members are meaningful on the
-        // owner property, not duplicates to eliminate.
         for owner in nonpersistent {
-            for attribute in &owner.members.attributes {
-                let refs = pattern_refs(&attribute.pattern)?;
-                add_use(&attribute.uuid, refs.clone());
-                add_use(&owner.facts.uuid, refs);
-            }
-            for section in &owner.members.sections {
-                for attribute in &section.attributes {
-                    let refs = pattern_refs(&attribute.pattern)?;
-                    add_use(&attribute.uuid, refs.clone());
-                    add_use(&section.uuid, refs.clone());
-                    add_use(&owner.facts.uuid, refs);
-                }
-            }
+            add_member_uses(&owner.facts, &owner.members, &pattern_refs, &mut add_use)?;
         }
         for register in information_registers {
             let mut owner_refs = Vec::new();
@@ -314,7 +334,7 @@ mod tests {
             0x817a20,
             Brace::List(vec![Brace::str("#"), Brace::atom(&base.slot.type_id)]),
         );
-        assert!(Dependencies::build(&[], &[], &[], &[], &[], &[base, alias]).is_err());
+        assert!(Dependencies::build(&[], &[], &[], &[], &[], &[], &[base, alias]).is_err());
     }
     #[test]
     fn type_refs_resolve_uuid_identity_without_aliasing_duplicate_spelling() {
