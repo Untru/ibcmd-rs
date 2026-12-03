@@ -9,6 +9,7 @@ pub(super) enum Case {
     Spreadsheet,
     Schema,
     AddIn,
+    Graphical,
 }
 
 impl Case {
@@ -57,6 +58,40 @@ impl Case {
                 0x10000c,
             ));
         }
+        if matches!(self, Self::Graphical) {
+            result.extend([
+                (
+                    "CommonTemplates",
+                    "CovGraphicalSchemaBody",
+                    "ResourceGraphicalBody",
+                    0x10000d,
+                ),
+                (
+                    "CommonTemplates",
+                    "CovGraphicalSchemaGif",
+                    "ResourceGraphicalGif",
+                    0x10000e,
+                ),
+                (
+                    "CommonTemplates",
+                    "CovGraphicalSchemaImage",
+                    "ResourceGraphicalImage",
+                    0x10000f,
+                ),
+                (
+                    "CommonTemplates",
+                    "CovGraphicalSchemaPng",
+                    "ResourceGraphicalPng",
+                    0x100010,
+                ),
+                (
+                    "CommonTemplates",
+                    "CovVerticalBrackets",
+                    "ResourceGraphicalBrackets",
+                    0x100011,
+                ),
+            ]);
+        }
         result
     }
 
@@ -77,9 +112,12 @@ impl Case {
         let mut children = String::new();
         for (collection, template, name, identity) in self.objects() {
             let set = collection.to_ascii_lowercase();
-            let bytes =
-                std::fs::read(coverage.join(format!("{set}/native/{collection}/{template}.xml")))
-                    .unwrap();
+            let path = if matches!(self, Self::Graphical) {
+                graphical_fixture_root(profile).join(format!("{collection}/{template}.xml"))
+            } else {
+                coverage.join(format!("{set}/native/{collection}/{template}.xml"))
+            };
+            let bytes = std::fs::read(path).unwrap();
             let document =
                 ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(&bytes).unwrap();
             let object = document.object().unwrap();
@@ -104,6 +142,78 @@ impl Case {
         *configuration = xml
             .replace("</ChildObjects>", &(children + "</ChildObjects>"))
             .into_bytes();
+    }
+}
+
+fn graphical_fixture_root(profile: BootstrapProfile) -> PathBuf {
+    let version = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/fixtures/1c-fixtures/coverage/{version}/combined/native"
+    ))
+}
+
+#[test]
+fn initial_graphical_template_native_body_is_preserved_without_service_changes() {
+    use ibcmd_metadata_model::metadata_model::{
+        bodies_rows::compile_body_rows,
+        brace::{Brace, parse_row_strict, serialize_row},
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = mixed_input(profile, Some(Case::Graphical));
+        let baseline = plan(&input, &opts).unwrap();
+        let root = graphical_fixture_root(profile);
+        let version = match profile {
+            BootstrapProfile::Platform83 => "2.20",
+            BootstrapProfile::Platform85 => "2.21",
+        };
+        let context = DescriptorContext::with_files(&root, version, &[]).unwrap();
+        let mut body_names = Vec::new();
+        for (collection, template, _, identity) in Case::Graphical.objects() {
+            let descriptor = root.join(format!("{collection}/{template}.xml"));
+            let xml = std::fs::read(&descriptor).unwrap();
+            let bodies = compile_body_rows("CommonTemplate", &descriptor, &xml, &context).unwrap();
+            assert_eq!(bodies.len(), 1);
+            let name = format!("{}.0", Uuid::from_u128(identity));
+            input
+                .staged_rows
+                .insert(name.clone(), deflate(&bodies[0].text).unwrap());
+            body_names.push(name);
+        }
+        regenerate_versions(&mut input);
+        let staged = input.staged_rows.clone();
+        let result = plan(&input, &opts).unwrap();
+        assert_eq!(input.staged_rows, staged);
+        for name in &body_names {
+            assert!(result.asset_rows.contains(name));
+        }
+        assert_eq!(result.schema, baseline.schema);
+        assert_eq!(result.names, baseline.names);
+        for row in result.params.iter().filter(|r| r.name.ends_with(".si")) {
+            let old = baseline
+                .params
+                .iter()
+                .find(|old| old.name == row.name)
+                .unwrap();
+            assert_eq!(inflate(&row.bytes).unwrap(), inflate(&old.bytes).unwrap());
+        }
+        let name = &body_names[0];
+        let mut corrupt = parse_row_strict(&inflate(&input.staged_rows[name]).unwrap()).unwrap();
+        *corrupt.as_list_mut().unwrap().last_mut().unwrap() = Brace::num(0);
+        input
+            .staged_rows
+            .insert(name.clone(), deflate(&serialize_row(&corrupt)).unwrap());
+        regenerate_versions(&mut input);
+        assert!(
+            plan(&input, &opts).is_err(),
+            "malformed graphical body accepted"
+        );
     }
 }
 
