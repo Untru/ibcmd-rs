@@ -29,6 +29,69 @@ use coverage_compare::{
 pub(crate) use coverage_compare::{TempDirectory, cf_export, read_tree};
 
 #[test]
+fn combined_managed_forms_match_native_both_profiles() {
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("combined");
+        let expected: BTreeMap<_, _> = read_tree(&set.join("native"))
+            .into_iter()
+            .filter(|(name, _)| name.ends_with("/Ext/Form.xml"))
+            .collect();
+        assert!(!expected.is_empty());
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("input.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let assert_forms = |actual: Exported, route: &str| {
+            assert!(
+                actual.refusal.is_none(),
+                "{build} {route}: {:?}",
+                actual.refusal
+            );
+            let actual: BTreeMap<_, _> = actual
+                .files
+                .into_iter()
+                .filter(|(name, _)| name.ends_with("/Ext/Form.xml"))
+                .collect();
+            let differences: Vec<_> = expected
+                .iter()
+                .filter(|(name, bytes)| actual.get(*name) != Some(*bytes))
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(actual.len(), expected.len(), "{build} {route}");
+            assert!(differences.is_empty(), "{build} {route}: {differences:#?}");
+        };
+        assert_forms(
+            cf_export(&cf, &temp.0.join("export"), version).unwrap(),
+            "native CF export",
+        );
+        let built = temp.0.join("built.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", build])
+            .arg(set.join("native"))
+            .arg(&built)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{build} XML compiler: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_forms(
+            cf_export(&built, &temp.0.join("xml-export"), version).unwrap(),
+            "XML compiler readback",
+        );
+    }
+}
+
+#[test]
 fn stored_role_right_order_matches_complete_native_rights() {
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 
