@@ -123,7 +123,36 @@ continuation, prepublication-copy timestamp drift, and prospective SI payload
 drift. Each source and RLS state remained exact, and no recovery artifact was
 created. Immutable aggregate SHA-256:
 `cfd0186fe8b270d69e93145874d4b76d7f5652b7ed527ad0cb2d9d04b6360eb6`.
-The complete eight-case continuation matrix was stopped when free space
-again fell below the guard; its sole owned database was checked and dropped.
-These controls do not assert the complete matrix of resumed structure/data
-cuts or generated non-enumeration seeds.
+The first attempt at the complete eight-case continuation matrix was stopped
+when free space fell below the guard; its sole owned database was checked
+and dropped. After space recovered, the exact same sealed probe completed
+the full matrix, using only the frozen native archives and one disposable
+database per case. No new platform invocation or backend compilation was
+needed.
+
+| Actual interrupted first publication | 8.3.27.2214 | 8.5.1.1529 |
+| --- | --- | --- |
+| Mixed physical EDS, structure cut (status 100) | PASS | PASS |
+| Mixed physical EDS, commit cut (status 200) | PASS | PASS |
+| Enumeration, data cut (status 200) | PASS | PASS |
+| Enumeration, commit cut (status 200, three seeded rows) | PASS | PASS |
+
+All **8/8** cases passed repair, unchanged rehearsal, first publication,
+validation and repeat apply no-op, followed by exact raw recovery of the
+post-repair preimage. The applied configuration and staged service payloads,
+schema and SchemaStorage, typed column/index census, all new application
+rows, logical DBNames/SI and EDS owner records matched the corresponding
+ordinary native postimages. Existing physical relation identities and every
+old data row were preserved. Independently generated host records, GUIDs,
+clock records and DEFLATE encodings were not claimed byte-identical across
+separate native and own apply operations. All eight own recovery comparisons
+were exact including those raw values; all disposable databases were dropped.
+
+Full continuation aggregate SHA-256:
+`508a85045a57a6daf8ce6eaeed62664a32dc5543b958b31bf500325ba5cf6786`.
+Per-platform receipt SHA-256 (27, 85 respectively):
+`7caf65c9a79e614e02ee6bac5a36181750e379d6b99e192a3edce9157b2066fe`,
+`9f263141cafbf7428dbacfe032fc0a36e981e4603a767e894b2482720d2d6bd0`.
+This is the complete measured continuation matrix, not a proof of other
+partial generated seed lists, interrupted existing-schema migration, or a
+new integrated CLI/physical query route.
