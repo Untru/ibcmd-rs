@@ -32,6 +32,8 @@ mod exchange_plans;
 mod filter_criteria;
 #[path = "bootstrap/generated_types.rs"]
 mod generated_types;
+#[path = "bootstrap/nonpersistent.rs"]
+mod nonpersistent;
 #[path = "bootstrap/registry_identity.rs"]
 mod registry_identity;
 #[path = "bootstrap/registry_only.rs"]
@@ -405,6 +407,10 @@ fn member_source_input(
     }
     if members.common_form_descriptors {
         common_forms::extend_source(profile, &source, &mut configuration, &mut files);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.nonpersistent {
+        nonpersistent::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
     if let Some(mode) = members.document_journals {
@@ -1841,6 +1847,7 @@ struct MemberSource {
     common_form_descriptors: bool,
     sequences: Option<sequences::Mode>,
     document_journals: Option<document_journals::Mode>,
+    nonpersistent: Option<nonpersistent::Mode>,
 }
 
 #[test]

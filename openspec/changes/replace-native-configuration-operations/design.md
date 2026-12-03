@@ -357,6 +357,17 @@ Validate that exact additional member and all embedded roles, not an open
 record length range. Unindexed applicable common attributes reuse their
 physical field numbers, as measured on the full combined configuration.
 
+### Initial nonpersistent Report and DataProcessor objects
+
+Report and DataProcessor share the stored generated Object/Manager and
+member descriptor model, without creating application relations. Generate
+the native type-index root and tabular-section groups, registry preorder,
+localized presentations and form-related property cache in the common
+planner. Validate complete declared owned form and module inventory before
+publication; preserve their bytes. Native default/auxiliary roles and
+additional template/command/body consequences require their measured
+contract rather than inventing physical reference tables or XDTO types.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

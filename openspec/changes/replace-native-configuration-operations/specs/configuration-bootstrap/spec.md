@@ -85,6 +85,14 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** registry, generated types, column type patterns, localized presentation and shared document relationship caches SHALL reproduce the measured native outputs
 - **AND** unsupported owned effects, empty document or column references and invalid physical index keys SHALL fail before changes are written.
 
+#### Scenario: Initial nonpersistent reports and processors
+
+- **GIVEN** first publication contains Report and DataProcessor descriptors with measured generated types, inline members and declared owned managed forms or modules
+- **WHEN** their complete descriptor and asset graph is validated
+- **THEN** registry member traversal, generated Object/Manager and tabular-section type groups, localized presentations and native property cache SHALL follow measured native order
+- **AND** no application tables or reference types SHALL be invented for nonpersistent objects
+- **AND** unbound generated identities, owned descriptors, invalid module payloads and unrepresented owned effects SHALL fail before publication.
+
 #### Scenario: Initial catalogs and documents
 
 - **GIVEN** a complete staged configuration containing admitted Catalog and Document objects
