@@ -309,26 +309,70 @@ fn compile_edit_with_policy(
     for edit in &modules {
         match edit {
             super::Edit::Module { key, text_path } if !rows.contains_key(key) => {
-                let text = super::module_text(edited, text_path)
-                    .map_err(|error| anyhow::anyhow!(error))?;
-                let packed = match module_bases.get(key) {
-                    Some(base) => {
-                        crate::module_blob::pack_module_blob_bytes(&text, Some(base), None)?.blob
+                let packed = if policy == SourceOperationPolicy::Source {
+                    let text = super::source_overlay::read_module_text(
+                        edited,
+                        text_path,
+                        &mut super::source_policy_check,
+                    )?;
+                    match module_bases.get(key) {
+                        Some(base) => {
+                            let plain = super::source_overlay::unpack(
+                                base,
+                                &mut super::source_policy_check,
+                            )?;
+                            super::source_overlay::pack_module_plain(
+                                &plain,
+                                text,
+                                &mut super::source_policy_check,
+                            )?
+                        }
+                        None => {
+                            ibcmd_module_blob::pack_module_blob_from_frame_checked(
+                                text,
+                                None,
+                                None,
+                                &mut || super::source_policy_check().map_err(Into::into),
+                            )?
+                            .blob
+                        }
                     }
-                    None => crate::mssql::pack_module_text(key, &text)?,
+                } else {
+                    let text = super::module_text(edited, text_path)
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                    match module_bases.get(key) {
+                        Some(base) => {
+                            crate::module_blob::pack_module_blob_bytes(&text, Some(base), None)?
+                                .blob
+                        }
+                        None => crate::mssql::pack_module_text(key, &text)?,
+                    }
                 };
                 rows.insert(key.clone(), packed);
             }
             super::Edit::FormBody { key, module } if !rows.contains_key(key) => {
-                let text =
-                    super::module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
                 let base = module_bases
                     .get(key)
                     .with_context(|| format!("the base has no form body {key}"))?;
-                rows.insert(
-                    key.clone(),
-                    crate::module_blob::pack_form_body_blob_from_module_text(base, &text)?.blob,
-                );
+                let packed = if policy == SourceOperationPolicy::Source {
+                    let text = super::source_overlay::read_module_text(
+                        edited,
+                        module,
+                        &mut super::source_policy_check,
+                    )?;
+                    let plain =
+                        super::source_overlay::unpack(base, &mut super::source_policy_check)?;
+                    super::source_overlay::pack_form_plain(
+                        &plain,
+                        &text,
+                        &mut super::source_policy_check,
+                    )?
+                } else {
+                    let text = super::module_text(edited, module)
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                    crate::module_blob::pack_form_body_blob_from_module_text(base, &text)?.blob
+                };
+                rows.insert(key.clone(), packed);
             }
             _ => {}
         }
@@ -393,7 +437,7 @@ pub(crate) fn decode_base(base: &Path) -> Result<(CfArchive, ResourceLimits)> {
     decode_base_with_policy(base, SourceOperationPolicy::Bounded)
 }
 
-fn decode_base_with_policy(
+pub(super) fn decode_base_with_policy(
     base: &Path,
     policy: SourceOperationPolicy,
 ) -> Result<(CfArchive, ResourceLimits)> {
@@ -464,6 +508,14 @@ fn write_edit_with_policy(
         let changes = rows.keys().cloned().collect::<Vec<_>>();
         let mut versions = if changes.is_empty() {
             base_versions
+        } else if policy == SourceOperationPolicy::Source {
+            let plain =
+                super::source_overlay::unpack(&base_versions, &mut super::source_policy_check)?;
+            super::source_overlay::patch_versions(
+                &plain,
+                &changes,
+                &mut super::source_policy_check,
+            )?
         } else {
             crate::module_blob::patch_versions_blob_bytes_allowing_additions(
                 &base_versions,
@@ -550,7 +602,11 @@ fn rebuilt_image(
         }
         match rows.get(key) {
             Some(packed) => {
-                entries.push(entry_with_payload(entry, packed, owned)?);
+                entries.push(if owned {
+                    with_owned_payload(entry, packed)?
+                } else {
+                    with_payload(entry, packed)?
+                });
                 placed.insert(key);
             }
             None if owned => entries.push(entry.try_clone_owned(&mut super::source_policy_check)?),
@@ -562,7 +618,11 @@ fn rebuilt_image(
         .context("the base has no entries to take an element header from")?;
     for (key, packed) in rows {
         if !placed.contains(key.as_str()) && !gone(key) {
-            entries.push(entry_new(template, key, packed, owned)?);
+            entries.push(if owned {
+                new_owned_entry(template, key, packed)?
+            } else {
+                new_entry(template, key, packed)?
+            });
         }
     }
     if owned {

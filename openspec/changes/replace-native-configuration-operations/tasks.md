@@ -296,6 +296,9 @@ and `verify-change` / `review-change` to each integrated increment.
   edit over a previously published high-expansion resource on both exact
   runtimes; the unrelated resource and its native stored bytes are preserved.
   Keep compatibility and other format routes separate.
+  [Module overlay evidence](evidence/main-source-overlay-b25-20261203.md):
+  both profile File cycles now pass, with exact native-frame and version
+  control tests. Live SQL and specialized full compiler acceptance stay open.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and

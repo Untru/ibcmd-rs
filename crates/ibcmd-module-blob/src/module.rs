@@ -100,16 +100,50 @@ pub fn pack_module_blob_bytes_base_free_checked(
 ) -> Result<PackedModuleBlob> {
     check()?;
     let info = info.unwrap_or(DEFAULT_INFO);
-    let elements = vec![
-        V8Element {
+    pack_module_blob_from_frame_checked(
+        copy_source_bytes(text, check)?,
+        Some(V8Element {
             name: "info".to_owned(),
             header: make_v8_element_header("info"),
             data: copy_source_bytes(info, check)?,
+        }),
+        None,
+        check,
+    )
+}
+
+/// The caller decoded the complete native module frame with the source
+/// container reader. Retain its existing info and raw element headers; an
+/// absent info/text header has the same defaults as the legacy packer.
+pub fn pack_module_blob_from_frame_checked(
+    text: Vec<u8>,
+    info: Option<V8Element>,
+    text_header: Option<Vec<u8>>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<PackedModuleBlob> {
+    check()?;
+    let info = match info {
+        Some(info) => {
+            anyhow::ensure!(
+                info.name == "info",
+                "module info frame has a different name"
+            );
+            info
+        }
+        None => V8Element {
+            name: "info".to_owned(),
+            header: make_v8_element_header("info"),
+            data: copy_source_bytes(DEFAULT_INFO, check)?,
         },
+    };
+    let info_bytes = info.data.len();
+    let text_bytes = text.len();
+    let elements = vec![
+        info,
         V8Element {
             name: "text".to_owned(),
-            header: make_v8_element_header("text"),
-            data: copy_source_bytes(text, check)?,
+            header: text_header.unwrap_or_else(|| make_v8_element_header("text")),
+            data: text,
         },
     ];
     let inner = crate::v8_container::build_v8_container_owned_checked(elements, check)?;
@@ -117,8 +151,8 @@ pub fn pack_module_blob_bytes_base_free_checked(
     let output_sha256 = crate::raw::hex_sha256_checked(&blob, check)?;
     Ok(PackedModuleBlob {
         blob,
-        info_bytes: info.len(),
-        text_bytes: text.len(),
+        info_bytes,
+        text_bytes,
         inner_bytes: inner.len(),
         output_sha256,
     })

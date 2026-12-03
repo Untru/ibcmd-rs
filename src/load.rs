@@ -14,7 +14,9 @@ use std::{
 use anyhow::{Context, Result};
 use ibcmd_cf::{
     archive::{decode_archive_uniform, decode_packed_archive_with_policy},
-    overlay::{OverlayCodec, publish_overlay_new},
+    overlay::{
+        OverlayCodec, OverlayCodecError, publish_overlay_new, publish_overlay_new_with_policy,
+    },
     payload::PayloadEncoding,
 };
 use ibcmd_core::{
@@ -32,13 +34,15 @@ pub(crate) mod compiled;
 mod external;
 pub(crate) mod index;
 mod seed;
+mod source_overlay;
 pub use seed::build_external;
 
 pub use index::{archive_versions, write_tree_index};
 
 use crate::{
     compiler::{
-        CompileAxes, CompileRequest, SourcePayload, overlay::compile_overlay_with_retained_budget,
+        CompileAxes, CompileRequest, SourcePayload,
+        overlay::{compile_overlay_with_policy, compile_overlay_with_retained_budget},
     },
     external::export::export_if_external,
     legacy_version::InfobaseConfigSourceVersion,
@@ -325,6 +329,9 @@ struct LoadCodec<'a> {
     modules: BTreeMap<String, String>,
     /// Form body key → the edited form module.
     forms: BTreeMap<String, String>,
+    /// The Source operation binds the checked text once, before overlay
+    /// compilation; no second read of a mutable source directory.
+    source_text: BTreeMap<String, Vec<u8>>,
     /// The base has a `versions` entry (configurations, external objects);
     /// an extension (.cfe) has none and keeps none.
     base_has_versions: bool,
@@ -367,6 +374,49 @@ impl OverlayCodec for LoadCodec<'_> {
         patch_versions_blob_bytes_allowing_additions(base.packed_payload(), changed_keys, true)
             .map(|patched| patched.blob)
             .map_err(|error| format!("{error:#}"))
+    }
+
+    fn resolve_needs_base_with_policy(
+        &mut self,
+        target: &StoragePatchTarget,
+        required: &StorageKey,
+        base: &StorageEntry,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<u8>, OverlayCodecError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded {
+            return self
+                .resolve_needs_base(target, required, base)
+                .map_err(Into::into);
+        }
+        let key = target.key().as_str();
+        let text = self.source_text.remove(key).ok_or_else(|| {
+            OverlayCodecError::Message(format!("no checked module edit retained for `{key}`"))
+        })?;
+        let result = if self.modules.contains_key(key) {
+            source_overlay::pack_module_plain(base.unpacked_payload(), text, check)
+        } else if self.forms.contains_key(key) {
+            source_overlay::pack_form_plain(base.unpacked_payload(), &text, check)
+        } else {
+            Err(anyhow::anyhow!("source module edit has no declared owner"))
+        };
+        result.map_err(source_overlay::codec_error)
+    }
+
+    fn update_versions_with_policy(
+        &mut self,
+        base: &StorageEntry,
+        changed_keys: &[String],
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<u8>, OverlayCodecError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded {
+            return self.update_versions(base, changed_keys).map_err(Into::into);
+        }
+        source_overlay::patch_versions(base.unpacked_payload(), changed_keys, check)
+            .map_err(source_overlay::codec_error)
     }
 
     fn requires_versions(&self) -> bool {
@@ -671,6 +721,7 @@ fn load_onto_base_inner(
             plan,
             &base_versions,
             &mut report,
+            policy,
         )?;
     } else {
         let external = !main_only
@@ -765,6 +816,7 @@ fn load_plan(
     plan: Plan,
     base_versions: &BTreeMap<String, String>,
     report: &mut LoadReport,
+    policy: SourceOperationPolicy,
 ) -> std::result::Result<(), LoadError> {
     let mut tree_versions = config_versions(&edited.join(CONFIG_DUMP_INFO));
     // For CFE, provenance is explicit (--index), rather than an extra XML
@@ -789,21 +841,40 @@ fn load_plan(
         edited,
         modules: BTreeMap::new(),
         forms: BTreeMap::new(),
+        source_text: BTreeMap::new(),
         base_has_versions: true,
     };
     for edit in &plan.edits {
         match edit {
             Edit::Module { key, text_path } => {
                 codec.modules.insert(key.clone(), text_path.clone());
-                texts.insert(
-                    key.clone(),
-                    module_text(edited, text_path).map_err(|error| anyhow::anyhow!(error))?,
-                );
+                if policy == SourceOperationPolicy::Source {
+                    codec.source_text.insert(
+                        key.clone(),
+                        source_overlay::read_module_text(
+                            edited,
+                            text_path,
+                            &mut source_policy_check,
+                        )?,
+                    );
+                } else {
+                    texts.insert(
+                        key.clone(),
+                        module_text(edited, text_path).map_err(|error| anyhow::anyhow!(error))?,
+                    );
+                }
                 report.modules += 1;
             }
             Edit::FormBody { key, module } => {
                 // Refused here, before the overlay starts, not mid-write.
-                module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
+                if policy == SourceOperationPolicy::Source {
+                    codec.source_text.insert(
+                        key.clone(),
+                        source_overlay::read_module_text(edited, module, &mut source_policy_check)?,
+                    );
+                } else {
+                    module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
+                }
                 codec.forms.insert(key.clone(), module.clone());
                 report.forms += 1;
             }
@@ -822,25 +893,42 @@ fn load_plan(
         }
     }
     report.applied.sort();
-    let provenance =
-        |key: &str| StorageProvenance::new(&format!("cf-load:{key}")).context("load provenance");
+    let provenance = |key: &str| {
+        StorageProvenance::new_with_policy(
+            &format!("cf-load:{key}"),
+            policy,
+            &mut source_policy_check,
+        )
+        .context("load provenance")
+    };
     let mut requests = Vec::new();
-    for key in texts.keys() {
+    requests
+        .try_reserve_exact(plan.edits.len())
+        .map_err(|error| {
+            anyhow::Error::new(StorageBuildError::AllocationFailed {
+                resource: "module overlay requests",
+                reason: error.to_string(),
+            })
+        })?;
+    for key in codec.modules.keys() {
         let target = StoragePatchTarget::new(
-            StorageKey::new(key).context("module storage key")?,
+            StorageKey::new_with_policy(key, policy, &mut source_policy_check)
+                .context("module storage key")?,
             MultipartIdentity::single(),
             provenance(key)?,
         );
         requests.push(CompileRequest::new(
             target,
             SourcePayload::NeedsBase {
-                required: StorageKey::new(key).context("module storage key")?,
+                required: StorageKey::new_with_policy(key, policy, &mut source_policy_check)
+                    .context("module storage key")?,
                 reason: "module text is replaced inside its native frame",
             },
         ));
     }
     for key in codec.forms.keys() {
-        let storage_key = StorageKey::new(key).context("form storage key")?;
+        let storage_key = StorageKey::new_with_policy(key, policy, &mut source_policy_check)
+            .context("form storage key")?;
         let target = StoragePatchTarget::new(
             storage_key.clone(),
             MultipartIdentity::single(),
@@ -861,23 +949,20 @@ fn load_plan(
         StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
         None,
     );
-    let retained = texts.values().map(Vec::len).sum::<usize>();
-    let patch = compile_overlay_with_retained_budget(
-        &axes,
-        requests,
-        ResourceLimits::for_input_bytes(retained as u64).max_retained_bytes_usize(),
-    )
-    .map_err(|error| anyhow::anyhow!("failed to compile load patch: {error}"))?;
+    let patch = if policy == SourceOperationPolicy::Source {
+        compile_overlay_with_policy(&axes, requests, policy, &mut source_policy_check)
+            .context("failed to compile source load patch")?
+    } else {
+        let retained = texts.values().map(Vec::len).sum::<usize>();
+        compile_overlay_with_retained_budget(
+            &axes,
+            requests,
+            ResourceLimits::for_input_bytes(retained as u64).max_retained_bytes_usize(),
+        )
+        .map_err(|error| anyhow::anyhow!("failed to compile load patch: {error}"))?
+    };
 
-    let limits = ResourceLimits::for_input_bytes(fs::metadata(base).context("base")?.len());
-    let archive = decode_archive_uniform(
-        fs::File::open(base).context("base")?,
-        limits,
-        StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
-        StorageProvenance::new("cf load base").expect("static provenance is valid"),
-        PayloadEncoding::RawDeflate,
-    )
-    .map_err(|error| anyhow::anyhow!("failed to decode base `{}`: {error}", base.display()))?;
+    let (archive, limits) = compiled::decode_base_with_policy(base, policy)?;
     let has = |key: &str| {
         archive
             .image()
@@ -886,6 +971,22 @@ fn load_plan(
             .any(|entry| entry.logical_key().as_str() == key)
     };
     codec.base_has_versions = has("versions");
+    if policy == SourceOperationPolicy::Source {
+        if !codec.base_has_versions {
+            return Err(anyhow::anyhow!("main source overlay has no versions row").into());
+        }
+        publish_overlay_new_with_policy(
+            &archive,
+            &patch,
+            &mut codec,
+            output,
+            limits,
+            policy,
+            &mut source_policy_check,
+        )
+        .with_context(|| format!("failed to write source overlay `{}`", output.display()))?;
+        return Ok(());
+    }
     if codec.base_has_versions || !has("configinfo") {
         publish(&archive, &patch, &mut codec, output, limits)?;
         return Ok(());
@@ -1002,6 +1103,7 @@ fn refresh_configinfo(
         edited,
         modules: BTreeMap::new(),
         forms: BTreeMap::new(),
+        source_text: BTreeMap::new(),
         base_has_versions: false,
     };
     publish(&archive, &patch, &mut codec, output, limits)
@@ -1180,6 +1282,7 @@ mod tests {
             edited: &root,
             modules: [(key.to_owned(), path.to_owned())].into_iter().collect(),
             forms: BTreeMap::new(),
+            source_text: BTreeMap::new(),
             base_has_versions: false,
         };
         let packed = codec
