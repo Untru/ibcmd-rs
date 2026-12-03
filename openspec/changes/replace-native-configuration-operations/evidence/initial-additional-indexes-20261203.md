@@ -39,3 +39,33 @@ wrong owner, invalid field code, and count mismatch. 173 bootstrap, 59
 restructure library tests and both-clippy checks passed. The native included
 field and further table/owner families need separate evidence and lowering;
 later steps must prove real backend execution, not only this planner.
+
+## Multiple indexes and included fields
+
+Native PostgreSQL 8.3.27.2214 (`1587cb16e381d7d7178897f72496df8b51eac49fc8b4966d6785169082f27e7f`)
+and MSSQL 8.5.1.1529 (`778828beb398ed9a6f7e28bb47f6795c239ac0a7f61624cf4a7c185da7bf2d91`)
+two-index controls retain declaration order independent of source UUID sort.
+The second indexed field is the owner's allocated `Fld54`, and included
+DeletionMark is stored as `{"Marked"}` in the counted included-field list.
+The table has **one** additional-index property, with comma-separated value
+`Additional1,Additional2`, not one property per index. Other independently
+checked PostgreSQL controls show an included Marked field on both profiles.
+All valid cases retain only the standard physical indexes. An invalid native
+MSSQL 27 probe lacking both configuration root and application relation was
+excluded rather than counted as evidence.
+
+An independent census of 232 frozen applied File+SQL controls traversed
+15,490 table/subtable records and 17,772 indexes: 17,761 ordinary indexes had
+final flags 0,0; all 11 NewGen deferred indexes had flags 1,1 and a linked
+property; none used a mixed flag pair. The schema view enforces the complete
+reverse linkage, ordinal identities, counted indexed/included names and field
+membership, unique names and disjoint key/include sets before excluding
+anything from immediate physical lowering. Native index IDs are compared as
+UUIDs rather than case-sensitive text.
+
+RED: two native-order additional declarations with an included field failed
+initial admission. GREEN: the same test preserves the exact source row,
+ordinals, single tail, included fields, native immediate index plan, and
+rejects forged ordinary-index names, absent/duplicate fields, unlinked flags,
+and same UUID with alternate case. All 182 bootstrap tests and 59 restructure
+library tests pass; the physical-policy inventory did not grow in this followup.

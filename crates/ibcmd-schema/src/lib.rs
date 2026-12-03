@@ -19279,6 +19279,15 @@ pub mod metadata_child_storage_facts {
         format!("Additional{ordinal}")
     }
 
+    /// Native catalog additional-index field names differ from XML for
+    /// standard attributes whose physical relation uses another name.
+    pub fn catalog_additional_index_field_name(source: &str) -> &str {
+        match source {
+            "DeletionMark" => "Marked",
+            _ => source,
+        }
+    }
+
     /// Exact owner-family storage elements measured in native CF archives.
     pub fn additional_indexes_body_suffix(owner_kind: &str) -> Option<&'static str> {
         match owner_kind {

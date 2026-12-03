@@ -6,11 +6,12 @@ use ibcmd_restructure::{
     brace::{Brace, parse_row_strict},
     configuration_service::inflate_complete_row,
     schema::{
-        append_initial_additional_indexes,
+        InitialAdditionalIndex, append_initial_additional_indexes,
         metadata_child_storage_facts::{
             ADDITIONAL_INDEX_CLASS, ADDITIONAL_INDEX_FIELD_CLASS, ADDITIONAL_INDEX_FIELD_KIND,
             ADDITIONAL_INDEX_MEMBER_REFERENCE, ADDITIONAL_INDEX_TAG, ADDITIONAL_INDEX_VERSION,
             AdditionalIndexStandardFieldFamily, additional_indexes_body_suffix,
+            catalog_additional_index_field_name,
         },
     },
     service_cache::CATALOG_KIND,
@@ -27,6 +28,11 @@ pub(super) fn handles(kind: &str, suffix: &str) -> bool {
 enum Key {
     Standard(String),
     Member(String),
+}
+
+struct AdditionalIndex {
+    keys: Vec<Key>,
+    included: Vec<Key>,
 }
 
 fn counted(value: &Brace) -> Result<&[Brace]> {
@@ -46,14 +52,12 @@ fn counted(value: &Brace) -> Result<&[Brace]> {
     Ok(rest)
 }
 
-fn identity(value: &Brace) -> Result<&str> {
+fn identity(value: &Brace) -> Result<Uuid> {
     let id = value
         .as_atom()
         .context("additional-index identity is not an atom")?;
-    ensure!(
-        !Uuid::parse_str(id)?.is_nil(),
-        "additional-index identity is nil"
-    );
+    let id = Uuid::parse_str(id)?;
+    ensure!(!id.is_nil(), "additional-index identity is nil");
     Ok(id)
 }
 
@@ -90,16 +94,18 @@ fn key(value: &Brace) -> Result<Key> {
                         .context("additional-index standard marker is not an atom")?,
                 )
                 .context("unclassified catalog additional-index standard field")?;
-            Ok(Key::Standard(name.to_owned()))
+            Ok(Key::Standard(
+                catalog_additional_index_field_name(name).to_owned(),
+            ))
         }
         [marker, id] if marker.as_atom() == Some(ADDITIONAL_INDEX_MEMBER_REFERENCE) => {
-            Ok(Key::Member(identity(id)?.to_owned()))
+            Ok(Key::Member(identity(id)?.to_string()))
         }
         _ => bail!("unclassified additional-index field identity"),
     }
 }
 
-fn decode(owner: &str, stored: &[u8]) -> Result<Vec<Vec<Key>>> {
+fn decode(owner: &str, stored: &[u8]) -> Result<Vec<AdditionalIndex>> {
     let root = parse_row_strict(&inflate_complete_row(stored)?)?;
     let [version, body] = root
         .as_list()
@@ -113,7 +119,7 @@ fn decode(owner: &str, stored: &[u8]) -> Result<Vec<Vec<Key>>> {
     );
     let mut identifiers = BTreeSet::new();
     let mut names = BTreeSet::new();
-    let mut keys = Vec::new();
+    let mut indexes = Vec::new();
     for record in counted(body)? {
         let [tag, class, payload] = record
             .as_list()
@@ -166,24 +172,26 @@ fn decode(owner: &str, stored: &[u8]) -> Result<Vec<Vec<Key>>> {
         };
         ensure!(
             table_marker.as_atom() == Some(ADDITIONAL_INDEX_MEMBER_REFERENCE)
-                && identity(id)? == owner,
+                && identity(id)? == Uuid::parse_str(owner)?,
             "additional-index table is not the catalog's own table"
         );
-        ensure!(
-            counted(additional)?.is_empty(),
-            "additional-index included fields have not been classified"
-        );
-        let fields = counted(indexed)?
+        let keys = counted(indexed)?
+            .iter()
+            .map(key)
+            .collect::<Result<Vec<_>>>()?;
+        let included = counted(additional)?
             .iter()
             .map(key)
             .collect::<Result<Vec<_>>>()?;
         ensure!(
-            !fields.is_empty() && fields.iter().collect::<BTreeSet<_>>().len() == fields.len(),
-            "additional-index key fields missing or duplicate"
+            !keys.is_empty()
+                && keys.iter().chain(&included).collect::<BTreeSet<_>>().len()
+                    == keys.len() + included.len(),
+            "additional-index fields missing or duplicate"
         );
-        keys.push(fields);
+        indexes.push(AdditionalIndex { keys, included });
     }
-    Ok(keys)
+    Ok(indexes)
 }
 
 pub(super) fn validate(owner: &str, stored: &[u8]) -> Result<()> {
@@ -206,28 +214,34 @@ pub(super) fn append(
         return Ok(());
     };
     let indexes = decode(&item.uuid, stored)?;
+    let resolve = |fields: Vec<Key>| {
+        fields
+            .into_iter()
+            .map(|field| match field {
+                Key::Standard(name) => Ok(name),
+                Key::Member(id) => {
+                    ensure!(
+                        item.members
+                            .attributes
+                            .iter()
+                            .any(|member| member.uuid == id),
+                        "additional-index field is not a catalog member"
+                    );
+                    let number = names
+                        .number_of(&id, ADDITIONAL_INDEX_FIELD_KIND)
+                        .context("additional-index field allocation missing")?;
+                    Ok(format!("Fld{number}"))
+                }
+            })
+            .collect::<Result<Vec<_>>>()
+    };
     let fields = indexes
         .into_iter()
         .map(|index| {
-            index
-                .into_iter()
-                .map(|field| match field {
-                    Key::Standard(name) => Ok(name),
-                    Key::Member(id) => {
-                        ensure!(
-                            item.members
-                                .attributes
-                                .iter()
-                                .any(|member| member.uuid == id),
-                            "additional-index field is not a catalog member"
-                        );
-                        let number = names
-                            .number_of(&id, ADDITIONAL_INDEX_FIELD_KIND)
-                            .context("additional-index field allocation missing")?;
-                        Ok(format!("Fld{number}"))
-                    }
-                })
-                .collect::<Result<Vec<_>>>()
+            Ok(InitialAdditionalIndex {
+                keys: resolve(index.keys)?,
+                included: resolve(index.included)?,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     append_initial_additional_indexes(entry, &fields)

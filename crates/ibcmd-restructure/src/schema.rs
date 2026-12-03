@@ -454,55 +454,111 @@ impl<'a> TableView<'a> {
     /// Native new-generation indexes are logical schema declarations rather
     /// than the ordinary immediate ordinal SQL/File index list.
     pub fn additional_index_names(&self) -> Result<Vec<&'a str>> {
-        use ibcmd_schema::metadata_child_storage_facts::ADDITIONAL_INDEX_SCHEMA_KEY;
+        use ibcmd_schema::metadata_child_storage_facts::{
+            ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
+        };
         let tail = &self.items[13..];
-        let (count, pairs) = tail
-            .split_first()
-            .context("table property tail is missing")?;
-        let count = unsigned(count, "a table property count")?;
-        ensure!(
-            pairs.len().is_multiple_of(2) && count == (pairs.len() / 2) as u64,
-            "table property count disagrees with its values"
-        );
-        let mut names = Vec::new();
-        for pair in pairs.chunks_exact(2) {
-            ensure!(
-                pair[0].as_str() == Some(ADDITIONAL_INDEX_SCHEMA_KEY),
-                "unclassified table property"
-            );
-            let name = pair[1]
-                .as_str()
-                .context("additional index property is not a string")?;
-            ensure!(
-                !names.contains(&name),
-                "duplicate new-generation index property"
-            );
-            names.push(name);
-        }
-        if !names.is_empty() {
-            let indexes = self.items[6]
-                .as_list()
-                .context("table index list missing")?;
-            for name in &names {
-                let matches: Vec<_> = indexes
-                    .iter()
-                    .skip(1)
-                    .filter_map(Brace::as_list)
-                    .filter(|index| index.first().and_then(Brace::as_str) == Some(*name))
+        let names = match tail {
+            [zero] if zero.as_atom() == Some("0") => Vec::new(),
+            [one, key, value]
+                if one.as_atom() == Some("1")
+                    && key.as_str() == Some(ADDITIONAL_INDEX_SCHEMA_KEY) =>
+            {
+                let names: Vec<_> = value
+                    .as_str()
+                    .context("additional index property is not a string")?
+                    .split(',')
                     .collect();
-                ensure!(
-                    matches.len() == 1,
-                    "new-generation property lacks unique index declaration"
-                );
-                let [_, _, _, _, _, _, _, generation, deferred] = matches[0] else {
-                    bail!("unclassified new-generation index declaration");
-                };
-                ensure!(
-                    generation.as_atom() == Some("1") && deferred.as_atom() == Some("1"),
-                    "new-generation index flags disagree with property"
-                );
+                for (at, name) in names.iter().enumerate() {
+                    ensure!(
+                        *name == additional_index_schema_name(at + 1),
+                        "invalid additional-index ordinal in table property"
+                    );
+                }
+                names
+            }
+            _ => bail!("unclassified table property tail"),
+        };
+        let indexes = self.items[6]
+            .as_list()
+            .context("table index list missing")?;
+        let (count, indexes) = indexes.split_first().context("table index count missing")?;
+        ensure!(
+            unsigned(count, "table index count")? == indexes.len() as u64,
+            "table index count disagrees with declarations"
+        );
+        let available = if names.is_empty() {
+            Vec::new()
+        } else {
+            self.fields()?
+        };
+        let mut ordinal = 0;
+        let mut seen_names = std::collections::BTreeSet::new();
+        for index in indexes {
+            let [
+                name,
+                unique,
+                keys,
+                clustered,
+                option_a,
+                option_b,
+                included,
+                generation,
+                deferred,
+            ] = index.as_list().context("index declaration is not a list")?
+            else {
+                bail!("unclassified index declaration")
+            };
+            let name = name.as_str().context("index name missing")?;
+            ensure!(seen_names.insert(name), "duplicate table index name");
+            match (generation.as_atom(), deferred.as_atom()) {
+                (Some("0"), Some("0")) => ensure!(
+                    !names.contains(&name),
+                    "ordinary index is listed as deferred"
+                ),
+                (Some("1"), Some("1")) => {
+                    ensure!(
+                        names.get(ordinal).copied() == Some(name),
+                        "deferred declaration lacks its ordered new-generation property"
+                    );
+                    ordinal += 1;
+                    ensure!(
+                        [unique, clustered, option_a, option_b]
+                            .into_iter()
+                            .all(|flag| flag.as_atom() == Some("0")),
+                        "unclassified deferred index options"
+                    );
+                    let mut seen = std::collections::BTreeSet::new();
+                    for (required, values) in [(true, keys), (false, included)] {
+                        let (count, fields) = values
+                            .as_list()
+                            .context("deferred index field list missing")?
+                            .split_first()
+                            .context("deferred index field count missing")?;
+                        ensure!(
+                            unsigned(count, "deferred index field count")? == fields.len() as u64
+                                && (!required || !fields.is_empty()),
+                            "invalid deferred index field count"
+                        );
+                        for field in fields {
+                            let field = field
+                                .as_str()
+                                .context("deferred index field name missing")?;
+                            ensure!(
+                                seen.insert(field)
+                                    && available.iter().any(|slot| slot.name == field),
+                                "deferred index field absent or duplicated: {field}"
+                            );
+                        }
+                    }
+                }
+                _ => bail!("unclassified new-generation index flags"),
             }
         }
+        ensure!(
+            ordinal == names.len(),
+            "new-generation property lacks all its declarations"
+        );
         Ok(names)
     }
 
@@ -520,7 +576,16 @@ impl<'a> TableView<'a> {
 /// Add the measured new-generation logical declaration to a first-publication
 /// table, leaving immediate table/index creation unchanged. The caller has
 /// resolved source field identities to this table's physical logical fields.
-pub fn append_initial_additional_indexes(table: &mut Brace, fields: &[Vec<String>]) -> Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialAdditionalIndex {
+    pub keys: Vec<String>,
+    pub included: Vec<String>,
+}
+
+pub fn append_initial_additional_indexes(
+    table: &mut Brace,
+    fields: &[InitialAdditionalIndex],
+) -> Result<()> {
     use ibcmd_schema::metadata_child_storage_facts::{
         ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
     };
@@ -532,11 +597,11 @@ pub fn append_initial_additional_indexes(table: &mut Brace, fields: &[Vec<String
     let available = view.fields()?;
     let existing = view.indexes()?;
     let mut declarations = Vec::new();
-    let mut tail = Vec::new();
-    for (ordinal, keys) in fields.iter().enumerate() {
+    let mut names = Vec::new();
+    for (ordinal, InitialAdditionalIndex { keys, included }) in fields.iter().enumerate() {
         ensure!(!keys.is_empty(), "additional index has no key fields");
         let mut seen = std::collections::BTreeSet::new();
-        for key in keys {
+        for key in keys.iter().chain(included) {
             ensure!(
                 seen.insert(key) && available.iter().any(|slot| &slot.name == key),
                 "additional index names an absent or duplicate field: {key}"
@@ -554,7 +619,7 @@ pub fn append_initial_additional_indexes(table: &mut Brace, fields: &[Vec<String
             clustered: false,
         }
         .to_brace();
-        let [.., generation, deferred] = declaration
+        let [.., included_fields, generation, deferred] = declaration
             .as_list_mut()
             .context("additional index declaration is not a list")?
             .as_mut_slice()
@@ -563,15 +628,23 @@ pub fn append_initial_additional_indexes(table: &mut Brace, fields: &[Vec<String
         };
         *generation = Brace::num(1);
         *deferred = Brace::num(1);
+        let mut included_list = vec![Brace::atom(included.len())];
+        included_list.extend(included.iter().map(Brace::str));
+        *included_fields = Brace::List(included_list);
         declarations.push(declaration);
-        tail.extend([Brace::str(ADDITIONAL_INDEX_SCHEMA_KEY), Brace::str(name)]);
+        names.push(name);
     }
     let items = table.as_list_mut().context("table is not a list")?;
     let indexes = items[6].as_list_mut().context("table index list missing")?;
     indexes.extend(declarations);
     indexes[0] = Brace::atom(indexes.len() - 1);
-    items[13] = Brace::atom(fields.len());
-    items.extend(tail);
+    items[13] = Brace::flag(!names.is_empty());
+    if !names.is_empty() {
+        items.extend([
+            Brace::str(ADDITIONAL_INDEX_SCHEMA_KEY),
+            Brace::str(names.join(",")),
+        ]);
+    }
     TableView::new(table)?;
     Ok(())
 }
