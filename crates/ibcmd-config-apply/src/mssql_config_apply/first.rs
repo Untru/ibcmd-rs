@@ -531,6 +531,10 @@ fn render(
     render_mode(source, plan, options, offset, layout, false)
 }
 
+fn initial_table_sql(table: &PhysicalTable) -> String {
+    create_table_sql(table, "")
+}
+
 fn render_mode(
     source: &ConfigurationSnapshot,
     plan: &PublicationPlan,
@@ -581,7 +585,7 @@ fn render_mode(
             }
         }
         writeln!(sql, "IF OBJECT_ID(N'dbo.{}') IS NOT NULL THROW 57304,'first publication table already exists',1;", table.name).unwrap();
-        sql.push_str(&create_table_sql(table, ""));
+        sql.push_str(&initial_table_sql(table));
         sql.push('\n');
         for index in &table.indexes {
             sql.push_str(&create_index_sql(&table.name, index, ""));
@@ -771,6 +775,63 @@ mod tests {
             options,
             dir,
         )
+    }
+
+    #[test]
+    fn first_publication_matches_native_core_and_inline_primary_lock_options() {
+        let (first, options, _scratch) = fixture();
+        let rendered = render(
+            &first.source,
+            &first.publication,
+            &options,
+            first.offset,
+            &first.layout,
+        )
+        .unwrap();
+        // Native first application changes ten existing core tables, with
+        // seven named clustered FileName/PartNo primary keys. Empty create
+        // and staging retain the original options.
+        for table in [
+            "_YearOffset",
+            "Config",
+            "ConfigCAS",
+            "ConfigCASSave",
+            "ConfigSave",
+            "DBSchema",
+            "DepotFiles",
+            "Files",
+            "IBVersion",
+            "Params",
+        ] {
+            assert!(
+                rendered.contains(&format!(
+                    "ALTER TABLE dbo.[{table}] SET (LOCK_ESCALATION = DISABLE)"
+                )),
+                "missing native first core lock escalation transition for {table}"
+            );
+        }
+        for table in [
+            "Config",
+            "ConfigCAS",
+            "ConfigCASSave",
+            "ConfigSave",
+            "DepotFiles",
+            "Files",
+            "Params",
+        ] {
+            assert!(
+                rendered.contains(&format!(
+                    "ALTER INDEX [ByNameNo_{table}] ON dbo.[{table}] SET (ALLOW_PAGE_LOCKS = OFF)"
+                )),
+                "missing native core primary index option for {table}"
+            );
+        }
+        let relation = ibcmd_restructure::initial::enumeration(53, &[[1; 16]]).unwrap();
+        assert!(
+            initial_table_sql(relation.records.definition())
+                .contains("primary key WITH (ALLOW_PAGE_LOCKS = OFF, ALLOW_ROW_LOCKS = ON)"),
+            "new inline PK must use measured native final options"
+        );
     }
 
     #[test]
