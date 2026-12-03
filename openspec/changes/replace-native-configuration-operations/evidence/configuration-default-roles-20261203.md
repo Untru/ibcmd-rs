@@ -51,5 +51,22 @@ scope; the 458 previous baseline records are structurally unchanged. The
 existing portable source-name validator is reused, not a role-specific
 path restriction. Full metadata-blob library regression: 239/239 passed;
 metadata-model root and root-adjacent roundtrip tests: 10/10 passed.
+Clippy (`--all-targets -- -D warnings`) for compiler, metadata-blob, schema
+and metadata-model passed; physical-adapter self-tests passed.
+
+The pre-patch public debug executable (SHA-256
+`4ad1bb004d2d6dd5c041d83ca2dc78a9cc033fc54696ec32bb12d17e625b71ad`,
+built in the previous `b27a5cf53` working checkout without embedded commit)
+also reproduced the regression on each exact runtime. In a disposable test
+scratch directory, create the compact `corpus-role-object-rights` File base,
+import with its sole Role in DefaultRoles, apply, then clear the list in
+the original XML. On both 8.3.27.2214 and 8.5.1.1529 create/import/apply
+exited 0; each settled database occupied 3,579,904 bytes. The next import
+refused `the loaded file does not export back to the edited tree ...
+Configuration.xml` and left the active database byte-identical. The process
+PATH was empty and tool/platform environment selectors absent, and the
+small test directories were removed automatically. This is a candidate
+failing-first witness, not a new independent native measurement.
+
 Full candidate CLI, broad checks and native existing membership/security
 acceptance remain separate verification steps.
