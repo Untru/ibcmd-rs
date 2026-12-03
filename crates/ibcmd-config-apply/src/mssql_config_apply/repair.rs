@@ -88,11 +88,13 @@ pub(super) fn require_core_schema(source: &ConfigurationSnapshot) -> Result<()> 
         actual.len() == expected.len(),
         "repair must start with the measured first core schema"
     );
+    let mut names = BTreeSet::new();
     for index in 0..actual.len() {
         let actual = actual.view(index)?;
         let expected = expected.named(actual.name())?;
         ensure!(
-            actual.number()? == expected.number()?
+            names.insert(actual.name())
+                && actual.number()? == expected.number()?
                 && actual.same_definition_except_number(&expected),
             "old published schema is not the measured core layout"
         );
@@ -160,6 +162,16 @@ fn pending_tables(
             entry.name()
         );
         for table in physical_tables(&entry)? {
+            first::identifier(&table.name)?;
+            for column in &table.columns {
+                first::identifier(&column.name)?;
+            }
+            for index in &table.indexes {
+                first::identifier(&index.name)?;
+                for column in &index.columns {
+                    first::identifier(column)?;
+                }
+            }
             let intended = planned
                 .get(table.name.as_str())
                 .context("pending relation is not a planned first creation")?;
@@ -170,7 +182,7 @@ fn pending_tables(
                 "pending relation differs from first publication plan"
             );
             let name = format!("{}{NG_SUFFIX}", table.name);
-            quote_ident(&name)?;
+            first::identifier(&name)?;
             ensure!(
                 out.insert(name, table).is_none(),
                 "ambiguous pending relation"
@@ -252,6 +264,7 @@ fn require_structure(
     assert_structure(&mut sql, &measured, NG_SUFFIX);
     let object = quote_string(&object);
     writeln!(sql,"DECLARE @target int=OBJECT_ID(N'{object}',N'U'); IF @target IS NULL OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=@target AND (lock_escalation<>1 OR is_tracked_by_cdc=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=@target AND (is_identity=1 OR is_computed=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_filestream=1 OR is_hidden=1 OR generated_always_type<>0 OR default_object_id<>0 OR rule_object_id<>0 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(sysname,DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=@target AND (is_descending_key=1 OR is_included_column=1 OR partition_ordinal<>0)) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=@target AND type IN(1,2) AND (is_unique_constraint=1 OR fill_factor<>0 OR ignore_dup_key=1 OR is_padded=1 OR data_space_id<>1)) OR EXISTS(SELECT 1 FROM sys.stats WHERE object_id=@target AND user_created=1) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class IN(1,7) AND major_id=@target) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=@target) THROW 57304,'unrepresented pending relation metadata',1;").unwrap();
+    sql.push_str("IF EXISTS(SELECT 1 FROM sys.tables WHERE object_id=@target AND principal_id IS NOT NULL) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=@target AND user_type_id<>system_type_id) OR EXISTS(SELECT 1 FROM sys.objects WHERE parent_object_id=@target AND type<>N'PK') OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=@target AND (partition_number<>1 OR data_compression<>0)) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id IN(SELECT object_id FROM sys.objects WHERE parent_object_id=@target)) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id IN(SELECT object_id FROM sys.objects WHERE parent_object_id=@target)) THROW 57304,'unrepresented pending relation ownership or definition',1;\n");
     session.query_rows(&sql, &[])?;
     Ok(())
 }
@@ -477,7 +490,7 @@ pub fn repair(
         BootstrapProfile::Platform83 => MssqlNativePlatformProfile::Platform8_3_27_2214,
         BootstrapProfile::Platform85 => MssqlNativePlatformProfile::Platform8_5_1_1529,
     };
-    verify_initial_mssql_storage_profile(native_profile, client, database)?;
+    let storage_identity = verify_initial_mssql_storage_profile(native_profile, client, database)?;
     let offsets = client.query_rows(
         &format!(
             "SELECT Offset FROM {}.dbo._YearOffset",
@@ -550,6 +563,16 @@ pub fn repair(
         ensure!(
             observed_names(session)? == all,
             "unclassified physical table census in pending generation"
+        );
+        let identity = session.query_rows(
+            "SELECT IBVersion,PlatformVersionReq FROM dbo.IBVersion WITH(TABLOCKX,HOLDLOCK)",
+            &[],
+        )?;
+        ensure!(
+            identity.len() == 1
+                && identity[0].i64(0)? == i64::from(storage_identity.ib_version)
+                && identity[0].i64(1)? == i64::from(storage_identity.platform_version_req),
+            "storage profile identity changed before repair"
         );
         let core_digest = first::repair_catalog_proof(session, &all_vec, &pending_vec, &core_vec)?;
         let mut generated = BTreeSet::new();

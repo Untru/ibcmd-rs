@@ -210,7 +210,7 @@ pub(super) fn plan(
     })
 }
 
-fn identifier(name: &str) -> Result<()> {
+pub(super) fn identifier(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 128
