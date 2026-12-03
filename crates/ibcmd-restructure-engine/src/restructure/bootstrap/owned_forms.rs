@@ -25,6 +25,11 @@ pub(super) struct OwnedForm {
     pub facts: FormServiceFacts,
 }
 
+struct FormFamily {
+    class: &'static str,
+    with_presentation: bool,
+}
+
 #[derive(Default)]
 pub(super) struct InitialOwnedForms {
     pub forms: Vec<OwnedForm>,
@@ -44,8 +49,10 @@ impl InitialOwnedForms {
         let collection = owned_forms(kind, tree)?;
         self.bind_identities(
             owner,
-            collection.class,
-            super::nonpersistent::admitted(kind),
+            FormFamily {
+                class: collection.class,
+                with_presentation: super::nonpersistent::admitted(kind),
+            },
             collection.identities,
             staged,
             context,
@@ -70,8 +77,10 @@ impl InitialOwnedForms {
             .collect();
         self.bind_identities(
             owner,
-            ibcmd_restructure::schema::document_journal_layout::FORM_CLASS,
-            false,
+            FormFamily {
+                class: ibcmd_restructure::schema::document_journal_layout::FORM_CLASS,
+                with_presentation: false,
+            },
             ids,
             staged,
             context,
@@ -82,8 +91,7 @@ impl InitialOwnedForms {
     fn bind_identities(
         &mut self,
         owner: &str,
-        class: &'static str,
-        with_presentation: bool,
+        family: FormFamily,
         identities: Vec<String>,
         staged: &BTreeMap<String, &Vec<u8>>,
         context: &mut ExportContext,
@@ -103,7 +111,7 @@ impl InitialOwnedForms {
                 .get(&id)
                 .with_context(|| format!("owner {owner} lists missing Form descriptor {id}"))?;
             let tree = parse_row(&inflate_complete_row(row)?)?;
-            let mut facts = owned_form_service_facts(&tree, context, with_presentation)?;
+            let mut facts = owned_form_service_facts(&tree, context, family.with_presentation)?;
             ensure!(
                 facts.header.uuid.eq_ignore_ascii_case(&id),
                 "owned Form descriptor identity differs from owner declaration"
@@ -122,7 +130,7 @@ impl InitialOwnedForms {
             context.names.add(&names);
             self.forms.push(OwnedForm {
                 owner: owner.to_owned(),
-                class,
+                class: family.class,
                 facts,
             });
         }
