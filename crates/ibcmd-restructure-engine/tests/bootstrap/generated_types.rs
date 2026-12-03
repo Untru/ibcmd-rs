@@ -373,7 +373,12 @@ fn initial_nested_external_source_matches_native_virtual_relations_and_cache_sha
         let result = plan(&stage, &opts).unwrap();
         assert_eq!(result.created_tables.len(), 1); // only _ExtDataSrcPrms, never EDBT
         for (id, n) in [(table, 53), (dim, 54), (cube, 55)] {
-            assert_eq!(result.names.number_of(id, e::VIRTUAL_TABLE_KIND), Some(n),"{profile:?}: {id} in {:?}",result.names.entries);
+            assert_eq!(
+                result.names.number_of(id, e::VIRTUAL_TABLE_KIND),
+                Some(n),
+                "{profile:?}: {id} in {:?}",
+                result.names.entries
+            );
         }
         assert_eq!(
             result
