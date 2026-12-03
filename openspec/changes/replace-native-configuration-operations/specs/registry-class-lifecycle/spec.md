@@ -105,6 +105,40 @@ and security transitions SHALL retain their independent admission checks.
 - **WHEN** a root leaf edit is proposed
 - **THEN** the edit SHALL reject the old registry instead of silently repairing it
 
+### Requirement: A root registry projection is bound to the complete staged generation
+
+The portable planner SHALL bind the exact active and effective logical row
+inventories, ordered root membership, native version and deletion census,
+and original registry to the backend snapshot. Each affected descriptor
+SHALL round-trip its complete AST through the closed source compiler with
+the actual stored layout and reference graph. An optional Role Rights body
+SHALL agree with its physical and version census and resolve its targets in
+that graph. WebSocketClient runtime records and Role security SHALL remain
+explicit separate transitions; a registry-only result does not authorize
+them. Non-membership Configuration property differences SHALL be reported
+separately by comparing the stored root shell outside actual schema slots.
+
+#### Scenario: A new predefined WebSocket client or Role is staged
+
+- **GIVEN** a valid staged root member and complete version and descriptor inventories
+- **WHEN** the registry projection is computed
+- **THEN** its added record and class ranks SHALL match the native registry shape
+- **AND** its runtime or security obligation SHALL remain explicit even if the remaining cache payloads do not change
+
+#### Scenario: The removed Role had a default reference
+
+- **GIVEN** a complete prepared removal whose descriptor and optional Rights row are both represented in `deleted` and the version delta
+- **WHEN** the source-bound registry projection is computed
+- **THEN** the prepared row removals SHALL bind the actual removed leaf identity and body
+- **AND** the changed root default properties and security obligation SHALL remain separate from registry bytes
+- **AND** the original physical snapshot SHALL remain unchanged by projection
+
+#### Scenario: A stage conceals an unrelated change or missing versioned body
+
+- **GIVEN** a changed unrelated stored row, missing versioned body, stale registry record or inconsistent deletion list
+- **WHEN** the root membership projection is requested
+- **THEN** it SHALL refuse before any publication rather than silently absorbing the change
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

@@ -429,7 +429,8 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
             profile,
             ..options()
         };
-        let control = plan(&source(false), &opts).unwrap();
+        let control_input = source(false);
+        let control = plan(&control_input, &opts).unwrap();
         let mut input = source(true);
         let catalog = descriptor_names(&input, "Catalog").remove(0);
         let row = format!("{ROLE}.0");
@@ -441,6 +442,62 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
         input.staged_rows.insert(row.clone(), bytes.clone());
         regenerate_versions(&mut input);
         let populated = plan(&input, &opts).unwrap();
+        use ibcmd_restructure_engine::restructure::bootstrap::{
+            ExistingRootRegistryInput, RootLeafService, project_existing_root_registry,
+        };
+        let registry = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            plan.params
+                .iter()
+                .find(|row| row.name == rows::REGISTRY)
+                .unwrap()
+                .bytes
+                .clone()
+        };
+        let old_registry = registry(&control);
+        let new_registry = registry(&populated);
+        let forward = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &control_input.staged_rows,
+            effective: &input.staged_rows,
+            registry: &old_registry,
+            profile,
+        })
+        .unwrap();
+        assert_eq!(forward.added.len(), 2);
+        assert!(forward.added.iter().any(|change| change.uuid == ROLE
+            && change.service == RootLeafService::RoleSecurity { has_body: true }));
+        assert!(
+            forward
+                .added
+                .iter()
+                .any(|change| change.service == RootLeafService::RoleSecurity { has_body: false })
+        );
+        assert_eq!(
+            inflate(&forward.registry.bytes).unwrap(),
+            inflate(&new_registry).unwrap()
+        );
+        let reverse = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &input.staged_rows,
+            effective: &control_input.staged_rows,
+            registry: &new_registry,
+            profile,
+        })
+        .unwrap();
+        assert_eq!(reverse.removed, forward.added);
+        assert_eq!(
+            inflate(&reverse.registry.bytes).unwrap(),
+            inflate(&old_registry).unwrap()
+        );
+        let mut versioned_missing = input.clone();
+        versioned_missing.staged_rows.remove(&row).unwrap();
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &versioned_missing.staged_rows,
+                effective: &control_input.staged_rows,
+                registry: &new_registry,
+                profile,
+            })
+            .is_err()
+        );
         assert!(populated.asset_rows.contains(&row));
         assert!(!empty.asset_rows.contains(&row));
         assert_eq!(populated.schema.to_text(), control.schema.to_text());
@@ -472,6 +529,15 @@ fn first_apply_roles_preserve_bound_rights_and_only_change_registry() {
                 .staged_rows
                 .insert(row.clone(), deflate(bad.as_bytes()).unwrap());
             assert!(plan(&invalid, &opts).is_err(), "accepted {bad}");
+            assert!(
+                project_existing_root_registry(&ExistingRootRegistryInput {
+                    before: &control_input.staged_rows,
+                    effective: &invalid.staged_rows,
+                    registry: &old_registry,
+                    profile,
+                })
+                .is_err()
+            );
         }
     }
 }
@@ -800,11 +866,23 @@ fn existing_root_registry_binds_complete_cohort_and_explicit_runtime_side_effect
     ] {
         let before = cohort(profile, false);
         let after = cohort(profile, true);
-        let options = BootstrapOptions { profile, ..options() };
+        // A Role-target inventory on the same complete graph must also
+        // recognize current root PaletteColor membership (its collection
+        // is in the shared nested collection table, not ROOT_COLLECTIONS).
+        ibcmd_restructure_engine::restructure::bootstrap::ExistingRoleRightsInventory::from_effective(&after.staged_rows, profile).unwrap();
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
         let old = plan(&before, &options).unwrap();
         let new = plan(&after, &options).unwrap();
         let registry = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
-            plan.params.iter().find(|row| row.name == rows::REGISTRY).unwrap().bytes.clone()
+            plan.params
+                .iter()
+                .find(|row| row.name == rows::REGISTRY)
+                .unwrap()
+                .bytes
+                .clone()
         };
         let old_registry = registry(&old);
         let new_registry = registry(&new);
@@ -813,21 +891,124 @@ fn existing_root_registry_binds_complete_cohort_and_explicit_runtime_side_effect
             effective: &after.staged_rows,
             registry: &old_registry,
             profile,
-        }).expect("closed descriptor-only cohort must project the registry");
+        })
+        .expect("closed descriptor-only cohort must project the registry");
         assert_eq!(forward.added.len(), count);
         assert!(forward.removed.is_empty());
-        assert_eq!(inflate(&forward.registry.bytes).unwrap(), inflate(&new_registry).unwrap());
-        assert_eq!(forward.added.iter().filter(|item| matches!(item.service, RootLeafService::WebSocketRuntime { predefined: true })).count(), 1);
-        assert!(forward.added.iter().all(|item| !matches!(item.service, RootLeafService::RoleSecurity { .. })));
+        assert!(!forward.root_nonmembership_changed);
+        assert_eq!(
+            inflate(&forward.registry.bytes).unwrap(),
+            inflate(&new_registry).unwrap()
+        );
+        assert_eq!(
+            forward
+                .added
+                .iter()
+                .filter(|item| matches!(
+                    item.service,
+                    RootLeafService::WebSocketRuntime { predefined: true }
+                ))
+                .count(),
+            1
+        );
+        assert!(
+            forward
+                .added
+                .iter()
+                .all(|item| !matches!(item.service, RootLeafService::RoleSecurity { .. }))
+        );
         let reverse = project_existing_root_registry(&ExistingRootRegistryInput {
             before: &after.staged_rows,
             effective: &before.staged_rows,
             registry: &new_registry,
             profile,
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(reverse.removed, forward.added);
         assert!(reverse.added.is_empty());
-        assert_eq!(inflate(&reverse.registry.bytes).unwrap(), inflate(&old_registry).unwrap());
+        assert!(!reverse.root_nonmembership_changed);
+        assert_eq!(
+            inflate(&reverse.registry.bytes).unwrap(),
+            inflate(&old_registry).unwrap()
+        );
+
+        // A concurrent Configuration property edit is explicitly reported;
+        // its semantics cannot be silently hidden by a membership-only plan.
+        use ibcmd_metadata_model::metadata_model::root::export::ConfigurationTextPropertiesLayout as Layout;
+        use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+        let mut property = after.clone();
+        let root_uuid = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+            &property.staged_rows["root"],
+        )
+        .unwrap();
+        let mut tree =
+            parse_row_strict(&inflate(&property.staged_rows[&root_uuid]).unwrap()).unwrap();
+        let mut fields = &mut tree;
+        for slot in Layout::PROPERTIES_PATH {
+            fields = &mut fields.as_list_mut().unwrap()[slot];
+        }
+        fields.as_list_mut().unwrap()[Layout::VERSION] = Brace::str("separate root change");
+        property
+            .staged_rows
+            .insert(root_uuid, deflate(&serialize_row(&tree)).unwrap());
+        let changed = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &property.staged_rows,
+            registry: &old_registry,
+            profile,
+        })
+        .unwrap();
+        assert!(changed.root_nonmembership_changed);
+        assert_eq!(
+            inflate(&changed.registry.bytes).unwrap(),
+            inflate(&new_registry).unwrap()
+        );
+
+        let owner = descriptor_names(&after, "DocumentNumerator").remove(0);
+        let mut extra_body = after.clone();
+        extra_body
+            .staged_rows
+            .insert(format!("{owner}.0"), deflate(b"{0}").unwrap());
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &before.staged_rows,
+                effective: &extra_body.staged_rows,
+                registry: &old_registry,
+                profile,
+            })
+            .is_err()
+        );
+        regenerate_versions(&mut extra_body);
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &before.staged_rows,
+                effective: &extra_body.staged_rows,
+                registry: &old_registry,
+                profile,
+            })
+            .is_err()
+        );
+
+        let clear = inflate(&new_registry).unwrap();
+        let main = ibcmd_restructure_engine::si::parse(&clear).unwrap();
+        let record = &main.records[main.index_of(&owner).unwrap()];
+        let mut stale = clear.clone();
+        let replacement = std::str::from_utf8(&clear[record.start..record.end])
+            .unwrap()
+            .replace(
+                &format!("\"{}\"", record.name),
+                "\"IncorrectRegistryRecord\"",
+            );
+        stale.splice(record.start..record.end, replacement.bytes());
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &after.staged_rows,
+                effective: &before.staged_rows,
+                registry: &deflate(&stale).unwrap(),
+                profile,
+            })
+            .is_err()
+        );
     }
 }
 

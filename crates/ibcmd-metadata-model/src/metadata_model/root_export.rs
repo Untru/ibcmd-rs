@@ -37,6 +37,8 @@ struct RootRow<'a> {
     /// (kind, uuids) of every non-empty slot, in stored order.
     objects: Vec<(&'static str, Vec<String>)>,
     tuple: &'a [Brace],
+    /// Actual slots validated by the section-specific reader.
+    membership_slots: Vec<&'a Brace>,
     shape: ConfigurationShape,
     properties_header: Header,
 }
@@ -82,6 +84,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
     }
     let mut contained = Vec::with_capacity(SECTIONS.len());
     let mut objects = Vec::new();
+    let mut membership_slots = Vec::new();
     let mut tuple = None;
     let mut properties_header = None;
     for (index, section) in SECTIONS.iter().enumerate() {
@@ -154,6 +157,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
             );
         }
         for slot in slots {
+            membership_slots.push(slot);
             let slot = list(slot)?;
             let class_id = atom(item(slot, 0)?)?;
             let n = number(item(slot, 1)?)? as usize;
@@ -195,10 +199,61 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
         contained,
         objects,
         tuple,
+        membership_slots,
         shape,
         properties_header: properties_header
             .ok_or_else(|| anyhow!("the Configuration row has no properties header"))?,
     })
+}
+
+/// Whether two Configuration descriptors differ only in declared membership
+/// and measured unsigned footer stamps. Compare all other stored fields,
+/// including wrappers and properties; only the actual slots identified by
+/// the schema's section reader may vary.
+pub fn configuration_nonmembership_unchanged(before: &Brace, after: &Brace) -> Result<bool> {
+    let previous = read_row(before)?;
+    let next = read_row(after)?;
+    let positions = |row: &RootRow<'_>| {
+        row.membership_slots
+            .iter()
+            .map(|node| std::ptr::from_ref(*node))
+            .collect::<BTreeSet<_>>()
+    };
+    let old_slots = positions(&previous);
+    let new_slots = positions(&next);
+    let (old_footer, old_prefix) = list(before)?
+        .split_last()
+        .ok_or_else(|| anyhow!("Configuration descriptor footer missing"))?;
+    let (new_footer, new_prefix) = list(after)?
+        .split_last()
+        .ok_or_else(|| anyhow!("Configuration descriptor footer missing"))?;
+    if old_prefix.len() != new_prefix.len()
+        || (old_footer != new_footer
+            && (unsigned_configuration_footer(old_footer).is_none()
+                || unsigned_configuration_footer(new_footer).is_none()))
+    {
+        return Ok(false);
+    }
+    let mut pending = old_prefix.iter().zip(new_prefix).collect::<Vec<_>>();
+    while let Some((left, right)) = pending.pop() {
+        match (
+            old_slots.contains(&std::ptr::from_ref(left)),
+            new_slots.contains(&std::ptr::from_ref(right)),
+        ) {
+            (true, true) => {
+                if list(left)?.first() != list(right)?.first() {
+                    return Ok(false);
+                }
+            }
+            (true, false) | (false, true) => return Ok(false),
+            (false, false) => match (left.as_list(), right.as_list()) {
+                (Some(a), Some(b)) if a.len() == b.len() => pending.extend(a.iter().zip(b)),
+                (None, None) if left == right => {}
+                _ => return Ok(false),
+            },
+        }
+    }
+    Ok(true)
 }
 
 /// Split only a recognized Configuration descriptor envelope. The footer

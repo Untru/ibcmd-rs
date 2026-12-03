@@ -2681,6 +2681,24 @@ fn default_role_source_stage_clears_the_pair_and_removes_the_bound_role() {
         }
         assert_eq!(stage.config_rows("CONFIG").unwrap(), before);
         drop(stage);
+        let profile = if platform_version == "8.3.27.2214" {
+            ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform83
+        } else {
+            ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform85
+        };
+        let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+        let snapshot = ibcmd_config_apply::snapshot::file::read(&mut session)
+            .unwrap()
+            .configuration;
+        let default_change =
+            ibcmd_config_apply::portable::project_root_registry_stage(&snapshot, profile).unwrap();
+        assert!(default_change.registry.root_nonmembership_changed);
+        assert!(default_change.added_rows.is_empty() && default_change.removed_rows.is_empty());
+        assert_eq!(
+            default_change.registry.registry.bytes,
+            packed(&params, ibcmd_restructure::service_cache::rows::REGISTRY)
+        );
+        drop(session);
 
         // Remove the now-unreferenced role from the source entirely, then
         // prove direct CF readback and the actual pending File deletion set.
@@ -2736,6 +2754,31 @@ fn default_role_source_stage_clears_the_pair_and_removes_the_bound_role() {
             assert_eq!(stage.rows(&name).unwrap(), rows);
         }
         drop(stage);
+        // Read the real own-prepared stage through the same locked snapshot
+        // as publication. Registry projection is not yet security apply.
+        use ibcmd_config_apply::{
+            portable::project_root_registry_stage, restructure::bootstrap::RootLeafService,
+        };
+        let unchanged = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+        let snapshot = ibcmd_config_apply::snapshot::file::read(&mut session)
+            .unwrap()
+            .configuration;
+        let proof = project_root_registry_stage(&snapshot, profile).unwrap();
+        assert_eq!(proof.source_fingerprint(), snapshot.fingerprint().unwrap());
+        assert_eq!(
+            proof.removed_rows,
+            [role.clone(), rights.clone()].into_iter().collect()
+        );
+        assert!(proof.added_rows.is_empty() && proof.registry.added.is_empty());
+        assert!(proof.registry.root_nonmembership_changed);
+        assert_eq!(proof.registry.removed.len(), 1);
+        assert_eq!(
+            proof.registry.removed[0].service,
+            RootLeafService::RoleSecurity { has_body: true }
+        );
+        drop(session);
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), unchanged);
         // A dangling default after removal is refused without replacing the
         // valid stage or its independent File backup.
         fs::write(

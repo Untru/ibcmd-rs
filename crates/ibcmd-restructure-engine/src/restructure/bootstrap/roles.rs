@@ -10,17 +10,9 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::{Inventory, Layout, Target};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
-    common::validate_registry_identity,
-    export::{decode_object, object_names, write_document},
-    index::ROOT_COLLECTIONS,
-    root::export::{configuration_service_facts, stored_shape},
     xml::{Element, MetadataXml},
 };
-use ibcmd_restructure::{
-    brace::parse_row_strict,
-    configuration_service::{inflate_complete_row, parse_root_plain},
-    service_cache::configuration_rows,
-};
+use ibcmd_restructure::configuration_service::inflate_complete_row;
 
 /// The source-bound inventory of one already captured effective descriptor
 /// generation. Rights bodies may be validated repeatedly without rebuilding
@@ -39,92 +31,15 @@ impl ExistingRoleRightsInventory {
         packed: &BTreeMap<String, Vec<u8>>,
         profile: super::BootstrapProfile,
     ) -> Result<Self> {
-        let stored = super::normalized("Role descriptor inventory", packed)?;
-        let load = |id: &str| -> Result<_> {
-            let bytes = stored.get(id).with_context(|| {
-                format!("Role descriptor {id} is missing from the effective inventory")
-            })?;
-            parse_row_strict(&inflate_complete_row(bytes)?)
-        };
-        let configuration = parse_root_plain(&inflate_complete_row(
-            stored
-                .get(configuration_rows::ROOT)
-                .context("Role inventory has no root row")?,
-        )?)?
-        .configuration_uuid;
-        let root = load(&configuration)?;
-        let facts = configuration_service_facts(&root)?;
-        ensure!(
-            facts.uuid == configuration,
-            "Role inventory root identity differs from descriptor"
-        );
-        let mut context = profile.context(facts.compatibility)?;
-        context.names.add(&object_names("Configuration", &root)?);
-        let mut declared = BTreeSet::from([configuration.clone(), facts.module_group_uuid.clone()]);
-        let mut top = Vec::new();
-        let mut role_owners = BTreeSet::new();
-        for (kind, ids) in &facts.children {
-            let folder = ROOT_COLLECTIONS
-                .iter()
-                .find_map(|(folder, candidate)| (*candidate == kind).then_some(*folder))
-                .with_context(|| format!("no Role target descriptor collection for {kind}"))?;
-            for id in ids {
-                ensure!(
-                    declared.insert(id.clone()),
-                    "duplicate Role target descriptor identity"
-                );
-                let tree = load(id)?;
-                let names = object_names(kind, &tree)?;
-                ensure!(
-                    names.uuid == *id,
-                    "Role target descriptor identity differs from declared row"
-                );
-                let short = names
-                    .full_name
-                    .strip_prefix(&format!("{kind}."))
-                    .context("Role target scope differs from metadata family")?;
-                validate_registry_identity(short, &[])?;
-                top.push((
-                    kind.clone(),
-                    id.clone(),
-                    PathBuf::from(folder).join(format!("{short}.xml")),
-                ));
-                context.names.add(&names);
-                if kind == Layout::KIND {
-                    role_owners.insert(id.to_ascii_lowercase());
-                }
-            }
-        }
-        let owned =
-            super::owned_descriptors::bind(&facts.children, &stored, &mut context, &mut declared)?;
-        context.names.validate_unique_logical_names()?;
-        let anchor = PathBuf::from("ibcmd-existing-role-descriptors");
-        let root_xml = write_document(
-            &decode_object("Configuration", &root, &context)?,
-            &context.version,
-        );
-        let mut files = vec![(
-            anchor.join("Configuration.xml"),
-            Arc::new(root_xml.into_bytes()),
-        )];
-        for (kind, id, relative) in top.into_iter().chain(
-            owned
-                .into_iter()
-                .map(|node| (node.kind.to_owned(), node.id, node.path)),
-        ) {
-            let tree = load(&id)?;
-            let model = decode_object(&kind, &tree, &context)
-                .with_context(|| format!("cannot decode Role target {kind} {id}"))?;
-            let xml = write_document(&model, &context.version);
-            files.push((anchor.join(relative), Arc::new(xml.into_bytes())));
-        }
-        let compiler = DescriptorContext::with_closed_files(
-            &anchor,
-            &context.version,
-            &files,
-            stored_shape(&root)?,
-        )?;
-        let targets = inventory(&compiler, &files)?;
+        let graph = super::closed_descriptors::Graph::bind(packed, profile)?;
+        let role_owners = graph
+            .facts
+            .children
+            .iter()
+            .filter(|(kind, _)| kind == Layout::KIND)
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect();
+        let targets = inventory(&graph.compiler, &graph.files)?;
         Ok(Self {
             targets,
             role_owners,

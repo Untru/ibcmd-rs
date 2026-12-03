@@ -223,6 +223,11 @@ and `verify-change` / `review-change` to each integrated increment.
   descriptor additions across 11 families and both Role control pairs.
   This proves the common class/record transformation; same-stage security,
   service and backend admission remain open.
+  [Stored-root/stage binding](evidence/root-registry-staged-binding-20261203.md)
+  verifies complete descriptor ASTs and six independent native control
+  pairs with exact retained bodies, explicit Role/WebSocket obligations,
+  root default-property differentiation, and both exact own File stages.
+  No production security or runtime publication is admitted by projection.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)

@@ -14,8 +14,10 @@ pub(crate) mod dynamic_help;
 pub(crate) mod eds_files;
 pub(crate) mod help_props;
 pub(crate) mod help_search;
+mod root_registry;
 mod structural;
 pub use change::{ChangeContext, plan_change, plan_dynamic_help};
+pub use root_registry::{RootRegistryStageProjection, project_root_registry_stage};
 pub(crate) use structural::StructuralFacts;
 
 use std::collections::BTreeMap;

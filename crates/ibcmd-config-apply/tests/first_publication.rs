@@ -192,9 +192,9 @@ fn retained_empty_role_body_requires_absent_active_version() {
 fn adding_role_has_no_active_body_but_validates_its_complete_effective_graph() {
     use ibcmd_apply_check::apply_check::{ObjectOp, RuleId};
     use ibcmd_config_apply::{
-        portable::check_change,
+        portable::{check_change, project_root_registry_stage},
         restructure::{
-            bootstrap::BootstrapProfile,
+            bootstrap::{BootstrapProfile, RootLeafService},
             names::{deflate, inflate},
         },
         snapshot::StoredRow,
@@ -251,6 +251,22 @@ fn adding_role_has_no_active_body_but_validates_its_complete_effective_graph() {
         .unwrap();
         active.staged.push(row("versions".into(), changed.blob));
         let before = active.fingerprint().unwrap();
+        let projection = project_root_registry_stage(&active, profile).unwrap();
+        assert_eq!(projection.source_fingerprint(), before);
+        assert_eq!(
+            projection.added_rows,
+            [owner.to_owned(), with.row.clone()].into_iter().collect()
+        );
+        assert!(projection.removed_rows.is_empty() && projection.deleted_entries.is_empty());
+        assert_eq!(projection.registry.added.len(), 1);
+        assert_eq!(
+            projection.registry.added[0].service,
+            RootLeafService::RoleSecurity { has_body: true }
+        );
+        assert!(!projection.registry.root_nonmembership_changed);
+        let mut omitted = active.clone();
+        omitted.staged.retain(|part| part.name != with.row);
+        assert!(project_root_registry_stage(&omitted, profile).is_err());
         let verdict = check_change(&active, profile).unwrap();
         assert!(
             verdict.objects.iter().any(|object| object.id == owner
@@ -276,6 +292,7 @@ fn adding_role_has_no_active_body_but_validates_its_complete_effective_graph() {
             .replace(&with.catalog, "deed0000-0000-4000-8000-000000000009");
         body.bytes = deflate(text.as_bytes()).unwrap();
         body.data_size = body.bytes.len() as u64;
+        assert!(project_root_registry_stage(&bad, profile).is_err());
         let verdict = check_change(&bad, profile).unwrap();
         assert!(
             verdict

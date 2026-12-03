@@ -11,6 +11,7 @@ mod additional_indexes;
 mod business_task;
 mod calculation_families;
 mod characteristic_charts;
+mod closed_descriptors;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -41,12 +42,12 @@ mod subsystems;
 mod type_dependencies;
 mod websocket_clients;
 
-pub use nested_external_sources::existing_eds::{
-    EdsOwnerState, ExistingEdsCacheInput, ExistingEdsCachePlan, project_existing_eds_fields,
-};
 pub use existing_root_registry::{
     ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafChange, RootLeafService,
     project_existing_root_registry,
+};
+pub use nested_external_sources::existing_eds::{
+    EdsOwnerState, ExistingEdsCacheInput, ExistingEdsCachePlan, project_existing_eds_fields,
 };
 pub use resources::{ExistingResourceInventory, ExistingTemplateInventory};
 pub use roles::ExistingRoleRightsInventory;

@@ -7,6 +7,10 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure_engine::{
     restructure::{
+        bootstrap::{
+            BootstrapProfile, ExistingRootRegistryInput, RootLeafService,
+            project_existing_root_registry,
+        },
         caches::{
             registry::REGISTRY_ROW,
             root::{collections, kind_of_class},
@@ -37,10 +41,14 @@ fn service(
     let rows = snapshot["services"][table]
         .as_array()
         .ok_or("service table absent")?;
-    let mut parts = rows
+    let parts = rows
         .iter()
         .filter(|row| row["name"].as_str() == Some(name))
         .collect::<Vec<_>>();
+    Ok(inflate(&packed_parts(parts)?)?)
+}
+
+fn packed_parts(mut parts: Vec<&Value>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     parts.sort_by_key(|row| row["part"].as_u64().unwrap());
     let mut packed = Vec::new();
     for (index, row) in parts.iter().enumerate() {
@@ -57,7 +65,189 @@ fn service(
             .iter()
             .all(|row| row["size"].as_u64() == Some(packed.len() as u64))
     );
-    Ok(inflate(&packed)?)
+    Ok(packed)
+}
+
+fn packed_table(
+    snapshot: &Value,
+    name: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
+    let rows = snapshot["services"][name]
+        .as_array()
+        .ok_or("service table absent")?;
+    let mut groups = BTreeMap::<String, Vec<&Value>>::new();
+    for part in rows {
+        let owner = part["name"].as_str().ok_or("row name absent")?;
+        groups.entry(owner.to_owned()).or_default().push(part);
+    }
+    groups
+        .into_iter()
+        .map(|(name, parts)| Ok((name, packed_parts(parts)?)))
+        .collect()
+}
+
+fn closed_cohort(
+    profile: BootstrapProfile,
+    old: &Path,
+    new: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ibcmd_compiler_families::compiler::families::assets::{
+        SourceAssetRegistry, SourceAssetRole,
+    };
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::configuration_rows,
+    };
+    let (root, old_members) = members(old)?;
+    let (new_root, new_members) = members(new)?;
+    assert_eq!(root, new_root);
+    let old_kinds = old_members
+        .iter()
+        .map(|member| (member.uuid.as_str(), member.class.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let new_kinds = new_members
+        .iter()
+        .map(|member| (member.uuid.as_str(), member.class.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let selected = old_kinds
+        .keys()
+        .chain(new_kinds.keys())
+        .filter(|id| old_kinds.contains_key(**id) != new_kinds.contains_key(**id))
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let read = |folder: &Path| -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_slice(&fs::read(
+            folder.join("applied-rows.json"),
+        )?)?)
+    };
+    let old = read(old)?;
+    let new = read(new)?;
+    let before = packed_table(&old, "CONFIG")?;
+    let after = packed_table(&new, "CONFIG")?;
+    let original_params = packed_table(&old, "PARAMS")?;
+    let expected_params = packed_table(&new, "PARAMS")?;
+    let original = original_params
+        .get(REGISTRY_ROW)
+        .ok_or("missing old registry")?;
+    let expected = expected_params
+        .get(REGISTRY_ROW)
+        .ok_or("missing expected registry")?;
+    // These are two independently initialized native controls, not a
+    // measured existing-stage pair. Preserve all unrelated rows from each
+    // respective preimage when deriving a membership-only overlay. Never
+    // normalize a changed body to equality or accept it in the product.
+    let copied = |name: &str| {
+        name == root
+            || [
+                configuration_rows::ROOT,
+                configuration_rows::VERSION,
+                configuration_rows::VERSIONS,
+                configuration_rows::DELETED,
+            ]
+            .contains(&name)
+            || selected.contains(name.split_once('.').map_or(name, |(owner, _)| owner))
+    };
+    let mut independently_changed_modules = 0;
+    for (name, bytes) in &before {
+        if copied(name) {
+            continue;
+        }
+        let candidate = after
+            .get(name)
+            .ok_or("retained row absent from independent control")?;
+        if bytes == candidate || inflate_complete_row(bytes)? == inflate_complete_row(candidate)? {
+            continue;
+        }
+        let (owner, suffix) = name
+            .rsplit_once('.')
+            .ok_or("unrelated retained descriptor differs")?;
+        let kind = old_kinds
+            .get(owner)
+            .and_then(|class| kind_of_class(class))
+            .ok_or("changed unrelated owner is not a root member")?;
+        assert_eq!(new_kinds.get(owner), old_kinds.get(owner));
+        assert_eq!(kind, ibcmd_restructure::service_cache::COMMON_MODULE_KIND);
+        assert!(
+            SourceAssetRegistry
+                .route_by_suffix(kind, suffix)
+                .is_some_and(|route| route.role() == SourceAssetRole::Module)
+        );
+        independently_changed_modules += 1;
+    }
+    assert!(
+        after
+            .keys()
+            .all(|name| copied(name) || before.contains_key(name))
+    );
+    if independently_changed_modules != 0 {
+        let refusal = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before,
+            effective: &after,
+            registry: original,
+            profile,
+        })
+        .unwrap_err();
+        assert!(format!("{refusal:#}").contains("unrelated stored row"));
+    }
+    let overlay = |base: &BTreeMap<String, Vec<u8>>, target: &BTreeMap<String, Vec<u8>>| {
+        let mut effective = base.clone();
+        effective.retain(|name, _| !copied(name));
+        effective.extend(
+            target
+                .iter()
+                .filter(|(name, _)| copied(name))
+                .map(|(name, bytes)| (name.clone(), bytes.clone())),
+        );
+        effective
+    };
+    let effective_forward = overlay(&before, &after);
+    let effective_reverse = overlay(&after, &before);
+    let forward = project_existing_root_registry(&ExistingRootRegistryInput {
+        before: &before,
+        effective: &effective_forward,
+        registry: original,
+        profile,
+    })?;
+    let reverse = project_existing_root_registry(&ExistingRootRegistryInput {
+        before: &after,
+        effective: &effective_reverse,
+        registry: expected,
+        profile,
+    })?;
+    assert_eq!(inflate(&forward.registry.bytes)?, inflate(expected)?);
+    assert_eq!(inflate(&reverse.registry.bytes)?, inflate(original)?);
+    assert_eq!(forward.added, reverse.removed);
+    assert_eq!(forward.removed, reverse.added);
+    assert_eq!(
+        forward.root_nonmembership_changed,
+        reverse.root_nonmembership_changed
+    );
+    let role = forward
+        .added
+        .iter()
+        .filter(|change| matches!(change.service, RootLeafService::RoleSecurity { .. }))
+        .count();
+    let websocket = forward
+        .added
+        .iter()
+        .filter(|change| matches!(change.service, RootLeafService::WebSocketRuntime { .. }))
+        .count();
+    let predefined = forward
+        .added
+        .iter()
+        .filter(|change| {
+            matches!(
+                change.service,
+                RootLeafService::WebSocketRuntime { predefined: true }
+            )
+        })
+        .count();
+    println!(
+        "{profile:?}: complete stored descriptor graphs, {} added / {} removed, Role security {role}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
+        forward.added.len(),
+        forward.removed.len(),
+        forward.root_nonmembership_changed
+    );
+    Ok(())
 }
 
 /// Bind the traversal to the stored root descriptor, independently of the
@@ -209,6 +399,17 @@ fn check_first_use(main: &si::SiMain) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let root = PathBuf::from(args.next().ok_or("expected frozen Role control root")?);
+    if root.as_os_str() == "--closed-cohort" {
+        let profile = match args.next().as_deref().and_then(|value| value.to_str()) {
+            Some("8.3.27.2214") => BootstrapProfile::Platform83,
+            Some("8.5.1.1529") => BootstrapProfile::Platform85,
+            _ => return Err("expected exact 8.3.27.2214 or 8.5.1.1529 profile".into()),
+        };
+        let old = PathBuf::from(args.next().ok_or("expected old cohort case")?);
+        let new = PathBuf::from(args.next().ok_or("expected new cohort case")?);
+        assert!(args.next().is_none());
+        return closed_cohort(profile, &old, &new);
+    }
     if root.as_os_str() == "--cohort" {
         let old = PathBuf::from(args.next().ok_or("expected old cohort case")?);
         let new = PathBuf::from(args.next().ok_or("expected new cohort case")?);
