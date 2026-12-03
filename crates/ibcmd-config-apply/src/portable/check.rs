@@ -1175,6 +1175,20 @@ mod role_tests {
                 names
             );
             assert!(!Rows::new(&active).contains(&after.row));
+
+            let retained = role_fixture::role_without_body_stage(profile);
+            let retained_active = retained
+                .packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect::<Vec<_>>();
+            let retained_versions = parse_versions(&retained.packed["versions"]).unwrap();
+            assert_eq!(role_body_names(&retained_active, &[]).unwrap(), names);
+            assert!(!Rows::new(&retained_active).contains(&after.row));
+            assert_eq!(
+                active_role_body_names(&names, &staged, &retained_versions, &new).unwrap(),
+                names
+            );
         }
     }
 

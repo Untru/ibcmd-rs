@@ -15,14 +15,23 @@ pub(crate) struct RoleStage {
 }
 
 pub(crate) fn role_stage(profile: BootstrapProfile) -> RoleStage {
-    role_stage_for_membership(profile, true)
+    role_stage_for_membership(profile, true, true)
 }
 
 pub(crate) fn role_free_stage(profile: BootstrapProfile) -> RoleStage {
-    role_stage_for_membership(profile, false)
+    role_stage_for_membership(profile, false, false)
 }
 
-fn role_stage_for_membership(profile: BootstrapProfile, include_role: bool) -> RoleStage {
+pub(crate) fn role_without_body_stage(profile: BootstrapProfile) -> RoleStage {
+    role_stage_for_membership(profile, true, false)
+}
+
+fn role_stage_for_membership(
+    profile: BootstrapProfile,
+    include_role: bool,
+    include_rights: bool,
+) -> RoleStage {
+    assert!(!include_rights || include_role);
     let (runtime, dialect, empty) = match profile {
         BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
         BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
@@ -99,7 +108,7 @@ fn role_stage_for_membership(profile: BootstrapProfile, include_role: bool) -> R
             "{{10,{{1,{{{{1,{catalog},0,0}},{{0,1c87578f-9e09-4ec0-a991-5629c87b1588,{read},aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}}}}}},{{0}},4294967295,1,0,4294967295}}"
         )
     };
-    if include_role {
+    if include_rights {
         packed.insert(row.clone(), deflate(rights(1).as_bytes()).unwrap());
     }
     let changed = deflate(rights(0).as_bytes()).unwrap();

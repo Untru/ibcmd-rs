@@ -101,6 +101,94 @@ fn existing_role_stage(
 }
 
 #[test]
+fn retained_empty_role_body_requires_absent_active_version() {
+    use ibcmd_apply_check::apply_check::RuleId;
+    use ibcmd_config_apply::{
+        portable::check_change, restructure::bootstrap::BootstrapProfile, snapshot::StoredRow,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let empty = role_rights::role_without_body_stage(profile);
+        let full = role_rights::role_stage(profile);
+        assert_eq!(empty.row, full.row);
+        let owner = full.row.strip_suffix(".0").unwrap();
+        assert_eq!(empty.packed[owner], full.packed[owner]);
+        assert!(!empty.packed.contains_key(&full.row));
+        let mut initial = first_stage();
+        let stamp = initial.staged[0].modified.clone();
+        let row = |name: String, bytes: Vec<u8>| StoredRow {
+            name,
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        };
+        initial.staged = empty
+            .packed
+            .iter()
+            .map(|(name, bytes)| row(name.clone(), bytes.clone()))
+            .collect();
+        let first = plan_first(
+            &initial,
+            &BootstrapOptions {
+                profile,
+                ..BootstrapOptions::default()
+            },
+            &stamp,
+        )
+        .unwrap();
+        let mut input = first.output().clone();
+        input
+            .staged
+            .push(row(full.row.clone(), full.packed[&full.row].clone()));
+        let old_versions = input
+            .active
+            .iter()
+            .find(|part| part.name == "versions")
+            .unwrap();
+        let next = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+            &old_versions.bytes,
+            std::slice::from_ref(&full.row),
+            false,
+        )
+        .unwrap()
+        .blob;
+        input.staged.push(row("versions".into(), next.clone()));
+        let fingerprint = input.fingerprint().unwrap();
+        let verdict = check_change(&input, profile).unwrap();
+        assert!(
+            verdict.is_conclusive() && !verdict.needs_restructuring,
+            "valid previously absent optional Role body: {:#?}",
+            verdict.reasons
+        );
+        assert_eq!(verdict.stats.body_rows_by_role.get("Rights"), Some(&1));
+        assert!(
+            !verdict
+                .reasons
+                .iter()
+                .any(|reason| reason.rule == RuleId::BodyRowUnreadable)
+        );
+        assert_eq!(input.fingerprint().unwrap(), fingerprint);
+
+        // A version entry claims the old body, but the physical row is still
+        // absent. This is a damaged preimage, not an empty Role.
+        let mut damaged = input.clone();
+        let old = damaged
+            .active
+            .iter_mut()
+            .find(|part| part.name == "versions")
+            .unwrap();
+        old.bytes = next;
+        old.data_size = old.bytes.len() as u64;
+        assert!(
+            !check_change(&damaged, profile)
+                .is_ok_and(|verdict| verdict.is_conclusive() && !verdict.needs_restructuring)
+        );
+    }
+}
+
+#[test]
 fn adding_role_has_no_active_body_but_validates_its_complete_effective_graph() {
     use ibcmd_apply_check::apply_check::{ObjectOp, RuleId};
     use ibcmd_config_apply::{
