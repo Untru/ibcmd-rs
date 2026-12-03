@@ -2144,6 +2144,7 @@ pub struct MssqlActivateStagedMainArgs {
     pub managed_worker: ManagedWorkerCliArgs,
 
     /// Require the managed thin-client lab observer before and after worker handoff.
+    /// The observer module must retry a blocked append-open with the original poll.
     #[arg(long, requires = "managed_worker_parent")]
     pub managed_observe_thin_client: bool,
 

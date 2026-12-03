@@ -395,7 +395,8 @@ impl ThinObserver {
     }
 
     fn read_current_log(&mut self) -> Result<Vec<u8>> {
-        // The native writer opens the file exclusively for each append.
+        // The writer retries a blocked append-open with the same record.
+        // The reader can also briefly lose the race to an exclusive writer.
         for _ in 0..5 {
             if let Some(bytes) = self.read_log()? {
                 return Ok(bytes);

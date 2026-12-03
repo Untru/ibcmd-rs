@@ -164,20 +164,36 @@ impl BootstrapJob {
     pub fn new() -> Result<Self> {
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         let job = Self(owned(handle, "managed Job creation")?);
+        job.set_process_limits(false)?;
+        Ok(job)
+    }
+
+    /// Once cold shutdown starts, no new process may run inside this Job.
+    /// Windows rejects new associations above the limit, including children
+    /// that would have inherited the Job. Existing members remain available
+    /// for the ordinary per-handle shutdown proof.
+    pub fn seal_for_shutdown(&self) -> Result<()> {
+        self.set_process_limits(true)
+    }
+
+    fn set_process_limits(&self, sealed: bool) -> Result<()> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if sealed {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = 0;
+        }
         os_result(
             unsafe {
                 SetInformationJobObject(
-                    job.raw(),
+                    self.raw(),
                     JobObjectExtendedLimitInformation,
                     (&raw const limits).cast(),
                     size_of_val(&limits) as u32,
                 )
             },
-            "managed no-breakaway Job limits",
-        )?;
-        Ok(job)
+            "set managed Job process limits",
+        )
     }
 
     fn raw(&self) -> HANDLE {
@@ -761,6 +777,35 @@ fn wfp_result(result: u32, context: &'static str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_job_keeps_original_process_and_rejects_late_child() {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+        let job = BootstrapJob::new().unwrap();
+        let shell = std::env::var_os("ComSpec").unwrap();
+        let mut anchor = Command::new(shell)
+            .args(["/d", "/c"])
+            .raw_arg("set /p GO= & cmd.exe /d /c echo child-ran & echo anchor-ran")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        job.assign(&anchor).unwrap();
+        resume_assigned(&mut anchor).unwrap();
+        job.seal_for_shutdown().unwrap();
+        assert_eq!(job.process_ids().unwrap(), vec![anchor.id()]);
+        anchor.stdin.take().unwrap().write_all(b"go\r\n").unwrap();
+        let output = anchor.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "anchor-ran");
+        job.require_empty().unwrap();
+    }
 
     #[test]
     fn dual_stack_reservation_refuses_a_bound_port_and_releases_its_own_sockets() {

@@ -605,3 +605,23 @@ closing its network filters, and recording `cold_shutdown_confirmed`.
 An independent TCP read found zero listeners in the private port range
 23640–23691. The configuration, client continuity, and cluster shutdown
 were all checked within the same public CLI invocation.
+
+## Review follow-up: shutdown and poll-file contention
+
+The protected shutdown seals the original no-breakaway Windows Job before
+collecting the final process graph. The zero active-process admission limit
+rejects new child processes while existing processes remain available for
+identity checks and per-handle stops. The Windows regression starts an original
+process in the Job, seals it and then asks that process to spawn a child.
+The child never runs, while the original still runs and exits.
+
+Install the [built-in observer module](../../../scripts/apply-lab/worker-observer/ManagedApplicationModule.bsl)
+in both fixture generations. The observer retains the original poll when an
+exclusive append-open is blocked, then retries it on the next timer tick.
+It preserves the timestamp and writes that record before collecting another poll.
+For the overlap check on 8.3.27.2342, start the original thin client on the
+marker-1 fixture and wait for two polls. Open its log with read access and
+read/write sharing for four seconds. The log stays unchanged while this handle
+is open. The first new record after release has its original timestamp from
+inside that interval, appears exactly once, and is followed by a fresh poll.
+The same client then closes with exit code 0.

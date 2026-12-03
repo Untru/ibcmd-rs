@@ -1721,6 +1721,11 @@ impl OwnedRuntime for NativeRuntime {
             .context("owned shutdown target inventory")?;
         self.require_private_endpoint()
             .context("owned shutdown endpoint attestation")?;
+        #[cfg(windows)]
+        if let Some(protected) = &self.protected {
+            protected.job.seal_for_shutdown()?;
+            journal.append("cold_job_sealed", ())?;
+        }
         let mut rows = self.operation_phase(self.handoff_observation_budget(), |runtime| {
             loop {
                 runtime.shutdown_handles.clear();
