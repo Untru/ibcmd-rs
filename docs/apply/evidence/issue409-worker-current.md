@@ -566,3 +566,13 @@ current manager, worker, and helper. The helper PID changed from 89276
 to 44736 during those checks. A failed descendant binding now requires
 a new complete graph when that PID is absent in a fresh census. A PID
 that remains present still requires its original handle and identity.
+
+`53272d77` replaced PID 86952 with PID 90088 and preserved RAC session
+`da6faee3-9620-49e5-a3c1-be733e138ac2` in client PID 62744. Its calls
+advanced from 113 to 581. The client exited normally. Before any stop
+intent, the original collector refused a CIM row for `dbda` PID 50720.
+It had a birth time and the original agent as its parent, with executable
+and command line missing. PID 50720 was subsequently absent. A promptly
+completed collector with this exact typed refusal now permits a new
+census under the same shutdown deadline. Only a complete successful
+census can authorize a stop.

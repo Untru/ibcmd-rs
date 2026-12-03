@@ -552,7 +552,27 @@ fn is_measured_postauth_cim_failure(error: &anyhow::Error) -> bool {
         .is_some_and(is_measured_postauth_cim_refusal)
 }
 
-fn completed_postauth_cim_refusal(original: &mut OriginalChild) -> bool {
+fn is_incomplete_shutdown_helper(failure: &CensusCollectorFailure) -> bool {
+    matches!(
+        failure,
+        CensusCollectorFailure::Incomplete {
+            role: "selected process",
+            fields: 1..=3,
+            birth: Some(_),
+            provenance: Some(IncompleteCimProvenance {
+                image: CimImage::Dbda,
+                selection: 2,
+                ..
+            }),
+            ..
+        }
+    )
+}
+
+fn completed_census_refusal(
+    original: &mut OriginalChild,
+    recognized: fn(&CensusCollectorFailure) -> bool,
+) -> bool {
     original.require_command_current().is_ok()
         && original.direct_exit_proved()
         && original.terminal_raw().is_ok_and(|(exit, stdout, stderr)| {
@@ -560,7 +580,7 @@ fn completed_postauth_cim_refusal(original: &mut OriginalChild) -> bool {
                 && stderr.is_empty()
                 && census_refusal_token(stdout)
                     .as_ref()
-                    .is_some_and(is_measured_postauth_cim_refusal)
+                    .is_some_and(recognized)
         })
 }
 
@@ -1840,10 +1860,14 @@ impl NativeRuntime {
                 match runtime.collect_census(ports.as_deref(), CensusPurpose::ColdShutdown) {
                     Ok(census) => return Ok(census.owned),
                     Err(error)
-                        if missing_shutdown_listener_pid(&error).is_some() && !runtime.failed =>
+                        if !runtime.failed
+                            && (missing_shutdown_listener_pid(&error).is_some()
+                                || error
+                                    .downcast_ref()
+                                    .is_some_and(is_incomplete_shutdown_helper)) =>
                     {
-                        // The TCP snapshot may have seen a birth after CIM. A
-                        // fresh complete census must still prove that listener.
+                        // A fresh complete census must prove every listener and
+                        // process. An incomplete sample supplies no authority.
                         runtime.startup_remaining()?;
                     }
                     Err(error) => return Err(error),
@@ -2014,10 +2038,19 @@ impl NativeRuntime {
         })();
         if let Err(error) = &result {
             if purpose == CensusPurpose::ColdShutdown
-                && missing_shutdown_listener_pid(error).is_some()
+                && !self.failed
                 && self.collectors.len() == original_index + 1
-                && self.census_observers[slot].bound.is_some()
-                && self.collectors[original_index].terminal_proved()
+                && self.census_observers[slot].original_index == original_index
+                && ((missing_shutdown_listener_pid(error).is_some()
+                    && self.census_observers[slot].bound.is_some()
+                    && self.collectors[original_index].terminal_proved())
+                    || (error
+                        .downcast_ref()
+                        .is_some_and(is_incomplete_shutdown_helper)
+                        && completed_census_refusal(
+                            &mut self.collectors[original_index],
+                            is_incomplete_shutdown_helper,
+                        )))
             {
                 return result;
             }
@@ -2031,7 +2064,10 @@ impl NativeRuntime {
                 && is_measured_postauth_cim_failure(error)
                 && self.collectors.len() == original_index + 1
                 && self.census_observers[slot].original_index == original_index
-                && completed_postauth_cim_refusal(&mut self.collectors[original_index])
+                && completed_census_refusal(
+                    &mut self.collectors[original_index],
+                    is_measured_postauth_cim_refusal,
+                )
             {
                 // The exact original helper returned its typed, terminal
                 // refusal. No process rows from it can authorize anything.
@@ -4631,6 +4667,14 @@ mod tests {
         let good =
             b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 5 2\n";
         let error = census_refusal_token(good).expect("canonical receipt");
+        assert!(is_incomplete_shutdown_helper(&error));
+        for unrelated in [
+            b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 6 2\n",
+            b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 5 8\n",
+        ] {
+            let refusal = census_refusal_token(unrelated).expect("canonical refusal");
+            assert!(!is_incomplete_shutdown_helper(&refusal));
+        }
         assert_eq!(
             error.to_string(),
             "census selected process PID 98184 incomplete (missing executable=true, command=true, birth=false); parent=102548 CIM image=dbda birth FILETIME=133000000000000000 selection=PPID graph kernel=not sampled"
