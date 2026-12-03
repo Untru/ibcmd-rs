@@ -115,3 +115,49 @@ specialized body encoder semantics, legacy ModuleContainer, live
 File/MSSQL/PostgreSQL source import, external/extension, EDT, export and
 existing-base paths remain explicit frontiers. The whole B2 contract/task
 6d and issue #817 are not closed by this component.
+
+## Independent-review correction: complete typed Source resource forwarding
+
+The independent review of `6aff73d9592a661a1ac6557e32d08da2fd122a60`
+found a difference between stage refusal collection and public reporting for
+standalone counter failures and checked-source I/O exhaustion. Test-only
+checkpoint `68505bc99ca037968f38d3b50c381fbbeb73f1a4` ran
+`cargo test --locked -p ibcmd-rs --lib --no-default-features source_resource_cases -- --nocapture`
+and genuinely failed both controls (exit 101):
+
+- Stage semantic failure collection lost encoder and decoder counter
+  overflow, and the nested `ResourceLimitError::CounterOverflow`.
+- Public Source reporting lacked the secondary `resource_exhausted` code
+  for standalone storage patch retained-count overflow, both raw codec
+  counters, nested resource counter and checked descriptor read
+  `SourceTreeError::Io(OutOfMemory)`.
+
+Corrected production `2cc2e9aa62bff83c59f9db9cd53d6c517b75894b`
+uses one narrow type-aware error-chain classifier in the stage and public
+Source diagnostic boundary. Checked file input, row DEFLATE and per-body
+fallbacks map only actual I/O OutOfMemory to the existing typed allocation
+failure. Existing typed resource errors retain their original cause; genuine
+semantic refusals and compatibility quotas do not become resource errors.
+No diagnostic-text heuristic, new quota, dependency, format or body codec.
+
+The same command succeeds (3 passed, 0 failed, including direct descriptor
+error normalization). The complete filtered `mssql::stage_resources::tests`
+scope succeeds (3 passed, 0 failed; two tests overlap). The controls use
+existing synthetic typed error variants and nested error causes; they require
+no actual host OOM or extreme input/request sizes. They assert stable public
+umbrella errors and unchanged semantic/Bounded messages.
+
+The prior actual two-profile high-ratio CLI integration test is also green
+at exact corrected production (1 passed, 0 failed, 2.34 s). Its previous
+8-record, exact inner-module and raw-text readback, explicit Bounded refusal,
+no-clobber and malformed-descriptor checks are unchanged. The corrected
+executable SHA-256 is `774c6c0652b5666ad45a08e98ea276f1483709f011ad4ea1d2f492a78f70d1d5`.
+No native execution, larger fixture or live infobase was run. Earlier
+component-wide and integrated gates remain required as documented above.
+
+| Exact local command-log scope | SHA-256 |
+|---|---|
+| RED typed resource cases | `75bd286f301677311f4186cbb963beac40e035458a72ff2506082ba06d8f2da7` |
+| GREEN typed resource cases | `3ba1cf11ac05c7bbbcb6adc6f19a0a7d7dda9ad683169691946e2c881aac0265` |
+| Stage resource suite | `f45edb21c2fb6ddcd30cfd108b2c297b97cbdb75ff5e31cddd4470d928a67e33` |
+| Actual high-ratio CLI | `95a63cc40801090cf82a239389cd868529f5d31be4eaf0b0740834cd3561a22e` |
