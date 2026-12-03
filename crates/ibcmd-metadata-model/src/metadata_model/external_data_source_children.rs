@@ -1351,6 +1351,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cube_source_recompiles_the_existing_native_fixture_on_both_dialects() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+
+        let root = PathBuf::from("eds-cube-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let cube = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1.xml");
+        let dimension = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1/DimensionTables/ТаблицаИзмерения1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let cube_xml = include_str!("../../../../tests/fixtures/eds-matrix/cube.xml");
+        let dimension_xml = include_str!("../../../../tests/fixtures/eds-matrix/dimension.xml");
+        let expected = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/cube.txt"
+        ))
+        .unwrap();
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (owner.clone(), root_xml),
+                (cube.clone(), cube_xml),
+                (dimension.clone(), dimension_xml),
+            ]
+            .map(|(path, source)| {
+                (
+                    path,
+                    Arc::new(
+                        source
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                )
+            });
+            let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let compiled =
+                compile_descriptor(schema::CUBE_KIND, &cube, &files[1].1, &context).unwrap();
+            assert_eq!(parse_row(&compiled).unwrap(), expected, "{version}");
+        }
+    }
+
+    #[test]
     fn table_source_recompiles_the_existing_native_fixture_on_both_dialects() {
         use crate::metadata_model::{DescriptorContext, compile_descriptor};
         use std::{path::PathBuf, sync::Arc};
