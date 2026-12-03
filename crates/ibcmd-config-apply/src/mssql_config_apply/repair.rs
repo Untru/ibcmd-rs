@@ -34,7 +34,7 @@ use crate::{
         self, ConfigurationSnapshot, StoredTimestamp, logical_stored_row,
         repair::{
             Disposition, classify,
-            pending_files::project_pending_files,
+            pending_files::{PendingFiles, project_pending_files},
             pending_seed::{
                 is_default_activation, native_generated_identity, require_default_activation,
             },
@@ -124,22 +124,53 @@ pub(super) fn settled_core_census_guard() -> Result<String> {
     ))
 }
 
-fn infer_profile(source: &ConfigurationSnapshot) -> Result<BootstrapProfile> {
-    use crate::restructure::plan::{configuration_uuid, row_bytes};
-    use ibcmd_metadata_model::metadata_model::{
-        brace::parse_row, root::export::configuration_service_facts,
-    };
-    let root = logical_stored_row("ConfigSave", &source.staged, "root")?
-        .context("configuration stage has no root")?;
-    let uuid = configuration_uuid(&root)?;
-    let descriptor = logical_stored_row("ConfigSave", &source.staged, &uuid)?
-        .context("configuration stage has no root descriptor")?;
-    let facts = configuration_service_facts(&parse_row(&row_bytes(&descriptor))?)?;
-    Ok(if facts.compatibility >= 80500 {
-        BootstrapProfile::Platform85
-    } else {
-        BootstrapProfile::Platform83
-    })
+/// Digest of 750 complete normalized structural rows from the independent
+/// 72-table native-create DDL, reproduced on both profiles before and after
+/// their genuine Status 200 interruptions. Only native auto-PK name variants
+/// and database-default collation are normalized; object IDs are not schema.
+const CORE_CATALOG_SHA256: &str =
+    "C343DD3BEF3DA7826D3C9F0A2C710604817EAB2920D234A2E65BE6F88FD09E9A";
+const CORE_CATALOG_ROWS: usize = 750;
+
+pub(super) fn core_catalog_guard_sql() -> Result<String> {
+    let names = core_names()?;
+    let expected = names
+        .iter()
+        .map(|n| format!("(N'{}')", quote_string(n)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut sql = first::repair_catalog_visibility_sql().to_owned();
+    writeln!(sql,"DECLARE @ibcmd_core_names TABLE(name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY); INSERT INTO @ibcmd_core_names VALUES {expected};").unwrap();
+    // Separate all physical catalogue roles. The `@native-pk` normalization
+    // admits the named ru_RU constraint and measured native en_US auto PK,
+    // not an arbitrary custom key name. SQL's database default collation is
+    // matched as a role, not hard-coded to the RU locale.
+    sql.push_str(r#"
+DECLARE @ibcmd_core_lines TABLE(line nvarchar(max) NOT NULL);
+INSERT INTO @ibcmd_core_lines
+SELECT CONCAT(N'T|',s.name,N'|',t.name,N'|',t.lock_escalation,N'|',CONVERT(int,t.is_memory_optimized),N'|',t.temporal_type,N'|',CONVERT(int,t.is_external),N'|',CONVERT(int,t.is_filetable),N'|',CONVERT(int,t.is_tracked_by_cdc))
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name
+UNION ALL SELECT CONCAT(N'C|',s.name,N'|',t.name,N'|',c.column_id,N'|',c.name,N'|',TYPE_NAME(c.user_type_id),N'|',c.system_type_id,N'|',c.max_length,N'|',c.precision,N'|',c.scale,N'|',CONVERT(int,c.is_nullable),N'|',CONVERT(int,c.is_identity),N'|',CONVERT(int,c.is_computed),N'|',CONVERT(int,c.is_sparse),N'|',CONVERT(int,c.is_column_set),N'|',CONVERT(int,c.is_rowguidcol),N'|',CONVERT(int,c.is_filestream),N'|',CONVERT(int,c.is_hidden),N'|',c.generated_always_type,N'|',c.default_object_id,N'|',c.rule_object_id,N'|',CASE WHEN c.collation_name=CONVERT(sysname,DATABASEPROPERTYEX(DB_NAME(),'Collation')) THEN N'@database' ELSE c.collation_name END)
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name JOIN sys.columns c ON c.object_id=t.object_id
+UNION ALL SELECT CONCAT(N'I|',s.name,N'|',t.name,N'|',i.index_id,N'|',CASE WHEN i.is_primary_key=1 AND (LEFT(i.name,4)=N'PK__' OR i.name=N'ByNameNo_'+t.name) THEN N'@native-pk' ELSE i.name END,N'|',i.type,N'|',CONVERT(int,i.is_unique),N'|',CONVERT(int,i.is_primary_key),N'|',CONVERT(int,i.is_unique_constraint),N'|',CONVERT(int,i.is_disabled),N'|',CONVERT(int,i.is_hypothetical),N'|',CONVERT(int,i.has_filter),N'|',i.filter_definition,N'|',i.fill_factor,N'|',CONVERT(int,i.ignore_dup_key),N'|',CONVERT(int,i.is_padded),N'|',CONVERT(int,i.allow_row_locks),N'|',CONVERT(int,i.allow_page_locks),N'|',i.data_space_id)
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name JOIN sys.indexes i ON i.object_id=t.object_id
+UNION ALL SELECT CONCAT(N'K|',s.name,N'|',t.name,N'|',ic.index_id,N'|',ic.index_column_id,N'|',ic.key_ordinal,N'|',ic.partition_ordinal,N'|',c.name,N'|',CONVERT(int,ic.is_descending_key),N'|',CONVERT(int,ic.is_included_column))
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name JOIN sys.index_columns ic ON ic.object_id=t.object_id LEFT JOIN sys.columns c ON ic.object_id=c.object_id AND ic.column_id=c.column_id
+UNION ALL SELECT CONCAT(N'O|',s.name,N'|',t.name,N'|',CASE WHEN o.type=N'PK' AND (LEFT(o.name,4)=N'PK__' OR o.name=N'ByNameNo_'+t.name) THEN N'@native-pk' ELSE o.name END,N'|',RTRIM(o.type))
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name JOIN sys.objects o ON o.parent_object_id=t.object_id
+UNION ALL SELECT CONCAT(N'R|',s.name,N'|',t.name,N'|',fk.name,N'|',SCHEMA_NAME(target.schema_id),N'|',target.name,N'|',CONVERT(int,fk.is_disabled),N'|',CONVERT(int,fk.is_not_trusted))
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name JOIN sys.foreign_keys fk ON fk.parent_object_id=t.object_id JOIN sys.tables target ON target.object_id=fk.referenced_object_id;
+DECLARE @ibcmd_core_digest varbinary(32)=(SELECT HASHBYTES('SHA2_256',CONVERT(varbinary(max),STRING_AGG(CONVERT(varchar(max),line),CHAR(10)) WITHIN GROUP (ORDER BY line COLLATE Latin1_General_100_BIN2)+CHAR(10))) FROM @ibcmd_core_lines);
+"#);
+    writeln!(sql,"IF (SELECT COUNT_BIG(*) FROM @ibcmd_core_lines)<>{CORE_CATALOG_ROWS} OR ISNULL(@ibcmd_core_digest,0x)<>0x{CORE_CATALOG_SHA256} THROW 57304,'ordinary SQL Server native-create relation definitions differ from the measured core',1;").unwrap();
+    sql.push_str(r#"
+IF EXISTS(SELECT 1 FROM sys.tables t JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name WHERE t.principal_id IS NOT NULL)
+OR EXISTS(SELECT 1 FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name WHERE c.user_type_id<>c.system_type_id)
+OR EXISTS(SELECT 1 FROM sys.partitions p JOIN sys.tables t ON t.object_id=p.object_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name WHERE p.partition_number<>1 OR p.data_compression<>0)
+OR EXISTS(SELECT 1 FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN @ibcmd_core_names n ON t.name COLLATE Latin1_General_100_BIN2=n.name)
+THROW 57304,'unclassified ordinary core ownership, physical feature or row filter',1;
+"#);
+    Ok(sql)
 }
 
 fn pending_tables(
@@ -189,18 +220,106 @@ fn pending_tables(
             );
         }
     }
-    ensure!(!out.is_empty(), "first-created generation is empty");
+    ensure!(
+        !out.is_empty() && out.len() == planned.len(),
+        "incomplete or extra first-created physical generation"
+    );
     Ok(out)
 }
 
+/// IBVersion/PlatformVersionReq is 7/80313 for both measured builds. Requested
+/// compatibility is not the writer build. Without an explicit profile, use
+/// the complete staged and pending schema proof to choose a profile, or
+/// admit only equivalent viable typed plans; otherwise refuse ambiguity.
+fn select_plan(
+    source: &ConfigurationSnapshot,
+    pending: &DbSchema,
+    prospective: &PendingFiles,
+    requested: Option<BootstrapProfile>,
+    now: &StoredTimestamp,
+    logical: InitialDateTime,
+) -> Result<(
+    BootstrapProfile,
+    PublicationPlan,
+    BTreeMap<String, PhysicalTable>,
+)> {
+    let base = BootstrapOptions::default();
+    let attempt = |profile| -> Result<(
+        BootstrapProfile,
+        PublicationPlan,
+        BTreeMap<String, PhysicalTable>,
+    )> {
+        crate::cancel::check()?;
+        let plan = plan_first_with_empty_extension_store(
+            source,
+            &BootstrapOptions {
+                profile,
+                ..base.clone()
+            },
+            now,
+            Some(logical),
+        )?;
+        plan.require_no_structural_operations()?;
+        prospective.require_plan(&plan)?;
+        let tables = pending_tables(pending, &plan)?;
+        Ok((profile, plan, tables))
+    };
+    if let Some(profile) = requested {
+        return attempt(profile);
+    }
+    let a = attempt(BootstrapProfile::Platform83);
+    crate::cancel::check()?;
+    let b = attempt(BootstrapProfile::Platform85);
+    crate::cancel::check()?;
+    match (a, b) {
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
+        (Ok(a), Ok(b)) => {
+            ensure!(
+                a.2 == b.2
+                    && a.1.initial_rows() == b.1.initial_rows()
+                    && a.1.existing_initial_rows() == b.1.existing_initial_rows()
+                    && a.1.output().published_schema == b.1.output().published_schema,
+                "ambiguous pending generation profile; specify exact platform"
+            );
+            Ok(a)
+        }
+        (Err(a), Err(b)) => anyhow::bail!(
+            "neither supported profile proves the pending generation: 8.3: {a:#}; 8.5: {b:#}"
+        ),
+    }
+}
+
+fn snapshot_tables() -> Vec<String> {
+    [
+        "Config",
+        "ConfigSave",
+        "Params",
+        "Files",
+        "DBSchema",
+        "SchemaStorage",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+pub(super) fn lock_core_tables_sql() -> Result<String> {
+    let mut sql = String::from("DECLARE @ibcmd_core_touch int;\n");
+    for name in core_names()? {
+        writeln!(
+            sql,
+            "SELECT TOP(1) @ibcmd_core_touch=NULL FROM dbo.{} WITH(TABLOCKX,HOLDLOCK);",
+            quote_ident(&name)?
+        )
+        .unwrap();
+    }
+    Ok(sql)
+}
+
 fn observed_names(session: &mut dyn SqlSession) -> Result<BTreeSet<String>> {
-    let rows=session.query_rows("SELECT s.name,t.name FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id ORDER BY s.name,t.name", &[])?;
+    let rows=session.query_rows("SELECT CONVERT(bigint,CASE WHEN s.name=N'dbo' THEN 1 ELSE 0 END),t.name FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id ORDER BY s.name,t.name", &[])?;
     let mut names = BTreeSet::new();
     for row in rows {
-        ensure!(
-            row.text(0)? == "dbo",
-            "unclassified non-dbo table during repair"
-        );
+        ensure!(row.i64(0)? == 1, "unclassified non-dbo table during repair");
         ensure!(
             names.insert(row.text(1)?.to_owned()),
             "ambiguous physical relation census"
@@ -454,6 +573,7 @@ pub fn repair(
     database: &str,
     profile: Option<BootstrapProfile>,
 ) -> Result<MssqlRepairReport> {
+    crate::cancel::check()?;
     ensure!(
         client.dbms() == Dbms::SqlServer,
         "SQL Server repair needs its own SQL client"
@@ -468,7 +588,26 @@ pub fn repair(
     };
     let mut work = transaction(database, &source)?;
     let Disposition::RollbackCreated(pending) = disposition else {
-        client.run_script_with_precommit(&work, ScriptVariables::Refuse, &mut |_| Ok(()))?;
+        let ordinary = without_prepublication_clones(&source)?;
+        if ordinary.len() != source.active.len() {
+            require_core_schema(&source)?;
+            ensure!(
+                ordinary.is_empty()
+                    && !source.staged.is_empty()
+                    && source.active.len() == source.staged.len(),
+                "unclassified first-preparation clones"
+            );
+            let mut projected = source.clone();
+            projected.active = ordinary;
+            project_pending_files(&source, &mut projected)?;
+            work.push_str(&settled_core_census_guard()?);
+            work.push_str(&lock_core_tables_sql()?);
+            work.push_str(&core_catalog_guard_sql()?);
+        }
+        client.run_script_with_precommit(&work, ScriptVariables::Refuse, &mut |session| {
+            first::repair_storage_admission(session, &snapshot_tables())?;
+            crate::cancel::check()
+        })?;
         return Ok(report);
     };
     require_core_schema(&source)?;
@@ -476,21 +615,11 @@ pub fn repair(
     let mut output = source.clone();
     output.schema_storage[0].status = storage::STATUS_IDLE;
     output.schema_storage[0].new_generation_created = storage::EMPTY_GENERATION.to_vec();
-    ensure!(
-        matches!(classify(&output)?, Disposition::Settled),
-        "repair output is not settled"
-    );
+    let output_settled = matches!(classify(&output)?, Disposition::Settled);
+    ensure!(output_settled, "repair output is not settled");
     let mut projected = output.clone();
     projected.active = without_prepublication_clones(&source)?;
     let prospective = project_pending_files(&source, &mut projected)?;
-    let profile = profile
-        .map(Ok)
-        .unwrap_or_else(|| infer_profile(&projected))?;
-    let native_profile = match profile {
-        BootstrapProfile::Platform83 => MssqlNativePlatformProfile::Platform8_3_27_2214,
-        BootstrapProfile::Platform85 => MssqlNativePlatformProfile::Platform8_5_1_1529,
-    };
-    let storage_identity = verify_initial_mssql_storage_profile(native_profile, client, database)?;
     let offsets = client.query_rows(
         &format!(
             "SELECT Offset FROM {}.dbo._YearOffset",
@@ -524,18 +653,13 @@ pub fn repair(
     );
     let now = StoredTimestamp::SqlServer(clock[0].text(0)?.to_owned());
     let logical = InitialDateTime::from_sql_clock(clock[0].text(1)?)?;
-    let plan = plan_first_with_empty_extension_store(
-        &projected,
-        &BootstrapOptions {
-            profile,
-            ..Default::default()
-        },
-        &now,
-        Some(logical),
-    )?;
-    plan.require_no_structural_operations()?;
-    prospective.require_plan(&plan)?;
-    let pending = pending_tables(&pending, &plan)?;
+    let (profile, plan, pending) =
+        select_plan(&projected, &pending, &prospective, profile, &now, logical)?;
+    let native_profile = match profile {
+        BootstrapProfile::Platform83 => MssqlNativePlatformProfile::Platform8_3_27_2214,
+        BootstrapProfile::Platform85 => MssqlNativePlatformProfile::Platform8_5_1_1529,
+    };
+    let storage_identity = verify_initial_mssql_storage_profile(native_profile, client, database)?;
     ensure!(
         pending.keys().all(|n| !core.contains(n)),
         "pending generation overlaps core schema"
@@ -556,6 +680,7 @@ pub fn repair(
         )
         .unwrap();
     }
+    work.push_str(&core_catalog_guard_sql()?);
     let all_vec = all.iter().cloned().collect::<Vec<_>>();
     let core_vec = core.iter().cloned().collect::<Vec<_>>();
     let pending_vec = pending.keys().cloned().collect::<Vec<_>>();
@@ -564,6 +689,7 @@ pub fn repair(
             observed_names(session)? == all,
             "unclassified physical table census in pending generation"
         );
+        first::repair_storage_admission(session, &snapshot_tables())?;
         let identity = session.query_rows(
             "SELECT IBVersion,PlatformVersionReq FROM dbo.IBVersion WITH(TABLOCKX,HOLDLOCK)",
             &[],
@@ -589,6 +715,7 @@ pub fn repair(
             )?;
         }
         // No DDL or persistent write precedes the complete, locked proof.
+        crate::cancel::check()?;
         let mut sql = String::new();
         for name in &pending_vec {
             writeln!(sql, "DROP TABLE dbo.{};", quote_ident(name)?).unwrap();
@@ -604,7 +731,7 @@ pub fn repair(
             "repair changed the ordinary physical catalogue"
         );
         session.query_rows(&snapshot::mssql::guard_sql(&output)?, &[])?;
-        Ok(())
+        crate::cancel::check()
     };
     client.run_script_with_precommit(&work, ScriptVariables::Refuse, &mut before_commit)?;
     report.nothing_to_repair = false;

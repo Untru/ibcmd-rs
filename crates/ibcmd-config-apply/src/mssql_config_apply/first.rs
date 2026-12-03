@@ -58,8 +58,9 @@ fn project_resume(
     if source.active.is_empty() {
         return Ok((Cow::Borrowed(source), None));
     }
+    let settled = matches!(classify(source)?, Disposition::Settled);
     ensure!(
-        matches!(classify(source)?, Disposition::Settled),
+        settled,
         "configuration must be repaired before continuation"
     );
     super::repair::require_core_schema(source)?;
@@ -590,6 +591,28 @@ pub(super) fn repair_catalog_proof(
     Ok(rows[0].text(0)?.to_owned())
 }
 
+/// A filtered or partially visible service table cannot prove a settled
+/// state. Reuse the complete metadata/RLS/callback admission without
+/// requiring a structural change or application graph.
+pub(super) fn repair_storage_admission(
+    session: &mut dyn crate::sql::SqlSession,
+    names: &[String],
+) -> Result<()> {
+    session.query_rows(&catalog::callback_admission(names)?, &[])?;
+    let catalog = catalog::Catalog::read_session(session)?;
+    session.query_rows(&catalog.generated_admission(names)?, &[])?;
+    let rows = session.query_rows(&catalog.query(names)?, &[])?;
+    ensure!(
+        rows.len() == 1 && rows[0].i64(1)? == i64::try_from(names.len())?,
+        "configuration repair storage metadata is incomplete"
+    );
+    Ok(())
+}
+
+pub(super) fn repair_catalog_visibility_sql() -> &'static str {
+    catalog::visibility_sql()
+}
+
 pub(super) fn repair_empty_extension_guard(sql: &mut String, offset: i64) {
     layout::assert_row_state(sql, Some(offset));
 }
@@ -671,6 +694,8 @@ fn render_mode(
         // A status-100 preparation must have no unpublished physical NG
         // tables or unrelated relations; this check precedes any DDL.
         sql.push_str(&super::repair::settled_core_census_guard()?);
+        sql.push_str(&super::repair::lock_core_tables_sql()?);
+        sql.push_str(&super::repair::core_catalog_guard_sql()?);
     }
     // Existing core seed targets have a different mutation contract from
     // generated relations. Lock and prove their empty preimage before DDL.
@@ -912,7 +937,28 @@ mod tests {
             MOBILE_VERSIONS, configuration_rows::PREPUBLICATION_SUFFIX,
         };
         let (first, options, _scratch) = fixture();
-        let mut raw = first.source.clone();
+        let mut base = first.source.clone();
+        let schema =
+            include_bytes!("../../../../docs/apply/evidence/native-create-8.3.27/DBSchema.txt");
+        let names =
+            include_bytes!("../../../../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
+        base.published_schema = schema.to_vec();
+        assert_eq!(base.schema_storage.len(), 1);
+        base.schema_storage[0].current_schema = schema.to_vec();
+        let registry = base
+            .params
+            .iter_mut()
+            .find(|r| {
+                r.name
+                    .eq_ignore_ascii_case(ibcmd_restructure::service_cache::DB_NAMES)
+            })
+            .unwrap();
+        registry.bytes = ibcmd_restructure::names::deflate(names).unwrap();
+        registry.data_size = registry.bytes.len() as u64;
+        let now = StoredTimestamp::SqlServer("4026-12-02T00:00:00".into());
+        let native_preparation =
+            portable::plan_first(&base, &BootstrapOptions::default(), &now).unwrap();
+        let mut raw = base.clone();
         raw.active = raw
             .staged
             .iter()
@@ -922,8 +968,7 @@ mod tests {
                 r
             })
             .collect();
-        let mut mobile = first
-            .publication
+        let mut mobile = native_preparation
             .output()
             .files
             .iter()
@@ -934,8 +979,7 @@ mod tests {
         raw.files.push(mobile.clone());
         let (projected, pending) = project_resume(&raw).unwrap();
         assert!(pending.is_some());
-        assert_eq!(*projected, first.source);
-        let now = StoredTimestamp::SqlServer("4026-12-02T00:00:00".into());
+        assert_eq!(*projected, base);
         let planned = portable::plan_first(&projected, &BootstrapOptions::default(), &now).unwrap();
         let script = render(&raw, &planned, &options, first.offset, &first.layout).unwrap();
         let guard = script
