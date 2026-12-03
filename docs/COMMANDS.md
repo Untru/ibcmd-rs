@@ -607,10 +607,11 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
   `import files` и `config load`; применения основной конфигурации
   с `--sqlcmd`; сохранения `--extension`;
   общие `--pid`, `--remote`;
-- применение и загрузка расширений файловых баз (`--db-path`);
-  частичная загрузка `import files` из файловой базы на Windows;
-  СУБД кроме `MSSQLServer` и `PostgreSQL` (у PostgreSQL поддержаны
-  `config export`, `config import` и `config load`).
+- применение и загрузка расширений файловых баз (`--db-path`),
+  неподтверждённые сценарии реструктуризации и частичной загрузки;
+  СУБД кроме `MSSQLServer` и `PostgreSQL`. У PostgreSQL свои маршруты
+  create/export/import/load/save, измеренные `import files` и `apply`;
+  оставшаяся область приёмки отражена в реестре #817 выше.
 
 ### Вывод и коды возврата
 

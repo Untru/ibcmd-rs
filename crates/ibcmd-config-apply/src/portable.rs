@@ -16,12 +16,12 @@ pub(crate) use structural::StructuralFacts;
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure::initial::{
     InitialDateTime, InitialTableRows, validate_existing_initial_tables, validate_initial_tables,
 };
-use ibcmd_restructure::service_cache::configuration_rows;
+use ibcmd_restructure::service_cache::{self as protocol, configuration_rows};
 use ibcmd_restructure_engine::restructure::{
     bootstrap::{self, BootstrapInput, BootstrapOptions, ServiceRow},
     schema::PhysicalTable,
@@ -230,6 +230,64 @@ pub fn plan_first(
         warnings: Vec::new(),
         structural: None,
     })
+}
+
+/// The backend has independently established under its publication custody
+/// that ConfigCAS, ConfigCASSave and all extension registry/restructure
+/// tables are empty, and will recheck that preimage before mutation. Only
+/// this entry point can mark that an empty CAS collection has been checked.
+pub(crate) fn plan_first_with_empty_extension_store(
+    source: &ConfigurationSnapshot,
+    options: &BootstrapOptions,
+    now: &StoredTimestamp,
+    database_year_offset: i64,
+) -> Result<PublicationPlan> {
+    let mut plan = plan_first(source, options, now)?;
+    // Native's physical publication path performs the empty CAS sweep. A
+    // mere name reservation / descriptor-only stage does not trigger it.
+    if !plan.created_tables.is_empty() || !plan.existing_initial_rows.is_empty() {
+        let logical = match now {
+            StoredTimestamp::File(bytes) => {
+                ensure!(
+                    database_year_offset == 0,
+                    "File clock has a SQL year offset"
+                );
+                InitialDateTime::from_bcd(*bytes)?
+            }
+            StoredTimestamp::PostgreSql(text) => {
+                ensure!(
+                    database_year_offset == 0,
+                    "PostgreSQL clock has a SQL Server year offset"
+                );
+                InitialDateTime::from_sql_clock(text)?
+            }
+            StoredTimestamp::SqlServer(text) => InitialDateTime::from_sql_clock(text)?
+                .with_year_offset(
+                    database_year_offset
+                        .checked_neg()
+                        .context("invalid publication year offset")?,
+                )?,
+        };
+        let mut marker = vec![protocol::EXTENSION_GC_CLOCK_TAG];
+        marker.extend(logical.native_local_ticks()?.to_le_bytes());
+        let logical_text = logical.sql_text().replace(['-', 'T', ':'], "");
+        let services = [
+            ServiceRow {
+                name: protocol::CAS_GC_INFO.into(),
+                bytes: format!("\u{feff}{{0,{logical_text}}}").into_bytes(),
+            },
+            ServiceRow {
+                name: protocol::EXTENSION_GC_MARKER.into(),
+                bytes: marker,
+            },
+        ];
+        merge_services(&mut plan.output.files, &services, now)?;
+        plan.output.validate()?;
+        plan.output.fingerprint()?;
+    }
+    plan.preserved_platform_state
+        .retain(|entry| *entry != protocol::GC_STATE_UNPROVEN);
+    Ok(plan)
 }
 
 fn same_backend(left: &StoredTimestamp, right: &StoredTimestamp) -> bool {

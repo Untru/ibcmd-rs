@@ -390,6 +390,18 @@ pub(super) fn require_initial_extensions(connection: &mut PgConnection) -> Resul
     Ok(())
 }
 
+/// Additional native CAS sweep preimages; the normal initial-extension
+/// admission above already checks both CAS stores and both registries.
+pub(super) fn require_empty_gc_restructure(connection: &mut PgConnection) -> Result<()> {
+    for table in ["_extensionsrestruct", "_extensionsrestructngs"] {
+        ensure!(
+            row_count(connection, table)? == 0,
+            "first PostgreSQL CAS collection found existing extension restructure state in {table}"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn row_count(connection: &mut PgConnection, table: &str) -> Result<u64> {
     let mut count = None;
     query_on(

@@ -66,13 +66,14 @@ pub(super) fn plan(
         }
         _ => BootstrapProfile::Platform83,
     };
-    let publication = portable::plan_first(
+    let publication = portable::plan_first_with_empty_extension_store(
         &source,
         &BootstrapOptions {
             profile,
             ..Default::default()
         },
         &now,
+        offset_value,
     )?;
     publication.require_no_structural_operations()?;
     let layout = layout::Layout::read(

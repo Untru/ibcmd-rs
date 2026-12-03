@@ -148,6 +148,9 @@ fn attempt(
         return Ok(Attempt::Complete(report));
     }
     physical::require_initial_extensions(transaction.connection())?;
+    if first {
+        physical::require_empty_gc_restructure(transaction.connection())?;
+    }
     physical::require_core_layout(transaction.connection())?;
     let preserved = physical::preserved(transaction.connection(), &discovered)?;
     let context = PhysicalContext::read(
@@ -167,7 +170,12 @@ fn attempt(
     } else {
         let clock = clock(transaction.connection())?;
         if first {
-            portable::plan_first(transaction.snapshot(), &options.bootstrap, &clock)?
+            portable::plan_first_with_empty_extension_store(
+                transaction.snapshot(),
+                &options.bootstrap,
+                &clock,
+                0,
+            )?
         } else {
             let (source, connection) = transaction.snapshot_connection();
             let facts = context

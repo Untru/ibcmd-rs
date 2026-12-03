@@ -1368,7 +1368,7 @@ pub fn plan_with_clock(
         "Params .ui licensing records",
         "Params.ibparams.inf and locale.inf instance identities",
         "_DbCopiesInfoBaseUse platform host descriptions",
-        "Files ConfigCAS/extension GC timestamp bookkeeping is not generated",
+        protocol::GC_STATE_UNPROVEN,
     ];
     if has_help_assets {
         if let Some(indexes) = resources::plan_initial_help_search(

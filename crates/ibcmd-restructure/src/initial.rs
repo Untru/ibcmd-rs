@@ -209,6 +209,26 @@ impl InitialDateTime {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
     }
 
+    /// Native cache marker calendar, in 1/10,000 second ticks from
+    /// 0001-01-01 in the logical (unshifted) local calendar.
+    pub fn native_local_ticks(self) -> Result<u64> {
+        ensure!(self.is_valid(), "invalid local cache marker calendar");
+        let [year, month, day, hour, minute, second] = self.0;
+        let previous = u64::from(year - 1);
+        let days_before_month = [0u64, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let days = 365 * previous + previous / 4 - previous / 100
+            + previous / 400
+            + days_before_month[usize::from(month - 1)]
+            + u64::from(leap && month > 2)
+            + u64::from(day - 1);
+        Ok(
+            (days * 86_400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second))
+                * 10_000,
+        )
+    }
+
     pub fn with_year_offset(self, offset: i64) -> Result<Self> {
         let mut parts = self.0;
         let year = i64::from(parts[0])
@@ -868,6 +888,45 @@ mod tests {
         assert!(InitialDateTime::from_sql_clock("2026-02-29T12:30:00").is_err());
         assert!(InitialDateTime::from_sql_clock("2026-02-28T12:30:00.000001 AD").is_err());
         assert!(InitialDateTime::from_bcd([0x20, 0x2a, 0x12, 0x02, 0x12, 0x30, 0x00]).is_err());
+    }
+
+    #[test]
+    fn native_local_marker_calendar_matches_the_measured_bytes() {
+        let time = InitialDateTime::new([2026, 12, 3, 11, 43, 15]).unwrap();
+        assert_eq!(time.native_local_ticks().unwrap(), 639318949950000);
+        assert_eq!(
+            time.native_local_ticks().unwrap().to_le_bytes(),
+            [0x30, 0xf2, 0xe8, 0x0a, 0x75, 0x45, 0x02, 0x00]
+        );
+        assert_eq!(
+            InitialDateTime::new([1, 1, 1, 0, 0, 0])
+                .unwrap()
+                .native_local_ticks()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            InitialDateTime::new([2000, 3, 1, 0, 0, 0])
+                .unwrap()
+                .native_local_ticks()
+                .unwrap()
+                - InitialDateTime::new([2000, 2, 28, 0, 0, 0])
+                    .unwrap()
+                    .native_local_ticks()
+                    .unwrap(),
+            2 * 86400 * 10000
+        );
+        assert_eq!(
+            InitialDateTime::new([1900, 3, 1, 0, 0, 0])
+                .unwrap()
+                .native_local_ticks()
+                .unwrap()
+                - InitialDateTime::new([1900, 2, 28, 0, 0, 0])
+                    .unwrap()
+                    .native_local_ticks()
+                    .unwrap(),
+            86400 * 10000
+        );
     }
 
     #[test]

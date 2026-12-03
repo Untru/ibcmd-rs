@@ -34,6 +34,12 @@ pub const DB_NAMES_EXTENSION_PREFIX: &str = "DBNames-Ext-";
 pub const SI_VERSIONS: &str = "siVersions";
 pub const SI_SUFFIX: &str = ".si";
 pub const MOBILE_VERSIONS: &str = "MobileVersions.dat";
+/// First-publication empty-extension CAS maintenance records in Files.
+pub const CAS_GC_INFO: &str = "CAS_GC_Info";
+pub const EXTENSION_GC_MARKER: &str = "extd_props_cached/gc.mrk";
+pub const EXTENSION_GC_CLOCK_TAG: u8 = 0x11;
+pub const GC_STATE_UNPROVEN: &str =
+    "Files ConfigCAS/extension GC timestamp bookkeeping is not generated";
 
 /// Native initial publication rebuilds the help-search files on the long
 /// path, or when a help body changes. This is a rebuild trigger, not a limit

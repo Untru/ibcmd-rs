@@ -162,6 +162,123 @@ fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
 }
 
 #[test]
+fn first_file_apply_writes_gc_markers_only_for_the_native_physical_publication_path() {
+    use ibcmd_filedb::FileDb;
+    for (profile, empty) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        for (kind, collection, name, physical) in [
+            ("", "", "", false),
+            (
+                "ExternalDataSource",
+                "ExternalDataSources",
+                "CovTemplate",
+                true,
+            ),
+            ("WebSocketClient", "WebSocketClients", "CovTemplate", false),
+            (
+                "WebSocketClient",
+                "WebSocketClients",
+                "CovPredefined_true",
+                true,
+            ),
+        ] {
+            let scratch = scratch("initial-cas-gc");
+            let source = scratch.join("source");
+            fs::create_dir_all(source.join("Languages")).unwrap();
+            let fixture = fixtures().join(empty);
+            let mut root = fs::read_to_string(fixture.join("Configuration.xml")).unwrap();
+            if !kind.is_empty() {
+                assert_eq!(root.matches("</ChildObjects>").count(), 1);
+                root = root.replace(
+                    "</ChildObjects>",
+                    &format!("<{kind}>{name}</{kind}></ChildObjects>"),
+                );
+                fs::create_dir_all(source.join(collection)).unwrap();
+                let descriptor = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/1c-fixtures/coverage/{profile}/combined/native/{collection}/{name}.xml"));
+                fs::copy(descriptor, source.join(format!("{collection}/{name}.xml"))).unwrap();
+            }
+            fs::write(source.join("Configuration.xml"), root).unwrap();
+            fs::copy(
+                fixture.join("Languages/Русский.xml"),
+                source.join("Languages/Русский.xml"),
+            )
+            .unwrap();
+            let db = scratch.join("db");
+            let platform = format!("--platform={profile}");
+            let import = format!("--import={}", source.display());
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                db_path(&db),
+                platform.clone().into(),
+                "--create-database".into(),
+                "--locale=ru_RU".into(),
+                import.into(),
+                "--apply".into(),
+                "--force".into(),
+            ]));
+            let mut reader = FileDb::open(&db).unwrap();
+            let rows = reader.config_rows("FILES").unwrap();
+            let cas = rows
+                .iter()
+                .find(|row| row.file_name.eq_ignore_ascii_case("CAS_GC_Info"));
+            let extd = rows.iter().find(|row| {
+                row.file_name
+                    .eq_ignore_ascii_case("extd_props_cached/gc.mrk")
+            });
+            assert_eq!(
+                cas.is_some(),
+                physical,
+                "{profile}/{kind}/{name}: CAS marker"
+            );
+            assert_eq!(
+                extd.is_some(),
+                physical,
+                "{profile}/{kind}/{name}: cached extension marker"
+            );
+            if let (Some(cas), Some(extd)) = (cas, extd) {
+                assert_eq!(cas.creation, cas.modified);
+                assert_eq!(cas.modified, extd.modified);
+                assert_eq!(extd.creation, extd.modified);
+                assert_eq!(cas.attributes, 0);
+                assert_eq!(extd.attributes, 0);
+                assert_eq!(cas.part_no, 0);
+                assert_eq!(extd.part_no, 0);
+                assert_eq!(cas.binary.len(), 21);
+                assert_eq!(extd.binary.len(), 9);
+                let clock = cas
+                    .modified
+                    .0
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                assert_eq!(cas.binary, format!("\u{feff}{{0,{clock}}}").as_bytes());
+                assert_eq!(extd.binary[0], 0x11);
+                let ticks = ibcmd_restructure::initial::InitialDateTime::from_bcd(cas.modified.0)
+                    .unwrap()
+                    .native_local_ticks()
+                    .unwrap();
+                assert_eq!(&extd.binary[1..], &ticks.to_le_bytes());
+            }
+            drop(reader);
+            let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(&db),
+                platform.into(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ]));
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn create_import_or_load_and_apply_use_the_own_file_executor() {
     for (platform, fixture) in [
         ("8.3.27.2214", "empty-xml-8.3.27"),

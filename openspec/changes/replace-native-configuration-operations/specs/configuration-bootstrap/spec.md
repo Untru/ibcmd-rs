@@ -1,5 +1,29 @@
 ## ADDED Requirements
 
+### Requirement: Bookkeep the verified empty extension-store collection
+
+When a first main configuration creates physical relations or seeds existing
+core records, the own executor SHALL publish the native empty CAS collection
+and extension cached-properties markers in Files. It SHALL first establish
+empty ConfigCAS/ConfigCASSave and extension registry/restructure preimages
+under its backend publication custody. The marker payload clocks SHALL use
+the logical local calendar while physical row timestamps use the backend's
+calendar, including the verified SQL Server year offset. The markers SHALL
+participate in the same atomic publication and exact recovery preimages.
+No extension content or opaque platform identities are copied or fabricated.
+
+#### Scenario: Physical first publication into an empty extension store
+
+- **GIVEN** all represented extension CAS, registry and restructure state is empty
+- **WHEN** first publication creates application relations or seeds an existing core relation
+- **THEN** the two marker rows match the native wire calendar and both carry the bound publication timestamps
+- **AND** repeat application does not rewrite them
+
+#### Scenario: Descriptor-only first publication
+
+- **WHEN** no relation is created and no existing core record is seeded
+- **THEN** no empty CAS collection marker is generated
+
 ### Requirement: External-source first-publication Files registry
 
 The shared first-configuration plan SHALL derive every external-source
