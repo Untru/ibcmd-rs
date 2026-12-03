@@ -268,6 +268,13 @@ impl<'c> LockedSnapshot<'c> {
                     == Some(TransactionStatus::InTransaction),
             "PostgreSQL did not begin the apply transaction"
         );
+        // This setting does not bypass row-level protection: PostgreSQL
+        // refuses a query that would silently return a filtered row set.
+        // Establish it before the first snapshot query for every publication,
+        // settled repair, and retained-generation proof.
+        rollback
+            .connection
+            .query("SET LOCAL row_security = off", &mut |_| Ok(()))?;
         // Lock before the first SELECT, so the serializable MVCC snapshot is
         // taken only after all input tables are protected. NOWAIT reports a
         // conflicting session instead of blocking cancellation behind its lock.
@@ -312,7 +319,7 @@ impl<'c> LockedSnapshot<'c> {
         let mut current_inventory = BTreeSet::new();
         query_on(
             rollback.connection,
-            "SELECT c.relname::text, (c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)), (c.relkind IN ('r','p','f','v','m')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'",
+            "SELECT c.relname::text, (c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)), (c.relkind IN ('r','p','f','v','m')), (c.relrowsecurity OR c.relforcerowsecurity) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'",
             &[],
             &mut |mut row| {
                 let name = row.take_text(0)?;
@@ -323,6 +330,10 @@ impl<'c> LockedSnapshot<'c> {
                     ensure!(
                         row.i64(1)? == 1,
                         "PostgreSQL apply lock set contains a non-plain table {name:?}"
+                    );
+                    ensure!(
+                        row.i64(3)? == 0,
+                        "PostgreSQL locked table has unclassified row-level security {name:?}"
                     );
                     seen.insert(name);
                 }
@@ -337,7 +348,7 @@ impl<'c> LockedSnapshot<'c> {
             let mut definitions = Vec::new();
             query_on(
                 rollback.connection,
-                "SELECT c.relname::text,n.nspname::text,(c.relkind='r' AND NOT EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass($1)",
+                "SELECT c.relname::text,n.nspname::text,(c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass($1)",
                 &[crate::sql::SqlParam::Text(&relation.quoted()?)],
                 &mut |mut row| {
                     definitions.push((row.take_text(0)?, row.take_text(1)?, row.i64(2)?));
