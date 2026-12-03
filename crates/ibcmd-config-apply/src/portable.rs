@@ -7,7 +7,7 @@
 mod check;
 pub use check::check_change;
 mod change;
-mod display;
+pub(crate) mod display;
 pub(crate) mod help_props;
 pub(crate) mod help_search;
 mod structural;

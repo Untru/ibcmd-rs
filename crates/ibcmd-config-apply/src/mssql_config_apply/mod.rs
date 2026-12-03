@@ -67,6 +67,11 @@ use sqlgen::{
     special_params_source, staged_source,
 };
 
+enum LimitedExistingScope {
+    Catalog(existing_catalog::ExistingCatalog),
+    Help(Box<crate::apply_check::Verdict>),
+}
+
 /// How the apply learns that nobody else is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1040,7 +1045,12 @@ pub fn plan_with_gate(
     if limited_existing {
         options
             .platform_profile
-            .require_existing_catalog_apply_supported()?;
+            .require_existing_catalog_apply_supported()
+            .or_else(|_| {
+                options
+                    .platform_profile
+                    .require_existing_help_apply_supported()
+            })?;
     }
     let replaced = read_row_metas(
         client,
@@ -1399,16 +1409,29 @@ pub fn plan_with_gate(
                         "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ExtensionsInfo', N'U') IS NULL THEN 0 ELSE (SELECT COUNT_BIG(*) FROM {db}.dbo._ExtensionsInfo) END"
                     )
                 )? == 0,
-            "exact 1529 existing Catalog apply has unmeasured registrations, removals, new objects, dynamic state or extensions"
+            "exact 1529 existing apply has unmeasured registrations, removals, new objects, dynamic state or extensions"
         );
         let check = crate::apply_check::check_staged(
             sql,
             database,
             xml_version_of(options.platform_profile),
         )?;
-        Some(existing_catalog::admit(
-            &check, &staged, &active, &consumed,
-        )?)
+        let catalog = options
+            .platform_profile
+            .require_existing_catalog_apply_supported()
+            .and_then(|()| existing_catalog::admit(&check, &staged, &active, &consumed));
+        match catalog {
+            Ok(scope) => Some(LimitedExistingScope::Catalog(scope)),
+            Err(catalog_error) => {
+                options
+                    .platform_profile
+                    .require_existing_help_apply_supported()
+                    .with_context(|| {
+                        format!("existing Catalog admission refused: {catalog_error:#}")
+                    })?;
+                Some(LimitedExistingScope::Help(Box::new(check)))
+            }
+        }
     } else {
         None
     };
@@ -1444,15 +1467,17 @@ pub fn plan_with_gate(
     // A gate that lets a restructuring through hands over the structure work: T-SQL for this
     // transaction and the cache rows it makes stale (docs/apply/own-apply.md, "Restructuring").
     let structure = structural_gate.take_structure();
-    if let Some(scope) = limited_scope {
+    if let Some(scope) = &limited_scope {
         anyhow::ensure!(
             match scope {
-                existing_catalog::ExistingCatalog::Comment => structure.is_none(),
-                existing_catalog::ExistingCatalog::AddOwnAttributes =>
-                    structure.as_ref().is_some_and(|phase| phase.name_allocation
-                        == crate::restructure::plan::NameAllocation::Platform85_1529),
+                LimitedExistingScope::Catalog(existing_catalog::ExistingCatalog::Comment)
+                | LimitedExistingScope::Help(_) => structure.is_none(),
+                LimitedExistingScope::Catalog(
+                    existing_catalog::ExistingCatalog::AddOwnAttributes,
+                ) => structure.as_ref().is_some_and(|phase| phase.name_allocation
+                    == crate::restructure::plan::NameAllocation::Platform85_1529),
             },
-            "exact 1529 existing Catalog admission does not match the planned structural publication"
+            "exact 1529 existing admission does not match the planned structural publication"
         );
     }
     // The catalogs and documents the structure phase creates (S1-F): the phase answers for the objects and
@@ -1597,9 +1622,21 @@ pub fn plan_with_gate(
             &staged_versions,
             profile,
             &mut params_rewrites,
+            match &limited_scope {
+                Some(LimitedExistingScope::Help(check)) => Some(existing_help::ScopedAdmission {
+                    check,
+                    staged: &staged,
+                    active: &active,
+                }),
+                _ => None,
+            },
         )
         .context("plan existing Help service publication")?
     } else {
+        anyhow::ensure!(
+            !matches!(limited_scope, Some(LimitedExistingScope::Help(_))),
+            "exact 1529 Help admission requires ordinary exclusive publication"
+        );
         existing_help::HelpPublication::default()
     };
 

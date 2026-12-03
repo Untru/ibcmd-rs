@@ -118,7 +118,7 @@ fn compare(before: &Brace, after: &Brace, changed: &mut BTreeMap<String, Pairs>)
 
 /// No fixed note/report limit is used for admission. Every changed owner
 /// is individually proved against its raw descriptor.
-pub(super) fn admit(
+pub(crate) fn admit(
     source: &ConfigurationSnapshot,
     verdict: &Verdict,
 ) -> Result<Option<Vec<SynonymChange>>> {

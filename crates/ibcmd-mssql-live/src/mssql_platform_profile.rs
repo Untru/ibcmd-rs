@@ -29,6 +29,8 @@ pub const CAPABILITY_CONFIG_APPLY_INITIAL: &str = "mssql.config.apply.initial";
 /// The exact-build, existing-Catalog Comment and additive own-field transition.
 /// This does not imply the general exclusive configuration-apply capability.
 pub const CAPABILITY_CONFIG_APPLY_EXISTING_CATALOG: &str = "mssql.config.apply.existing-catalog";
+/// Measured retained Catalog/Document Help and owner display publication.
+pub const CAPABILITY_CONFIG_APPLY_EXISTING_HELP: &str = "mssql.config.apply.existing-help";
 /// The dynamic (online) `config apply` of the drop-in (`--dynamic=force`): a small delta stage
 /// published as a generation while sessions are connected, with the writes the platform's own
 /// `force` makes besides (`docs/apply/dropin-dynamic.md`).
@@ -117,6 +119,10 @@ impl MssqlNativePlatformProfile {
 
     pub fn require_existing_catalog_apply_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_CATALOG)
+    }
+
+    pub fn require_existing_help_apply_supported(self) -> Result<()> {
+        self.require_capability(CAPABILITY_CONFIG_APPLY_EXISTING_HELP)
     }
 
     /// The dynamic apply requires that its generation, its change registrations and
@@ -1823,6 +1829,17 @@ esac
         initial.require_initial_config_apply_supported().unwrap();
         assert!(initial.require_config_apply_supported().is_err());
         initial.require_existing_catalog_apply_supported().unwrap();
+        initial.require_existing_help_apply_supported().unwrap();
+        assert!(
+            MssqlNativePlatformProfile::Platform8_5_1_1150
+                .require_existing_help_apply_supported()
+                .is_err()
+        );
+        assert!(
+            MssqlNativePlatformProfile::Platform8_3_27_2214
+                .require_existing_help_apply_supported()
+                .is_err()
+        );
         assert!(
             MssqlNativePlatformProfile::Platform8_5_1_1150
                 .require_existing_catalog_apply_supported()

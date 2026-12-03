@@ -2,9 +2,10 @@
 //! Fetch only descriptor and Help preimages plus the exact service streams;
 //! the exclusive executor compares them under its existing table locks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::families::assets::validate_help_plaintext;
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{HELP_SEARCH_FILE_PREFIXES, SI_VERSIONS, configuration_rows, rows},
@@ -13,13 +14,14 @@ use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 use uuid::Uuid;
 
 use super::{
-    model::{RowName, classify_name, hex_upper},
+    model::{RowMeta, RowName, classify_name, hex_upper},
     si,
     sqlgen::{LogicalServiceRewrite, LogicalServiceTable, ParamsRewrite},
     versions::{VersionsRow, parse_versions_plain},
 };
 use crate::{
-    portable::{help_props, help_search},
+    apply_check::{ObjectOp, Verdict},
+    portable::{display, help_props, help_search},
     snapshot::{
         ConfigurationSnapshot, StoredRow, logical_stored_row,
         mssql::{SelectedTable, guard_named_rows, read_named_rows},
@@ -32,6 +34,157 @@ use sha2::{Digest, Sha256};
 pub(super) struct HelpPublication {
     pub(super) guard: String,
     pub(super) rewrites: Vec<LogicalServiceRewrite>,
+}
+
+/// Only the exact-build capability uses this additional proof. The ordinary
+/// stage inventory is bound again by the executor's existing fingerprint CAS;
+/// the selected physical inputs below have their own complete per-part CAS.
+pub(super) struct ScopedAdmission<'a> {
+    pub(super) check: &'a Verdict,
+    pub(super) staged: &'a [RowMeta],
+    pub(super) active: &'a HashMap<(String, i32), RowMeta>,
+}
+
+fn admit_inventory(
+    scope: &ScopedAdmission<'_>,
+    assets: &BTreeSet<String>,
+    old_versions: &VersionsRow,
+    new_versions: &VersionsRow,
+) -> Result<BTreeSet<String>> {
+    let check = scope.check;
+    ensure!(
+        !check.needs_restructuring
+            && check.is_conclusive()
+            && check.stats.unreadable == 0
+            && check.stats.body_files_not_compared == 0
+            && check.stats.format_upgrades == 0
+            && check.stats.added_files == 0
+            && check.stats.removed_files == 0,
+        "existing Help requires a conclusive in-place comparison"
+    );
+    let staged_names: BTreeSet<_> = scope
+        .staged
+        .iter()
+        .map(|r| r.name.to_ascii_lowercase())
+        .collect();
+    let owner_assets: BTreeMap<_, _> = assets
+        .iter()
+        .filter_map(|asset| {
+            if let RowName::Body { owner, .. } = classify_name(asset) {
+                Some((owner, asset.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ensure!(
+        owner_assets.len() == assets.len(),
+        "ambiguous typed owner Help assets"
+    );
+    let old: BTreeMap<_, _> = old_versions
+        .entries
+        .iter()
+        .map(|(name, version)| (name.to_ascii_lowercase(), version))
+        .collect();
+    let new: BTreeMap<_, _> = new_versions
+        .entries
+        .iter()
+        .map(|(name, version)| (name.to_ascii_lowercase(), version))
+        .collect();
+    ensure!(
+        old.len() == old_versions.entries.len()
+            && new.len() == new_versions.entries.len()
+            && old.keys().eq(new.keys())
+            && old.iter().all(
+                |(name, version)| new.get(name) == Some(version) || staged_names.contains(name)
+            ),
+        "existing Help versions change outside the retained stage inventory"
+    );
+    let mut raw_descriptors = BTreeSet::new();
+    let mut staged_assets = BTreeSet::new();
+    let mut changed_assets = BTreeSet::new();
+    for row in scope.staged {
+        let name = row.name.to_ascii_lowercase();
+        let prior = scope
+            .active
+            .get(&row.key())
+            .context("existing Help stage has no physical preimage")?;
+        ensure!(
+            prior.attributes == row.attributes,
+            "existing Help stage changes row attributes"
+        );
+        let changed = prior.sha256 != row.sha256 || prior.data_size != row.data_size;
+        match classify_name(&name) {
+            RowName::Service(_) => ensure!(
+                !changed || name == configuration_rows::VERSIONS,
+                "existing Help changes a configuration service row"
+            ),
+            RowName::Descriptor(id) => {
+                let asset = owner_assets
+                    .get(id)
+                    .context("staged descriptor has no typed Catalog/Document Help route")?;
+                ensure!(
+                    staged_names.contains(*asset),
+                    "staged Help owner has no paired body"
+                );
+                if changed {
+                    raw_descriptors.insert(name);
+                }
+            }
+            RowName::Body { owner, .. } if assets.contains(&name) => {
+                ensure!(
+                    staged_names.contains(owner)
+                        && old.contains_key(&name)
+                        && new.contains_key(&name),
+                    "staged Help body has no retained paired owner"
+                );
+                if changed {
+                    changed_assets.insert(name.clone());
+                }
+                staged_assets.insert(name);
+            }
+            _ => anyhow::bail!("unmeasured row in existing Help stage: {}", row.name),
+        }
+    }
+    let checked: BTreeSet<_> = check
+        .objects
+        .iter()
+        .filter(|object| object.changes != 0)
+        .map(|object| {
+            ensure!(
+                object.op == ObjectOp::Changed && object.class.is_none(),
+                "existing Help owner requires restructuring"
+            );
+            Ok(object.file_name.to_ascii_lowercase())
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        checked == raw_descriptors && (!changed_assets.is_empty() || !raw_descriptors.is_empty()),
+        "existing Help stage has no measured owner/body change or an unproved descriptor"
+    );
+    Ok(staged_assets)
+}
+
+fn admit_scope(
+    scope: &ScopedAdmission<'_>,
+    source: &ConfigurationSnapshot,
+    assets: &BTreeSet<String>,
+    old_versions: &VersionsRow,
+    new_versions: &VersionsRow,
+) -> Result<()> {
+    let staged_assets = admit_inventory(scope, assets, old_versions, new_versions)?;
+    for name in staged_assets {
+        for (table, physical) in [("Config", &source.active), ("ConfigSave", &source.staged)] {
+            let packed =
+                logical_stored_row(table, physical, &name)?.context("paired Help body missing")?;
+            validate_help_plaintext(&inflate_complete_row(&packed)?)?;
+        }
+    }
+    ensure!(
+        display::admit(source, scope.check)?.is_some(),
+        "existing Help owner changed outside the measured display header"
+    );
+    Ok(())
 }
 
 fn descriptor_names(active: &VersionsRow, staged: &VersionsRow) -> Result<BTreeSet<String>> {
@@ -143,6 +296,7 @@ pub(super) fn plan(
     staged_versions: &VersionsRow,
     profile: BootstrapProfile,
     params_rewrites: &mut Vec<ParamsRewrite>,
+    scope: Option<ScopedAdmission<'_>>,
 ) -> Result<HelpPublication> {
     let mut selected = descriptor_names(active_versions, staged_versions)?;
     let mut active = read_named_rows(client, database, SelectedTable::Config, &selected)?;
@@ -160,7 +314,11 @@ pub(super) fn plan(
     }
     let selected_files = help_search::master_file_names(&active, profile)?;
     let files = read_named_rows(client, database, SelectedTable::Files, &selected_files)?;
-    let mut assets = help_props::asset_names(&effective(&active, &staged))?;
+    let typed_assets = help_props::asset_names(&effective(&active, &staged))?
+        .into_iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut assets = typed_assets.clone();
     let refresh_help_props = !assets.is_empty();
     if master_has_documents(&files)? {
         assets.extend(help_search::asset_names(&active)?);
@@ -205,6 +363,15 @@ pub(super) fn plan(
         published_schema: vec![],
         schema_storage: vec![],
     };
+    if let Some(scope) = scope {
+        admit_scope(
+            &scope,
+            &snapshot,
+            &typed_assets,
+            active_versions,
+            staged_versions,
+        )?;
+    }
     let mut logical_params = BTreeMap::new();
     for rewrite in params_rewrites.iter() {
         logical_params.insert(rewrite.file_name.to_ascii_lowercase(), &rewrite.new_bytes);
@@ -266,4 +433,85 @@ pub(super) fn plan(
         )?);
     }
     Ok(publication)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apply_check::ObjectChange;
+
+    fn row(name: &str) -> RowMeta {
+        RowMeta {
+            name: name.into(),
+            part: 0,
+            attributes: 0,
+            data_size: 10,
+            byte_len: 10,
+            creation: String::new(),
+            modified: String::new(),
+            sha256: "old".into(),
+        }
+    }
+
+    #[test]
+    fn exact_help_admission_binds_retained_typed_owner_body_and_version_delta() {
+        let owner = Uuid::from_u128(10).to_string();
+        let asset = format!("{owner}.1");
+        let unrelated = Uuid::from_u128(20).to_string();
+        let assets = BTreeSet::from([asset.clone()]);
+        let old = VersionsRow {
+            generation: Uuid::from_u128(29),
+            count: 3,
+            entries: [&owner, &asset, &unrelated]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), Uuid::from_u128(30 + i as u128)))
+                .collect(),
+        };
+        let mut new = old.clone();
+        new.entries[1].1 = Uuid::from_u128(40);
+        let mut staged = vec![row(&owner), row(&asset)];
+        let active: HashMap<_, _> = staged.iter().map(|r| (r.key(), r.clone())).collect();
+        let check = Verdict::new("rows");
+        staged[1].sha256 = "new".into();
+        let admit = |check: &Verdict, staged: &[RowMeta], new: &VersionsRow| {
+            admit_inventory(
+                &ScopedAdmission {
+                    check,
+                    staged,
+                    active: &active,
+                },
+                &assets,
+                &old,
+                new,
+            )
+        };
+        assert_eq!(admit(&check, &staged, &new).unwrap(), assets);
+        // A body without its paired owner, a foreign body, an unrelated
+        // version delta, and a changed descriptor without a verdict all fail.
+        assert!(admit(&check, &staged[1..], &new).is_err());
+        let mut bad = staged.clone();
+        bad[1].name = format!("{owner}.0");
+        assert!(admit(&check, &bad, &new).is_err());
+        let mut bad = new.clone();
+        bad.entries[2].1 = Uuid::from_u128(41);
+        assert!(admit(&check, &staged, &bad).is_err());
+        let mut display = staged.clone();
+        display[0].sha256 = "new".into();
+        display[1].sha256 = "old".into();
+        assert!(admit(&check, &display, &new).is_err());
+        let mut display_check = check.clone();
+        display_check.objects.push(ObjectChange {
+            object: "typed owner".into(),
+            id: owner.clone(),
+            file_name: owner,
+            kind: ibcmd_restructure::service_cache::CATALOG_KIND.into(),
+            op: ObjectOp::Changed,
+            class: None,
+            changes: 1,
+        });
+        assert_eq!(admit(&display_check, &display, &new).unwrap(), assets);
+        display_check.incomplete = true;
+        assert!(admit(&display_check, &display, &new).is_err());
+    }
 }
