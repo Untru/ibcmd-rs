@@ -202,6 +202,18 @@ impl ConfigurationVersions {
 
 pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
     let tree = parse_row(bytes).context("configuration versions")?;
+    let (count, generation, pairs) = versions_layout(&tree)?;
+    ensure!(
+        count == pairs.len() / 2 + 1,
+        "configuration versions pair count differs from its payload"
+    );
+    Ok(ConfigurationVersions {
+        generation: uuid(generation, "configuration generation")?,
+        entries: versions_entries(pairs)?,
+    })
+}
+
+fn versions_layout(tree: &Brace) -> Result<(usize, &Brace, &[Brace])> {
     let [tag, count, header, generation, pairs @ ..] = tree
         .as_list()
         .context("configuration versions is not a list")?
@@ -220,11 +232,10 @@ pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
         pairs.len().is_multiple_of(2),
         "configuration versions ends inside a pair"
     );
-    ensure!(
-        number::<usize>(count, "versions pair count")? == pairs.len() / 2 + 1,
-        "configuration versions pair count differs from its payload"
-    );
-    let generation = uuid(generation, "configuration generation")?;
+    Ok((number(count, "versions pair count")?, generation, pairs))
+}
+
+fn versions_entries(pairs: &[Brace]) -> Result<BTreeMap<String, String>> {
     let mut entries = BTreeMap::new();
     for pair in pairs.chunks_exact(2) {
         let [name, value] = pair else {
@@ -243,10 +254,90 @@ pub fn parse_versions_plain(bytes: &[u8]) -> Result<ConfigurationVersions> {
             "configuration versions contains duplicate name {name}"
         );
     }
-    Ok(ConfigurationVersions {
-        generation,
-        entries,
-    })
+    Ok(entries)
+}
+
+/// The measured archived CF envelope can declare a count two below the
+/// complete serialized pair list, while containing every non-service row.
+/// Native load consumes exactly the declared pairs and supplies zero versions
+/// for the omitted two rows and embedded root/version, plus a fresh versions
+/// row identity. Ordinary database rows must still use the exact count.
+///
+/// A well-formed existing version map is retained byte-for-byte (`None`). A
+/// different incomplete count, malformed pair, or unmatched archive inventory
+/// is rejected rather than guessed. This is only for CF load, never apply.
+pub fn convert_cf_versions_for_database(
+    bytes: &[u8],
+    archive_names: &BTreeSet<String>,
+    new_service_version: &str,
+) -> Result<Option<Vec<u8>>> {
+    use crate::{
+        brace::{NIL_UUID, serialize_row},
+        service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
+    };
+    const EMBEDDED: [&str; 3] = [ROOT, VERSION, VERSIONS];
+    let tree = parse_row(bytes).context("CF versions")?;
+    let (count, generation, pairs) = versions_layout(&tree)?;
+    let generation = uuid(generation, "configuration generation")?;
+    let mut entries = versions_entries(pairs)?;
+    let complete_count = pairs.len() / 2 + 1;
+    if count == complete_count {
+        return Ok(None);
+    }
+    ensure!(
+        count > 0 && count.checked_add(2) == Some(complete_count),
+        "CF versions has an unclassified pair count"
+    );
+    let physical = archive_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        physical.len() == archive_names.len(),
+        "CF contains case-colliding row names"
+    );
+    ensure!(
+        EMBEDDED
+            .iter()
+            .all(|name| physical.contains(*name) && !entries.contains_key(*name)),
+        "incomplete CF versions requires omitted embedded service entries"
+    );
+    ensure!(
+        entries.keys().map(String::as_str).eq(physical
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !EMBEDDED.contains(name))),
+        "incomplete CF versions inventory differs from archived rows"
+    );
+    // The archive's serialized order, not sorted map iteration, determines
+    // which version identities native load has consumed at its count boundary.
+    for pair in pairs.rchunks_exact(2).take(2) {
+        let name = pair[0].as_str().context("validated CF versions name")?;
+        *entries
+            .get_mut(&name.to_ascii_lowercase())
+            .context("validated CF versions entry")? = NIL_UUID.to_owned();
+    }
+    let new_service_version = uuid(
+        &Brace::atom(new_service_version),
+        "CF versions row generation",
+    )?;
+    ensure!(
+        new_service_version != NIL_UUID && new_service_version != generation,
+        "CF versions row identity must be fresh"
+    );
+    entries.insert(ROOT.to_owned(), NIL_UUID.to_owned());
+    entries.insert(VERSION.to_owned(), NIL_UUID.to_owned());
+    entries.insert(VERSIONS.to_owned(), new_service_version);
+    let mut fields = vec![
+        Brace::num(1),
+        Brace::atom(entries.len() + 1),
+        Brace::str(""),
+        Brace::atom(generation),
+    ];
+    for (name, value) in entries {
+        fields.extend([Brace::str(name), Brace::atom(value)]);
+    }
+    Ok(Some(serialize_row(&Brace::list(fields))))
 }
 
 /// Inflate exactly one complete raw-DEFLATE stream. Truncated streams and
@@ -384,6 +475,75 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("pair count differs")
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_archive_versions_conversion_requires_complete_exact_inventory() {
+        use crate::brace::NIL_UUID;
+        const FRESH: &str = "22222222-2222-4222-8222-222222222222";
+        let names = ["root", "version", "versions", "a", "b", "c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        // The input order is intentional: native consumes c first even
+        // though the published map sorts a first.
+        let row = |count| format!("{{1,{count},\"\",{ID},\"c\",{ID},\"a\",{ID},\"b\",{ID}}}");
+        assert!(parse_versions_plain(row(2).as_bytes()).is_err());
+        let plain = convert_cf_versions_for_database(row(2).as_bytes(), &names, FRESH)
+            .unwrap()
+            .unwrap();
+        let parsed = parse_versions_plain(&plain).unwrap();
+        parsed.validate_exact_inventory(&names).unwrap();
+        assert_eq!(parsed.generation, ID);
+        assert_eq!(
+            parsed.entries,
+            BTreeMap::from([
+                ("a".into(), NIL_UUID.into()),
+                ("b".into(), NIL_UUID.into()),
+                ("c".into(), ID.into()),
+                ("root".into(), NIL_UUID.into()),
+                ("version".into(), NIL_UUID.into()),
+                ("versions".into(), FRESH.into()),
+            ])
+        );
+        assert!(
+            convert_cf_versions_for_database(row(4).as_bytes(), &names, FRESH)
+                .unwrap()
+                .is_none()
+        );
+        for bad in [
+            row(0),
+            row(1),
+            row(3),
+            row(5),
+            row(usize::MAX),
+            row(2).replace("\"b\"", "\"B\"").replace("\"a\"", "\"b\""),
+            row(2).replace("\"b\"", "\"root\""),
+            row(2).replace(&format!("\"b\",{ID}"), "\"b\",bad"),
+        ] {
+            assert!(
+                convert_cf_versions_for_database(bad.as_bytes(), &names, FRESH).is_err(),
+                "{bad}"
+            );
+        }
+        for altered in [
+            names.iter().filter(|name| *name != "b").cloned().collect(),
+            names
+                .iter()
+                .filter(|name| *name != "root")
+                .cloned()
+                .collect(),
+            names.iter().cloned().chain(["d".into()]).collect(),
+            names.iter().cloned().chain(["B".into()]).collect(),
+        ] {
+            assert!(convert_cf_versions_for_database(row(2).as_bytes(), &altered, FRESH).is_err());
+        }
+        for invalid_version in [NIL_UUID, ID, "invalid"] {
+            assert!(
+                convert_cf_versions_for_database(row(2).as_bytes(), &names, invalid_version)
+                    .is_err()
             );
         }
     }

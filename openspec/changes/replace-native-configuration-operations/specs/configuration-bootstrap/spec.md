@@ -292,6 +292,13 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** unknown feature IDs and unclassified inventory entries cannot be published
 - **AND** absent optional module bodies remain admissible when their ordinary initial inventory is consistent
 
+#### Scenario: Complete archived CF map with measured count deficit
+
+- **WHEN** a CF archive declares two fewer version pairs than its complete serialized list, counting the generation, and the unique listed names exactly cover every archived non-service row with all three embedded configuration service rows present but unlisted
+- **THEN** the common live load boundary retains every non-versions payload, retains the counted archive versions, gives the two uncounted trailing rows and `root`/`version` zero versions, and writes a fresh `versions` row identity with the complete count
+- **AND** the ordinary database versions parser continues to reject malformed counts without repair
+- **AND** malformed pairs, unbound archive inventory and other inconsistent archive counts fail before staging
+
 #### Scenario: Invalid physical descriptor projection
 
 - **WHEN** a declared physical descriptor has an unknown owner tag, a stored UUID mismatch or no complete physical plan

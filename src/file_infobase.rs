@@ -249,8 +249,9 @@ pub(crate) fn load_cf(
 /// The stage of a `.cf` over the target's `CONFIG` rows: every element of
 /// the file as it is (the platform's own load keeps them byte for byte:
 /// 8.5.1.1529 into an empty PostgreSQL infobase staged `tiny`'s elements
-/// unchanged), then `deleted` naming what the target stores and the file
-/// does not. The file replaces the whole main configuration.
+/// unchanged), with the measured archive `versions` conversion when needed,
+/// then `deleted` naming what the target stores and the file does not. The
+/// file replaces the whole main configuration.
 pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
     let entries = crate::mssql::cf_load_stage::cf_load_rows(input)?
