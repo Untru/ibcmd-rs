@@ -65,3 +65,33 @@ drop-in integration command matrix, strict OpenSpec validation and physical
 adapter policy guard passed. This is the local main reset requirement,
 not the extension/remote/authenticated/repair or unrelated apply
 acceptance matrix.
+
+## Reviewed physical-part admission
+
+Independent review found that contiguous part numbers and a repeated
+DataSize did not, on their own, prove the physical part lengths. The new
+File regression ran RED (`truncated stage was reset`) with an otherwise
+valid versions inventory and a deliberately overstated non-versions row.
+Commit `54108449af0342657bd993699ec79d815070caf9` sums checked actual part
+lengths on each staged row (File binary length, PostgreSQL octet length,
+SQL Server DATALENGTH), requires the exact declared total, and reads
+SQL Server names without narrowing them to nvarchar(128).
+
+The reviewed candidate at clean embedded commit
+`0177780053e64f1d5a0ca0416f40b213694cd942`, SHA-256
+`66f9a61bc11586984480d641e7af20ae8f0781f892d05c2f5450ceb291471437`,
+repeated all 18 positive cases and all 12 SQL refusal cases (missing
+versions, truncated non-versions part, and unexpected DELETE trigger on
+each profile/backend combination). Every positive and refusal readback
+passed, with the complete preimage retained on refusal. All six File
+cases still exactly match the native logical table readbacks, the backup
+and byte-identical own repeats. Final reviewed receipts:
+
+- File: `077cb8631dd7de011d75d677a1af130530861c14d0e4d9a1d663e7b5abe66e05`.
+- SQL: `473705ee9e571cc22314ff7f015baca649d93f1a7a0516a0383ce08e1261a134`.
+
+The full native-export-status suite passed 17 tests (one existing
+ignored), including the new truncated-row regression, and the actual
+integration command matrix passed with both generation-id and reset.
+The staged physical census is checked before a File replacement or
+PostgreSQL deletion, and before the SQL Server transaction is committed.
