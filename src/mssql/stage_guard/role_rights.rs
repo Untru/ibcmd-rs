@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_blob::{
     role_rights_writer::{
-        SourceTreeRoleRightsSource, role_source_matches_export, role_verification_catalogs,
+        SourceTreeRoleRightsSource, role_source_matches_export, role_verification_targets,
     },
     xml::MetadataXml,
 };
@@ -34,8 +34,8 @@ pub(super) fn compare(
     if owner.is_empty() {
         return None;
     }
-    let catalogs = role_verification_catalogs(source)?;
-    if catalogs.is_empty() && actual == source {
+    let targets = role_verification_targets(source)?;
+    if targets.is_empty() && actual == source {
         return Some(Ok(()));
     }
     if !bound_source {
@@ -44,7 +44,7 @@ pub(super) fn compare(
         )));
     }
     Some((|| {
-        let context = bound_context(comparer, owner, &catalogs)?;
+        let context = bound_context(comparer, owner, &targets)?;
         ensure!(
             role_source_matches_export(source, actual, &context),
             "typed Rights.xml readback differs from the expected native source projection"
@@ -72,7 +72,7 @@ fn capture(comparer: &TreeComparer, relative: &str) -> Result<(PathBuf, Arc<Vec<
 fn bound_context(
     comparer: &TreeComparer,
     owner: &str,
-    catalogs: &BTreeSet<String>,
+    targets: &BTreeSet<(String, String)>,
 ) -> Result<SourceTreeRoleRightsSource> {
     let (root_path, root_bytes) = capture(comparer, "Configuration.xml")?;
     let root = MetadataXml::parse(&root_bytes).context("parse captured Configuration.xml")?;
@@ -87,11 +87,21 @@ fn bound_context(
         .child("ChildObjects")
         .context("Configuration has no declared children")?;
     let mut descriptors = vec![("Role", owner, format!("Roles/{owner}.xml"))];
-    descriptors.extend(
-        catalogs
-            .iter()
-            .map(|name| ("Catalog", name.as_str(), format!("Catalogs/{name}.xml"))),
-    );
+    for (kind, name) in targets {
+        if kind == "Configuration" {
+            ensure!(
+                object
+                    .child("Properties")
+                    .and_then(|p| p.child_text("Name"))
+                    == Some(name.as_str()),
+                "Role readback target is not the captured Configuration root"
+            );
+            continue;
+        }
+        let folder = crate::mssql_dump::root_family_folder(kind)
+            .with_context(|| format!("unbound Role target family {kind}"))?;
+        descriptors.push((kind.as_str(), name.as_str(), format!("{folder}/{name}.xml")));
+    }
     let mut files = HashMap::from([(root_path, root_bytes)]);
     for (kind, name, relative) in &descriptors {
         // Never follow a name outside its actual captured root membership.

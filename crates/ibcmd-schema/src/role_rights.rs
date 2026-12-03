@@ -94,6 +94,14 @@ pub fn top_level_order(family: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The native XML export of an ordinary top-level right without a
+/// condition or value-only marker omits a value equal to the Role's own
+/// default. This is a projection of stored rights, not permission to
+/// change their actual stored value or to omit a restriction.
+pub fn top_level_default_right_visible(value: bool, set_for_new_objects: bool) -> bool {
+    value != set_for_new_objects
+}
+
 /// Native XML intake on 8.3.27.2214 and 8.5.1.1529 materializes the missing
 /// Edit denial after an unrestricted View denial on an own direct Catalog
 /// attribute/standard attribute, with the measured default flag combination.

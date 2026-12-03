@@ -33,6 +33,7 @@ use ibcmd_core::{
 mod base_kind;
 pub(crate) mod compiled;
 mod external;
+mod identity_moves;
 pub(crate) mod index;
 mod seed;
 mod source_overlay;
@@ -505,6 +506,7 @@ fn verify_loaded(
                     .changed
                     .iter()
                     .chain(&diff.added)
+                    .chain(&diff.removed)
                     .any(|edited| edited == path)
                 || report.compiled_objects.iter().any(|prefix| {
                     if prefix == "Configuration.xml" {
@@ -714,17 +716,35 @@ fn load_onto_base_inner(
     let base_sha256 = index::file_sha256(base)?;
     let tree_index = index::read_tree_index(edited)
         .filter(|found| found.base == base_sha256 && found.dialect == source_version.as_str());
-    let (diff, keys, base_versions, base_export) = if let Some(found) = &tree_index {
+    let (comparison, base_export) = if let Some(found) = &tree_index {
+        let diff = index::diff_against_index(edited, found)?;
+        let keys = found.keys();
+        let moved = if policy == SourceOperationPolicy::Source {
+            identity_moves::reconcile(edited, &diff, &keys, |path| found.source_digest(path))?
+        } else {
+            None
+        };
         (
-            index::diff_against_index(edited, found)?,
-            found.keys(),
-            BTreeMap::new(),
+            BaseTreeComparison {
+                diff,
+                keys,
+                base_versions: BTreeMap::new(),
+                moved,
+            },
             "index",
         )
     } else {
-        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version, policy)?;
-        (diff, keys, base_versions, "full")
+        (
+            export_and_diff(base, edited, source_version, policy)?,
+            "full",
+        )
     };
+    let BaseTreeComparison {
+        diff,
+        keys,
+        base_versions,
+        moved,
+    } = comparison;
     let plan = classify(&diff, &keys);
     let mut report = LoadReport {
         base_export,
@@ -751,7 +771,16 @@ fn load_onto_base_inner(
             && external::load_external(edited, base, output, source_version, &diff, &mut report)?
                 .is_some();
         if !external {
-            compiled::load_compiled(edited, base, output, &diff, &keys, &mut report, policy)?;
+            compiled::load_compiled(
+                edited,
+                base,
+                output,
+                &diff,
+                &keys,
+                &mut report,
+                policy,
+                moved.as_ref(),
+            )?;
         }
         // A compile the file does not export back from is refused, the file
         // removed: the compiler does not write every property of every body
@@ -818,13 +847,19 @@ fn load_onto_base_inner(
 
 /// The base exported to scratch and the tree compared with it: the diff, the
 /// export's file -> entry keys, and the base's configVersions.
+struct BaseTreeComparison {
+    diff: TreeDiff,
+    keys: BTreeMap<String, String>,
+    base_versions: BTreeMap<String, String>,
+    moved: Option<identity_moves::IdentityMoves>,
+}
+
 fn export_and_diff(
     base: &Path,
     edited: &Path,
     source_version: InfobaseConfigSourceVersion,
     policy: SourceOperationPolicy,
-) -> std::result::Result<(TreeDiff, BTreeMap<String, String>, BTreeMap<String, String>), LoadError>
-{
+) -> std::result::Result<BaseTreeComparison, LoadError> {
     let scratch = Scratch(std::env::temp_dir().join(format!(
         "ibcmd-load-{}-{}",
         std::process::id(),
@@ -842,7 +877,20 @@ fn export_and_diff(
         if base_versions.is_empty() {
             base_versions = index::file_versions_with_policy(base, policy)?;
         }
-        Ok::<_, anyhow::Error>((diff, keys_by_output(&report), base_versions))
+        let keys = keys_by_output(&report);
+        let moved = if policy == SourceOperationPolicy::Source {
+            identity_moves::reconcile(edited, &diff, &keys, |path| {
+                index::file_sha256(&scratch.join(path))
+            })?
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>(BaseTreeComparison {
+            diff,
+            keys,
+            base_versions,
+            moved,
+        })
     })();
     drop(scratch);
     Ok(result?)

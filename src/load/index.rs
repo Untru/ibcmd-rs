@@ -85,6 +85,13 @@ impl TreeIndex {
         self.files.keys()
     }
 
+    pub(super) fn source_digest(&self, path: &str) -> Result<String> {
+        self.files
+            .get(path)
+            .map(|file| file.digest.clone())
+            .with_context(|| format!("base index has no source digest for {path}"))
+    }
+
     /// Path → (digest, stamp).
     fn digests(&self) -> BTreeMap<String, (String, String)> {
         self.files

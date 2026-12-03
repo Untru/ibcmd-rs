@@ -1650,6 +1650,67 @@ mod tests {
     }
 
     #[test]
+    fn native_role_default_projection_requires_bound_top_level_target() {
+        const PATH: &str = "Roles/CovObjectRights/Ext/Rights.xml";
+        const CATALOG: &str = "Catalogs/CovRightsCatalog.xml";
+        for profile in ["8.3.27.2214", "8.5.1.1150"] {
+            let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "tests/fixtures/1c-fixtures/coverage/{profile}/corpus-role-object-rights/native"
+            ));
+            let configuration = fs::read(fixture.join("Configuration.xml")).unwrap();
+            let catalog = fs::read(fixture.join(CATALOG)).unwrap();
+            let role = fs::read(fixture.join("Roles/CovObjectRights.xml")).unwrap();
+            let rights = fs::read_to_string(fixture.join(PATH)).unwrap();
+            let original = rights.replace(
+                "<setForNewObjects>false</setForNewObjects>",
+                "<setForNewObjects>true</setForNewObjects>",
+            );
+            assert_ne!(original, rights);
+            let (prefix, _) = original.split_once("\t<object>").unwrap();
+            let canonical = format!("{prefix}</Rights>");
+            let all = [
+                ("Configuration.xml", configuration.as_slice()),
+                ("Roles/CovObjectRights.xml", role.as_slice()),
+                (CATALOG, catalog.as_slice()),
+                (PATH, original.as_bytes()),
+            ];
+            let (verified, _root) = comparer(&all, &[]);
+            for (path, bytes) in &all[..3] {
+                produce(&verified, path, bytes);
+            }
+            produce(&verified, PATH, canonical.as_bytes());
+            assert!(
+                verified.finish().unwrap().differences.is_empty(),
+                "{profile}: bound default-equal grant projection refused"
+            );
+
+            let missing = [all[0], all[1], all[3]];
+            let (unbound, _root) = comparer(&missing, &[]);
+            for (path, bytes) in &missing[..2] {
+                produce(&unbound, path, bytes);
+            }
+            produce(&unbound, PATH, canonical.as_bytes());
+            assert_eq!(unbound.finish().unwrap().differences.len(), 1);
+
+            for drift_path in ["Configuration.xml", CATALOG] {
+                let (drifted, scratch) = comparer(&all, &[]);
+                for (path, bytes) in &all[..3] {
+                    produce(&drifted, path, bytes);
+                }
+                let mut changed = fs::read(scratch.join(drift_path)).unwrap();
+                changed.extend_from_slice(b"\r\n");
+                fs::write(scratch.join(drift_path), changed).unwrap();
+                produce(&drifted, PATH, canonical.as_bytes());
+                assert_eq!(
+                    drifted.finish().unwrap().differences.len(),
+                    1,
+                    "{profile}: source drift at {drift_path} admitted"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn external_table_canonicalization_is_bound_to_its_key_cardinality() {
         let path = "ExternalDataSources/Fixture/Tables/Entry.xml";
         let source = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><Table><Properties><Name>Entry</Name><TableDataType>ObjectData</TableDataType><KeyFields><xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.A</xr:Field><xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.B</xr:Field></KeyFields></Properties></Table></MetaDataObject>"#;

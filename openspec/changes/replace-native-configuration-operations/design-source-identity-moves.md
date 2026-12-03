@@ -41,3 +41,14 @@ the normal full export route. An incorrect or ambiguous identity shall never
 be published; verify the original base and previously prepared state after
 refusals. No native executable is part of candidate commands. The actual
 same-stage native lifecycle oracle remains tracked independently.
+
+If the same source edit changes the role's setForNewObjects flag, an explicit
+top-level right equal to the new default is still authored storage data. It
+must survive in the packed Rights body. Native XML export omits unrestricted
+equal-default top-level rights and then empty objects (the existing measured
+export rule, not a new source normalization heuristic). The strict readback
+comparison may project this behavior only for known right vocabulary and a
+unique, declared and hash-bound source target, with no restrictions on that
+object. The raw writer keeps the explicit values. Do not normalize the
+actual export, accept missing targets, relax unrelated file comparisons or
+treat the source-level change as evidence of a native security lifecycle.

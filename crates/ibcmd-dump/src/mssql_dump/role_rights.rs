@@ -1029,7 +1029,11 @@ pub(super) fn role_rights_for_xml<'a>(
             .rights
             .iter()
             .filter(|right| {
-                !right.restrictions.is_empty() || right.value != rights.set_for_new_objects
+                !right.restrictions.is_empty()
+                    || ibcmd_schema::role_rights::top_level_default_right_visible(
+                        right.value,
+                        rights.set_for_new_objects,
+                    )
             })
             .collect();
     }
@@ -1078,7 +1082,11 @@ pub(super) fn role_rights_for_xml<'a>(
             .rights
             .iter()
             .filter(|right| {
-                !right.restrictions.is_empty() || right.value != rights.set_for_new_objects
+                !right.restrictions.is_empty()
+                    || ibcmd_schema::role_rights::top_level_default_right_visible(
+                        right.value,
+                        rights.set_for_new_objects,
+                    )
             })
             .collect();
     }

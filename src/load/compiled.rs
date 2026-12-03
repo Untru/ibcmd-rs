@@ -116,6 +116,7 @@ pub(crate) fn compile_edit(
         whole_diff,
         keys,
         SourceOperationPolicy::Bounded,
+        false,
     )
 }
 
@@ -125,6 +126,7 @@ fn compile_edit_with_policy(
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     policy: SourceOperationPolicy,
+    rewrite_root_members: bool,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --
@@ -219,9 +221,10 @@ fn compile_edit_with_policy(
         }
     }
     let base_keys = base_rows.keys().cloned().collect::<BTreeSet<_>>();
-    let root_children_changed = parents_of_added_or_removed(diff, edited)
-        .iter()
-        .any(|parent| parent == "Configuration.xml");
+    let root_children_changed = rewrite_root_members
+        || parents_of_added_or_removed(diff, edited)
+            .iter()
+            .any(|parent| parent == "Configuration.xml");
     let root_key = keys.get("Configuration.xml").cloned();
     let base_root = root_key
         .as_ref()
@@ -387,7 +390,7 @@ fn compile_edit_with_policy(
 
 /// Writes `output`: `base` with the objects `diff` touches compiled from
 /// `edited`. `keys` maps the base export's files to their entries.
-pub(crate) fn load_compiled(
+pub(super) fn load_compiled(
     edited: &Path,
     base: &Path,
     output: &Path,
@@ -395,6 +398,7 @@ pub(crate) fn load_compiled(
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
     policy: SourceOperationPolicy,
+    moved: Option<&super::identity_moves::IdentityMoves>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base_with_policy(base, policy)?;
     let mut base_rows = HashMap::new();
@@ -412,7 +416,16 @@ pub(crate) fn load_compiled(
         };
         base_rows.insert(key, payload);
     }
-    let edit = compile_edit_with_policy(edited, base_rows, diff, keys, policy)?;
+    let (compile_diff, compile_keys) =
+        moved.map_or((diff, keys), |moved| (&moved.diff, &moved.keys));
+    let edit = compile_edit_with_policy(
+        edited,
+        base_rows,
+        compile_diff,
+        compile_keys,
+        policy,
+        moved.is_some(),
+    )?;
     write_edit_with_policy(&archive, edit.rows, &edit.dropped, output, limits, policy)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();

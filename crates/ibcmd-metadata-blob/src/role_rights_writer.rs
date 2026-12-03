@@ -313,28 +313,42 @@ fn implicit_edit_denial_candidate(document: &RightsDocument, object: &RightsObje
     ) && matches!(object.rights.as_slice(), [right] if right.name == RoleRightsLayout::VIEW && !right.value && right.restrictions.is_empty())
 }
 
-/// Only the declared Catalog owners needed to prove the single native
-/// implicit-denial rule. The verifier can capture these from its existing
-/// hash census rather than reopening arbitrary metadata or the entire tree.
+fn unrestricted_top_level_default_candidate(default: bool, object: &RightsObject) -> bool {
+    object.name.matches('.').count() == 1
+        && !object.rights.is_empty()
+        && object
+            .rights
+            .iter()
+            .all(|right| right.restrictions.is_empty())
+        && object.rights.iter().any(|right| {
+            !ibcmd_schema::role_rights::top_level_default_right_visible(right.value, default)
+        })
+}
+
+/// Only the declared native owners needed to prove the measured source
+/// projections. The verifier captures these from its existing hash census
+/// rather than reopening arbitrary metadata or the entire tree.
 /// `None` is outside the measured native XML envelope.
-pub fn role_verification_catalogs(xml: &[u8]) -> Option<BTreeSet<String>> {
+pub fn role_verification_targets(xml: &[u8]) -> Option<BTreeSet<(String, String)>> {
     native_rights_envelope(xml)?;
     let document = parse_rights_xml(xml).ok()?;
-    let mut catalogs = BTreeSet::new();
-    for object in document
-        .objects
-        .iter()
-        .filter(|object| implicit_edit_denial_candidate(&document, object))
-    {
-        let name = object.name.split('.').nth(1)?;
+    let mut targets = BTreeSet::new();
+    for object in &document.objects {
+        let (kind, name) = if implicit_edit_denial_candidate(&document, object) {
+            ("Catalog", object.name.split('.').nth(1)?)
+        } else if unrestricted_top_level_default_candidate(document.set_for_new_objects, object) {
+            object.name.split_once('.')?
+        } else {
+            continue;
+        };
         if !matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(part)] if *part == std::ffi::OsStr::new(name))
             || name.contains(['/', '\\', ':'])
         {
             return None;
         }
-        catalogs.insert(name.to_owned());
+        targets.insert((kind.to_owned(), name.to_owned()));
     }
-    Some(catalogs)
+    Some(targets)
 }
 
 /// A Role source is compared as its complete typed native-intake document,
@@ -362,9 +376,61 @@ pub fn role_source_matches_export(
     let Ok(mut expected) = native_source_document(&original, source).map(Cow::into_owned) else {
         return false;
     };
+    if !project_unrestricted_top_level_defaults(&mut expected, source) {
+        return false;
+    }
     expected.objects.sort_by(|a, b| a.name.cmp(&b.name));
     exported.objects.sort_by(|a, b| a.name.cmp(&b.name));
     expected == exported
+}
+
+/// The measured ordinary XML exporter hides equal-default top-level rights
+/// and then empty objects. Apply that read-back projection only to bound
+/// owners with no restrictions (hence no conditionless marker). The writer
+/// still receives the complete authored document: explicit values are not
+/// removed from the stored body. Unknown or duplicated identities/rights
+/// must never become acceptable by disappearing from the comparison.
+fn project_unrestricted_top_level_defaults(
+    document: &mut RightsDocument,
+    source: &dyn RoleRightsSource,
+) -> bool {
+    if !source.is_main_configuration() {
+        return true;
+    }
+    let default = document.set_for_new_objects;
+    let mut seen_objects = HashSet::new();
+    if !document
+        .objects
+        .iter()
+        .all(|object| seen_objects.insert(object.name.as_str()))
+    {
+        return false;
+    }
+    let mut valid = true;
+    document.objects.retain_mut(|object| {
+        if !unrestricted_top_level_default_candidate(default, object) {
+            return true;
+        }
+        let bound = source
+            .metadata_object_uuid(&object.name)
+            .ok()
+            .and_then(|uuid| uuid::Uuid::parse_str(&uuid).ok())
+            .is_some_and(|uuid| !uuid.is_nil());
+        let mut seen_rights = HashSet::new();
+        if !bound
+            || !object.rights.iter().all(|right| {
+                role_right_uuid(&right.name).is_some_and(|uuid| seen_rights.insert(uuid))
+            })
+        {
+            valid = false;
+            return true;
+        }
+        object.rights.retain(|right| {
+            ibcmd_schema::role_rights::top_level_default_right_visible(right.value, default)
+        });
+        !object.rights.is_empty()
+    });
+    valid
 }
 
 fn native_rights_envelope(xml: &[u8]) -> Option<(String, Vec<u8>)> {
@@ -1717,6 +1783,37 @@ mod tests {
             canonical.as_bytes(),
             &unknown_source
         ));
+    }
+
+    #[test]
+    fn role_readback_projects_only_bound_equal_default_top_level_values() {
+        let body = |fields: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="2.20"><setForNewObjects>true</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault><independentRightsOfChildObjects>false</independentRightsOfChildObjects>{fields}</Rights>"#
+            )
+        };
+        let explicit = "<object><name>Catalog.A</name><right><name>Read</name><value>true</value></right></object>";
+        let source = body(explicit);
+        let canonical = body("");
+        assert!(role_source_matches_export(
+            source.as_bytes(),
+            canonical.as_bytes(),
+            &Fixed
+        ));
+        let document = parse_rights_xml(source.as_bytes()).unwrap();
+        let plain = String::from_utf8(write_role_rights_document(&document, &Fixed).unwrap().plain)
+            .unwrap();
+        assert!(plain.contains(&format!("{{0,{},1}}", role_right_uuid("Read").unwrap())));
+        for unproved in [
+            source.replace("Catalog.A", "Catalog.Unknown"),
+            source.replace("<name>Read</name>", "<name>Unknown</name>"),
+            source.replace("<value>true</value>", "<value>false</value>"),
+            source.replace("</right>", "<restrictionByCondition><condition>keep</condition></restrictionByCondition></right>"),
+            source.replace("</object></Rights>", &format!("</object>{explicit}</Rights>")),
+            source.replace("Catalog.A", "Catalog.A.Attribute.B"),
+        ] {
+            assert!(!role_source_matches_export(unproved.as_bytes(), canonical.as_bytes(), &Fixed));
+        }
     }
 
     #[test]

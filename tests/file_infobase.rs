@@ -2268,8 +2268,13 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
         .unwrap();
 
         // Exercise the full base export and its separately base-bound index.
-        for indexed in [false, true] {
-            let tree = dir.join(format!("tree-{indexed}"));
+        for (indexed, change_rights) in [(false, false), (true, false), (true, true)] {
+            let suffix = if change_rights {
+                "true-edit".to_owned()
+            } else {
+                indexed.to_string()
+            };
+            let tree = dir.join(format!("tree-{suffix}"));
             let mut export = vec![
                 "cf".into(),
                 "export".into(),
@@ -2287,7 +2292,17 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
                 fs::read(tree.join("Roles/CovRoleRenamed/Ext/Rights.xml")).unwrap(),
                 old_rights
             );
-            let output = dir.join(format!("renamed-{indexed}.cf"));
+            if change_rights {
+                let old = String::from_utf8(old_rights).unwrap();
+                let new = old.replacen(
+                    "<setForNewObjects>false</setForNewObjects>",
+                    "<setForNewObjects>true</setForNewObjects>",
+                    1,
+                );
+                assert_ne!(old, new);
+                fs::write(tree.join("Roles/CovRoleRenamed/Ext/Rights.xml"), new).unwrap();
+            }
+            let output = dir.join(format!("renamed-{suffix}.cf"));
             ok(&run_without_platform(&[
                 "cf".into(),
                 "load".into(),
@@ -2302,7 +2317,23 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
                 renamed.keys().collect::<Vec<_>>(),
                 cf_before.keys().collect::<Vec<_>>()
             );
-            assert_eq!(renamed[&rights], cf_before[&rights]);
+            if change_rights {
+                assert_ne!(renamed[&rights], cf_before[&rights]);
+                let packed = renamed[&rights].1.as_ref().unwrap();
+                let raw = String::from_utf8(inflate_complete_row(packed).unwrap()).unwrap();
+                let pair = format!(
+                    "{{0,{},1,{},1}}",
+                    ibcmd_1c_vocab::role_right_uuid("Read").unwrap(),
+                    ibcmd_1c_vocab::role_right_uuid("View").unwrap()
+                );
+                assert!(
+                    raw.contains(&pair),
+                    "explicit granted values must remain in the stored body: {raw}"
+                );
+                assert!(ibcmd_compiler_families::compiler::bodies::rights::decode_compatible_role_rights(packed, false).unwrap().summary().set_for_new_objects);
+            } else {
+                assert_eq!(renamed[&rights], cf_before[&rights]);
+            }
             assert_ne!(renamed[&key], cf_before[&key]);
             let versions = ibcmd_rs::mssql_dump::stored_config_versions(
                 &renamed
@@ -2311,9 +2342,27 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
                     .collect::<Vec<_>>(),
             )
             .unwrap();
-            assert_eq!(versions[&rights], before_versions[&rights]);
+            if change_rights {
+                assert_ne!(versions[&rights], before_versions[&rights]);
+            } else {
+                assert_eq!(versions[&rights], before_versions[&rights]);
+            }
             assert_ne!(versions[&key], before_versions[&key]);
-            let actual = dir.join(format!("readback-{indexed}"));
+            if indexed {
+                let sidecar = fs::read_to_string(tree.join(".ibcmd/index.tsv")).unwrap();
+                assert!(
+                    sidecar
+                        .lines()
+                        .any(|line| line.ends_with("\tRoles/CovRoleRenamed.xml"))
+                );
+                assert!(
+                    sidecar
+                        .lines()
+                        .any(|line| line.ends_with("\tRoles/CovRoleRenamed/Ext/Rights.xml"))
+                );
+                assert!(!sidecar.contains("\tRoles/CovObjectRights"));
+            }
+            let actual = dir.join(format!("readback-{suffix}"));
             ok(&run_without_platform(&[
                 "cf".into(),
                 "export".into(),
@@ -2321,7 +2370,36 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
                 actual.clone().into_os_string(),
                 platform.clone(),
             ]));
-            assert_same_tree(&tree, &actual, &["ConfigDumpInfo.xml", ".ibcmd/index.tsv"]);
+            if change_rights {
+                let rights_path = "Roles/CovRoleRenamed/Ext/Rights.xml";
+                assert_same_tree(
+                    &tree,
+                    &actual,
+                    &["ConfigDumpInfo.xml", ".ibcmd/index.tsv", rights_path],
+                );
+                let source_rights = ibcmd_metadata_blob::role_rights_writer::parse_rights_xml(
+                    &fs::read(tree.join(rights_path)).unwrap(),
+                )
+                .unwrap();
+                let exported_rights = ibcmd_metadata_blob::role_rights_writer::parse_rights_xml(
+                    &fs::read(actual.join(rights_path)).unwrap(),
+                )
+                .unwrap();
+                assert!(source_rights.set_for_new_objects && exported_rights.set_for_new_objects);
+                assert_eq!(source_rights.objects[0].rights.len(), 2);
+                assert!(exported_rights.objects.is_empty());
+                assert_eq!(
+                    source_rights.set_for_attributes_by_default,
+                    exported_rights.set_for_attributes_by_default
+                );
+                assert_eq!(
+                    source_rights.independent_rights_of_child_objects,
+                    exported_rights.independent_rights_of_child_objects
+                );
+                assert_eq!(source_rights.templates, exported_rights.templates);
+            } else {
+                assert_same_tree(&tree, &actual, &["ConfigDumpInfo.xml", ".ibcmd/index.tsv"]);
+            }
             assert_eq!(fs::read(&base).unwrap(), base_bytes);
         }
 
@@ -2331,8 +2409,8 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
         assert_eq!(staged.config_rows("CONFIG").unwrap(), active_rows);
         assert_eq!(staged.config_rows("PARAMS").unwrap(), before_params);
         assert_eq!(staged.config_rows("FILES").unwrap(), before_files);
-        for (name, rows) in before_data {
-            assert_eq!(staged.rows(&name).unwrap(), rows);
+        for (name, rows) in &before_data {
+            assert_eq!(&staged.rows(name).unwrap(), rows);
         }
         let pending = packed_rows(&staged.config_rows("CONFIGSAVE").unwrap());
         assert!(
@@ -2354,6 +2432,37 @@ fn existing_role_rename_retains_the_owner_and_unchanged_rights_in_source_stage()
         )
         .unwrap();
         assert_eq!(versions[&rights], before_versions[&rights]);
+        drop(staged);
+
+        // Import the simultaneous rename/flag edit through the actual File
+        // route too: the stage guard must bind the suppressed explicit grants
+        // to their declared target without touching the active configuration.
+        let changed = dir.join("tree-true-edit");
+        ok(&run_config("import", &[changed.into_os_string()]));
+        let mut staged = FileDb::open(&db).unwrap();
+        assert_eq!(staged.config_rows("CONFIG").unwrap(), active_rows);
+        assert_eq!(staged.config_rows("PARAMS").unwrap(), before_params);
+        assert_eq!(staged.config_rows("FILES").unwrap(), before_files);
+        for (name, rows) in &before_data {
+            assert_eq!(&staged.rows(name).unwrap(), rows);
+        }
+        let pending = packed_rows(&staged.config_rows("CONFIGSAVE").unwrap());
+        let packed = &pending[&rights];
+        let raw = String::from_utf8(inflate_complete_row(packed).unwrap()).unwrap();
+        let pair = format!(
+            "{{0,{},1,{},1}}",
+            ibcmd_1c_vocab::role_right_uuid("Read").unwrap(),
+            ibcmd_1c_vocab::role_right_uuid("View").unwrap()
+        );
+        assert!(raw.contains(&pair));
+        assert!(
+            ibcmd_compiler_families::compiler::bodies::rights::decode_compatible_role_rights(
+                packed, false
+            )
+            .unwrap()
+            .summary()
+            .set_for_new_objects
+        );
         drop(staged);
 
         // Another descriptor claiming the retained UUID is ambiguous, not a
