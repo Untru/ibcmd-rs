@@ -427,11 +427,46 @@ fn check_file_base_metadata_budget(
     Ok(())
 }
 
+/// Stored rows by name, each assembled from its parts in order.
+fn assemble(rows: Vec<ConfigRow>, table: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    assemble_parts(
+        rows.into_iter()
+            .map(|row| (row.file_name, row.part_no, row.binary)),
+        table,
+    )
+}
+
+/// The rows of a configuration table by name, each with its parts joined in
+/// part order; a part stored twice or a gap in the parts is refused.
+pub(super) fn assemble_parts(
+    rows: impl IntoIterator<Item = (String, u32, Vec<u8>)>,
+    table: &str,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut parts = BTreeMap::<String, BTreeMap<u32, Vec<u8>>>::new();
+    for (file_name, part_no, binary) in rows {
+        if parts
+            .entry(file_name.clone())
+            .or_default()
+            .insert(part_no, binary)
+            .is_some()
+        {
+            bail!("{table}: строка {file_name} часть {part_no} записана дважды");
+        }
+    }
+    parts
+        .into_iter()
+        .map(|(name, parts)| {
+            for (expected, part_no) in parts.keys().enumerate() {
+                if *part_no as usize != expected {
+                    bail!("{table}: у строки {name} часть {part_no} на месте части {expected}");
+                }
+            }
+            Ok((name, parts.into_values().flatten().collect()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
-#[expect(
-    clippy::items_after_test_module,
-    reason = "moved verbatim in #559; cleanup later"
-)]
 mod extension_base_budget_tests {
     use super::*;
     use std::io::Read;
@@ -479,45 +514,6 @@ mod extension_base_budget_tests {
             "oversize inflated file metadata was accepted by the base index provider"
         );
     }
-}
-
-/// Stored rows by name, each assembled from its parts in order.
-fn assemble(rows: Vec<ConfigRow>, table: &str) -> Result<BTreeMap<String, Vec<u8>>> {
-    assemble_parts(
-        rows.into_iter()
-            .map(|row| (row.file_name, row.part_no, row.binary)),
-        table,
-    )
-}
-
-/// The rows of a configuration table by name, each with its parts joined in
-/// part order; a part stored twice or a gap in the parts is refused.
-pub(super) fn assemble_parts(
-    rows: impl IntoIterator<Item = (String, u32, Vec<u8>)>,
-    table: &str,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut parts = BTreeMap::<String, BTreeMap<u32, Vec<u8>>>::new();
-    for (file_name, part_no, binary) in rows {
-        if parts
-            .entry(file_name.clone())
-            .or_default()
-            .insert(part_no, binary)
-            .is_some()
-        {
-            bail!("{table}: строка {file_name} часть {part_no} записана дважды");
-        }
-    }
-    parts
-        .into_iter()
-        .map(|(name, parts)| {
-            for (expected, part_no) in parts.keys().enumerate() {
-                if *part_no as usize != expected {
-                    bail!("{table}: у строки {name} часть {part_no} на месте части {expected}");
-                }
-            }
-            Ok((name, parts.into_values().flatten().collect()))
-        })
-        .collect()
 }
 
 #[cfg(test)]
