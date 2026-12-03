@@ -25,6 +25,8 @@ pub(super) enum Mode {
     Shared,
     SharedIndexed,
     SharedIndexPlain,
+    SplitSharedIndexPlain,
+    SplitSharedIndexExcluded,
     MembersBalance,
     MembersTurnover,
     SplitMembers,
@@ -61,7 +63,9 @@ fn names(mode: Mode) -> Vec<&'static str> {
             SPLIT,
         ],
         Mode::MembersTurnover | Mode::TurnoverNoTotals | Mode::TurnoverReference => vec![TURNOVER],
-        Mode::SplitMembers => vec![SPLIT],
+        Mode::SplitMembers | Mode::SplitSharedIndexPlain | Mode::SplitSharedIndexExcluded => {
+            vec![SPLIT]
+        }
         Mode::MultiRecorder | Mode::Composition => vec![BASE, TURNOVER],
         _ => vec![BASE],
     }
@@ -334,6 +338,19 @@ pub(super) fn extend_source(
         );
         *bytes = Arc::new(xml.into_bytes());
     }
+    if mode == Mode::SplitSharedIndexExcluded {
+        let (_, bytes) = files
+            .iter_mut()
+            .find(|(path, _)| path == &source.join("CommonAttributes/CovTemplate.xml"))
+            .unwrap();
+        let xml = String::from_utf8(bytes.as_ref().clone()).unwrap();
+        assert!(xml.contains("<Content/>"));
+        let xml = xml.replace(
+            "<Content/>",
+            &format!("<Content><xr:Item><xr:Metadata>AccumulationRegister.{SPLIT}</xr:Metadata><xr:Use>DontUse</xr:Use><xr:ConditionalSeparation/></xr:Item></Content>"),
+        );
+        *bytes = Arc::new(xml.into_bytes());
+    }
     *configuration = String::from_utf8(configuration.clone())
         .unwrap()
         .replace("</ChildObjects>", &format!("{children}</ChildObjects>"))
@@ -353,6 +370,9 @@ fn input(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
                 Mode::Shared => Some(common_attributes::Mode::Automatic),
                 Mode::SharedIndexed | Mode::SharedIndexPlain => {
                     Some(common_attributes::Mode::Indexed)
+                }
+                Mode::SplitSharedIndexPlain | Mode::SplitSharedIndexExcluded => {
+                    Some(common_attributes::Mode::PlainIndex)
                 }
                 _ => None,
             },
@@ -826,6 +846,45 @@ fn accumulation_register_member_storage_and_index_contracts() {
             format!("{failure:#}").contains("unindexable"),
             "{failure:#}"
         );
+    }
+}
+
+#[test]
+fn accumulation_register_splitting_requires_measured_applicable_shared_index_contract() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let candidate = input(profile, Mode::SplitSharedIndexPlain);
+        let error = plan(&candidate, &options)
+            .err()
+            .expect("unmeasured shared-indexed split register must be refused");
+        assert!(
+            format!("{error:#}").contains("shared-indexed totals-splitting"),
+            "{error:#}"
+        );
+
+        // An ordinary index on another object's shared field does not
+        // create an index or a field on the splitting register itself.
+        let excluded = input(profile, Mode::SplitSharedIndexExcluded);
+        let result = plan(&excluded, &options).unwrap();
+        let shared = Uuid::from_u128(0x820001).to_string();
+        assert!(result.names.number_of(&shared, "ByField").is_some());
+        assert!(result.names.number_of(&shared, "ByProperty").is_none());
+        let field = result.names.number_of(&shared, "Fld").unwrap();
+        let owner = descriptor_names(&excluded, "AccumulationRegister")
+            .pop()
+            .unwrap();
+        let main = result.names.number_of(&owner, "AccumRg").unwrap();
+        let movement = table(&result.created_tables, &format!("_AccumRg{main}"));
+        assert!(
+            !movement
+                .columns
+                .iter()
+                .any(|col| col.name == format!("_Fld{field}"))
+        );
+        assert_eq!(movement.indexes.len(), 2);
     }
 }
 
