@@ -42,9 +42,13 @@ The exact own-library-linked probe executable SHA-256 is
 using the same read-only probe source as
 `help-search-existing-publication-20261203.md`.
 
-The complete File snapshot suite passed 28 tests following the role-binding
-fix. The extended five focused Help cases additionally cover root
+The complete File snapshot suite passed 30 tests following the role-binding
+fix. The five focused Help cases additionally cover root
 Configuration/module-group binding and refusal of changed Help bytes under
 a reused fingerprint without altering the source File. A generated-source
 test verifies exact routes for the nested Catalog forms and the root using
-the clean-room native evidence descriptor seed.
+the clean-room native evidence descriptor seed. Config-apply all-target
+Clippy passed with warnings denied. The physical-adapter policy guard passed
+after registering the newly introduced module's empty occurrence set; its
+production scanner reports zero occurrences, and no existing baseline
+records or admitted literals changed.
