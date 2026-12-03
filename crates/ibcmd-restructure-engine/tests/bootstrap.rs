@@ -397,6 +397,16 @@ fn member_source_input(
         registry_only::extend_source(profile, &source, &mut configuration, &mut files, mixed);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(predefined) = members.wsc_const_reservation {
+        registry_only::extend_wsc_reservation_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            predefined,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     if let Some(mixed) = members.generated_type_cohort {
         generated_types::extend_source(profile, &source, &mut configuration, &mut files, mixed);
         files[0].1 = Arc::new(configuration.clone());
@@ -1963,6 +1973,7 @@ struct MemberSource {
     common_resources: Option<common_resources::Case>,
     common_attributes: Option<common_attributes::Mode>,
     registry_cohort: Option<bool>,
+    wsc_const_reservation: Option<bool>,
     generated_type_cohort: Option<bool>,
     generated_type_standalone: Option<&'static str>,
     command_group_cohort: Option<bool>,
