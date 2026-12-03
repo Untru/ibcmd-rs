@@ -12774,6 +12774,52 @@ fn writes_help_xml_and_html_to_source_layout() {
 }
 
 #[test]
+fn storage_export_owns_every_emitted_help_page_and_attachment() {
+    let root = std::env::temp_dir().join(format!(
+        "ibcmd-rs-help-ownership-{}",
+        uuid::Uuid::new_v4().hyphenated()
+    ));
+    let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+    let uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let metadata = deflate_for_test(
+        catalog_metadata_text_for_test("57", uuid, "Products", &[], &[]).as_bytes(),
+    );
+    let help = deflate_for_test(
+        b"{5,1,\"ru\",{#base64:PGh0bWw+PC9odG1sPg==},1,\"shot.png\",1,{#base64:iVBORw0KGgo=}}",
+    );
+    let key = format!("{uuid}.5");
+    let report = export_packed_entries_to_source(
+        "xml-2.21",
+        vec![(uuid.to_owned(), metadata), (key.clone(), help)],
+        &root,
+        false,
+        InfobaseConfigSourceVersion::V2_21,
+        None,
+    )
+    .unwrap();
+    let entry = report
+        .storage
+        .entries
+        .iter()
+        .find(|entry| entry.logical_key == key)
+        .unwrap();
+    let outputs = entry
+        .outputs
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        outputs,
+        BTreeSet::from([
+            "Catalogs/Products/Ext/Help.xml",
+            "Catalogs/Products/Ext/Help/ru.html",
+            "Catalogs/Products/Ext/Help/_files/shot.png",
+        ]),
+        "every physical file emitted from one Help row has the same ownership"
+    );
+}
+
+#[test]
 fn prefers_new_object_help_suffix_when_legacy_help_blob_remains() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",

@@ -37,6 +37,75 @@ fn fresh_output(tag: &str, ext: &str) -> common::Scratch {
 }
 
 #[test]
+fn editing_only_an_existing_help_page_loads_the_owning_row() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage/8.5.1.1529/corpus-palette-help-and-interface");
+    let work = common::temp_dir("load-existing-help-page");
+    fs::create_dir_all(&work).unwrap();
+    let encoded = fs::read_to_string(fixture.join("configuration.cf.b64")).unwrap();
+    let base = work.join("base.cf");
+    let tree = work.join("edited");
+    let output = work.join("loaded.cf");
+    let back = work.join("back");
+    fs::write(&base, ibcmd_1c_text::decode_base64_mime(&encoded).unwrap()).unwrap();
+    let invoke = |args: &[&std::ffi::OsStr]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(args)
+            .args(["--platform", "8.5.1.1529"])
+            .env("PATH", "")
+            .env_remove("IBCMD_RS_LOAD_NO_VERIFY")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    invoke(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        base.as_os_str(),
+        tree.as_os_str(),
+    ]);
+    let path = "Catalogs/CovHelpTarget/Ext/Help/ru.html";
+    let original = fs::read_to_string(tree.join(path)).unwrap();
+    assert_eq!(
+        fs::read(tree.join(path)).unwrap(),
+        fs::read(fixture.join("native").join(path)).unwrap()
+    );
+    assert_eq!(original.matches("Coverage target").count(), 1);
+    fs::write(
+        tree.join(path),
+        original.replace("Coverage target", "Selected coverage target"),
+    )
+    .unwrap();
+    let before = fs::read(&base).unwrap();
+    invoke(&[
+        "cf".as_ref(),
+        "load".as_ref(),
+        tree.as_os_str(),
+        output.as_os_str(),
+        "--base".as_ref(),
+        base.as_os_str(),
+    ]);
+    invoke(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        output.as_os_str(),
+        back.as_os_str(),
+    ]);
+    assert_eq!(fs::read(&base).unwrap(), before);
+    let mut diff = ibcmd_rs::load::diff_trees(&tree, &back).unwrap();
+    diff.changed.retain(|path| path != "ConfigDumpInfo.xml");
+    assert!(
+        diff.changed.is_empty() && diff.added.is_empty() && diff.removed.is_empty(),
+        "{diff:?}"
+    );
+}
+
+#[test]
 fn an_existing_child_type_edit_is_loaded_with_strict_verification() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain");

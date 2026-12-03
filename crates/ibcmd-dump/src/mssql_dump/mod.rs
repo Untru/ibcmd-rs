@@ -2058,6 +2058,8 @@ struct MssqlDumpRowManifest {
     metadata_xml_path: Option<String>,
     source_asset_path: Option<String>,
     #[serde(skip)]
+    source_asset_extra_paths: Vec<String>,
+    #[serde(skip)]
     emitted_help: bool,
     #[serde(skip)]
     native_source_asset_omitted: bool,
@@ -3709,8 +3711,10 @@ fn export_direct_storage_rows_to_source(
                     manifest.module_text_path.as_ref(),
                     manifest.source_asset_path.as_ref(),
                 ]
+                .into_iter()
+                .flatten()
+                .chain(&manifest.source_asset_extra_paths)
             })
-            .flatten()
             .cloned()
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
@@ -6733,6 +6737,7 @@ fn dump_table_rows_streamed(
             ]
             .into_iter()
             .flatten()
+            .chain(row.source_asset_extra_paths.iter().map(String::as_str))
         }))?;
         for row in &manifests {
             additional_help_assets +=
@@ -7845,6 +7850,7 @@ fn dump_table_row_bytes(
 
     let mut source_asset_rows = 0;
     let mut emitted_help = false;
+    let mut source_asset_extra_paths = Vec::new();
     let mut source_assets = SourceAssetCompletenessReport::default();
     let source_asset_relative = if metadata_xml_relative.is_none() {
         let started = Instant::now();
@@ -7877,8 +7883,15 @@ fn dump_table_row_bytes(
                     }
                     WrittenSourceAsset::Emitted {
                         primary_path,
+                        additional_paths,
                         diagnostics,
-                    } => (Some(true), primary_path, diagnostics, None),
+                    } => {
+                        source_asset_extra_paths = additional_paths
+                            .into_iter()
+                            .map(|path| path.to_string_lossy().replace('\\', "/"))
+                            .collect();
+                        (Some(true), primary_path, diagnostics, None)
+                    }
                     WrittenSourceAsset::OpaqueNotEmitted {
                         primary_path,
                         diagnostics,
@@ -8069,6 +8082,7 @@ fn dump_table_row_bytes(
             module_text_path: module_text_relative,
             metadata_xml_path: metadata_xml_relative,
             source_asset_path: source_asset_relative,
+            source_asset_extra_paths,
             emitted_help,
             native_source_asset_omitted: source_assets.native_omitted != 0,
         },
