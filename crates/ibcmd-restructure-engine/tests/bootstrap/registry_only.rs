@@ -790,6 +790,48 @@ fn measured_descriptor_only_roots_change_registry_and_no_other_native_cache() {
 }
 
 #[test]
+fn existing_root_registry_binds_complete_cohort_and_explicit_runtime_side_effects() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingRootRegistryInput, RootLeafService, project_existing_root_registry,
+    };
+    for (profile, count) in [
+        (BootstrapProfile::Platform83, 35),
+        (BootstrapProfile::Platform85, 38),
+    ] {
+        let before = cohort(profile, false);
+        let after = cohort(profile, true);
+        let options = BootstrapOptions { profile, ..options() };
+        let old = plan(&before, &options).unwrap();
+        let new = plan(&after, &options).unwrap();
+        let registry = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            plan.params.iter().find(|row| row.name == rows::REGISTRY).unwrap().bytes.clone()
+        };
+        let old_registry = registry(&old);
+        let new_registry = registry(&new);
+        let forward = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &after.staged_rows,
+            registry: &old_registry,
+            profile,
+        }).expect("closed descriptor-only cohort must project the registry");
+        assert_eq!(forward.added.len(), count);
+        assert!(forward.removed.is_empty());
+        assert_eq!(inflate(&forward.registry.bytes).unwrap(), inflate(&new_registry).unwrap());
+        assert_eq!(forward.added.iter().filter(|item| matches!(item.service, RootLeafService::WebSocketRuntime { predefined: true })).count(), 1);
+        assert!(forward.added.iter().all(|item| !matches!(item.service, RootLeafService::RoleSecurity { .. })));
+        let reverse = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &after.staged_rows,
+            effective: &before.staged_rows,
+            registry: &new_registry,
+            profile,
+        }).unwrap();
+        assert_eq!(reverse.removed, forward.added);
+        assert!(reverse.added.is_empty());
+        assert_eq!(inflate(&reverse.registry.bytes).unwrap(), inflate(&old_registry).unwrap());
+    }
+}
+
+#[test]
 fn registry_only_owners_refuse_extra_fields_assets_and_competing_names() {
     use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
