@@ -580,6 +580,20 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 | `--verify`, `--no-verify` | Загрузка: сравнить с деревом конфигурацию, какой она станет, до записи в ConfigSave; расхождение отменяет загрузку (код -1). Проверяется любая загрузка; `--no-verify` пропускает проверку. Переменная `IBCMD_RS_STAGE_VERIFY=0\|1` делает то же для скриптов. |
 | `--source-version=<2.20\|2.21>` | Прежнее указание формата XML; вместо него — `--platform`. |
 
+### Возврат к конфигурации базы данных
+
+`ibcmd-rs infobase config reset` удаляет только подготовленную, ещё не
+применённую основную конфигурацию из ConfigSave в File, PostgreSQL и MSSQL.
+Используйте обычные параметры подключения, например
+`ibcmd-rs infobase config reset --db-path=<каталог>`.
+Активная Config, Params, Files, схема и записи приложения не меняются.
+Пустая ConfigSave — успешная операция без записи. Для файловой базы
+при удалении этапа создаётся прежняя копия `.ibcmd-rs.bak` рядом с базой;
+в SQL удаление проходит в одной проверяемой транзакции.
+
+Незавершённая операция, непроверенная подготовка, расширение, удалённый
+режим или аутентификация пользователя 1С отклоняются до изменения базы.
+
 ### Что пока не поддерживается
 
 Полный реестр команд по File / PostgreSQL / MSSQL, внешних зависимостей
@@ -595,7 +609,7 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
   `mobile-client`, `session`, `lock`, `binary-data-storage`;
 - команды `infobase dump`, `restore`, `clear`, `replicate` и параметры
   `infobase create --restore`;
-- `infobase config check`, `reset`, `repair`,
+- `infobase config check`, `repair`,
   `support`, `data-separation`, `extension`, `sign`;
 - `config generation-id` для расширений, удалённого соединения или
   аутентификации внутреннего пользователя 1С; для локальной основной

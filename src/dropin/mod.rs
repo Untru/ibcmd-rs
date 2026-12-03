@@ -39,6 +39,7 @@ mod generation_id;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
+mod reset;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -125,6 +126,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
+        Ok(Invocation::Reset(common)) => reset::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
         // Whole-file apply uses its own descriptor-bound publication executor.
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {

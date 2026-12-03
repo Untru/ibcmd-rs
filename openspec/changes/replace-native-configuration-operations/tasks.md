@@ -237,6 +237,10 @@ and `verify-change` / `review-change` to each integrated increment.
   service data, preserved application records and failed/stale plans.
   Keep immutable manifests and exact binary/source provenance on F:.
   Depends on 4b, 5b, 6a and 6b.
+- [ ] 8-reset. Native-free main `config reset` on File, PostgreSQL and
+  MSSQL (#817): discard the complete prepared stage only, prove retained
+  rows and no-op repeat on both profiles, reject unfinished state and
+  unsupported scopes. [Design](design-portable-config-reset.md).
 - [ ] 7a. Complete native File locale creation/roundtrip. The explicit
   `en_US_POSIX` initializer now passes the two-profile own creation tests.
   Actual physical `en_US` initialization and the full associated index

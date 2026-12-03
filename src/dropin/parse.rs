@@ -304,6 +304,8 @@ pub enum NodeKind {
     Load,
     /// `infobase config generation-id`.
     GenerationId,
+    /// `infobase config reset`.
+    Reset,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -375,7 +377,13 @@ pub static INFOBASE: Node = Node {
                     options: APPLY_OPTIONS,
                     children: &[],
                 },
-                unsupported("reset", "Возврат к конфигурации базы данных"),
+                Node {
+                    name: "reset",
+                    summary: "Возврат к конфигурации базы данных",
+                    kind: NodeKind::Reset,
+                    options: LOAD_OPTIONS,
+                    children: &[],
+                },
                 unsupported(
                     "repair",
                     "Восстановление конфигурации после незавершенной операции",
@@ -766,6 +774,7 @@ pub enum Invocation {
     Save(SaveRequest),
     Load(LoadRequest),
     GenerationId(Common),
+    Reset(Common),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1048,7 +1057,8 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Apply
         | NodeKind::Save
         | NodeKind::Load
-        | NodeKind::GenerationId => {}
+        | NodeKind::GenerationId
+        | NodeKind::Reset => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1073,6 +1083,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::GenerationId {
         return parse_generation_id(&scan);
+    }
+    if node.kind == NodeKind::Reset {
+        return parse_reset(&scan);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -1476,6 +1489,53 @@ fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
         return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
     }
     Ok(Invocation::GenerationId(common(scan)?))
+}
+
+/// Local main configuration stage only; a remote target or authentication
+/// option must never be silently replaced with a different local target.
+fn parse_reset(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [Opt::Pid, Opt::Remote] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    for opt in [
+        Opt::Extension,
+        Opt::Sqlcmd,
+        Opt::User,
+        Opt::Password,
+        Opt::Report,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+        Opt::System,
+        Opt::Lock,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    if let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    Ok(Invocation::Reset(common(scan)?))
 }
 
 /// `infobase config save`: one file argument, `--db`, and the connection.
@@ -2418,6 +2478,7 @@ mod tests {
                 NodeKind::GenerationId => {
                     assert!(matches!(result, Ok(Invocation::GenerationId(_))))
                 }
+                NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
                 NodeKind::Export
                 | NodeKind::Import
                 | NodeKind::ImportFiles

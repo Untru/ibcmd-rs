@@ -279,6 +279,50 @@ fn activate_config_source(
     })
 }
 
+/// Admit only the main table's ordinary completed preparation for reset.
+/// Unlike publication, reset does not interpret the effect of a deletion
+/// list: it discards that staged data. The versions inventory still proves
+/// that the selected stage belongs to the effective main configuration.
+#[doc(hidden)]
+pub fn validate_reset_inventory(
+    active: &BTreeSet<String>,
+    staged: &BTreeSet<String>,
+    versions: Option<&[u8]>,
+) -> Result<()> {
+    use ibcmd_config_apply::mssql_config_apply::sqlgen::UNFINISHED_NAMES;
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+    let unfinished = |name: &str, saved: bool| {
+        name.to_ascii_lowercase().ends_with(STAGE_NEW_SUFFIX)
+            || UNFINISHED_NAMES.iter().any(|marker| {
+                name.eq_ignore_ascii_case(marker)
+                    && !(saved && marker.eq_ignore_ascii_case(service::DELETED))
+            })
+    };
+    anyhow::ensure!(
+        !active.iter().any(|name| unfinished(name, false)),
+        "Config has an unfinished operation; reset requires repair first"
+    );
+    anyhow::ensure!(
+        !staged.iter().any(|name| unfinished(name, true)),
+        "ConfigSave has an unfinished operation; reset requires repair first"
+    );
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let versions = versions.context("ConfigSave has an incomplete stage without versions")?;
+    parse_versions_plain(&inflate_complete_row(versions)?)?;
+    let combined = active.union(staged).cloned().collect::<BTreeSet<_>>();
+    let unlisted =
+        super::config_dump_info::unlisted_entries(versions, combined.iter().map(String::as_str))?;
+    anyhow::ensure!(
+        unlisted.is_disjoint(staged),
+        "ConfigSave has an incomplete stage with unlisted physical rows"
+    );
+    let effective = combined.difference(&unlisted).cloned().collect();
+    super::config_dump_info::validate_effective_inventory(versions, &effective)
+}
+
 /// Reads the native generation-id of the same effective configuration that
 /// save/export publish; no CF or XML output is created. SQL Server fetches
 /// only the versions payload after resolving the effective inventory.
