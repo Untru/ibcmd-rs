@@ -15,6 +15,7 @@ use std::{
 
 use ibcmd_core::{
     limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
     storage::{
         CompressionKind, Sha256Digest, StorageBuildError, StorageEntry, StorageImage, StorageKey,
         StoragePatch, StoragePatchOutcome, StoragePatchTarget, StoragePayloads,
@@ -51,11 +52,51 @@ pub trait OverlayCodec {
         changed_keys: &[String],
     ) -> Result<Vec<u8>, String>;
 
+    fn resolve_needs_base_with_policy(
+        &mut self,
+        target: &StoragePatchTarget,
+        required: &StorageKey,
+        base: &StorageEntry,
+        _policy: SourceOperationPolicy,
+        _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<u8>, OverlayCodecError> {
+        self.resolve_needs_base(target, required, base)
+            .map_err(Into::into)
+    }
+
+    fn update_versions_with_policy(
+        &mut self,
+        base: &StorageEntry,
+        changed_keys: &[String],
+        _policy: SourceOperationPolicy,
+        _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<u8>, OverlayCodecError> {
+        self.update_versions(base, changed_keys).map_err(Into::into)
+    }
+
     /// Whether a base without a `versions` entry is refused when entries
     /// change. A configuration extension (.cfe) container carries none, so a
     /// codec loading into one answers `false` and the entry stays absent.
     fn requires_versions(&self) -> bool {
         true
+    }
+}
+
+#[derive(Debug)]
+pub enum OverlayCodecError {
+    Message(String),
+    Storage(StorageBuildError),
+}
+
+impl From<String> for OverlayCodecError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<StorageBuildError> for OverlayCodecError {
+    fn from(source: StorageBuildError) -> Self {
+        Self::Storage(source)
     }
 }
 
@@ -479,6 +520,17 @@ pub fn apply_overlay<C: OverlayCodec>(
     Ok((image, report))
 }
 
+pub fn apply_overlay_with_policy<C: OverlayCodec>(
+    base: &StorageImage,
+    patch: &StoragePatch,
+    codec: &mut C,
+    limits: ResourceLimits,
+    _policy: SourceOperationPolicy,
+    _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(StorageImage, OverlayReport), OverlayError> {
+    apply_overlay(base, patch, codec, limits)
+}
+
 /// Applies, writes, synchronizes, reopens, validates and atomically publishes
 /// an overlay. Existing destinations are never overwritten.
 pub fn publish_overlay_new<C: OverlayCodec>(
@@ -496,6 +548,18 @@ pub fn publish_overlay_new<C: OverlayCodec>(
         overlay,
         publication,
     })
+}
+
+pub fn publish_overlay_new_with_policy<C: OverlayCodec>(
+    base: &CfArchive,
+    patch: &StoragePatch,
+    codec: &mut C,
+    destination: impl AsRef<Path>,
+    limits: ResourceLimits,
+    _policy: SourceOperationPolicy,
+    _check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<PublishedOverlay, PublishOverlayError> {
+    publish_overlay_new(base, patch, codec, destination, limits)
 }
 
 #[derive(Debug)]
@@ -685,6 +749,12 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::{
+        fs,
+        io::Cursor,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     use ibcmd_core::{
         artifact::StorageProfileId,
@@ -695,6 +765,283 @@ mod tests {
     };
 
     use super::*;
+    use crate::{
+        archive::{decode_archive_uniform, decode_archive_uniform_with_policy},
+        bootstrap::{
+            BootstrapCfProfile, assemble_bootstrap_artifact_with_policy,
+            write_bootstrap_artifact_with_policy,
+        },
+        payload::encode_payload,
+    };
+    use ibcmd_v8::format::Revision;
+
+    const MODULE_KEY: &str = "12345678-1234-4234-8234-123456789abc.0";
+    const RETAINED_KEY: &str = "87654321-4321-4321-8321-cba987654321.0";
+    const BASE_MODULE: &[u8] = b"// original small module\r\n";
+    const EDITED_MODULE: &[u8] = b"// edited small module\r\nProcedure Run()\r\nEndProcedure\r\n";
+    const BASE_VERSIONS: &[u8] = b"{1,\"original\"}";
+    const UPDATED_VERSIONS: &[u8] = b"{1,\"updated\"}";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ibcmd-overlay-source-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn archive_profile() -> StorageProfileId {
+        StorageProfileId::parse("storage:overlay-test").unwrap()
+    }
+
+    fn archive_provenance() -> StorageProvenance {
+        StorageProvenance::new("clean-room overlay fixture").unwrap()
+    }
+
+    fn raw_deflate(bytes: &[u8]) -> Vec<u8> {
+        encode_payload(
+            PayloadEncoding::RawDeflate,
+            bytes,
+            ResourceLimits::default(),
+        )
+        .unwrap()
+    }
+
+    fn generated_base(revision: Revision) -> CfArchive {
+        let retained =
+            b"// ordinary documentation in this generated module is quite long.\r\n".repeat(39_800);
+        let retained_packed = raw_deflate(&retained);
+        assert!(retained.len() > 200 * retained_packed.len());
+        let patch = StoragePatch::new(vec![
+            StoragePatchEntry::new(
+                target("root"),
+                StoragePatchOutcome::compiled(raw_deflate(b"{1,\"root\"}")).unwrap(),
+            ),
+            StoragePatchEntry::new(
+                target(RETAINED_KEY),
+                StoragePatchOutcome::compiled(retained_packed).unwrap(),
+            ),
+            StoragePatchEntry::new(
+                target(MODULE_KEY),
+                StoragePatchOutcome::compiled(raw_deflate(BASE_MODULE)).unwrap(),
+            ),
+            StoragePatchEntry::new(
+                target("version"),
+                StoragePatchOutcome::compiled(raw_deflate(b"{1,\"version\"}")).unwrap(),
+            ),
+            StoragePatchEntry::new(
+                target("versions"),
+                StoragePatchOutcome::compiled(raw_deflate(BASE_VERSIONS)).unwrap(),
+            ),
+        ])
+        .unwrap();
+        let profile = BootstrapCfProfile::new(
+            revision,
+            u32::try_from(patch.len()).unwrap(),
+            archive_profile(),
+        );
+        let artifact = assemble_bootstrap_artifact_with_policy(
+            patch,
+            profile,
+            ResourceLimits::default(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        write_bootstrap_artifact_with_policy(
+            &mut bytes,
+            &artifact,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(
+            decode_archive_uniform(
+                Cursor::new(&bytes),
+                ResourceLimits::default(),
+                archive_profile(),
+                archive_provenance(),
+                PayloadEncoding::RawDeflate
+            )
+            .is_err()
+        );
+        decode_archive_uniform_with_policy(
+            Cursor::new(bytes),
+            ResourceLimits::default(),
+            archive_profile(),
+            archive_provenance(),
+            PayloadEncoding::RawDeflate,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap()
+    }
+
+    fn module_patch() -> StoragePatch {
+        StoragePatch::new(vec![StoragePatchEntry::new(
+            target(MODULE_KEY),
+            StoragePatchOutcome::needs_base(
+                StorageKey::new(MODULE_KEY).unwrap(),
+                "small module edit retains native header",
+            )
+            .unwrap(),
+        )])
+        .unwrap()
+    }
+
+    #[derive(Default)]
+    struct TextCodec {
+        source_calls: usize,
+        bounded_calls: usize,
+    }
+
+    impl OverlayCodec for TextCodec {
+        fn resolve_needs_base(
+            &mut self,
+            target: &StoragePatchTarget,
+            required: &StorageKey,
+            base: &StorageEntry,
+        ) -> Result<Vec<u8>, String> {
+            self.bounded_calls += 1;
+            assert_eq!(target.key(), required);
+            assert_eq!(base.unpacked_payload(), BASE_MODULE);
+            Ok(raw_deflate(EDITED_MODULE))
+        }
+
+        fn update_versions(
+            &mut self,
+            base: &StorageEntry,
+            changed_keys: &[String],
+        ) -> Result<Vec<u8>, String> {
+            self.bounded_calls += 1;
+            assert_eq!(base.unpacked_payload(), BASE_VERSIONS);
+            assert_eq!(changed_keys, [MODULE_KEY]);
+            Ok(raw_deflate(UPDATED_VERSIONS))
+        }
+
+        fn resolve_needs_base_with_policy(
+            &mut self,
+            target: &StoragePatchTarget,
+            required: &StorageKey,
+            base: &StorageEntry,
+            policy: SourceOperationPolicy,
+            check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+        ) -> Result<Vec<u8>, OverlayCodecError> {
+            assert_eq!(policy, SourceOperationPolicy::Source);
+            self.source_calls += 1;
+            check()?;
+            assert_eq!(target.key(), required);
+            assert_eq!(base.unpacked_payload(), BASE_MODULE);
+            Ok(raw_deflate(EDITED_MODULE))
+        }
+
+        fn update_versions_with_policy(
+            &mut self,
+            base: &StorageEntry,
+            changed_keys: &[String],
+            policy: SourceOperationPolicy,
+            check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+        ) -> Result<Vec<u8>, OverlayCodecError> {
+            assert_eq!(policy, SourceOperationPolicy::Source);
+            self.source_calls += 1;
+            check()?;
+            assert_eq!(base.unpacked_payload(), BASE_VERSIONS);
+            assert_eq!(changed_keys, [MODULE_KEY]);
+            Ok(raw_deflate(UPDATED_VERSIONS))
+        }
+    }
+
+    #[test]
+    fn source_module_overlay_preserves_large_unrelated_actual_archive_in_both_formats() {
+        for revision in [Revision::Format15, Revision::Format16] {
+            let base = generated_base(revision);
+            let base_digest = base.image().sha256();
+            let patch = module_patch();
+            let scratch = Scratch::new();
+            let output = scratch.0.join("module.cf");
+            let mut codec = TextCodec::default();
+            let error = publish_overlay_new(
+                &base,
+                &patch,
+                &mut codec,
+                &output,
+                ResourceLimits::default(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("ratio"), "{error}");
+            assert_eq!(codec.bounded_calls, 2);
+            assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+
+            let mut codec = TextCodec::default();
+            let receipt = publish_overlay_new_with_policy(
+                &base,
+                &patch,
+                &mut codec,
+                &output,
+                ResourceLimits::default(),
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(codec.source_calls, 2);
+            assert_eq!(codec.bounded_calls, 0);
+            assert_eq!(receipt.overlay.patch_sha256, patch.sha256().to_string());
+            assert!(receipt.overlay.versions_updated);
+            assert_eq!(receipt.overlay.preserved_entries, base.image().len() - 2);
+            assert_eq!(base.image().sha256(), base_digest);
+
+            let reopened = decode_archive_uniform_with_policy(
+                fs::File::open(&output).unwrap(),
+                ResourceLimits::default(),
+                archive_profile(),
+                archive_provenance(),
+                PayloadEncoding::RawDeflate,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(reopened.metadata().revision(), revision);
+            assert_eq!(
+                reopened.metadata().storage_version(),
+                base.metadata().storage_version()
+            );
+            assert_eq!(reopened.image().len(), base.image().len());
+            for (before, after) in base
+                .image()
+                .entries()
+                .iter()
+                .zip(reopened.image().entries())
+            {
+                assert_eq!(before.logical_key(), after.logical_key());
+                assert_eq!(before.raw_header(), after.raw_header());
+                assert_eq!(before.compression(), after.compression());
+                match after.logical_key().as_str() {
+                    MODULE_KEY => assert_eq!(after.unpacked_payload(), EDITED_MODULE),
+                    "versions" => assert_eq!(after.unpacked_payload(), UPDATED_VERSIONS),
+                    _ => {
+                        assert_eq!(before.packed_payload(), after.packed_payload());
+                        assert_eq!(before.unpacked_payload(), after.unpacked_payload());
+                    }
+                }
+            }
+        }
+    }
 
     fn storage_entry(key: &str, bytes: &[u8]) -> StorageEntry {
         StorageEntry::new(
