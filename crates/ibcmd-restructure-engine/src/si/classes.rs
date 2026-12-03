@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
-use super::{SiMain, parse};
+use super::{Insertion, NewRecord, SiMain, edit_records, parse};
 
-fn order(main: &SiMain) -> Result<Vec<usize>> {
+fn used_class_order(main: &SiMain) -> Result<Vec<usize>> {
     ensure!(
         main.classes.iter().collect::<BTreeSet<_>>().len() == main.classes.len()
             && main
@@ -26,8 +26,13 @@ fn order(main: &SiMain) -> Result<Vec<usize>> {
             order.push(record.kind);
         }
     }
+    Ok(order)
+}
+
+fn order(main: &SiMain) -> Result<Vec<usize>> {
+    let order = used_class_order(main)?;
     ensure!(
-        used.len() == main.classes.len(),
+        order.len() == main.classes.len(),
         "registry contains an unreferenced class"
     );
     Ok(order)
@@ -92,6 +97,10 @@ pub(crate) fn append_classes(text: &[u8], additional: &[&str]) -> Result<Vec<u8>
 pub(crate) fn canonical_classes(text: &[u8]) -> Result<Vec<u8>> {
     let main = parse(text)?;
     let order = order(&main)?;
+    remap_classes(text, &main, &order)
+}
+
+fn remap_classes(text: &[u8], main: &SiMain, order: &[usize]) -> Result<Vec<u8>> {
     if order == (0..main.classes.len()).collect::<Vec<_>>() {
         return Ok(text.to_vec());
     }
@@ -117,6 +126,207 @@ pub(crate) fn canonical_classes(text: &[u8]) -> Result<Vec<u8>> {
         check.classes == classes && order_from_output(&check)?,
         "registry class remap did not verify"
     );
+    Ok(result)
+}
+
+/// Identity and class from a complete, ordered Configuration membership.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RootMember {
+    pub uuid: String,
+    pub class: String,
+}
+
+/// A source-bound leaf descriptor. The caller proves its family, body and
+/// service semantics separately; this type carries only registry facts.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RootLeafAddition {
+    pub member: RootMember,
+    pub name: String,
+    /// Native-escaped synonym pairs, in descriptor order.
+    pub synonyms: Vec<(String, String)>,
+    pub flags: (u8, u8),
+}
+
+fn root_members(main: &SiMain, root: &str) -> Result<Vec<RootMember>> {
+    let first = main.records.first().context("empty registry")?;
+    let nil = uuid::Uuid::nil().to_string();
+    ensure!(
+        first.uuid == root && first.uuid != nil && first.parent == nil,
+        "registry root does not match the Configuration"
+    );
+    let mut seen = BTreeSet::new();
+    seen.insert(root);
+    let mut ancestors = vec![root];
+    let mut members = Vec::new();
+    for record in &main.records[1..] {
+        ensure!(
+            record.uuid != nil && seen.insert(record.uuid.as_str()),
+            "nil or duplicate registry UUID"
+        );
+        while ancestors.last().is_some_and(|id| *id != record.parent) {
+            ancestors.pop();
+        }
+        ensure!(
+            !ancestors.is_empty(),
+            "registry is not a complete depth-first root traversal"
+        );
+        if record.parent == root {
+            members.push(RootMember {
+                uuid: record.uuid.clone(),
+                class: main.classes[record.kind].clone(),
+            });
+        }
+        ancestors.push(record.uuid.as_str());
+    }
+    Ok(members)
+}
+
+/// Edit membership of root leaf objects against both complete ordered root
+/// inventories. A class can disappear only because its last verified record
+/// was removed by this operation; unrelated stale class bindings still refuse.
+/// This edits registry bytes only, not application/security/service state.
+pub fn transition_root_leaves(
+    text: &[u8],
+    root: &str,
+    before: &[RootMember],
+    after: &[RootMember],
+    additions: &[RootLeafAddition],
+) -> Result<Vec<u8>> {
+    let original = parse(text)?;
+    ensure!(
+        order(&original)? == (0..original.classes.len()).collect::<Vec<_>>(),
+        "registry class order is not its measured first-use traversal"
+    );
+    ensure!(
+        root_members(&original, root)? == before,
+        "registry does not match complete old root membership"
+    );
+    let previous = before
+        .iter()
+        .map(|member| (member.uuid.as_str(), member))
+        .collect::<BTreeMap<_, _>>();
+    let next = after
+        .iter()
+        .map(|member| (member.uuid.as_str(), member))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        next.len() == after.len()
+            && after
+                .iter()
+                .all(|member| crate::text::is_uuid_text(&member.uuid)
+                    && crate::text::is_uuid_text(&member.class)
+                    && member.uuid == member.uuid.to_ascii_lowercase()
+                    && member.class == member.class.to_ascii_lowercase()),
+        "invalid or duplicated effective root identity"
+    );
+    ensure!(
+        before
+            .iter()
+            .filter(|member| next.contains_key(member.uuid.as_str()))
+            .eq(after
+                .iter()
+                .filter(|member| previous.contains_key(member.uuid.as_str()))),
+        "retained root membership changed class or relative order"
+    );
+    let mut removals = Vec::new();
+    for member in before
+        .iter()
+        .filter(|member| !next.contains_key(member.uuid.as_str()))
+    {
+        let index = original
+            .index_of(&member.uuid)
+            .context("removed root member missing")?;
+        ensure!(
+            original.subtree_end(index) == index + 1,
+            "root membership removal is not a leaf"
+        );
+        removals.push(index);
+    }
+    let added = additions
+        .iter()
+        .map(|addition| (addition.member.uuid.as_str(), addition))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        added.len() == additions.len()
+            && added.len()
+                == after
+                    .iter()
+                    .filter(|member| !previous.contains_key(member.uuid.as_str()))
+                    .count(),
+        "root leaf addition census differs from membership"
+    );
+    for addition in additions {
+        let member = &addition.member;
+        ensure!(
+            next.get(member.uuid.as_str()).copied() == Some(member)
+                && original.index_of(&member.uuid).is_none(),
+            "new root member is not uniquely bound to a new identity"
+        );
+    }
+    if removals.is_empty() && additions.is_empty() {
+        return Ok(text.to_vec());
+    }
+
+    let extended = append_classes(
+        text,
+        &additions
+            .iter()
+            .map(|addition| addition.member.class.as_str())
+            .collect::<Vec<_>>(),
+    )?;
+    let main = parse(&extended)?;
+    let mut insertions = Vec::new();
+    let mut pending = Vec::new();
+    for member in after {
+        if let Some(addition) = added.get(member.uuid.as_str()) {
+            pending.push(NewRecord {
+                uuid: member.uuid.clone(),
+                parent: root.to_owned(),
+                kind: main
+                    .kind_of_class(&member.class)
+                    .context("new leaf class absent")?,
+                name: addition.name.clone(),
+                synonyms: addition.synonyms.clone(),
+                flags: addition.flags,
+            });
+        } else if !pending.is_empty() {
+            let at = main
+                .index_of(&member.uuid)
+                .context("retained insertion anchor absent")?;
+            insertions.push(Insertion {
+                at,
+                records: std::mem::take(&mut pending),
+            });
+        }
+    }
+    if !pending.is_empty() {
+        insertions.push(Insertion {
+            at: main.records.len(),
+            records: pending,
+        });
+    }
+    let edited = edit_records(&extended, &main, &insertions, &removals)?;
+    let parsed = parse(&edited)?;
+    // The preimage was canonical and every newly bound class has a record.
+    // Derive the class order from this exact edit, without relaxing the
+    // normal canonical_classes check on an external or stale registry.
+    let used = used_class_order(&parsed)?;
+    let result = remap_classes(&edited, &parsed, &used)?;
+    let verified = parse(&result)?;
+    ensure!(
+        order_from_output(&verified)? && root_members(&verified, root)? == after,
+        "edited registry did not bind effective root membership"
+    );
+    for addition in additions {
+        let index = verified
+            .index_of(&addition.member.uuid)
+            .context("new leaf missing after remap")?;
+        ensure!(
+            verified.records[index].name == addition.name
+                && verified.subtree_end(index) == index + 1,
+            "new leaf descriptor record did not round-trip"
+        );
+    }
     Ok(result)
 }
 
@@ -178,6 +388,156 @@ mod tests {
             before
         );
         assert_eq!(canonical_classes(&before).unwrap(), before);
+    }
+
+    #[test]
+    fn removing_last_leaf_class_remaps_retained_records_without_touching_tails() {
+        let classes = (0..12).map(class).collect::<Vec<_>>();
+        let before = row(&classes, &(0..12).collect::<Vec<_>>());
+        let original = parse(&before).unwrap();
+        let root = &original.records[0].uuid;
+        let members = root_members(&original, root).unwrap();
+        let after = transition_root_leaves(&before, root, &members, &members[1..], &[]).unwrap();
+        let result = parse(&after).unwrap();
+        assert_eq!(result.classes, [&classes[..1], &classes[2..]].concat());
+        assert_eq!(result.records.len(), original.records.len() - 1);
+        for (n, old_index) in (0..original.records.len()).filter(|i| *i != 1).enumerate() {
+            let old = &original.records[old_index];
+            let new = &result.records[n];
+            assert_eq!(result.classes[new.kind], original.classes[old.kind]);
+            assert_eq!(old.uuid, new.uuid);
+            assert_eq!(old.parent, new.parent);
+            assert_eq!(
+                &before[original.kind_spans[old_index].1..old.end],
+                &after[result.kind_spans[n].1..new.end]
+            );
+        }
+    }
+
+    fn leaf(n: usize, class_id: String) -> RootLeafAddition {
+        RootLeafAddition {
+            member: RootMember {
+                uuid: format!("c0000000-0000-4000-8000-{n:012}"),
+                class: class_id,
+            },
+            name: format!("Leaf{n}"),
+            synonyms: vec![("ru".into(), "A, {value} and \"\"quotes\"\"".into())],
+            flags: (0, 0),
+        }
+    }
+
+    #[test]
+    fn mixed_first_last_root_classes_and_shared_classes_remain_exact() {
+        let classes = (0..12).map(class).collect::<Vec<_>>();
+        let before = row(&classes, &(0..12).chain([11]).collect::<Vec<_>>());
+        let original = parse(&before).unwrap();
+        let root = &original.records[0].uuid;
+        let members = root_members(&original, root).unwrap();
+        let a = leaf(100, class(15));
+        let b = leaf(101, class(11));
+        let c = leaf(102, class(16));
+        let mut next = vec![a.member.clone(), b.member.clone()];
+        // Remove the only member of class 1 and retain a shared class. Add a
+        // new class at both ends, including an insertion after a trailing cut.
+        next.extend_from_slice(&members[1..members.len() - 1]);
+        next.push(c.member.clone());
+        let edited = transition_root_leaves(
+            &before,
+            root,
+            &members,
+            &next,
+            &[c.clone(), a.clone(), b.clone()],
+        )
+        .unwrap();
+        let parsed = parse(&edited).unwrap();
+        let mut expected_classes = vec![class(0), class(15), class(11)];
+        expected_classes.extend((2..11).map(class));
+        expected_classes.push(class(16));
+        assert_eq!(parsed.classes, expected_classes);
+        assert_eq!(root_members(&parsed, root).unwrap(), next);
+        for (index, record) in original.records.iter().enumerate() {
+            if let Some(retained) = parsed.index_of(&record.uuid) {
+                let new = &parsed.records[retained];
+                assert_eq!(parsed.classes[new.kind], original.classes[record.kind]);
+                assert_eq!(
+                    &before[original.kind_spans[index].1..record.end],
+                    &edited[parsed.kind_spans[retained].1..new.end]
+                );
+            }
+        }
+        let unchanged = transition_root_leaves(&edited, root, &next, &next, &[]).unwrap();
+        assert_eq!(unchanged, edited);
+    }
+
+    #[test]
+    fn root_leaf_edits_refuse_malformed_preimages_and_unbound_changes() {
+        let classes = (0..3).map(class).collect::<Vec<_>>();
+        let before = row(&classes, &[0, 1, 2]);
+        let original = parse(&before).unwrap();
+        let root = &original.records[0].uuid;
+        let members = root_members(&original, root).unwrap();
+        let a = leaf(100, class(3));
+        let mut next = members.clone();
+        next.push(a.member.clone());
+        assert!(
+            transition_root_leaves(
+                &before,
+                root,
+                &members[1..],
+                &next,
+                std::slice::from_ref(&a)
+            )
+            .is_err()
+        );
+        assert!(transition_root_leaves(&before, root, &members, &next, &[]).is_err());
+        assert!(
+            transition_root_leaves(&before, root, &members, &members, std::slice::from_ref(&a))
+                .is_err()
+        );
+        let reordered = [members[1].clone(), members[0].clone()];
+        assert!(transition_root_leaves(&before, root, &members, &reordered, &[]).is_err());
+        let mut changed_class = members.clone();
+        changed_class[0].class = class(2);
+        assert!(transition_root_leaves(&before, root, &members, &changed_class, &[]).is_err());
+        let stale = row(&[class(0), class(1), class(2), class(3)], &[0, 1, 2]);
+        assert!(transition_root_leaves(&stale, root, &members, &members[1..], &[]).is_err());
+        let duplicate = [members[0].clone(), members[0].clone()];
+        assert!(transition_root_leaves(&before, root, &members, &duplicate, &[]).is_err());
+        // A retained record with descendants cannot be removed by a leaf-only
+        // edit. Construct that native depth-first hierarchy explicitly.
+        let mut child = leaf(200, class(2));
+        child.member.uuid = members[1].uuid.clone();
+        let nested = String::from_utf8(before.clone()).unwrap().replace(
+            &format!("{},{},2,", members[1].uuid, root),
+            &format!("{},{},2,", members[1].uuid, members[0].uuid),
+        );
+        let only_root_parent = &members[..1];
+        assert!(
+            transition_root_leaves(nested.as_bytes(), root, only_root_parent, &[], &[]).is_err()
+        );
+        let mut target = only_root_parent.to_vec();
+        target.push(child.member.clone());
+        assert!(
+            transition_root_leaves(nested.as_bytes(), root, only_root_parent, &target, &[child])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_root_alone_survives_first_and_last_leaf_membership() {
+        let before = row(&[class(0)], &[0]);
+        let parsed = parse(&before).unwrap();
+        let root = &parsed.records[0].uuid;
+        let first = leaf(100, class(3));
+        let second = leaf(101, class(4));
+        let members = vec![first.member.clone(), second.member.clone()];
+        let added = transition_root_leaves(&before, root, &[], &members, &[first, second]).unwrap();
+        assert_eq!(
+            parse(&added).unwrap().classes,
+            vec![class(0), class(3), class(4)]
+        );
+        let removed = transition_root_leaves(&added, root, &members, &[], &[]).unwrap();
+        assert_eq!(removed, before);
     }
 
     #[test]

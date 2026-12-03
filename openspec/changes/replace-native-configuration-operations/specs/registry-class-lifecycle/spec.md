@@ -80,6 +80,31 @@ than treating Role metadata as harmless opaque copy rows.
 - **WHEN** an edited Rights body is classified
 - **THEN** the planner SHALL refuse this inconsistent preimage before publication
 
+### Requirement: Shared root membership editing preserves unrelated registry records
+
+The registry writer SHALL bind additions and removals of root leaf records to
+the complete ordered old and effective Configuration membership. It SHALL
+derive insertion positions and canonical class ranks from traversal, remove
+a newly unused class only as a consequence of a verified record removal, and
+preserve unrelated record bytes except for their remapped kind rank. A
+malformed prior registry, missing identity, ambiguous descriptor or removed
+record with descendants SHALL refuse. Family-specific application, resource
+and security transitions SHALL retain their independent admission checks.
+
+#### Scenario: Several first-use root classes are introduced and removed
+
+- **GIVEN** a canonical registry whose ordered top-level identities match the stored Configuration descriptor
+- **WHEN** a verified leaf membership edit inserts or removes whole classes
+- **THEN** every record SHALL resolve to its intended class after first-use reindexing
+- **AND** all unrelated records and their byte tails SHALL be preserved
+- **AND** an unchanged membership SHALL preserve the original registry bytes
+
+#### Scenario: An old class was already unreferenced
+
+- **GIVEN** an old registry containing a stale class without a record
+- **WHEN** a root leaf edit is proposed
+- **THEN** the edit SHALL reject the old registry instead of silently repairing it
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

@@ -1,4 +1,4 @@
-"""Compact, opt-in native File oracle for Role membership/body/default changes.
+"""Compact, opt-in native File oracle for Role and root-leaf membership changes.
 
 The inputs are the three generated, immutable first-apply Role controls.
 No production databases or typical configuration corpus is used. The output
@@ -24,6 +24,10 @@ GIB = 1024**3
 MIB = 1024**2
 FILE_RESERVE = 15 * GIB
 CONTROL_MANIFEST = 'ffe301d03a7b96cc4fae7baf14b7f43cbb329142929a3c5f39b4fd5fa8668b02'
+REGISTRY_COHORT = ('registry-family-native-cohort-30026a003d', '1e7885aca063e88f99a46a7dc48a8656e387c81aa3e0350b2fd241dbf5d3867b')
+REGISTRY_AUX27 = ('registry-family-native-cohort-37336d2ea3', 'bf2f182585a37d6ad8661db584c187e180dac93e32a9db82fc33c34d490a7e0e')
+REGISTRY_CASES = ('root-leaf-add', 'root-leaf-remove')
+REGISTRY_FOLDERS = frozenset(('DocumentNumerators', 'EventSubscriptions', 'FunctionalOptionsParameters', 'HTTPServices', 'Interfaces', 'SessionParameters', 'StyleItems', 'WebServices', 'WebSocketClients', 'XDTOPackages', 'PaletteColors'))
 ROLE = 'CovObjectRights'
 RENAMED = 'RoleLifecycleRenamed'
 SCAFFOLD_ROLE = 'CovTemplate'
@@ -100,6 +104,40 @@ def control(root, manifest, profile, mode):
     assert sha(folder / 'applied-rows.json') == entry['readback_sha256']
     assert tree(folder / 'source') == entry['source']
     return folder, entry
+
+
+def registry_cohort_plans(lab):
+    root = (lab / REGISTRY_COHORT[0]).resolve(strict=True)
+    assert root.is_relative_to(lab)
+    manifest = root / 'manifest.json'
+    assert sha(manifest) == REGISTRY_COHORT[1]
+    entries = json.loads(manifest.read_bytes())['cases']
+
+    def checked(profile, mode):
+        entry = next(c for c in entries if c['profile'] == profile and c['mode'] == mode)
+        assert entry['success']
+        folder = root / (profile + '-' + mode)
+        if profile == PROFILES[0] and mode == 'aux-only':
+            parent = (lab / REGISTRY_AUX27[0]).resolve(strict=True)
+            assert parent.is_relative_to(lab) and sha(parent / 'manifest.json') == REGISTRY_AUX27[1]
+            folder = parent / (profile + '-' + mode)
+            reference = entry['reused_immutable_control']
+            assert reference['manifest_sha256'] == REGISTRY_AUX27[1]
+            assert Path(reference['directory']).resolve(strict=True) == folder.resolve(strict=True)
+        folder = folder.resolve(strict=True)
+        assert folder.is_relative_to(lab)
+        assert sha(folder / 'applied.1CD') == entry['applied_sha256']
+        assert sha(folder / 'applied-rows.json') == entry['readback_sha256']
+        assert tree(folder / 'source') == entry['source']
+        return folder, entry
+
+    for profile in PROFILES:
+        auxiliary, a = checked(profile, 'aux-only')
+        mixed, b = checked(profile, 'mixed-cohort')
+        for case, old, new, old_entry, new_entry in ((REGISTRY_CASES[0], auxiliary, mixed, a, b), (REGISTRY_CASES[1], mixed, auxiliary, b, a)):
+            changed = verified_delta(case, old_entry['source'], new_entry['source'])
+            print(profile, case, len(changed), 'controlled source paths')
+            yield profile, case, old, new, old_entry, new_entry, None
 
 
 def replace_bytes_once(data, old, new):
@@ -234,6 +272,23 @@ def source_delta(before, expected):
     return changed
 
 
+def verified_delta(case, before, expected):
+    if case not in REGISTRY_CASES:
+        return source_delta(before, expected)
+    assert before['Configuration.xml'] != expected['Configuration.xml']
+    old = set(before) - {'Configuration.xml'}
+    new = set(expected) - {'Configuration.xml'}
+    assert all(before[path] == expected[path] for path in old & new)
+    added, removed = new - old, old - new
+    if case == REGISTRY_CASES[0]:
+        assert added and not removed
+    else:
+        assert removed and not added
+    paths = added | removed
+    assert all(len(Path(path).parts) == 2 and Path(path).parts[0] in REGISTRY_FOLDERS and Path(path).suffix == '.xml' for path in paths)
+    return sorted(paths | {'Configuration.xml'})
+
+
 def prepare_source(case, target, source, role_donor=None):
     shutil.copytree(target / 'source', source)
     if case in ('add-empty', 'remove-rights-body'):
@@ -298,8 +353,10 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     prepare_source(case, target, source, donor)
     source_hashes = tree(source)
     assert source_hashes == planned_source(case, target, target_entry, donor)
-    changed = source_delta(before_entry['source'], source_hashes)
+    changed = verified_delta(case, before_entry['source'], source_hashes)
     record.update({'profile': profile, 'case': case, 'source_hashes': source_hashes, 'changed_source_paths': changed, 'native_input_sha256': sha(db), 'steps': []})
+    if case in REGISTRY_CASES:
+        record['independent_first_state_control'] = {'file_sha256': target_entry['applied_sha256'], 'rows_sha256': target_entry['readback_sha256']}
     save()
     tmp = work / 'tmp'
     tmp.mkdir()
@@ -358,6 +415,7 @@ def main():
     parser.add_argument('--native27', type=Path, required=True)
     parser.add_argument('--native85', type=Path, required=True)
     parser.add_argument('--execute', action='store_true', help='run native references; default is read-only plan')
+    parser.add_argument('--matrix', choices=('roles', 'registry', 'all'), default='roles', help='choose Role, descriptor-only registry cohort, or both')
     args = parser.parse_args()
     lab = args.lab_root.resolve(strict=True)
     assert os.name == 'nt' and lab.drive.upper() == 'F:' and lab.is_dir()
@@ -370,7 +428,7 @@ def main():
     assert sha(reader) == args.reader_sha256
     executables = {PROFILES[0]: args.native27.resolve(strict=True), PROFILES[1]: args.native85.resolve(strict=True)}
     plans = []
-    for profile in PROFILES:
+    for profile in PROFILES if args.matrix != 'registry' else ():
         for case, before_mode, target_mode in CASES:
             old, old_entry = control(controls, manifest, profile, before_mode)
             new, new_entry = control(controls, manifest, profile, target_mode)
@@ -392,6 +450,8 @@ def main():
         changed = source_delta(old_entry['source'], planned_source(RETAINED_BODY_CASE, old, old_entry, donor))
         print(profile, RETAINED_BODY_CASE, len(changed), 'controlled source paths')
         plans.append((profile, RETAINED_BODY_CASE, old, old, old_entry, old_entry, donor))
+    if args.matrix != 'roles':
+        plans.extend(registry_cohort_plans(lab))
     print('Validated controls; planned native existing stages:', len(plans), 'File reserve 15 GiB; SQL follow-up reserve 20 GiB')
     disk = estimated_peak(lab, plans)
     print(json.dumps(disk, indent=2))
@@ -400,9 +460,12 @@ def main():
     if not disk['eligible']:
         raise RuntimeError('F: reserve plus conservative planned native peak is insufficient; no run directory created')
     reserve(lab)
-    root = lab / ('native-existing-role-lifecycle-' + uuid.uuid4().hex)
+    lane = 'role' if args.matrix == 'roles' else 'registry' if args.matrix == 'registry' else 'role-registry'
+    root = lab / ('native-existing-' + lane + '-lifecycle-' + uuid.uuid4().hex)
     root.mkdir()
     receipt = {'control_manifest_sha256': CONTROL_MANIFEST, 'first_role_control_manifests': {p: pair[1] for p, pair in FIRST_ROLE_CONTROLS.items()}, 'reader_sha256': sha(reader), 'native_sha256': {p: sha(exe) for p, exe in executables.items()}, 'preflight': disk, 'cases': []}
+    if args.matrix != 'roles':
+        receipt['registry_control_manifests'] = [REGISTRY_COHORT[1], REGISTRY_AUX27[1]]
 
     def save():
         (root / 'manifest.json').write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding='utf8')
