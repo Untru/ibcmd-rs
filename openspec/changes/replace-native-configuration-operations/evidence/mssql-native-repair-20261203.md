@@ -89,11 +89,17 @@ observed 400 immediately preceding 500 (about 8 ms between reads), and
 terminated the owned native process on the observed 500. The *persisted*
 500 has 341 / 358 pending NG relations, `.new` clones plus `commit`, retained
 ConfigSave, 16 Params `.sinew` records, prospective Files and changed core
-seed rows. It is **not** the Status 200 rollback state. Default native
-repair on both of these exact 500 captures refuses with unfinished save
-operation; all retained physical row bytes and normalized complete catalogue
-are unchanged. Other late-state mode semantics need full independent proof.
-The own executor must refuse them until that transition is implemented.
+seed rows. It is **not** the Status 200 rollback state. A second replay
+restored each genuine persisted Status 500 capture independently for all
+four repair modes (eight additional controls). Default, `--commit`,
+`--rollback` and `--fix-metadata` all refuse with unfinished save operation
+(exit -1), as do native check and the repeated same repair invocation. The
+complete retained physical service rows and the normalized catalogue are
+unchanged after each invocation; all 341 / 358 NG relations remain. Each
+disposable database was removed and the removal verified. The observed
+Status 500 class therefore requires refusal, not an inferred transition to
+Status 100. This does not classify other late states, including the observed
+but not independently persisted Status 400, or different save markers.
 
 ## Retained immutable receipt hashes
 
@@ -109,6 +115,7 @@ paths or data are part of this evidence document.
 | Completed compact controls | `e0e6390e45052a1dc70a9f3e087b9ad5f87c04a9f106696f14294c388a4036b3` | `c9eeaebcc3249478c4861bfbfce839cab1967c9c3cd5f44512b64569c85da62f` |
 | Native continuation | `ecd0667e390b344ed2db5940d2ba0d91d0cb702d9eec1c52523f30c17ad77e1d` | `7d431355e4587f39b702cf91f7faaaa708f8fc5070706c706a5e0e5aad54de00` |
 | Genuine persisted Status 500 captures | `0b843a87a980a8da7c0e2e4b8c7a69713363b980eb562fcbbb56eaa1297c17a1` | `c1a2101e92d4a0901065ab7a2113b30e5bfddb317ceb94136bc31a77f15965df` |
+| Completed Status 500 mode replay | `c69a867b5a9a6225a32a315e953595a7a7ab19f24945efef8987b201763fd55c` | `b82ec0ac2d6247ad019ae973fda280a3c5aeae62c1e3cc2345711b2f1bb7283f` |
 
 The first prepared/structure harness completed its eight controls per
 profile before a comparison-harness bug encountered dropped relations in
