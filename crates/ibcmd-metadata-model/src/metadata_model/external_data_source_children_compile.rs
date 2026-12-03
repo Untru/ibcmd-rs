@@ -10,7 +10,7 @@ use ibcmd_schema::external_data_source_children as schema;
 use ibcmd_xml::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
 use super::attribute::{attribute_body, bool_prop, string_prop};
-use super::brace::Brace;
+use super::brace::{Brace, parse_row};
 use super::export::{ExportContext, NameIndex, write_document};
 use super::external_data_source_children::{decode_row, owned_names};
 use super::objects::parts::{Obj, collection, compatibility};
@@ -183,7 +183,7 @@ fn inline_field(context: &DescriptorContext, field: &Element) -> Result<Brace> {
     ])
 }
 
-fn owner_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
+fn owner_collections(obj: &Obj<'_>, full: &str, kind: &str) -> Result<Vec<Brace>> {
     let mut forms = Vec::new();
     let mut templates = Vec::new();
     let mut fields = Vec::new();
@@ -224,13 +224,13 @@ fn owner_collections(obj: &Obj<'_>, full: &str) -> Result<Vec<Brace>> {
                 );
                 fields.push(inline_field(obj.cx, child)?);
             }
-            other => bail!("unrepresented EDS Table child {other}"),
+            other => bail!("unrepresented EDS {kind} child {other}"),
         }
     }
     Ok(vec![
-        collection(schema::TABLE_FORMS_COLLECTION, forms),
+        collection(schema::forms_collection(kind), forms),
         collection(schema::TEMPLATES_COLLECTION, templates),
-        collection(schema::TABLE_COMMANDS_COLLECTION, vec![]),
+        collection(schema::commands_collection(kind), vec![]),
         collection(schema::FIELDS_COLLECTION, fields),
     ])
 }
@@ -360,7 +360,7 @@ pub(super) fn compile_table(
         &obj,
         schema::TABLE_KIND,
         body,
-        owner_collections(&obj, full)?,
+        owner_collections(&obj, full, schema::TABLE_KIND)?,
         original,
     )
 }
@@ -490,6 +490,226 @@ pub(super) fn compile_cube(
         schema::CUBE_KIND,
         body,
         cube_collections(&obj, full)?,
+        original,
+    )
+}
+
+fn source_uuid_bound(context: &DescriptorContext, id: &str) -> bool {
+    context.index.objects_by_uuid.contains_key(id)
+        || context.index.children.values().any(|value| value == id)
+        || context
+            .index
+            .generated_types
+            .values()
+            .any(|entry| entry.type_id == id || entry.value_id == id)
+        || context.index.configuration_uuid.as_deref() == Some(id)
+}
+
+fn hidden_dimension_ids(
+    context: &DescriptorContext,
+    stored: Option<[String; 2]>,
+) -> Result<[String; 2]> {
+    let ids = match stored {
+        Some(ids) => ids,
+        None => {
+            let fresh = || loop {
+                let value = uuid::Uuid::new_v4().to_string();
+                if !source_uuid_bound(context, &value) {
+                    break value;
+                }
+            };
+            let member = fresh();
+            let parent = loop {
+                let candidate = fresh();
+                if candidate != member {
+                    break candidate;
+                }
+            };
+            [member, parent]
+        }
+    };
+    ensure!(
+        ids[0] != ids[1],
+        "duplicate hidden EDS dimension field identities"
+    );
+    for id in &ids {
+        let parsed = uuid::Uuid::parse_str(id)?;
+        ensure!(
+            parsed.get_version_num() == 4
+                && parsed.get_variant() == uuid::Variant::RFC4122
+                && parsed.to_string() == *id,
+            "invalid hidden EDS dimension field identity"
+        );
+        ensure!(
+            !source_uuid_bound(context, id),
+            "hidden EDS dimension field collides with source graph"
+        );
+    }
+    Ok(ids)
+}
+
+fn scalar(name: &str, value: impl ToString) -> Element {
+    Element {
+        name: name.to_owned(),
+        text: value.to_string(),
+        ..Element::default()
+    }
+}
+
+fn container(name: &str, children: Vec<Element>) -> Element {
+    Element {
+        name: name.to_owned(),
+        children,
+        ..Element::default()
+    }
+}
+
+/// Reuse the common attribute encoder for the two hidden Field records.
+/// Their exact shape is measured native data, not a new XML-side identity.
+fn hidden_dimension_field(
+    context: &DescriptorContext,
+    id: &str,
+    name: &str,
+    pattern: Element,
+) -> Result<Brace> {
+    let props = container(
+        schema::XML_PROPERTIES,
+        vec![
+            scalar("Name", name),
+            pattern,
+            scalar("NameInDataSource", format!("[{name}]")),
+            scalar("AllowNull", "true"),
+        ],
+    );
+    let field = Element {
+        name: schema::FIELD_KIND.to_owned(),
+        attrs: vec![("uuid".to_owned(), id.to_owned())],
+        children: vec![props],
+        ..Element::default()
+    };
+    inline_field(context, &field)
+}
+
+pub(super) fn compile_dimension_table(
+    object: &ObjectXml<'_>,
+    original: &[u8],
+    context: &DescriptorContext,
+    stored_ids: Option<[String; 2]>,
+) -> Result<Brace> {
+    let full = logical_name(object, context)?;
+    ensure!(
+        full.starts_with(ibcmd_schema::external_data_source::FULL_NAME_PREFIX)
+            && full.split('.').count() == 6,
+        "invalid external-source DimensionTable owner"
+    );
+    let obj = Obj::new(object, context)?;
+    let mut body = complete_body(&obj, schema::DIMENSION_TABLE_KIND)?;
+    body[schema::DIMENSION_NAME_IN_DATA_SOURCE_SLOT] = string_prop(obj.props, "NameInDataSource");
+    body[schema::DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT] =
+        string_prop(obj.props, "HierarchyNameInDataSource");
+    body[schema::DIMENSION_PRESENTATION_FIELD_SLOT] =
+        field_reference(&obj, full, "PresentationField")?;
+    body[schema::DIMENSION_LEVEL_NUMBER_SLOT] =
+        Brace::atom(obj.text("LevelNumber").parse::<u64>()?);
+    body[schema::DIMENSION_UNFILLED_PARENT_VALUE_SLOT] =
+        typed_value(obj.props.child("UnfilledParentValue"), context)?;
+    for (slot, name) in [
+        (schema::DIMENSION_HIERARCHICAL_SLOT, "Hierarchical"),
+        (
+            schema::DIMENSION_USE_STANDARD_COMMANDS_SLOT,
+            "UseStandardCommands",
+        ),
+        (schema::DIMENSION_QUICK_CHOICE_SLOT, "QuickChoice"),
+        (
+            schema::DIMENSION_INCLUDE_HELP_IN_CONTENTS_SLOT,
+            "IncludeHelpInContents",
+        ),
+    ] {
+        body[slot] = obj.flag(name)?;
+    }
+    for (slot, name) in [
+        (
+            schema::DIMENSION_DEFAULT_OBJECT_FORM_SLOT,
+            "DefaultObjectForm",
+        ),
+        (schema::DIMENSION_DEFAULT_LIST_FORM_SLOT, "DefaultListForm"),
+        (
+            schema::DIMENSION_DEFAULT_CHOICE_FORM_SLOT,
+            "DefaultChoiceForm",
+        ),
+    ] {
+        body[slot] = form_reference(context, obj.text(name), false)?;
+    }
+    for (slot, name) in [
+        (
+            schema::DIMENSION_OBJECT_PRESENTATION_SLOT,
+            "ObjectPresentation",
+        ),
+        (
+            schema::DIMENSION_EXTENDED_OBJECT_PRESENTATION_SLOT,
+            "ExtendedObjectPresentation",
+        ),
+        (schema::DIMENSION_LIST_PRESENTATION_SLOT, "ListPresentation"),
+        (
+            schema::DIMENSION_EXTENDED_LIST_PRESENTATION_SLOT,
+            "ExtendedListPresentation",
+        ),
+        (schema::DIMENSION_EXPLANATION_SLOT, "Explanation"),
+    ] {
+        body[slot] = obj.loc(name);
+    }
+    for default in schema::DIMENSION_TABLE_UNMODELED_DEFAULTS {
+        let wrapped = parse_row(default.wrapped_value.as_bytes())?;
+        let [value] = wrapped
+            .as_list()
+            .ok_or_else(|| anyhow!("invalid EDS schema default"))?
+        else {
+            bail!("invalid EDS schema default arity")
+        };
+        body[default.body_slot] = value.clone();
+    }
+    let [member, parent] = hidden_dimension_ids(context, stored_ids)?;
+    let reference_type = body[schema::DIMENSION_REFERENCE_TYPE_SLOT]
+        .as_atom()
+        .ok_or_else(|| anyhow!("missing generated DimensionTable Ref TypeId"))?
+        .to_owned();
+    let member_pattern = container(
+        "Type",
+        vec![
+            scalar("Type", "xs:string"),
+            container(
+                "StringQualifiers",
+                vec![
+                    scalar("Length", schema::DIMENSION_MEMBER_BUILTIN_LENGTH),
+                    scalar("AllowedLength", "Variable"),
+                ],
+            ),
+        ],
+    );
+    let parent_pattern = container("Type", vec![scalar("TypeId", reference_type)]);
+    body[schema::DIMENSION_MEMBER_FIELD_SLOT] = hidden_dimension_field(
+        context,
+        &member,
+        schema::DIMENSION_MEMBER_BUILTIN_NAME,
+        member_pattern,
+    )?;
+    body[schema::DIMENSION_PARENT_FIELD_SLOT] = hidden_dimension_field(
+        context,
+        &parent,
+        schema::DIMENSION_PARENT_BUILTIN_NAME,
+        parent_pattern,
+    )?;
+    body[schema::DIMENSION_MEMBER_TYPED_REF_SLOT] = brace_list![
+        Brace::num(0),
+        Brace::num(1),
+        super::types::metadata_ref_uuid(&member)
+    ];
+    body[schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::uuid(&parent);
+    finish_descriptor(
+        &obj,
+        schema::DIMENSION_TABLE_KIND,
+        body,
+        owner_collections(&obj, full, schema::DIMENSION_TABLE_KIND)?,
         original,
     )
 }

@@ -1204,7 +1204,11 @@ pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> 
 #[doc(hidden)]
 pub fn dimension_table_builtin_field_ids(text: &str) -> Result<[String; 2]> {
     let tree = parse_row(text.as_bytes())?;
-    let row = Row::parse(&tree, schema::DIMENSION_TABLE_KIND)?;
+    dimension_table_builtin_field_ids_from_row(&tree)
+}
+
+fn dimension_table_builtin_field_ids_from_row(tree: &Brace) -> Result<[String; 2]> {
+    let row = Row::parse(tree, schema::DIMENSION_TABLE_KIND)?;
     let field_id = |slot| -> Result<String> {
         let wrapper = list(item(row.payload, slot)?)?;
         let field = list(item(wrapper, 0)?)?;
@@ -1216,6 +1220,33 @@ pub fn dimension_table_builtin_field_ids(text: &str) -> Result<[String; 2]> {
         field_id(schema::DIMENSION_MEMBER_FIELD_SLOT)?,
         field_id(schema::DIMENSION_PARENT_FIELD_SLOT)?,
     ])
+}
+
+/// Verify a stored DimensionTable against its exact projected Designer XML.
+/// Native XML import generates a new pair of hidden field UUIDs on each
+/// compilation. Reconstruct using only the two identities actually found in
+/// the bound stored record and require the complete reconstructed tree to
+/// equal that record. This is a validation route, not a source import writer.
+#[doc(hidden)]
+pub fn verify_dimension_table_native_projection(
+    path: &std::path::Path,
+    xml: &[u8],
+    context: &super::DescriptorContext,
+    stored: &Brace,
+) -> Result<()> {
+    let ids = dimension_table_builtin_field_ids_from_row(stored)?;
+    let rebuilt = super::compile_descriptor_with_dimension_ids(
+        schema::DIMENSION_TABLE_KIND,
+        path,
+        xml,
+        context,
+        Some(ids),
+    )?;
+    anyhow::ensure!(
+        parse_row(&rebuilt)? == *stored,
+        "stored EDS DimensionTable differs from its complete native projection"
+    );
+    Ok(())
 }
 
 fn inline_children(kind: &str, row: &Row<'_>, full_name: &str) -> Result<Vec<(String, String)>> {
@@ -1447,6 +1478,32 @@ mod tests {
             assert!(
                 all.iter()
                     .all(|id| uuid::Uuid::parse_str(id).unwrap().get_version_num() == 4)
+            );
+            let stored = parse_row(include_bytes!(
+                "../../../../tests/fixtures/eds-matrix/dimension.txt"
+            ))
+            .unwrap();
+            verify_dimension_table_native_projection(&dimension, &files[2].1, &context, &stored)
+                .unwrap();
+            verify_dimension_table_native_projection(
+                &dimension,
+                &files[2].1,
+                &context,
+                &parse_row(&first).unwrap(),
+            )
+            .unwrap();
+            let mut corrupt = stored.clone();
+            corrupt.as_list_mut().unwrap()[1].as_list_mut().unwrap()
+                [schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::nil_uuid();
+            assert!(
+                verify_dimension_table_native_projection(
+                    &dimension,
+                    &files[2].1,
+                    &context,
+                    &corrupt
+                )
+                .is_err(),
+                "parent identity binding must be exact"
             );
         }
     }

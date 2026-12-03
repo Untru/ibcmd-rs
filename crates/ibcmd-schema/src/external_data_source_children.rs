@@ -31,6 +31,14 @@ pub const INLINE_FIELD_RECORD_CODE: i64 = 1;
 pub const INLINE_DIMENSION_RECORD_CODE: i64 = 27;
 pub const INLINE_RESOURCE_RECORD_CODE: i64 = 0;
 
+/// Dimension-table hidden fields created by each XML import, not included in
+/// Designer XML. The member name is a variable string of length 1000; the
+/// parent name has the generated dimension-table ref type.
+pub const DIMENSION_MEMBER_BUILTIN_NAME: &str = "MEMBER_UNIQUE_NAME";
+pub const DIMENSION_PARENT_BUILTIN_NAME: &str = "PARENT_UNIQUE_NAME";
+pub const DIMENSION_MEMBER_BUILTIN_LENGTH: u32 = 1000;
+pub const DIMENSION_REFERENCE_TYPE_SLOT: usize = 6;
+
 pub const CUBE_BODY_ARITY: usize = 27;
 pub const TABLE_BODY_ARITY: usize = 52;
 pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
@@ -364,6 +372,8 @@ pub const DIMENSION_EXPLANATION_SLOT: usize = 23;
 pub const DIMENSION_INCLUDE_HELP_IN_CONTENTS_SLOT: usize = 24;
 pub const DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT: usize = 26;
 pub const DIMENSION_LEVEL_NUMBER_SLOT: usize = 27;
+/// Bare identity of the hidden parent field.
+pub const DIMENSION_PARENT_FIELD_REF_SLOT: usize = 28;
 pub const DIMENSION_HIERARCHICAL_SLOT: usize = 30;
 pub const DIMENSION_UNFILLED_PARENT_VALUE_SLOT: usize = 29;
 

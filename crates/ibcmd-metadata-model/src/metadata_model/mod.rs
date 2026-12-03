@@ -541,6 +541,16 @@ pub fn compile_descriptor(
     xml: &[u8],
     context: &DescriptorContext,
 ) -> Result<Vec<u8>> {
+    compile_descriptor_with_dimension_ids(kind, xml_path, xml, context, None)
+}
+
+fn compile_descriptor_with_dimension_ids(
+    kind: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+    dimension_ids: Option<[String; 2]>,
+) -> Result<Vec<u8>> {
     // Only the schema-owned compact main-descriptor shapes are completed.
     let completed = matches!(
         kind,
@@ -616,6 +626,13 @@ pub fn compile_descriptor(
         external_data_source_children_compile::compile_table(&object, xml, context)?
     } else if kind == ibcmd_schema::external_data_source_children::CUBE_KIND {
         external_data_source_children_compile::compile_cube(&object, xml, context)?
+    } else if kind == ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND {
+        external_data_source_children_compile::compile_dimension_table(
+            &object,
+            xml,
+            context,
+            dimension_ids,
+        )?
     } else if let Some(canonical) = external_data_source.as_ref() {
         external_data_source::compile_admitted(&object, canonical, context)?
     } else {
