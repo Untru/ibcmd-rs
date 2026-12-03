@@ -62,6 +62,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub nonpersistent: &'a [super::nonpersistent::Nonpersistent],
     pub information_registers: &'a [super::information_registers::InformationRegister],
     pub accumulation_registers: &'a [super::accumulation_registers::AccumulationRegister],
+    pub business_task: &'a [super::business_task::Owner],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
     pub node_clock: Option<InitialDateTime>,
@@ -173,6 +174,7 @@ pub(super) fn build(
         nonpersistent,
         information_registers,
         accumulation_registers,
+        business_task,
         functional_options,
         configuration_uuid,
         node_clock,
@@ -241,7 +243,8 @@ pub(super) fn build(
                             .any(|owner| owner.header.uuid == *id)
                         || accumulation_registers
                             .iter()
-                            .any(|owner| owner.header.uuid == *id)),
+                            .any(|owner| owner.header.uuid == *id)
+                        || business_task.iter().any(|owner| owner.header.uuid == *id)),
             "initial common attribute use map has an unrepresented owner or data-separation effect"
         );
     }
@@ -257,12 +260,14 @@ pub(super) fn build(
     for register in accumulation_registers {
         register.bind(&created, &common)?;
     }
+    super::business_task::bind(business_task, &common)?;
     if created.is_empty()
         && enumerations.is_empty()
         && exchange_plans.is_empty()
         && constants.is_empty()
         && information_registers.is_empty()
         && accumulation_registers.is_empty()
+        && business_task.is_empty()
     {
         ensure!(
             functional_options.is_empty(),
@@ -415,6 +420,9 @@ pub(super) fn build(
                     .any(|owner| attribute.applies_to(&owner.header.uuid))
                 || accumulation_registers
                     .iter()
+                    .any(|owner| attribute.applies_to(&owner.header.uuid))
+                || business_task
+                    .iter()
                     .any(|owner| attribute.applies_to(&owner.header.uuid));
             let index = attribute.indexing != 0
                 && (created.iter().any(|owner| {
@@ -481,6 +489,12 @@ pub(super) fn build(
             |count, register| count.checked_add(register.allocation_count()?),
         )
         .context("initial accumulation register allocation overflow")?;
+    let business_allocations = business_task
+        .iter()
+        .try_fold(0usize, |count, owner| {
+            count.checked_add(owner.allocation_count()?)
+        })
+        .context("initial process/task allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -518,6 +532,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
         .and_then(|count| count.checked_add(integration_allocations))
         .and_then(|count| count.checked_add(accumulation_register_allocations))
+        .and_then(|count| count.checked_add(business_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -544,6 +559,9 @@ pub(super) fn build(
             &enumeration.facts.uuid,
             ibcmd_restructure::service_cache::ENUM_KIND,
         )?;
+    }
+    for owner in business_task {
+        owner.allocate_main(&mut running)?;
     }
     // Native allocates one global parameter table at the catalog/document
     // boundary, not per source root. This also covers a missing catalog or
@@ -656,6 +674,9 @@ pub(super) fn build(
     for sequence in sequences {
         sequence.allocate(&mut running, &common)?;
     }
+    for owner in business_task {
+        owner.allocate_members(&mut running, &common)?;
+    }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
             running.reserve();
@@ -715,6 +736,9 @@ pub(super) fn build(
     }
     for sequence in sequences {
         sequence.append_names(&running.names_after, &mut table_names)?;
+    }
+    for owner in business_task {
+        owner.append_names(&running.names_after, &mut table_names)?;
     }
     for exchange in exchange_plans {
         let facts = &exchange.facts;
@@ -934,6 +958,16 @@ pub(super) fn build(
             &context.common,
             &mut schema,
             &mut tables,
+        )?;
+    }
+    for owner in business_task {
+        owner.append_tables(
+            business_task,
+            &running.names_after,
+            &context,
+            &mut schema,
+            &mut tables,
+            &mut initial_rows,
         )?;
     }
     super::scheduled_jobs::append_tables(
@@ -1270,6 +1304,17 @@ pub(super) fn build(
         &mut sets,
         &mut synonyms,
     )?;
+    super::business_task::append_caches(
+        business_task,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut help.entries,
+    )?;
+    for owner in business_task {
+        xdto.push(owner.xdto(business_task, &context.refs, &refs, &context.common)?);
+    }
     super::document_journals::append_caches(
         journals,
         &journal_patterns,

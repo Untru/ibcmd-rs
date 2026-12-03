@@ -465,10 +465,12 @@ fn member_source_input(
         let plain = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
         staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
         if entry.kind == "BusinessProcess" {
+            let owner = business_task::public(profile)
+                .join("BusinessProcesses")
+                .join(format!("{}.xml", entry.name));
             if let Some(body) =
                 ibcmd_metadata_model::metadata_model::bodies_flowchart::flowchart_row(
-                    &entry.path,
-                    &context,
+                    &owner, &context,
                 )
                 .unwrap()
             {

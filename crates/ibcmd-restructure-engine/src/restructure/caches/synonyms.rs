@@ -73,6 +73,8 @@ const INITIAL_CLASS_ORDER: &[&str] = &[
     "Report",
     "DataProcessor",
     ibcmd_restructure::schema::information_register_layout::KIND,
+    ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS,
+    ibcmd_restructure::schema::business_task_layout::TASK,
 ];
 
 /// One section: key and the value's node, in row order.

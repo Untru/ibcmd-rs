@@ -97,6 +97,20 @@ const ACCUMULATION_REGISTER_FAMILIES: &[Family] = &[(
         ibcmd_restructure::schema::accumulation_register_layout::RECORD_SET_SLOT,
     )],
 )];
+use ibcmd_restructure::schema::business_task_layout as bt;
+const PROCESS_TASK_FAMILIES: &[Family] = &[
+    (bt::PROCESS_REF_SET, &[(bt::BUSINESS_PROCESS, bt::REF_SLOT)]),
+    (
+        bt::POINT_REF_SET,
+        &[(bt::BUSINESS_PROCESS, bt::POINT_REF_SLOT)],
+    ),
+    (
+        bt::PROCESS_OBJECT_SET,
+        &[(bt::BUSINESS_PROCESS, bt::OBJECT_SLOT)],
+    ),
+    (bt::TASK_REF_SET, &[(bt::TASK, bt::REF_SLOT)]),
+    (bt::TASK_OBJECT_SET, &[(bt::TASK, bt::OBJECT_SLOT)]),
+];
 
 pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
     FAMILIES
@@ -104,6 +118,7 @@ pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
         .chain(SEQUENCE_FAMILIES)
         .chain(INFORMATION_REGISTER_FAMILIES)
         .chain(ACCUMULATION_REGISTER_FAMILIES)
+        .chain(PROCESS_TASK_FAMILIES)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

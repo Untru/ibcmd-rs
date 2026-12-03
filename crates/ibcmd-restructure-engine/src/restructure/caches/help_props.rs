@@ -44,14 +44,19 @@ fn help_reference(uuid: &str) -> Brace {
     ])
 }
 
-fn ref_type_property(facts: &ObjectFacts) -> Result<(String, Brace)> {
-    Ok((
+pub(crate) fn initial_ref_type_property(type_id: &str) -> (String, Brace) {
+    (
         "3".to_owned(),
         Brace::List(vec![
             Brace::str("#"),
             Brace::atom(TYPE_REF_CLASS),
-            Brace::atom(&facts.generated_type("Ref")?.type_id),
+            Brace::atom(type_id),
         ]),
+    )
+}
+fn ref_type_property(facts: &ObjectFacts) -> Result<(String, Brace)> {
+    Ok(initial_ref_type_property(
+        &facts.generated_type("Ref")?.type_id,
     ))
 }
 

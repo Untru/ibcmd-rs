@@ -76,6 +76,7 @@ pub(super) struct VerifiedDescriptor {
     pub nonpersistent: Option<super::nonpersistent::Nonpersistent>,
     pub information_register: Option<super::information_registers::InformationRegister>,
     pub accumulation_register: Option<super::accumulation_registers::AccumulationRegister>,
+    pub business_task: Option<super::business_task::Owner>,
     style: bool,
     role: bool,
 }
@@ -100,6 +101,7 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || super::nonpersistent::admitted(kind)
         || kind == super::information_registers::KIND
         || kind == super::accumulation_registers::KIND
+        || super::business_task::admitted(kind)
 }
 
 /// Prove the complete AST through the existing metadata compiler and its
@@ -280,6 +282,7 @@ pub(super) fn verify(
                     || super::nonpersistent::admitted(kind)
                     || kind == super::information_registers::KIND
                     || kind == super::accumulation_registers::KIND
+                    || super::business_task::admitted(kind)
                 {
                     (None, None)
                 } else {
@@ -298,6 +301,7 @@ pub(super) fn verify(
                     || super::nonpersistent::admitted(kind)
                     || kind == super::information_registers::KIND
                     || kind == super::accumulation_registers::KIND
+                    || super::business_task::admitted(kind)
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),
@@ -447,6 +451,18 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
+        let business_task = super::business_task::admitted(&candidate.kind)
+            .then(|| {
+                super::business_task::decode(
+                    &candidate.kind,
+                    &candidate.xml,
+                    header.clone(),
+                    object_names(&candidate.kind, &candidate.tree)?,
+                    &compiler,
+                    staged,
+                )
+            })
+            .transpose()?;
         ensure!(
             headers
                 .insert(
@@ -467,6 +483,7 @@ pub(super) fn verify(
                         nonpersistent,
                         information_register,
                         accumulation_register,
+                        business_task,
                         style: candidate.kind == StyleLayout::KIND,
                         role: candidate.kind == RoleLayout::KIND,
                     }
@@ -529,6 +546,9 @@ pub(super) fn verify(
                         && SourceAssetRegistry
                             .route_by_suffix(super::sequences::KIND, suffix)
                             .is_some_and(|route| route.role() == SourceAssetRole::RecordSetModule))
+                    || verified.business_task.as_ref().is_some_and(|owner|owner.has_flowchart()
+                        && SourceAssetRegistry.route_by_suffix(ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS,suffix)
+                            .is_some_and(|route|route.role()==SourceAssetRole::Flowchart))
                     || verified
                         .nonpersistent
                         .as_ref()

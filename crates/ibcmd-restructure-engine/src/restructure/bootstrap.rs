@@ -5,6 +5,7 @@
 //! configuration promotion together under its own snapshot/transaction guard.
 
 mod accumulation_registers;
+mod business_task;
 mod command_groups;
 mod common_commands;
 mod constants;
@@ -288,6 +289,7 @@ pub fn plan_with_clock(
         if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
             && kind != document_journals::KIND
             && !nonpersistent::admitted(kind)
+            && !business_task::admitted(kind)
         {
             continue;
         }
@@ -342,6 +344,7 @@ pub fn plan_with_clock(
     let mut nonpersistent = Vec::new();
     let mut information_registers = Vec::new();
     let mut accumulation_registers = Vec::new();
+    let mut business_task_owners = Vec::new();
     let mut functional_options = Vec::new();
     let mut exchange_plan_names = BTreeSet::new();
     let mut exchange_node_ids = BTreeSet::new();
@@ -498,6 +501,22 @@ pub fn plan_with_clock(
                         );
                         records.extend(register.records(&mut classes, &uuid)?);
                         accumulation_registers.push(register);
+                        continue;
+                    }
+                    if let Some(owner) = verified.business_task {
+                        ensure!(
+                            owner.header.uuid == object,
+                            "process/task identity differs from staged owner"
+                        );
+                        records.extend(owner.records(&mut classes, &uuid)?);
+                        if owner.is_task() {
+                            records.extend(owned.records(
+                                &object,
+                                ibcmd_restructure::schema::business_task_layout::TASK_FORM_CLASS,
+                                &mut classes,
+                            )?);
+                        }
+                        business_task_owners.push(owner);
                         continue;
                     }
                     if kind == ibcmd_restructure::schema::bot_queue::KIND {
@@ -824,6 +843,19 @@ pub fn plan_with_clock(
             );
         }
     }
+    for item in &business_task_owners {
+        let owner = Uuid::parse_str(&item.header.uuid)?;
+        for id in &item.generated_identities {
+            ensure!(
+                !registry_identities.contains(id)
+                    && !declared_identities.contains(id)
+                    && initial_type_owners
+                        .get(id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner)),
+                "initial process/task generated identity aliases metadata or another owner"
+            );
+        }
+    }
     for filter in &filter_owners {
         let owner = Uuid::parse_str(&filter.owner)?;
         for slot in &filter.slots {
@@ -910,6 +942,18 @@ pub fn plan_with_clock(
             if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
                 // Registry verification has already checked the complete
                 // native rights body and all its references.
+                asset_rows.push(name.clone());
+                continue;
+            }
+            if route.role() == SourceAssetRole::Flowchart
+                && kind == ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS
+            {
+                ensure!(
+                    business_task_owners
+                        .iter()
+                        .any(|item| item.header.uuid == owner && item.has_flowchart()),
+                    "unvalidated business process flowchart asset"
+                );
                 asset_rows.push(name.clone());
                 continue;
             }
@@ -1024,6 +1068,7 @@ pub fn plan_with_clock(
             nonpersistent: &nonpersistent,
             information_registers: &information_registers,
             accumulation_registers: &accumulation_registers,
+            business_task: &business_task_owners,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
             node_clock: clock,
@@ -1046,6 +1091,11 @@ pub fn plan_with_clock(
                 .iter()
                 .map(|(_, facts, _)| facts.uuid.as_str())
                 .chain(enumerations.iter().map(|item| item.facts.uuid.as_str()))
+                .chain(
+                    business_task_owners
+                        .iter()
+                        .map(|item| item.header.uuid.as_str()),
+                )
                 .collect(),
             post_reference_order: &[protocol::DATA_PROCESSOR_KIND, protocol::REPORT_KIND]
                 .into_iter()

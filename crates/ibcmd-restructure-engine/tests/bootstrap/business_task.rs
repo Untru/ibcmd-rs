@@ -17,9 +17,10 @@ use std::path::Path;
 pub(super) enum Mode {
     Plain,
     Routes,
+    Full,
 }
 
-fn public(profile: BootstrapProfile) -> PathBuf {
+pub(super) fn public(profile: BootstrapProfile) -> PathBuf {
     let version = match profile {
         BootstrapProfile::Platform83 => "8.3.27.2214",
         BootstrapProfile::Platform85 => "8.5.1.1529",
@@ -61,6 +62,51 @@ pub(super) fn extend_source(
                 &["CovTask", "CovAddressedTask", "CovEventTask", "CovTemplate"],
             ),
         ],
+        Mode::Full => &[
+            (
+                "BusinessProcess",
+                "BusinessProcesses",
+                &[
+                    "CovAddressedProcess",
+                    "CovFlowchartProcess",
+                    "CovCompoundFlowchart",
+                    "CovGifFlowchart",
+                    "CovProcessingFlowchart",
+                    "CovPrintedFlowchart",
+                    "CovTemplate",
+                    "CovUseStandardCommands_false",
+                    "CovNumberLength_11",
+                    "CovCheckUnique_false",
+                    "CovAutonumbering_false",
+                    "CovCreateTaskInPrivilegedMode_false",
+                    "CovIncludeHelpInContents_true",
+                    "CovListPresentation_Cov",
+                    "CovExplanation_Cov",
+                    "CovUpdateDataHistoryImmediatelyAfterWrite_true",
+                    "CovExecuteAfterWriteDataHistoryVersionProcessing_true",
+                ],
+            ),
+            (
+                "Task",
+                "Tasks",
+                &[
+                    "CovTask",
+                    "CovAddressedTask",
+                    "CovEventTask",
+                    "CovTemplate",
+                    "CovUseStandardCommands_false",
+                    "CovNumberLength_14",
+                    "CovNumberAllowedLength_Fixed",
+                    "CovCheckUnique_false",
+                    "CovAutonumbering_false",
+                    "CovDescriptionLength_150",
+                    "CovIncludeHelpInContents_true",
+                    "CovListPresentation_Cov",
+                    "CovUpdateDataHistoryImmediatelyAfterWrite_true",
+                    "CovExecuteAfterWriteDataHistoryVersionProcessing_true",
+                ],
+            ),
+        ],
     };
     let mut children = String::new();
     for &(kind, folder, names) in families {
@@ -71,12 +117,14 @@ pub(super) fn extend_source(
                 Arc::new(std::fs::read(public.join(&relative)).unwrap()),
             ));
             children.push_str(&format!("<{kind}>{name}</{kind}>"));
-            if kind == "BusinessProcess" && mode == Mode::Routes {
+            if kind == "BusinessProcess" && mode != Mode::Plain {
                 let relative = format!("{folder}/{name}/Ext/Flowchart.xml");
-                files.push((
-                    source.join(&relative),
-                    Arc::new(std::fs::read(public.join(&relative)).unwrap()),
-                ));
+                if public.join(&relative).is_file() {
+                    files.push((
+                        source.join(&relative),
+                        Arc::new(std::fs::read(public.join(&relative)).unwrap()),
+                    ));
+                }
                 if name == "CovGifFlowchart" {
                     let relative = format!("{folder}/{name}/Ext/Flowchart/Items/Work/Picture.gif");
                     files.push((
@@ -223,6 +271,20 @@ fn business_task_plain_joint_owner_storage() {
             slots.types.iter().map(|s| s.index).collect::<Vec<_>>(),
             [0, 2, 4, 6, 8, 10]
         );
+        use ibcmd_restructure_engine::restructure::{
+            caches::xdto_types::RefNames, entry::RefTables,
+        };
+        let refs = RefTables::build(&names);
+        assert_eq!(refs.of_object(&bp), Some(format!("BPr{main}").as_str()));
+        assert_eq!(
+            refs.get(&slots.types[5].type_id),
+            Some(format!("BPrPoints{points}").as_str())
+        );
+        let names = RefNames::build(&names);
+        assert_eq!(
+            names.get(&slots.types[5].type_id),
+            Some("BusinessProcessRoutePointRef.CovTemplate")
+        );
         let sets = TypeSets::parse(&inflate(cache(&result, rows::TYPE_SETS)).unwrap()).unwrap();
         assert!(sets.sets.iter().any(|(id, types)| {
             id == "11e5f865-1501-40c6-b4d4-022095a296a5"
@@ -290,5 +352,157 @@ fn business_task_route_point_seed_and_addressed_task() {
                 .iter()
                 .any(|col| col.name == "_BusinessProcess_TYPE")
         );
+    }
+}
+
+#[test]
+fn business_task_complete_pinned_owner_families() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = input(profile, Mode::Full);
+        let result = plan(
+            &source,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let count = |prefix: &str| {
+            result
+                .created_tables
+                .iter()
+                .filter(|table| {
+                    table
+                        .name
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .count()
+        };
+        assert_eq!(count("_BPr"), 17);
+        assert_eq!(count("_BPrPoints"), 17);
+        assert_eq!(count("_Task"), 14);
+        let seeds = result
+            .initial_rows
+            .iter()
+            .filter(|row| row.table().starts_with("_BPrPoints"))
+            .collect::<Vec<_>>();
+        assert_eq!(seeds.len(), 6);
+        assert_eq!(seeds.iter().map(|row| row.rows().len()).sum::<usize>(), 21);
+        for (folder, name, kind, field, expected) in [
+            (
+                "BusinessProcesses",
+                "CovNumberLength_11",
+                "BPr",
+                "_Number",
+                SqlType::NVarChar(11),
+            ),
+            (
+                "Tasks",
+                "CovNumberLength_14",
+                "Task",
+                "_Number",
+                SqlType::NVarChar(14),
+            ),
+            (
+                "Tasks",
+                "CovNumberAllowedLength_Fixed",
+                "Task",
+                "_Number",
+                SqlType::NChar(9),
+            ),
+            (
+                "Tasks",
+                "CovDescriptionLength_150",
+                "Task",
+                "_Name",
+                SqlType::NVarChar(150),
+            ),
+        ] {
+            let id = owner(profile, folder, name);
+            let n = result.names.number_of(&id, kind).unwrap();
+            let t = table(&result.created_tables, &format!("_{kind}{n}"));
+            assert_eq!(
+                t.columns.iter().find(|c| c.name == field).unwrap().sql_type,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn business_task_flowchart_trailer_and_unknown_items_fail_closed() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = input(profile, Mode::Routes);
+        let key = format!(
+            "{}.7",
+            owner(profile, "BusinessProcesses", "CovAddressedProcess")
+        );
+        let baseline = plan(&original, &opts).unwrap();
+        let expected = baseline
+            .initial_rows
+            .iter()
+            .filter(|r| r.table().starts_with("_BPrPoints"))
+            .map(|r| (r.table().to_owned(), r.rows().to_vec()))
+            .collect::<Vec<_>>();
+        let plain = inflate(&original.staged_rows[&key]).unwrap();
+        let tree = parse_row_strict(&plain).unwrap();
+        let mutate = |edit: fn(&mut Vec<Brace>)| {
+            let mut candidate = original.clone();
+            let mut row = tree.clone();
+            edit(row.as_list_mut().unwrap());
+            candidate
+                .staged_rows
+                .insert(key.clone(), deflate(&serialize_row(&row)).unwrap());
+            regenerate_versions(&mut candidate);
+            candidate
+        };
+        let native_trailer = mutate(|fields| {
+            let n = fields[2].as_atom().unwrap().parse::<i64>().unwrap();
+            *fields.last_mut().unwrap() = Brace::num(n + 1);
+        });
+        let actual = plan(&native_trailer, &opts).unwrap();
+        assert_eq!(
+            actual
+                .initial_rows
+                .iter()
+                .filter(|r| r.table().starts_with("_BPrPoints"))
+                .map(|r| (r.table().to_owned(), r.rows().to_vec()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(actual.asset_rows.contains(&key));
+        for (bad, message) in [
+            (
+                mutate(|fields| {
+                    let n = fields[2].as_atom().unwrap().parse::<i64>().unwrap();
+                    *fields.last_mut().unwrap() = Brace::num(n + 2);
+                }),
+                "trailing counter",
+            ),
+            (
+                mutate(|fields| {
+                    fields[3] = Brace::num(999);
+                }),
+                "unmeasured flowchart item kind",
+            ),
+            (
+                mutate(|fields| {
+                    let first = fields[4].as_list().unwrap()[0].as_list().unwrap()[2].clone();
+                    fields[6].as_list_mut().unwrap()[0].as_list_mut().unwrap()[2] = first;
+                }),
+                "duplicate flowchart point",
+            ),
+        ] {
+            let Err(error) = plan(&bad, &opts) else {
+                panic!("malformed flowchart accepted")
+            };
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
     }
 }

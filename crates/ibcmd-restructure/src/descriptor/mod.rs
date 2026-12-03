@@ -7,8 +7,8 @@ mod enumeration;
 pub use enumeration::enumeration_values;
 mod owned_form;
 pub use owned_form::{
-    OwnedFormRecord, OwnedForms, owned_form_record, owned_form_record_for, owned_forms,
-    validate_complete_member_collections,
+    OwnedFormEnvelope, OwnedFormRecord, OwnedForms, owned_form_record, owned_form_record_for,
+    owned_form_record_with_envelope, owned_forms, validate_complete_member_collections,
 };
 
 /// How a family wraps a tabular section record `{11,...}`.
