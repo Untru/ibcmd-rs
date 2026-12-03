@@ -607,6 +607,19 @@ fn own_file_configuration_localized_text_crosses_legacy_scalar_quota() {
             "configuration address control",
         ),
     ];
+    const SCALAR_PROPERTIES: [(&str, &str, &str); 3] = [
+        (
+            "Vendor",
+            "\"Vendor\" &amp; Поставщик",
+            "\"Vendor\" & Поставщик",
+        ),
+        ("Version", "2.0.1", "2.0.1"),
+        (
+            "UpdateCatalogAddress",
+            "https://example.invalid/catalog?a=1&amp;b=2",
+            "https://example.invalid/catalog?a=1&b=2",
+        ),
+    ];
     for (platform, fixture) in [
         ("8.3.27.2214", "empty-xml-8.3.27"),
         ("8.5.1.1529", "empty-xml-8.5.1"),
@@ -637,6 +650,11 @@ fn own_file_configuration_localized_text_crosses_legacy_scalar_quota() {
                 prior.replacen("source-root-first-revision", suffix, 1)
             };
             if index == 1 {
+                for (name, text, _) in SCALAR_PROPERTIES {
+                    let marker = format!("<{name}/>");
+                    assert_eq!(xml.matches(&marker).count(), 1);
+                    xml = xml.replacen(&marker, &format!("<{name}>{text}</{name}>"), 1);
+                }
                 for (name, text) in TEXT_PROPERTIES {
                     let marker = format!("<{name}/>");
                     assert_eq!(xml.matches(&marker).count(), 1);
@@ -750,6 +768,16 @@ fn own_file_configuration_localized_text_crosses_legacy_scalar_quota() {
             assert_eq!(item.child_text("lang"), Some("ru"));
             assert_eq!(item.child_text("content"), Some(expected.as_str()));
             if index == 1 {
+                for (name, _, expected) in SCALAR_PROPERTIES {
+                    assert_eq!(
+                        xml.object()
+                            .unwrap()
+                            .child("Properties")
+                            .unwrap()
+                            .child_text(name),
+                        Some(expected)
+                    );
+                }
                 for (name, text) in TEXT_PROPERTIES {
                     assert_eq!(
                         xml.object()

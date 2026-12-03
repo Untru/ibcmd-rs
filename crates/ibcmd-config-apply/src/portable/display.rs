@@ -336,6 +336,51 @@ mod tests {
     }
 
     #[test]
+    fn configuration_scalar_information_admission_requires_string_pairs() {
+        for (tag, fields) in [(67, 60), (68, 61), (76, 77)] {
+            let mut before = vec![Brace::atom(0); fields];
+            before[0] = Brace::atom(tag);
+            for slot in [14, 15, 16] {
+                before[slot] = Brace::str("previous");
+            }
+            for slot in [14, 15, 16] {
+                let mut after = before.clone();
+                after[slot] = Brace::str("Новый & \"text\"");
+                let mut synonyms = BTreeMap::new();
+                assert!(
+                    compare_configuration_text(&before, &after, &[], &mut synonyms).unwrap(),
+                    "tag {tag}, scalar slot {slot}"
+                );
+                assert!(synonyms.is_empty());
+                after[slot] = Brace::str("");
+                assert!(
+                    compare_configuration_text(&before, &after, &[], &mut BTreeMap::new()).unwrap()
+                );
+                after[slot] = Brace::atom(0);
+                assert!(
+                    !compare_configuration_text(&before, &after, &[], &mut BTreeMap::new())
+                        .unwrap()
+                );
+                assert!(
+                    !compare_configuration_text(&after, &before, &[], &mut BTreeMap::new())
+                        .unwrap()
+                );
+            }
+            let mut after = before.clone();
+            after[14] = Brace::str("vendor");
+            after[15] = Brace::str("version");
+            after[16] = Brace::str("address");
+            assert!(
+                compare_configuration_text(&before, &after, &[], &mut BTreeMap::new()).unwrap()
+            );
+            after[2] = Brace::str("unrelated");
+            assert!(
+                !compare_configuration_text(&before, &after, &[], &mut BTreeMap::new()).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn configuration_text_admission_is_slot_and_tuple_bound() {
         let mut previous = vec![Brace::atom(0); 61];
         previous[0] = Brace::atom(68);

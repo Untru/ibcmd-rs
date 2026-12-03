@@ -1807,6 +1807,80 @@ mod tests {
     }
 
     #[test]
+    fn configuration_scalar_information_patch_preserves_the_rest_of_the_tuple() {
+        use ibcmd_restructure::brace::{self, Brace};
+        let (identities, graph) = fixture(&[]);
+        let mut properties = ConfigurationBodyProperties::minimal("Demo", 80_327);
+        properties.vendor = "prior vendor".into();
+        properties.version = "1.0".into();
+        properties.update_catalog_address = "https://old.example.invalid".into();
+        let entry =
+            compile_configuration_body(&identities, &graph, &profile(), &properties).unwrap();
+        let base = entry.outcome().compiled_payload().unwrap().bytes();
+        let source = |properties: &str| {
+            format!(
+                r#"<MetaDataObject><Configuration uuid="{CONFIGURATION_UUID}"><Properties><Name>Demo</Name><Comment/><Synonym/>{properties}</Properties></Configuration></MetaDataObject>"#
+            )
+        };
+        let edited = source(
+            "<Vendor>Новый &amp; &quot;vendor&quot;</Vendor><Version>2.0.1</Version><UpdateCatalogAddress>https://example.invalid/catalog?a=1&amp;b=2</UpdateCatalogAddress>",
+        );
+        let packed =
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(base, edited.as_bytes())
+                .unwrap();
+        let before = brace::parse_row(&inflate_for_test(base)).unwrap();
+        let after = brace::parse_row(&inflate_for_test(&packed.blob)).unwrap();
+        let original = before.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        let actual = after.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        assert_eq!(actual[14].as_str(), Some("Новый & \"vendor\""));
+        assert_eq!(actual[15].as_str(), Some("2.0.1"));
+        assert_eq!(
+            actual[16].as_str(),
+            Some("https://example.invalid/catalog?a=1&b=2")
+        );
+        for (i, (old, new)) in original.iter().zip(actual).enumerate() {
+            if ![14, 15, 16].contains(&i) {
+                assert_eq!(old, new, "unrelated property {i}");
+            }
+        }
+        let only_vendor = ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(
+            &packed.blob,
+            source("<Vendor/>").as_bytes(),
+        )
+        .unwrap();
+        let cleared = brace::parse_row(&inflate_for_test(&only_vendor.blob)).unwrap();
+        let values = cleared.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        assert_eq!(values[14].as_str(), Some(""));
+        assert_eq!(values[15], actual[15]);
+        assert_eq!(values[16], actual[16]);
+        assert!(
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(
+                base,
+                source("<Vendor><Unexpected/></Vendor>").as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(
+                base,
+                source("<Version>one</Version><Version>two</Version>").as_bytes()
+            )
+            .is_err()
+        );
+        let mut malformed = before.clone();
+        let mut tuple = &mut malformed;
+        for index in [3, 1, 1] {
+            tuple = &mut tuple.as_list_mut().unwrap()[index];
+        }
+        tuple.as_list_mut().unwrap()[14] = Brace::num(7);
+        let malformed = ibcmd_module_blob::deflate_raw(&brace::serialize_row(&malformed)).unwrap();
+        assert!(
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(&malformed, edited.as_bytes())
+                .is_err()
+        );
+    }
+
+    #[test]
     fn configuration_default_roles_emit_the_ordered_pair_in_both_policies() {
         let (identities, graph) = fixture(&["Role", "Role"]);
         let first = uuid(2);
