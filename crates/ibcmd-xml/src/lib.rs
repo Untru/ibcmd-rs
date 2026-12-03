@@ -12,6 +12,7 @@ pub mod dcs_template;
 mod dialect;
 pub mod extension_root;
 mod form_choice_parameters;
+pub mod help_search_text;
 pub mod import_forms;
 pub mod import_synonyms;
 pub mod metadata;
