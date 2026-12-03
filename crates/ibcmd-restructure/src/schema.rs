@@ -23,7 +23,7 @@
 //! Tables are read through views over the [`Brace`] tree, so a text the model does not fully understand
 //! still round-trips byte for byte; the few edits (a field inserted, a table moved) are tree surgery.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::brace::{Brace, parse_row, serialize_row};
 use crate::brace_list;
@@ -621,6 +621,7 @@ pub use ibcmd_schema::bot_queue;
 pub use ibcmd_schema::document_journal as document_journal_layout;
 pub use ibcmd_schema::external_data_source as external_data_source_layout;
 pub use ibcmd_schema::information_register as information_register_layout;
+pub use ibcmd_schema::integration_service as integration_service_layout;
 pub use ibcmd_schema::sequence as sequence_layout;
 
 /// New empty incoming-message queue for a base-configuration Bot, with
@@ -659,6 +660,66 @@ pub fn bot_queue_entry(number: u64) -> Result<Brace> {
         Brace::num(0),
         Brace::num(0)
     ])
+}
+
+/// The three initially empty owner-specific native integration-service
+/// relations. Their schema-owned relation order is also the DBNames order.
+pub fn integration_service_entries(numbers: [u64; 3]) -> Result<Vec<Brace>> {
+    ensure!(
+        numbers[0] != 0
+            && numbers[2] <= i64::MAX as u64
+            && numbers
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1])),
+        "IntegrationService DBNames numbers are not consecutive in the native range"
+    );
+    integration_service_layout::RELATIONS
+        .iter()
+        .zip(numbers)
+        .map(|(layout, number)| {
+            let fields = layout
+                .fields
+                .iter()
+                .map(|(name, tag, length, precision, nullable)| {
+                    FieldEntry::new(
+                        name,
+                        *nullable,
+                        vec![TypeEntry::new(tag, *length, *precision, "", 0)],
+                    )
+                    .to_brace()
+                });
+            let indexes = layout
+                .indexes
+                .iter()
+                .map(|(name, unique, clustered, fields)| {
+                    declared_index_brace(name, *unique, *clustered, fields)
+                });
+            Ok(brace_list![
+                Brace::str(format!("{}{number}", layout.kind)),
+                Brace::str("N"),
+                Brace::atom(number),
+                Brace::str(""),
+                Brace::List(
+                    std::iter::once(Brace::atom(layout.fields.len()))
+                        .chain(fields)
+                        .collect()
+                ),
+                brace_list![Brace::num(0)],
+                Brace::List(
+                    std::iter::once(Brace::atom(layout.indexes.len()))
+                        .chain(indexes)
+                        .collect()
+                ),
+                Brace::num(1),
+                Brace::str("S"),
+                brace_list![Brace::num(0)],
+                brace_list![Brace::num(0)],
+                Brace::str(""),
+                Brace::num(0),
+                Brace::num(0)
+            ])
+        })
+        .collect()
 }
 
 /// The native empty global connection-parameter relation. It stores no

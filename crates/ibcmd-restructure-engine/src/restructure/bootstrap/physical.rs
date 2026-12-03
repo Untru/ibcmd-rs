@@ -33,7 +33,7 @@ use crate::restructure::{
 use anyhow::{Context as _, Result, ensure};
 use ibcmd_restructure::{
     initial::InitialDateTime,
-    schema::external_data_source_layout,
+    schema::{external_data_source_layout, integration_service_layout},
     service_cache::{
         CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, CONSTANTS_GROUP_KIND,
         filter_service_cache::BY_FIELD_KIND,
@@ -116,6 +116,41 @@ fn append_external_parameters(
     Ok(())
 }
 
+fn allocate_integration_services(owners: &[String], running: &mut Running) -> Result<()> {
+    for owner in owners {
+        for relation in &integration_service_layout::RELATIONS {
+            running.allocate(owner, relation.kind)?;
+        }
+    }
+    Ok(())
+}
+
+fn append_integration_services(
+    owners: &[String],
+    names: &DbNames,
+    schema: &mut DbSchema,
+    tables: &mut Vec<PhysicalTable>,
+) -> Result<()> {
+    for owner in owners {
+        let mut numbers = [0; integration_service_layout::RELATIONS.len()];
+        for (number, relation) in numbers
+            .iter_mut()
+            .zip(&integration_service_layout::RELATIONS)
+        {
+            *number = names
+                .number_of(owner, relation.kind)
+                .context("initial IntegrationService relation DBNames allocation missing")?;
+        }
+        for entry in ibcmd_restructure::schema::integration_service_entries(numbers)? {
+            tables.extend(ibcmd_restructure::schema::physical_tables(
+                &ibcmd_restructure::schema::TableView::new(&entry)?,
+            )?);
+            schema.append_initial(entry)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build(
     input: PhysicalInput<'_, '_>,
     mut names: DbNames,
@@ -157,6 +192,17 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
+    let integration_services = all
+        .iter()
+        .find(|collection| {
+            kind_of_class(&collection.class) == Some(integration_service_layout::KIND)
+        })
+        .map(|collection| collection.objects.as_slice())
+        .unwrap_or_default();
+    let integration_allocations = integration_services
+        .len()
+        .checked_mul(integration_service_layout::RELATIONS.len())
+        .context("initial IntegrationService allocation count overflow")?;
     let common_order = all
         .iter()
         .find(|collection| collection.class == COMMON_ATTRIBUTE_CLASS)
@@ -208,6 +254,7 @@ pub(super) fn build(
         let filter_content = super::filter_criteria::bind_content(filter_owners, &created)?;
         if !scheduled_jobs.is_empty()
             || !bots.is_empty()
+            || !integration_services.is_empty()
             || !filter_owners.is_empty()
             || generated_owners
                 .iter()
@@ -223,6 +270,8 @@ pub(super) fn build(
                     .context("initial Bot allocation count overflow")?
                     .checked_add(u64::from(has_external_parameters))
                     .context("initial external parameter allocation count overflow")?
+                    .checked_add(u64::try_from(integration_allocations)?)
+                    .context("initial IntegrationService allocation count overflow")?
                     .checked_add(1)
                     .context("initial allocation count overflow")?,
             )
@@ -235,6 +284,7 @@ pub(super) fn build(
             if has_external_parameters {
                 allocate_external_parameters(&mut running)?;
             }
+            allocate_integration_services(integration_services, &mut running)?;
             allocate_bots(bots, &mut running)?;
             for job in scheduled_jobs {
                 running.allocate(&job.uuid, super::scheduled_jobs::TABLE_KIND)?;
@@ -270,6 +320,7 @@ pub(super) fn build(
         if has_external_parameters {
             append_external_parameters(&names, &mut schema, &mut tables)?;
         }
+        append_integration_services(integration_services, &names, &mut schema, &mut tables)?;
         append_bot_queues(bots, &names, &mut schema, &mut tables)?;
         super::scheduled_jobs::append_tables(
             scheduled_jobs,
@@ -429,6 +480,7 @@ pub(super) fn build(
         .and_then(|count| count.checked_add(journal_allocations))
         .and_then(|count| count.checked_add(information_register_allocations))
         .and_then(|count| count.checked_add(usize::from(has_external_parameters)))
+        .and_then(|count| count.checked_add(integration_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -513,6 +565,7 @@ pub(super) fn build(
     for journal in journals {
         journal.allocate(&mut running, &common)?;
     }
+    allocate_integration_services(integration_services, &mut running)?;
     allocate_bots(bots, &mut running)?;
     for exchange in exchange_plans {
         for attribute in &exchange.members.attributes {
@@ -737,6 +790,12 @@ pub(super) fn build(
             &mut journal_patterns,
         )?;
     }
+    append_integration_services(
+        integration_services,
+        &running.names_after,
+        &mut schema,
+        &mut tables,
+    )?;
     append_bot_queues(bots, &running.names_after, &mut schema, &mut tables)?;
     let mut initial_rows = Vec::new();
     for exchange in exchange_plans {

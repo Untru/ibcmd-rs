@@ -4,7 +4,8 @@
 //! TypeSets. Ordinary manager roots own one slot, empty external-source
 //! roots own three, and each DefinedType contributes its
 //! actual declared pattern in native collection order, not a sorted/flattened
-//! approximation. No application table or new HelpProps row is synthesized.
+//! approximation. Physical relations for empty external and integration
+//! services are allocated separately; no new HelpProps row is synthesized.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::export::ObjectNames;
 use ibcmd_restructure::{
     brace::Brace,
-    schema::external_data_source_layout,
+    schema::{external_data_source_layout, integration_service_layout},
     service_cache::{ALL_REFERENCE_TYPE_SET, TYPE_SET_ORDER},
 };
 use uuid::Uuid;
@@ -30,17 +31,27 @@ pub(super) enum Family {
     Ws,
     Settings,
     External,
+    Integration,
 }
 
 impl Family {
     // Measured standalone native insertion order after physical reference
     // families. In mixed configurations DefinedType collides with Catalog's
     // hash bucket and appears earlier in the serialized iteration order.
-    const ORDER: [Self; 4] = [Self::Ws, Self::Settings, Self::Defined, Self::External];
+    const ORDER: [Self; 5] = [
+        Self::Integration,
+        Self::Ws,
+        Self::Settings,
+        Self::Defined,
+        Self::External,
+    ];
 
     pub(super) fn of_kind(kind: &str) -> Option<Self> {
         if kind == external_data_source_layout::KIND {
             return Some(Self::External);
+        }
+        if kind == integration_service_layout::KIND {
+            return Some(Self::Integration);
         }
         Some(match kind {
             "DefinedType" => Self::Defined,
@@ -54,6 +65,9 @@ impl Family {
         match self {
             Self::Defined => (index == 0).then_some("DefinedType"),
             Self::Ws | Self::Settings => (index == 0).then_some("Manager"),
+            Self::Integration => {
+                (index == 0).then_some(integration_service_layout::MANAGER_CATEGORY)
+            }
             Self::External => external_data_source_layout::GENERATED_CATEGORIES
                 .get(index)
                 .map(|category| category.category),
@@ -153,7 +167,7 @@ pub(super) fn decode(family: Family, names: ObjectNames) -> Result<Generated> {
             );
             Some(items)
         }
-        (Family::Ws | Family::Settings, None) => None,
+        (Family::Ws | Family::Settings | Family::Integration, None) => None,
         (Family::External, None) => None,
         _ => anyhow::bail!("unrepresented generated type pattern"),
     };

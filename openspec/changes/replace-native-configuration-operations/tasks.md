@@ -137,6 +137,9 @@ and `verify-change` / `review-change` to each integrated increment.
   eight exact native planner proofs (no external connection); nonempty source,
   actual EDS backend execution, full source cycle, unrepresented valid
   InformationRegister layout and complete-family acceptance remain open.
+  Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
+  three exact schema layouts from four frozen native postimages and portable
+  proof, standalone/multiple/channel and live backend acceptance remain open.
 - [ ] 6b1. Implement first publication of configuration-generated
   application records, starting with measured empty and ordered nonempty
   enumerations. Bind them to the shared typed table definitions and all

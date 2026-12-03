@@ -364,6 +364,57 @@ fn empty_integration_service_publishes_three_native_relations_and_manager_type()
 }
 
 #[test]
+fn integration_service_rejects_aliased_manager_and_undeclared_asset() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let original = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                generated_type_standalone: Some("IntegrationService"),
+                ..Default::default()
+            },
+        );
+        plan(&original, &options).unwrap();
+        let owners = descriptor_names(&original, "IntegrationService");
+        let id = &owners[0];
+        let descriptor = parse_row_strict(&inflate(&original.staged_rows[id]).unwrap()).unwrap();
+        let names = object_names("IntegrationService", &descriptor).unwrap();
+        for replacement in [
+            id.as_str(),
+            names.types[0].type_id.as_str(),
+            ibcmd_restructure::service_cache::ALL_REFERENCE_TYPE_SET,
+        ] {
+            let mut invalid = original.clone();
+            let plain = String::from_utf8(inflate(&invalid.staged_rows[id]).unwrap())
+                .unwrap()
+                .replace(&names.types[0].value_id, replacement);
+            invalid
+                .staged_rows
+                .insert(id.clone(), deflate(plain.as_bytes()).unwrap());
+            regenerate_versions(&mut invalid);
+            let error = plan(&invalid, &options).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("identity"),
+                "{profile:?}: {error:#}"
+            );
+        }
+        let mut invalid = original.clone();
+        invalid.staged_rows.insert(
+            format!("{id}.999"),
+            deflate(b"unrepresented asset").unwrap(),
+        );
+        regenerate_versions(&mut invalid);
+        assert!(plan(&invalid, &options).is_err());
+    }
+}
+
+#[test]
 fn external_data_source_roots_generate_three_slots_and_empty_parameter_relation() {
     use ibcmd_restructure::{
         brace::NIL_UUID,
