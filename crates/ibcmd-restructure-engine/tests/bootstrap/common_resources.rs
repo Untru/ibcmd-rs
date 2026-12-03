@@ -359,6 +359,30 @@ fn initial_catalog_document_help_bodies_preserve_native_help_reference() {
 }
 
 #[test]
+fn initial_help_attachment_is_not_limited_by_canonical_asset_quota() {
+    let profile = BootstrapProfile::Platform85;
+    let opts = BootstrapOptions {
+        profile,
+        ..options()
+    };
+    let mut input = object_input(profile, false, Some(1));
+    let owner = descriptor_names(&input, "Catalog").remove(0);
+    let key = format!("{owner}.1");
+    // Only a few dozen KiB on disk: the decoded attachment exceeds the
+    // neutral canonical Asset model's historical 32 MiB boundary.
+    let attachment = ibcmd_1c_text::platform_base64_token(&vec![0x41; 33 * 1024 * 1024]);
+    let page = ibcmd_1c_text::platform_base64_token(b"<html><body>help</body></html>");
+    let body =
+        format!("\u{feff}{{5,1,\"ru\",\r\n{page},1,\"document.bin\",1,\r\n{attachment}\r\n}}");
+    let blob = deflate(body.as_bytes()).unwrap();
+    assert!(blob.len() < 1024 * 1024);
+    input.staged_rows.insert(key.clone(), blob);
+    regenerate_versions(&mut input);
+    let result = plan(&input, &opts).unwrap();
+    assert!(result.asset_rows.contains(&key));
+}
+
+#[test]
 fn initial_catalog_additional_index_preserves_new_generation_schema() {
     use ibcmd_restructure::{brace::Brace, schema::TableView};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
