@@ -364,7 +364,8 @@ or common field is nullable when any registered document lacks the mapped
 attribute. Merge finite string qualifiers by maximum length and variable
 mode if any contributor is variable, numeric qualifiers by maximum integer
 and fractional capacity and broadest sign, and distinct date fractions to
-the full datetime domain. The finite/unlimited string pair fails native
+the full datetime domain. Document number strings retain their maximum
+fixed width when every registered document uses fixed numbers. The finite/unlimited string pair fails native
 import; unrepresented qualifier combinations and unindexable LOB keys fail
 before publication.
 

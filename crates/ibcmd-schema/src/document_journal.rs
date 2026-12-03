@@ -27,4 +27,40 @@ impl ColumnIndex {
             _ => return None,
         })
     }
+
+    /// Indexing enumeration stored on an applicable common attribute.
+    pub fn from_stored(value: i64) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::Index,
+            2 => Self::AdditionalOrder,
+            _ => return None,
+        })
+    }
+}
+
+/// Native type pattern primitives whose competing qualifiers have a measured
+/// merge contract for a column. Distinguish a primitive from a reference
+/// even if its synthetic type-order key happens to match a reference UUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnQualifier {
+    String,
+    Number,
+    Date,
+}
+
+impl ColumnQualifier {
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Some(match tag {
+            "S" => Self::String,
+            "N" => Self::Number,
+            "D" => Self::Date,
+            _ => return None,
+        })
+    }
+
+    /// A date-only or time-only qualifier; an absent qualifier is datetime.
+    pub fn valid_date_fraction(tag: &str) -> bool {
+        matches!(tag, "D" | "T")
+    }
 }
