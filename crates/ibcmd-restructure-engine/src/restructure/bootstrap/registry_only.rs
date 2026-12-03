@@ -125,7 +125,10 @@ pub(super) fn verify(
     context: &ExportContext,
     subsystems: &[super::subsystems::Node],
     owned: &[super::owned_descriptors::OwnedDescriptor],
-) -> Result<HashMap<String, VerifiedDescriptor>> {
+) -> Result<(
+    HashMap<String, VerifiedDescriptor>,
+    super::command_groups::PhysicalCommands,
+)> {
     let mut total = subsystems
         .len()
         .checked_add(
@@ -150,7 +153,30 @@ pub(super) fn verify(
         }
     }
     if candidate_count == 0 {
-        return Ok(HashMap::new());
+        // An otherwise physical-only graph may still need the same closed
+        // descriptor compiler to prove its complete inline command records.
+        let mut needs_commands = false;
+        for (kind, objects) in children {
+            if !super::command_groups::physical_owner(kind) {
+                continue;
+            }
+            for object in objects {
+                let blob = staged
+                    .get(object)
+                    .context("physical owner descriptor missing")?;
+                let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
+                needs_commands |=
+                    !ibcmd_restructure::descriptor::owned_command_members(kind, &tree)?
+                        .1
+                        .is_empty();
+            }
+        }
+        if !needs_commands {
+            return Ok((
+                HashMap::new(),
+                super::command_groups::PhysicalCommands::default(),
+            ));
+        }
     }
     // The context has no backing directory: all reference resolution is
     // confined to the exact staged descriptor inventory.
@@ -167,6 +193,7 @@ pub(super) fn verify(
     )?;
     files.push((anchor.join("Configuration.xml"), Arc::new(xml.into_bytes())));
     let mut candidates = Vec::new();
+    let mut physical_command_candidates = Vec::new();
     candidates.try_reserve_exact(candidate_count)?;
     let mut names = HashSet::new();
     names.try_reserve(total)?;
@@ -239,6 +266,19 @@ pub(super) fn verify(
             |relative| anchor.join(relative),
         );
         files.push((path.clone(), xml.clone()));
+        if super::command_groups::physical_owner(kind)
+            && !ibcmd_restructure::descriptor::owned_command_members(kind, &tree)?
+                .1
+                .is_empty()
+        {
+            physical_command_candidates.push((
+                kind.to_owned(),
+                header.uuid.clone(),
+                tree.clone(),
+                path.clone(),
+                xml.clone(),
+            ));
+        }
         if verified_kind(kind) {
             if kind == crate::restructure::common::COMMON_ATTRIBUTE_KIND {
                 // A data separator needs more than the ordinary shared field.
@@ -334,6 +374,10 @@ pub(super) fn verify(
     }
     let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(root)?;
     let compiler = DescriptorContext::with_closed_files(&anchor, &context.version, &files, shape)?;
+    let mut physical_commands = super::command_groups::PhysicalCommands::default();
+    for (kind, owner, tree, path, xml) in physical_command_candidates {
+        physical_commands.bind(&kind, &owner, &tree, &xml, &path, &compiler)?;
+    }
     let role_inventory = candidates
         .iter()
         .any(|candidate| candidate.kind == RoleLayout::KIND)
@@ -634,5 +678,5 @@ pub(super) fn verify(
             );
         }
     }
-    Ok(headers)
+    Ok((headers, physical_commands))
 }

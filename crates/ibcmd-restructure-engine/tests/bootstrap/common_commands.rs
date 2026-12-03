@@ -14,6 +14,212 @@ fn append(configuration: &mut Vec<u8>, name: &str) {
         .into_bytes();
 }
 
+/// The two physical owner classes share the measured Owner command wrapper.
+fn physical_command_collection<'a>(kind: &str, row: &'a mut Brace) -> &'a mut Vec<Brace> {
+    use ibcmd_restructure::descriptor::{Coll, layout};
+    let (class, _) = layout(kind)
+        .unwrap()
+        .collections
+        .iter()
+        .find(|(_, coll)| matches!(coll, Coll::Commands(_)))
+        .unwrap();
+    row.as_list_mut()
+        .unwrap()
+        .iter_mut()
+        .filter_map(Brace::as_list_mut)
+        .find(|fields| fields.first().and_then(Brace::as_atom) == Some(*class))
+        .unwrap()
+}
+
+#[test]
+fn physical_catalog_document_commands_are_consumed_only_after_owner_cache_proof() {
+    use ibcmd_restructure::brace::serialize_row;
+    const PICTURE: &str = "b636959b-2083-53c5-a4ca-2c67862a3f25";
+    const ORPHAN: &str = "b547cef8-2ccf-5973-b066-de1d8a0c7731";
+    let document_id = Uuid::from_u128(0x817c0d).to_string();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = object_input(profile, false, Some(2));
+        let baseline = plan(&input, &opts).unwrap();
+        let (platform, version) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21"),
+        };
+        let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
+        ));
+        let compiler = DescriptorContext::with_files(&public, version, &[]).unwrap();
+        let catalog_owners = descriptor_names(&input, "Catalog");
+        let document = descriptor_names(&input, "Document").remove(0);
+        let cases = [
+            (
+                "Catalog",
+                catalog_owners[0].as_str(),
+                "CovCatalogPictureTemplate",
+                PICTURE,
+            ),
+            (
+                "Catalog",
+                catalog_owners[1].as_str(),
+                "CovOrphanCatalogTemplate",
+                ORPHAN,
+            ),
+            (
+                "Document",
+                document.as_str(),
+                "CovCatalogPictureTemplate",
+                document_id.as_str(),
+            ),
+        ];
+        for (kind, owner, fixture, id) in cases {
+            let path = public.join(format!("Catalogs/{fixture}.xml"));
+            let xml = std::fs::read(&path).unwrap();
+            let mut raw = compile_descriptor("Catalog", &path, &xml, &compiler).unwrap();
+            if kind == "Document" {
+                raw = String::from_utf8(raw)
+                    .unwrap()
+                    .replace(PICTURE, id)
+                    .into_bytes();
+            }
+            let mut source = parse_row_strict(&raw).unwrap();
+            let commands = physical_command_collection("Catalog", &mut source)[2..].to_vec();
+            assert_eq!(commands.len(), 1);
+            let mut target =
+                parse_row_strict(&inflate(&input.staged_rows[owner]).unwrap()).unwrap();
+            let collection = physical_command_collection(kind, &mut target);
+            assert_eq!(collection.len(), 2);
+            collection[1] = Brace::num(1);
+            collection.extend(commands);
+            input
+                .staged_rows
+                .insert(owner.to_owned(), deflate(&serialize_row(&target)).unwrap());
+        }
+        regenerate_versions(&mut input);
+        let staged = input.staged_rows.clone();
+        let result =
+            plan(&input, &opts).expect("measured physical commands need complete service state");
+        assert_eq!(input.staged_rows, staged);
+        assert_eq!(result.names, baseline.names);
+        assert_eq!(result.schema, baseline.schema);
+        assert_eq!(result.created_tables, baseline.created_tables);
+        let registry = ibcmd_restructure_engine::si::parse(
+            &inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|r| r.name == rows::REGISTRY)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let cache = HelpProps::parse(
+            &inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|r| r.name == CACHE_E05C0074)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache.entries.len(), cases.len());
+        for (kind, owner, _, id) in cases {
+            let record = registry
+                .records
+                .iter()
+                .find(|record| record.uuid == id)
+                .unwrap();
+            assert_eq!(record.parent, owner);
+            assert_eq!(record.name, "ProbeCommand");
+            let class = if kind == "Catalog" {
+                "4fe87c89-9ad4-43f6-9fdb-9dc83b3879c6"
+            } else {
+                "b544fc6a-2ba3-4885-8fb2-cb289fb6d65e"
+            };
+            assert_eq!(registry.classes[record.kind], class);
+            // Exact properties of the two frozen native Coverage Catalog
+            // commands (both editions/locales); the document uses the same
+            // owner command wrapper and typed property identity.
+            let picture = if id == ORPHAN {
+                r#"{4,1,{0},"",-1,-1,0,0,""}"#
+            } else {
+                r#"{4,1,{0,3b2a508b-f36e-4e0b-9dc0-70b2b56276a9},"",-1,-1,1,0,""}"#
+            };
+            let expected = [
+                ("0", format!(r##"{{"#",3f1668bb-0138-4e30-bfd7-f2112c568774,{{2,{id},078a6af8-d22c-4248-9c33-7e90075a3d2c}}}}"##)),
+                ("3", format!(r##"{{"#",e6f51714-91cb-4dce-94fe-90ae3e3e1ad1,{picture}}}"##)),
+                ("8", r##"{"#",63dda45f-7afe-460a-8044-603c19866864,{1,cb50f5c0-8013-4262-93a2-f0db379d6b6b}}"##.to_owned()),
+            ].into_iter().map(|(k,v)|(k.to_owned(),parse_row_strict(v.as_bytes()).unwrap())).collect::<Vec<_>>();
+            assert_eq!(
+                cache
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == id)
+                    .unwrap()
+                    .props,
+                expected
+            );
+        }
+
+        // An owned command can carry its declared module, not a standalone
+        // competing descriptor or an unrelated owner's module.
+        let module = format!("{document_id}.2");
+        let payload = ibcmd_module_blob::pack_module_blob_bytes_base_free(
+            "\u{feff}Процедура ОбработкаКоманды(ПараметрКоманды, ПараметрыВыполненияКоманды)\r\nКонецПроцедуры\r\n".as_bytes(), None,
+        ).unwrap().blob;
+        let mut with_module = input.clone();
+        with_module
+            .staged_rows
+            .insert(module.clone(), payload.clone());
+        regenerate_versions(&mut with_module);
+        assert!(
+            plan(&with_module, &opts)
+                .unwrap()
+                .asset_rows
+                .contains(&module)
+        );
+        let mut wrong = input.clone();
+        wrong
+            .staged_rows
+            .insert(format!("{}.2", Uuid::from_u128(0x123)), payload);
+        regenerate_versions(&mut wrong);
+        assert!(plan(&wrong, &opts).is_err());
+
+        // A known collection alone does not justify removing it: mutate a
+        // reserved owner wrapper member, or make the identity compete with
+        // an independent physical owner's already verified command.
+        let mut wrong = input.clone();
+        let mut row =
+            parse_row_strict(&inflate(&wrong.staged_rows[&catalog_owners[0]]).unwrap()).unwrap();
+        let collection = physical_command_collection("Catalog", &mut row);
+        collection[2].as_list_mut().unwrap()[0]
+            .as_list_mut()
+            .unwrap()[0] = Brace::num(1);
+        wrong.staged_rows.insert(
+            catalog_owners[0].clone(),
+            deflate(&serialize_row(&row)).unwrap(),
+        );
+        regenerate_versions(&mut wrong);
+        assert!(plan(&wrong, &opts).is_err());
+        let mut competing = input.clone();
+        let raw = String::from_utf8(inflate(&competing.staged_rows[&catalog_owners[1]]).unwrap())
+            .unwrap()
+            .replace(ORPHAN, PICTURE);
+        competing
+            .staged_rows
+            .insert(catalog_owners[1].clone(), deflate(raw.as_bytes()).unwrap());
+        regenerate_versions(&mut competing);
+        assert!(plan(&competing, &opts).is_err());
+    }
+}
+
 pub(super) fn extend_source(
     profile: BootstrapProfile,
     source: &std::path::Path,

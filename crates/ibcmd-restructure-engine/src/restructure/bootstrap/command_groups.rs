@@ -3,19 +3,208 @@
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext, ObjectXml,
-    common::{CommandGroup, CommonCommand, Picture, PictureSource, crlf_strings, localized_brace},
+    common::{
+        CommandGroup, CommonCommand, Picture, PictureSource, crlf_strings, localized_brace,
+        validate_registry_identity,
+    },
+    compile_descriptor,
+    export::object_names,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
-    brace::Brace,
-    service_cache::{CACHE_E05C0074, command_service_cache as layout, rows},
+    brace::{Brace, parse_row_strict},
+    descriptor::owned_command_members,
+    service_cache::{
+        CACHE_E05C0074, CATALOG_KIND, DOCUMENT_KIND, command_service_cache as layout, rows,
+    },
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use crate::restructure::caches::{
     help_props::{Entry, HelpProps},
     order::iteration_order,
 };
+use crate::{restructure::create::Created, si::NewRecord};
+
+pub(super) fn physical_owner(kind: &str) -> bool {
+    matches!(kind, CATALOG_KIND | DOCUMENT_KIND)
+}
+
+struct OwnerCommandProof {
+    class: &'static str,
+    stored: Vec<Brace>,
+    commands: Vec<CommonCommand>,
+}
+
+/// Complete, owner-scoped inline command proof. A physical planner may
+/// consume a collection only after the typed records and the cache have
+/// been generated from the exact same owner descriptor.
+#[derive(Default)]
+pub(super) struct PhysicalCommands {
+    owners: BTreeMap<String, OwnerCommandProof>,
+    identities: BTreeSet<uuid::Uuid>,
+}
+
+impl PhysicalCommands {
+    pub fn bind(
+        &mut self,
+        kind: &str,
+        owner: &str,
+        tree: &Brace,
+        xml: &[u8],
+        path: &Path,
+        compiler: &DescriptorContext,
+    ) -> Result<()> {
+        ensure!(
+            physical_owner(kind),
+            "unrepresented physical command owner family"
+        );
+        let (class, stored) = owned_command_members(kind, tree)?;
+        ensure!(!stored.is_empty(), "physical command proof has no members");
+        // The ordinary XML decoder is intentionally tolerant of some opaque
+        // wrapper values. Prove the complete native command collection with
+        // the existing closed-source compiler rather than inferring them.
+        let rebuilt = parse_row_strict(&compile_descriptor(kind, path, xml, compiler)?)?;
+        let (rebuilt_class, rebuilt_members) = owned_command_members(kind, &rebuilt)?;
+        ensure!(
+            class == rebuilt_class && stored == rebuilt_members,
+            "physical command collection has an unrepresented stored member or wrapper"
+        );
+        let identities = object_names(kind, tree)?;
+        ensure!(
+            identities.uuid == owner,
+            "physical command owner identity differs"
+        );
+        let document = MetadataXml::parse(xml)?;
+        let object = document.object()?;
+        let children = object
+            .child("ChildObjects")
+            .context("physical command owner has no children")?;
+        let mut commands = Vec::new();
+        let mut names = BTreeSet::new();
+        for element in children.children_named(layout::OWNED_COMMAND_KIND) {
+            let mut command = super::common_commands::decode_element(
+                element,
+                layout::OWNED_COMMAND_KIND,
+                path,
+                compiler,
+            )?;
+            command.header = super::restore_projected_header(command.header);
+            let header = &command.header;
+            validate_registry_identity(&header.name, &header.synonym)?;
+            let id = uuid::Uuid::parse_str(&header.uuid)?;
+            ensure!(
+                !id.is_nil()
+                    && self.identities.insert(id)
+                    && names.insert(header.name.to_lowercase())
+                    && identities.children.contains(&(
+                        format!(
+                            "{}.{}.{}",
+                            identities.full_name,
+                            layout::OWNED_COMMAND_KIND,
+                            header.name
+                        ),
+                        header.uuid.clone(),
+                    )),
+                "physical command identity is duplicated or not bound to this owner"
+            );
+            commands.push(command);
+        }
+        ensure!(
+            commands.len() == stored.len(),
+            "physical command records differ from the complete owner collection"
+        );
+        ensure!(
+            self.owners
+                .insert(
+                    owner.to_owned(),
+                    OwnerCommandProof {
+                        class,
+                        stored: stored.to_vec(),
+                        commands,
+                    }
+                )
+                .is_none(),
+            "physical command owner was already verified"
+        );
+        Ok(())
+    }
+
+    pub fn commands(&self, owner: &str) -> &[CommonCommand] {
+        self.owners
+            .get(owner)
+            .map_or(&[], |proof| proof.commands.as_slice())
+    }
+
+    pub fn contains(&self, command: &str) -> bool {
+        uuid::Uuid::parse_str(command).is_ok_and(|id| self.identities.contains(&id))
+    }
+
+    pub fn records(
+        &self,
+        owner: &str,
+        class: &str,
+        classes: &mut Vec<String>,
+    ) -> Result<Vec<NewRecord>> {
+        let Some(proof) = self.owners.get(owner).filter(|proof| proof.class == class) else {
+            return Ok(Vec::new());
+        };
+        proof
+            .commands
+            .iter()
+            .map(|command| {
+                Ok(NewRecord {
+                    uuid: command.header.uuid.clone(),
+                    parent: owner.to_owned(),
+                    kind: crate::restructure::caches::registry::initial_class(
+                        classes,
+                        proof.class,
+                    )?,
+                    name: command.header.name.clone(),
+                    synonyms: super::escaped_synonyms(command.header.synonym.clone()),
+                    // The owner-inline wire envelope has no help flag.
+                    flags: (0, 0),
+                })
+            })
+            .collect()
+    }
+
+    pub fn account_for_physical(&self, item: &mut Created) -> Result<()> {
+        let (class, stored) = owned_command_members(&item.facts.kind, &item.row)?;
+        if stored.is_empty() {
+            ensure!(
+                !self.owners.contains_key(&item.uuid),
+                "unexpected physical command proof"
+            );
+            return Ok(());
+        }
+        let proof = self
+            .owners
+            .get(&item.uuid)
+            .context("physical owner has unverified Commands collection")?;
+        ensure!(
+            class == proof.class && stored == proof.stored && stored.len() == proof.commands.len(),
+            "physical owner's command collection differs from verified service plan"
+        );
+        let mut matched = 0;
+        item.members.others.retain(|(candidate, count)| {
+            if candidate == class && *count == stored.len() {
+                matched += 1;
+                false
+            } else {
+                true
+            }
+        });
+        ensure!(
+            matched == 1,
+            "physical owner Commands collection differs from consumed service plan"
+        );
+        Ok(())
+    }
+}
 
 /// Called only after the complete descriptor was recompiled and matched in
 /// the closed staged source context.
@@ -106,8 +295,9 @@ pub(super) fn add(
             props: vec![typed(layout::TOOLTIP, tooltip)],
         });
     }
-    // Unlike root CommonCommands, owned register commands are emitted after
-    // command groups (independently measured on both first-apply profiles).
+    // Unlike root CommonCommands, owned commands are emitted after command
+    // groups in native owner traversal order. A same-bucket mixed
+    // Catalog/Document/IR control proves the phase order on both profiles.
     for command in owned_commands {
         entries.push(super::common_commands::properties(command)?);
     }

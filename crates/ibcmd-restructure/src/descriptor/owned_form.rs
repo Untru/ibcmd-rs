@@ -153,6 +153,20 @@ pub fn owned_forms(kind: &str, row: &Brace) -> Result<OwnedForms> {
     Ok(OwnedForms { class, identities })
 }
 
+/// The inline owner-command collection, with its complete schema framing.
+/// Consumers must separately prove every record before consuming this
+/// collection from a physical creation plan.
+pub fn owned_command_members<'a>(
+    kind: &str,
+    row: &'a Brace,
+) -> Result<(&'static str, &'a [Brace])> {
+    let collection = owner_collections(kind, row)?
+        .into_iter()
+        .find(|(_, content, _)| matches!(content, Coll::Commands(_)));
+    let (class, _, members) = collection.context("owner schema has no Commands collection")?;
+    Ok((class, members))
+}
+
 /// Complete versioned wrapper used by Catalog and Document. The exported
 /// form decoder retains its tolerant API for other historical owner kinds.
 pub struct OwnedFormRecord<'a> {

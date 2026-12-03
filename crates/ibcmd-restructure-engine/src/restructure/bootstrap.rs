@@ -364,7 +364,7 @@ pub fn plan_with_clock(
     let mut enumeration_names = BTreeSet::new();
     let mut common_resources = BTreeMap::new();
     let mut common_resource_names = BTreeSet::new();
-    let mut registry_only_headers = registry_only::verify(
+    let (mut registry_only_headers, physical_commands) = registry_only::verify(
         &root,
         &root_facts.children,
         &staged,
@@ -700,6 +700,18 @@ pub fn plan_with_clock(
                     );
                     let members =
                         crate::restructure::caches::members::Members::parse(&kind, &tree)?;
+                    for command in physical_commands.commands(&object) {
+                        ensure!(
+                            kinds
+                                .insert(
+                                    command.header.uuid.clone(),
+                                    protocol::command_service_cache::OWNED_COMMAND_KIND.to_owned(),
+                                )
+                                .is_none(),
+                            "physical command has a competing metadata owner"
+                        );
+                        owned_command_owners.push(command.clone());
+                    }
                     records.extend(
                         crate::restructure::caches::registry::initial_object_records_with(
                             &mut classes,
@@ -707,7 +719,11 @@ pub fn plan_with_clock(
                             &facts,
                             &members,
                             &uuid,
-                            &mut |class, classes| owned.records(&object, class, classes),
+                            &mut |class, classes| {
+                                let mut result = owned.records(&object, class, classes)?;
+                                result.extend(physical_commands.records(&object, class, classes)?);
+                                Ok(result)
+                            },
                         )?,
                     );
                     physical_objects.push((kind.clone(), facts, members));
@@ -1150,7 +1166,9 @@ pub fn plan_with_clock(
                     | SourceAssetRole::ManagedApplicationModule
                     | SourceAssetRole::SessionModule
             ) || (route.role() == SourceAssetRole::CommandModule
-                && kind == protocol::command_service_cache::COMMON_COMMAND_KIND)
+                && (kind == protocol::command_service_cache::COMMON_COMMAND_KIND
+                    || (kind == protocol::command_service_cache::OWNED_COMMAND_KIND
+                        && physical_commands.contains(owner))))
                 || (route.role() == SourceAssetRole::RecordSetModule && kind == sequences::KIND);
             ensure!(
                 admitted,
@@ -1242,6 +1260,7 @@ pub fn plan_with_clock(
         schema,
         &mut service,
         &consumed,
+        &physical_commands,
     )?;
     subsystems::add(&mut service, &subsystem_owners, &root_collections)?;
     owned.add_presentations(&mut service, &root_collections)?;

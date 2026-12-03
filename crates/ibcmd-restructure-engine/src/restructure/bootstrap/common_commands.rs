@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext, ObjectXml,
     common::{CommonCommand, PictureSource, crlf_strings, localized_brace},
-    xml::MetadataXml,
+    xml::{Element, MetadataXml},
 };
 use ibcmd_restructure::{brace::Brace, service_cache::command_service_cache as layout};
 use std::path::Path;
@@ -19,6 +19,16 @@ pub(super) fn decode(
 ) -> Result<CommonCommand> {
     let doc = MetadataXml::parse(xml)?;
     let element = doc.object()?;
+    decode_element(element, layout::COMMON_COMMAND_KIND, path, context)
+}
+
+/// Shared verification of root and owner-inline command properties.
+pub(super) fn decode_element(
+    element: &Element,
+    kind: &str,
+    path: &Path,
+    context: &DescriptorContext,
+) -> Result<CommonCommand> {
     let props = element
         .child("Properties")
         .context("common command properties")?;
@@ -47,7 +57,7 @@ pub(super) fn decode(
     let command = CommonCommand::from_xml(
         &ObjectXml {
             element,
-            kind: layout::COMMON_COMMAND_KIND,
+            kind,
             uuid: element
                 .attr("uuid")
                 .context("common command identity")?
