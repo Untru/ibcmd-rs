@@ -351,7 +351,10 @@ and `verify-change` / `review-change` to each integrated increment.
   frontiers, native length acceptance and live SQL remain open.
   Complete the measured scalar configuration information (Version, Vendor,
   UpdateCatalogAddress) existing source/exclusive route using the same
-  root-bound property evidence. See [scalar information design](design-configuration-root-information.md).
+  root-bound property evidence. [Scalar information design](design-configuration-root-information.md)
+  and [File evidence](evidence/configuration-root-information-20261203.md)
+  pass both exact runtime profiles; live SQL and independent native
+  existing-stage measurement remain open.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and

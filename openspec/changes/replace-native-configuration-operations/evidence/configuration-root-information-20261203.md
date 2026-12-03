@@ -10,7 +10,7 @@ five localized information properties. The measured full descriptor
 reader/writer already use the same three scalar string coordinates; no new
 layout or metadata-name special case is inferred here.
 
-At test-only commit `245461827`, `cargo test --locked -p ibcmd-compiler --lib configuration_scalar_information`
+At test-only commit `102aace90`, `cargo test --locked -p ibcmd-compiler --lib configuration_scalar_information`
 failed on Vendor (`prior vendor` instead of the new Unicode/escaped value),
 and `cargo test --locked -p ibcmd-config-apply --lib configuration_scalar_information`
 failed on the valid V67 scalar string pair. These are independent source
@@ -40,7 +40,31 @@ accepts each individual valid scalar pair and the combined edit on V67,
 V68, V76; invalid raw string types and unrelated coordinates are refused.
 The previous localized/header and legacy Version paths remain intact.
 
+All three display unit tests and both default-Role compiler tests passed.
 Clippy `-D warnings` on compiler, config-apply, metadata-blob,
 metadata-model and schema, physical-adapter guard (no baseline changes) and
-strict OpenSpec passed. Actual candidate File integration and live SQL
-publication measurements are separate verification steps.
+strict OpenSpec passed.
+
+## Public File publication
+
+At `bced54c57`, the expanded permanent integration test
+`file_infobase::own_file_configuration_localized_text_crosses_legacy_scalar_quota`
+passed (1/1, 12.58s), exercising both exact profiles and the full previously
+proved large localized-property lifecycle plus all three scalar properties
+in the same existing-source update. Active rows and application data and
+definitions remain unchanged while staging. After application the staged
+root parts are promoted exactly, unrelated CONFIG, 16 SI payloads and other
+data remain exact with a fresh ordinary service epoch, and the complete
+canonical source tree is byte-identical excluding derived ConfigDumpInfo.
+Repeat apply leaves the settled database byte-identical.
+
+The integrated debug binary (SHA-256
+`e0c744ad7f11a2cfe31444887f3ad39f0b143acada1bb1253d473cd937b7ab3e`,
+no embedded commit) passed an additional six independent scalar changes
+(one property per import/apply/export/repeat on 8.3.27.2214 and 8.5.1.1529).
+Each full canonical XML tree matched exactly except ConfigDumpInfo, and
+each repeat apply stayed byte-identical. Disposable test scratch was
+removed automatically; no native tools or new lab caches were used.
+
+The full combined local check, live SQL publication and independent native
+existing-stage measurement remain separate verification steps.

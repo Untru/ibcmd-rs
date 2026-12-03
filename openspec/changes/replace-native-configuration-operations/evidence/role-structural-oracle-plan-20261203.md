@@ -113,6 +113,14 @@ Physical-adapter policy passed with no further baseline changes. No SQL
 selected publication rule was broadened. The native structural registry
 and assigned-user transition are not yet established.
 
+Actual own File recheck at `bced54c57` (debug binary SHA-256
+`e0c744ad7f11a2cfe31444887f3ad39f0b143acada1bb1253d473cd937b7ab3e`):
+both new populated-Role stages now progress past body framing and refuse
+the independent shared S1 descriptor transition (`the conservative gate
+refuses descriptors, the restructuring check names no change in them`).
+Both refused applies leave the staged 1CD byte-identical. This confirms
+the classifier correction without bypassing structural publication.
+
 For the subsequent acceptance, replay each actual frozen native stage on
 the candidate without platform executables. Compare exact logical registry,
 DBNames, all SI payloads and other unaffected application/security rows;
