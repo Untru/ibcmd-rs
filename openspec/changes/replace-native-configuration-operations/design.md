@@ -525,6 +525,33 @@ registers, accumulation registers and sequences in that order. The
 TypeIndex class walk instead inserts Sequence before AccumulationRegister.
 Unrepresented owned assets and physical effects remain closed.
 
+### Initial calculation charts and registers
+
+Four frozen generated native combined postimages (27/85 × two locales)
+contain twelve ChartOfCalculationTypes and four CalculationRegister owners.
+The complete normalized native schemas and exact XDTO blocks match across
+all four; receipt `accounting-calculation-normalized-contracts-20261203.json`
+SHA-256 `390a7b827989ae844caa46ad7a13561a4ad92efedf2fa02cf7ffc6c15568c105`.
+Chart main `CKinds` numbers are allocated after characteristic chart main
+numbers. Native schema emission is after journals/integration services/Bot
+and before CalculationRegister and Accounting charts. Each chart always
+has LeadingCK standard tabular storage; ActionPeriodUse adds BaseAsAct,
+DisplacedCK and a numbered CKind displacement table (late DBNames phase
+immediately before CRg allocation, schema next to its owner). Chart codes,
+description lengths, flags and the shared unindexed common field use
+typed schema semantics. Chart types contribute the full eleven measured
+generated slots and Ref/Object sets, standard XDTO row blocks and their
+object properties. Native references are after Enum references, but the
+chart row/object blocks occur after constants; retain these distinct phases.
+The tested register graph has a declared ChartOfCalculationTypes and a
+single Document recorder; its main CRg table contains period, recorder,
+line number, calculation kind, active and reversal fields, optionally base
+period dates, and the shared field. It has seven generated slots, the
+RecordSet type set, recorder OwnerMap and Record/RecordSet/RecordKey XDTO
+blocks following chart objects. No application rows are seeded. Unmeasured
+recalculation objects, action-period register effects, chart members or
+external source graphs need separate straightforward native evidence.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

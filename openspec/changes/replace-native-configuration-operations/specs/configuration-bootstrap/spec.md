@@ -507,3 +507,20 @@ unrepresented channel behavior or unrelated cache fact SHALL be fabricated.
 - **THEN** the three consecutive table definitions equal the native layouts
 - **AND** the composed allocation and schema order places them after DocumentJournal and before Bot queues
 - **AND** the exact manager type pair occupies slot zero and no initial application rows are created
+
+### Requirement: Generate initial calculation chart and register state
+
+The initial planner SHALL bind the complete measured calculation chart and
+register descriptors to their declared generated types, recorder and chart
+identities, and generate exact native DBNames, schema, registry, service
+cache and XDTO records. The leading and action-period displacing standard
+relations, displacement number relation and base-period register fields
+SHALL follow the measured metadata semantics, not individual object names.
+
+#### Scenario: Initial calculation chart and recorder-bound registers
+
+- **GIVEN** the valid generated Coverage chart and register variants
+- **WHEN** the first-publication planner binds their physical and generated graph
+- **THEN** the native chart and register table definitions and XDTO records match on both platform profiles
+- **AND** no application row is created for the measured empty relations
+- **AND** unbound identities and unsupported physical effects refuse before publication
