@@ -123,6 +123,7 @@ pub use stage_guard::{StageRefused, StageVerification};
 pub use empty_stage::{
     EmptyStageAuditOptions, EmptyStageAuditReport, audit_empty_stage, empty_stage_summary,
 };
+pub(crate) use offline_compile::compile_source_rows_offline_for_edits;
 pub use offline_compile::{
     CompiledContainerRows, compile_source_rows_offline, pack_module_text, skipped_bodies,
 };
@@ -4582,6 +4583,8 @@ fn is_stage_metadata_xml(path: &str) -> bool {
         || is_nested_subsystem_xml(path)
         || is_template_metadata_xml(path)
         || is_form_metadata_xml(path)
+        || ibcmd_schema::external_data_source_children::source_descriptor_kind(path)
+            .is_some_and(ibcmd_schema::external_data_source_children::is_child_kind)
 }
 
 /// The folder of subsystems, at the root and inside a subsystem.

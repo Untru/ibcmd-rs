@@ -217,8 +217,17 @@ pub(crate) fn compile_edit(
             .into_iter()
             .filter(|parent| parent != "Configuration.xml")
             .collect::<Vec<_>>();
-        crate::mssql::compile_source_rows_offline(edited, base_rows, &prefixes, &fresh)
-            .context("failed to compile the edited objects")?
+        let edits = diff
+            .changed
+            .iter()
+            .chain(&diff.added)
+            .chain(&diff.removed)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        crate::mssql::compile_source_rows_offline_for_edits(
+            edited, base_rows, &prefixes, &fresh, &edits,
+        )
+        .context("failed to compile the edited objects")?
     };
     // Only the entries of the files the tree changed or added are taken, and
     // new entries: an object's other bodies stay the base's byte for byte (a

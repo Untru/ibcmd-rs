@@ -39,6 +39,52 @@ pub fn compile_source_rows_offline(
     prefixes: &[String],
     fresh: &[String],
 ) -> Result<CompiledContainerRows> {
+    compile_source_rows_offline_inner(source_root, base, prefixes, fresh, None)
+}
+
+/// For an overlay, the exact edited files additionally delimit the separate
+/// EDS graph descriptors. A selected table need not recompile its unchanged
+/// sibling cubes or dimension tables, which may hold independent layouts.
+pub(crate) fn compile_source_rows_offline_for_edits(
+    source_root: &Path,
+    base: std::collections::HashMap<String, Vec<u8>>,
+    prefixes: &[String],
+    fresh: &[String],
+    edits: &std::collections::BTreeSet<String>,
+) -> Result<CompiledContainerRows> {
+    compile_source_rows_offline_inner(source_root, base, prefixes, fresh, Some(edits))
+}
+
+fn selected_eds_descriptor(
+    relative: &str,
+    fresh: &[String],
+    edits: &std::collections::BTreeSet<String>,
+) -> bool {
+    if ibcmd_schema::external_data_source_children::source_descriptor_kind(relative).is_none() {
+        return true;
+    }
+    // Child lists whose own XML did not change still need the parent when a
+    // descriptor is added/removed. Ext assets belong to the exact descriptor,
+    // not every ancestor of a nested object.
+    let Some((stem, _)) = relative.rsplit_once('.') else {
+        return false;
+    };
+    let body_prefix = format!("{stem}/Ext/");
+    fresh.iter().any(|path| path == relative)
+        || edits.contains(relative)
+        || edits
+            .range(body_prefix.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&body_prefix))
+}
+
+fn compile_source_rows_offline_inner(
+    source_root: &Path,
+    base: std::collections::HashMap<String, Vec<u8>>,
+    prefixes: &[String],
+    fresh: &[String],
+    edits: Option<&std::collections::BTreeSet<String>>,
+) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
@@ -64,11 +110,16 @@ pub fn compile_source_rows_offline(
     CF_LOAD_COMPILE.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let manifest = scan_sources_with_prefixes(source_root, prefixes)?;
-    let metadata_xmls = filter_source_paths_by_prefix(
+    let mut metadata_xmls = filter_source_paths_by_prefix(
         source_metadata_xmls(&manifest, source_root),
         source_root,
         prefixes,
     );
+    if let Some(edits) = edits {
+        metadata_xmls.retain(|xml| {
+            selected_eds_descriptor(&source_relative_path(source_root, xml), fresh, edits)
+        });
+    }
     let common_module_xmls = filter_source_paths_by_prefix(
         source_common_module_xmls(&manifest, source_root),
         source_root,
@@ -113,6 +164,20 @@ pub fn compile_source_rows_offline(
         // by patching the base row instead of inferring that state from XML.
         if properties.kind == SUBSYSTEM_KIND && !adopted {
             return Ok(false);
+        }
+        if let Some(kind) =
+            ibcmd_schema::external_data_source_children::source_descriptor_kind(&relative(xml))
+        {
+            anyhow::ensure!(
+                properties.kind == kind,
+                "ExternalDataSource descriptor kind differs from its path"
+            );
+            // The typed compiler owns the complete EDS child graph and inline
+            // properties. The legacy header patch cannot express even a Field
+            // type change with identical UUID membership.
+            if !adopted {
+                return Ok(false);
+            }
         }
         let Some(row) = base_rows_for_structure.get(&properties.uuid) else {
             return Ok(false);
@@ -510,6 +575,30 @@ use ibcmd_form_writer::adopted_form;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selected_external_descriptor_edits_do_not_recompile_unrelated_graph_members() {
+        let root = "ExternalDataSources/Source.xml";
+        let table = "ExternalDataSources/Source/Tables/Rows.xml";
+        let cube = "ExternalDataSources/Source/Cubes/Facts.xml";
+        let dimension = "ExternalDataSources/Source/Cubes/Facts/DimensionTables/Axis.xml";
+        let edits = [table.to_owned()].into_iter().collect();
+        assert!(super::selected_eds_descriptor(table, &[], &edits));
+        for unaffected in [root, cube, dimension] {
+            assert!(!super::selected_eds_descriptor(unaffected, &[], &edits));
+        }
+        assert!(super::selected_eds_descriptor(root, &[root.into()], &edits));
+        let assets = ["ExternalDataSources/Source/Tables/Rows/Ext/Help.xml".to_owned()]
+            .into_iter()
+            .collect();
+        assert!(super::selected_eds_descriptor(table, &[], &assets));
+        assert!(!super::selected_eds_descriptor(root, &[], &assets));
+        assert!(super::selected_eds_descriptor(
+            "Catalogs/Ordinary.xml",
+            &[],
+            &edits
+        ));
+    }
+
     #[test]
     fn noncanonical_events_containers_cannot_silently_compile_before() {
         let metadata =

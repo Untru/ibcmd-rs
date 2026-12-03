@@ -180,6 +180,215 @@ fn an_existing_child_type_edit_is_loaded_with_strict_verification() {
 }
 
 #[test]
+fn existing_external_table_fields_round_trip_through_the_compiled_edit() {
+    let work = common::temp_dir("load-existing-eds-fields");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eds-matrix");
+    let base = fixture.join("configuration.cf");
+    let source = work.join("source");
+    let first = work.join("added.cf");
+    let second = work.join("changed.cf");
+    let first_export = work.join("added");
+    let second_export = work.join("changed");
+    let original_base = fs::read(&base).unwrap();
+    let invoke = |args: &[&std::ffi::OsStr]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(args)
+            .args(["--platform", "8.3.27.2214"])
+            .env("PATH", "")
+            .env_remove("IBCMD_RS_LOAD_NO_VERIFY")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let export = |from: &Path, to: &Path| {
+        invoke(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            from.as_os_str(),
+            to.as_os_str(),
+        ]);
+    };
+    let overlay = |src: &Path, from: &Path, to: &Path| {
+        invoke(&[
+            "cf".as_ref(),
+            "load".as_ref(),
+            src.as_os_str(),
+            to.as_os_str(),
+            "--base".as_ref(),
+            from.as_os_str(),
+        ]);
+    };
+    let assert_exact = |expected: &Path, actual: &Path| {
+        let mut left = common::files(expected);
+        let mut right = common::files(actual);
+        left.remove("ConfigDumpInfo.xml");
+        right.remove("ConfigDumpInfo.xml");
+        assert_eq!(
+            left.keys().collect::<Vec<_>>(),
+            right.keys().collect::<Vec<_>>()
+        );
+        for (name, bytes) in left {
+            assert_eq!(right[&name], bytes, "source changed: {name}");
+        }
+    };
+
+    export(&base, &source);
+    let path = "ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml";
+    let native = fs::read_to_string(source.join(path)).unwrap();
+    assert_eq!(
+        native,
+        fs::read_to_string(fixture.join("table.xml")).unwrap()
+    );
+    let start = native.find("\t\t\t<Field uuid=\"").unwrap();
+    let end = start + native[start..].find("</Field>").unwrap() + "</Field>".len();
+    let field = &native[start..end];
+    let id_start = field.find("uuid=\"").unwrap() + "uuid=\"".len();
+    let id = &field[id_start..id_start + 36];
+    uuid::Uuid::parse_str(id).unwrap();
+    let new_id = "f42ccf00-06be-4d65-8bf5-a88ec7541c14";
+    assert!(!native.contains(new_id));
+    let added = field
+        .replacen(id, new_id, 1)
+        .replace("<Name>Поле1</Name>", "<Name>CoverageAddedField</Name>")
+        .replace(
+            "<NameInDataSource>Test</NameInDataSource>",
+            "<NameInDataSource>FixtureData2</NameInDataSource>",
+        );
+    assert!(added.contains("CoverageAddedField") && added.contains("FixtureData2"));
+    let separator = if native.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let modified = format!("{}{separator}{added}{}", &native[..end], &native[end..]);
+    fs::write(source.join(path), modified).unwrap();
+    overlay(&source, &base, &first);
+    export(&first, &first_export);
+    assert_exact(&source, &first_export);
+    assert_eq!(fs::read(&base).unwrap(), original_base);
+
+    // Membership is now unchanged. A header-only legacy patch is still
+    // insufficient: the external field type is part of the typed child row.
+    let text = fs::read_to_string(first_export.join(path)).unwrap();
+    let start = text.find(new_id).unwrap();
+    let changed = format!(
+        "{}{}",
+        &text[..start],
+        text[start..].replacen("<v8:Length>10</v8:Length>", "<v8:Length>23</v8:Length>", 1)
+    );
+    assert_ne!(text, changed);
+    fs::write(first_export.join(path), changed).unwrap();
+    let first_before = fs::read(&first).unwrap();
+    overlay(&first_export, &first, &second);
+    export(&second, &second_export);
+    assert_exact(&first_export, &second_export);
+    assert_eq!(fs::read(&first).unwrap(), first_before);
+}
+
+#[test]
+fn nested_external_source_member_type_edits_use_the_typed_compilers_on_both_builds() {
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1c-fixtures/coverage");
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let fixture = fixtures
+            .join(profile)
+            .join("corpus-nested-external-data-source");
+        let work = common::temp_dir("load-existing-eds-all-descriptors");
+        fs::create_dir_all(&work).unwrap();
+        let base = work.join("base.cf");
+        let tree = work.join("source");
+        let output = work.join("loaded.cf");
+        let exported = work.join("exported");
+        let stored = ibcmd_1c_text::decode_base64_mime(
+            &fs::read_to_string(fixture.join("configuration.cf.b64")).unwrap(),
+        )
+        .unwrap();
+        fs::write(&base, &stored).unwrap();
+        let invoke = |args: &[&std::ffi::OsStr]| {
+            let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(args)
+                .args(["--platform", profile])
+                .env("PATH", "")
+                .env_remove("IBCMD_RS_LOAD_NO_VERIFY")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{profile} {args:?}: {}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        invoke(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            base.as_os_str(),
+            tree.as_os_str(),
+        ]);
+        let mut initial = common::files(&tree);
+        initial.remove("ConfigDumpInfo.xml");
+        assert_eq!(initial, common::files(&fixture.join("native")));
+        // Each change keeps exactly the same descriptor and member identities;
+        // a header-only patch must not silently retain the old inline types.
+        for (path, new_length) in [
+            ("ExternalDataSources/CovNestedEDS_Full.xml", 11),
+            (
+                "ExternalDataSources/CovNestedEDS_Full/Tables/CovTable.xml",
+                12,
+            ),
+            (
+                "ExternalDataSources/CovNestedEDS_Full/Cubes/CovCube.xml",
+                13,
+            ),
+            (
+                "ExternalDataSources/CovNestedEDS_Full/Cubes/CovCube/DimensionTables/CovDimensionTable.xml",
+                14,
+            ),
+        ] {
+            let text = fs::read_to_string(tree.join(path)).unwrap();
+            let marker = "<v8:Length>10</v8:Length>";
+            assert_eq!(text.matches(marker).count(), 1, "{profile} {path}");
+            fs::write(
+                tree.join(path),
+                text.replace(marker, &format!("<v8:Length>{new_length}</v8:Length>")),
+            )
+            .unwrap();
+        }
+        invoke(&[
+            "cf".as_ref(),
+            "load".as_ref(),
+            tree.as_os_str(),
+            output.as_os_str(),
+            "--base".as_ref(),
+            base.as_os_str(),
+        ]);
+        invoke(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            output.as_os_str(),
+            exported.as_os_str(),
+        ]);
+        let mut expected = common::files(&tree);
+        expected.remove("ConfigDumpInfo.xml");
+        let mut actual = common::files(&exported);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(
+            expected.keys().collect::<Vec<_>>(),
+            actual.keys().collect::<Vec<_>>()
+        );
+        for (path, bytes) in expected {
+            assert_eq!(actual[&path], bytes, "{profile} {path}");
+        }
+        assert_eq!(fs::read(&base).unwrap(), stored);
+    }
+}
+
+#[test]
 fn edited_modules_and_form_round_trip_through_export() {
     let (base, tree) = exported("test_processor", "input.epf", "load-edit");
     let module = tree.join("ТестОбработка/Ext/ObjectModule.bsl");

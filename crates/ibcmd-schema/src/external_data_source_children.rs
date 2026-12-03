@@ -13,6 +13,80 @@ pub const TABLE_COLLECTION: &str = "Tables";
 pub const DIMENSION_TABLE_KIND: &str = "DimensionTable";
 pub const DIMENSION_TABLE_COLLECTION: &str = "DimensionTables";
 
+/// Separate descriptor XMLs owned by the external-source graph. A generic
+/// `Tables` folder elsewhere is not an external source's Table, and an XML
+/// asset under Ext is never the owner's descriptor.
+pub fn source_descriptor_kind(relative: &str) -> Option<&'static str> {
+    let mut components = relative.split(['/', '\\']);
+    // Most manifest files are unrelated metadata or assets. Reject their
+    // first component without allocating a normalized path or a vector.
+    if !components
+        .next()?
+        .eq_ignore_ascii_case(crate::external_data_source::COLLECTION)
+    {
+        return None;
+    }
+    let parts = components.collect::<Vec<_>>();
+    let file = parts.last()?;
+    let (name, extension) = file.rsplit_once('.')?;
+    if name.is_empty()
+        || !extension.eq_ignore_ascii_case("xml")
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || matches!(*part, "." | ".."))
+    {
+        return None;
+    }
+    match parts.as_slice() {
+        [_] => Some(crate::external_data_source::KIND),
+        [_, collection, _] if collection.eq_ignore_ascii_case(TABLE_COLLECTION) => Some(TABLE_KIND),
+        [_, collection, _] if collection.eq_ignore_ascii_case(CUBE_COLLECTION) => Some(CUBE_KIND),
+        [_, cubes, _, dimensions, _]
+            if cubes.eq_ignore_ascii_case(CUBE_COLLECTION)
+                && dimensions.eq_ignore_ascii_case(DIMENSION_TABLE_COLLECTION) =>
+        {
+            Some(DIMENSION_TABLE_KIND)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod source_path_tests {
+    use super::*;
+
+    #[test]
+    fn external_descriptor_paths_follow_the_declared_owner_chain() {
+        for (path, kind) in [
+            (
+                "ExternalDataSources/S.xml",
+                crate::external_data_source::KIND,
+            ),
+            ("ExternalDataSources/S/Tables/T.xml", TABLE_KIND),
+            ("ExternalDataSources/S/Cubes/C.xml", CUBE_KIND),
+            (
+                "ExternalDataSources/S/Cubes/C/DimensionTables/D.xml",
+                DIMENSION_TABLE_KIND,
+            ),
+            (r"externaldatasources\S\tables\T.XML", TABLE_KIND),
+        ] {
+            assert_eq!(source_descriptor_kind(path), Some(kind));
+        }
+        for path in [
+            "Catalogs/S/Tables/T.xml",
+            "ExternalDataSources/S/DimensionTables/D.xml",
+            "ExternalDataSources/S/Tables/T/DimensionTables/D.xml",
+            "ExternalDataSources/S/Tables/T/Ext/Help.xml",
+            "ExternalDataSources/S/Cubes/C/DimensionTables/.xml",
+            "ExternalDataSources//Tables/T.xml",
+            "ExternalDataSources/../Tables/T.xml",
+            "ExternalDataSources/S/Tables/T.bin",
+        ] {
+            assert_eq!(source_descriptor_kind(path), None, "{path}");
+        }
+    }
+}
+
 /// Designer tags and qualified names used by the reversible child codec.
 pub const FIELD_KIND: &str = "Field";
 pub const DIMENSION_KIND: &str = "Dimension";
