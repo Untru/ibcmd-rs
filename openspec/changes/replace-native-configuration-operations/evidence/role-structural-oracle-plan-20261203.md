@@ -43,6 +43,10 @@ follow-up reserve must be at least 20 GiB.
 | Remove nondefault Role | Rights-role control | remove root member, descriptor and body | 3 |
 | Rename existing Role | Rights-role control | root member/name and descriptor/body paths, same UUID and actual body | 5 |
 | Remove default Role | Default-role control | remove Role/member/body and bound DefaultRoles reference | 3 |
+| Clear default selection | Default-role control | remove only DefaultRoles reference, keep Role and Rights | 1 |
+| Assign default selection | Rights-role control | add only the DefaultRoles reference | 1 |
+| Rename default Role | Default-role control | root member, DefaultRoles reference and name/path rename, same UUID/body | 5 |
+| Remove optional Rights body | Rights-role control | remove only Rights.xml, retain declared Role | 1 |
 
 Each case is repeated independently on 8.3.27.2214 and 8.5.1.1529. The
 native before application, actual ConfigSave stage, applied result and
@@ -59,6 +63,39 @@ counts 2/3/3/5/3 on each profile), log SHA-256
 `72B3BE44DE1FA35E49A7553B5E6CD83B2777000AC08503EBE6C0BD5764418BE8`.
 No native process was started and no laboratory output was written by the
 plan. The database fixtures are approximately 4 MB each.
+
+The extended nine-case plan on each profile (18 cases in total) was
+independently exercised with exact frozen manifest/snapshot/source hashes;
+all planned path sets and actual materialized source-copy hashes agreed.
+New controlled path counts are 1/1/5/1. All source copies were created in
+disposable test scratch and removed on exit. No native command or lab
+write was performed. The existing empty-to-populated Rights-body transition
+can additionally use the future successful add-empty native postimage as
+its own frozen before state; it is not assumed from the first-publication
+empty-role-free control.
+
+## Current own File structural blockers
+
+The public candidate debug binary built at `394cfbd62` (no embedded
+commit; SHA-256
+`b8e2c305fe2036d549b209fe62ba8425638a556ba3f2fbe2328457bec9a05974`)
+was exercised on eight disposable File cases, all with empty PATH and
+both exact runtime profiles. Each valid XML stage prepared successfully;
+all eight subsequent exclusive applies refused and the staged 1CD hash
+was unchanged:
+
+| Existing edit | Shared blocker on both profiles |
+| --- | --- |
+| Clear only default role | `configuration-outside-s1: Configuration: Properties/DefaultRoles/Item: removed` |
+| Remove the default Role and reference | Same default-role property blocker |
+| Rename an existing Role | `the conservative gate refuses descriptors, the restructuring check names no change in them` |
+| Add a populated Role | `body-row-unreadable: changed existing Role has no active Rights body` |
+
+The last error is a source/classifier defect, not an invalid new Rights
+body: the old declared membership and the effective graph must distinguish
+new owners from retained ones before validating their body. Structural
+publication must still wait for the measured registry/security transition;
+correcting the copy-body check alone is not permission to apply additions.
 
 For the subsequent acceptance, replay each actual frozen native stage on
 the candidate without platform executables. Compare exact logical registry,

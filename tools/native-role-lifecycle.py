@@ -1,4 +1,4 @@
-"""Compact, opt-in native File oracle for an existing Role add/remove/rename.
+"""Compact, opt-in native File oracle for Role membership/body/default changes.
 
 The inputs are the three generated, immutable first-apply Role controls.
 No production databases or typical configuration corpus is used. The output
@@ -28,6 +28,10 @@ CASES = (
     ('remove-rights', 'rights-role', 'empty-role'),
     ('rename-rights', 'rights-role', 'rights-role'),
     ('remove-default', 'default-role', 'empty-role'),
+    ('clear-default', 'default-role', 'rights-role'),
+    ('set-default', 'rights-role', 'default-role'),
+    ('rename-default', 'default-role', 'default-role'),
+    ('remove-rights-body', 'rights-role', 'rights-role'),
 )
 
 
@@ -57,26 +61,31 @@ def control(root, manifest, profile, mode):
     return folder, entry
 
 
-def replace_once(path, old, new):
-    data = path.read_bytes()
-    assert data.count(old) == 1, path.name
-    path.write_bytes(data.replace(old, new, 1))
+def replace_bytes_once(data, old, new):
+    assert data.count(old) == 1, old
+    return data.replace(old, new, 1)
+
+
+def rename_reference(case, relative, data, old, new):
+    data = replace_bytes_once(data, old, new)
+    if case == 'rename-default' and relative == 'Configuration.xml':
+        data = replace_bytes_once(data, f'>Role.{ROLE}<'.encode(), f'>Role.{RENAMED}<'.encode())
+    return data
 
 
 def planned_source(case, target, target_entry):
     """Validate the exact future source edits without creating directories."""
     expected = dict(target_entry['source'])
-    if case == 'add-empty':
+    if case in ('add-empty', 'remove-rights-body'):
         assert expected.pop(f'Roles/{ROLE}/Ext/Rights.xml')
-    elif case == 'rename-rights':
+    elif case in ('rename-rights', 'rename-default'):
         for path, marker, replacement, renamed in (
             ('Configuration.xml', f'<Role>{ROLE}</Role>', f'<Role>{RENAMED}</Role>', 'Configuration.xml'),
             (f'Roles/{ROLE}.xml', f'<Name>{ROLE}</Name>', f'<Name>{RENAMED}</Name>', f'Roles/{RENAMED}.xml'),
         ):
             data = (target / 'source' / path).read_bytes()
-            assert data.count(marker.encode()) == 1
             expected.pop(path)
-            expected[renamed] = hashlib.sha256(data.replace(marker.encode(), replacement.encode(), 1)).hexdigest()
+            expected[renamed] = hashlib.sha256(rename_reference(case, path, data, marker.encode(), replacement.encode())).hexdigest()
         expected[f'Roles/{RENAMED}/Ext/Rights.xml'] = expected.pop(f'Roles/{ROLE}/Ext/Rights.xml')
     return expected
 
@@ -90,14 +99,15 @@ def source_delta(before, expected):
 
 def prepare_source(case, target, source):
     shutil.copytree(target / 'source', source)
-    if case == 'add-empty':
+    if case in ('add-empty', 'remove-rights-body'):
         # Only the new Role descriptor/member survives; omit its optional
         # rights sidecar. Delete only the exact file in this new owned copy.
         (source / f'Roles/{ROLE}/Ext/Rights.xml').unlink()
-    elif case == 'rename-rights':
-        replace_once(source / 'Configuration.xml', f'<Role>{ROLE}</Role>'.encode(), f'<Role>{RENAMED}</Role>'.encode())
+    elif case in ('rename-rights', 'rename-default'):
+        root = source / 'Configuration.xml'
+        root.write_bytes(rename_reference(case, 'Configuration.xml', root.read_bytes(), f'<Role>{ROLE}</Role>'.encode(), f'<Role>{RENAMED}</Role>'.encode()))
         descriptor = source / f'Roles/{ROLE}.xml'
-        replace_once(descriptor, f'<Name>{ROLE}</Name>'.encode(), f'<Name>{RENAMED}</Name>'.encode())
+        descriptor.write_bytes(rename_reference(case, f'Roles/{ROLE}.xml', descriptor.read_bytes(), f'<Name>{ROLE}</Name>'.encode(), f'<Name>{RENAMED}</Name>'.encode()))
         descriptor.rename(source / f'Roles/{RENAMED}.xml')
         (source / 'Roles' / ROLE).rename(source / 'Roles' / RENAMED)
 

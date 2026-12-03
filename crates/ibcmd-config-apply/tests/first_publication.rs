@@ -101,6 +101,105 @@ fn existing_role_stage(
 }
 
 #[test]
+fn adding_role_has_no_active_body_but_validates_its_complete_effective_graph() {
+    use ibcmd_apply_check::apply_check::{ObjectOp, RuleId};
+    use ibcmd_config_apply::{
+        portable::check_change,
+        restructure::{
+            bootstrap::BootstrapProfile,
+            names::{deflate, inflate},
+        },
+        snapshot::StoredRow,
+    };
+    use ibcmd_restructure::configuration_service::parse_root_plain;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let without = role_rights::role_free_stage(profile);
+        let with = role_rights::role_stage(profile);
+        let configuration = parse_root_plain(&inflate(&with.packed["root"]).unwrap())
+            .unwrap()
+            .configuration_uuid;
+        let owner = with.row.strip_suffix(".0").unwrap();
+        assert!(!without.packed.contains_key(owner) && !without.packed.contains_key(&with.row));
+        assert_eq!(without.catalog, with.catalog);
+        let mut initial = first_stage();
+        let stamp = initial.staged[0].modified.clone();
+        let row = |name: String, bytes: Vec<u8>| StoredRow {
+            name,
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp.clone(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        };
+        initial.staged = without
+            .packed
+            .iter()
+            .map(|(name, bytes)| row(name.clone(), bytes.clone()))
+            .collect();
+        let first = plan_first(
+            &initial,
+            &BootstrapOptions {
+                profile,
+                ..BootstrapOptions::default()
+            },
+            &stamp,
+        )
+        .unwrap();
+        let mut active = first.output().clone();
+        assert!(active.staged.is_empty());
+        let names = [configuration.clone(), owner.to_owned(), with.row.clone()];
+        for name in &names {
+            active
+                .staged
+                .push(row(name.clone(), with.packed[name].clone()));
+        }
+        let versions = active.active.iter().find(|r| r.name == "versions").unwrap();
+        let changed = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+            &versions.bytes,
+            &names,
+            false,
+        )
+        .unwrap();
+        active.staged.push(row("versions".into(), changed.blob));
+        let before = active.fingerprint().unwrap();
+        let verdict = check_change(&active, profile).unwrap();
+        assert!(
+            verdict.objects.iter().any(|object| object.id == owner
+                && object.kind == "Role"
+                && object.op == ObjectOp::Added),
+            "new Role descriptor not recognized: {:#?}",
+            verdict.objects
+        );
+        assert!(
+            !verdict
+                .reasons
+                .iter()
+                .any(|reason| reason.rule == RuleId::BodyRowUnreadable),
+            "new declared Role must not require an active Rights body: {:#?}",
+            verdict.reasons
+        );
+        assert_eq!(verdict.stats.body_rows_by_role.get("Rights"), Some(&1));
+        assert_eq!(active.fingerprint().unwrap(), before);
+        let mut bad = active.clone();
+        let body = bad.staged.iter_mut().find(|r| r.name == with.row).unwrap();
+        let text = String::from_utf8(inflate(&body.bytes).unwrap())
+            .unwrap()
+            .replace(&with.catalog, "deed0000-0000-4000-8000-000000000009");
+        body.bytes = deflate(text.as_bytes()).unwrap();
+        body.data_size = body.bytes.len() as u64;
+        let verdict = check_change(&bad, profile).unwrap();
+        assert!(
+            verdict
+                .reasons
+                .iter()
+                .any(|reason| reason.rule == RuleId::BodyRowUnreadable),
+            "new role with unbound target was accepted"
+        );
+    }
+}
+
+#[test]
 fn existing_role_rights_body_admission_is_bound_to_effective_metadata() {
     use ibcmd_config_apply::{
         portable::check_change,

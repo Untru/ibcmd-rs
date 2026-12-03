@@ -15,6 +15,14 @@ pub(crate) struct RoleStage {
 }
 
 pub(crate) fn role_stage(profile: BootstrapProfile) -> RoleStage {
+    role_stage_for_membership(profile, true)
+}
+
+pub(crate) fn role_free_stage(profile: BootstrapProfile) -> RoleStage {
+    role_stage_for_membership(profile, false)
+}
+
+fn role_stage_for_membership(profile: BootstrapProfile, include_role: bool) -> RoleStage {
     let (runtime, dialect, empty) = match profile {
         BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
         BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
@@ -23,13 +31,19 @@ pub(crate) fn role_stage(profile: BootstrapProfile) -> RoleStage {
     let scaffold = repo.join("file-infobase").join(empty);
     let public = repo.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
     let anchor = PathBuf::from("role-existing-activation");
+    let members = if include_role {
+        "<Catalog>CovTemplate</Catalog><Role>CovObjectRights</Role></ChildObjects>"
+    } else {
+        "<Catalog>CovTemplate</Catalog></ChildObjects>"
+    };
     let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
         .unwrap()
-        .replace(
-            "</ChildObjects>",
-            "<Catalog>CovTemplate</Catalog><Role>CovObjectRights</Role></ChildObjects>",
-        );
-    let files = vec![
+        .replace("</ChildObjects>", members);
+    let role_xml = Arc::new(fs::read(public.join("Roles/CovObjectRights.xml")).unwrap());
+    let role = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&role_xml)
+        .unwrap()
+        .uuid;
+    let mut files = vec![
         (
             anchor.join("Configuration.xml"),
             Arc::new(configuration.as_bytes().to_vec()),
@@ -42,11 +56,10 @@ pub(crate) fn role_stage(profile: BootstrapProfile) -> RoleStage {
             anchor.join("Catalogs/CovTemplate.xml"),
             Arc::new(fs::read(public.join("Catalogs/CovTemplate.xml")).unwrap()),
         ),
-        (
-            anchor.join("Roles/CovObjectRights.xml"),
-            Arc::new(fs::read(public.join("Roles/CovObjectRights.xml")).unwrap()),
-        ),
     ];
+    if include_role {
+        files.push((anchor.join("Roles/CovObjectRights.xml"), role_xml));
+    }
     let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
     let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
     let catalog = compiler
@@ -54,11 +67,12 @@ pub(crate) fn role_stage(profile: BootstrapProfile) -> RoleStage {
         .uuid_of("Catalog.CovTemplate")
         .unwrap()
         .to_owned();
-    let role = compiler
-        .index
-        .uuid_of("Role.CovObjectRights")
-        .unwrap()
-        .to_owned();
+    if include_role {
+        assert_eq!(
+            compiler.index.uuid_of("Role.CovObjectRights"),
+            Some(role.as_str())
+        );
+    }
     let row = format!("{role}.0");
     let mut packed = BTreeMap::from([
         ("root".to_owned(), deflate(&root::root_row(&facts)).unwrap()),
@@ -85,7 +99,9 @@ pub(crate) fn role_stage(profile: BootstrapProfile) -> RoleStage {
             "{{10,{{1,{{{{1,{catalog},0,0}},{{0,1c87578f-9e09-4ec0-a991-5629c87b1588,{read},aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}}}}}},{{0}},4294967295,1,0,4294967295}}"
         )
     };
-    packed.insert(row.clone(), deflate(rights(1).as_bytes()).unwrap());
+    if include_role {
+        packed.insert(row.clone(), deflate(rights(1).as_bytes()).unwrap());
+    }
     let changed = deflate(rights(0).as_bytes()).unwrap();
     let names = packed.keys().cloned().collect::<Vec<_>>();
     packed.insert(
