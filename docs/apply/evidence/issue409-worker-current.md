@@ -584,3 +584,24 @@ current helper by full identity and membership in the original Job.
 It checks the current kernel Job membership again immediately before
 stopping the spawning anchor. A helper that has already exited is
 confirmed through its retained original handle.
+
+## Public WORKER acceptance on 8.3.27.2342
+
+On 3 December 2026 the Windows x64 release binary built at `9b3d226e`
+ran the public managed WORKER activation against an isolated SQL Server
+2022 database, build 16.0.1220.3. The binary SHA-256 was
+`E19592B278A90E32735C31405640172AE2FC96D7263CA2C4433F421E02BB73ED`.
+
+The original thin client PID 73484 and its creation time remained the
+same. RAC session `0f056f35-1fc7-4791-ba17-53b81785d73b` moved from
+worker PID 89564 to PID 61044 and its server call count advanced from
+114 to 587. The original client verified three polls of the new
+generation after replacement was confirmed and then exited normally.
+The independent SQL comparison matched the exact postimage, with all
+four staged rows promoted, 11 active rows and zero staged rows.
+
+The CLI exited 0 after confirming the stop of four original processes,
+closing its network filters, and recording `cold_shutdown_confirmed`.
+An independent TCP read found zero listeners in the private port range
+23640–23691. The configuration, client continuity, and cluster shutdown
+were all checked within the same public CLI invocation.
