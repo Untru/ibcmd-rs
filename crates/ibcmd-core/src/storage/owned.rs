@@ -47,6 +47,23 @@ pub(super) fn copy_text(
     Ok(result)
 }
 
+impl Sha256Digest {
+    /// Hashes exact bytes without a size quota, with cooperative checks even
+    /// for an empty buffer.
+    pub fn for_bytes_checked(
+        bytes: &[u8],
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StorageBuildError> {
+        let mut hasher = Sha256::new();
+        for chunk in bytes.chunks(8192) {
+            check()?;
+            hasher.update(chunk);
+        }
+        check()?;
+        Ok(digest_from_hasher(hasher))
+    }
+}
+
 impl StoragePayload {
     /// Retains caller-owned bytes without a fixed payload ceiling. Hashing is
     /// chunked so a large valid payload remains cancellable. No payload copy is
@@ -57,21 +74,29 @@ impl StoragePayload {
     ) -> Result<Self, StorageBuildError> {
         let byte_len =
             u64::try_from(bytes.len()).map_err(|_| StorageBuildError::RetainedByteCountOverflow)?;
-        let mut hasher = Sha256::new();
-        for chunk in bytes.chunks(8192) {
-            check()?;
-            hasher.update(chunk);
-        }
-        check()?;
+        let sha256 = Sha256Digest::for_bytes_checked(&bytes, check)?;
         Ok(Self {
             byte_len,
-            sha256: digest_from_hasher(hasher),
+            sha256,
             bytes,
         })
     }
 }
 
 impl StoragePayloads {
+    /// Moves an already validated packed payload into the image without
+    /// copying or recomputing its digest; hashes the owned decoded bytes.
+    pub fn from_owned_packed(
+        packed: StoragePayload,
+        unpacked: Vec<u8>,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, StorageBuildError> {
+        Ok(Self {
+            packed,
+            unpacked: StoragePayload::from_owned_bytes(unpacked, check)?,
+        })
+    }
+
     /// Constructs packed and unpacked forms without the legacy payload quota.
     pub fn from_owned_bytes(
         packed: Vec<u8>,

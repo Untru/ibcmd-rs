@@ -2,13 +2,20 @@
 mod reader;
 mod writer;
 
-use ibcmd_core::identity::ObjectUuid;
-use std::collections::BTreeMap;
+use ibcmd_core::{
+    identity::ObjectUuid,
+    source_policy::SourceOperationPolicy,
+    storage::{Sha256Digest, StorageBuildError},
+};
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
-pub use reader::{ReaderLimits, SourceTreeReader, read_source_tree, read_source_tree_strict};
+pub use reader::{
+    ReaderLimits, SourceTreeReader, read_source_tree, read_source_tree_strict,
+    read_source_tree_with_policy,
+};
 #[doc(hidden)]
 pub use writer::rename_directory_new;
 pub use writer::{SourceTreeWriter, publish_new, publish_new_with_limits};
@@ -31,7 +38,7 @@ pub fn inspect_source_uuid<R: std::io::BufRead + std::io::Seek>(
     mut input: R,
 ) -> Result<Option<ObjectUuid>, SourceTreeError> {
     use std::io::SeekFrom;
-    let path = SourcePath(safe_relative_path(path)?.into());
+    let path = SourcePath(safe_relative_path(path)?);
     let origin = input.stream_position()?;
     crate::XmlReader::inspect_reader(&mut input).map_err(|error| SourceTreeError::Xml {
         path: path.clone(),
@@ -42,11 +49,36 @@ pub fn inspect_source_uuid<R: std::io::BufRead + std::io::Seek>(
 }
 
 fn safe_relative_path(value: &str) -> Result<String, SourceTreeError> {
+    safe_relative_path_with_policy(value, SourceOperationPolicy::Bounded, &mut || Ok(()))
+}
+
+fn safe_relative_path_with_policy(
+    value: &str,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, SourceTreeError> {
+    check()?;
     if value.starts_with("\\\\") || value.starts_with('/') || value.as_bytes().get(1) == Some(&b':')
     {
         return Err(SourceTreeError::UnsafePath(value.to_string()));
     }
-    let value = value.replace('\\', "/");
+    let value = if policy == SourceOperationPolicy::Bounded {
+        value.replace('\\', "/")
+    } else {
+        let mut normalized = String::new();
+        normalized
+            .try_reserve_exact(value.len())
+            .map_err(|error| allocation("source path", error))?;
+        let mut next = 0;
+        for (offset, character) in value.char_indices() {
+            if offset >= next {
+                check()?;
+                next = offset.saturating_add(8192);
+            }
+            normalized.push(if character == '\\' { '/' } else { character });
+        }
+        normalized
+    };
     let parent_resource = reader::parent_configuration_resource(&value);
     if value.is_empty()
         || value.split('/').any(|part| {
@@ -64,6 +96,7 @@ fn safe_relative_path(value: &str) -> Result<String, SourceTreeError> {
     {
         return Err(SourceTreeError::UnsafePath(value));
     }
+    check()?;
     Ok(value)
 }
 
@@ -80,22 +113,37 @@ pub const MAX_SOURCE_COMPONENT_BYTES: usize = 255;
 pub const MAX_SOURCE_PATH_BYTES: usize = 4_096;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct SourcePath(Box<str>);
+pub struct SourcePath(String);
 impl SourcePath {
     pub fn new(value: impl AsRef<str>) -> Result<Self, SourceTreeError> {
-        let value = safe_relative_path(value.as_ref())?;
-        if value.len() > MAX_SOURCE_PATH_BYTES {
-            return Err(SourceTreeError::UnsafePath(value));
+        Self::new_with_policy(value, SourceOperationPolicy::Bounded, &mut || Ok(()))
+    }
+    pub fn new_with_policy(
+        value: impl AsRef<str>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, SourceTreeError> {
+        let value = Self(safe_relative_path_with_policy(
+            value.as_ref(),
+            policy,
+            check,
+        )?);
+        if policy == SourceOperationPolicy::Bounded {
+            value.validate_bounds()?;
         }
-        let parts: Vec<_> = value.split('/').collect();
-        if parts.len() > MAX_SOURCE_DEPTH
-            || parts
-                .iter()
+        Ok(value)
+    }
+    fn validate_bounds(&self) -> Result<(), SourceTreeError> {
+        if self.0.len() > MAX_SOURCE_PATH_BYTES
+            || self.0.split('/').count() > MAX_SOURCE_DEPTH
+            || self
+                .0
+                .split('/')
                 .any(|part| part.len() > MAX_SOURCE_COMPONENT_BYTES)
         {
-            return Err(SourceTreeError::UnsafePath(value));
+            return Err(SourceTreeError::UnsafePath(self.0.clone()));
         }
-        Ok(Self(value.into()))
+        Ok(())
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -107,32 +155,13 @@ impl Display for SourcePath {
     }
 }
 fn reserved(s: &str) -> bool {
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let stem = s.split('.').next().unwrap_or("");
+    [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ]
+    .into_iter()
+    .any(|name| stem.eq_ignore_ascii_case(name))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -158,12 +187,40 @@ pub struct SourceEntry {
 }
 impl SourceEntry {
     pub fn from_bytes(path: SourcePath, bytes: Vec<u8>) -> Result<Self, SourceTreeError> {
+        path.validate_bounds()?;
         let (kind, uuid) = Self::classify_bytes(&path, &bytes)?;
         Self::new(path, kind, bytes, uuid)
+    }
+    pub fn from_owned_bytes_with_policy(
+        path: SourcePath,
+        bytes: Vec<u8>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, SourceTreeError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded {
+            return Self::from_bytes(path, bytes);
+        }
+        let (kind, uuid) = Self::classify_bytes(&path, &bytes)?;
+        let digest = Sha256Digest::for_bytes_checked(&bytes, check)?;
+        Ok(Self {
+            path,
+            kind,
+            bytes: Arc::new(bytes),
+            uuid,
+            digest,
+        })
     }
     /// Rebinds immutable content to a validated path without copying its bytes.
     /// Path-dependent XML validation, classification and identity are repeated.
     pub fn with_path(&self, path: SourcePath) -> Result<Self, SourceTreeError> {
+        path.validate_bounds()?;
+        if self.bytes.len() > MAX_SOURCE_FILE_BYTES {
+            return Err(SourceTreeError::AssetTooLarge {
+                path,
+                actual: self.bytes.len(),
+            });
+        }
         let (kind, uuid) = Self::classify_bytes(&path, self.bytes())?;
         Ok(Self {
             path,
@@ -215,6 +272,7 @@ impl SourceEntry {
         bytes: Vec<u8>,
         uuid: Option<ObjectUuid>,
     ) -> Result<Self, SourceTreeError> {
+        path.validate_bounds()?;
         if bytes.len() > MAX_SOURCE_FILE_BYTES {
             return Err(SourceTreeError::AssetTooLarge {
                 path,
@@ -259,98 +317,206 @@ impl SourceTree {
     pub fn entries(&self) -> &[SourceEntry] {
         &self.entries
     }
+    pub fn from_owned_entries_with_policy(
+        mut entries: Vec<SourceEntry>,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Self, SourceTreeError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded {
+            return Self::new(entries);
+        }
+        // Equal paths fail validation with identical path coordinates.
+        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let tree = Self { entries };
+        tree.validate_with_policy(policy, check)?;
+        Ok(tree)
+    }
     pub fn validate(&self) -> Result<(), SourceTreeError> {
-        if self.entries.len() > MAX_SOURCE_FILES {
+        self.validate_with_policy(SourceOperationPolicy::Bounded, &mut || Ok(()))
+    }
+    pub fn validate_with_policy(
+        &self,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<(), SourceTreeError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded && self.entries.len() > MAX_SOURCE_FILES {
             return Err(SourceTreeError::TooManyFiles);
         }
-        count_directories(&self.entries, MAX_SOURCE_DIRECTORIES)?;
-        let mut folded = BTreeMap::new();
-        let mut uuids = BTreeMap::new();
+        count_directories_with_policy(&self.entries, MAX_SOURCE_DIRECTORIES, policy, check)?;
+        let mut folded = HashMap::new();
+        let mut uuids = HashMap::new();
         let mut total = 0usize;
         for e in &self.entries {
+            check()?;
+            if policy == SourceOperationPolicy::Bounded {
+                e.path.validate_bounds()?;
+                if e.bytes.len() > MAX_SOURCE_FILE_BYTES {
+                    return Err(SourceTreeError::AssetTooLarge {
+                        path: e.path.clone(),
+                        actual: e.bytes.len(),
+                    });
+                }
+            }
             total = total
                 .checked_add(e.bytes.len())
-                .ok_or(SourceTreeError::TotalTooLarge)?;
-            if total > MAX_SOURCE_RETAINED_BYTES {
+                .ok_or_else(|| count_overflow(policy))?;
+            if policy == SourceOperationPolicy::Bounded && total > MAX_SOURCE_RETAINED_BYTES {
                 return Err(SourceTreeError::TotalTooLarge);
             }
-            let fold = e
-                .path
-                .as_str()
-                .chars()
-                .flat_map(char::to_lowercase)
-                .collect::<String>();
-            if let Some(old) = folded.insert(fold, e.path.clone()) {
+            let fold = fold_path(e.path.as_str(), policy, check)?;
+            reserve_map(&mut folded, policy, "source file inventory")?;
+            if let Some(old) = folded.insert(fold, &e.path) {
                 return Err(SourceTreeError::PathConflict {
-                    first: old,
+                    first: old.clone(),
                     second: e.path.clone(),
                 });
             }
         }
         for e in &self.entries {
+            check()?;
             for p in e
                 .path
                 .as_str()
                 .match_indices('/')
                 .map(|(i, _)| &e.path.as_str()[..i])
             {
-                let parent_fold = p.chars().flat_map(char::to_lowercase).collect::<String>();
+                let parent_fold = fold_path(p, policy, check)?;
                 if let Some(previous) = folded.get(&parent_fold) {
                     return Err(SourceTreeError::PathConflict {
-                        first: previous.clone(),
+                        first: (*previous).clone(),
                         second: e.path.clone(),
                     });
                 }
             }
         }
-        let mut provenance_uuids = BTreeMap::new();
+        let mut provenance_uuids = HashMap::new();
         for e in &self.entries {
+            check()?;
             if let Some(u) = e.uuid {
                 let scope = if e.path.as_str().starts_with(".ibcmd-provenance/") {
                     &mut provenance_uuids
                 } else {
                     &mut uuids
                 };
-                if let Some(old) = scope.insert(u, e.path.clone()) {
+                reserve_map(scope, policy, "source UUID inventory")?;
+                if let Some(old) = scope.insert(u, &e.path) {
                     return Err(SourceTreeError::UuidConflict {
                         uuid: u,
-                        first: old,
+                        first: old.clone(),
                         second: e.path.clone(),
                     });
                 }
             }
         }
+        check()?;
         Ok(())
     }
 }
 fn count_directories(entries: &[SourceEntry], maximum: usize) -> Result<(), SourceTreeError> {
-    let mut directories = BTreeMap::<String, String>::new();
-    directories.insert(String::new(), String::new());
+    count_directories_with_policy(
+        entries,
+        maximum,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+fn count_directories_with_policy(
+    entries: &[SourceEntry],
+    maximum: usize,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), SourceTreeError> {
+    let mut directories = HashMap::<String, &str>::new();
+    reserve_map(&mut directories, policy, "source directory inventory")?;
+    directories.insert(String::new(), "");
     for entry in entries {
+        check()?;
         for (index, _) in entry.path.as_str().match_indices('/') {
-            let raw = entry.path.as_str()[..index].to_owned();
-            let fold = raw.chars().flat_map(char::to_lowercase).collect::<String>();
-            if let Some(old) = directories.insert(fold, raw.clone())
+            let raw = &entry.path.as_str()[..index];
+            let fold = fold_path(raw, policy, check)?;
+            reserve_map(&mut directories, policy, "source directory inventory")?;
+            if let Some(old) = directories.insert(fold, raw)
                 && old != raw
             {
                 return Err(SourceTreeError::PathConflict {
-                    first: SourcePath(old.into()),
-                    second: SourcePath(raw.into()),
+                    first: SourcePath(old.to_owned()),
+                    second: SourcePath(raw.to_owned()),
                 });
             }
-            if directories.len() > maximum {
+            if policy == SourceOperationPolicy::Bounded && directories.len() > maximum {
                 return Err(SourceTreeError::TooManyDirectories);
             }
         }
     }
-    if directories.len() > maximum {
+    if policy == SourceOperationPolicy::Bounded && directories.len() > maximum {
         Err(SourceTreeError::TooManyDirectories)
     } else {
         Ok(())
     }
 }
+
+// Maps are used only for lookup/duplicate detection, never enumerated, so the
+// previous sorted input and first-conflict coordinates are preserved.
+fn reserve_map<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    policy: SourceOperationPolicy,
+    resource: &'static str,
+) -> Result<(), SourceTreeError> {
+    if policy == SourceOperationPolicy::Source {
+        map.try_reserve(1)
+            .map_err(|error| allocation(resource, error))?;
+    }
+    Ok(())
+}
+
+fn fold_path(
+    value: &str,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<String, SourceTreeError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(value.chars().flat_map(char::to_lowercase).collect());
+    }
+    let mut folded = String::new();
+    folded
+        .try_reserve(value.len())
+        .map_err(|error| allocation("case-folded source path", error))?;
+    let mut next = 0;
+    for (offset, ch) in value.char_indices() {
+        if offset >= next {
+            check()?;
+            next = offset.saturating_add(8192);
+        }
+        for lower in ch.to_lowercase() {
+            folded
+                .try_reserve(lower.len_utf8())
+                .map_err(|error| allocation("case-folded source path", error))?;
+            folded.push(lower);
+        }
+    }
+    Ok(folded)
+}
+
+fn count_overflow(policy: SourceOperationPolicy) -> SourceTreeError {
+    if policy == SourceOperationPolicy::Bounded {
+        SourceTreeError::TotalTooLarge
+    } else {
+        SourceTreeError::Resource(StorageBuildError::RetainedByteCountOverflow)
+    }
+}
+
+fn allocation(resource: &'static str, error: std::collections::TryReserveError) -> SourceTreeError {
+    SourceTreeError::Resource(StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    })
+}
 #[derive(Debug)]
 pub enum SourceTreeError {
+    Resource(StorageBuildError),
     UnsafePath(String),
     AssetTooLarge {
         path: SourcePath,
@@ -387,6 +553,7 @@ pub enum SourceTreeError {
 impl Display for SourceTreeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resource(error) => error.fmt(f),
             Self::UnsafePath(p) => write!(f, "unsafe source path: {p}"),
             Self::AssetTooLarge { path, actual } => write!(f, "asset {path} too large: {actual}"),
             Self::TotalTooLarge => f.write_str("source tree exceeds retained-byte limit"),
@@ -415,11 +582,16 @@ impl Display for SourceTreeError {
 }
 impl Error for SourceTreeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        if let Self::Io(e) = self {
-            Some(e)
-        } else {
-            None
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Resource(error) => Some(error),
+            _ => None,
         }
+    }
+}
+impl From<StorageBuildError> for SourceTreeError {
+    fn from(error: StorageBuildError) -> Self {
+        Self::Resource(error)
     }
 }
 impl From<std::io::Error> for SourceTreeError {
@@ -478,7 +650,101 @@ mod tests {
             "a/.vscode/x",
         ] {
             assert!(SourcePath::new(path).is_err(), "{path}");
+            assert!(
+                SourcePath::new_with_policy(path, SourceOperationPolicy::Source, &mut || Ok(()))
+                    .is_err(),
+                "Source admitted unsafe {path}"
+            );
         }
+    }
+
+    #[test]
+    fn source_reader_crosses_compatibility_depth_without_relaxing_path_rules() {
+        let root = Temp::new();
+        let path = format!("{}/module.bsl", vec!["d"; MAX_SOURCE_DEPTH + 1].join("/"));
+        root.file(&path, b"// complete source");
+        root.file(".git/ignored", b"not part of sources");
+        assert!(matches!(
+            read_source_tree(&root.0),
+            Err(SourceTreeError::DepthExceeded)
+        ));
+        let tree =
+            read_source_tree_with_policy(&root.0, SourceOperationPolicy::Source, &mut || Ok(()))
+                .unwrap();
+        assert_eq!(tree.entries().len(), 1);
+        let entry = &tree.entries()[0];
+        assert_eq!(entry.path().as_str(), path);
+        assert_eq!(entry.bytes(), b"// complete source");
+        assert_eq!(entry.digest(), Sha256Digest::for_bytes(entry.bytes()));
+        assert!(matches!(
+            tree.validate(),
+            Err(SourceTreeError::UnsafePath(_))
+        ));
+
+        // A multibyte name fits a UTF-16 component even when its byte length
+        // exceeds the compatibility path constructor's UTF-8 byte quota.
+        let wide = format!("{}.bsl", "ж".repeat(130));
+        assert!(SourcePath::new(&wide).is_err());
+        let path =
+            SourcePath::new_with_policy(&wide, SourceOperationPolicy::Source, &mut || Ok(()))
+                .unwrap();
+        let entry = SourceEntry::from_owned_bytes_with_policy(
+            path,
+            b"// valid".to_vec(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(SourceTree::new(vec![entry.clone()]).is_err());
+        assert!(
+            SourceTree::from_owned_entries_with_policy(
+                vec![entry],
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn source_inventory_keeps_collision_diagnostics_and_typed_interruption() {
+        let entries = [
+            "CommonModules/A/Ext/Module.bsl",
+            "commonmodules/A/Ext/Module.bsl",
+        ]
+        .map(|path| {
+            SourceEntry::from_bytes(SourcePath::new(path).unwrap(), b"// source".to_vec()).unwrap()
+        });
+        let bounded = SourceTree::new(entries.to_vec()).unwrap_err().to_string();
+        let source = SourceTree::from_owned_entries_with_policy(
+            entries.to_vec(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(source, bounded);
+
+        let root = Temp::new();
+        let bytes = vec![b'x'; 1024 * 1024];
+        root.file("module.bsl", &bytes);
+        let mut checks = 0;
+        let error =
+            read_source_tree_with_policy(&root.0, SourceOperationPolicy::Source, &mut || {
+                checks += 1;
+                if checks == 100 {
+                    Err(StorageBuildError::Interrupted("source read test".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SourceTreeError::Resource(StorageBuildError::Interrupted(_))
+        ));
+        assert_eq!(checks, 100);
+        assert_eq!(fs::read(root.0.join("module.bsl")).unwrap(), bytes);
     }
 
     #[test]

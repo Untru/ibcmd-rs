@@ -60,6 +60,28 @@ impl SourceTreeReader {
 pub fn read_source_tree(root: impl AsRef<Path>) -> Result<SourceTree, SourceTreeError> {
     read_with_limits(root, ReaderLimits::default())
 }
+/// Ordinary source inventory. Source selects actual input accounting without
+/// relaxing the shared path, operational-directory or identity rules.
+pub fn read_source_tree_with_policy(
+    root: impl AsRef<Path>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<SourceTree, SourceTreeError> {
+    let mut entries = Vec::new();
+    walk_with_policy(
+        root.as_ref(),
+        ReaderLimits::default(),
+        policy,
+        false,
+        check,
+        &mut |entry| {
+            reserve_source(&mut entries, policy, "source tree entries")?;
+            entries.push(entry);
+            Ok(())
+        },
+    )?;
+    SourceTree::from_owned_entries_with_policy(entries, policy, check)
+}
 fn read_with_limits(
     root: impl AsRef<Path>,
     limits: ReaderLimits,
@@ -91,18 +113,14 @@ fn walk_strict(
     limits: ReaderLimits,
     accept: &mut impl FnMut(SourceEntry) -> Result<(), SourceTreeError>,
 ) -> Result<(), SourceTreeError> {
-    let metadata = fs::symlink_metadata(root)?;
-    if !metadata.is_dir() || redirect(&metadata) {
-        return Err(SourceTreeError::UnsafePath(root.display().to_string()));
-    }
-    let mut state = State {
+    walk_with_policy(
+        root,
         limits,
-        total: 0,
-        dirs: 1,
-        files: 0,
-        strict: true,
-    };
-    visit(root, root, 0, &mut state, accept)
+        SourceOperationPolicy::Bounded,
+        true,
+        &mut || Ok(()),
+        accept,
+    )
 }
 fn redirect(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -173,8 +191,30 @@ fn walk_with_limits(
     limits: ReaderLimits,
     accept: &mut impl FnMut(SourceEntry) -> Result<(), SourceTreeError>,
 ) -> Result<(), SourceTreeError> {
+    walk_with_policy(
+        root,
+        limits,
+        SourceOperationPolicy::Bounded,
+        false,
+        &mut || Ok(()),
+        accept,
+    )
+}
+
+fn walk_with_policy(
+    root: &Path,
+    limits: ReaderLimits,
+    policy: SourceOperationPolicy,
+    strict: bool,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    accept: &mut impl FnMut(SourceEntry) -> Result<(), SourceTreeError>,
+) -> Result<(), SourceTreeError> {
+    check()?;
     let m = fs::symlink_metadata(root)?;
-    if !m.file_type().is_dir() || m.file_type().is_symlink() {
+    if !m.file_type().is_dir()
+        || m.file_type().is_symlink()
+        || (strict || policy == SourceOperationPolicy::Source) && redirect(&m)
+    {
         return Err(SourceTreeError::UnsafePath(root.display().to_string()));
     }
     let mut state = State {
@@ -182,28 +222,83 @@ fn walk_with_limits(
         total: 0,
         dirs: 1,
         files: 0,
-        strict: false,
+        strict,
+        policy,
     };
-    visit(root, root, 0, &mut state, accept)
+    visit(root, &mut state, check, accept)
 }
+
 struct State {
     limits: ReaderLimits,
     total: usize,
     dirs: usize,
     files: usize,
     strict: bool,
+    policy: SourceOperationPolicy,
 }
+
+struct DirectoryEntry {
+    entry: fs::DirEntry,
+    kind: fs::FileType,
+    name: std::ffi::OsString,
+}
+type DirectoryEntries = Vec<DirectoryEntry>;
+
+fn reserve_source<T>(
+    values: &mut Vec<T>,
+    policy: SourceOperationPolicy,
+    resource: &'static str,
+) -> Result<(), SourceTreeError> {
+    if policy == SourceOperationPolicy::Source {
+        values
+            .try_reserve(1)
+            .map_err(|error| allocation(resource, error))?;
+    }
+    Ok(())
+}
+
 fn visit(
+    root: &Path,
+    s: &mut State,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    accept: &mut impl FnMut(SourceEntry) -> Result<(), SourceTreeError>,
+) -> Result<(), SourceTreeError> {
+    // Preserve sorted depth-first traversal and refusal order without making
+    // arbitrary Source tree depth consume the call stack.
+    let mut stack = Vec::new();
+    let first = collect_directory(root, root, 0, s, check)?;
+    reserve_source(&mut stack, s.policy, "source walk frames")?;
+    stack.push(first.into_iter());
+    while let Some(frame) = stack.last_mut() {
+        check()?;
+        if let Some(entry) = frame.next() {
+            if entry.kind.is_dir() {
+                let next = collect_directory(root, &entry.entry.path(), stack.len(), s, check)?;
+                reserve_source(&mut stack, s.policy, "source walk frames")?;
+                stack.push(next.into_iter());
+            } else {
+                accept(read_entry(root, &entry.entry, s, check)?)?;
+            }
+        } else {
+            stack.pop();
+        }
+    }
+    check()?;
+    Ok(())
+}
+
+fn collect_directory(
     root: &Path,
     dir: &Path,
     depth: usize,
     s: &mut State,
-    accept: &mut impl FnMut(SourceEntry) -> Result<(), SourceTreeError>,
-) -> Result<(), SourceTreeError> {
-    if depth > s.limits.depth {
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<DirectoryEntries, SourceTreeError> {
+    check()?;
+    if s.policy == SourceOperationPolicy::Bounded && depth > s.limits.depth {
         return Err(SourceTreeError::DepthExceeded);
     }
-    if s.strict {
+    if s.strict || s.policy == SourceOperationPolicy::Source {
         let metadata = fs::symlink_metadata(dir)?;
         if !metadata.is_dir() || redirect(&metadata) {
             return Err(SourceTreeError::UnsafePath(dir.display().to_string()));
@@ -211,10 +306,11 @@ fn visit(
     }
     let mut es = Vec::new();
     for item in fs::read_dir(dir)? {
+        check()?;
         let e = item?;
         let ty = e.file_type()?;
-        let n = e.file_name();
-        let n = n
+        let name = e.file_name();
+        let n = name
             .to_str()
             .ok_or_else(|| SourceTreeError::UnsafePath("non-UTF8 filename".into()))?;
         if n.contains('\\') {
@@ -231,94 +327,134 @@ fn visit(
         }
         if ty.is_symlink()
             || (!ty.is_file() && !ty.is_dir())
-            || s.strict && redirect(&fs::symlink_metadata(&entry_path)?)
+            || (s.strict || s.policy == SourceOperationPolicy::Source)
+                && redirect(&fs::symlink_metadata(&entry_path)?)
         {
             return Err(SourceTreeError::UnsafePath(e.path().display().to_string()));
         }
         if ty.is_dir() {
-            s.dirs += 1;
-            if s.dirs > s.limits.directories {
+            s.dirs = s
+                .dirs
+                .checked_add(1)
+                .ok_or_else(|| count_overflow(s.policy))?;
+            if s.policy == SourceOperationPolicy::Bounded && s.dirs > s.limits.directories {
                 return Err(SourceTreeError::TooManyDirectories);
             }
         } else {
-            s.files += 1;
-            if s.files > s.limits.files {
+            s.files = s
+                .files
+                .checked_add(1)
+                .ok_or_else(|| count_overflow(s.policy))?;
+            if s.policy == SourceOperationPolicy::Bounded && s.files > s.limits.files {
                 return Err(SourceTreeError::TooManyFiles);
             }
         }
-        es.push((e, ty));
+        reserve_source(&mut es, s.policy, "source directory entries")?;
+        es.push(DirectoryEntry {
+            entry: e,
+            kind: ty,
+            name,
+        });
     }
     if s.strict && dir != root && es.is_empty() {
         return Err(SourceTreeError::UnsafePath(dir.display().to_string()));
     }
-    es.sort_by_key(|(entry, _)| entry.file_name());
-    for (e, ty) in es {
-        if ty.is_dir() {
-            visit(root, &e.path(), depth + 1, s, accept)?
+    // OS directory names identify unique siblings; the order is unchanged.
+    es.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(es)
+}
+
+fn read_entry(
+    root: &Path,
+    e: &fs::DirEntry,
+    s: &mut State,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<SourceEntry, SourceTreeError> {
+    check()?;
+    let entry_path = e.path();
+    let relative = entry_path
+        .strip_prefix(root)
+        .map_err(|_| SourceTreeError::UnsafePath("outside root".into()))?;
+    let relative = relative
+        .to_str()
+        .ok_or_else(|| SourceTreeError::UnsafePath("non-UTF8".into()))?;
+    let path = SourcePath::new_with_policy(relative, s.policy, check)?;
+    let announced = usize::try_from(e.metadata()?.len()).map_err(|_| {
+        if s.policy == SourceOperationPolicy::Source {
+            count_overflow(s.policy)
         } else {
-            let entry_path = e.path();
-            let relative = entry_path
-                .strip_prefix(root)
-                .map_err(|_| SourceTreeError::UnsafePath("outside root".into()))?;
-            let parts = relative
-                .components()
-                .map(|x| {
-                    x.as_os_str()
-                        .to_str()
-                        .ok_or_else(|| SourceTreeError::UnsafePath("non-UTF8".into()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let path = SourcePath::new(parts.join("/"))?;
-            let announced = usize::try_from(e.metadata()?.len()).map_err(|_| {
-                SourceTreeError::AssetTooLarge {
-                    path: path.clone(),
-                    actual: usize::MAX,
-                }
-            })?;
-            if announced > s.limits.asset_bytes {
-                return Err(SourceTreeError::AssetTooLarge {
-                    path,
-                    actual: announced,
-                });
+            SourceTreeError::AssetTooLarge {
+                path: path.clone(),
+                actual: usize::MAX,
             }
-            if s.total
-                .checked_add(announced)
-                .filter(|x| *x <= s.limits.total_bytes)
-                .is_none()
-            {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
-            let remaining = s.limits.total_bytes - s.total;
-            let read_limit = s.limits.asset_bytes.min(remaining);
-            let f = if s.strict {
-                strict_open(&e.path())?
-            } else {
-                File::open(e.path())?
-            };
-            let mut bytes = Vec::with_capacity(announced.min(read_limit));
-            f.take((read_limit + 1) as u64).read_to_end(&mut bytes)?;
-            if bytes.len() > s.limits.asset_bytes {
-                return Err(SourceTreeError::AssetTooLarge {
-                    path,
-                    actual: bytes.len(),
-                });
-            }
-            if bytes.len() > remaining {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
-            s.total = s
-                .total
-                .checked_add(bytes.len())
-                .ok_or(SourceTreeError::TotalTooLarge)?;
-            if s.total > s.limits.total_bytes {
-                return Err(SourceTreeError::TotalTooLarge);
-            }
-            // Use the same streaming body validation and descriptor identity
-            // rules for both disk inventories and entries built by adapters.
-            accept(SourceEntry::from_bytes(path, bytes)?)?;
         }
+    })?;
+    if s.policy == SourceOperationPolicy::Source {
+        let mut f = strict_open(&entry_path)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(announced)
+            .map_err(|error| allocation("source file bytes", error))?;
+        let mut chunk = [0; 8192];
+        loop {
+            check()?;
+            let count = match f.read(&mut chunk) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                break;
+            }
+            bytes
+                .try_reserve(count)
+                .map_err(|error| allocation("source file bytes", error))?;
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        s.total = s
+            .total
+            .checked_add(bytes.len())
+            .ok_or_else(|| count_overflow(s.policy))?;
+        return SourceEntry::from_owned_bytes_with_policy(path, bytes, s.policy, check);
     }
-    Ok(())
+    if announced > s.limits.asset_bytes {
+        return Err(SourceTreeError::AssetTooLarge {
+            path,
+            actual: announced,
+        });
+    }
+    if s.total
+        .checked_add(announced)
+        .filter(|x| *x <= s.limits.total_bytes)
+        .is_none()
+    {
+        return Err(SourceTreeError::TotalTooLarge);
+    }
+    let remaining = s.limits.total_bytes - s.total;
+    let read_limit = s.limits.asset_bytes.min(remaining);
+    let f = if s.strict {
+        strict_open(&entry_path)?
+    } else {
+        File::open(entry_path)?
+    };
+    let mut bytes = Vec::with_capacity(announced.min(read_limit));
+    f.take((read_limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > s.limits.asset_bytes {
+        return Err(SourceTreeError::AssetTooLarge {
+            path,
+            actual: bytes.len(),
+        });
+    }
+    if bytes.len() > remaining {
+        return Err(SourceTreeError::TotalTooLarge);
+    }
+    s.total = s
+        .total
+        .checked_add(bytes.len())
+        .ok_or(SourceTreeError::TotalTooLarge)?;
+    if s.total > s.limits.total_bytes {
+        return Err(SourceTreeError::TotalTooLarge);
+    }
+    SourceEntry::from_bytes(path, bytes)
 }
 pub(crate) fn parent_configuration_resource(path: &str) -> bool {
     let path = path.strip_prefix(".ibcmd-provenance/xml/").unwrap_or(path);
