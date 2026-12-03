@@ -126,7 +126,10 @@ pub(super) fn extend_standalone(
     let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native"
     ));
-    if family == "ExternalDataSourceNested" {
+    if matches!(
+        family,
+        "ExternalDataSourceNested" | "ExternalDataSourceNestedExtraField"
+    ) {
         // Existing compact clean-room matrix fixture, no private config.
         let matrix =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/eds-matrix");
@@ -154,9 +157,21 @@ pub(super) fn extend_standalone(
                 ),
             ),
         ] {
-            let xml = std::fs::read_to_string(matrix.join(format!("{name}.xml")))
+            let mut xml = std::fs::read_to_string(matrix.join(format!("{name}.xml")))
                 .unwrap()
                 .replace("version=\"2.20\"", &format!("version=\"{version}\""));
+            if name == "table" && family == "ExternalDataSourceNestedExtraField" {
+                let start = xml.find("<Field uuid=").unwrap();
+                let end = xml.find("</Field>").unwrap() + "</Field>".len();
+                let extra = xml[start..end]
+                    .replace(
+                        "63ec6041-a6b3-40b5-88d9-ba4a95747bbb",
+                        "deed0000-0000-4000-8000-000000000001",
+                    )
+                    .replace("Поле1", "ДополнительноеПоле")
+                    .replace("<NameInDataSource>Test<", "<NameInDataSource>ExtraSource<");
+                xml.insert_str(end, &extra);
+            }
             files.push((source.join(path), Arc::new(xml.into_bytes())));
         }
         return;

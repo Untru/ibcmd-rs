@@ -46,6 +46,8 @@ mod document_journals;
 mod enumerations;
 #[path = "bootstrap/exchange_plans.rs"]
 mod exchange_plans;
+#[path = "bootstrap/existing_eds.rs"]
+mod existing_eds;
 #[path = "bootstrap/filter_criteria.rs"]
 mod filter_criteria;
 #[path = "bootstrap/generated_types.rs"]

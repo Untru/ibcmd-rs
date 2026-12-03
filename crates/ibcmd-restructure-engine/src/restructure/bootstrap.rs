@@ -39,6 +39,10 @@ mod subsystems;
 mod type_dependencies;
 mod websocket_clients;
 
+pub use nested_external_sources::existing_eds::{
+    EdsOwnerState, ExistingEdsCacheInput, ExistingEdsCachePlan, project_existing_eds_fields,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
