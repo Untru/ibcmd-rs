@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_core::storage::StorageBuildError;
 use ibcmd_filedb::{ConfigRow, Timestamp};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
@@ -84,8 +85,17 @@ pub(crate) fn import(
         source_version,
         args,
     )?;
-    let written = session
-        .replace("CONFIGSAVE", &stage.rows)
+    let mut cancelled = None;
+    let written = session.replace_checked("CONFIGSAVE", &stage.rows, || {
+        crate::cancel::check().map_err(|error| {
+            cancelled = Some(error);
+            ibcmd_filedb::Error::Refused(error.to_string())
+        })
+    });
+    if let Some(error) = cancelled {
+        return Err(error.into());
+    }
+    let written = written
         .map_err(|err| anyhow!("{err}"))
         .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
     Ok(stage.report(
@@ -200,7 +210,22 @@ fn plan_stage_on_target(
     } = target;
 
     let entries = if base_free {
-        crate::mssql::base_free_cf::base_free_entries(source_root, source_version)?
+        #[cfg(feature = "platform-oracle")]
+        {
+            crate::mssql::base_free_cf::base_free_entries(source_root, source_version)?
+        }
+        #[cfg(not(feature = "platform-oracle"))]
+        {
+            crate::mssql::base_free_cf::base_free_source_entries(
+                source_root,
+                source_version,
+                &|| {
+                    crate::cancel::check().map_err(|error| {
+                        ibcmd_core::storage::StorageBuildError::Interrupted(error.to_string())
+                    })
+                },
+            )?
+        }
     } else {
         load_onto_target(source_root, published, source_version, args)?
     };
@@ -247,8 +272,10 @@ fn plan_stage_on_target(
             None
         };
 
+    let rows = stage_rows(&entries, &deleted)?;
+    crate::cancel::check()?;
     Ok(Stage {
-        rows: stage_rows(&entries, &deleted)?,
+        rows,
         base_free,
         reason,
         target_rows: stored_names.len(),
@@ -441,29 +468,54 @@ pub(crate) fn stage_rows(
 ) -> Result<Vec<ConfigRow>> {
     let now = Timestamp::now_utc();
     let deleted_row = crate::mssql::stage_deleted_row(deleted)?;
-    let mut rows = Vec::with_capacity(entries.len() + 1);
+    let allocation =
+        |resource, error: std::collections::TryReserveError| StorageBuildError::AllocationFailed {
+            resource,
+            reason: error.to_string(),
+        };
+    let mut rows = Vec::new();
+    rows.try_reserve(
+        entries
+            .len()
+            .checked_add(1)
+            .context("stage row count overflow")?,
+    )
+    .map_err(|error| allocation("database stage rows", error))?;
     let all = entries
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .chain(std::iter::once(("deleted", deleted_row.as_slice())));
     for (name, bytes) in all {
-        let parts: Vec<&[u8]> = if bytes.is_empty() {
-            vec![bytes]
-        } else {
-            bytes.chunks(PART_BYTES).collect()
-        };
-        for (part_no, part) in parts.into_iter().enumerate() {
+        let data_size = u64::try_from(bytes.len())?;
+        let parts = bytes
+            .chunks(PART_BYTES)
+            .chain(bytes.is_empty().then_some(bytes));
+        for (part_no, part) in parts.enumerate() {
+            crate::cancel::check()?;
+            let mut file_name = String::new();
+            file_name
+                .try_reserve_exact(name.len())
+                .map_err(|error| allocation("database stage name", error))?;
+            file_name.push_str(name);
+            let mut binary = Vec::new();
+            binary
+                .try_reserve_exact(part.len())
+                .map_err(|error| allocation("database stage part", error))?;
+            binary.extend_from_slice(part);
+            rows.try_reserve(1)
+                .map_err(|error| allocation("database stage rows", error))?;
             rows.push(ConfigRow {
-                file_name: name.to_string(),
-                part_no: part_no as u32,
+                file_name,
+                part_no: u32::try_from(part_no)?,
                 creation: now,
                 modified: now,
                 attributes: 0,
-                data_size: bytes.len() as u64,
-                binary: part.to_vec(),
+                data_size,
+                binary,
             });
         }
     }
+    crate::cancel::check()?;
     Ok(rows)
 }
 

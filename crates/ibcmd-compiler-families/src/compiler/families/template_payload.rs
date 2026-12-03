@@ -70,6 +70,19 @@ pub fn decode_text(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     inflate(blob).map_err(Into::into)
 }
 
+/// A database publication only needs to prove the entire existing raw text
+/// stream before retaining its packed bytes. Reuse the same complete codec
+/// without allocating decoded text or selecting a standalone quota.
+pub fn verify_text_source(
+    blob: &[u8],
+    check: &mut dyn FnMut() -> Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<(), ibcmd_cf::payload::PayloadDecodeError> {
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        .verify_with_check(PayloadEncoding::RawDeflate, blob, check)
+}
+
 pub fn encode_binary(bytes: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     let plain = format!(
         "\u{feff}{{{},\r\n{}\r\n}}",
@@ -109,4 +122,30 @@ pub fn decode_base64_wrapper(
         .ok_or_else(|| TemplatePayloadError::InvalidShape(format!("{field} wrapper is invalid")))?;
     decode_base64_mime_lenient(payload)
         .ok_or_else(|| TemplatePayloadError::InvalidShape(format!("{field} is invalid base64")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_core::storage::StorageBuildError;
+
+    #[test]
+    fn complete_source_text_verification_retains_strict_stream_errors() {
+        let mut plain = vec![b'Z'; 2_430_003];
+        plain[..3].copy_from_slice(b"\xef\xbb\xbf");
+        let packed = encode_text_source(&plain, &mut || Ok(())).unwrap();
+        assert!(
+            decode_text(&packed).is_err(),
+            "bounded compatibility ratio remains"
+        );
+        verify_text_source(&packed, &mut || Ok(())).unwrap();
+        assert!(verify_text_source(&packed[..packed.len() - 1], &mut || Ok(())).is_err());
+        let mut trailing = packed.clone();
+        trailing.push(0);
+        assert!(verify_text_source(&trailing, &mut || Ok(())).is_err());
+        assert!(matches!(
+            verify_text_source(&packed, &mut || Err(StorageBuildError::Interrupted("cancelled".into()))),
+            Err(ibcmd_cf::payload::PayloadDecodeError::Storage(StorageBuildError::Interrupted(message))) if message == "cancelled"
+        ));
+    }
 }

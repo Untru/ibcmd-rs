@@ -1781,7 +1781,16 @@ pub(super) fn stage_source_objects_base_free(
         super::OFFLINE_STAGE.store(true, Ordering::Relaxed);
     }
     let version = args.source_version.map(|version| version.as_str());
-    let stage = prepare_empty_stage(&args.source_root, version)?;
+    #[cfg(not(feature = "platform-oracle"))]
+    let check = || {
+        crate::cancel::check()
+            .map_err(|error| ibcmd_core::storage::StorageBuildError::Interrupted(error.to_string()))
+    };
+    #[cfg(not(feature = "platform-oracle"))]
+    let resources = StageResources::source(&check);
+    #[cfg(feature = "platform-oracle")]
+    let resources = StageResources::bounded();
+    let stage = prepare_empty_stage_with_resources(&args.source_root, version, resources)?;
     let tail_started = std::time::Instant::now();
     let failures = stage.failures().collect::<Vec<_>>();
     // A partial row set is only ever written, never loaded: it lets the
@@ -1821,21 +1830,25 @@ pub(super) fn stage_source_objects_base_free(
         );
     }
 
-    let rows = stage.rows().collect::<Vec<_>>();
+    let mut rows = Vec::new();
+    resources.reserve(&mut rows, stage.rows().count(), "MSSQL stage inventory")?;
+    rows.extend(stage.rows());
     let mut seen = BTreeSet::new();
     for row in &rows {
         if !seen.insert(row.file_name.as_str()) {
             bail!("two rows of the tree share the file name {}", row.file_name);
         }
     }
-    let bulk = rows
-        .iter()
-        .map(|row| BulkStageRow {
+    let mut bulk = Vec::new();
+    resources.reserve(&mut bulk, rows.len(), "MSSQL bulk stage rows")?;
+    for row in &rows {
+        resources.check()?;
+        bulk.push(BulkStageRow {
             file_name: &row.file_name,
             requires_config_row: false,
             blob: &row.blob,
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     let (rows_path, prepare_path, apply_path) =
         bulk_stage_paths(args.script_output.as_ref(), &args.database);
     if let Some(parent) = rows_path.parent() {
@@ -1861,6 +1874,7 @@ pub(super) fn stage_source_objects_base_free(
     } else {
         None
     };
+    resources.check()?;
     if sql
         .as_ref()
         .is_none_or(|sql| bulk_stage_rows_file_needed(sql, args.script_only))

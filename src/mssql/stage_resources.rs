@@ -1,6 +1,6 @@
-//! The resource boundary of one stage invocation. Only portable, ordinary
-//! base-free CF bootstrap opts into Source; all other stage callers retain
-//! the existing compatibility behavior.
+//! The resource boundary of one stage invocation. Portable ordinary
+//! base-free CF bootstrap and main database staging select Source;
+//! explicit compatibility, research and other callers retain their policy.
 
 use crate::resource_diagnostics::{SourceResourceKind, source_resource_failure};
 use anyhow::Result;

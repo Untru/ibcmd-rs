@@ -92,6 +92,35 @@ pub fn base_free_source_patch(
     )
 }
 
+/// Normal main-configuration database import uses the same checked source
+/// compiler as portable base-free CF publication, but hands the sorted packed
+/// rows directly to the existing File/PostgreSQL physical staging executor.
+#[cfg(not(feature = "platform-oracle"))]
+pub fn base_free_source_entries(
+    root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    check: &(dyn Fn() -> std::result::Result<(), StorageBuildError> + Sync),
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let resources = StageResources::source(check);
+    let stage = super::empty_stage::prepare_empty_stage_with_resources(
+        root,
+        Some(source_version.as_str()),
+        resources,
+    )?;
+    require_source_compiled(&stage, resources)?;
+    let entries = collect_source_entries(
+        stage.into_rows().map(|row| (row.file_name, row.blob)),
+        resources,
+    )?;
+    let mut ordered = BTreeMap::new();
+    for (name, bytes) in entries {
+        resources.check()?;
+        ordered.insert(name, bytes);
+    }
+    resources.check()?;
+    Ok(ordered)
+}
+
 #[cfg(not(feature = "platform-oracle"))]
 fn require_source_compiled(
     stage: &super::empty_stage::EmptyStage,
@@ -126,10 +155,10 @@ fn require_source_compiled(
 }
 
 #[cfg(not(feature = "platform-oracle"))]
-fn source_patch(
+fn collect_source_entries(
     rows: impl IntoIterator<Item = (String, Vec<u8>)>,
     resources: StageResources<'_>,
-) -> Result<StoragePatch> {
+) -> Result<HashMap<String, Vec<u8>>> {
     let mut entries = HashMap::<String, Vec<u8>>::new();
     for (name, bytes) in rows {
         resources.check()?;
@@ -150,6 +179,16 @@ fn source_patch(
             .map_err(|error| allocation("base-free row index", error))?;
         entries.insert(name, bytes);
     }
+    resources.check()?;
+    Ok(entries)
+}
+
+#[cfg(not(feature = "platform-oracle"))]
+fn source_patch(
+    rows: impl IntoIterator<Item = (String, Vec<u8>)>,
+    resources: StageResources<'_>,
+) -> Result<StoragePatch> {
+    let entries = collect_source_entries(rows, resources)?;
     let mut ordered = Vec::new();
     resources.reserve(&mut ordered, entries.len(), "base-free row order")?;
     ordered.extend(entries);

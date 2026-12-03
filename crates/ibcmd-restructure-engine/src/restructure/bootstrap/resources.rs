@@ -70,7 +70,7 @@ pub(super) fn validate(
                 TemplateKind::parse(facts.template_type.context("template type is missing")?)?;
             match template {
                 TemplateKind::TextDocument => {
-                    template_payload::decode_text(blob)?;
+                    template_payload::verify_text_source(blob, &mut || Ok(()))?;
                 }
                 TemplateKind::BinaryData | TemplateKind::AddIn => {
                     template_payload::decode_binary(blob)?;

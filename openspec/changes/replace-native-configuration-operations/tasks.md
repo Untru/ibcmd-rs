@@ -262,6 +262,9 @@ and `verify-change` / `review-change` to each integrated increment.
   bulk stage). Prove the real high-expansion TextDocument path with strict
   stage verification, complete packed/decoded readback and unchanged
   refusal controls; prove live owned SQL separately.
+  [B2.3 evidence](evidence/main-base-free-source-policy-b23-20261203.md):
+  both runtime File import/apply/export/repeat and MSSQL bulk script-only
+  tests pass; live SQL acceptance remains open.
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and

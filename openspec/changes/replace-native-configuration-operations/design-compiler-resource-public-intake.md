@@ -298,6 +298,14 @@ previous database stage/backup and existing output on late malformed source;
 bounded codec tests keep their existing ratio refusal. No >512 MiB source
 or large new laboratory cache is necessary for this measured witness.
 
+The first Source-enabled execution exposed a second real quota after
+successful staging: the initial publication planner's pure TextDocument
+validation still calls the compatibility decoder. It only needs to prove
+the complete raw stream and retains packed bytes. Use the same shared
+Source streaming verification without materializing the plaintext; keep
+explicit compatibility decoding and all other template-kind validators
+unchanged. Corrupt/trailing/truncated streams still refuse.
+
 This slice removes the implicit ResourcePolicy selection at those exact
 base-free source adapters; it does not lift semantic encoder limits, make
 all existing BTreeMap/listing allocations fallible, change partial/selected

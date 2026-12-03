@@ -154,7 +154,8 @@ fn read_rows(connection: &mut PgConnection, table: &str) -> Result<Vec<ConfigRow
 }
 
 fn write_xml_stage(connection: &mut PgConnection, rows: &[ConfigRow]) -> Result<usize> {
-    write_xml_stage_checked(connection, rows, false, || Ok(()))
+    crate::cancel::check()?;
+    write_xml_stage_checked(connection, rows, false, || Ok(crate::cancel::check()?))
 }
 
 fn write_xml_stage_checked(
