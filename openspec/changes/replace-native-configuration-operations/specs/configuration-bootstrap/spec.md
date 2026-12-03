@@ -192,6 +192,15 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an unrepresented store, malformed descriptor or unidentified target fails before any write
 - **AND** execution and recovery verify the exact singleton record and owned metadata state across the three supported backends
 
+#### Scenario: First publication of independent and recorder-subordinate information registers
+
+- **GIVEN** the verified stage declares information registers, their dimension, resource, attribute and command metadata, and any required recorder documents
+- **WHEN** the first publication builds the backend-neutral schema and service state
+- **THEN** the native InfoRg and measured periodic totals relations, fields, indexes and DBNames are generated in the exact native allocation order
+- **AND** the complete registry, type, presentation, XDTO and direct/inverse type-usage properties explain all declared members
+- **AND** the functional-option boolean register-resource location is bound to the actual published field
+- **AND** the resulting relations are initially empty and all unrepresented layouts are refused before mutation
+
 #### Scenario: Initial ExchangePlan generated records and recovery preserve typed defaults
 
 - **GIVEN** a measured Node table with ordinary own or applying common attributes, fixed or variable strings, references and composite types, and an optional tabular section

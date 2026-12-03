@@ -357,6 +357,29 @@ Validate that exact additional member and all embedded roles, not an open
 record length range. Unindexed applicable common attributes reuse their
 physical field numbers, as measured on the full combined configuration.
 
+### Initial InformationRegister relations
+
+Generate the root and all inline dimension/resource/attribute/command
+metadata identities from the same closed, round-tripped descriptor graph.
+The seven generated type pairs follow the native Record/Manager/Selection/
+List/RecordSet/RecordKey/RecordManager declaration. An ordinary independent
+register allocates an InfoRg number followed by dimension, resource and
+attribute fields in that order, and publishes an initially empty relation.
+Its unique clustered ByDims key uses dimensions and optional Period;
+periodic independent registers also have the ordered ByPeriod index.
+Bind recorder-subordinate registers to the actual document RegisterRecords
+inventory before generating Recorder, LineNo, Active and their indexes.
+Periodic first/last totals add the native InfoRgOpt and selected InfoRgSL/
+InfoRgSF tables without invented initial application records. Nonperiodic
+totals flags do not create slice relations.
+
+Names, registry, TypeIndex, TypeSets, XDTO record/set/key types and
+presentation/help/type-dependency service properties are derived from the
+verified identities; no native table copy or fallback is used. The
+FunctionalOption location may reference a measured boolean register
+resource in this graph. Unrepresented register effects, members or indexes
+fail before publication until their independent controls are admitted.
+
 ## Alternatives
 
 - Reopening the database and replacing tables one at a time exposes mixed

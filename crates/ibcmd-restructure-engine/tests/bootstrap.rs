@@ -32,6 +32,8 @@ mod exchange_plans;
 mod filter_criteria;
 #[path = "bootstrap/generated_types.rs"]
 mod generated_types;
+#[path = "bootstrap/information_registers.rs"]
+mod information_registers;
 #[path = "bootstrap/registry_identity.rs"]
 mod registry_identity;
 #[path = "bootstrap/registry_only.rs"]
@@ -413,6 +415,16 @@ fn member_source_input(
     }
     if let Some(mode) = members.sequences {
         sequences::extend_source(profile, &source, &mut configuration, &mut files, mode);
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(mode) = members.information_registers {
+        information_registers::extend_source(
+            profile,
+            &source,
+            &mut configuration,
+            &mut files,
+            mode,
+        );
         files[0].1 = Arc::new(configuration.clone());
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
@@ -1841,6 +1853,7 @@ struct MemberSource {
     common_form_descriptors: bool,
     sequences: Option<sequences::Mode>,
     document_journals: Option<document_journals::Mode>,
+    information_registers: Option<information_registers::Mode>,
 }
 
 #[test]
