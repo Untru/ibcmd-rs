@@ -1378,6 +1378,36 @@ mod tests {
         assert_eq!(index.ensure_unclaimed(20, 30), Ok(()));
     }
 
+    #[test]
+    fn claim_index_reservation_failure_preserves_claims() {
+        use ibcmd_core::storage::StorageBuildError;
+
+        let mut index = ClaimIndex::with_initial(40, 50, 4).unwrap();
+        index.insert_unchecked(0, 10, 0).unwrap();
+        index.insert_unchecked(20, 30, 2).unwrap();
+        let previous_error = index.ensure_unclaimed(0, 60);
+        let error = index
+            .insert_with_reserve(60, 70, 6, |nodes| nodes.try_reserve(usize::MAX))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ReaderError::Storage(StorageBuildError::AllocationFailed {
+                resource: "CF interval claim index",
+                ..
+            })
+        ));
+        assert_eq!(index.ensure_unclaimed(0, 60), previous_error);
+        assert_eq!(index.ensure_unclaimed(60, 70), Ok(()));
+        index.insert_unchecked(60, 70, 6).unwrap();
+        assert_eq!(
+            index.ensure_unclaimed(60, 70),
+            Err(ReaderError::RepeatedAddress {
+                address: 60,
+                claimed_by: 6,
+            })
+        );
+    }
+
     #[derive(Default)]
     struct SparseSource {
         length: u64,
@@ -1512,6 +1542,99 @@ mod tests {
         assert_eq!(reader.index().entries.len(), 5);
         assert_eq!(reader.read_named_data("root").unwrap(), Some(expected));
         assert_eq!(reader.read_named_data("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn fragmented_containers_preserve_index_and_payload_under_both_policies() {
+        use super::Layout;
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+
+        const PAGE_COUNT: usize = 8192;
+        const PAYLOAD_SIZE: usize = 8;
+        let expected: Vec<u8> = (0..PAGE_COUNT as u64).flat_map(u64::to_le_bytes).collect();
+        for layout in [Layout::format15(), Layout::format16()] {
+            let base = layout.base_offset as usize;
+            let toc = layout.file_header_size;
+            let named = toc + layout.block_header_size + layout.record_size;
+            let name = element_header("fragmented");
+            let data = named + layout.block_header_size + name.len();
+            let page_width = layout.block_header_size + PAYLOAD_SIZE;
+            // Traverse a full permutation of densely packed physical pages;
+            // the odd multiplier is invertible modulo the power-of-two count.
+            let page = |ordinal: usize| data + ((ordinal * 4051) % PAGE_COUNT) * page_width;
+            let address_bytes = |address: u64| address.to_le_bytes()[..layout.address_width].to_vec();
+            let mut bytes = vec![0; base + data + PAGE_COUNT * page_width];
+            if base != 0 {
+                let preamble = decode_base64(include_str!(
+                    "../../../tests/fixtures/cf/format16-clean-room.cf.b64"
+                ));
+                bytes[..base].copy_from_slice(&preamble[..base]);
+            }
+            let mut file_header = address_bytes(layout.sentinel);
+            file_header.extend_from_slice(&512_u32.to_le_bytes());
+            file_header.extend_from_slice(&1_u32.to_le_bytes());
+            file_header.extend_from_slice(&0_u32.to_le_bytes());
+            bytes[base..base + toc].copy_from_slice(&file_header);
+
+            let mut record = address_bytes(named as u64);
+            record.extend(address_bytes(page(0) as u64));
+            record.extend(address_bytes(layout.sentinel));
+            let mut write_page = |address: usize, total: u64, next: u64, payload: &[u8]| {
+                let header = block_header(total, payload.len() as u64, next, layout.field_width);
+                let start = base + address;
+                let payload_start = start + layout.block_header_size;
+                bytes[start..payload_start].copy_from_slice(&header);
+                bytes[payload_start..payload_start + payload.len()].copy_from_slice(payload);
+            };
+            write_page(toc, record.len() as u64, layout.sentinel, &record);
+            write_page(named, name.len() as u64, layout.sentinel, &name);
+            for ordinal in 0..PAGE_COUNT {
+                let next = if ordinal + 1 == PAGE_COUNT {
+                    layout.sentinel
+                } else {
+                    page(ordinal + 1) as u64
+                };
+                let total = if ordinal == 0 {
+                    expected.len() as u64
+                } else {
+                    0
+                };
+                write_page(page(ordinal), total, next, &(ordinal as u64).to_le_bytes());
+            }
+
+            let limits = ResourceLimits::new(
+                8,
+                PAGE_COUNT,
+                bytes.len() as u64,
+                bytes.len() as u64,
+                200,
+            )
+            .unwrap();
+            let mut bounded = StreamingReader::open(Cursor::new(&bytes), limits).unwrap();
+            let mut source = StreamingReader::open_with_policy(
+                Cursor::new(&bytes),
+                limits,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(bounded.index().revision, layout.revision);
+            assert_eq!(source.index(), bounded.index());
+            assert_eq!(source.index().indexed_pages, PAGE_COUNT + 2);
+            let chain = source.index().entries[0].data.as_ref().unwrap();
+            assert_eq!(chain.pages.len(), PAGE_COUNT);
+            for (ordinal, indexed) in chain.pages.iter().enumerate() {
+                assert_eq!(indexed.address, page(ordinal) as u64);
+            }
+            assert_eq!(
+                bounded.read_named_data("fragmented").unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+            assert_eq!(
+                source.read_named_data("fragmented").unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+        }
     }
 
     fn block_header(data: u64, page: u64, next: u64, width: usize) -> Vec<u8> {
