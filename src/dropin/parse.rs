@@ -1434,7 +1434,14 @@ fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
     }
-    for opt in [Opt::Pid, Opt::Remote] {
+    for opt in [
+        Opt::Pid,
+        Opt::Remote,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+    ] {
         if let Some(spelled) = scan.spelled(opt) {
             return Err(Refusal::UnsupportedServer(spelled.to_string()));
         }
@@ -1445,6 +1452,18 @@ fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
         Opt::User,
         Opt::Password,
         Opt::Report,
+        Opt::System,
+        Opt::Lock,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
     ] {
         if let Some(spelled) = scan.spelled(opt) {
             return Err(Refusal::UnsupportedOption {
@@ -2456,6 +2475,26 @@ mod tests {
             "config sign",
         ] {
             assert!(names.iter().any(|name| name == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn generation_id_never_ignores_a_remote_target_selector() {
+        for option in [
+            "--pid=123",
+            "--remote=http://localhost",
+            "--rac=unused-rac",
+            "--ras-endpoint=localhost:1545",
+            "--cluster-id=00000000-0000-4000-8000-000000000001",
+            "--infobase-id=00000000-0000-4000-8000-000000000002",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "generation-id", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedServer(_))
+                ),
+                "{option}"
+            );
         }
     }
 
