@@ -244,6 +244,105 @@ fn initial_graphical_template_native_body_is_preserved_without_service_changes()
     }
 }
 
+#[test]
+fn initial_catalog_document_help_bodies_preserve_native_help_reference() {
+    use ibcmd_restructure::{brace::Brace, service_cache::rows::HELP_PROPS};
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut input = object_input(profile, false, Some(1));
+        let baseline = plan(&input, &opts).unwrap();
+        let root = graphical_fixture_root(profile).join("Catalogs/CovErpParityHelpNoExt/Ext/Help");
+        let page = std::fs::read(root.join("ru.html")).unwrap();
+        let picture = std::fs::read(root.join("_files/Pic1")).unwrap();
+        let body = format!(
+            "\u{feff}{{5,1,\"ru\",\r\n{},1,\"Pic1\",1,\r\n{}\r\n}}",
+            ibcmd_1c_text::platform_base64_token(&page),
+            ibcmd_1c_text::platform_base64_token(&picture)
+        );
+        let mut owners = Vec::new();
+        for kind in ["Catalog", "Document"] {
+            let owner = descriptor_names(&input, kind).remove(0);
+            let name = format!("{owner}.1");
+            input
+                .staged_rows
+                .insert(name, deflate(body.as_bytes()).unwrap());
+            owners.push(owner);
+        }
+        regenerate_versions(&mut input);
+        let staged = input.staged_rows.clone();
+        let result = plan(&input, &opts).unwrap();
+        assert_eq!(input.staged_rows, staged);
+        assert_eq!(result.schema, baseline.schema);
+        assert_eq!(result.names, baseline.names);
+        let help_row = result
+            .params
+            .iter()
+            .find(|row| row.name == HELP_PROPS)
+            .unwrap();
+        let actual = HelpProps::parse(&inflate(&help_row.bytes).unwrap()).unwrap();
+        let mut expected = HelpProps::parse(
+            &inflate(
+                &baseline
+                    .params
+                    .iter()
+                    .find(|row| row.name == HELP_PROPS)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for owner in &owners {
+            assert!(result.asset_rows.contains(&format!("{owner}.1")));
+            let props = &mut expected
+                .entries
+                .iter_mut()
+                .find(|entry| &entry.key == owner)
+                .unwrap()
+                .props;
+            let pos = props
+                .iter()
+                .position(|(property, _)| property == "3")
+                .unwrap();
+            props.insert(pos, ("0".into(), Brace::List(vec![
+                Brace::str("S"),
+                Brace::str(format!("v8config://v8cfgHelp/mdobject/id{owner}/038b5c85-fb1c-4082-9c4c-e69f8928bf3a")),
+            ])));
+        }
+        assert_eq!(actual, expected);
+        for row in result
+            .params
+            .iter()
+            .filter(|row| row.name.ends_with(".si") && row.name != HELP_PROPS)
+        {
+            let old = baseline
+                .params
+                .iter()
+                .find(|old| old.name == row.name)
+                .unwrap();
+            assert_eq!(
+                inflate(&row.bytes).unwrap(),
+                inflate(&old.bytes).unwrap(),
+                "{}",
+                row.name
+            );
+        }
+        input.staged_rows.insert(
+            format!("{}.1", owners[0]),
+            deflate(body.replacen("{5,1,", "{5,2,", 1).as_bytes()).unwrap(),
+        );
+        regenerate_versions(&mut input);
+        assert!(
+            plan(&input, &opts).is_err(),
+            "wrong help page count accepted"
+        );
+    }
+}
+
 fn mixed_input(profile: BootstrapProfile, resources: Option<Case>) -> BootstrapInput {
     member_source_input(
         profile,
