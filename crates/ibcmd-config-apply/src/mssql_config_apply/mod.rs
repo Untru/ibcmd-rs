@@ -1633,8 +1633,9 @@ pub fn plan_with_gate(
         )
         .context("plan existing Help service publication")?
     } else {
+        let help_scope = matches!(limited_scope, Some(LimitedExistingScope::Help(_)));
         anyhow::ensure!(
-            !matches!(limited_scope, Some(LimitedExistingScope::Help(_))),
+            !help_scope,
             "exact 1529 Help admission requires ordinary exclusive publication"
         );
         existing_help::HelpPublication::default()
