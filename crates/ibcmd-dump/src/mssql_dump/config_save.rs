@@ -188,6 +188,19 @@ pub fn save_config_command(args: &MssqlSaveConfigArgs) -> Result<ConfigSaveRepor
 
 /// Reads the rows the request names and writes them as a `.cf`.
 pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> {
+    save_config_with_policy(request, SourceOperationPolicy::Bounded, &mut || Ok(()))
+}
+
+/// Reads the same protected effective configuration, with an explicit
+/// publication policy. Ordinary infobase saves select Source; research callers
+/// retain the bounded entry point. Neither policy changes the storage view,
+/// unfinished-operation refusal, or exact native Format15 representation.
+pub fn save_config_with_policy(
+    request: &ConfigSaveRequest<'_>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<ConfigSaveReport> {
+    check()?;
     if request.postgres.is_some() && (request.rows_dir.is_some() || request.file_infobase.is_some())
     {
         bail!("PostgreSQL save cannot also select rows-dir or a file infobase");
@@ -205,11 +218,13 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
         request.postgres,
         request.configuration,
     )?;
+    check()?;
     let published = published_rows(
         request.sql,
         request.database,
         request.configuration == SavedConfiguration::Main,
         stored_names.as_ref(),
+        check,
     )?;
     let source = if request.postgres.is_some() {
         "postgres-infobase"
@@ -229,7 +244,8 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
         multi_part,
         left_out,
     } = published;
-    let written = write_rows_cf(rows, request.output, request.overwrite)?;
+    let written =
+        write_rows_cf_with_policy(rows, request.output, request.overwrite, policy, check)?;
     Ok(ConfigSaveReport {
         output: request.output.to_path_buf(),
         configuration: request.configuration,
@@ -352,7 +368,7 @@ pub fn read_generation_id(
         names.len() == 1,
         "effective configuration has no unique versions row"
     );
-    let rows = read_rows(sql, database, table, &headers, &names)?;
+    let rows = read_rows(sql, database, table, &headers, &names, &mut || Ok(()))?;
     let payload = rows
         .values()
         .next()
@@ -398,7 +414,9 @@ fn published_rows(
     database: &str,
     main_configuration: bool,
     stored_names: Option<&BTreeSet<String>>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<PublishedRows> {
+    check()?;
     let table = MssqlConfigurationTableRole::Current.sql_name();
     let headers = effective_headers(sql, database, table, main_configuration, stored_names)?;
     let overlay = dynamic_generation::storage_generation_overlay_for(database, table);
@@ -414,6 +432,7 @@ fn published_rows(
     let mut multi_part = BTreeSet::new();
     let mut left_out = BTreeSet::new();
     for header in &headers {
+        check()?;
         if header.file_name == DYNAMIC_UPDATE_MARKER_ROW {
             left_out.insert(header.file_name.clone());
             continue;
@@ -423,7 +442,7 @@ fn published_rows(
         }
         names.insert(header.file_name.clone());
     }
-    let rows = read_rows(sql, database, table, &headers, &names)?;
+    let rows = read_rows(sql, database, table, &headers, &names, check)?;
     Ok(PublishedRows {
         rows,
         staged,
@@ -487,31 +506,43 @@ fn read_rows(
     table: &str,
     headers: &[super::ConfigRowHeader],
     names: &BTreeSet<String>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
+    check()?;
     let mut rows = BTreeMap::new();
     for batch in build_dump_file_name_batches(headers, names) {
+        check()?;
         let batch = batch.into_iter().collect::<BTreeSet<_>>();
         for row in fetch_binary_rows(sql, database, table, &batch, true)? {
+            check()?;
             if batch.contains(&row.file_name) {
                 rows.insert(row.file_name, row.binary);
             }
         }
     }
-    let missing = names
-        .iter()
-        .filter(|name| !rows.contains_key(*name))
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    let mut missing = BTreeSet::new();
+    for name in names {
+        check()?;
+        if !rows.contains_key(name) {
+            missing.insert(name.clone());
+        }
+    }
     if !missing.is_empty() {
+        check()?;
         for row in fetch_binary_rows(sql, database, table, &missing, false)? {
+            check()?;
             if missing.contains(&row.file_name) {
                 rows.insert(row.file_name, row.binary);
             }
         }
     }
-    if let Some(name) = names.iter().find(|name| !rows.contains_key(*name)) {
-        bail!("the row {name} of {database}.{table} is listed but could not be read");
+    for name in names {
+        check()?;
+        if !rows.contains_key(name) {
+            bail!("the row {name} of {database}.{table} is listed but could not be read");
+        }
     }
+    check()?;
     Ok(rows)
 }
 
