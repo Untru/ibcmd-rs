@@ -45,3 +45,53 @@ cleanup is still an explicit open operation. Family-only calls preserve the
 legacy policy, and 2214/1150 are unchanged. Operations that do not allocate
 new names retain the prior verified planner behavior; this does not assert
 complete native parity for those operations under 1529.
+
+## Own executable validation
+
+The immutable `iter` executable from commit
+`e49331eccb3c92dcb4892893d72a449519346b2b` has SHA-256
+`8232d246fff07a99c79834d275425a9be58082b5beac982e1510ca6d63da39af`.
+Each run checks embedded build information and uses an empty candidate PATH
+with native discovery variables removed. The initial and three successive
+additive Catalog phases use own create, import, apply and export commands;
+the final no-op repeat compares complete read-only row snapshots.
+
+| Backend and control | Exact schema, name ledger and 16 service rows | Repeat |
+|---|---:|---:|
+| File 8.3.27.2214 | 4/4 | exact |
+| File 8.5.1.1529, virgin ledger | 4/4 | exact |
+| File 8.5.1.1529, populated ledger history | 4/4 | exact |
+| PostgreSQL 8.3.27.2214 | 4/4 | exact |
+| PostgreSQL 8.5.1.1529 | 4/4 | exact |
+
+The File exports compare to canonical source, with only generated
+`ConfigDumpInfo.xml` permitted to differ. PostgreSQL additionally compares
+the actual application relation columns and index definitions with each
+frozen native PostgreSQL phase. Two application rows per Catalog are seeded
+before the adds; their stored values and identities survive each change,
+the new variable-string field has the native empty default, and a value
+written into the first added field survives the subsequent rebuild. The
+native PostgreSQL rebuilt-row `_version` defaults to zero; records in
+unrebuilt relations keep their version. Every PostgreSQL export has exact
+inventory and bytes apart from generated `ConfigDumpInfo.xml`.
+
+PostgreSQL requires explicit finalization of each retained recovery
+generation before a subsequent structural apply. The control uses own
+`postgres-config-finalize` with the generated recovery artifact, verifies
+unchanged record values after each finalization, performs the final no-op
+repeat before the last finalization, and drops both disposable test
+databases. The unrestricted sequence without finalization remains an open
+acceptance item (its actual second-add refusal is retained). Deletion and
+general ledger cleanup are likewise not part of this own additive proof.
+
+| Immutable own manifest | SHA-256 |
+|---|---|
+| File 2214 legacy | `85bb729f233d212df518dabc89aa2350a8ae97bdfff0e2507984455f61eda0b8` |
+| File 1529 virgin | `919f2d7478e37ae6dfd31a2d7ce0b0b3699ad94782512ccefc16b37699e723b1` |
+| File 1529 mature | `de807e4c15244ff7a4c9b5609ef83888e022eb8b2049bc4617c45d947924e035` |
+| PostgreSQL 2214 | `4953e70019e4719505487586d6328e5985f232c14f9b5607f673bab41e512a89` |
+| PostgreSQL 1529 | `6be54abab932fbbf7354f8241371fc37840d9cf5f7326dca3ac9a85a3869dc16` |
+
+The permanent populated File regression, exact profile selection test,
+283 config-apply tests (13 existing ignores), affected Clippy, physical
+adapter policy and strict OpenSpec validation also passed for this commit.
