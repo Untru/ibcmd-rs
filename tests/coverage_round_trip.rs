@@ -11,6 +11,8 @@
 //!   of `native/` into the empty file infobase the platform made
 //!   (`tests/fixtures/file-infobase/empty.1CD.gz`), then
 //!   `infobase config export --db-path` (configurations only).
+//!   Both commands use the set's platform; the empty file alone cannot
+//!   distinguish builds that render the same stored values differently.
 //!
 //! It starts from the corpus's all-in-one sets: each build's `combined`
 //! configuration, the `combined` extension and the `combined-epf` and
@@ -389,6 +391,7 @@ fn empty_infobase(dir: &Path) -> PathBuf {
 fn through_file_infobase(
     source: &Path,
     work: &Path,
+    platform: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, BTreeMap<String, String>> {
     let db = empty_infobase(&work.join("db"));
     let mut db_path = std::ffi::OsString::from("--db-path=");
@@ -402,6 +405,8 @@ fn through_file_infobase(
         // variant, rather than refusing the whole set.
         "--no-verify".as_ref(),
         &db_path,
+        "--platform".as_ref(),
+        platform.as_ref(),
         source.as_os_str(),
     ]);
     if !imported.status.success() {
@@ -413,6 +418,8 @@ fn through_file_infobase(
         "config".as_ref(),
         "export".as_ref(),
         &db_path,
+        "--platform".as_ref(),
+        platform.as_ref(),
         tree.as_os_str(),
     ]);
     if !exported.status.success() {
@@ -515,7 +522,7 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
             &platform,
             source_version,
         ),
-        Route::FileInfobase => through_file_infobase(&native_root, work),
+        Route::FileInfobase => through_file_infobase(&native_root, work, &platform),
     };
     let ours = match ours {
         Ok(ours) => ours,
@@ -914,7 +921,7 @@ fn modern_chart_and_spreadsheet_sets_round_trip_through_file_infobase() {
     for set in ["corpus-chart-settings", "corpus-modern-spreadsheet"] {
         let source = coverage_root().join("8.5.1.1529").join(set).join("native");
         let work = TempDirectory::new();
-        let actual = through_file_infobase(&source, &work.0)
+        let actual = through_file_infobase(&source, &work.0, "8.5.1.1529")
             .unwrap_or_else(|errors| panic!("{set}: {errors:?}"));
         let expected = read_tree(&source);
         assert_eq!(
@@ -946,6 +953,31 @@ fn successful_combined_does_not_skip_individual_listed_baseline_sets() {
     let additional = fallback_jobs(&measured, &jobs, &expected);
     assert_eq!(additional.len(), 1);
     assert_eq!(additional[0].1, listed);
+}
+
+#[test]
+fn composition_picture_round_trips_through_file_infobase_by_build() {
+    // The old and current native builds use distinct namespace spellings
+    // for empty DCS picture values. A release-only profile does not select
+    // the current build's XML, even though the stored value is the same.
+    for (build, set) in [
+        ("8.5.1.1150", "corpus-nested-composition-contexts"),
+        ("8.5.1.1529", "combined"),
+    ] {
+        let source = coverage_root().join(build).join(set).join("native");
+        let work = TempDirectory::new();
+        let actual = through_file_infobase(&source, &work.0, build)
+            .unwrap_or_else(|errors| panic!("{build}/{set}: {errors:?}"));
+        let expected = read_tree(&source);
+        assert_eq!(
+            actual.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>(),
+            "{build}/{set}"
+        );
+        for (path, bytes) in expected {
+            assert!(actual[&path] == bytes, "{build}/{set}/{path} differs");
+        }
+    }
 }
 
 #[test]
