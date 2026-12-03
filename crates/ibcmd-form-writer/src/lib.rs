@@ -24262,6 +24262,10 @@ mod tests {
                 true,
             ),
             (
+                "<ChildItems><UsualGroup name=\"Group\" id=\"1\"><ChildItems><Button name=\"Probe\" id=\"2\"/></ChildItems></UsualGroup></ChildItems>",
+                false,
+            ),
+            (
                 "<ChildItems><InputField name=\"Probe\" id=\"1\"><Events><Event name=\"OnChange\">Handler</Event></Events></InputField></ChildItems>",
                 true,
             ),
@@ -24305,6 +24309,15 @@ mod tests {
                 "unmeasured class {class}"
             );
         }
+        assert!(
+            super::native_root_property_bag(
+                &super::FormXmlBodyProperties::default(),
+                &Default::default(),
+                "cfg:CatalogObject"
+            )?
+            .is_empty(),
+            "absence of the folders/items property does not invent a key"
+        );
         Ok(())
     }
 
