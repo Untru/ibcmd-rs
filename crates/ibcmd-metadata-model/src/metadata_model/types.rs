@@ -919,11 +919,9 @@ pub(crate) mod tests {
             result,
             super::super::brace::parse_row(br#"{"Pattern",{"B"},{"S",12,1}}"#).unwrap()
         );
-        assert!(
-            union_exact_patterns(&[string(12), string(20)])
-                .unwrap_err()
-                .to_string()
-                .contains("competing primitive qualifiers")
+        assert_eq!(
+            union_exact_patterns(&[string(12), string(20)]).unwrap(),
+            string(20)
         );
         let equal_sort_key = pattern(Brace::List(vec![Brace::str("#"), Brace::atom(BOOLEAN_KEY)]));
         assert_eq!(
@@ -933,6 +931,61 @@ pub(crate) mod tests {
                 .unwrap()
                 .len(),
             3
+        );
+    }
+
+    #[test]
+    fn journal_column_pattern_union_merges_measured_qualifiers() {
+        let parse = |value: &[u8]| super::super::brace::parse_row(value).unwrap();
+        for (left, right, expected) in [
+            (
+                br#"{"Pattern",{"S",12,1}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,1}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"S",12,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"N",8,2,0}}"#.as_slice(),
+                br#"{"Pattern",{"N",10,0,1}}"#.as_slice(),
+                br#"{"Pattern",{"N",12,2,0}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"D","D"}}"#.as_slice(),
+                br#"{"Pattern",{"D","T"}}"#.as_slice(),
+                br#"{"Pattern",{"D"}}"#.as_slice(),
+            ),
+        ] {
+            let expected = parse(expected);
+            assert_eq!(
+                union_exact_patterns(&[parse(left), parse(right)]).unwrap(),
+                expected
+            );
+            assert_eq!(
+                union_exact_patterns(&[parse(right), parse(left)]).unwrap(),
+                expected
+            );
+        }
+        // Native rejects a finite/unlimited pair at XML import on both profiles.
+        assert!(
+            union_exact_patterns(&[
+                parse(br#"{"Pattern",{"S"}}"#),
+                parse(br#"{"Pattern",{"S",20,0}}"#),
+            ])
+            .is_err()
+        );
+        // Binary qualifier composition is not inferred from the string rule.
+        assert!(
+            union_exact_patterns(&[
+                parse(br#"{"Pattern",{"R",10,1}}"#),
+                parse(br#"{"Pattern",{"R",20,1}}"#),
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("competing primitive qualifiers")
         );
     }
 

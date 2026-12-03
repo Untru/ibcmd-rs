@@ -85,6 +85,14 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** registry, generated types, column type patterns, localized presentation and shared document relationship caches SHALL reproduce the measured native outputs
 - **AND** unsupported owned effects, empty document or column references and invalid physical index keys SHALL fail before changes are written.
 
+#### Scenario: Initial DocumentJournal shared and composed columns
+
+- **GIVEN** a journal with declared columns and applicable common attributes
+- **WHEN** columns map to multiple registered documents with measured finite string, numeric or date qualifier combinations
+- **THEN** the column type cache and physical storage SHALL use the merged qualifier domains, and the storage fields SHALL be nullable when a registered document lacks a column mapping or common attribute
+- **AND** common field and index identities SHALL be reused or allocated in native order, their additional-order indexes SHALL include only the own additional-order columns, and each own additional-order index SHALL include the other own additional-order columns
+- **AND** unrepresented type unions and invalid physical key types SHALL fail before publication.
+
 #### Scenario: Initial catalogs and documents
 
 - **GIVEN** a complete staged configuration containing admitted Catalog and Document objects

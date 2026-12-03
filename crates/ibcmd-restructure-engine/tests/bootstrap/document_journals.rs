@@ -21,6 +21,14 @@ pub(super) enum Mode {
     LobColumn,
     IndexedLobColumn,
     IndexedShared,
+    SharedColumn,
+    SharedAdditional,
+    SharedIndex,
+    SharedOnly,
+    SharedExplicitDoc,
+    SharedPartialDoc,
+    MixedQualifier,
+    TwoAdditional,
 }
 
 pub(super) fn extend_source(
@@ -37,7 +45,7 @@ pub(super) fn extend_source(
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/1c-fixtures/coverage/{platform}/combined/native/DocumentJournals/CovTemplate.xml"));
     let mut xml = std::fs::read_to_string(fixture).unwrap();
     let reference = |name: &str| format!("<xr:Item xsi:type=\"xr:MDObjectRef\">{name}</xr:Item>");
-    if mode == Mode::Multiple {
+    if matches!(mode, Mode::Multiple | Mode::MixedQualifier) {
         xml = xml.replace(
             "</RegisteredDocuments>",
             &format!(
@@ -59,26 +67,80 @@ pub(super) fn extend_source(
             | Mode::DuplicateColumn
             | Mode::LobColumn
             | Mode::IndexedLobColumn
+            | Mode::SharedColumn
+            | Mode::SharedAdditional
+            | Mode::SharedIndex
+            | Mode::SharedOnly
+            | Mode::SharedExplicitDoc
+            | Mode::SharedPartialDoc
+            | Mode::MixedQualifier
+            | Mode::TwoAdditional
     ) {
-        if mode != Mode::ForeignColumn {
+        if !matches!(mode, Mode::ForeignColumn | Mode::MixedQualifier) {
             xml = xml.replace("Document.CovRecorder", "Document.CovTemplate");
+        }
+        if mode == Mode::SharedPartialDoc {
+            xml = xml.replace(
+                "</RegisteredDocuments>",
+                &format!(
+                    "{}</RegisteredDocuments>",
+                    reference("Document.CovRecorder")
+                ),
+            );
         }
         let indexing = match mode {
             Mode::Indexed | Mode::IndexedLobColumn => "Index",
-            Mode::AdditionalOrder => "IndexWithAdditionalOrder",
+            Mode::AdditionalOrder
+            | Mode::TwoAdditional
+            | Mode::SharedAdditional
+            | Mode::SharedIndex
+            | Mode::SharedOnly
+            | Mode::SharedExplicitDoc
+            | Mode::SharedPartialDoc => "IndexWithAdditionalOrder",
             _ => "DontIndex",
         };
         let refs = if mode == Mode::EmptyColumn {
             String::new()
         } else if mode == Mode::DuplicateColumn {
             reference("Document.CovTemplate.Attribute.OwnText").repeat(2)
+        } else if mode == Mode::MixedQualifier {
+            let (_, bytes) = files
+                .iter_mut()
+                .find(|(path, _)| path == &source.join("Documents/CovRecorder.xml"))
+                .unwrap();
+            let second = attribute_xml(&Uuid::from_u128(0x93_0300).to_string(), "OwnText", false)
+                .replace("<v8:Length>12</v8:Length>", "<v8:Length>20</v8:Length>")
+                .replace(
+                    "<v8:AllowedLength>Variable</v8:AllowedLength>",
+                    "<v8:AllowedLength>Fixed</v8:AllowedLength>",
+                );
+            let original = String::from_utf8(bytes.as_ref().clone()).unwrap();
+            let modified = original.replace(
+                "<ChildObjects/>",
+                &format!("<ChildObjects>{second}</ChildObjects>"),
+            );
+            assert_ne!(modified, original);
+            *bytes = Arc::new(modified.into_bytes());
+            reference("Document.CovTemplate.Attribute.OwnText")
+                + &reference("Document.CovRecorder.Attribute.OwnText")
         } else {
             reference("Document.CovTemplate.Attribute.OwnText")
         };
-        let column = format!(
+        let mut column = format!(
             "<Column uuid=\"{}\"><Properties><Name>CovColumn</Name><Synonym/><Comment/><Indexing>{indexing}</Indexing><References>{refs}</References></Properties></Column>",
             Uuid::from_u128(0x93_0100)
         );
+        if mode == Mode::TwoAdditional {
+            column.push_str(
+                &column
+                    .clone()
+                    .replace(
+                        &Uuid::from_u128(0x93_0100).to_string(),
+                        &Uuid::from_u128(0x93_0101).to_string(),
+                    )
+                    .replace("CovColumn", "CovColumnSecond"),
+            );
+        }
         xml = xml.replace(
             "<ChildObjects/>",
             &format!("<ChildObjects>{column}</ChildObjects>"),
@@ -94,6 +156,40 @@ pub(super) fn extend_source(
             assert_ne!(modified, original);
             *bytes = Arc::new(modified.into_bytes());
         }
+    }
+    if matches!(
+        mode,
+        Mode::SharedIndex | Mode::SharedOnly | Mode::SharedExplicitDoc | Mode::SharedPartialDoc
+    ) {
+        let (_, bytes) = files
+            .iter_mut()
+            .find(|(path, _)| {
+                path == &source.join("CommonAttributes/CovIndexing_IndexWithAdditionalOrder.xml")
+            })
+            .unwrap();
+        let original = String::from_utf8(bytes.as_ref().clone()).unwrap();
+        let mut xml = original.clone();
+        if mode == Mode::SharedIndex {
+            xml = xml.replace(
+                "<Indexing>IndexWithAdditionalOrder</Indexing>",
+                "<Indexing>Index</Indexing>",
+            );
+        } else {
+            let item = |name: &str| {
+                format!(
+                    "<xr:Item><xr:Metadata>{name}</xr:Metadata><xr:Use>Use</xr:Use><xr:ConditionalSeparation/></xr:Item>"
+                )
+            };
+            let mut content = item("DocumentJournal.CovTemplate");
+            if mode != Mode::SharedOnly {
+                content.push_str(&item("Document.CovTemplate"));
+            }
+            xml = xml
+                .replace("<AutoUse>Use</AutoUse>", "<AutoUse>DontUse</AutoUse>")
+                .replace("<Content/>", &format!("<Content>{content}</Content>"));
+        }
+        assert_ne!(xml, original);
+        *bytes = Arc::new(xml.into_bytes());
     }
     if mode == Mode::Form {
         let version = match profile {
@@ -143,7 +239,13 @@ fn input(profile: BootstrapProfile, mode: Mode) -> BootstrapInput {
             sequences: (mode == Mode::Composition).then_some(sequences::Mode::Plain),
             common_attributes: match mode {
                 Mode::Shared => Some(common_attributes::Mode::Automatic),
-                Mode::IndexedShared => Some(common_attributes::Mode::Indexed),
+                Mode::IndexedShared
+                | Mode::SharedColumn
+                | Mode::SharedAdditional
+                | Mode::SharedIndex
+                | Mode::SharedOnly
+                | Mode::SharedExplicitDoc
+                | Mode::SharedPartialDoc => Some(common_attributes::Mode::Indexed),
                 _ => None,
             },
             ..Default::default()
@@ -169,6 +271,15 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
             Mode::Shared,
             Mode::Form,
             Mode::LobColumn,
+            Mode::IndexedShared,
+            Mode::SharedColumn,
+            Mode::SharedAdditional,
+            Mode::SharedIndex,
+            Mode::SharedOnly,
+            Mode::SharedExplicitDoc,
+            Mode::SharedPartialDoc,
+            Mode::MixedQualifier,
+            Mode::TwoAdditional,
         ] {
             let input = input(profile, mode);
             let result = match plan(&input, &options) {
@@ -186,13 +297,83 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
                 .iter()
                 .find(|t| t.name == name)
                 .unwrap();
-            let expected = if matches!(mode, Mode::Indexed | Mode::AdditionalOrder) {
-                3
-            } else {
-                2
+            let expected = match mode {
+                Mode::Indexed
+                | Mode::AdditionalOrder
+                | Mode::IndexedShared
+                | Mode::SharedColumn => 3,
+                Mode::TwoAdditional
+                | Mode::SharedAdditional
+                | Mode::SharedIndex
+                | Mode::SharedOnly
+                | Mode::SharedExplicitDoc
+                | Mode::SharedPartialDoc => 4,
+                _ => 2,
             };
             assert_eq!(table.indexes.len(), expected);
             assert!(table.indexes.iter().all(|i| i.unique));
+            if mode == Mode::TwoAdditional {
+                let a = result
+                    .names
+                    .number_of(&Uuid::from_u128(0x93_0100).to_string(), "Fld")
+                    .unwrap();
+                let b = result
+                    .names
+                    .number_of(&Uuid::from_u128(0x93_0101).to_string(), "Fld")
+                    .unwrap();
+                assert_eq!(
+                    table.indexes[2].columns.last().unwrap(),
+                    &format!("_Fld{b}")
+                );
+                assert_eq!(
+                    table.indexes[3].columns.last().unwrap(),
+                    &format!("_Fld{a}")
+                );
+            }
+            if matches!(
+                mode,
+                Mode::IndexedShared
+                    | Mode::SharedColumn
+                    | Mode::SharedAdditional
+                    | Mode::SharedIndex
+                    | Mode::SharedOnly
+                    | Mode::SharedExplicitDoc
+                    | Mode::SharedPartialDoc
+            ) {
+                let id = Uuid::from_u128(0x820003).to_string();
+                let n = result.names.number_of(&id, "Fld").unwrap();
+                let field = format!("_Fld{n}");
+                let shared_column = table.columns.iter().find(|c| c.name == field).unwrap();
+                let shared_index = table.indexes.last().unwrap();
+                assert_eq!(shared_index.columns.first().unwrap(), &field);
+                assert!(!table.indexes[1].columns.contains(&field));
+                assert_eq!(
+                    shared_column.nullable,
+                    matches!(mode, Mode::SharedOnly | Mode::SharedPartialDoc)
+                );
+                // Shared indexes reuse a global ByField name, including when
+                // the first applicable owner is the journal itself.
+                assert!(result.names.number_of(&id, "ByField").is_some());
+                if expected == 4 {
+                    let id = Uuid::from_u128(0x93_0100).to_string();
+                    let own_field = format!("_Fld{}", result.names.number_of(&id, "Fld").unwrap());
+                    assert_eq!(table.indexes[1].columns.last().unwrap(), &own_field);
+                    assert!(!table.indexes[2].columns.contains(&field));
+                    assert_eq!(
+                        shared_index.columns.contains(&own_field),
+                        mode != Mode::SharedIndex
+                    );
+                    assert_eq!(
+                        table
+                            .columns
+                            .iter()
+                            .find(|c| c.name == own_field)
+                            .unwrap()
+                            .nullable,
+                        mode == Mode::SharedPartialDoc
+                    );
+                }
+            }
             if mode == Mode::Shared {
                 let field = result
                     .names
@@ -247,6 +428,21 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
                 [0, 1, 2]
             );
             assert!(String::from_utf8_lossy(&cache(CACHE_59274B8D)).contains(&owner));
+            if mode == Mode::MixedQualifier {
+                let n = result
+                    .names
+                    .number_of(&Uuid::from_u128(0x93_0100).to_string(), "Fld")
+                    .unwrap();
+                let field = table
+                    .columns
+                    .iter()
+                    .find(|c| c.name == format!("_Fld{n}"))
+                    .unwrap();
+                assert_eq!(
+                    field.sql_type,
+                    ibcmd_restructure::schema::SqlType::NVarChar(20)
+                );
+            }
             if matches!(
                 mode,
                 Mode::Column | Mode::Indexed | Mode::AdditionalOrder | Mode::LobColumn
@@ -274,10 +470,6 @@ fn document_journal_first_publication_builds_complete_registration_and_columns()
             (
                 Mode::IndexedLobColumn,
                 "DocumentJournal indexed column physical key",
-            ),
-            (
-                Mode::IndexedShared,
-                "indexed DocumentJournal common attribute is not yet measured",
             ),
         ] {
             let error = plan(&input(profile, mode), &options).unwrap_err();
