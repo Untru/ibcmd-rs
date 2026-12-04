@@ -43,6 +43,18 @@ const SYNONYM_PROPERTY: &str = "cf4abea3-37b2-11d4-940f-008048da11f9";
 /// (`Catalog`, `Attribute`, `CommonModule`, ...), if it is known.
 pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
     use Meaning::{Block, ExtendedObject, Group, Multi, Property};
+    // combined-real-world (#577): these form references are controlled
+    // by the adoption header even when their value is empty.
+    match (element, guid) {
+        ("Constant", ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM) => {
+            return Some(Property("DefaultForm"));
+        }
+        (
+            "InformationRegister",
+            ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
+        ) => return Some(Property("DefaultListForm")),
+        _ => {}
+    }
     match guid {
         "9595ddd6-e72c-47ad-a156-672db811628c" => return Some(ExtendedObject),
         // `Type` of an attribute, resource, dimension, defined type, ...
@@ -108,15 +120,6 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
             Property("ClientOrdinaryApplication")
         }
         ("CommonModule", "c474bab9-d13a-4fbd-bfb0-9214d6dc2fde") => Property("ServerCall"),
-        // combined-real-world (#577): these form references are controlled
-        // by the adoption header even when their value is empty.
-        ("Constant", ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM) => {
-            Property("DefaultForm")
-        }
-        (
-            "InformationRegister",
-            ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
-        ) => Property("DefaultListForm"),
         ("InformationRegister", "9f36fd70-4bf4-47f6-b235-935f73aab43f") => Block("RecordSetModule"),
         ("InformationRegister", "d1b64a2c-8078-4982-8190-8f81aefda192") => Block("ManagerModule"),
         // The same probes: `09c412e0` alone is `WriteMode`, `13134205` is the
