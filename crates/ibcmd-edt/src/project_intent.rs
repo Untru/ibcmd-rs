@@ -137,11 +137,59 @@ fn extension_flags(root: &XmlElement, host: &XmlElement) -> Result<bool, EdtErro
         match node {
             XmlNode::Text(text) if text.value().trim().is_empty() => {}
             XmlNode::Element(flag)
-                if unqualified(&[root, host, flag], flag)
-                    && scalar(flag)? == "Checked"
-                    && flags.insert(flag.name().local()) => {}
+                if unqualified(&[root, host, flag], flag) && flags.insert(flag.name().local()) =>
+            {
+                match (flag.name().local(), scalar(flag)?) {
+                    (_, "Checked") => {}
+                    (
+                        "managedApplicationModule"
+                        | "sessionModule"
+                        | "externalConnectionModule"
+                        | "defaultRoles",
+                        "Extended",
+                    ) => {}
+                    _ => return Err(EdtError::new("invalid EDT ConfigurationExtension flag")),
+                }
+            }
             _ => return Err(EdtError::new("invalid EDT ConfigurationExtension flag")),
         }
     }
     Ok(!flags.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edt_configuration_intent_accepts_extended_modules_and_default_roles() {
+        let validate = |flags: &str| {
+            let xml = format!(
+                "<Configuration xmlns:xsi='{XSI}' xmlns:ext='{EXTENSION}'><extension xsi:type='ext:ConfigurationExtension'>{flags}</extension></Configuration>"
+            );
+            let document = XmlReader::from_slice(xml.as_bytes()).unwrap();
+            let root = document.root();
+            let [XmlNode::Element(host)] = root.children() else {
+                panic!("extension element")
+            };
+            extension_flags(root, host)
+        };
+        assert!(
+            validate(concat!(
+                "<defaultLanguage>Checked</defaultLanguage>",
+                "<managedApplicationModule>Extended</managedApplicationModule>",
+                "<sessionModule>Extended</sessionModule>",
+                "<externalConnectionModule>Extended</externalConnectionModule>",
+                "<defaultRoles>Extended</defaultRoles>",
+            ))
+            .unwrap()
+        );
+        for invalid in [
+            "<defaultRoles>Unknown</defaultRoles>",
+            "<unrecognized>Extended</unrecognized>",
+            "<sessionModule>Extended</sessionModule><sessionModule>Checked</sessionModule>",
+        ] {
+            assert!(validate(invalid).is_err(), "{invalid}");
+        }
+    }
 }
