@@ -155,6 +155,7 @@ pub(super) fn guard_predefined_state(sql: &mut String, table: &PhysicalTable) {
              EXISTS (SELECT 1 FROM sys.columns WHERE object_id = {object} AND \
                (is_identity = 1 OR is_computed = 1 OR default_object_id <> 0 OR rule_object_id <> 0)) OR \
              EXISTS (SELECT 1 FROM sys.stats WHERE object_id = {object} AND user_created = 1) OR \
+             EXISTS (SELECT 1 FROM sys.tables WHERE object_id = {object} AND is_tracked_by_cdc = 1) OR \
              EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 AND major_id = {object}) OR \
              EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = {object})"
         ),
