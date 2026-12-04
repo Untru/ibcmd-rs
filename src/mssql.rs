@@ -4297,10 +4297,12 @@ fn stage_source_objects_patch(
 
         let changes = source_stage_change_ids(&metadata_objects, &common_modules);
         anyhow::ensure!(
-            changes.iter().all(|name| !plan
-                .removed_form_bodies
-                .contains_key(&name.to_ascii_lowercase())),
-            "an omitted managed Form body cannot also be staged"
+            changes.iter().all(|name| {
+                let key = name.to_ascii_lowercase();
+                !plan.removed_form_bodies.contains_key(&key)
+                    && !plan.removed_schedule_bodies.contains_key(&key)
+            }),
+            "an omitted retained body cannot also be staged"
         );
         let versions_blob = fetch_classified_versions_blob(
             &sql,

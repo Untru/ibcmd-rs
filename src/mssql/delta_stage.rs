@@ -203,7 +203,7 @@ pub(super) fn plan(
     xmls: &[&Path],
     overrides: &mut Plan,
     aliases: &BTreeMap<String, String>,
-    read_source: impl FnMut(&Path) -> Result<SourceBytes>,
+    mut read_source: impl FnMut(&Path) -> Result<SourceBytes>,
 ) -> Result<Outcome> {
     let omitted_forms = args
         .path_prefix
@@ -222,7 +222,13 @@ pub(super) fn plan(
                 &args.source_root,
                 &comparison.differences,
                 &comparison.target_descriptors,
-                read_source,
+                &mut read_source,
+            )?;
+            overrides.removed_schedule_bodies = omitted_forms.removed_schedule_rows(
+                &args.source_root,
+                &comparison.differences,
+                &comparison.target_descriptors,
+                &mut read_source,
             )?;
         }
     }
@@ -665,6 +671,134 @@ mod tests {
             rows,
             HashSet::from(["f9c81679-fe0f-428b-a0d5-5137e68c2913.0".into()])
         );
+    }
+
+    #[test]
+    fn missing_retained_job_schedule_requires_actual_prior_descriptor() {
+        use super::super::retained_form_omission::DescriptorIdentity;
+        let owner = "817af800-0000-4000-8000-000000000071";
+        let path = "ScheduledJobs/Retained.xml";
+        let schedule = "ScheduledJobs/Retained/Ext/Schedule.xml";
+        for version in ["2.20", "2.21"] {
+            let root = crate::test_scratch::TestScratch::new("ibcmd-817-omitted-scheduled-job");
+            let xml = root.join(path);
+            fs::create_dir_all(xml.parent().unwrap()).unwrap();
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><ScheduledJob uuid="{owner}"><Properties><Name>Retained</Name></Properties></ScheduledJob></MetaDataObject>"#
+            );
+            fs::write(&xml, &descriptor).unwrap();
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let census = Census::new(&root, &[&xml], &manifest).unwrap();
+            assert_eq!(
+                census.target_paths(),
+                HashSet::from([lower(path)]),
+                "Schedule omission must capture the actual retained owner descriptor"
+            );
+            let differences = [
+                schedule,
+                "Catalogs/Other/Ext/Schedule.xml",
+                "ScheduledJobs/Other/Ext/Schedule.xml",
+            ]
+            .map(|path| FileDifference {
+                path: path.into(),
+                difference: Difference::OnlyInState,
+            });
+            let prior = BTreeMap::from([(
+                lower(path),
+                DescriptorIdentity::read(descriptor.as_bytes()).unwrap(),
+            )]);
+            let body = format!("{owner}.0");
+            let removed = census
+                .removed_schedule_rows(&root, &differences, &prior, |path| Ok(fs::read(path)?))
+                .unwrap();
+            assert_eq!(removed, BTreeMap::from([(body.clone(), owner.into())]));
+            assert!(
+                census
+                    .removed_schedule_rows(&root, &differences, &BTreeMap::new(), |path| Ok(
+                        fs::read(path)?
+                    ))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                census
+                    .removed_schedule_rows(&root, &[], &prior, |path| Ok(fs::read(path)?))
+                    .unwrap()
+                    .is_empty()
+            );
+            for stale in [
+                descriptor.replace(owner, "817af800-0000-4000-8000-000000000072"),
+                descriptor.replace("ScheduledJob", "Role"),
+                descriptor.replace("Retained", "Other"),
+            ] {
+                let stale = BTreeMap::from([(
+                    lower(path),
+                    DescriptorIdentity::read(stale.as_bytes()).unwrap(),
+                )]);
+                assert!(
+                    census
+                        .removed_schedule_rows(&root, &differences, &stale, |path| Ok(fs::read(
+                            path
+                        )?))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert!(
+                census
+                    .removed_schedule_rows(&root, &differences, &prior, |_| Ok(descriptor
+                        .replace("Retained", "Changed")
+                        .into_bytes()))
+                    .is_err()
+            );
+            let plan = Plan {
+                removed_schedule_bodies: removed,
+                ..Default::default()
+            };
+            let names = vec![
+                "root".into(),
+                owner.into(),
+                body.to_ascii_uppercase(),
+                "other.0".into(),
+            ];
+            let result = super::super::override_stage::removal(&names, &plan, Vec::new()).unwrap();
+            assert_eq!(result.object_rows, [body.to_ascii_uppercase()]);
+            assert_eq!(result.deleted, result.object_rows);
+            for removed_index in [1, 2] {
+                let mut missing = names.clone();
+                missing.remove(removed_index);
+                assert!(
+                    super::super::override_stage::removal(&missing, &plan, Vec::new()).is_err()
+                );
+                let mut duplicate = names.clone();
+                duplicate.push(names[removed_index].to_ascii_lowercase());
+                assert!(
+                    super::super::override_stage::removal(&duplicate, &plan, Vec::new()).is_err()
+                );
+            }
+            let whole = Plan {
+                removed: vec![owner.into()],
+                ..plan.clone()
+            };
+            assert!(super::super::override_stage::removal(&names, &whole, Vec::new()).is_err());
+            let wrong = Plan {
+                removed_schedule_bodies: BTreeMap::from([(format!("{owner}.1"), owner.into())]),
+                ..Default::default()
+            };
+            assert!(super::super::override_stage::removal(&names, &wrong, Vec::new()).is_err());
+            let present = root.join(schedule);
+            fs::create_dir_all(present.parent().unwrap()).unwrap();
+            fs::write(present, b"<JobSchedule/>").unwrap();
+            let complete = crate::source::scan_sources(&root).unwrap();
+            let present = Census::new(&root, &[&xml], &complete).unwrap();
+            assert!(present.target_paths().is_empty());
+            assert!(
+                present
+                    .removed_schedule_rows(&root, &differences, &prior, |path| Ok(fs::read(path)?))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
