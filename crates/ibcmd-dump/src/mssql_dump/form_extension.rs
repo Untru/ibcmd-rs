@@ -107,7 +107,20 @@ pub(super) fn form_adoption(
         None,
     ) {
         Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => xml,
-        _ => anyhow::bail!("the adopted form's base form is not readable"),
+        Some(DetailedFormBodyExtraction::Rejected { error, diagnostics }) => {
+            let classes = diagnostics
+                .iter()
+                .filter_map(|item| item.parse_error_class)
+                .collect::<std::collections::BTreeSet<_>>();
+            anyhow::bail!(
+                "the adopted form's base form was rejected: {error:?}; parse errors: {classes:?}"
+            );
+        }
+        Some(DetailedFormBodyExtraction::OpaqueNotEmitted { diagnostics }) => {
+            let codes = diagnostics.iter().map(|item| item.code).collect::<Vec<_>>();
+            anyhow::bail!("the adopted form's base form has opaque assets: {codes:?}");
+        }
+        None => anyhow::bail!("the adopted form's base form is not readable"),
     };
     let base_xml = match (v85, &facts) {
         (false, _) => base_xml,
