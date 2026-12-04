@@ -107,3 +107,15 @@ source load occurred. ConfigCAS, ConfigCASSave, and the extension registry
 each remained empty on all three databases. This confirms parser and
 applicability acceptance of the own artifacts, not persistent installation,
 activation, schema publication, a locked registry preimage or data retention.
+
+## Preexisting main-configuration data controls
+
+Before any extension installation, ordinary licensed 1C application data
+operations created one synthetic `CovBase` catalog item on each exact SQL
+target (code `840000001`, description `BASE840-KEEP`). A separate read-only
+session on each platform then found the same reference UUID, code and
+description without recreating or modifying the record (3/3). The per-target
+reference IDs and immutable comparison inputs are retained in the lab.
+This prepares a first-install preservation control for preexisting main data;
+the extension-owned catalog/document/register controls still require a first
+installed extension. No extension registry or configuration rows were written.
