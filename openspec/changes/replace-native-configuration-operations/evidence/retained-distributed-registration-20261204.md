@@ -140,3 +140,21 @@ regression and both existing strict row decision tests.
 passed all four steps; 421 config-apply unit tests passed and the existing
 integration suites passed. Format, Clippy, root compile, unchanged
 physical-adapter policy and strict OpenSpec validation all passed.
+
+### Complete corrected SQL replay
+
+Clean sealed `1f2ecdccf19c7e48b60a8850ede14d3a56ebe976`,
+SHA256 `d193e612e834211496648657163d9fb3fbd07d9405f60c3ca8c73469da1c6d1f`.
+All four MSSQL/PostgreSQL profile combinations passed the entire actual
+retained registration cycle: missing remote pair insertion, historical
+unrelated registration/message/file and every unrelated table unchanged,
+marked-node refusal, inverse removal, exact recovery and deterministic
+reapply, own export and no-stage repeat. This also rechecks both prior
+successful MSSQL profiles with the shared complete-payload filter.
+No native invocation. All four targets dropped, absence verified and
+66,191,264 bytes of scratch removed.
+Manifest `own-distributed-registration-6d5c967dcd/manifest.json`,
+SHA256 `fbd7614a6388a84c803a98aa0c88f5ed012989d8b864fb502947734dc8928ac5`.
+The exact measured live SQL leaf transition is now complete; broader
+distributed schema migrations and the mixed assigned-user/display
+acceptance remain separate scopes.

@@ -331,10 +331,11 @@ and `verify-change` / `review-change` to each integrated increment.
     historical file-list and node-pair decision; atomic File/PG/MSSQL
     publication and exact recovery; actual positive and refusal cases on
     both exact profiles, without platform commands (#817).
-    Both profiles pass File and MSSQL; the PostgreSQL filename storage-type
-    fix passes actual add/recovery. Full-stage replay exposed a distinct
-    unchanged-payload registration selection error; the shared exact
-    payload filter passes the regression and awaits a fresh live replay.
+    Both File profiles pass; the corrected clean `1f2ecdccf` binary also
+    passes all four MSSQL/PostgreSQL combinations for retained registration
+    add, inverse, recovery, marked-node refusal and no-op repeat, including
+    unchanged unrelated historical rows. Broader acceptance and mixed
+    stages remain separate.
     [Evidence](evidence/retained-distributed-registration-20261204.md).
   - [ ] Compose complete retained descriptor-only display changes with the
     locked empty/live distributed registration decision, including populated
