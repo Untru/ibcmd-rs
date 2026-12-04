@@ -192,7 +192,11 @@ fn predicate() -> &'static str {
     "LOWER(s.name COLLATE Latin1_General_100_BIN2)=N'dbo' AND (LOWER(t.name COLLATE Latin1_General_100_BIN2) LIKE N'[_]node[0-9]%' OR LOWER(t.name COLLATE Latin1_General_100_BIN2) LIKE N'[_]configchngr%')"
 }
 
-fn definition_predicate(scope: &str, actual: &str, definition: &PhysicalTable) -> String {
+pub(super) fn definition_predicate(
+    scope: &str,
+    actual: &str,
+    definition: &PhysicalTable,
+) -> String {
     let object = format!("OBJECT_ID(N'{scope}dbo.{}',N'U')", quote_string(actual));
     let mut check = format!(
         "{object} IS NULL OR (SELECT COUNT(*) FROM {scope}sys.columns WHERE object_id={object})<>{}",

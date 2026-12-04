@@ -13,7 +13,9 @@ pub struct DescriptorLayout;
 
 impl DescriptorLayout {
     pub const PAYLOAD_SLOT: usize = 1;
+    pub const LOCATION_SLOT: usize = 2;
     pub const CONTENT_SLOT: usize = 3;
+    pub const LOCATION_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::LOCATION_SLOT];
     pub const CONTENT_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::CONTENT_SLOT];
 }
 

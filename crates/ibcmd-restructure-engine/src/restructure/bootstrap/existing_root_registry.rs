@@ -208,6 +208,9 @@ pub struct ExistingRootRegistryProjection {
     /// Every active ScheduledJob definition, including removed owners,
     /// bound to the active root cohort. Empty for a first member addition.
     pub scheduled_jobs: Vec<super::scheduled_jobs::Job>,
+    /// Exact published logical Boolean store definitions. Backend-held
+    /// physical verification is mandatory before a plan may publish.
+    pub functional_option_stores: Vec<ibcmd_restructure::schema::PhysicalTable>,
     common_form_caches: Option<CommonFormCacheTransition>,
     functional_option_cache: Option<FunctionalOptionCacheTransition>,
 }
@@ -808,6 +811,13 @@ fn hidden_identity_alias(graph: &Graph, selected: &BTreeSet<&str>) -> Result<()>
 pub fn project_existing_root_registry(
     input: &ExistingRootRegistryInput<'_>,
 ) -> Result<ExistingRootRegistryProjection> {
+    project_existing_root_registry_with_option_stores(input, None)
+}
+
+pub fn project_existing_root_registry_with_option_stores(
+    input: &ExistingRootRegistryInput<'_>,
+    store_inputs: Option<&super::FunctionalOptionStoreInputs<'_>>,
+) -> Result<ExistingRootRegistryProjection> {
     let previous = Graph::bind(input.before, input.profile)?;
     let effective = Graph::bind(input.effective, input.profile)?;
     ensure!(
@@ -948,17 +958,21 @@ pub fn project_existing_root_registry(
     let registry = inflate_complete_row(input.registry)?;
     let main = si::parse(&registry)?;
     let mut removals = Vec::new();
+    let mut option_locations = BTreeSet::new();
+    let mut removed_options = BTreeSet::new();
     for member in before
         .iter()
         .filter(|member| removed.contains(member.uuid.as_str()))
     {
-        ensure!(
-            kind_of_class(&member.class) != Some(super::functional_options::KIND),
-            "FunctionalOption membership removal requires its own store/cache transition"
-        );
         owner_absent(&new_stored, &new_versions, &member.uuid)?;
         let (leaf, change) =
             verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
+        if change.kind == super::functional_options::KIND {
+            option_locations.insert(super::functional_options::location_id(&parse_row_strict(
+                &inflate_complete_row(old_stored[&member.uuid])?,
+            )?)?);
+            removed_options.insert(uuid::Uuid::parse_str(&member.uuid)?);
+        }
         let index = main
             .index_of(&member.uuid)
             .context("removed leaf missing from active registry")?;
@@ -983,13 +997,14 @@ pub fn project_existing_root_registry(
         .iter()
         .filter(|member| added.contains(member.uuid.as_str()))
     {
-        ensure!(
-            kind_of_class(&member.class) != Some(super::functional_options::KIND),
-            "FunctionalOption membership addition requires its own store/cache transition"
-        );
         owner_absent(&old_stored, &old_versions, &member.uuid)?;
         let (leaf, change) =
             verify_leaf(&effective, &new_stored, &new_versions, member, &new_roles)?;
+        if change.kind == super::functional_options::KIND {
+            option_locations.insert(super::functional_options::location_id(&parse_row_strict(
+                &inflate_complete_row(new_stored[&member.uuid])?,
+            )?)?);
+        }
         additions.push(leaf);
         changes.push(change);
     }
@@ -1018,12 +1033,14 @@ pub fn project_existing_root_registry(
             };
             ensure!(
                 descriptor_changed && !body_changed,
-                "FunctionalOption must change its retained Content descriptor only"
+                "FunctionalOption must change its retained descriptor only"
             );
-            super::functional_options::require_content_only(
-                &stored_tree(&old_stored)?,
-                &stored_tree(&new_stored)?,
-            )?;
+            let prior = stored_tree(&old_stored)?;
+            let next = stored_tree(&new_stored)?;
+            if super::functional_options::require_retained_fields_only(&prior, &next)? {
+                option_locations.insert(super::functional_options::location_id(&prior)?);
+                option_locations.insert(super::functional_options::location_id(&next)?);
+            }
         }
         if old_change.kind == super::scheduled_jobs::KIND {
             let stored_tree = |inventory: &BTreeMap<String, &Vec<u8>>| -> Result<_> {
@@ -1093,7 +1110,35 @@ pub fn project_existing_root_registry(
     };
     let functional_option_changed = modifications
         .iter()
-        .any(|change| change.before.kind == super::functional_options::KIND);
+        .any(|change| change.before.kind == super::functional_options::KIND)
+        || !option_locations.is_empty();
+    if !removed_options.is_empty() {
+        for id in effective.descriptor_ids() {
+            let tree = parse_row_strict(&inflate_complete_row(new_stored.get(id).context(
+                "effective descriptor missing during FunctionalOption reference census",
+            )?)?)?;
+            ensure!(
+                uuid_atoms(&tree)
+                    .iter()
+                    .all(|uuid| !removed_options.contains(uuid)),
+                "effective descriptor still refers to a removed FunctionalOption"
+            );
+        }
+    }
+    let functional_option_stores = if option_locations.is_empty() {
+        Vec::new()
+    } else {
+        super::functional_option_stores::plan(
+            &previous,
+            &effective,
+            &old_stored,
+            &new_stored,
+            &option_locations,
+            store_inputs.context(
+                "FunctionalOption membership/Location requires a complete logical store proof",
+            )?,
+        )?
+    };
     let has_functional_options = before
         .iter()
         .any(|member| kind_of_class(&member.class) == Some(super::functional_options::KIND));
@@ -1190,6 +1235,7 @@ pub fn project_existing_root_registry(
         removed: removals,
         modified: modifications,
         scheduled_jobs,
+        functional_option_stores,
         dependency_free_property_ids,
         registration_free_node_ids: super::exchange_plans::registration_free_nodes(
             &previous,

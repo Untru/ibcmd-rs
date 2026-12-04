@@ -339,6 +339,22 @@ impl PhysicalContext {
         } else {
             None
         };
+        let option_stores = crate::portable::FunctionalOptionStoreCensus::read(
+            source,
+            self.profile.into(),
+            |table| {
+                let renderer = super::Renderer::new(physical::identifier_bound(connection)?)?;
+                ensure!(
+                    self.inventory
+                        .iter()
+                        .filter(|name| name.eq_ignore_ascii_case(&table.name))
+                        .count()
+                        == 1,
+                    "PostgreSQL FunctionalOption store relation is absent or ambiguous"
+                );
+                physical::verify_created_definition(connection, table, &renderer)
+            },
+        )?;
         let empty_registration = if config_registration_absent {
             None
         } else {
@@ -351,6 +367,7 @@ impl PhysicalContext {
                 self.inventory.iter().map(String::as_str),
             )?)
             .with_scheduled_jobs(jobs)
+            .with_functional_option_stores(option_stores)
             .with_structural_facts(source, facts)
     }
 }

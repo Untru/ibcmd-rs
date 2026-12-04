@@ -52,6 +52,7 @@ pub(super) struct BoundRegistryEdit {
     pub(super) header_changes: usize,
     pub(super) guard: String,
     pub(super) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+    functional_option_stores: Vec<ibcmd_restructure::schema::PhysicalTable>,
     property_gate_reasons: Option<super::check_gate::RegistryReasonProof>,
     pub(super) distributed_registration_bound: bool,
     pub(super) retained_registration: Option<super::empty_registration::BoundTransition>,
@@ -606,6 +607,54 @@ fn append_role_security_guard(guard: &mut String) {
     }
 }
 
+fn functional_option_store_assertions(
+    definitions: &[ibcmd_restructure::schema::PhysicalTable],
+    locked: bool,
+) -> Result<String> {
+    let mut sql = String::new();
+    if definitions.is_empty() {
+        return Ok(sql);
+    }
+    if locked {
+        sql.push_str("DECLARE @ibcmd817_fo_scope_touch int;\n");
+    }
+    for table in definitions {
+        super::first::identifier(&table.name)?;
+        for column in &table.columns {
+            super::first::identifier(&column.name)?;
+        }
+        for index in &table.indexes {
+            super::first::identifier(&index.name)?;
+            for column in &index.columns {
+                super::first::identifier(column)?;
+            }
+        }
+        if let Some(key) = &table.inline_pk {
+            super::first::identifier(key)?;
+        }
+        let object = format!("OBJECT_ID(N'dbo.{}',N'U')", quote_string(&table.name));
+        writeln!(
+            sql,
+            "IF {object} IS NULL OR (SELECT COUNT_BIG(*) FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE LOWER(s.name COLLATE Latin1_General_100_BIN2)=N'dbo' AND LOWER(t.name COLLATE Latin1_General_100_BIN2)=N'{}')<>1 THROW 57316,'FunctionalOption store relation missing or ambiguous',1;",
+            quote_string(&table.name.to_ascii_lowercase())
+        )?;
+        if locked {
+            writeln!(
+                sql,
+                "SELECT TOP(1) @ibcmd817_fo_scope_touch=NULL FROM dbo.{} WITH(TABLOCKX,HOLDLOCK);",
+                quote_ident(&table.name)?
+            )?;
+        }
+        let mismatch = super::empty_registration::definition_predicate("", &table.name, table);
+        writeln!(
+            sql,
+            "IF {mismatch} OR EXISTS (SELECT 1 FROM sys.columns WHERE object_id={object} AND is_computed=1) OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id={object} AND (has_filter=1 OR is_disabled=1 OR is_hypothetical=1)) OR EXISTS (SELECT 1 FROM sys.index_columns WHERE object_id={object} AND is_included_column=1) THROW 57316,'FunctionalOption physical store definition differs',1;"
+        )?;
+        ibcmd_restructure::extension::assert_structure(&mut sql, table, "");
+    }
+    Ok(sql)
+}
+
 pub(super) fn plan(
     client: &dyn SqlClient,
     database: &str,
@@ -675,6 +724,17 @@ pub(super) fn plan(
         })?
         .require_empty()?;
         append_role_security_guard(&mut proof.guard);
+    }
+    if let Some(proof) = bound
+        .as_ref()
+        .filter(|proof| !proof.functional_option_stores.is_empty())
+    {
+        let assertion = functional_option_store_assertions(&proof.functional_option_stores, false)?;
+        let read = format!("USE {db};{assertion}SELECT CAST(1 AS bigint);");
+        ensure!(
+            super::scalar_i64(client, &read)? == 1,
+            "SQL Server FunctionalOption store definition is not proven"
+        );
     }
     Ok(bound)
 }
@@ -805,6 +865,9 @@ fn bind_with_registration(
     let resource_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.resource_lifecycle);
+    let functional_option_lifecycle = optional_leaf
+        .as_ref()
+        .is_some_and(|leaf| leaf.functional_option_lifecycle);
     let mut property_gate_reasons = None;
     let proof = if let Some(proof) = job_proof {
         Some(proof)
@@ -1045,6 +1108,7 @@ fn bind_with_registration(
             // This early route is reached only after the ScheduledJob
             // proof was absent; it owns no runtime publication plan.
             scheduled_jobs: None,
+            functional_option_stores: Vec::new(),
             property_gate_reasons: None,
             distributed_registration_bound: distributed_empty.is_some(),
             retained_registration,
@@ -1109,6 +1173,7 @@ fn bind_with_registration(
             header_changes: proof.changed_templates.len(),
             guard,
             scheduled_jobs: None,
+            functional_option_stores: Vec::new(),
             property_gate_reasons: None,
             distributed_registration_bound: distributed_empty.is_some(),
             retained_registration,
@@ -1182,6 +1247,16 @@ fn bind_with_registration(
             ));
         }
     }
+    if functional_option_lifecycle {
+        for change in &proof.registry.added {
+            if change.kind == ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND {
+                new_leaf_kinds.insert(
+                    change.uuid.clone(),
+                    ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND,
+                );
+            }
+        }
+    }
     if role_lifecycle || resource_lifecycle {
         for change in &proof.registry.added {
             if let Some((suffix, has_body)) = change.service.optional_body() {
@@ -1220,6 +1295,11 @@ fn bind_with_registration(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut guard = mssql::guard_sql(source)?;
+    let functional_option_stores = proof.registry.functional_option_stores.clone();
+    guard.push_str(&functional_option_store_assertions(
+        &functional_option_stores,
+        true,
+    )?);
     append_retained_scope_guard(&mut guard, !retained_form_body, distributed_empty);
     let retained_registration = distributed_empty
         .map(|bound| bound.transition(source, &removed_rows, &proof.registry.registry.bytes))
@@ -1253,6 +1333,7 @@ fn bind_with_registration(
         header_changes,
         guard,
         scheduled_jobs,
+        functional_option_stores,
         property_gate_reasons,
         distributed_registration_bound: distributed_empty.is_some(),
         retained_registration,
@@ -3453,6 +3534,376 @@ mod tests {
     #[test]
     fn common_form_lifecycle_binds_sql_and_shared_postgres_publication() {
         resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Form);
+    }
+
+    /// A closed, compact physical-store graph. Its Boolean resource is a
+    /// generated public fixture with the unrelated command removed.
+    fn functional_option_store_stage(
+        profile: BootstrapProfile,
+        location: Option<&str>,
+    ) -> BTreeMap<String, Vec<u8>> {
+        functional_option_store_stage_variant(profile, location, true, false, false)
+    }
+
+    fn functional_option_store_stage_variant(
+        profile: BootstrapProfile,
+        location: Option<&str>,
+        resource_boolean: bool,
+        reference_option: bool,
+        secondary: bool,
+    ) -> BTreeMap<String, Vec<u8>> {
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let anchor = PathBuf::from("existing-fo-store");
+        let root_xml = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace(
+            "</ChildObjects>",
+            &format!("<Catalog>CovTemplate</Catalog><Constant>CovFlag</Constant><InformationRegister>CovNetworkOptions</InformationRegister>{}{}{}</ChildObjects>", if location.is_some() { "<FunctionalOption>CovTemplate_FO</FunctionalOption>" } else { "" }, if secondary { "<FunctionalOption>CovPrivilegedGetMode_false_FO</FunctionalOption>" } else { "" }, if reference_option { "<FunctionalOptionsParameter>CovTemplate</FunctionalOptionsParameter>" } else { "" }),
+        );
+        let mut files = vec![(
+            anchor.join("Configuration.xml"),
+            Arc::new(root_xml.clone().into_bytes()),
+        )];
+        for (path, source) in [
+            ("Languages/Русский.xml", &scaffold),
+            ("Catalogs/CovTemplate.xml", &public),
+            ("Constants/CovFlag.xml", &public),
+        ] {
+            files.push((
+                anchor.join(path),
+                Arc::new(fs::read(source.join(path)).unwrap()),
+            ));
+        }
+        let register = "InformationRegisters/CovNetworkOptions.xml";
+        let mut xml = fs::read_to_string(public.join(register)).unwrap();
+        let command = xml.find("<Command uuid=").unwrap();
+        let end = command + xml[command..].find("</Command>").unwrap() + "</Command>".len();
+        xml.replace_range(command..end, "");
+        if !resource_boolean {
+            assert_eq!(xml.matches("<v8:Type>xs:boolean</v8:Type>").count(), 1);
+            xml=xml.replace("<v8:Type>xs:boolean</v8:Type>","<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>");
+        }
+        files.push((anchor.join(register), Arc::new(xml.into_bytes())));
+        let option_path = "FunctionalOptions/CovTemplate_FO.xml";
+        let option_xml = fs::read_to_string(public.join(option_path)).unwrap();
+        if reference_option {
+            let option_id =
+                ibcmd_metadata_blob::parse_simple_metadata_xml_properties(option_xml.as_bytes())
+                    .unwrap()
+                    .uuid;
+            let path = "FunctionalOptionsParameters/CovTemplate.xml";
+            let xml = fs::read_to_string(public.join(path)).unwrap();
+            assert_eq!(xml.matches("Document.CovRecorder").count(), 1);
+            // Retain the same stored typed reference even after its option
+            // is absent from the effective source name index.
+            let xml = xml.replace("Document.CovRecorder", &option_id);
+            files.push((anchor.join(path), Arc::new(xml.into_bytes())));
+        }
+        if let Some(location) = location {
+            let path = option_path;
+            let source = option_xml;
+            assert_eq!(
+                source
+                    .matches("<Location>Constant.CovFlag</Location>")
+                    .count(),
+                1
+            );
+            let xml = source
+                .replace(
+                    "<Location>Constant.CovFlag</Location>",
+                    &format!("<Location>{location}</Location>"),
+                )
+                .replace(
+                    "<Content/>",
+                    "<Content><xr:Object>Catalog.CovTemplate</xr:Object></Content>",
+                );
+            files.push((anchor.join(path), Arc::new(xml.into_bytes())));
+        }
+        if secondary {
+            let path = "FunctionalOptions/CovPrivilegedGetMode_false_FO.xml";
+            let xml = fs::read_to_string(public.join(path)).unwrap();
+            assert_eq!(xml.matches("<Content/>").count(), 1);
+            files.push((
+                anchor.join(path),
+                Arc::new(
+                    xml.replace(
+                        "<Content/>",
+                        "<Content><xr:Object>Catalog.CovTemplate</xr:Object></Content>",
+                    )
+                    .into_bytes(),
+                ),
+            ));
+        }
+        let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        let facts = root::configuration_facts(root_xml.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        for entry in compiler.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                    .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        packed
+    }
+
+    #[test]
+    fn functional_option_membership_and_location_bind_existing_boolean_store_definitions() {
+        let constant = Some("Constant.CovFlag");
+        let register = Some("InformationRegister.CovNetworkOptions.Resource.Enabled");
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (prior, next) in [
+                (None, constant),
+                (None, register),
+                (constant, register),
+                (register, constant),
+                (constant, None),
+                (register, None),
+            ] {
+                let old = functional_option_store_stage(profile, prior);
+                let new = functional_option_store_stage(profile, next);
+                let expected = first_packed(profile, new.clone());
+                let (mut source, added, removed) = transition_packed(profile, old, new);
+                let proof = crate::portable::project_root_registry_stage(&source, profile)
+                    .unwrap_or_else(|err| panic!("{profile:?} {prior:?}->{next:?}: {err:#}"));
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(proof.removed_rows, removed);
+                use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
+                let cache = |source: &ConfigurationSnapshot| {
+                    logical_stored_row("Params", &source.params, CACHE_CF8B5E0F)
+                        .unwrap()
+                        .unwrap()
+                };
+                let projected = proof
+                    .functional_option_cache
+                    .map_or_else(|| cache(&source), |row| row.bytes);
+                assert_eq!(
+                    inflate_complete_row(&projected).unwrap(),
+                    inflate_complete_row(&cache(&expected)).unwrap()
+                );
+                assert_eq!(source.published_schema, expected.published_schema);
+                assert_eq!(
+                    proof.registry.functional_option_stores.len(),
+                    if prior.is_some() && next.is_some() {
+                        2
+                    } else {
+                        1
+                    }
+                );
+                let rows = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = rows
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &rows, &active).unwrap(),
+                    "FunctionalOption store scope did not select MSSQL route"
+                );
+                let sql = bind(&source, profile, &rows, &active)
+                    .unwrap()
+                    .context("FunctionalOption store has no SQL proof")
+                    .unwrap();
+                for table in &proof.registry.functional_option_stores {
+                    assert!(sql.guard.contains(&format!(
+                        "FROM dbo.[{}] WITH(TABLOCKX,HOLDLOCK)",
+                        table.name
+                    )));
+                }
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic retained FO store definitions".to_owned();
+                let facts = crate::portable::StructuralFacts::verified(
+                    &source,
+                    binding.clone(),
+                    BTreeSet::new(),
+                    crate::restructure::extensions::ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context =
+                    crate::portable::ChangeContext::verified(&source, binding, profile, false)
+                        .unwrap()
+                        .with_structural_facts(&source, facts)
+                        .unwrap();
+                assert!(crate::portable::plan_change(&source, &context, &stamp).is_err());
+                assert!(
+                    crate::portable::FunctionalOptionStoreCensus::read(
+                        &source,
+                        profile,
+                        |_| anyhow::bail!("missing or drifted physical store")
+                    )
+                    .is_err()
+                );
+                let mut observed = Vec::new();
+                let census = crate::portable::FunctionalOptionStoreCensus::read(
+                    &source,
+                    profile,
+                    |definition| {
+                        observed.push(definition.clone());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(observed, proof.registry.functional_option_stores);
+                let context = context.with_functional_option_stores(census);
+                let plan = crate::portable::plan_change(&source, &context, &stamp)
+                    .unwrap_or_else(|err| panic!("{profile:?} {prior:?}->{next:?}: {err:#}"));
+                assert!(plan.created_tables().is_empty() && plan.output().staged.is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(
+                    inflate_complete_row(&cache(plan.output())).unwrap(),
+                    inflate_complete_row(&cache(&expected)).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn functional_option_store_lifecycle_refuses_nonboolean_alias_or_stale_option_reference() {
+        let constant = Some("Constant.CovFlag");
+        let register = Some("InformationRegister.CovNetworkOptions.Resource.Enabled");
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            // A valid declared but non-Boolean resource is not a Boolean
+            // option store; its existing field may not be coerced or reset.
+            let (source, _, _) = transition_packed(
+                profile,
+                functional_option_store_stage_variant(profile, None, false, false, false),
+                functional_option_store_stage_variant(profile, register, false, false, false),
+            );
+            let error = crate::portable::project_root_registry_stage(&source, profile).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not a Boolean store"),
+                "{error:#}"
+            );
+
+            let (source, _, _) = transition_packed(
+                profile,
+                functional_option_store_stage(profile, None),
+                functional_option_store_stage(profile, Some("Catalog.CovTemplate")),
+            );
+            let error = crate::portable::project_root_registry_stage(&source, profile).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not a Constant or InformationRegister resource"),
+                "{error:#}"
+            );
+
+            // A physical alias must not resolve by first-match DBNames
+            // lookup, even when both entries describe the same number.
+            let (mut source, _, _) = transition_packed(
+                profile,
+                functional_option_store_stage(profile, None),
+                functional_option_store_stage(profile, constant),
+            );
+            let row = source
+                .params
+                .iter_mut()
+                .find(|row| {
+                    row.name
+                        .eq_ignore_ascii_case(ibcmd_restructure::service_cache::DB_NAMES)
+                })
+                .unwrap();
+            let mut names = ibcmd_restructure::names::DbNames::parse_row(&row.bytes).unwrap();
+            let entry = names
+                .entries
+                .iter()
+                .find(|entry| entry.kind == ibcmd_restructure::service_cache::CONSTANT_TABLE_KIND)
+                .unwrap()
+                .clone();
+            names.entries.push(entry);
+            row.bytes = names.to_row().unwrap();
+            row.data_size = row.bytes.len() as u64;
+            let error = crate::portable::project_root_registry_stage(&source, profile).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("allocation is missing or ambiguous"),
+                "{error:#}"
+            );
+
+            // An unresolved effective typed UUID cannot survive removal
+            // just because its reference was absent from the inverse map.
+            let (source, _, _) = transition_packed(
+                profile,
+                functional_option_store_stage_variant(profile, constant, true, true, false),
+                functional_option_store_stage_variant(profile, None, true, true, false),
+            );
+            let error = crate::portable::project_root_registry_stage(&source, profile).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("still refers to a removed FunctionalOption"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn functional_option_membership_keeps_other_options_in_complete_inverse_map() {
+        use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
+        let location = Some("Constant.CovFlag");
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (prior, next) in [(None, location), (location, None)] {
+                let before =
+                    functional_option_store_stage_variant(profile, prior, true, false, true);
+                let after = functional_option_store_stage_variant(profile, next, true, false, true);
+                let expected = first_packed(profile, after.clone());
+                let (source, _, _) = transition_packed(profile, before, after);
+                let proof = crate::portable::project_root_registry_stage(&source, profile).unwrap();
+                assert_eq!(proof.registry.functional_option_stores.len(), 1);
+                let projected = proof
+                    .functional_option_cache
+                    .expect("membership must change complete inverse map");
+                let actual_expected =
+                    logical_stored_row("Params", &expected.params, CACHE_CF8B5E0F)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    inflate_complete_row(&projected.bytes).unwrap(),
+                    inflate_complete_row(&actual_expected).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

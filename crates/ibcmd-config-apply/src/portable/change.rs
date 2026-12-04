@@ -35,6 +35,7 @@ pub struct ChangeContext {
     mobile_generation: Uuid,
     structural_facts: Option<super::StructuralFacts>,
     scheduled_jobs: Option<super::scheduled_jobs::Census>,
+    functional_option_stores: Option<super::FunctionalOptionStoreCensus>,
 }
 
 impl ChangeContext {
@@ -57,6 +58,7 @@ impl ChangeContext {
             mobile_generation: Uuid::new_v4(),
             structural_facts: None,
             scheduled_jobs: None,
+            functional_option_stores: None,
         })
     }
     pub(crate) fn with_name_allocation(mut self, name_allocation: NameAllocation) -> Self {
@@ -95,6 +97,13 @@ impl ChangeContext {
         census: Option<super::scheduled_jobs::Census>,
     ) -> Self {
         self.scheduled_jobs = census;
+        self
+    }
+    pub(crate) fn with_functional_option_stores(
+        mut self,
+        census: Option<super::FunctionalOptionStoreCensus>,
+    ) -> Self {
+        self.functional_option_stores = census;
         self
     }
     pub(crate) fn with_structural_facts(
@@ -189,6 +198,15 @@ pub fn plan_change(
     let role_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.role_lifecycle);
+    if let Some(leaf) = &optional_leaf
+        && !leaf.proof.registry.functional_option_stores.is_empty()
+    {
+        context
+            .functional_option_stores
+            .as_ref()
+            .context("FunctionalOption membership/Location lacks a held physical store census")?
+            .require(source, &leaf.proof.registry.functional_option_stores)?;
+    }
     if optional_leaf.is_some() {
         display = None;
     }

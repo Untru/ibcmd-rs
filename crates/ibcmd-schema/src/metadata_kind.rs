@@ -27,6 +27,7 @@ pub const DOCUMENT_NUMERATOR_KIND: &str = "DocumentNumerator";
 pub const SESSION_PARAMETER_TYPE_PROPERTY_PATH: &[&str] = &["Properties", "Type"];
 pub const DOCUMENT_NUMERATOR_NUMBER_LENGTH_PROPERTY_PATH: &[&str] = &["Properties", "NumberLength"];
 pub const CONSTANT_KIND: &str = "Constant";
+pub const DEFINED_TYPE_KIND: &str = "DefinedType";
 pub const CONSTANT_CLASS: &str = "0195e80c-b157-11d4-9435-004095e12fc7";
 pub const FUNCTIONAL_OPTION_KIND: &str = "FunctionalOption";
 pub const ENUM_KIND: &str = "Enum";

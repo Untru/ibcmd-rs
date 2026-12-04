@@ -260,6 +260,273 @@ fn retained_functional_option_content_compiles_and_applies_exactly_both_profiles
     }
 }
 
+#[test]
+fn functional_option_membership_and_location_preserve_populated_boolean_stores() {
+    use ibcmd_filedb::{Cell, FieldKind, FileDb, Mutation, Row, open_for_write};
+    use ibcmd_restructure::service_cache::{CACHE_CF8B5E0F, DB_NAMES};
+    const OPTION: &str = "FunctionalOptions/CovTemplate_FO.xml";
+    const REGISTER: &str = "InformationRegisters/CovNetworkOptions.xml";
+    let copy_tree = |from: &Path, to: &Path| {
+        for (rel, bytes) in files(from) {
+            let path = to.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    for (profile, scaffold) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("fo-stores");
+        let source = dir.join("source");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        for (path, base) in [
+            ("Configuration.xml", fixtures().join(scaffold)),
+            ("Languages/Русский.xml", fixtures().join(scaffold)),
+            ("Catalogs/CovTemplate.xml", public.clone()),
+            ("Constants/CovFlag.xml", public.clone()),
+            (REGISTER, public.clone()),
+        ] {
+            let dest = source.join(path);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(base.join(path), dest).unwrap();
+        }
+        let register = source.join(REGISTER);
+        let mut xml = fs::read_to_string(&register).unwrap();
+        let command = xml.find("<Command uuid=").unwrap();
+        let end = command + xml[command..].find("</Command>").unwrap() + "</Command>".len();
+        xml.replace_range(command..end, "");
+        fs::write(register, xml).unwrap();
+        let root = source.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        fs::write(root,xml.replacen("</ChildObjects>","<Constant>CovFlag</Constant><Catalog>CovTemplate</Catalog><InformationRegister>CovNetworkOptions</InformationRegister></ChildObjects>",1)).unwrap();
+        let db = dir.join("db");
+        fs::create_dir_all(&db).unwrap();
+        let platform = format!("--platform={profile}");
+        let config = |target: &Path, verb: &str, args: &[std::ffi::OsString]| {
+            let mut cmd = vec![
+                "infobase".into(),
+                "config".into(),
+                verb.into(),
+                db_path(target),
+                platform.clone().into(),
+            ];
+            cmd.extend_from_slice(args);
+            run_without_platform(&cmd)
+        };
+        let apply = |target: &Path| {
+            config(
+                target,
+                "apply",
+                &["--dynamic=disable".into(), "--force".into()],
+            )
+        };
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform.clone().into(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+        ]));
+        ok(&config(&db, "import", &[source.into_os_string()]));
+        ok(&apply(&db));
+
+        // Populate each existing Boolean store through the test-only held
+        // File writer. The Location migration changes no application value.
+        let mut image = FileDb::open(&db).unwrap();
+        let numbered = |prefix: &str| {
+            image
+                .tables()
+                .filter(|table| {
+                    table
+                        .name
+                        .to_ascii_lowercase()
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| {
+                            !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let constants = numbered("_const");
+        let [constant] = constants.as_slice() else {
+            panic!("one Boolean Constant expected")
+        };
+        let registers = numbered("_inforg");
+        let [register] = registers.as_slice() else {
+            panic!("one independent register expected")
+        };
+        let mut constant_rows = image.rows(&constant.name).unwrap();
+        assert_eq!(constant_rows.len(), 1);
+        let positions = constant
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.kind == FieldKind::Bool)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let [position] = positions.as_slice() else {
+            panic!("one Boolean value field expected")
+        };
+        constant_rows[0][*position] = Cell::Bool(true);
+        let register_rows = [("probe-one", false), ("probe-two", true)]
+            .into_iter()
+            .map(|(dimension, value)| {
+                register
+                    .fields
+                    .iter()
+                    .map(|field| match field.kind {
+                        FieldKind::Bool => Cell::Bool(value),
+                        FieldKind::VarString | FieldKind::FixedString => {
+                            Cell::String(dimension.into())
+                        }
+                        _ => panic!("unexpected clean-room register field {field:?}"),
+                    })
+                    .collect::<Row>()
+            })
+            .collect::<Vec<_>>();
+        drop(image);
+        let held = open_for_write(&db).unwrap();
+        let snapshot = held.snapshot().unwrap();
+        held.mutate_at_snapshot(
+            &snapshot,
+            &[
+                Mutation::Rows {
+                    table: &constant.name,
+                    rows: &constant_rows,
+                },
+                Mutation::Rows {
+                    table: &register.name,
+                    rows: &register_rows,
+                },
+            ],
+        )
+        .unwrap();
+        let check_rows = || {
+            let mut image = FileDb::open(&db).unwrap();
+            for (expected, rows) in [(constant, &constant_rows), (register, &register_rows)] {
+                let actual = image
+                    .tables()
+                    .find(|table| table.name == expected.name)
+                    .unwrap();
+                assert_eq!(actual.fields, expected.fields);
+                assert_eq!(actual.indexes, expected.indexes);
+                let values = image.rows(&expected.name).unwrap();
+                assert_eq!(values.len(), rows.len());
+                assert!(rows.iter().all(|row| values.contains(row)));
+                assert_eq!(
+                    image.verify_table_indexes(&expected.name).unwrap(),
+                    rows.len()
+                );
+            }
+        };
+        let cache = |name: &str| {
+            let mut image = FileDb::open(&db).unwrap();
+            let mut parts = image
+                .config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.file_name.eq_ignore_ascii_case(name))
+                .collect::<Vec<_>>();
+            parts.sort_by_key(|row| row.part_no);
+            parts
+                .into_iter()
+                .flat_map(|row| row.binary)
+                .collect::<Vec<_>>()
+        };
+        check_rows();
+        let prior_names = cache(DB_NAMES);
+        let prior_cache = cache(CACHE_CF8B5E0F);
+        let baseline = dir.join("baseline");
+        ok(&config(&db, "export", &[baseline.clone().into_os_string()]));
+        let add = dir.join("add");
+        copy_tree(&baseline, &add);
+        let root = add.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        let marker = "\t\t\t<Constant>CovFlag</Constant>";
+        assert_eq!(xml.matches(marker).count(), 1);
+        fs::write(
+            root,
+            xml.replacen(
+                marker,
+                &format!("\t\t\t<FunctionalOption>CovTemplate_FO</FunctionalOption>\r\n{marker}"),
+                1,
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(add.join("FunctionalOptions")).unwrap();
+        let xml = fs::read_to_string(public.join(OPTION)).unwrap();
+        assert_eq!(xml.matches("<Content/>").count(), 1);
+        fs::write(add.join(OPTION),xml.replacen("<Content/>","<Content>\r\n\t\t\t\t<xr:Object>Catalog.CovTemplate</xr:Object>\r\n\t\t\t</Content>",1)).unwrap();
+        ok(&config(&db, "import", &[add.clone().into_os_string()]));
+        ok(&apply(&db));
+        check_rows();
+        assert_eq!(cache(DB_NAMES), prior_names);
+        assert_ne!(cache(CACHE_CF8B5E0F), prior_cache);
+        let out = dir.join("added");
+        ok(&config(&db, "export", &[out.clone().into_os_string()]));
+        assert_same_tree(&add, &out, &["ConfigDumpInfo.xml"]);
+        let moved = dir.join("moved");
+        copy_tree(&out, &moved);
+        let path = moved.join(OPTION);
+        let xml = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            xml.matches("<Location>Constant.CovFlag</Location>").count(),
+            1
+        );
+        let xml=xml.replace("<Location>Constant.CovFlag</Location>","<Location>InformationRegister.CovNetworkOptions.Resource.Enabled</Location>").replace("<xr:Object>Catalog.CovTemplate</xr:Object>","<xr:Object>Catalog.CovTemplate</xr:Object>\r\n\t\t\t\t<xr:Object>Constant.CovFlag</xr:Object>");
+        fs::write(path, xml).unwrap();
+        ok(&config(&db, "import", &[moved.clone().into_os_string()]));
+        ok(&apply(&db));
+        check_rows();
+        assert_eq!(cache(DB_NAMES), prior_names);
+        let moved_out = dir.join("moved-out");
+        ok(&config(
+            &db,
+            "export",
+            &[moved_out.clone().into_os_string()],
+        ));
+        assert_same_tree(&moved, &moved_out, &["ConfigDumpInfo.xml"]);
+
+        let wrong = dir.join("wrong");
+        copy_tree(&moved_out, &wrong);
+        let path = wrong.join(OPTION);
+        let xml = fs::read_to_string(&path).unwrap();
+        fs::write(
+            path,
+            xml.replace(
+                "InformationRegister.CovNetworkOptions.Resource.Enabled",
+                "InformationRegister.CovNetworkOptions.Dimension.CovDimension",
+            ),
+        )
+        .unwrap();
+        let wrong_db = dir.join("wrong-db");
+        fs::create_dir_all(&wrong_db).unwrap();
+        fs::copy(db.join("1Cv8.1CD"), wrong_db.join("1Cv8.1CD")).unwrap();
+        ok(&config(&wrong_db, "import", &[wrong.into_os_string()]));
+        let preimage = fs::read(wrong_db.join("1Cv8.1CD")).unwrap();
+        assert!(!apply(&wrong_db).status.success());
+        assert_eq!(fs::read(wrong_db.join("1Cv8.1CD")).unwrap(), preimage);
+
+        ok(&config(&db, "import", &[baseline.clone().into_os_string()]));
+        ok(&apply(&db));
+        check_rows();
+        assert_eq!(cache(DB_NAMES), prior_names);
+        assert_eq!(cache(CACHE_CF8B5E0F), prior_cache);
+        let restored = dir.join("restored");
+        ok(&config(&db, "export", &[restored.clone().into_os_string()]));
+        assert_same_tree(&baseline, &restored, &["ConfigDumpInfo.xml"]);
+        let preimage = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply(&db));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), preimage);
+    }
+}
+
 const TEXT_TEMPLATE: &str = "CovTemplateType_TextDocument";
 const TEXT_TEMPLATE_KEY: &str = "2f220d26-f128-5873-b80d-1504b1f82d59.0";
 

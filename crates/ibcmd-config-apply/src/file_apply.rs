@@ -194,6 +194,31 @@ pub fn read_change_context(
         } else {
             None
         };
+    let option_stores = crate::portable::FunctionalOptionStoreCensus::read(
+        &source.configuration,
+        profile,
+        |table| {
+            let schema =
+                ibcmd_restructure::schema::DbSchema::parse(&source.configuration.published_schema)?;
+            let expected = tables::definition(&schema, table)?;
+            let names = session
+                .tables()
+                .filter(|actual| actual.name.eq_ignore_ascii_case(&expected.name))
+                .map(|table| table.name.clone())
+                .collect::<Vec<_>>();
+            let [name] = names.as_slice() else {
+                anyhow::bail!("File FunctionalOption store relation is missing or ambiguous")
+            };
+            let actual = session
+                .table(name)
+                .context("File FunctionalOption store relation vanished")?;
+            ensure!(
+                actual.fields == expected.fields && actual.indexes == expected.indexes,
+                "File FunctionalOption store has a wrong physical definition"
+            );
+            Ok(())
+        },
+    )?;
     let empty_registration = if config_registration_absent {
         None
     } else {
@@ -209,6 +234,7 @@ pub fn read_change_context(
     .with_distributed_registration(empty_registration)
     .with_node_relations(node_relations)
     .with_scheduled_jobs(jobs)
+    .with_functional_option_stores(option_stores)
     .with_structural_facts(&source.configuration, facts)
 }
 

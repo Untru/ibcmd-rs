@@ -26,24 +26,58 @@ pub fn functional_option_content_changed(before: &[u8], after: &[u8]) -> Result<
     Ok(content(&prior)? != content(&next)?)
 }
 
-pub(super) fn require_content_only(before: &Brace, after: &Brace) -> Result<()> {
-    let next = content(after)?;
+fn location(tree: &Brace) -> Result<&Brace> {
+    tree.at(DescriptorLayout::LOCATION_PATH)
+        .context("FunctionalOption descriptor lacks its measured Location slot")
+}
+
+/// Routing only; the exact store and descriptor proofs remain mandatory.
+pub fn functional_option_transition_changes(before: &[u8], after: &[u8]) -> Result<(bool, bool)> {
+    let prior = parse_row_strict(before)?;
+    let next = parse_row_strict(after)?;
+    Ok((
+        content(&prior)? != content(&next)?,
+        location(&prior)? != location(&next)?,
+    ))
+}
+
+pub(super) fn require_retained_fields_only(before: &Brace, after: &Brace) -> Result<bool> {
+    let next_content = content(after)?;
+    let next_location = location(after)?;
+    let location_changed = location(before)? != next_location;
     ensure!(
-        content(before)? != next,
-        "FunctionalOption Content did not change"
+        content(before)? != next_content || location_changed,
+        "FunctionalOption Content or Location did not change"
     );
     let mut projected = before.clone();
-    *projected
+    let payload = projected
         .as_list_mut()
         .and_then(|row| row.get_mut(DescriptorLayout::PAYLOAD_SLOT))
         .and_then(Brace::as_list_mut)
-        .and_then(|payload| payload.get_mut(DescriptorLayout::CONTENT_SLOT))
-        .context("FunctionalOption Content path is incomplete")? = next.clone();
+        .context("FunctionalOption payload path is incomplete")?;
+    *payload
+        .get_mut(DescriptorLayout::CONTENT_SLOT)
+        .context("FunctionalOption Content path is incomplete")? = next_content.clone();
+    *payload
+        .get_mut(DescriptorLayout::LOCATION_SLOT)
+        .context("FunctionalOption Location path is incomplete")? = next_location.clone();
     ensure!(
         &projected == after,
-        "FunctionalOption also changes a non-Content field"
+        "FunctionalOption also changes a non-Content/Location field"
     );
-    Ok(())
+    Ok(location_changed)
+}
+
+pub(super) fn location_id(tree: &Brace) -> Result<String> {
+    let id = location(tree)?
+        .as_atom()
+        .context("FunctionalOption Location is not an identity")?;
+    let uuid = Uuid::parse_str(id)?;
+    ensure!(
+        !uuid.is_nil() && uuid.to_string() == id,
+        "FunctionalOption Location is invalid"
+    );
+    Ok(id.to_owned())
 }
 
 pub(super) struct FunctionalOption {

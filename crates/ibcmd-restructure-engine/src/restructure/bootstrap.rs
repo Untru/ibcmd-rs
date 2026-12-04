@@ -26,8 +26,12 @@ mod existing_style;
 mod external_sources;
 mod filter_criteria;
 mod forms;
+mod functional_option_stores;
 mod functional_options;
-pub use functional_options::functional_option_content_changed;
+pub use functional_option_stores::FunctionalOptionStoreInputs;
+pub use functional_options::{
+    functional_option_content_changed, functional_option_transition_changes,
+};
 mod generated_types;
 mod information_registers;
 mod nested_external_sources;
@@ -66,7 +70,7 @@ pub use existing_owned_templates::{
 pub use existing_root_registry::{
     ExistingRootRegistryInput, ExistingRootRegistryProjection, RootDefaultRoleChange,
     RootLeafChange, RootLeafModification, RootLeafService, optional_root_leaf_body_suffix,
-    project_existing_root_registry,
+    project_existing_root_registry, project_existing_root_registry_with_option_stores,
 };
 pub use nested_external_sources::existing_eds::{
     EdsOwnerState, ExistingEdsCacheInput, ExistingEdsCachePlan, project_existing_eds_fields,

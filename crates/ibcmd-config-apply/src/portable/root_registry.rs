@@ -13,9 +13,9 @@ use ibcmd_restructure::service_cache::{
     rows::{HELP_PROPS, REGISTRY, SYNONYMS},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
-    ServiceRow, is_registry_only_root_leaf_kind, optional_root_leaf_body_suffix,
-    project_existing_root_registry,
+    BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection,
+    FunctionalOptionStoreInputs, RootLeafService, ServiceRow, is_registry_only_root_leaf_kind,
+    optional_root_leaf_body_suffix, project_existing_root_registry_with_option_stores,
 };
 
 use super::check::Rows;
@@ -32,6 +32,52 @@ pub struct RootRegistryStageProjection {
     pub palette_version_changed: bool,
     /// Keep the measured staging protocol kinds separate from physical rows.
     pub deleted_entries: Vec<(String, DeletedEntryKind)>,
+}
+
+/// Held backend verification of exact existing Boolean-store definitions.
+/// The complete source fingerprint prevents using a census of another
+/// staged configuration or published allocation.
+#[derive(Clone, Debug)]
+pub(crate) struct FunctionalOptionStoreCensus {
+    source: [u8; 32],
+    definitions: Vec<ibcmd_restructure::schema::PhysicalTable>,
+}
+
+impl FunctionalOptionStoreCensus {
+    pub(crate) fn read(
+        source: &ConfigurationSnapshot,
+        profile: BootstrapProfile,
+        mut verify: impl FnMut(&ibcmd_restructure::schema::PhysicalTable) -> Result<()>,
+    ) -> Result<Option<Self>> {
+        if !functional_option_hints(source)?.1 {
+            return Ok(None);
+        }
+        let definitions = project_root_registry_stage(source, profile)?
+            .registry
+            .functional_option_stores;
+        if definitions.is_empty() {
+            return Ok(None);
+        }
+        for definition in &definitions {
+            verify(definition)?;
+        }
+        Ok(Some(Self {
+            source: source.fingerprint()?,
+            definitions,
+        }))
+    }
+
+    pub(super) fn require(
+        &self,
+        source: &ConfigurationSnapshot,
+        definitions: &[ibcmd_restructure::schema::PhysicalTable],
+    ) -> Result<()> {
+        ensure!(
+            self.source == source.fingerprint()? && self.definitions == definitions,
+            "FunctionalOption physical store census belongs to another publication snapshot"
+        );
+        Ok(())
+    }
 }
 
 /// The physical relation namespace of an allocated exchange-plan Node.
@@ -636,14 +682,36 @@ pub(crate) struct OptionalLeafLifecycle {
     pub(crate) functional_option_lifecycle: bool,
 }
 
-/// Source-bound routing only: a retained FunctionalOption Content row can
-/// change even though the generic checker regards its family as harmless.
+/// Source-bound routing only: a FunctionalOption row can change even though
+/// the generic checker regards its family as harmless. Keep the membership/
+/// Location hint separate so a Content-only edit does not rebuild a second
+/// full closed descriptor graph to acquire a physical store census.
 pub(crate) fn retained_functional_option_content_hint(
     source: &ConfigurationSnapshot,
 ) -> Result<bool> {
+    let (content, stores) = functional_option_hints(source)?;
+    Ok(content || stores)
+}
+
+fn functional_option_hints(source: &ConfigurationSnapshot) -> Result<(bool, bool)> {
+    if source.staged.is_empty() {
+        return Ok((false, false));
+    }
     let old = Rows::new(&source.active);
     let pending = Rows::new(&source.staged);
     let facts = super::help_props::configuration_facts(&old)?;
+    if pending.contains(&facts.uuid) || pending.contains(rows::ROOT) {
+        let next =
+            super::help_props::configuration_facts(&old.overlay(&pending, &BTreeSet::new()))?;
+        let members = |facts: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts| -> BTreeSet<String> {
+            facts.children.iter().filter(|(kind,_)| kind==FUNCTIONAL_OPTION_KIND).flat_map(|(_,ids)|ids.iter().cloned()).collect()
+        };
+        if members(&facts) != members(&next) {
+            return Ok((true, true));
+        }
+    }
+    let mut content = false;
+    let mut stores = false;
     for identity in facts
         .children
         .iter()
@@ -657,14 +725,14 @@ pub(crate) fn retained_functional_option_content_hint(
             let next = pending
                 .complete_content(identity)?
                 .context("staged FunctionalOption descriptor absent")?;
-            if ibcmd_restructure_engine::restructure::bootstrap::functional_option_content_changed(
+            let (changed_content, changed_location) = ibcmd_restructure_engine::restructure::bootstrap::functional_option_transition_changes(
                 &prior, &next,
-            )? {
-                return Ok(true);
-            }
+            )?;
+            content |= changed_content;
+            stores |= changed_location;
         }
     }
-    Ok(false)
+    Ok((content, stores))
 }
 
 fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
@@ -829,6 +897,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
             match &change.service {
                 RootLeafService::RegistryOnly => {}
                 RootLeafService::RoleSecurity { .. } => role_change = true,
+                RootLeafService::FunctionalOptionContent => functional_option_change = true,
                 RootLeafService::StyleResource { .. }
                 | RootLeafService::CommonTemplateResource { .. }
                 | RootLeafService::CommonPictureResource { .. }
@@ -1268,12 +1337,34 @@ pub fn project_root_registry_stage(
     let active_registry = params
         .stored(REGISTRY)
         .context("root registry service row absent")?;
-    let registry = project_existing_root_registry(&ExistingRootRegistryInput {
-        before: &before,
-        effective: &after,
-        registry: &active_registry,
-        profile,
-    })?;
+    let (dbnames, names_tables) = if functional_option_hints(source)?.1 {
+        (
+            params.stored(ibcmd_restructure::service_cache::DB_NAMES),
+            params.stored(ibcmd_restructure::service_cache::rows::NAMES_TABLES),
+        )
+    } else {
+        (None, None)
+    };
+    let stores =
+        dbnames
+            .as_deref()
+            .zip(names_tables.as_deref())
+            .map(
+                |(database_names, names_tables)| FunctionalOptionStoreInputs {
+                    schema: &source.published_schema,
+                    database_names,
+                    names_tables,
+                },
+            );
+    let registry = project_existing_root_registry_with_option_stores(
+        &ExistingRootRegistryInput {
+            before: &before,
+            effective: &after,
+            registry: &active_registry,
+            profile,
+        },
+        stores.as_ref(),
+    )?;
     let common_form_caches = if registry.has_common_form_cache_transition() {
         registry.plan_common_form_caches(
             &params
