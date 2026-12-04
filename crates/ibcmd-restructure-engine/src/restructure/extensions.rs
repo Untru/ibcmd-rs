@@ -189,6 +189,45 @@ fn tables_of(tables: &BTreeSet<String>, table: &str) -> Vec<String> {
 
 /// Refuses when the extensions stand in the way of changing `changed`.
 pub fn check(inputs: &ExtensionInputs, changed: &[ChangedObject<'_>]) -> Result<(), Refusal> {
+    check_adoptions(inputs, changed, |_, _| false)
+}
+
+/// A borrowed enum may keep its aliases while the main enum gains a tail.
+/// An extension table or an alias for an unknown or reordered value is refused.
+pub fn check_enum_append(
+    inputs: &ExtensionInputs,
+    object: ChangedObject<'_>,
+    old: &[(&str, &str)],
+    new: &[(&str, &str)],
+) -> Result<(), Refusal> {
+    let has_extension_table = !tables_of(&inputs.tables, object.table).is_empty();
+    check_adoptions(inputs, &[object], |object, adoption| {
+        let adopted = &adoption.object;
+        let base_id = adopted.extends.as_deref().unwrap_or(&adopted.uuid);
+        if has_extension_table || !base_id.eq_ignore_ascii_case(object.uuid) {
+            return false;
+        }
+        let Some(aliases) = &adopted.enum_aliases else {
+            return false;
+        };
+        let mut available = match adoption.image {
+            "active" => old.iter(),
+            "staged" => new.iter(),
+            _ => return false,
+        };
+        aliases.iter().all(|alias| {
+            available.any(|(uuid, name)| {
+                alias.base_uuid.eq_ignore_ascii_case(uuid) && alias.name == *name
+            })
+        })
+    })
+}
+
+fn check_adoptions(
+    inputs: &ExtensionInputs,
+    changed: &[ChangedObject<'_>],
+    permits: impl Fn(&ChangedObject<'_>, &Adoption) -> bool,
+) -> Result<(), Refusal> {
     if let Some(reason) = &inputs.schema_busy {
         return Err(Refusal::SchemaBusy {
             reason: reason.clone(),
@@ -206,7 +245,7 @@ pub fn check(inputs: &ExtensionInputs, changed: &[ChangedObject<'_>]) -> Result<
         let adoptions: Vec<Adoption> = inputs
             .adoptions
             .iter()
-            .filter(|adoption| adopts(adoption, object))
+            .filter(|adoption| adopts(adoption, object) && !permits(object, adoption))
             .cloned()
             .collect();
         if !adoptions.is_empty() {
@@ -418,6 +457,7 @@ mod tests {
                 uuid: uuid.to_owned(),
                 name: name.to_owned(),
                 extends: extends.map(str::to_owned),
+                enum_aliases: None,
             },
         }
     }
@@ -619,6 +659,7 @@ mod tests {
                     uuid: text(&entry["object"], "uuid"),
                     name: text(&entry["object"], "name"),
                     extends: entry["object"]["extends"].as_str().map(str::to_owned),
+                    enum_aliases: None,
                 },
             })
             .collect::<Vec<_>>();

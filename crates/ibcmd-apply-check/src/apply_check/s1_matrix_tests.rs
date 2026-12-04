@@ -315,7 +315,7 @@ fn p4() -> Vec<Case> {
                 "<EnumValue uuid=\"{A2}\"><Properties><Name>V2</Name></Properties></EnumValue>"
             )),
         ),
-        Outcome::Refused(RefusalCode::DataChange),
+        Outcome::Operation("append-enum-value"),
     ));
     let renamed = |name: &str| {
         object(
@@ -730,8 +730,8 @@ fn every_focused_case_comes_out_as_expected_and_nothing_native_acted_on_is_harml
             "{run}: {total} cases, native acted on {acted}, harmless {harmless},              S1 operations {ops}, refused {refused}"
         );
     }
-    // add attribute x2, delete, widen, index x2, tabular section, attribute of a tabular section, new object.
-    assert_eq!(operations, 9, "operations in the focused runs");
+    // add attribute x2, delete, widen, index x2, tabular section, attribute of a tabular section, new object, enum tail.
+    assert_eq!(operations, 10, "operations in the focused runs");
 }
 
 #[test]

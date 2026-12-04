@@ -122,6 +122,11 @@ pub enum S1Operation {
     AddObject {
         object: ObjectId,
     },
+    /// A candidate tail value, checked against the complete native sequence by the apply planner.
+    AppendEnumValue {
+        object: ObjectId,
+        value: String,
+    },
 }
 
 impl S1Operation {
@@ -135,6 +140,7 @@ impl S1Operation {
             Self::AddTabularSection { .. } => "add-tabular-section",
             Self::AddSectionAttribute { .. } => "add-section-attribute",
             Self::AddObject { .. } => "add-object",
+            Self::AppendEnumValue { .. } => "append-enum-value",
         }
     }
 
@@ -147,7 +153,8 @@ impl S1Operation {
             | Self::SwitchIndex { object, .. }
             | Self::AddTabularSection { object, .. }
             | Self::AddSectionAttribute { object, .. }
-            | Self::AddObject { object } => object,
+            | Self::AddObject { object }
+            | Self::AppendEnumValue { object, .. } => object,
         }
     }
 }
@@ -429,6 +436,23 @@ fn one(reason: &Reason) -> Taken {
     match reason.class {
         ReasonClass::Unknown => return Taken::Refused(refuse_unknown(reason)),
         ReasonClass::Data => {
+            if reason.kind == "Enum"
+                && reason.rule == RuleId::EnumValueAddedOrDropped
+                && reason.op == Some(ChangeOp::Added)
+                && let Some(name) = reason.object.strip_prefix("Enum.")
+                && !name.is_empty()
+                && !name.contains('.')
+                && let Some(value) = labelled_path(reason, &["ChildObjects", "EnumValue"], 1)
+            {
+                return Taken::Operation(S1Operation::AppendEnumValue {
+                    object: ObjectId {
+                        kind: reason.kind.clone(),
+                        name: name.to_owned(),
+                        row: reason.file_name.clone(),
+                    },
+                    value: value.to_owned(),
+                });
+            }
             return Taken::Refused(refuse(RefusalCode::DataChange, reason, reason.rule.text()));
         }
         ReasonClass::Structure => {}

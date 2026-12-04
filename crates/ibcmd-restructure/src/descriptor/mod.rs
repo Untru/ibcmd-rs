@@ -1068,9 +1068,54 @@ static ENUM: Layout = Layout {
             "6d8d73a7-ba29-401d-9032-3872ec2d6433",
             Coll::Commands(CommandWrapper::Owner),
         ),
-        ("bee0a08c-07eb-40c0-8544-5c364c171465", Coll::EnumValues),
+        (ENUM_VALUE_CLASS, Coll::EnumValues),
     ],
 };
+
+/// The class of the value collection of an enumeration.
+pub const ENUM_VALUE_CLASS: &str = "bee0a08c-07eb-40c0-8544-5c364c171465";
+
+/// Locate the enum's value collection after checking every collection's identity and length.
+pub fn enum_value_records(row: &crate::brace::Brace) -> Option<&[crate::brace::Brace]> {
+    let [version, record, count, collections @ ..] = row.as_list()? else {
+        return None;
+    };
+    let Some(Tag(old, modern, latest)) = ENUM.slots.first().copied() else {
+        return None;
+    };
+    let tag = record.at(&[0])?.as_atom()?.parse().ok()?;
+    if version.as_atom() != Some("1")
+        || ![old, modern, latest].contains(&tag)
+        || count.as_atom()?.parse().ok() != Some(collections.len())
+        || collections.len() != ENUM.collections.len()
+    {
+        return None;
+    }
+    let mut values = None;
+    for (collection, (class, kind)) in collections.iter().zip(ENUM.collections) {
+        let [id, count, children @ ..] = collection.as_list()? else {
+            return None;
+        };
+        if id.as_atom() != Some(*class) || count.as_atom()?.parse().ok() != Some(children.len()) {
+            return None;
+        }
+        if matches!(kind, Coll::EnumValues) {
+            values = Some(children);
+        }
+    }
+    values
+}
+
+/// The header of a value without per-value behavior outside the measured 8.3 layout.
+pub fn enum_value_header(node: &crate::brace::Brace) -> Option<&crate::brace::Brace> {
+    let [record, flag] = node.as_list()? else {
+        return None;
+    };
+    let [tag, header] = record.as_list()? else {
+        return None;
+    };
+    (tag.as_atom() == Some("0") && flag.as_atom() == Some("0")).then_some(header)
+}
 
 /// One object an extension adopts, as its descriptor row says.
 ///
@@ -1090,4 +1135,13 @@ pub struct AdoptedObject {
     pub name: String,
     /// The uuid of the object it extends, when the header names it.
     pub extends: Option<String>,
+    /// Complete value aliases when an enum adoption contributes no values or value controls of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enum_aliases: Option<Vec<EnumAlias>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct EnumAlias {
+    pub base_uuid: String,
+    pub name: String,
 }

@@ -640,6 +640,7 @@ fn with_extensions(adopted: &[(&str, &str)]) -> crate::restructure::plan::Inputs
                     uuid: "3014d9c1-cb00-49fb-81b3-e8ced354975f".to_owned(),
                     name: (*name).to_owned(),
                     extends: None,
+                    enum_aliases: None,
                 },
             })
             .collect(),

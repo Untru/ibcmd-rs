@@ -30,6 +30,7 @@ pub mod catalog;
 pub mod common;
 pub mod create;
 pub mod entry;
+pub mod enumeration;
 pub mod exec;
 pub mod extensions;
 pub mod names;

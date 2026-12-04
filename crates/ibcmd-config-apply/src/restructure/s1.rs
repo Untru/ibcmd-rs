@@ -24,8 +24,9 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::apply_check::s1::{S1Operation, classify};
@@ -36,9 +37,13 @@ use crate::mssql_config_apply::gate::{
     StructurePhase,
 };
 use crate::mssql_config_apply::sqlgen::ParamsRewrite;
+use crate::restructure::enumeration::{self, Append};
+use crate::restructure::names::{deflate, inflate};
 use crate::restructure::plan::{Inputs, Plan, PlanOptions, plan};
 use crate::restructure::reader::{ClientSource, read_inputs};
+use crate::restructure::registry;
 use crate::restructure::size_guard::{LimitSetting, guard_phase};
+use crate::restructure::storage::EMPTY_GENERATION;
 use crate::sql::SqlExec;
 
 pub const GATE_NAME: &str = "s1";
@@ -154,6 +159,77 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
     })
 }
 
+fn rewrite_enum_cache(
+    phase: &mut StructurePhase,
+    inputs: &Inputs,
+    row: &str,
+    set_creation: bool,
+    rewrite: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    if let Some(update) = phase
+        .params_rewrites
+        .iter_mut()
+        .find(|update| update.file_name == row)
+    {
+        update.new_bytes = rewrite(&update.new_bytes)?;
+        return Ok(());
+    }
+    let (_, previous) = inputs
+        .cache_rows
+        .iter()
+        .find(|(name, _)| name == row)
+        .with_context(|| format!("Params.{row} was not read"))?;
+    phase.params_rewrites.push(ParamsRewrite {
+        file_name: row.to_owned(),
+        old_data_size: inputs
+            .cache_sizes
+            .get(row)
+            .copied()
+            .unwrap_or(previous.len() as i64),
+        old_sha256_hex: sha256_upper(previous),
+        new_bytes: rewrite(previous)?,
+        set_creation,
+    });
+    Ok(())
+}
+
+fn add_enum_phase(phase: &mut StructurePhase, inputs: &Inputs, appends: &[Append]) -> Result<()> {
+    if appends.is_empty() {
+        return Ok(());
+    }
+    let mut sql = String::new();
+    let schema = sha256_upper(&inputs.schema);
+    let names = sha256_upper(&inputs.main_names);
+    let idle_len = EMPTY_GENERATION.len();
+    writeln!(sql, "IF NOT EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (UPDLOCK,HOLDLOCK) WHERE SchemaID = 0 AND Status = 100 AND DATALENGTH(NewGenCreated) = {idle_len} AND DATALENGTH(NewGenDropped) = {idle_len} AND CONVERT(varchar(64), HASHBYTES('SHA2_256', CurrentSchema), 2) = '{schema}') THROW 51000, 'SchemaStorage changed before the enum append', 1;").unwrap();
+    writeln!(sql, "IF NOT EXISTS (SELECT 1 FROM dbo.Params WHERE FileName = N'DBNames' AND PartNo = 0 AND CONVERT(varchar(64), HASHBYTES('SHA2_256', BinaryData), 2) = '{names}') THROW 51000, 'DBNames changed before the enum append', 1;").unwrap();
+    for append in appends {
+        append.write_sql(&mut sql);
+        phase.objects.push(append.description());
+    }
+    phase.sql.insert_str(0, &sql);
+    rewrite_enum_cache(phase, inputs, registry::REGISTRY_ROW, true, |stored| {
+        deflate(&enumeration::update_registry(&inflate(stored)?, appends)?)
+    })?;
+    rewrite_enum_cache(phase, inputs, registry::VERSIONS_ROW, false, |stored| {
+        let bom = [0xef, 0xbb, 0xbf];
+        let updated = registry::bump_versions(
+            stored.strip_prefix(&bom).unwrap_or(stored),
+            &[registry::REGISTRY_ROW],
+        )?;
+        Ok(if stored.starts_with(&bom) {
+            [bom.as_slice(), &updated].concat()
+        } else {
+            updated
+        })
+    })?;
+    phase.caches.push(format!(
+        "Params.{}: enum values and synonyms",
+        registry::REGISTRY_ROW
+    ));
+    Ok(())
+}
+
 /// The decision, from what the database said: the conservative verdict, the check's verdict, the plan's
 /// input. Pure, so that the refusals are testable without a database.
 pub fn decide(
@@ -204,6 +280,7 @@ pub fn decide(
                 | S1Operation::AddObject { .. }
                 | S1Operation::AddTabularSection { .. }
                 | S1Operation::AddSectionAttribute { .. }
+                | S1Operation::AppendEnumValue { .. }
         ) {
             unbuilt = true;
             verdict.block(
@@ -228,16 +305,66 @@ pub fn decide(
         );
     }
 
-    let plan = match plan(inputs, options) {
-        Ok(plan) => plan,
+    let enum_operations = classification
+        .by_object()
+        .into_iter()
+        .filter_map(|(owner, operations)| {
+            let values: BTreeSet<String> = operations
+                .into_iter()
+                .filter_map(|operation| match operation {
+                    S1Operation::AppendEnumValue { value, .. } => Some(value.clone()),
+                    _ => None,
+                })
+                .collect();
+            (!values.is_empty()).then_some((owner, values))
+        })
+        .collect::<Vec<_>>();
+    let enum_rows = enum_operations
+        .iter()
+        .map(|(owner, _)| owner.row.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let appends = match enum_operations
+        .iter()
+        .map(|(owner, values)| {
+            Append::plan(inputs, &owner.row.to_ascii_lowercase(), &owner.name, values)
+        })
+        .collect::<Result<Vec<_>>>()
+    {
+        Ok(appends) => appends,
         Err(error) => return refuse(verdict, "", format!("{error:#}")),
     };
+    let plan = if classification
+        .operations
+        .iter()
+        .all(|operation| matches!(operation, S1Operation::AppendEnumValue { .. }))
+    {
+        if let Some(deleted) = &inputs.staged.deleted {
+            match crate::restructure::plan::parse_deleted(deleted).and_then(|rows| {
+                ensure!(
+                    rows.is_empty(),
+                    "an enum-only plan cannot consume deleted rows"
+                );
+                Ok(())
+            }) {
+                Ok(()) => {}
+                Err(error) => return refuse(verdict, "deleted", format!("{error:#}")),
+            }
+        }
+        None
+    } else {
+        match plan(inputs, options) {
+            Ok(plan) => Some(plan),
+            Err(error) => return refuse(verdict, "", format!("{error:#}")),
+        }
+    };
+    let planned_objects = plan
+        .as_ref()
+        .map_or(&[][..], |plan| plan.objects.as_slice());
 
     // The two decoders agree: the same objects, the same new, removed, widened and re-indexed attributes, the
     // same new tabular sections and new attributes of the sections there were (`Section.Attribute`).
     type Names = [BTreeSet<String>; 6];
-    let planned: BTreeMap<String, Names> = plan
-        .objects
+    let planned: BTreeMap<String, Names> = planned_objects
         .iter()
         .map(|object| {
             (
@@ -287,6 +414,7 @@ pub fn decide(
     let named_by_check: BTreeMap<String, Names> = classification
         .by_object()
         .into_iter()
+        .filter(|(object, _)| !enum_rows.contains(&object.row.to_ascii_lowercase()))
         .map(|(object, operations)| {
             let names = |wanted: fn(&S1Operation) -> Option<String>| -> BTreeSet<String> {
                 operations.iter().copied().filter_map(wanted).collect()
@@ -342,15 +470,14 @@ pub fn decide(
     let has_deleted = inputs.staged.deleted.is_some();
     // A created object is listed by the configuration's descriptor, which the stage changes for it (the check
     // paired the two reasons): the plan answers for that row when it creates something.
-    let listing = if plan.objects.iter().any(|object| object.created) {
+    let listing = if planned_objects.iter().any(|object| object.created) {
         crate::restructure::plan::configuration_uuid(&inputs.root_row).ok()
     } else {
         None
     };
     // The module, manager module and help rows of a created object have no active owner for the conservative
     // gate's role check; the plan admitted their suffixes (`create::plan_created`).
-    let created_files: HashSet<String> = plan
-        .objects
+    let created_files: HashSet<String> = planned_objects
         .iter()
         .filter(|object| object.created)
         .flat_map(|object| {
@@ -375,12 +502,14 @@ pub fn decide(
         .collect();
     conservative.retain(|blocker| {
         let row = blocker.row.to_ascii_lowercase();
-        (blocker.reason != DESCRIPTOR_DIFFERS || refused_by_the_check.contains(&row))
-            && !planned.contains_key(&row)
-            && !created_files.contains(&row)
-            && !(has_deleted && row == "deleted")
-            && row != "root"
-            && listing.as_deref() != Some(row.as_str())
+        let answered = planned.contains_key(&row)
+            || enum_rows.contains(&row)
+            || created_files.contains(&row)
+            || (blocker.reason == DESCRIPTOR_DIFFERS && !refused_by_the_check.contains(&row))
+            || (has_deleted && row == "deleted")
+            || row == "root"
+            || listing.as_deref() == Some(row.as_str());
+        !answered
     });
     verdict.blockers.extend(conservative);
     verdict.blockers_omitted = conservative_omitted;
@@ -388,7 +517,18 @@ pub fn decide(
     if verdict.restructuring_required {
         return (verdict, None);
     }
-    match phase_of(&plan, inputs) {
+    let phase = (|| -> Result<StructurePhase> {
+        let mut phase = match plan {
+            Some(plan) => phase_of(&plan, inputs)?,
+            None => StructurePhase {
+                consumed_staged_rows: usize::from(has_deleted),
+                ..StructurePhase::default()
+            },
+        };
+        add_enum_phase(&mut phase, inputs, &appends)?;
+        Ok(phase)
+    })();
+    match phase {
         Ok(phase) => (verdict, Some(phase)),
         Err(error) => refuse(verdict, "", format!("{error:#}")),
     }

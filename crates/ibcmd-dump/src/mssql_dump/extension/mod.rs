@@ -1107,9 +1107,60 @@ pub fn adopted_objects(image: &StorageImage) -> Result<Vec<AdoptedObject>> {
             uuid: first.uuid.clone(),
             name,
             extends: first.extended_object.clone(),
+            enum_aliases: enum_aliases(&normalized, first),
         });
     }
     Ok(objects)
+}
+
+/// A manager-module override does not supply any enum values. Every value must
+/// itself be a pure alias, without overrides or added property values.
+fn enum_aliases(
+    row: &NormalizedDescriptor,
+    owner: &AdoptedHeader,
+) -> Option<Vec<ibcmd_restructure::descriptor::EnumAlias>> {
+    use ibcmd_restructure::descriptor::{EnumAlias, enum_value_header, enum_value_records};
+    use properties::Meaning;
+    if !row
+        .text
+        .contains(ibcmd_restructure::descriptor::ENUM_VALUE_CLASS)
+        || !owner.added_values.is_empty()
+        || !owner.properties.iter().all(|(id, state)| {
+            let meaning = properties::meaning("Enum", id);
+            meaning == Some(Meaning::ExtendedObject)
+                || (meaning == Some(Meaning::Block("ManagerModule")) && *state == STATE_EXTENDED)
+        })
+    {
+        return None;
+    }
+    let tree = ibcmd_restructure::brace::parse_row(row.text.as_bytes()).ok()?;
+    enum_value_records(&tree)?
+        .iter()
+        .map(|value| {
+            let header = enum_value_header(value)?;
+            let id = header.at(&[1, 2])?.as_atom()?;
+            let name = header.at(&[2])?.as_str()?;
+            let alias = row
+                .adopted
+                .iter()
+                .find(|alias| alias.uuid.eq_ignore_ascii_case(id))?;
+            if !alias.added_values.is_empty()
+                || !alias.properties.iter().all(|(id, _)| {
+                    properties::meaning("EnumValue", id) == Some(Meaning::ExtendedObject)
+                })
+            {
+                return None;
+            }
+            Some(EnumAlias {
+                base_uuid: alias
+                    .extended_object
+                    .as_deref()
+                    .unwrap_or(id)
+                    .to_ascii_lowercase(),
+                name: name.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// The quoted name that follows the identity `{1,0,<uuid>}` of a header.
