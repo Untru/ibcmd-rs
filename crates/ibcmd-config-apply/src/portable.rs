@@ -16,6 +16,7 @@ pub(crate) mod help_props;
 pub(crate) mod help_search;
 pub(crate) mod owned_forms;
 pub(crate) mod owned_templates;
+pub(crate) mod registrations;
 mod root_registry;
 pub(crate) mod scheduled_jobs;
 mod structural;

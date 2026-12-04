@@ -26,6 +26,7 @@ pub mod dynamic;
 mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
+mod empty_registration;
 pub mod errors;
 mod existing_catalog;
 mod existing_eds;
@@ -1137,8 +1138,7 @@ pub fn plan_with_gate(
         options.platform_profile,
         MssqlNativePlatformProfile::Platform8_3_27_2214
             | MssqlNativePlatformProfile::Platform8_5_1_1529
-    ) && !has_change_registrations
-        && special.is_empty()
+    ) && special.is_empty()
         && config_marker.is_none()
         && params_marker.is_none()
         && existing_registry_leaf::candidate(client, database, &staged, &active)?
@@ -1586,7 +1586,10 @@ pub fn plan_with_gate(
         MssqlNativePlatformProfile::Platform8_3_27_2214
             | MssqlNativePlatformProfile::Platform8_5_1_1529
     ) && identical_generation.is_none()
-        && !has_change_registrations
+        && (!has_change_registrations
+            || registry_leaf
+                .as_ref()
+                .is_some_and(|proof| proof.distributed_registration_empty))
         && config_marker.is_none()
         && params_marker.is_none()
         && history.generations.is_empty()
@@ -2055,7 +2058,11 @@ pub fn plan_with_gate(
         .chain(removals.rows.iter())
         .cloned()
         .collect();
-    let registration = if has_change_registrations {
+    let registration_transition = has_change_registrations
+        && registry_leaf
+            .as_ref()
+            .is_none_or(|proof| !proof.distributed_registration_empty);
+    let registration = if registration_transition {
         registrations::plan(client, database, &staged, &registered_names)?
     } else {
         registrations::RegistrationPlan::default()
@@ -2086,7 +2093,7 @@ pub fn plan_with_gate(
     {
         touched.push("Params");
     }
-    if has_change_registrations {
+    if registration_transition {
         touched.push("_ConfigChngR");
         if !new.is_empty()
             || !registration.dropped_files.is_empty()
@@ -2306,7 +2313,7 @@ pub fn plan_with_gate(
         help_service_rewrites: help.rewrites,
         help_fold_aliases: help.fold_aliases,
         generations: history.generations.clone(),
-        reset_change_registrations: has_change_registrations,
+        reset_change_registrations: registration_transition,
         files_rewrites,
         params_rewrites,
         new_registrations,

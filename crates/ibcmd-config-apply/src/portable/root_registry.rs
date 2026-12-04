@@ -128,6 +128,18 @@ pub(crate) fn registrationless_node_scope(
     let Some(expected) = expected else {
         return Ok(false);
     };
+    node_namespace(source, expected, physical, false)
+}
+
+/// The same ownership/layout proof is required when a distributed plan has
+/// an allocated singleton configuration change register. This does not prove
+/// the runtime register is empty or grant permission to publish it.
+pub(super) fn node_namespace(
+    source: &ConfigurationSnapshot,
+    expected: &BTreeSet<String>,
+    physical: Option<&NodeRelationCensus>,
+    distributed: bool,
+) -> Result<bool> {
     if source.params.iter().any(|row| {
         row.name.to_ascii_lowercase().starts_with(
             &ibcmd_restructure::service_cache::DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase(),
@@ -150,8 +162,15 @@ pub(crate) fn registrationless_node_scope(
     let names = DbNames::parse(&plain)?;
     let mut allocated = BTreeMap::new();
     let mut numbers = BTreeSet::new();
+    let mut register = None;
     for entry in names.entries {
-        if entry.kind == CONFIG_CHANGE_REGISTER_KIND {
+        if entry.kind == CONFIG_CHANGE_REGISTER_KIND
+            && (!distributed
+                || entry.uuid != ibcmd_restructure::brace::NIL_UUID
+                || entry.number == 0
+                || entry.number > names.max
+                || register.replace(entry.number).is_some())
+        {
             return Ok(false);
         }
         if entry.kind == EXCHANGE_NODE_KIND
@@ -163,13 +182,17 @@ pub(crate) fn registrationless_node_scope(
             return Ok(false);
         }
     }
+    if distributed != register.is_some() || register.is_some_and(|number| numbers.contains(&number))
+    {
+        return Ok(false);
+    }
     if allocated.keys().ne(expected.iter()) {
         return Ok(false);
     }
     if physical.is_none() {
         // The original no-Node synthetic checks have no backend table
         // inventory. Never infer absence for an actual Node scope.
-        return Ok(allocated.is_empty());
+        return Ok(!distributed && allocated.is_empty());
     }
 
     let bytes = Rows::new(&source.params)
@@ -210,6 +233,14 @@ pub(crate) fn registrationless_node_scope(
         return Ok(false);
     }
     let declared = NodeRelationCensus::read(schema.values().flatten().map(String::as_str))?;
+    if let Some(number) = register {
+        let mut published = ibcmd_restructure::schema::DbSchema::parse(&source.published_schema)?;
+        if published.remove(CONFIG_CHANGE_REGISTER_KIND)?
+            != ibcmd_restructure::schema::configuration_change_entry(number)?
+        {
+            return Ok(false);
+        }
+    }
     Ok(physical.is_some_and(|actual| actual.0.keys().eq(declared.0.keys())))
 }
 

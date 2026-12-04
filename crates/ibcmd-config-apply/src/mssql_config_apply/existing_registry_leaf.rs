@@ -52,6 +52,7 @@ pub(super) struct BoundRegistryEdit {
     pub(super) guard: String,
     pub(super) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
     property_gate_reasons: Option<super::check_gate::RegistryReasonProof>,
+    pub(super) distributed_registration_empty: bool,
 }
 
 impl BoundRegistryEdit {
@@ -554,9 +555,30 @@ fn append_node_relation_guard(guard: &mut String, census: &NodeRelationCensus) -
 
 fn append_empty_scope_guard(guard: &mut String) {
     append_registration_absence_guard(guard);
+    append_empty_extension_scope_guard(guard);
+}
+
+fn append_empty_extension_scope_guard(guard: &mut String) {
     guard.push_str("DECLARE @ibcmd817_leaf_scope_touch int;\n");
     for table in EXTENSION_STATE_TABLES {
         writeln!(guard, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57316, 'retained root leaf extension-state table missing', 1; SELECT TOP(1) @ibcmd817_leaf_scope_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57316, 'retained root leaf extension preimage drifted', 1;").unwrap();
+    }
+}
+
+fn append_retained_scope_guard(
+    guard: &mut String,
+    needs_extension_guard: bool,
+    distributed_empty: Option<&super::empty_registration::BoundEmpty>,
+) {
+    if let Some(bound) = distributed_empty {
+        guard.push_str(&bound.guard);
+        if needs_extension_guard {
+            append_empty_extension_scope_guard(guard);
+        }
+    } else if needs_extension_guard {
+        append_empty_scope_guard(guard);
+    } else {
+        append_registration_absence_guard(guard);
     }
 }
 
@@ -591,9 +613,7 @@ pub(super) fn plan(
     let db = quote_ident(database)?;
     let source = mssql::read(client, database)?;
     let retained_form_body = retained_common_form_body_hint(&source)?;
-    let mut query = format!(
-        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL"
-    );
+    let mut query = String::from("SELECT CASE WHEN 1=0");
     if !retained_form_body {
         for table in EXTENSION_STATE_TABLES {
             write!(query, " OR EXISTS (SELECT 1 FROM {db}.dbo.{table})").unwrap();
@@ -608,14 +628,30 @@ pub(super) fn plan(
         return Ok(None);
     }
     let node_relations = read_node_relations(client, database)?;
+    let registration_present = super::scalar_i64(
+        client,
+        &format!(
+            "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THEN 1 ELSE 0 END"
+        ),
+    )? == 1;
+    let distributed_empty = if registration_present {
+        let Some(scope) = super::empty_registration::read(client, database, &source, profile)?
+        else {
+            return Ok(None);
+        };
+        Some(scope)
+    } else {
+        None
+    };
     let scheduled_jobs = super::scheduled_jobs::plan(client, database, &source, profile)?;
-    let mut bound = bind_with_runtime(
+    let mut bound = bind_with_registration(
         &source,
         profile,
         staged,
         active,
         Some(&node_relations),
         scheduled_jobs,
+        distributed_empty.as_ref(),
     )?;
     if let Some(proof) = bound.as_mut().filter(|proof| proof.role_lifecycle) {
         let scope = format!("{db}.");
@@ -688,6 +724,7 @@ fn bind_with_node_relations(
     bind_with_runtime(source, profile, staged, active, node_relations, None)
 }
 
+#[cfg(test)]
 fn bind_with_runtime(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
@@ -695,6 +732,26 @@ fn bind_with_runtime(
     active: &HashMap<(String, i32), RowMeta>,
     node_relations: Option<&NodeRelationCensus>,
     scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+) -> Result<Option<BoundRegistryEdit>> {
+    bind_with_registration(
+        source,
+        profile,
+        staged,
+        active,
+        node_relations,
+        scheduled_jobs,
+        None,
+    )
+}
+
+fn bind_with_registration(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    node_relations: Option<&NodeRelationCensus>,
+    scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+    distributed_empty: Option<&super::empty_registration::BoundEmpty>,
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
@@ -812,7 +869,14 @@ fn bind_with_runtime(
         ibcmd_restructure::service_cache::DB_NAMES,
     )?
     .context("retained root leaf DBNames absent")?;
-    let registration_free = if let Some(stage) = &owned_form {
+    let registration_free = if let Some(bound) = distributed_empty {
+        bound.scope.require_source(source)?;
+        ensure!(
+            scheduled_jobs.is_none(),
+            "retained ScheduledJob requires genuine configuration registration absence"
+        );
+        true
+    } else if let Some(stage) = &owned_form {
         crate::portable::registrationless_node_scope(
             source,
             stage.proof.registration_free_node_ids.as_ref(),
@@ -936,12 +1000,10 @@ fn bind_with_runtime(
             })
             .collect::<Result<Vec<_>>>()?;
         let mut guard = mssql::guard_sql(source)?;
-        if retained_owned_form_body {
-            append_registration_absence_guard(&mut guard);
-        } else {
-            append_empty_scope_guard(&mut guard);
-        }
-        if let Some(census) = node_relations {
+        append_retained_scope_guard(&mut guard, !retained_owned_form_body, distributed_empty);
+        if distributed_empty.is_none()
+            && let Some(census) = node_relations
+        {
             append_node_relation_guard(&mut guard, census)?;
         }
         return Ok(Some(BoundRegistryEdit {
@@ -968,6 +1030,7 @@ fn bind_with_runtime(
             // proof was absent; it owns no runtime publication plan.
             scheduled_jobs: None,
             property_gate_reasons: None,
+            distributed_registration_empty: distributed_empty.is_some(),
         }));
     }
     if let Some(owned) = owned {
@@ -1002,8 +1065,10 @@ fn bind_with_runtime(
         let before_help = logical_stored_row("Params", &source.params, HELP_PROPS)?
             .context("owned Template HelpProps absent")?;
         let mut guard = mssql::guard_sql(source)?;
-        append_empty_scope_guard(&mut guard);
-        if let Some(census) = node_relations {
+        append_retained_scope_guard(&mut guard, true, distributed_empty);
+        if distributed_empty.is_none()
+            && let Some(census) = node_relations
+        {
             append_node_relation_guard(&mut guard, census)?;
         }
         return Ok(Some(BoundRegistryEdit {
@@ -1024,6 +1089,7 @@ fn bind_with_runtime(
             guard,
             scheduled_jobs: None,
             property_gate_reasons: None,
+            distributed_registration_empty: distributed_empty.is_some(),
         }));
     }
     let proof = proof.context("root registry projection disappeared")?;
@@ -1104,17 +1170,14 @@ fn bind_with_runtime(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut guard = mssql::guard_sql(source)?;
-    if retained_form_body {
-        append_registration_absence_guard(&mut guard);
-    } else {
-        append_empty_scope_guard(&mut guard);
-    }
-    if !(retained_form_body
-        && proof
-            .registry
-            .registration_free_node_ids
-            .as_ref()
-            .is_some_and(BTreeSet::is_empty))
+    append_retained_scope_guard(&mut guard, !retained_form_body, distributed_empty);
+    if distributed_empty.is_none()
+        && !(retained_form_body
+            && proof
+                .registry
+                .registration_free_node_ids
+                .as_ref()
+                .is_some_and(BTreeSet::is_empty))
         && let Some(census) = node_relations
     {
         append_node_relation_guard(&mut guard, census)?;
@@ -1137,6 +1200,7 @@ fn bind_with_runtime(
         guard,
         scheduled_jobs,
         property_gate_reasons,
+        distributed_registration_empty: distributed_empty.is_some(),
     }))
 }
 
@@ -3040,6 +3104,247 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn distributed_leaf_publication_requires_exact_own_node_and_empty_registration_pair() {
+        use crate::{
+            portable::{
+                ChangeContext, StructuralFacts, plan_change,
+                registrations::{EmptyScope, Layout, NodeRow},
+            },
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, _, _) = resource_stage_with_exchange(
+                profile,
+                FixtureLeaf::Form,
+                false,
+                false,
+                false,
+                Some(true),
+            );
+            let (after, _, _) = resource_stage_with_exchange(
+                profile,
+                FixtureLeaf::Form,
+                true,
+                true,
+                false,
+                Some(true),
+            );
+            for (a, b) in [
+                (before.clone(), after.clone()),
+                (after.clone(), before.clone()),
+            ] {
+                let (mut source, _, _) = transition_packed(profile, a, b);
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let relations = NodeRelationCensus::from_fixture_schema(&source).unwrap();
+                let inventory = relations
+                    .names()
+                    .map(str::to_owned)
+                    .chain([
+                        "_ConfigChngR".to_owned(),
+                        "_ConfigChngR_ExtProps".to_owned(),
+                    ])
+                    .collect::<Vec<_>>();
+                let scope = Layout::bind(&source, profile, &inventory).unwrap().unwrap();
+                let read = |table: &ibcmd_restructure::schema::PhysicalTable| {
+                    let owner = scope
+                        .nodes
+                        .iter()
+                        .find(|node| node.definition.name == table.name)
+                        .unwrap();
+                    Ok(vec![NodeRow {
+                        id: [1; 16],
+                        predefined: owner.own_marker,
+                        marked: false,
+                    }])
+                };
+                let proof = EmptyScope::read(&scope, &read, |_| Ok(0)).unwrap().unwrap();
+                assert_eq!(proof.own_nodes.len(), scope.nodes.len());
+                assert!(
+                    EmptyScope::read(&scope, &read, |_| Ok(1))
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    EmptyScope::read(
+                        &scope,
+                        |table| {
+                            let mut rows = read(table)?;
+                            rows.push(NodeRow {
+                                id: [2; 16],
+                                predefined: [0; 16],
+                                marked: false,
+                            });
+                            Ok(rows)
+                        },
+                        |_| Ok(0)
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(
+                    EmptyScope::read(
+                        &scope,
+                        |table| {
+                            let mut rows = read(table)?;
+                            rows[0].predefined = [0; 16];
+                            Ok(rows)
+                        },
+                        |_| Ok(0)
+                    )
+                    .is_err()
+                );
+                assert!(Layout::bind(&source, profile, &inventory[..inventory.len() - 1]).is_err());
+                let binding = "retained distributed current node scope".to_owned();
+                let context = ChangeContext::verified(&source, binding.clone(), profile, true)
+                    .unwrap()
+                    .with_configuration_registration_absent(false)
+                    .with_node_relations(relations.clone())
+                    .with_structural_facts(
+                        &source,
+                        StructuralFacts::verified(
+                            &source,
+                            binding,
+                            BTreeSet::new(),
+                            ExtensionInputs {
+                                adoptions_read: true,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                assert!(plan_change(&source, &context, &stamp).is_err());
+                let context = context.with_distributed_empty_registration(Some(proof.clone()));
+                let result = plan_change(&source, &context, &stamp).unwrap();
+                assert_eq!(result.output().published_schema, source.published_schema);
+                assert!(result.created_tables().is_empty() && result.output().staged.is_empty());
+                let mut stale = source.clone();
+                stale.active[0].attributes ^= 1;
+                assert!(proof.require_source(&stale).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn distributed_leaf_actual_file_publication_preserves_current_node_and_registers() {
+        use ibcmd_filedb::{ConfigRow, FileDb, TableDefinition, Timestamp, open_for_write};
+        let template = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty.1CD.gz");
+        let stamp = Timestamp::new(2026, 12, 4, 1, 2, 3).unwrap();
+        let file_row = |name: String, bytes: Vec<u8>| ConfigRow {
+            file_name: name,
+            part_no: 0,
+            creation: stamp,
+            modified: stamp,
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            binary: bytes,
+        };
+        let physical = |path: &std::path::Path| {
+            let mut db = FileDb::open(path).unwrap();
+            let definitions = db
+                .tables()
+                .map(|table| TableDefinition {
+                    name: table.name.clone(),
+                    fields: table.fields.clone(),
+                    indexes: table.indexes.clone(),
+                })
+                .collect::<Vec<_>>();
+            let rows = definitions
+                .iter()
+                .filter(|table| {
+                    !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&table.name.as_str())
+                })
+                .map(|table| (table.name.clone(), db.rows(&table.name).unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            (definitions, rows)
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, _, _) = resource_stage_with_exchange(
+                profile,
+                FixtureLeaf::Form,
+                false,
+                false,
+                false,
+                Some(true),
+            );
+            let (after, _, _) = resource_stage_with_exchange(
+                profile,
+                FixtureLeaf::Form,
+                true,
+                true,
+                false,
+                Some(true),
+            );
+            let mut bytes = Vec::new();
+            flate2::read::GzDecoder::new(fs::File::open(&template).unwrap())
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "ibcmd-distributed-registration-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir(&path).unwrap();
+            let _scratch = TestScratch::adopt(path.clone());
+            fs::write(path.join("1Cv8.1CD"), bytes).unwrap();
+            let stage = before
+                .iter()
+                .map(|(name, bytes)| file_row(name.clone(), bytes.clone()))
+                .collect::<Vec<_>>();
+            open_for_write(&path)
+                .unwrap()
+                .replace("CONFIGSAVE", &stage)
+                .unwrap();
+            crate::file_apply::apply(&path, Some(profile)).unwrap();
+            let expected = physical(&path);
+            let register = expected
+                .1
+                .iter()
+                .filter(|(name, _)| crate::portable::registrations::is_registration_relation(name))
+                .collect::<Vec<_>>();
+            assert_eq!(register.len(), 2);
+            assert!(register.iter().all(|(_, rows)| rows.is_empty()));
+            let (transition, _, _) = transition_packed(profile, before, after);
+            let cfg = {
+                let mut session = open_for_write(&path).unwrap();
+                file::read(&mut session).unwrap().configuration
+            };
+            assert_eq!(
+                logical_stored_row("Config", &cfg.active, "versions").unwrap(),
+                logical_stored_row("Config", &transition.active, "versions").unwrap()
+            );
+            let stage = transition
+                .staged
+                .into_iter()
+                .map(|row| {
+                    assert_eq!(row.part, 0);
+                    file_row(row.name, row.bytes)
+                })
+                .collect::<Vec<_>>();
+            open_for_write(&path)
+                .unwrap()
+                .replace("CONFIGSAVE", &stage)
+                .unwrap();
+            crate::file_apply::apply(&path, Some(profile))
+                .unwrap_or_else(|error| panic!("{profile:?}: {error:#}"));
+            assert_eq!(physical(&path), expected);
+            let settled = fs::read(path.join("1Cv8.1CD")).unwrap();
+            crate::file_apply::apply(&path, Some(profile)).unwrap();
+            assert_eq!(fs::read(path.join("1Cv8.1CD")).unwrap(), settled);
         }
     }
 

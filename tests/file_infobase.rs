@@ -4258,17 +4258,22 @@ fn existing_file_common_picture_optional_body_cycle_on_both_profiles() {
 
 #[test]
 fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
-    existing_file_common_resource_lifecycle(false, false);
+    existing_file_common_resource_lifecycle(false, None);
 }
 
 #[test]
 fn existing_file_common_form_lifecycle_on_both_exact_profiles() {
-    existing_file_common_resource_lifecycle(true, false);
+    existing_file_common_resource_lifecycle(true, None);
 }
 
 #[test]
 fn existing_file_common_form_lifecycle_with_nodes_on_both_exact_profiles() {
-    existing_file_common_resource_lifecycle(true, true);
+    existing_file_common_resource_lifecycle(true, Some(false));
+}
+
+#[test]
+fn existing_file_common_form_lifecycle_preserves_distributed_current_node_and_empty_register() {
+    existing_file_common_resource_lifecycle(true, Some(true));
 }
 
 #[test]
@@ -5529,7 +5534,7 @@ fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
     }
 }
 
-fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
+fn existing_file_common_resource_lifecycle(form: bool, exchange_node: Option<bool>) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -5606,7 +5611,7 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
             .uuid;
         let mut input = files(&fixtures().join(fixture));
         input.remove("ConfigDumpInfo.xml");
-        if exchange_node {
+        if let Some(distributed) = exchange_node {
             let config = String::from_utf8(input["Configuration.xml"].clone()).unwrap();
             let config = config.replace(
                 "\t\t</ChildObjects>",
@@ -5615,11 +5620,20 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
             assert!(config.contains("<ExchangePlan>CovTemplate</ExchangePlan>"));
             input.insert("Configuration.xml".into(), config.into_bytes());
             let path = "ExchangePlans/CovTemplate.xml";
-            let xml = fs::read(public.join(path)).unwrap();
+            let mut xml = fs::read(public.join(path)).unwrap();
             assert!(
                 String::from_utf8_lossy(&xml)
                     .contains("<DistributedInfoBase>false</DistributedInfoBase>")
             );
+            if distributed {
+                xml = String::from_utf8(xml)
+                    .unwrap()
+                    .replace(
+                        "<DistributedInfoBase>false</DistributedInfoBase>",
+                        "<DistributedInfoBase>true</DistributedInfoBase>",
+                    )
+                    .into_bytes();
+            }
             input.insert(path.into(), xml);
             let second = "ExchangePlans/CovCodeLength_36.xml";
             input.insert(second.into(), fs::read(public.join(second)).unwrap());
@@ -5661,11 +5675,11 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
         ok(&run("export", Some(&baseline)));
         let old_registry = registry(&base);
         let old_physical = physical(&base);
-        let old_node_books = exchange_node.then(|| {
+        let old_node_books = exchange_node.map(|_| {
             use ibcmd_restructure::service_cache::{DB_NAMES, rows::NAMES_TABLES};
             (service(&base, DB_NAMES), service(&base, NAMES_TABLES))
         });
-        if exchange_node {
+        if let Some(distributed) = exchange_node {
             use ibcmd_restructure::names::{DbNames, EXCHANGE_NODE_KIND};
             let book = DbNames::parse(&old_node_books.as_ref().unwrap().0).unwrap();
             let names = book
@@ -5683,12 +5697,13 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
                 })
                 .collect::<BTreeSet<_>>();
             assert_eq!(physical_names, names);
-            assert!(
-                !old_physical
-                    .0
-                    .iter()
-                    .any(|table| table.name.to_ascii_uppercase().starts_with("_CONFIGCHNGR"))
-            );
+            let registration = old_physical
+                .1
+                .iter()
+                .filter(|(name, _)| name.to_ascii_uppercase().starts_with("_CONFIGCHNGR"))
+                .collect::<Vec<_>>();
+            assert_eq!(registration.len(), if distributed { 2 } else { 0 });
+            assert!(registration.iter().all(|(_, rows)| rows.is_empty()));
         }
         let old_help = service(&base, HELP_PROPS);
         let old_synonyms = service(&base, SYNONYMS);

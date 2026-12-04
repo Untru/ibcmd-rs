@@ -88,6 +88,64 @@ pub(super) fn registration_free_nodes(
     Ok((!distributed).then_some(nodes))
 }
 
+/// Identity of a retained ExchangePlan whose registration relations are
+/// derived from its own measured descriptor, not guessed from table names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistrationOwner {
+    pub this_node: Uuid,
+    pub distributed: bool,
+}
+
+/// Both generations must carry precisely the same ExchangePlan ownership
+/// and raw descriptor AST. Registration of a changing plan itself is a
+/// different schema/runtime transition.
+pub fn retained_registration_owners(
+    active: &BTreeMap<String, Vec<u8>>,
+    effective: &BTreeMap<String, Vec<u8>>,
+    profile: super::BootstrapProfile,
+) -> Result<BTreeMap<String, RegistrationOwner>> {
+    let read = |packed: &BTreeMap<String, Vec<u8>>| {
+        let graph = super::closed_descriptors::Graph::bind(packed, profile)?;
+        let rows = super::normalized("exchange registration descriptor census", packed)?;
+        let mut result = BTreeMap::new();
+        let mut exact = BTreeMap::new();
+        let mut own_nodes = BTreeSet::new();
+        for (_, ids) in graph.facts.children.iter().filter(|(kind, _)| kind == KIND) {
+            for id in ids {
+                let tree = graph.exact_descriptor(&rows, KIND, id)?;
+                let facts = ObjectFacts::parse(KIND, &tree)?;
+                let this_node = Uuid::parse_str(
+                    facts
+                        .slot("ThisNode")?
+                        .as_atom()
+                        .context("missing ExchangePlan ThisNode identity")?,
+                )?;
+                ensure!(
+                    facts.uuid == *id && !this_node.is_nil() && own_nodes.insert(this_node),
+                    "invalid or aliased ExchangePlan registration identity"
+                );
+                let owner = RegistrationOwner {
+                    this_node,
+                    distributed: is_distributed(&facts)?,
+                };
+                ensure!(
+                    result.insert(id.clone(), owner).is_none(),
+                    "duplicate ExchangePlan registration owner"
+                );
+                exact.insert(id.clone(), tree);
+            }
+        }
+        Ok::<_, anyhow::Error>((result, exact))
+    };
+    let (old, old_raw) = read(active)?;
+    let (new, new_raw) = read(effective)?;
+    ensure!(
+        old == new && old_raw == new_raw,
+        "retained ExchangePlan registration owners changed"
+    );
+    Ok(old)
+}
+
 pub(super) fn decode(
     blob: &[u8],
     content: Option<&[u8]>,

@@ -8,6 +8,7 @@ mod index_types;
 mod physical;
 mod populated;
 mod recovery;
+mod registrations;
 mod repair;
 mod scheduled_jobs;
 #[cfg(test)]

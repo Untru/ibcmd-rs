@@ -29,6 +29,7 @@ pub struct ChangeContext {
     name_allocation: NameAllocation,
     registration_work: bool,
     configuration_registration_absent: Option<bool>,
+    distributed_empty_registration: Option<super::registrations::EmptyScope>,
     node_relations: Option<super::NodeRelationCensus>,
     mobile_generation: Uuid,
     structural_facts: Option<super::StructuralFacts>,
@@ -49,6 +50,7 @@ impl ChangeContext {
             name_allocation: NameAllocation::default(),
             registration_work,
             configuration_registration_absent: None,
+            distributed_empty_registration: None,
             node_relations: None,
             mobile_generation: Uuid::new_v4(),
             structural_facts: None,
@@ -69,6 +71,13 @@ impl ChangeContext {
 
     pub(crate) fn with_node_relations(mut self, relations: super::NodeRelationCensus) -> Self {
         self.node_relations = Some(relations);
+        self
+    }
+    pub(crate) fn with_distributed_empty_registration(
+        mut self,
+        scope: Option<super::registrations::EmptyScope>,
+    ) -> Self {
+        self.distributed_empty_registration = scope;
         self
     }
     pub(crate) fn with_scheduled_jobs(
@@ -198,7 +207,16 @@ pub fn plan_change(
     if owned_forms.is_some() {
         display = None;
     }
-    let registration_free = if let Some(form) = &owned_forms {
+    let registration_free = if let Some(scope) = &context.distributed_empty_registration
+        && (registry_leaf.is_some() || owned_forms.is_some() || owned_templates.is_some())
+    {
+        scope.require_source(source)?;
+        ensure!(
+            context.configuration_registration_absent == Some(false),
+            "distributed registration proof contradicts physical absence"
+        );
+        true
+    } else if let Some(form) = &owned_forms {
         let expected = form.proof.registration_free_node_ids.as_ref();
         if form.proof.retained_body_only() && expected.is_some_and(BTreeSet::is_empty) {
             !context.registration_work

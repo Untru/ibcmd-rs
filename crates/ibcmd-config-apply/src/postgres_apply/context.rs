@@ -320,8 +320,14 @@ impl PhysicalContext {
         } else {
             None
         };
+        let empty_registration = if config_registration_absent {
+            None
+        } else {
+            super::registrations::read(connection, source, self.profile.into(), &self.inventory)?
+        };
         ChangeContext::verified(source, binding, self.profile.into(), work)?
             .with_configuration_registration_absent(config_registration_absent)
+            .with_distributed_empty_registration(empty_registration)
             .with_node_relations(crate::portable::NodeRelationCensus::read(
                 self.inventory.iter().map(String::as_str),
             )?)

@@ -512,6 +512,14 @@ publication.
 - **THEN** the engine SHALL publish the verified root-leaf registry/cache transition without modifying Node data or introducing a registration relation
 - **AND** a distributed plan or unbound physical registration state SHALL require its own registration transition before publication.
 
+#### Scenario: Retained distributed plan with only its current node
+
+- **GIVEN** the complete active and effective ExchangePlan descriptor sets are identical, the allocated Node and singleton change-register layout matches DBNames, NamesTables, DBSchema and the locked physical table inventory
+- **AND** every distributed plan has exactly its descriptor-bound current node (not marked for deletion), no remote nodes, and both physical configuration-registration relations are empty
+- **WHEN** a typed retained registry or managed-resource transition is published
+- **THEN** the engine SHALL prove the empty change-registration transition and leave the node tables and both registration relations untouched
+- **AND** a remote node, stale own-node marker, inconsistent allocation, incomplete relation pair or nonempty registration state SHALL require a separately bound row transition before this admission.
+
 ### Requirement: Reconcile retained CommonForm generations
 
 The autonomous publication engine SHALL reconcile CommonForm membership,

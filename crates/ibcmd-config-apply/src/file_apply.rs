@@ -3,6 +3,7 @@
 mod context;
 mod initial;
 mod migration;
+mod registrations;
 mod repair;
 mod resume;
 mod scheduled_jobs;
@@ -192,6 +193,11 @@ pub fn read_change_context(
     } else {
         None
     };
+    let empty_registration = if config_registration_absent {
+        None
+    } else {
+        registrations::read(session, &source.configuration, profile)?
+    };
     ChangeContext::verified(
         &source.configuration,
         source.source_identity().to_owned(),
@@ -199,6 +205,7 @@ pub fn read_change_context(
         registration_work,
     )?
     .with_configuration_registration_absent(config_registration_absent)
+    .with_distributed_empty_registration(empty_registration)
     .with_node_relations(node_relations)
     .with_scheduled_jobs(jobs)
     .with_structural_facts(&source.configuration, facts)
