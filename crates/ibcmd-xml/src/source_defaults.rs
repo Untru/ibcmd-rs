@@ -153,6 +153,7 @@ fn normalize_adopted_descriptor(root: &XmlElement) -> Option<XmlElement> {
                 | "Enum"
                 | "EventSubscription"
                 | "ExchangePlan"
+                | "Form"
                 | "FunctionalOption"
                 | "InformationRegister"
                 | "Language"
@@ -164,6 +165,27 @@ fn normalize_adopted_descriptor(root: &XmlElement) -> Option<XmlElement> {
     {
         return None;
     }
+    let updated = normalize_adopted_object(object, attr(root, "xml:space").is_none(), true)?;
+    Some(
+        root.with_children(
+            root.children()
+                .iter()
+                .map(|node| match node {
+                    XmlNode::Element(_) => XmlNode::Element(updated.clone()),
+                    _ => node.clone(),
+                })
+                .collect(),
+        ),
+    )
+}
+
+fn normalize_adopted_object(
+    object: &XmlElement,
+    whitespace_is_layout: bool,
+    inspect_children: bool,
+) -> Option<XmlElement> {
+    let kind = object.name().raw();
+    let whitespace_is_layout = whitespace_is_layout && attr(object, "xml:space").is_none();
     let mut properties = elements(object).filter(|element| element.name().raw() == "Properties");
     let properties_node = properties.next()?;
     if properties.next().is_some() || scalar(properties_node, "ObjectBelonging") != Some("Adopted")
@@ -195,30 +217,61 @@ fn normalize_adopted_descriptor(root: &XmlElement) -> Option<XmlElement> {
                 return XmlNode::Element(element.with_children(children));
             }
             // EDT emits these empty InternalInfo elements with indentation.
-            if matches!(kind, "CommandGroup" | "CommonAttribute" | "CommonCommand" | "CommonPicture" | "FunctionalOption" | "Language" | "StyleItem")
+            if matches!(kind, "CommandGroup" | "CommonAttribute" | "CommonCommand" | "CommonPicture" | "FunctionalOption" | "Language" | "StyleItem" | "Attribute" | "Dimension" | "Resource" | "EnumValue")
                 && element.name().raw() == "InternalInfo"
                 && element.attributes().is_empty()
-                && attr(root, "xml:space").is_none() && attr(object, "xml:space").is_none()
+                && whitespace_is_layout
                 && matches!(element.children(), [XmlNode::Text(text)] if text.value().contains('\n') && text.value().bytes().all(|byte| byte.is_ascii_whitespace()))
             {
                 changed = true;
                 return XmlNode::Element(element.with_children(vec![]));
             }
+            if inspect_children && element.name().raw() == "ChildObjects"
+                && let Some(children) = normalize_adopted_children(kind, element, whitespace_is_layout)
+            {
+                changed = true;
+                return XmlNode::Element(children);
+            }
         }
         node.clone()
     }).collect();
-    changed.then(|| {
-        let updated = object.with_children(children);
-        root.with_children(
-            root.children()
-                .iter()
-                .map(|node| match node {
-                    XmlNode::Element(_) => XmlNode::Element(updated.clone()),
-                    _ => node.clone(),
-                })
-                .collect(),
-        )
-    })
+    changed.then(|| object.with_children(children))
+}
+
+fn normalize_adopted_children(
+    kind: &str,
+    container: &XmlElement,
+    whitespace_is_layout: bool,
+) -> Option<XmlElement> {
+    let permitted: &[&str] = match kind {
+        "Catalog" | "Document" => &["Attribute"],
+        "AccumulationRegister" | "InformationRegister" => &["Attribute", "Dimension", "Resource"],
+        "Enum" => &["EnumValue"],
+        _ => return None,
+    };
+    if namespace(container).is_some() {
+        return None;
+    }
+    let whitespace_is_layout = whitespace_is_layout && attr(container, "xml:space").is_none();
+    let mut changed = false;
+    let children = container
+        .children()
+        .iter()
+        .map(|node| {
+            if let XmlNode::Element(child) = node
+                && permitted.contains(&child.name().raw())
+                && namespace(child).is_none()
+                && attr(child, "uuid").is_some_and(|uuid| !uuid.is_empty())
+                && let Some(normalized) =
+                    normalize_adopted_object(child, whitespace_is_layout, false)
+            {
+                changed = true;
+                return XmlNode::Element(normalized);
+            }
+            node.clone()
+        })
+        .collect();
+    changed.then(|| container.with_children(children))
 }
 
 fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
@@ -440,6 +493,7 @@ mod tests {
         for (kind, setting) in [
             ("Language", "<LanguageCode>en</LanguageCode>"),
             ("CommonModule", "<Server>true</Server>"),
+            ("Form", "<FormType>Managed</FormType>"),
             (
                 "CommonCommand",
                 "<ExtendedConfigurationObject>a1000000-0000-4000-8000-000000000001</ExtendedConfigurationObject>",
@@ -505,6 +559,41 @@ mod tests {
             native.as_bytes(),
             different.as_bytes()
         ));
+    }
+
+    #[test]
+    fn adopted_register_members_preserve_identity_properties_and_controls() {
+        let adoption = "<ObjectBelonging>Adopted</ObjectBelonging>";
+        let label = "<Name>Example</Name><Comment/>";
+        let wrap = |header: &str, internal: &str| {
+            format!(
+                "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'>\
+                 <AccumulationRegister><Properties>{adoption}{label}</Properties><ChildObjects>\
+                 <Resource uuid='00000001-0000-4000-8000-000000000001'>{internal}\
+                 <Properties>{header}<Type><TypeCode>Number</TypeCode></Type></Properties>\
+                 </Resource></ChildObjects></AccumulationRegister></MetaDataObject>"
+            )
+        };
+        let native = wrap(&format!("{adoption}{label}"), "<InternalInfo/>");
+        let edt = wrap(
+            &format!("{label}{adoption}"),
+            "<InternalInfo>\n\t</InternalInfo>",
+        );
+        assert!(metadata_source_input_equal(
+            edt.as_bytes(),
+            native.as_bytes()
+        ));
+        for changed in [
+            edt.replace(">Number<", ">String<"),
+            edt.replace("000000000001", "000000000002"),
+            edt.replace("\n\t</InternalInfo>", "<Control/></InternalInfo>"),
+            edt.replace("<Resource uuid=", "<Resource xml:space='preserve' uuid="),
+        ] {
+            assert!(!metadata_source_input_equal(
+                changed.as_bytes(),
+                native.as_bytes()
+            ));
+        }
     }
 
     #[test]
