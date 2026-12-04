@@ -22,6 +22,10 @@ A read-only main-config comparison on the copy admitted localized labels and att
 
 Read-only inspection of `DBSchema` and `Params.DBNames` separated the register shapes. One new register needs a typed-reference dimension and a value-storage resource. The other needs a typed-reference resource index. The existing register stores its dimensions first, its resources next and its independent separator last, with that separator referenced in both table separator lists. The observed `ByDims` is clustered and unique. Each of the 72 inspected resource indexes starts with its resource followed by the dimensions, is nonclustered and unique, and has its own `ByResource` number tied to the same member identity as its `Fld` number.
 
+The shared independent-register entry builder now reproduces the main table layout, including the independently numbered typed resource index and both separator lists. The existing extension path uses the same builder under its existing restrictions. A synthetic test checks the native index declaration and the order of its generated SQL columns. This change does not enable new main-configuration operations in S1.
+
+Both new registers belong to an exchange plan with automatic registration denied. All 371 existing nonperiodical independent members with the same policy still have their own `InfoRgChngR` number. The main-configuration plan must account for the corresponding change-registration tables even with automatic registration disabled.
+
 ## Remaining gaps
 
 - The observed additions to the main configuration still require storage layout, data and cache proofs. Do not activate a staged image on the strength of a presentation-only comparison.

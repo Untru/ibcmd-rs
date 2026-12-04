@@ -34,7 +34,7 @@ use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::catalog::type_entries;
 use crate::restructure::common::CommonAttributes;
 use crate::restructure::names::DbNames;
-use crate::restructure::schema::{FieldEntry, TypeEntry};
+use crate::restructure::schema::{FieldEntry, IndexEntry, TypeEntry};
 
 /// Catalog or document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -598,6 +598,110 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
         Brace::num(0),
         Brace::num(0),
     ]))
+}
+
+/// Members in the metadata order of each collection of an independent register.
+#[derive(Default)]
+pub struct RegisterMembers {
+    pub dimensions: Vec<Member>,
+    pub resources: Vec<Member>,
+    pub attributes: Vec<Member>,
+}
+
+/// Build the main table of a nonperiodical independent information register.
+/// The caller must prove the register mode and the DBNames allocations separately.
+pub fn independent_register_entry(
+    uuid: &str,
+    members: &RegisterMembers,
+    names: &DbNames,
+    refs: &RefTables,
+    common: &CommonAttributes,
+) -> Result<Brace> {
+    let number = names
+        .number_of(uuid, "InfoRg")
+        .context("register has no InfoRg number in DBNames")?;
+    if members.dimensions.is_empty() {
+        bail!("register has no dimension key");
+    }
+    let dimensions = members
+        .dimensions
+        .iter()
+        .map(|member| fld(names, &member.uuid, &member.name))
+        .collect::<Result<Vec<_>>>()?;
+    let mut indexes = vec![IndexEntry {
+        name: "ByDims".into(),
+        unique: true,
+        fields: dimensions.clone(),
+        clustered: true,
+    }];
+    let mut fields = Vec::new();
+    for (is_resource, collection) in [
+        (false, &members.dimensions),
+        (true, &members.resources),
+        (false, &members.attributes),
+    ] {
+        for member in collection {
+            let name = fld(names, &member.uuid, &member.name)?;
+            let types = attribute_types(member, refs)?;
+            match member.indexing.unwrap_or(0) {
+                0 => {}
+                1 if is_resource
+                    && matches!(types.as_slice(), [kind] if kind.tag == "R" && !kind.reference.is_empty()) =>
+                {
+                    let index_number =
+                        names
+                            .number_of(&member.uuid, "ByResource")
+                            .with_context(|| {
+                                format!("DBNames has no ByResource number for {}", member.name)
+                            })?;
+                    indexes.push(IndexEntry {
+                        name: format!("ByResource{index_number}"),
+                        unique: true,
+                        fields: std::iter::once(name.clone())
+                            .chain(dimensions.iter().cloned())
+                            .collect(),
+                        clustered: false,
+                    });
+                }
+                _ => bail!("unmeasured register member indexing for {}", member.name),
+            }
+            fields.push(field(&name, false, types));
+        }
+    }
+    let mut separated = Vec::new();
+    let mut independent = Vec::new();
+    for attribute in common.applying(uuid) {
+        if attribute.indexing != 0 {
+            bail!(
+                "unmeasured register common-attribute indexing for {}",
+                attribute.name
+            );
+        }
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        fields.push(field(&name, false, attribute.types.clone()));
+        if attribute.separates_data {
+            separated.push(name.clone());
+            if attribute.independent {
+                independent.push(name);
+            }
+        }
+    }
+    Ok(brace_list![
+        Brace::str(format!("InfoRg{number}")),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        list(fields),
+        list(vec![]),
+        list(indexes.iter().map(IndexEntry::to_brace).collect()),
+        Brace::num(1),
+        Brace::str("S"),
+        separators(&separated),
+        separators(&independent),
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0),
+    ])
 }
 
 /// A tabular section's sub-table.

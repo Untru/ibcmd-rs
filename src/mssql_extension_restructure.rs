@@ -29,9 +29,13 @@ use crate::restructure::caches::facts::ObjectFacts;
 use crate::restructure::caches::members::{Member, Members};
 use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::common::CommonAttributes;
-use crate::restructure::entry::{EntryInput, Kind, RefTables, attribute_types, main_entry};
+use crate::restructure::entry::{
+    EntryInput, Kind, RefTables, RegisterMembers, independent_register_entry, main_entry,
+};
 use crate::restructure::names::{DbNames, inflate, version_row};
-use crate::restructure::schema::{DbSchema, FieldEntry, IndexEntry, TableView};
+#[cfg(test)]
+use crate::restructure::schema::FieldEntry;
+use crate::restructure::schema::{DbSchema, TableView};
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::sql::SqlExec;
 
@@ -786,7 +790,7 @@ fn table_entry(
                 o.label()
             );
         }
-        return information_register_entry(o, names, refs, context);
+        return information_register_entry(o, names, refs, context, common);
     }
     let facts = ObjectFacts::parse(&o.kind, &o.row)?;
     let members = Members::parse(&o.kind, &o.row)?;
@@ -799,6 +803,7 @@ fn table_entry(
         common,
     })
 }
+#[cfg(test)]
 fn list(items: Vec<Brace>) -> Brace {
     let mut v = vec![Brace::atom(items.len())];
     v.extend(items);
@@ -809,60 +814,30 @@ fn information_register_entry(
     names: &DbNames,
     refs: &RefTables,
     context: &DescriptorContext,
+    common: &CommonAttributes,
 ) -> Result<Brace> {
     validate_new(o)?;
-    let number = names
-        .number_of(&o.uuid, "InfoRg")
-        .context("register has no DBNames entry")?;
-    let table = format!("InfoRg{number}");
-    let mut fields = Vec::new();
-    let mut dims = Vec::new();
+    let mut members = RegisterMembers::default();
     for child in o.fields() {
         let p = child
             .child("Properties")
             .context("register member has no properties")?;
-        let uuid = id(child)?;
-        let field = format!(
-            "Fld{}",
-            names
-                .number_of(&uuid, "Fld")
-                .context("register field has no DBNames entry")?
-        );
         let member = Member {
-            uuid,
+            uuid: id(child)?,
             name: p.child_text("Name").unwrap_or_default().into(),
             synonyms: vec![],
             pattern: crate::metadata_model::types::type_pattern(p.child("Type"), context)?,
             usage: None,
             indexing: Some(0),
         };
-        fields.push(FieldEntry::new(&field, false, attribute_types(&member, refs)?).to_brace());
-        if child.name == "Dimension" {
-            dims.push(field);
+        match child.name.as_str() {
+            "Dimension" => members.dimensions.push(member),
+            "Resource" => members.resources.push(member),
+            "Attribute" => members.attributes.push(member),
+            other => bail!("unexpected register member {other}"),
         }
     }
-    let index = IndexEntry {
-        name: "ByDims".into(),
-        unique: true,
-        fields: dims,
-        clustered: true,
-    };
-    Ok(Brace::List(vec![
-        Brace::str(table),
-        Brace::str("N"),
-        Brace::atom(number),
-        Brace::str(""),
-        list(fields),
-        list(vec![]),
-        list(vec![index.to_brace()]),
-        Brace::num(1),
-        Brace::str("S"),
-        list(vec![]),
-        list(vec![]),
-        Brace::str(""),
-        Brace::num(0),
-        Brace::num(0),
-    ]))
+    independent_register_entry(&o.uuid, &members, names, refs, common)
 }
 
 fn allocation_steps(

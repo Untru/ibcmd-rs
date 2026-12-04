@@ -5,18 +5,121 @@
 
 use std::collections::BTreeMap;
 
-use crate::metadata_model::brace::{parse_row, serialize};
+use crate::metadata_model::brace::{Brace, parse_row, serialize};
 use crate::restructure::caches::facts::ObjectFacts;
-use crate::restructure::caches::members::Members;
+use crate::restructure::caches::members::{Member, Members};
 use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::caches::root::{class_of_kind, collection_of, collections};
 use crate::restructure::caches::tests_corpus::{ROOT_ROW, Snap, lab_snap, row_name};
-use crate::restructure::common::{COMMON_ATTRIBUTE_CLASS, CommonAttributes};
-use crate::restructure::entry::{EntryInput, Kind, RefTables, main_entry};
+use crate::restructure::common::{COMMON_ATTRIBUTE_CLASS, CommonAttribute, CommonAttributes};
+use crate::restructure::entry::{
+    EntryInput, Kind, RefTables, RegisterMembers, independent_register_entry, main_entry,
+};
 
 const DEFINED_TYPE_CLASS: &str = "c045099e-13b9-4fb6-9d50-fca00202971e";
 use crate::restructure::names::DbNames;
-use crate::restructure::schema::DbSchema;
+use crate::restructure::schema::{DbSchema, TableView, TypeEntry, declared_indexes};
+
+#[test]
+fn independent_register_entry_uses_separate_resource_index_number_and_separator() {
+    let register = "00000001-0000-4000-8000-000000000000";
+    let dimension = "00000002-0000-4000-8000-000000000000";
+    let indexed = "00000003-0000-4000-8000-000000000000";
+    let storage = "00000004-0000-4000-8000-000000000000";
+    let separator = "00000005-0000-4000-8000-000000000000";
+    let ref_type = "00000006-0000-4000-8000-000000000000";
+    let catalog = "00000007-0000-4000-8000-000000000000";
+
+    let member = |uuid: &str, name: &str, pattern: &str, indexing| Member {
+        uuid: uuid.into(),
+        name: name.into(),
+        synonyms: vec![],
+        pattern: parse_row(pattern.as_bytes()).unwrap(),
+        usage: None,
+        indexing: Some(indexing),
+    };
+    let typed_ref = format!(r##"{{"Pattern",{{"#",{ref_type}}}}}"##);
+    let mut members = RegisterMembers {
+        dimensions: vec![member(dimension, "Warehouse", &typed_ref, 0)],
+        resources: vec![
+            member(indexed, "Product", &typed_ref, 1),
+            member(
+                storage,
+                "Payload",
+                r##"{"Pattern",{"#",e199ca70-93cf-46ce-a54b-6edc88c3a296}}"##,
+                0,
+            ),
+        ],
+        attributes: vec![],
+    };
+    let refs = RefTables::default().with_table(catalog, ref_type, "Reference11");
+    let common = CommonAttributes {
+        attributes: vec![CommonAttribute {
+            uuid: separator.into(),
+            name: "Tenant".into(),
+            types: vec![TypeEntry::new("N", 9, 0, "", 0)],
+            content: BTreeMap::new(),
+            auto_use: true,
+            separates_data: true,
+            independent: true,
+            indexing: 0,
+        }],
+    };
+    let mut names = DbNames {
+        max: 0,
+        entries: vec![],
+    };
+    for (uuid, kind, number) in [
+        (register, "InfoRg", 21),
+        (dimension, "Fld", 22),
+        (indexed, "Fld", 23),
+        (storage, "Fld", 24),
+        (separator, "Fld", 25),
+    ] {
+        names.append(uuid, kind, number).unwrap();
+    }
+    assert!(
+        independent_register_entry(register, &members, &names, &refs, &common)
+            .unwrap_err()
+            .to_string()
+            .contains("no ByResource number")
+    );
+    names.append(indexed, "ByResource", 26).unwrap();
+    let built = independent_register_entry(register, &members, &names, &refs, &common).unwrap();
+    let table = TableView::new(&built).unwrap();
+    let fields = table.fields().unwrap();
+    assert_eq!(
+        fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["Fld22", "Fld23", "Fld24", "Fld25"]
+    );
+    assert_eq!(
+        fields[0].types,
+        [TypeEntry::new("R", 0, 0, "Reference11", 3)]
+    );
+    assert_eq!(
+        fields[2].types,
+        [TypeEntry::new("B", 2_147_483_648, 0, "", 0)]
+    );
+    assert_eq!(table.separators_a().unwrap(), ["Fld25"]);
+    assert_eq!(table.separators_b().unwrap(), ["Fld25"]);
+    assert_eq!(built.as_list().unwrap()[8], Brace::str("S"));
+    let indexes = table.indexes().unwrap();
+    assert_eq!(indexes[0].name, "ByDims");
+    assert_eq!(indexes[1].name, "ByResource26");
+    assert!(indexes[0].unique && indexes[0].clustered);
+    assert!(indexes[1].unique && !indexes[1].clustered);
+    assert_eq!(indexes[1].fields, ["Fld23", "Fld22"]);
+    let indexes = declared_indexes(&table, None).unwrap();
+    assert_eq!(indexes[1].columns, ["_Fld25", "_Fld23RRef", "_Fld22RRef"]);
+
+    members.resources[1].indexing = Some(1);
+    assert!(
+        independent_register_entry(register, &members, &names, &refs, &common)
+            .unwrap_err()
+            .to_string()
+            .contains("unmeasured register member indexing")
+    );
+}
 
 #[derive(Default, Debug)]
 struct Report {
