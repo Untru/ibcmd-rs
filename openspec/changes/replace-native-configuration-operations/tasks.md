@@ -505,9 +505,15 @@ and `verify-change` / `review-change` to each integrated increment.
       field layouts, exact previous-generation recovery, and repair retained
       composite Constant compilation and CF/XML roundtrip.
       [Evidence](evidence/existing-enum-reduction-file-20261205.md).
-    - [ ] PostgreSQL and MSSQL populated reference migration with exact
-      recovery on both profiles, arbitrary qualified mixed edits, and
-      independent same-stage measurements of retained reductions.
+    - [x] PostgreSQL typed reference reduction with actual matched and
+      unmatched application records, exact resident generation recovery
+      and finalization, same-count replacement without matches, and
+      recovery-downgrade refusal on both profiles.
+      [Evidence](evidence/existing-enum-reduction-postgres-20261205.md).
+    - [ ] MSSQL populated reference migration with exact recovery on both
+      profiles; broader populated catalog, register, tabular-section and
+      unique-key controls, arbitrary qualified mixed edits and independent
+      same-stage measurements of retained reductions.
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
   generation in a mixed configuration with common and owned managed forms.
   First observe permanent valid-family refusals, extract the existing scalar

@@ -172,13 +172,65 @@ class Case(PG.Case):
         self.record()
 
 
+class SwitchProbe(Case):
+    """Measure the database engine's reversible physical copy primitive.
+
+    A private holding relation receives original allocations while the
+    public object is kept in place; recovery must restore original
+    rowversion bytes, not try to assign the generated physical column.
+    """
+    def run_case(self):
+        db=self.own_db
+        self.create(db)
+        self.custody('switch-probe-custody',db)
+        require(re.fullmatch(r'ibcmd_rs_autonomy_817_[0-9a-f]{8}',db.name),'unowned switch probe database')
+        sql=f"""USE [{db.name}]; SET NOCOUNT ON; SET XACT_ABORT ON;
+EXEC(N'CREATE SCHEMA ibcmd_switch_witness AUTHORIZATION dbo');
+CREATE TABLE dbo.ibcmd_switch_public(id binary(16) NOT NULL PRIMARY KEY WITH(ALLOW_PAGE_LOCKS=OFF), ref binary(16) NOT NULL, flag binary(1) NOT NULL, version rowversion NOT NULL);
+CREATE TABLE ibcmd_switch_witness.ibcmd_switch_retained(id binary(16) NOT NULL PRIMARY KEY WITH(ALLOW_PAGE_LOCKS=OFF), ref binary(16) NOT NULL, flag binary(1) NOT NULL, version rowversion NOT NULL);
+CREATE INDEX probe_ref ON dbo.ibcmd_switch_public(ref,id) WITH(ALLOW_PAGE_LOCKS=OFF);
+CREATE INDEX probe_ref ON ibcmd_switch_witness.ibcmd_switch_retained(ref,id) WITH(ALLOW_PAGE_LOCKS=OFF);
+ALTER TABLE dbo.ibcmd_switch_public SET(LOCK_ESCALATION=DISABLE);
+ALTER TABLE ibcmd_switch_witness.ibcmd_switch_retained SET(LOCK_ESCALATION=DISABLE);
+INSERT dbo.ibcmd_switch_public(id,ref,flag) VALUES(CONVERT(binary(16),1),CONVERT(binary(16),3),0x01),(CONVERT(binary(16),2),CONVERT(binary(16),4),0x00);
+DECLARE @oid int=OBJECT_ID(N'dbo.ibcmd_switch_public'),@modified datetime=(SELECT modify_date FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.ibcmd_switch_public'));
+DECLARE @before TABLE(id binary(16),ref binary(16),flag binary(1),version binary(8));
+INSERT @before SELECT id,ref,flag,version FROM dbo.ibcmd_switch_public;
+DECLARE @parts TABLE(index_id int, partition_id bigint,hobt_id bigint);
+INSERT @parts SELECT index_id,partition_id,hobt_id FROM sys.partitions WHERE object_id=@oid;
+BEGIN TRANSACTION;
+ALTER TABLE dbo.ibcmd_switch_public SWITCH TO ibcmd_switch_witness.ibcmd_switch_retained;
+IF EXISTS(SELECT 1 FROM dbo.ibcmd_switch_public) OR OBJECT_ID(N'dbo.ibcmd_switch_public')<>@oid THROW 57304,'public relation identity/empty state differs',1;
+IF EXISTS(SELECT * FROM @before EXCEPT SELECT id,ref,flag,version FROM ibcmd_switch_witness.ibcmd_switch_retained) OR (SELECT COUNT_BIG(*) FROM ibcmd_switch_witness.ibcmd_switch_retained)<>2 THROW 57304,'original rowversion bytes changed in retained allocation',1;
+INSERT dbo.ibcmd_switch_public(id,ref,flag) SELECT id,CASE WHEN ref=CONVERT(binary(16),3) THEN CONVERT(binary(16),0) ELSE ref END,flag FROM ibcmd_switch_witness.ibcmd_switch_retained;
+IF (SELECT COUNT_BIG(*) FROM dbo.ibcmd_switch_public)<>2 OR NOT EXISTS(SELECT 1 FROM dbo.ibcmd_switch_public WHERE id=CONVERT(binary(16),1) AND ref=CONVERT(binary(16),0) AND flag=0x01) OR EXISTS(SELECT 1 FROM dbo.ibcmd_switch_public p JOIN @before b ON p.id=b.id AND p.version=b.version) THROW 57304,'new version/mapped data differs',1;
+COMMIT TRANSACTION;
+BEGIN TRANSACTION;
+DELETE FROM dbo.ibcmd_switch_public;
+ALTER TABLE ibcmd_switch_witness.ibcmd_switch_retained SWITCH TO dbo.ibcmd_switch_public;
+IF OBJECT_ID(N'dbo.ibcmd_switch_public')<>@oid OR EXISTS(SELECT 1 FROM ibcmd_switch_witness.ibcmd_switch_retained) OR EXISTS(SELECT * FROM @before EXCEPT SELECT id,ref,flag,version FROM dbo.ibcmd_switch_public) OR (SELECT COUNT_BIG(*) FROM dbo.ibcmd_switch_public)<>2 THROW 57304,'original data, rowversion or table identity not restored',1;
+DECLARE @partitions bit=CASE WHEN EXISTS(SELECT * FROM @parts EXCEPT SELECT index_id,partition_id,hobt_id FROM sys.partitions WHERE object_id=@oid) THEN 0 ELSE 1 END;
+DECLARE @date bit=CASE WHEN (SELECT modify_date FROM sys.tables WHERE object_id=@oid)=@modified THEN 1 ELSE 0 END;
+DROP TABLE ibcmd_switch_witness.ibcmd_switch_retained;
+DROP SCHEMA ibcmd_switch_witness;
+COMMIT TRANSACTION;
+SELECT CONCAT('SWITCH_PROBE|1|1|',@partitions,'|',@date);"""
+        output=self.ms('switch-rowversion-probe',sql)
+        matches=re.findall(r'SWITCH_PROBE\|1\|1\|([01])\|([01])',output)
+        require(len(matches)==1,'missing exact switch proof')
+        self.receipt.update(success=True,scenario='switch-probe',native_invocations=0,original_rows_and_rowversions=True,public_object_identity=True,original_partition_and_hobt_identity=matches[0][0]=='1',original_modify_date=matches[0][1]=='1')
+        self.record()
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile',action='append',choices=PROFILES)
     parser.add_argument('--binary',type=Path,required=True)
     parser.add_argument('--binary-sha256',required=True)
     parser.add_argument('--commit',required=True)
-    parser.add_argument('--addition',action='store_true')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--addition',action='store_true')
+    mode.add_argument('--switch-probe',action='store_true')
     parser.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'))
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--confirm-owned-targets',action='store_true')
@@ -198,7 +250,7 @@ def main():
     for name,digest in SQL.SQL_HELPERS.items():
         require(HELPER.sha(LAB/name)==digest,'MSSQL custody helper differs')
     args.native27=args.native85=args.binary
-    profiles=args.profile or PROFILES
+    profiles=args.profile or (PROFILES[:1] if args.switch_probe else PROFILES)
     require(len(set(profiles))==len(profiles),'duplicate profile')
     plans={profile:HELPER.hashes(PG.initial_source(profile)) for profile in profiles}
     eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+3*SQL.GIB
@@ -206,11 +258,12 @@ def main():
     if not args.execute:return 0
     require(args.confirm_owned_targets and eligible,'owned target confirmation and reserve required')
     root=LAB/('own-enum-order-mssql-'+uuid.uuid4().hex);root.mkdir()
-    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'source_runner_sha256':HELPER.sha(Path(PG.__file__)),'fixture_commit':pin[2],'native_invocations':0,'scenario':'addition' if args.addition else 'permutation','complete':False,'cases':[]}
+    scenario='switch-probe' if args.switch_probe else ('addition' if args.addition else 'permutation')
+    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'source_runner_sha256':HELPER.sha(Path(PG.__file__)),'fixture_commit':pin[2],'native_invocations':0,'scenario':scenario,'complete':False,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     print(root,flush=True)
     for profile in profiles:
-        case=Case(args,root,'mssql',(profile,'enum-order',REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
+        case=(SwitchProbe if args.switch_probe else Case)(args,root,'mssql',(profile,scenario,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
         try:case.run_case()
         except Exception as error:
             case.receipt.update(success=False,error=str(error));case.record()

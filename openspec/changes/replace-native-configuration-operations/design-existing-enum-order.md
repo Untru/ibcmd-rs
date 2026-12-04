@@ -136,3 +136,18 @@ of the original application relations. A reduction with no matching record
 uses the non-resident inverse and cannot downgrade to the ordinal-only
 recovery format. Finalization accepts the current generation without
 rewriting later application data, with the existing sealed namespace guard.
+
+### SQL Server physical retention witness
+
+Do not move original securables with `ALTER SCHEMA`: SQL Server documents
+that their explicit permissions would be dropped. Instead evaluate
+[`ALTER TABLE ... SWITCH`](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-table-transact-sql)
+between identical, admitted tables in the same filegroup. A private holding
+relation can retain original allocations without moving the public securable;
+its complete security proof remains required. The engine-only [switch witness](evidence/mssql-enum-switch-probe-20261205.md)
+proved that the original rowversion bytes, public object ID, partition IDs
+and HOBT IDs return unchanged after the reverse switch. The table's
+`modify_date` changes; that specific measured mutation must be accounted for
+separately, not by globally weakening the catalog proof. Integrate typed
+reference projection, complete private/public postimage and finalization
+proof before admitting SQL Server reduction.

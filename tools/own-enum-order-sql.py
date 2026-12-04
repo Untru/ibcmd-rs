@@ -84,13 +84,16 @@ def reduction_source(profile):
     return result
 
 
-def reduced(tree):
+def reduced(tree,replacement=False):
     data = tree[ENUM]
     blocks = list(re.finditer(rb'<EnumValue uuid="[^"]+">.*?</EnumValue>',data,re.S))
     require(len(blocks)==3 and all(str(identity).encode() in block.group() for identity,block in zip(IDS,blocks,strict=True)),'unexpected reduction members')
     gap = data[blocks[0].end():blocks[1].start()]
     result = dict(tree)
-    result[ENUM] = data[:blocks[0].start()]+gap.join(blocks[i].group() for i in (2,1))+data[blocks[-1].end():]
+    members = [blocks[i].group() for i in (2,1)]
+    if replacement:
+        members.insert(1,blocks[0].group().replace(str(IDS[0]).encode(),str(ADDED_ID).encode()).replace(b'<Name>Third</Name>',b'<Name>Fourth</Name>'))
+    result[ENUM] = data[:blocks[0].start()]+gap.join(members)+data[blocks[-1].end():]
     return result
 
 
@@ -357,7 +360,7 @@ class ReductionCase(Case):
         self.export('initial-export',baseline)
         original = source_tree(baseline)
         old_ids,_ = OWN.dump_info((baseline/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        updated = reduced(original)
+        updated = reduced(original,self.args.reduction_without_matches)
         target = self.run/'reduced-source'
         write_tree(target,updated)
         self.import_source('reduced-import',target)
@@ -375,7 +378,8 @@ class ReductionCase(Case):
         require(delta['catalog_equal'] and set(delta['nonservice_tables_changed'])==expected_changed and SQL.stage_empty(after),'unexpected reduction table, schema or stage changes')
         require(all(after['tables'][table]==rows for table,rows in expected.items()),'typed reference conversion differs')
         actual_order = sorted((int(Decimal(row['_enumorder']['$exact_decimal'] if isinstance(row['_enumorder'],dict) else row['_enumorder'])),row['_idrref']) for row in after['tables'][enum_table])
-        require(actual_order==list(enumerate(map(reference,(IDS[2],IDS[1])))),'reduced generated order differs')
+        target_order = (IDS[2],ADDED_ID,IDS[1]) if self.args.reduction_without_matches else (IDS[2],IDS[1])
+        require(actual_order==list(enumerate(map(reference,target_order))),'reduced generated order differs')
         require(SQL.dbnames_payloads(before)==SQL.dbnames_payloads(after),'reduction changed DBNames')
         require(all(SQL.param_plain(before,name)!=SQL.param_plain(after,name) for name in (SQL.REGISTRY,XDTO)),'reduction did not update Registry/XDTO')
         physical_after = self.physical('physical-after',list(tables.values()))
@@ -383,7 +387,9 @@ class ReductionCase(Case):
         output = self.run/'reduced-export'
         self.export('reduced-export',output)
         ids,_ = OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        del old_ids['Enum.CovTemplate.EnumValue.Third']
+        _,parent,versioned = old_ids.pop('Enum.CovTemplate.EnumValue.Third')
+        if self.args.reduction_without_matches:
+            old_ids['Enum.CovTemplate.EnumValue.Fourth'] = (str(ADDED_ID),parent,versioned)
         require(source_tree(output)==updated and ids==old_ids,'reduced source or identity census differs')
         # Altered recovery cannot drop the reduction proof or resident generation.
         invalid = self.run/'invalid-recovery-artifact'
